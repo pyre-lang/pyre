@@ -30,6 +30,7 @@ struct OptedOut {
 
 #[test]
 fn a_declaring_struct_exposes_its_ranks_by_inherent_const() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         <Declared>::__MAJIT_IMMUTABLE_FIELDS,
         "left,right,kind,ch",
@@ -39,6 +40,7 @@ fn a_declaring_struct_exposes_its_ranks_by_inherent_const() {
 
 #[test]
 fn a_struct_that_never_declared_falls_back_to_empty() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         <OptedOut>::__MAJIT_IMMUTABLE_FIELDS,
         "",
@@ -49,6 +51,7 @@ fn a_struct_that_never_declared_falls_back_to_empty() {
 
 #[test]
 fn the_marker_const_the_llbc_harvester_reads_still_exists() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `harvest_immutable_fields_from_llbcs` reads this one.  Publishing the
     // declaration a second way must not disturb the first.
     assert_eq!(_immutable_fields_Declared, "left,right,kind,ch");
@@ -56,6 +59,7 @@ fn the_marker_const_the_llbc_harvester_reads_still_exists() {
 
 #[test]
 fn the_two_publications_carry_the_same_list() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(
         _immutable_fields_Declared,
         <Declared>::__MAJIT_IMMUTABLE_FIELDS
@@ -64,6 +68,7 @@ fn the_two_publications_carry_the_same_list() {
 
 #[test]
 fn the_struct_definition_is_left_intact() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // The attribute documents that it does not rewrite the struct.  A field
     // list that survived expansion is what every downstream `offset_of!` in a
     // layout emit site depends on.

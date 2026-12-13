@@ -198,6 +198,8 @@ pub fn jit_threadlocalref_set(offset: i64, value: i64) {
 /// and `CALL_ASSEMBLER` reloads it for the callee.
 #[inline]
 pub(crate) fn jit_threadlocalref_base() -> *const i64 {
+    // Initialize this invocation's backing stack before its compiled header.
+    majit_gc::shadow_stack::get_root_stack_top_addr();
     majit_rlib::rthread::threadlocalref_addr()
 }
 

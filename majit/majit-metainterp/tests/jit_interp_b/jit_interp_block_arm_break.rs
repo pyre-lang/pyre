@@ -100,6 +100,7 @@ fn install() -> JitCode {
 /// of silently dropping the terminal `break`.
 #[test]
 fn a_degraded_terminal_arm_still_answers_correctly() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     for n in [17u8, 18u8] {
         let ticks = dispatch_block_break(&program_for(n), 4);
         assert_eq!(
@@ -118,6 +119,7 @@ fn a_degraded_terminal_arm_still_answers_correctly() {
 /// relaxed.
 #[test]
 fn the_block_break_arm_is_recorded_as_degraded() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
     let arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()

@@ -132,7 +132,7 @@ mod tests {
     /// jitcounter decay is driven by.
     #[test]
     fn malloc_nursery_result_does_not_grow_frame_depth() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 
@@ -171,7 +171,7 @@ mod tests {
         trace_id: u64,
         word_addr: usize,
     ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
         let arena = CompileArena::new();
@@ -248,7 +248,7 @@ mod tests {
     /// bytes of the constant are not in the instruction stream.
     #[test]
     fn float_constant_loads_from_literal_pool() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_float_rc(0)];
@@ -388,7 +388,7 @@ mod tests {
         finish.set_fail_arg_types(vec![Type::Float]);
         finish.setfailargs(vec![].into());
 
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(523);
         let rebind_ops_4 = [call, OpRc::new(finish)];
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn gc_store_float_constant_writes_bits() {
         let mut buf = [0u8; 8];
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_ref_rc(0)];
@@ -452,7 +452,7 @@ mod tests {
     /// records that box and `get_float_value` reads it back.
     #[test]
     fn guard_fail_arg_float_box() {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
         let same = OpRc::new(Op::new(
@@ -514,7 +514,7 @@ mod tests {
     }
 
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
-        let mut backend = DynasmBackend::new();
+        let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let arena = CompileArena::new();
 
@@ -925,13 +925,15 @@ pub(crate) fn pop_all_regs_from_jitframe_raw(
 /// shadow-stack top, undoing the `gen_shadowstack_header` push that
 /// the trace prologue emitted. `ebx` is restored by the footer after it.
 pub(crate) fn emit_footer_shadowstack_raw(asm: &mut Assembler) {
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    if rx86::fits_in_32bits(rst) {
-        rx86::sub_ji8(asm, rst as i32, (WORD * 2) as i32); // SUB [rootstacktop], WORD * 2
-    } else {
-        rx86::mov_ri(asm, rx86::EBX, rst); // MOV ebx, rootstacktop
-        rx86::sub_mi(asm, (rx86::EBX, 0), (WORD * 2) as i32); // SUB [ebx], WORD * 2
-    }
+    rx86::mov_rs(asm, rx86::EBX, THREADLOCAL_OFS as i32);
+    rx86::sub_mi(
+        asm,
+        (
+            rx86::EBX,
+            majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32,
+        ),
+        (WORD * 2) as i32,
+    );
 }
 
 /// `CPU_X86_64.CALLEE_SAVE_REGISTERS`. Win64 index 4/5 are not contiguous:
@@ -1178,8 +1180,16 @@ pub(crate) fn build_frame_realloc_slowpath(
     rx86::add_ri(&mut asm, rx86::ESP, align);
     // `_load_shadowstack_top_in_ebx` then `MOV [ebx - WORD], eax`.
     // `eax` still holds the new frame; restore ran before this store.
-    let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    asm.MOV(ebx, heap(rst));
+    // The slowpath CALL's return address is still below the compiled frame.
+    rx86::mov_rs(&mut asm, rx86::EBX, THREADLOCAL_OFS as i32 + WORD as i32);
+    rx86::mov_rm(
+        &mut asm,
+        rx86::EBX,
+        (
+            rx86::EBX,
+            majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32,
+        ),
+    );
     rx86::mov_mr(&mut asm, (rx86::EBX, -(WORD as i32)), rx86::EAX);
     rx86::mov_bi(&mut asm, JF_GCMAP_OFS, 0);
     pop_all_regs_from_jitframe_raw(&mut asm, &[], true, false);
@@ -1645,10 +1655,9 @@ fn build_malloc_slowpath_body(
     // assembler.py:1375); the helper return value still lives in RAX at
     // this point and is moved into ECX only after the reload (and after
     // the WB inline below, which preserves RAX via push/pop).
-    let rst_addr = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-    rx86::mov_ri(asm, rx86::ECX, rst_addr);
+    rx86::mov_rs(asm, rx86::ECX, THREADLOCAL_OFS as i32 + WORD as i32);
     dynasm!(asm ; .arch x64
-        ; mov rcx, [rcx]
+        ; mov rcx, [rcx + majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32]
         ; mov rbp, [rcx - 8]
     );
 
@@ -3079,14 +3088,27 @@ impl<'a> Assembler386<'a> {
     /// `_call_header_shadowstack`: `_load_shadowstack_top_in_ebx`, then
     /// the two stores through `ebx`, which `_call_header` has saved.
     fn gen_shadowstack_header(&mut self) {
-        let rst = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-        let ebx = crate::regloc::EBX;
-        self.mc.MOV(ebx, heap(rst)); // MOV ebx, [rootstacktop]
+        self.load_threadlocal_base_to_scratch();
+        rx86::mov_rm(
+            &mut self.mc,
+            rx86::EBX,
+            (
+                11,
+                majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32,
+            ),
+        );
         // the '1' is to benefit from the shadowstack 'is_minor' optimization
         rx86::mov_mi(&mut self.mc, (rx86::EBX, 0), 1); // MOV [ebx], 1
         rx86::mov_mr(&mut self.mc, (rx86::EBX, WORD as i32), rx86::EBP); // MOV [ebx + WORD], ebp
         rx86::add_ri(&mut self.mc, rx86::EBX, (WORD * 2) as i32);
-        self.mc.MOV(heap(rst), ebx); // MOV [rootstacktop], ebx
+        rx86::mov_mr(
+            &mut self.mc,
+            (
+                11,
+                majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32,
+            ),
+            rx86::EBX,
+        );
     }
 
     /// x86/assembler.py `_call_footer_shadowstack` parity:
@@ -3163,10 +3185,17 @@ impl<'a> Assembler386<'a> {
     /// old-gen jitframe holding a nursery pointer is missed during
     /// the next collection and the slot ends up dangling.
     fn reload_frame_if_necessary(&mut self) {
-        let rst_addr = majit_gc::shadow_stack::get_root_stack_top_addr() as i64;
-        rx86::mov_ri(&mut self.mc, rx86::ECX, rst_addr);
+        self.reload_frame_if_necessary_at(0);
+    }
+
+    /// [`Self::reload_frame_if_necessary`] from a helper whose `rsp` sits
+    /// `esp_delta` bytes below the trace body's, so the body's
+    /// `THREADLOCAL_OFS` slot is at `[rsp + THREADLOCAL_OFS + esp_delta]`.
+    /// Upstream reads the absolute `rootstacktop` and needs no delta.
+    fn reload_frame_if_necessary_at(&mut self, esp_delta: i32) {
+        rx86::mov_rs(&mut self.mc, rx86::ECX, THREADLOCAL_OFS as i32 + esp_delta);
         dynasm!(self.mc ; .arch x64
-        ; mov rcx, [rcx]            // rcx = *rst_addr = root_stack_top
+        ; mov rcx, [rcx + majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS as i32]
         );
         dynasm!(self.mc ; .arch x64
             ; mov rbp, [rcx - 8]        // rbp = *(top - WORD) = jf_ptr
@@ -6139,7 +6168,8 @@ impl<'a> Assembler386<'a> {
         let align = WORD as i32;
         rx86::sub_ri(&mut self.mc, rx86::ESP, align);
         self.mc.CALL(crate::regloc::EAX);
-        self.reload_frame_if_necessary();
+        // The trace body `CALL`ed this helper and `align` is still reserved.
+        self.reload_frame_if_necessary_at(WORD as i32 + align);
         rx86::add_ri(&mut self.mc, rx86::ESP, align);
         self.pop_gcmap();
         pop_all_regs_from_jitframe_raw(

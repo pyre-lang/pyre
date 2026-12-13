@@ -57,6 +57,7 @@ fn oversized_cells_count(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn cells_longer_than_sixteen_install_and_compile() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let state = OversizedCells {
         acc: 0,
         cells: vec![1i64; CELL_LEN],

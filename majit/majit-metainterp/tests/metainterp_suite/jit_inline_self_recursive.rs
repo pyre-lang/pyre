@@ -151,6 +151,7 @@ fn expected() -> i64 {
 
 #[test]
 fn a_self_recursive_inline_helper_builds_and_runs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Getting here is the first assertion; the old lowering never returned.
     let cold = dispatch_sum(&PROGRAM, u32::MAX, chain(), TICKS);
     assert_eq!(cold, expected(), "the cold arm states the answer");
@@ -173,6 +174,7 @@ fn a_self_recursive_inline_helper_builds_and_runs() {
 /// self-edge resolved.
 #[test]
 fn the_recursive_walk_is_traced_rather_than_called_out_to() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = dispatch_sum(&PROGRAM, 8, chain(), TICKS);
     let body = COMPILED.lock().clone();
     assert!(

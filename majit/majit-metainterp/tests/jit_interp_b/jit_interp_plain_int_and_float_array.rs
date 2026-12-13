@@ -133,6 +133,7 @@ fn dispatch_tree(jc: &JitCode) -> impl Iterator<Item = &JitCode> {
 
 #[test]
 fn mixed_plain_arrays_are_two_int_identity_slots_each() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let state = MixedCells {
         acc_i: 0,
         ints: seed_ints(),
@@ -162,6 +163,7 @@ fn mixed_plain_arrays_are_two_int_identity_slots_each() {
 
 #[test]
 fn mixed_plain_arrays_emit_raw_i_and_raw_f() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let dispatch_jc = build_dispatch_jitcode();
     majit_metainterp::assert_no_degraded_dispatch_arms("MixedCells");
     let tree: Vec<&JitCode> = dispatch_tree(&dispatch_jc).collect();
@@ -181,6 +183,7 @@ fn mixed_plain_arrays_emit_raw_i_and_raw_f() {
 
 #[test]
 fn compiled_mixed_plain_arrays_match_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let ints = seed_ints();
     let floats = seed_floats();
     let (expected_i, expected_f) = expected_sums(&ints, &floats, N);

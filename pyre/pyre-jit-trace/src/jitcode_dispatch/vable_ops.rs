@@ -239,6 +239,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn descendants_replace_paused_registers_and_resume_boxes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let old = OpRef::input_arg_ref(0);
         let middle = OpRef::input_arg_ref(1);
         let standard = OpRef::input_arg_ref(2);
@@ -413,6 +414,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn replace_box_writes_parent_banks_on_framestack_without_a_mailbox() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let old = OpRef::input_arg_ref(0);
         let new = OpRef::input_arg_ref(1);
         let session = std::cell::RefCell::new(WalkSession::default());
@@ -464,6 +466,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn replace_box_writes_portal_live_regs_without_a_mailbox() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let old = OpRef::input_arg_ref(0);
         let new = OpRef::input_arg_ref(1);
         let session = std::cell::RefCell::new(WalkSession::default());
@@ -489,6 +492,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn replace_box_does_not_walk_last_exc_or_tmpreg() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // `pyjitpl.py MetaInterp.replace_box` walks framestack only.
         // `last_exc_value` is a MetaInterp concrete pointer, `tmpreg_*`
         // belong to the blackhole interpreter.
@@ -512,6 +516,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn replace_box_writes_helper_live_regs_without_a_mailbox() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let old = OpRef::input_arg_ref(0);
         let new = OpRef::input_arg_ref(1);
         let session = std::cell::RefCell::new(WalkSession::default());
@@ -537,6 +542,7 @@ mod frame_replacement_tests {
 
     #[test]
     fn paused_replacement_retains_and_updates_all_typed_banks() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let old = [
             OpRef::input_arg_ref(0),
             OpRef::input_arg_int(0),
@@ -2336,6 +2342,7 @@ mod callee_ref_owner_tests {
     /// and the slot box has no concrete.
     #[test]
     fn unavailable_ref_comes_only_from_the_box() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
         let info = install_portal(&mut tc);
         let raw_pool = array_pool(&info);
@@ -2465,6 +2472,7 @@ mod callee_ref_owner_tests {
 
     #[test]
     fn standard_vable_setarrayitem_stamps_the_unstamped_box() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let info = install_portal(&mut tc);
         let standard = tc
@@ -2521,6 +2529,7 @@ mod callee_ref_owner_tests {
 
     #[test]
     fn nonfold_setarrayitem_stamps_the_box_with_the_live_ref() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (_frame, frame_ptr) = one_local_frame();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let info = install_portal(&mut tc);
@@ -2574,6 +2583,7 @@ mod callee_ref_owner_tests {
 
     #[test]
     fn nonfold_setarrayitem_keeps_an_int_copy() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let (_frame, frame_ptr) = one_local_frame();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
         let info = install_portal(&mut tc);
@@ -2625,6 +2635,7 @@ mod callee_ref_owner_tests {
     /// `publish_nonfold_slot`, which is the non-fold writer's post-call commit.
     #[test]
     fn publish_nonfold_slot_uses_the_reread_pin_and_skips_a_ref_without_a_box() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let from = pyre_object::w_none();
         let to = pyre_object::w_bool_from(true);
         let from_v = Value::Ref(majit_ir::GcRef(from as usize));
@@ -2676,6 +2687,7 @@ mod callee_ref_owner_tests {
 
     #[test]
     fn publish_nonfold_slot_refuses_an_opref_without_a_concrete() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
         let value = OpRef::input_arg_ref(0);
         let shadow = CalleeLocalsShadow::default();
@@ -2700,6 +2712,7 @@ mod callee_ref_owner_tests {
 
     #[test]
     fn publish_nonfold_slot_refuses_no_concrete_sentinel() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
         let value = OpRef::input_arg_ref(0);
         let shadow = CalleeLocalsShadow::default();

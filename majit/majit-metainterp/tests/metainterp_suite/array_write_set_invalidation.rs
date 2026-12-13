@@ -62,6 +62,7 @@ fn ei_writing_array(descr: &DescrRef) -> EffectInfo {
 /// not run, so no descr carries a real bitstring slot.
 #[test]
 fn macro_path_leaves_the_array_descr_at_the_unset_sentinel() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descr = mint_element_array_descr();
     assert!(
         !majit_ir::effectinfo::compute_bitstrings_has_run(),
@@ -89,6 +90,7 @@ fn macro_path_leaves_the_array_descr_at_the_unset_sentinel() {
 /// check alone, and this test turns green without its subject changing.
 #[test]
 fn array_write_set_is_visible_to_force_from_effectinfo() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descr = mint_element_array_descr();
     let ei = ei_writing_array(&descr);
 
@@ -131,6 +133,7 @@ fn mint_program_byte_array_descr() -> DescrRef {
 /// on shape rather than pointer identity.
 #[test]
 fn a_distinct_arc_of_the_same_shape_still_matches() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cached = mint_element_array_descr();
     let declared = mint_element_array_descr();
     assert!(
@@ -151,6 +154,7 @@ fn a_distinct_arc_of_the_same_shape_still_matches() {
 /// not invalidate the opcode-fetch byte array.
 #[test]
 fn a_different_element_shape_does_not_match() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let ei = ei_writing_array(&mint_element_array_descr());
     assert!(
         !ei.writes_array_descr_by_shape(&mint_program_byte_array_descr()),
@@ -167,6 +171,7 @@ fn a_different_element_shape_does_not_match() {
 /// reads it back.
 #[test]
 fn the_emitted_array_spec_mints_the_shape_the_reads_intern() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let ei = majit_metainterp::residual_write_effect_info(
         &[],
         // What `residual_write_effect_info_tokens` emits for a `Val` element
@@ -195,6 +200,7 @@ fn the_emitted_array_spec_mints_the_shape_the_reads_intern() {
 /// old spelling on the same input and requires it to miss.
 #[test]
 fn an_unsigned_element_declaration_mints_an_unsigned_write_descr() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let unsigned_read = mint_element_array_descr_of(1, false);
 
     let derived = majit_metainterp::residual_write_effect_info(&[], &[(1, false)], true);
@@ -217,6 +223,7 @@ fn an_unsigned_element_declaration_mints_an_unsigned_write_descr() {
 /// `EffectInfo::const_new` installs, not an unknown-writes `None`.
 #[test]
 fn an_empty_array_spec_list_still_declares_that_nothing_is_written() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let ei = majit_metainterp::residual_write_effect_info(&[], &[], true);
     assert_eq!(
         ei._write_descrs_arrays.as_deref().map(<[_]>::len),
@@ -234,6 +241,7 @@ fn an_empty_array_spec_list_still_declares_that_nothing_is_written() {
 /// test above is measuring something other than the missing array twin.
 #[test]
 fn field_write_set_identity_fallback_is_the_working_control() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let descr = mint_element_array_descr();
     let mut ei = EffectInfo::const_new(ExtraEffect::CannotRaise, OopSpecIndex::None);
     ei._write_descrs_fields = Some(vec![descr.clone()]);

@@ -1,6 +1,7 @@
 //! Error-path contracts independent of any concrete backend or runtime.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use majit_backend::eager::CompiledIr;
 use majit_backend::{AsmInfo, Backend, BackendError, DeadFrame, JitCellToken};
@@ -8,50 +9,50 @@ use majit_ir::{DescrRef, FailDescr, GcRef, InputArgRc, Op, OpCode, OpRc, Value};
 
 #[derive(Default)]
 struct RejectingBackend {
-    compilations: usize,
+    compilations: AtomicUsize,
 }
 
 impl Backend for RejectingBackend {
     fn backend_name(&self) -> &'static str {
         "rejecting-test-backend"
     }
-    fn setup_once(&mut self) {
+    fn setup_once(&self) {
         panic!("eager compilation must not redo runtime setup");
     }
-    fn finish_once(&mut self) {
+    fn finish_once(&self) {
         panic!("eager compilation must not tear down the runtime");
     }
-    fn set_done_with_this_frame_descr_void(&mut self, _: DescrRef) {
+    fn set_done_with_this_frame_descr_void(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
-    fn set_done_with_this_frame_descr_int(&mut self, _: DescrRef) {
+    fn set_done_with_this_frame_descr_int(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
-    fn set_done_with_this_frame_descr_ref(&mut self, _: DescrRef) {
+    fn set_done_with_this_frame_descr_ref(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
-    fn set_done_with_this_frame_descr_float(&mut self, _: DescrRef) {
+    fn set_done_with_this_frame_descr_float(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
-    fn set_exit_frame_with_exception_descr_ref(&mut self, _: DescrRef) {
+    fn set_exit_frame_with_exception_descr_ref(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
-    fn set_propagate_exception_descr(&mut self, _: DescrRef) {
+    fn set_propagate_exception_descr(&self, _: DescrRef) {
         panic!("eager compilation must preserve CPU descriptors");
     }
     fn compile_loop(
-        &mut self,
+        &self,
         _: &[InputArgRc],
         _: &[OpRc],
         _: &JitCellToken,
     ) -> Result<AsmInfo, BackendError> {
-        self.compilations += 1;
+        self.compilations.fetch_add(1, Ordering::Relaxed);
         Err(BackendError::Unsupported(
             "deliberate compile decline".into(),
         ))
     }
     fn compile_bridge(
-        &mut self,
+        &self,
         _: &dyn FailDescr,
         _: &[InputArgRc],
         _: &[OpRc],
@@ -100,5 +101,5 @@ fn backend_decline_propagates() {
         matches!(result, Err(BackendError::Unsupported(ref message)) if message == "deliberate compile decline")
     );
     drop(result);
-    assert_eq!(backend.compilations, 1);
+    assert_eq!(backend.compilations.load(Ordering::Relaxed), 1);
 }

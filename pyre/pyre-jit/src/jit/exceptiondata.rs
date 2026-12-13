@@ -244,6 +244,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_returns_resolved_overflow_pointer() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut data = ExceptionData::new();
         data.resolve_standard_exception_pointers(|name| match name {
             "OverflowError" => Some(0xc0de),
@@ -260,6 +261,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_returns_resolved_other_standard_pointer() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // R3 parity: RPython's get_standard_ll_exc_instance_by_class
         // accepts any class in standardexceptions, not just
         // OverflowError. Verify the generic lookup works for a
@@ -282,12 +284,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "called before the slot was populated")]
     fn get_standard_ll_exc_instance_by_class_panics_when_unresolved() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let data = ExceptionData::new();
         let _ = data.get_standard_ll_exc_instance_by_class("OverflowError");
     }
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_lazy_resolver_fills_slot_on_demand() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // Production wiring: a resolver installed via
         // `set_lazy_resolver` is consulted on the first lookup per
         // slot.  Subsequent lookups read the cached pointer without
@@ -327,6 +331,7 @@ mod tests {
 
     #[test]
     fn get_standard_ll_exc_instance_by_class_rejects_unknown_class() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let data = ExceptionData::new();
         let err = data
             .get_standard_ll_exc_instance_by_class("NotAStandardException")

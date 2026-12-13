@@ -186,6 +186,7 @@ fn extra_before_vable(
 
 #[test]
 fn extra_ref_after_heap_vable_is_read_from_its_own_slot() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <HeapVableThenExtra as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("heap vable builds a vinfo");
     assert_eq!(
@@ -227,6 +228,7 @@ fn extra_ref_after_heap_vable_is_read_from_its_own_slot() {
 
 #[test]
 fn extra_ref_before_heap_vable_expands_and_hits_the_frame() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let info = <HeapVableExtraFirst as majit_metainterp::JitState>::__build_virtualizable_info()
         .expect("heap vable builds a vinfo");
     assert_eq!(

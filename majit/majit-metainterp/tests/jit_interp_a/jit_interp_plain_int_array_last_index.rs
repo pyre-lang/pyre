@@ -63,6 +63,7 @@ fn last_cells_sum(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn compiled_plain_int_array_last_index_matches_the_interpreter() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let state = LastCells {
         acc: 0,
         cells: cells_last_distinct(),

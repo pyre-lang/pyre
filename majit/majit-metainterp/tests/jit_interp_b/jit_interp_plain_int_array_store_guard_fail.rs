@@ -97,6 +97,7 @@ fn hot_then_rare(
 
 #[test]
 fn compiled_plain_int_store_survives_a_late_guard_failure() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cells = seed_cells();
     let expected = expected_cells(cells.clone(), N, SWITCH_AT);
     let expected_fp = cells_fingerprint(&expected);

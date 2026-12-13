@@ -137,6 +137,7 @@ fn build_prefixed_dispatch_jitcode(asm: &mut Assembler) -> majit_metainterp::Jit
 /// identity would have to change these numbers first.
 #[test]
 fn the_embedding_structs_keep_their_own_sizes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert_eq!(std::mem::size_of::<Header>(), 16);
     assert_eq!(std::mem::size_of::<Prefixed>(), 16);
     assert_eq!(std::mem::size_of::<PrefixedWithTail>(), 24);
@@ -158,6 +159,7 @@ fn the_embedding_structs_keep_their_own_sizes() {
 /// is what a disagreement between them looks like.
 #[test]
 fn an_inlined_prefix_registers_one_description_of_each_shared_word() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let before = majit_metainterp::struct_layout_registrations();
     let mut asm = Assembler::new();
     let _ = build_prefixed_dispatch_jitcode(&mut asm);
@@ -187,6 +189,7 @@ fn an_inlined_prefix_registers_one_description_of_each_shared_word() {
 /// still runs and still produces answers — just never from compiled code.
 #[test]
 fn every_redirected_arm_lowers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     let _ = build_prefixed_dispatch_jitcode(&mut asm);
 

@@ -108,6 +108,7 @@ fn subject_reason() -> String {
 /// them.
 #[test]
 fn both_blockers_are_reported() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let reason = subject_reason();
     let kinds = refusal_kinds(&reason);
     assert_eq!(
@@ -138,6 +139,7 @@ fn both_blockers_are_reported() {
 /// disagreement is asserted too.
 #[test]
 fn classifying_the_head_requires_splitting_first() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let reason = subject_reason();
     let unsplit = reason.replace(REFUSAL_SEPARATOR, " ");
     assert_eq!(
@@ -166,5 +168,6 @@ fn classifying_the_head_requires_splitting_first() {
 /// an oracle for the refusal and must not be cited as one.
 #[test]
 fn the_degraded_arm_runs_without_panicking() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = dispatch_accum(&program_for(3), 4);
 }

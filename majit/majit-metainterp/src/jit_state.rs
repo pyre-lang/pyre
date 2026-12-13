@@ -1979,6 +1979,7 @@ mod tests {
 
     #[test]
     fn test_deopt_materialization_cache_basic() {
+        let _test_gil = crate::test_gil();
         let mut cache = DeoptMaterializationCache::new();
         assert!(cache.is_empty());
         assert_eq!(cache.materialized_count(), 0);
@@ -2001,6 +2002,7 @@ mod tests {
 
     #[test]
     fn test_materialization_cache_persists_across_guard_not_forced() {
+        let _test_gil = crate::test_gil();
         let mut state = CachingTestState::default();
 
         let virtuals_session1 = vec![
@@ -2040,6 +2042,7 @@ mod tests {
 
     #[test]
     fn test_materialization_cache_extends_for_new_virtuals() {
+        let _test_gil = crate::test_gil();
         let mut state = CachingTestState::default();
 
         let virtuals_first = vec![
@@ -2090,6 +2093,7 @@ mod tests {
 
     #[test]
     fn test_virtual_ref_forcing_uses_session_cache() {
+        let _test_gil = crate::test_gil();
         let mut state = CachingTestState::default();
         let mut cache = DeoptMaterializationCache::new();
 

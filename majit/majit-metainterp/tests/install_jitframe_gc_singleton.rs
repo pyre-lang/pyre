@@ -36,6 +36,7 @@ impl JitState for Idle {
 
 #[test]
 fn install_jitframe_gc_does_not_shadow_process_collector() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     assert!(
         !majit_gc::gc_sync::is_initialized(),
         "this process must start without a collector"

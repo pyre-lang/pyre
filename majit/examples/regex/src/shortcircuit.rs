@@ -721,6 +721,8 @@ mod tests {
     /// keep that address: the callback holds it until the guard drops.
     #[test]
     fn registered_driver_address_is_stable_across_a_move() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RegisteredMutator;
         impl Drop for RegisteredMutator {
@@ -747,6 +749,8 @@ mod tests {
     /// highest float register it saw, so a portal with no float state is 0.
     #[test]
     fn portal_jitcode_register_windows() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = majit_metainterp::Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
         super::__prebuild_jitcode_liveness_mainloop(&mut asm);
@@ -786,6 +790,8 @@ mod tests {
     /// arguments transposed.
     #[test]
     fn shift_carries_the_native_entry_the_blackhole_calls() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut asm = majit_metainterp::Assembler::default();
         let jitcode = super::__majit_inline_jitcode_shift_with_asm(&mut asm);
         assert_ne!(
@@ -1071,6 +1077,8 @@ mod tests {
 
     #[test]
     fn the_short_circuit_matcher_agrees_with_the_interpreter() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for (re, s, want) in vectors() {
             let root = lower(&re);
             assert_eq!(matches_locked(root, s.as_bytes(), 3), want, "input {s:?}");
@@ -1084,6 +1092,8 @@ mod tests {
     /// wrong where the masking body has one.
     #[test]
     fn warm_agrees_with_cold_and_with_the_interpreter_on_a_long_input() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let root = lower(&bench_regex(20));
         let cold = matches_locked(root, &s, u32::MAX);
@@ -1105,6 +1115,8 @@ mod tests {
 
     #[test]
     fn matcher_reuses_the_same_compiled_cell_across_calls() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         COMPILES.store(0, Ordering::Relaxed);
         let root = lower(&bench_regex(20));
@@ -1131,6 +1143,8 @@ mod tests {
     /// character and flips that guard.
     #[test]
     fn header_threshold_selects_the_specialized_character() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let input = nonmatching(4096, 20, 42);
         let mut rows = [(2u32, 0usize, OpCode::Label), (3, 0, OpCode::Label)];
@@ -1192,6 +1206,8 @@ mod tests {
     /// again. The count therefore keeps growing at about `n / 200` per pass.
     #[test]
     fn matcher_bridge_count_across_repeated_passes() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         COMPILES.store(0, Ordering::Relaxed);
         BRIDGES.store(0, Ordering::Relaxed);
@@ -1238,6 +1254,8 @@ mod tests {
 
     #[test]
     fn live_portals_republish_their_own_liveness_registry() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let input = nonmatching(4096, 20, 42);
         let sc_root = lower(&bench_regex(20));
@@ -1291,6 +1309,8 @@ mod tests {
     /// cross the line before the input ends is a boundary effect.
     #[test]
     fn the_branching_portal_bridges_like_the_rpython_original() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for (&(len, rp_bridges), &(_, rp_failures)) in
             RPYTHON_BRIDGES.iter().zip(RPYTHON_GUARD_FAILURES.iter())
         {
@@ -1341,6 +1361,8 @@ mod tests {
     /// which is the surprise — it is that the branching body pays in guards.
     #[test]
     fn the_branching_body_trades_ops_for_guards() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let nodes = count(lower(&bench_regex(20)));
 
@@ -1480,6 +1502,8 @@ mod tests {
     /// must be far below both, or the A/B is not an A/B.
     #[test]
     fn the_peeled_body_matches_the_rpython_original() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for want in [&XCHECK_93, &XCHECK_21] {
             let n = if want.nodes == 93 { 20 } else { 2 };
             let s = nonmatching(4096, n, 42);
@@ -1644,6 +1668,8 @@ mod tests {
     /// percentage.
     #[test]
     fn the_branching_body_deopts_once_per_character() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(4096, 20, 42);
         let sc = measure(lower(&bench_regex(20)), &s);
         let failures = sc.guard_failures.expect("the probe was installed");
@@ -1700,6 +1726,8 @@ mod tests {
     /// is what this runs. A saturating tree would answer the same count twice.
     #[test]
     fn the_bridge_count_is_set_by_trace_eagerness_not_by_a_ceiling() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let short = nonmatching(4096, 20, 42);
         let long = nonmatching(4096 * 8, 20, 42);
         let a = measure(lower(&bench_regex(20)), &short);
@@ -1733,6 +1761,8 @@ mod tests {
     /// from grading repeated loop compilation instead of the compiled scan.
     #[test]
     fn the_branching_body_is_far_slower_per_character() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(1 << 12, 20, 42);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sc_root = lower(&bench_regex(20));
@@ -1796,6 +1826,8 @@ mod tests {
     /// rather than take the median on trust.
     #[test]
     fn the_jit_is_worth_several_times_the_matcher_with_no_jit() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(TIMED_CHARS, 20, 42);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let jit_root = lower(&bench_regex(20));
@@ -1864,6 +1896,8 @@ mod tests {
     #[test]
     #[ignore = "~1 minute: six million-character branching scans"]
     fn the_branching_body_is_timed_at_the_full_length() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let s = nonmatching(TIMED_CHARS, 20, 42);
         let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sc_root = lower(&bench_regex(20));

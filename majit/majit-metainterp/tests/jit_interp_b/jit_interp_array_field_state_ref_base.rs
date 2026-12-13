@@ -186,6 +186,7 @@ fn expected_acc() -> i64 {
 /// against this file's arithmetic instead of against the interpreter.
 #[test]
 fn an_array_field_under_a_state_ref_base_agrees_warm_and_cold() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut cold = Fixture::new();
     let addr = cold.holder_addr();
     let cold_acc = dispatch_walk(&PROGRAM, u32::MAX, addr, TICKS);
@@ -233,6 +234,7 @@ fn an_array_field_under_a_state_ref_base_agrees_warm_and_cold() {
 /// build where the other still could not resolve the base.
 #[test]
 fn the_compiled_trace_lowers_both_element_accesses_to_array_ops() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut fixture = Fixture::new();
     let addr = fixture.holder_addr();
     let before = COMPILES.load(Ordering::Relaxed);
@@ -381,6 +383,8 @@ mod embedded_base {
 
     #[test]
     fn an_array_field_declared_on_an_inlined_base_resolves_from_the_outer_scalar() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut buf: Vec<i64> = (0..SLOTS as i64).map(|i| i + 1).collect();
         let mut holder = Box::new(PrefixStack {
             base: PrefixBase {

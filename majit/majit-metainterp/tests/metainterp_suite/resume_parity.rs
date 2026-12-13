@@ -17,6 +17,7 @@ fn untag(word: i64) -> (i64, i64) {
 
 #[test]
 fn resume_py_public_encoding_uses_tagged_numbering() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let large_const = (1_i64 << 62) + 9;
     let rd = ResumeData {
         vable_array: Vec::new(),
@@ -62,6 +63,7 @@ fn resume_py_public_encoding_uses_tagged_numbering() {
 
 #[test]
 fn resume_py_public_roundtrip_recovers_virtualized_state() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let expected_descr: majit_ir::DescrRef =
         std::sync::Arc::new(majit_ir::descr::SimpleSizeDescr::new(3, 0, 0));
     let rd = ResumeData {
@@ -147,6 +149,7 @@ fn resume_py_public_roundtrip_recovers_virtualized_state() {
 /// (frame slots + virtual fields + pending fields).
 #[test]
 fn resume_py_count_includes_virtual_and_pending_field_failargs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // FailArg(0) in frame slot, FailArg(1) only in virtual field,
     // FailArg(2) only in pending field — count must be 3.
     let rd = ResumeData {
@@ -184,6 +187,7 @@ fn resume_py_count_includes_virtual_and_pending_field_failargs() {
 /// Frame-only FailArgs: count = max(frame FailArg indices) + 1.
 #[test]
 fn resume_py_count_frame_only() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let rd = ResumeData {
         vable_array: Vec::new(),
         vref_array: Vec::new(),
@@ -208,6 +212,7 @@ fn resume_py_count_frame_only() {
 /// indices. Sparse FailArg indices are renumbered: {0,7} → {0,1}, count=2.
 #[test]
 fn resume_py_compact_liveboxes_numbering() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let rd = ResumeData {
         vable_array: Vec::new(),
         vref_array: Vec::new(),
@@ -244,6 +249,7 @@ fn resume_py_compact_liveboxes_numbering() {
 /// Same box appearing in multiple slots gets the same compact number.
 #[test]
 fn resume_py_dedup_same_box_same_number() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let rd = ResumeData {
         vable_array: Vec::new(),
         vref_array: Vec::new(),

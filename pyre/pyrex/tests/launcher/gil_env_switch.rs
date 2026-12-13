@@ -413,3 +413,78 @@ fn pyre_gil_zero_compiles_no_loop() {
         0
     );
 }
+
+#[test]
+fn default_gil_jit_runs_hot_loops_on_python_threads() {
+    let source = r#"
+import threading
+import time
+
+results = [None] * 5
+
+def hot_loop(tid):
+    value = tid
+    for i in range(3000):
+        time.sleep(0)
+        value = (value * 33 + i) & 0x7fffffff
+    results[tid] = value
+
+threads = [threading.Thread(target=hot_loop, args=(tid,)) for tid in range(4)]
+for thread in threads:
+    thread.start()
+hot_loop(4)
+for thread in threads:
+    thread.join()
+
+expected = []
+for tid in range(5):
+    value = tid
+    for i in range(3000):
+        value = (value * 33 + i) & 0x7fffffff
+    expected.append(value)
+
+print(results == expected, results)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout("gil_jit_python_threads.py", source, &[], 120),
+        "True [1998120260, 1521445957, 1044771654, 568097351, 91423048]"
+    );
+}
+
+/// Threads sharing one compiled loop that resumes an inlined generator each
+/// iteration. Every guard failure inside the generator level resumes that
+/// level against the entering thread's own execution context.
+#[test]
+fn default_gil_jit_runs_one_generator_loop_on_python_threads() {
+    let source = r#"
+import threading
+
+def bits(num):
+    while num:
+        b = num & (~num + 1)
+        yield b
+        num ^= b
+
+def gen_work():
+    total = 0
+    for _ in range(200):
+        for i in range(256):
+            for b in bits(i):
+                total += b
+    return total
+
+results = []
+threads = [threading.Thread(target=lambda: results.append(gen_work())) for _ in range(2)]
+for thread in threads:
+    thread.start()
+results.append(gen_work())
+for thread in threads:
+    thread.join()
+
+print(results == [32640 * 200] * 3, results)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout("gil_jit_generator_threads.py", source, &[], 120),
+        "True [6528000, 6528000, 6528000]"
+    );
+}

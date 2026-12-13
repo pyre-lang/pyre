@@ -241,6 +241,8 @@ mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: wrapping i64 arithmetic")]
     fn probe_gates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // 20M rows in the binary; the gate proves the same three properties at
         // any row count past the trace threshold of 8.
         exclusive(|| crate::probe::run_gates(300_000));
@@ -249,18 +251,24 @@ mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: wrapping i64 arithmetic")]
     fn policy_gates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         exclusive(crate::policy::run_gates);
     }
 
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: wrapping i64 arithmetic")]
     fn column_gates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         exclusive(crate::column::run_gates);
     }
 
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: wrapping i64 arithmetic")]
     fn colscalar_gates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         exclusive(crate::colscalar::run_gates);
     }
 
@@ -270,6 +278,8 @@ mod tests {
         ignore = "release only: bit-exact float and wrapping i64 arithmetic"
     )]
     fn float_gates() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         exclusive(crate::float::run_gates);
     }
 }

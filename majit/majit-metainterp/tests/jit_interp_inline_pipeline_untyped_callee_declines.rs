@@ -117,6 +117,7 @@ fn reachable(root: &Arc<majit_metainterp::JitCode>) -> Vec<Arc<majit_metainterp:
 /// the arm that made the call, and the install completes.
 #[test]
 fn an_untyped_pipeline_callee_degrades_its_arm_and_installs() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut asm = Assembler::new();
     asm.set_canonical_liveness_triple(vec![0], vec![], vec![]);
     __prebuild_jitcode_liveness_counting_interp(&mut asm);
@@ -149,6 +150,7 @@ fn an_untyped_pipeline_callee_degrades_its_arm_and_installs() {
 /// path runs, which is the same lifecycle any other rejected arm gets.
 #[test]
 fn a_degraded_arm_leaves_the_concrete_path_running() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let program = [OP_UNTYPED, OP_UNTYPED, OP_NOP];
     assert_eq!(counting_interp(&program, 0), 3);
 }

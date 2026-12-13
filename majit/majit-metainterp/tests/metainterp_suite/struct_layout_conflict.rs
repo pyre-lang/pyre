@@ -44,6 +44,7 @@ fn conflicts_for(type_id: u64) -> Vec<majit_metainterp::StructLayoutConflict> {
 /// below really did meet the first one.
 #[test]
 fn a_site_re_registering_what_it_already_declared_is_not_a_conflict() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let before = majit_metainterp::struct_layout_comparisons();
     let mut builder = JitCodeBuilder::new();
     let layout = &[
@@ -75,6 +76,7 @@ fn a_site_re_registering_what_it_already_declared_is_not_a_conflict() {
 /// does not depending on which site the assembler saw first.
 #[test]
 fn one_word_declared_a_pointer_and_a_scalar_is_a_conflict() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(
         16,
@@ -115,6 +117,7 @@ fn one_word_declared_a_pointer_and_a_scalar_is_a_conflict() {
 /// only place that says so.
 #[test]
 fn a_sibling_at_an_occupied_offset_is_reported_as_dropped() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     builder.register_struct_layout(
         24,
@@ -154,6 +157,7 @@ fn a_sibling_at_an_occupied_offset_is_reported_as_dropped() {
 /// comparison has happened anywhere in the process.
 #[test]
 fn the_gate_reports_a_conflict_rather_than_passing_on_it() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let mut builder = JitCodeBuilder::new();
     const TID: u64 = 0x4741_5445_4441;
     builder.register_struct_layout(

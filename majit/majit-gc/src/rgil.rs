@@ -31,6 +31,7 @@
 //! bytecode, `GILReleaseAction` (gil.py) yields it from the periodic
 //! action; [`yield_thread`] is that yield.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
@@ -42,6 +43,40 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::gc_sync;
+
+/// A process-global value whose lock is the GIL.
+///
+/// RPython globals such as `WarmRunnerDesc`, `MetaInterpStaticData`, the
+/// codewriter/assembler and the CPU are plain globals because translated code
+/// reaches them while holding the GIL. Keep their Rust interior-mutability
+/// types inside this cell so their own reentrancy checks remain effective.
+pub struct GilCell<T>(UnsafeCell<T>);
+
+// SAFETY: every access is serialized by the GIL, or happens before GIL
+// initialization or while the collector has quiesced all mutators.
+unsafe impl<T> Sync for GilCell<T> {}
+
+impl<T> GilCell<T> {
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    #[inline]
+    pub fn get(&self) -> *mut T {
+        debug_assert!(
+            !gil_is_initialized() || am_i_holding_the_gil() || gc_sync::mutators_quiesced(),
+            "process-global JIT state is guarded by the GIL",
+        );
+        self.0.get()
+    }
+
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        // SAFETY: `get` checks the GIL ownership contract, and the wrapped
+        // interior-mutability type controls reentrant access.
+        f(unsafe { &*self.get() })
+    }
+}
 
 /// thread_gil.c:86 `Signed rpy_fastgil`. 0 when the GIL is unlocked, otherwise
 /// the ident of the thread holding it (point (3)).

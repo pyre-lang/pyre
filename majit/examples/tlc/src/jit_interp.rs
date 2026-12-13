@@ -428,6 +428,8 @@ mod tests {
 
     #[test]
     fn jit_fibo_7() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = fibo_bytecode(&mut pool);
         assert_eq!(run_jit(&bc, 7, &pool), 13);
@@ -435,6 +437,8 @@ mod tests {
 
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = countdown_bytecode(&mut pool);
         let (got, compiles, ops_after, shape) = compile_probe(&bc, 100, &pool);
@@ -515,6 +519,8 @@ mod tests {
 
     #[test]
     fn jit_fibo_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = fibo_bytecode(&mut pool);
         for n in [1, 2, 3, 5, 7, 10, 15] {
@@ -542,6 +548,8 @@ mod tests {
 
     #[test]
     fn jit_countdown() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = countdown_bytecode(&mut pool);
         assert_eq!(run_jit(&bc, 100, &pool), 0);
@@ -549,6 +557,8 @@ mod tests {
 
     #[test]
     fn jit_operand_less_degraded_arm_runs_every_pass() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [100i64, 101] {
             let mut pool = ConstantPool::new();
             let bc = interp::compile(
@@ -592,6 +602,8 @@ mod tests {
     /// even/odd body count is exactly the shape an off-by-one hides in.
     #[test]
     fn jit_trip_count_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = interp::compile(
             "
@@ -649,6 +661,8 @@ mod tests {
 
     #[test]
     fn jit_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let mut pool = ConstantPool::new();
         let bc = interp::compile(
             "

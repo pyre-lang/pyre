@@ -104,6 +104,8 @@ mod tests {
 
     #[test]
     fn scalar_only_residual_closes_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [50_i64, 500] {
             let (got, ticks, compiles) = scalar_probe(n);
             assert!(
@@ -126,6 +128,8 @@ mod tests {
     /// virtualizable and no callee JitCode reads identity slots.
     #[test]
     fn scalar_state_callee_jitcodes_do_not_read_identity_slots() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         use majit_metainterp::Assembler;
         let mut asm = Assembler::new();
         asm.set_canonical_liveness_triple(vec![0], vec![0], vec![]);
@@ -271,6 +275,8 @@ mod walk_tests {
 
     #[test]
     fn ref_and_float_store_survives_guard_resume() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [20_i64, 50] {
             let census = Census::begin();
             let jit = walk_mainloop(&advance_program(), n, 3);

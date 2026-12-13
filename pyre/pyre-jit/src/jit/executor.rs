@@ -587,6 +587,7 @@ mod tests {
     /// `int_py_mod` are called for.
     #[test]
     fn the_floor_helpers_round_toward_negative_infinity() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for (x, y, div, rem) in [
             (7_i64, 3_i64, 2_i64, 1_i64),
             (-7, 3, -3, 2),
@@ -606,6 +607,7 @@ mod tests {
     /// does not.
     #[test]
     fn the_floor_helpers_hold_at_the_limits() {
+        let _test_gil = crate::TestGilGuard::acquire();
         // The same floor, computed with room to spare so the reference cannot
         // share a wrap with what it is checking.
         fn floor_div_wide(x: i128, y: i128) -> i128 {

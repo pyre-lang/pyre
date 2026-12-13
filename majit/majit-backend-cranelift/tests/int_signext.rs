@@ -18,12 +18,7 @@ fn make_descr(_index: u32) -> DescrRef {
     majit_backend::make_resume_guard_descr_typed(Vec::new())
 }
 
-fn compiled_signext(
-    backend: &mut CraneliftBackend,
-    token_id: u64,
-    numbytes: i64,
-    value: i64,
-) -> i64 {
+fn compiled_signext(backend: &CraneliftBackend, token_id: u64, numbytes: i64, value: i64) -> i64 {
     let mut rec = Trace::new();
     let i0 = rec.record_input_arg(Type::Int);
     let result = rec.record_op(OpCode::IntSignext, &[i0, OpRef::const_int(numbytes)]);
@@ -39,7 +34,8 @@ fn compiled_signext(
 
 #[test]
 fn int_signext_matches_support() {
-    let mut backend = CraneliftBackend::new();
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let backend = CraneliftBackend::new();
     let values = [
         0x80,
         0x7f,
@@ -53,7 +49,7 @@ fn int_signext_matches_support() {
     let mut token_id = 1u64;
     for numbytes in [1i64, 2, 4] {
         for value in values {
-            let got = compiled_signext(&mut backend, token_id, numbytes, value);
+            let got = compiled_signext(&backend, token_id, numbytes, value);
             token_id += 1;
             assert_eq!(
                 got,

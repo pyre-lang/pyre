@@ -163,6 +163,7 @@ fn run(threshold: u32) -> Run {
 
 #[test]
 fn the_compiled_tier_decodes_what_rust_decodes() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let untraced = run(u32::MAX);
     assert_eq!(
         untraced.loops_compiled, 0,
@@ -194,6 +195,7 @@ fn the_compiled_tier_decodes_what_rust_decodes() {
 /// with the untraced tier for the wrong reason.
 #[test]
 fn every_decoder_arm_lowers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = run(3);
     let mut arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()
@@ -333,6 +335,8 @@ mod uint_as_float {
 
     #[test]
     fn u64_from_le_bytes_as_f64_uses_the_unsigned_lowering() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let untraced = run(u32::MAX);
         assert_eq!(
             untraced.loops_compiled, 0,
@@ -359,6 +363,8 @@ mod uint_as_float {
 
     #[test]
     fn the_uint_as_float_decoder_arm_lowers() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let _ = run(3);
         let mut arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
             .into_iter()
@@ -484,6 +490,8 @@ mod namespaced_decoder {
 
     #[test]
     fn a_namespaced_u16_decoder_is_not_the_primitive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let untraced = run(u32::MAX);
         assert_eq!(
             untraced.loops_compiled, 0,

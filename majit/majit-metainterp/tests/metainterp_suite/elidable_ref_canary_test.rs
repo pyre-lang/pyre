@@ -56,6 +56,7 @@ fn gk(raw: i64) -> majit_ir::GreenKey {
 
 #[test]
 fn elidable_ref_canary_macro_advertises_ref_policy_byte_21() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // `call_policy_byte.rs`'s `REF_ELIDABLE = 21`.  Must NOT collapse to
     // `UNSUPPORTED` (0): the `*mut u8` return is classified as a Ref
     // helper (`HelperCallKind::Ref`), and plain `#[elidable]` is the
@@ -77,6 +78,7 @@ fn elidable_ref_canary_macro_advertises_ref_policy_byte_21() {
 
 #[test]
 fn elidable_ref_canary_traces_to_call_pure_r_when_args_not_all_const() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // pyjitpl.py:3570-3579 — one inputarg (Ref) + the funcbox → the
     // user-arg is non-const → all_const=false → CALL_R cut, re-emit as
     // CALL_PURE_R (resoperation.py call_pure_for_type(Ref)).
@@ -158,6 +160,7 @@ fn elidable_ref_canary_traces_to_call_pure_r_when_args_not_all_const() {
 
 #[test]
 fn elidable_ref_canary_all_const_args_fold_to_const_ptr_not_const_int() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // pyjitpl.py:3566-3569 — every arg Const → CALL cut → ConstPtr
     // returned (record_result_of_call_pure: `Value::Ref(r) =>
     // OpRef::const_ptr(r)`).  Critically the folded constant must be a

@@ -262,6 +262,7 @@ fn rust_div_sum(a: i64, mut b: i64, n: i64) -> i64 {
 
 #[test]
 fn nonnegative_power_of_two_mod_and_div_leave_no_call() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     MOD_POW.compiles.store(0, Ordering::Relaxed);
     DIV_POW.compiles.store(0, Ordering::Relaxed);
@@ -291,6 +292,7 @@ fn nonnegative_power_of_two_mod_and_div_leave_no_call() {
 
 #[test]
 fn variable_divisor_keeps_py_call_and_truncates_toward_zero() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     MOD_VAR.compiles.store(0, Ordering::Relaxed);
     DIV_VAR.compiles.store(0, Ordering::Relaxed);
@@ -337,6 +339,7 @@ fn variable_divisor_keeps_py_call_and_truncates_toward_zero() {
 
 #[test]
 fn zero_divisor_still_panics() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     // Rust `%` / `/` panic on a zero divisor. The inlined body reaches the
     // same panic inside `ll_int_py_mod` / `ll_int_py_div` (`wrapping_rem` /
     // `wrapping_div`), which is what `blackhole::_ll_2_int_mod` /

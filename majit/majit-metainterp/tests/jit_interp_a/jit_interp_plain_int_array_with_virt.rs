@@ -54,6 +54,7 @@ fn mixed_over_reserve_count(program: &Bytecode, threshold: u32, n: i64) -> i64 {
 
 #[test]
 fn plain_int_over_sixteen_beside_virt_array_compiles() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let state = MixedOverReserve {
         acc: 0,
         cells: vec![1i64; CELL_LEN],

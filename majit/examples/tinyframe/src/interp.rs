@@ -399,6 +399,8 @@ mod tests {
 
     #[test]
     fn test_compile_simple() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         main:
@@ -417,6 +419,8 @@ mod tests {
 
     #[test]
     fn test_return() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         main:
@@ -432,6 +436,8 @@ mod tests {
 
     #[test]
     fn test_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         main:
@@ -450,6 +456,8 @@ mod tests {
 
     #[test]
     fn test_function() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         func:
@@ -469,6 +477,8 @@ mod tests {
 
     #[test]
     fn test_function_combination() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         inner:
@@ -494,6 +504,8 @@ mod tests {
 
     #[test]
     fn test_introspect() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let code = compile(
             "
         main:
@@ -509,6 +521,8 @@ mod tests {
 
     #[test]
     fn test_loop_sum() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         // Sum from 1 to N: LOAD 0 => r1 (acc), LOAD 1 => r2 (step)
         // loop: ADD r2 r1 => r1, JUMP_IF_ABOVE r0 r1 @loop, RETURN r1
         let code = compile(

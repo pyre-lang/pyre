@@ -105,6 +105,8 @@ mod tests {
 
     #[test]
     fn test_vectors() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for (re, s, want) in vectors() {
             assert_eq!(run(&re, s), want, "input {s:?}");
         }
@@ -115,6 +117,8 @@ mod tests {
     /// the discriminating negative.
     #[test]
     fn test_alternation_across_a_shared_prefix() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let re = || {
             seq(
                 alt(
@@ -131,6 +135,8 @@ mod tests {
     /// The graph is reusable: `matches` clears the marks it left behind.
     #[test]
     fn test_reset_between_matches() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let root = lower(&bench_regex(2));
         for _ in 0..3 {
             assert!(matches(root, b"abba"));
@@ -142,6 +148,8 @@ mod tests {
     /// `n + 1` apart and therefore matches; `nonmatching` is what removes them.
     #[test]
     fn test_nonmatching_really_does_not_match() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let root = lower(&bench_regex(20));
         for seed in [1u64, 42, 9999] {
             assert!(!matches(root, &nonmatching(4096, 20, seed)));
@@ -150,6 +158,8 @@ mod tests {
 
     #[test]
     fn test_random_input_would_match_without_the_fixup() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let root = lower(&bench_regex(20));
         let mut s = nonmatching(4096, 20, 42);
         // Reinstate one cleared pair: 'a' at i and i + 21 is the whole regex.
@@ -163,6 +173,8 @@ mod tests {
     /// enough that a length-25 string reaches the second `a`.
     #[test]
     fn test_balanced_and_left_associated_agree() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [2usize, 20] {
             let balanced = lower(&bench_regex(n));
             let left_assoc = lower(&bench_regex_left(n));

@@ -187,6 +187,7 @@ fn recorded_arms() -> Vec<String> {
 /// read-modify-write; the assertion below is its post-fix half.
 #[test]
 fn every_compound_assign_spelling_lowers() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install();
     let mut arms = recorded_arms();
     arms.sort();
@@ -204,6 +205,7 @@ fn every_compound_assign_spelling_lowers() {
 /// `opcode_for_assign_binop_f`, while float addition assignment must lower.
 #[test]
 fn the_recorder_is_live_in_this_binary() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let _ = install_float();
     let arms: Vec<String> = majit_metainterp::degraded_dispatch_arms()
         .into_iter()

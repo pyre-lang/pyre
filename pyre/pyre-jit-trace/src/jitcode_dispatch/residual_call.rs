@@ -5272,12 +5272,10 @@ fn is_jitdriver_portal_residual(addr: i64) -> bool {
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return false;
     };
-    driver
-        .meta_interp()
-        .staticdata
-        .jitdrivers_sd
-        .iter()
-        .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
+    driver.meta_interp().staticdata.with_jitdrivers_sd(|jds| {
+        jds.iter()
+            .any(|jd| jd.portal_runner_adr != 0 && jd.portal_runner_adr == addr)
+    })
 }
 
 fn transparent_helper_recordable_leaf(path: &str) -> bool {
@@ -8317,6 +8315,7 @@ fn executing_py_pc(payload: &crate::pyjitcode::PyJitCodePayload, jit_pc: usize) 
 
 #[test]
 fn executing_coordinate_preserves_a_reopened_opcode_region() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let mut code = crate::PyJitCode::skeleton(std::ptr::null());
     code.metadata.py_floor_by_jit_pc = vec![(0, 1), (4, 9)];
     code.metadata.py_exact_by_jit_pc = vec![(0, 1), (4, 9), (8, 1)];
@@ -14445,6 +14444,7 @@ mod tests {
     /// invent one.
     #[test]
     fn codeless_continuation_declines_a_no_concrete_instance() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let instance = OpRef::input_arg_ref(0);
         tc.set_opref_concrete(instance, Value::Ref(GcRef::NO_CONCRETE));
@@ -14460,6 +14460,7 @@ mod tests {
     /// with that register left unset.
     #[test]
     fn codeless_continuation_accepts_an_empty_init_result_reg() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::module::thread::ensure_runtime_thread();
         let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
         let instance = OpRef::input_arg_ref(0);
@@ -14490,6 +14491,7 @@ mod tests {
     /// `ResumeDataDirectReader.write_a_ref` writes only the live numbering.
     #[test]
     fn fill_abort_miframe_does_not_copy_a_stale_concrete_without_a_box() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::module::thread::ensure_runtime_thread();
         let mut builder = majit_metainterp::JitCodeBuilder::new();
         builder.load_const_r_value(0, 0);
@@ -14584,6 +14586,7 @@ mod tests {
     /// exercises the remaining walk that function calls after the live pass.
     #[test]
     fn fill_remaining_miframe_copies_a_box_outside_the_live_set() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::module::thread::ensure_runtime_thread();
         let mut builder = majit_metainterp::JitCodeBuilder::new();
         builder.load_const_r_value(0, 0);
@@ -14663,6 +14666,7 @@ mod tests {
     /// `newlist_from_array` is not re-run with the list as its array operand.
     #[test]
     fn abort_latch_resume_pc_advances_only_after_dest_write() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let state = WalkFrameState::default();
         assert_eq!(state.borrow().residual_call_next_pc, None);
         assert!(!state.borrow().residual_dest_written);
@@ -14814,6 +14818,7 @@ mod tests {
     /// tracing MIFrame unminted.
     #[test]
     fn publish_latched_abort_keeps_raw_bank_words() {
+        let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::module::thread::ensure_runtime_thread();
         reset_single_frame_blackhole();
         let mut builder = majit_metainterp::JitCodeBuilder::new();

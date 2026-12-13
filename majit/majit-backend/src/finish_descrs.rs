@@ -41,6 +41,20 @@ pub fn make_and_attach_done_descrs<T: DescrContainer + ?Sized>(targets: &mut [&m
     }
 }
 
+/// `compile.py` `make_and_attach_done_descrs` for a shared CPU (`&dyn Backend`).
+pub fn attach_done_descrs_to_backend(cpu: &dyn Backend) {
+    let void: DescrRef = Arc::new(DoneWithThisFrameDescrVoid::new());
+    let int: DescrRef = Arc::new(DoneWithThisFrameDescrInt::new());
+    let ref_: DescrRef = Arc::new(DoneWithThisFrameDescrRef::new());
+    let float: DescrRef = Arc::new(DoneWithThisFrameDescrFloat::new());
+    let exc_ref: DescrRef = Arc::new(ExitFrameWithExceptionDescrRef::new());
+    cpu.set_done_with_this_frame_descr_void(void);
+    cpu.set_done_with_this_frame_descr_int(int);
+    cpu.set_done_with_this_frame_descr_ref(ref_);
+    cpu.set_done_with_this_frame_descr_float(float);
+    cpu.set_exit_frame_with_exception_descr_ref(exc_ref);
+}
+
 /// Trait hooked by `make_and_attach_done_descrs`.
 ///
 /// `compile.py` `setattr(target, name, descr)` — in RPython each
@@ -48,7 +62,7 @@ pub fn make_and_attach_done_descrs<T: DescrContainer + ?Sized>(targets: &mut [&m
 /// five setters make the contract explicit.  `MetaInterpStaticData`
 /// and `dyn Backend` both implement this trait. Calls with
 /// heterogeneous targets use an explicit `&mut [&mut dyn DescrContainer]`.
-/// Homogeneous CPU targets can use `&mut [&mut dyn Backend]` directly.
+/// A shared CPU uses [`attach_done_descrs_to_backend`].
 pub trait DescrContainer {
     fn set_done_with_this_frame_descr_void(&mut self, descr: DescrRef);
     fn set_done_with_this_frame_descr_int(&mut self, descr: DescrRef);
@@ -65,19 +79,19 @@ pub trait DescrContainer {
 /// maintained on the `MetaInterpStaticData` side.
 impl DescrContainer for dyn Backend + '_ {
     fn set_done_with_this_frame_descr_void(&mut self, descr: DescrRef) {
-        Backend::set_done_with_this_frame_descr_void(self, descr);
+        Backend::set_done_with_this_frame_descr_void(&*self, descr);
     }
     fn set_done_with_this_frame_descr_int(&mut self, descr: DescrRef) {
-        Backend::set_done_with_this_frame_descr_int(self, descr);
+        Backend::set_done_with_this_frame_descr_int(&*self, descr);
     }
     fn set_done_with_this_frame_descr_ref(&mut self, descr: DescrRef) {
-        Backend::set_done_with_this_frame_descr_ref(self, descr);
+        Backend::set_done_with_this_frame_descr_ref(&*self, descr);
     }
     fn set_done_with_this_frame_descr_float(&mut self, descr: DescrRef) {
-        Backend::set_done_with_this_frame_descr_float(self, descr);
+        Backend::set_done_with_this_frame_descr_float(&*self, descr);
     }
     fn set_exit_frame_with_exception_descr_ref(&mut self, descr: DescrRef) {
-        Backend::set_exit_frame_with_exception_descr_ref(self, descr);
+        Backend::set_exit_frame_with_exception_descr_ref(&*self, descr);
     }
 }
 

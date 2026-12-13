@@ -209,6 +209,8 @@ mod tests {
 
     #[test]
     fn jit_countdown() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = countdown_bytecode();
         let cases = [("5", 5), ("30", 30)];
         for (name, n) in cases {
@@ -218,6 +220,8 @@ mod tests {
 
     #[test]
     fn jit_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let bc = countdown_bytecode();
         for n in [1, 2, 5, 10, 20, 30, 40] {
             let expected = interp::run(&bc, interp::WObject::Int(n));
@@ -253,6 +257,8 @@ mod tests {
     /// the result, not only in a separate test against a separately compiled loop.
     #[test]
     fn jit_tier_is_alive() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         const N: i64 = 1001;
         let (got, counts) = compile_probe(&count_to_bytecode(N), 0);
         let (compiles, ops_after) = (counts.loops_compiled, counts.last_ops_after);
@@ -368,6 +374,8 @@ mod tests {
     /// even/odd body count is exactly the shape an off-by-one hides in.
     #[test]
     fn jit_trip_count_gate() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         for n in [1001i64, 1002] {
             let bc = count_to_bytecode(n);
             let got = run_jit(&bc, 0);
@@ -397,6 +405,8 @@ mod tests {
 
     #[test]
     fn jit_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let prog = vec![RETURN];
         assert_eq!(run_jit(&prog, 42), 42);
     }

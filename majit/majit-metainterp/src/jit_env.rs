@@ -88,6 +88,7 @@ mod tests {
     /// writes the process environment.
     #[test]
     fn one_environment_is_visible_to_a_gc_knob_and_a_jit_knob() {
+        let _test_gil = crate::test_gil();
         const JIT_NAME: &str = "MAJIT_TEST_ONE_ENV_JIT_READER";
         const GC_NAME: &str = "MAJIT_TEST_ONE_ENV_GC_READER";
         majit_ir::environ::install(Vec::new());

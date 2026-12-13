@@ -391,6 +391,7 @@ mod tests {
 
     #[test]
     fn workspace_deps_include_translate() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let toml = read_to_string(&repo_root().join("Cargo.toml"));
         let deps = workspace_member_paths(&toml);
         assert_eq!(
@@ -405,6 +406,7 @@ mod tests {
 
     #[test]
     fn discover_tracks_translate_closure_and_live_bindings() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let inputs = discover(&repo_root(), &crate_root());
         for tree in [
             "majit/majit-charon-reader/src",
@@ -442,6 +444,7 @@ mod tests {
 
     #[test]
     fn discover_excludes_every_llbc_crate_source_tree() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let members = workspace_member_paths(&read_to_string(&repo_root().join("Cargo.toml")));
         let trees: BTreeSet<_> = discover(&repo_root(), &crate_root())
             .src_trees
@@ -461,6 +464,7 @@ mod tests {
 
     #[test]
     fn discover_does_not_walk_unrelated_workspace_crates() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let trees: BTreeSet<_> = discover(&repo_root(), &crate_root())
             .src_trees
             .into_iter()
@@ -489,12 +493,14 @@ mod tests {
 
     #[test]
     fn path_attrs_resolve_quoted_paths() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let src = "#[path = \"../src/call_spec.rs\"]\nmod call_spec;\n";
         assert_eq!(path_attrs(src), vec!["../src/call_spec.rs".to_string()]);
     }
 
     #[test]
     fn interpreter_calls_ignore_type_paths() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let src = r#"
             let x = pyre_interpreter::jit_trace_fnaddrs();
             let p = "pyre_interpreter::error::PyError";
@@ -507,6 +513,7 @@ mod tests {
 
     #[test]
     fn file_defines_fn_matches_exact_name() {
+        let _test_gil = crate::TestGilGuard::acquire();
         assert!(file_defines_fn(
             "pub fn jit_trace_fnaddrs() -> i32 { 0 }",
             "jit_trace_fnaddrs"
@@ -519,6 +526,7 @@ mod tests {
 
     #[test]
     fn repo_relative_normalizes_the_prepass_dotdot_spellings() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let root = repo_root();
         let source = crate_root().join("../pyre-object/src");
         assert_eq!(repo_relative(&root, &source), "pyre/pyre-object/src");
@@ -530,6 +538,7 @@ mod tests {
 
     #[test]
     fn discover_paths_use_forward_slashes() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let inputs = discover(&repo_root(), &crate_root());
         for path in inputs
             .src_trees
@@ -546,6 +555,7 @@ mod tests {
 
     #[test]
     fn prepass_does_not_walk_the_whole_workspace() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for rel in ["build/prepass.rs", "build/cache_restore.rs"] {
             let src = read_to_string(&crate_root().join(rel));
             assert!(

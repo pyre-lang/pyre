@@ -446,6 +446,8 @@ mod tests {
     /// single-pass close).
     #[test]
     fn jit_output_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = sum_program();
         for n in [1_i64, 2, 3, 5, 10, 20, 50, 100, 200] {
             let expected = interp(&program, n);
@@ -457,6 +459,8 @@ mod tests {
 
     #[test]
     fn jit_residual_not_double_executed() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = touch_loop_program();
         let n: i64 = 50;
 
@@ -532,6 +536,8 @@ mod tests {
     /// Smoke test: a program with no back-edge never enters the JIT.
     #[test]
     fn jit_no_loop() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = vec![PUSH, 42, RETURN];
         assert_eq!(run_jit(&program, 0), 42);
     }
@@ -545,6 +551,8 @@ mod tests {
     /// like a right one to the tier assertions.
     #[test]
     fn nested_jit_output_matches_interp() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = nested_loop_program(3);
         for n in [1_i64, 2, 3, 5, 10, 20] {
             let expected = interp(&program, n);
@@ -564,6 +572,8 @@ mod tests {
     #[test]
     #[ignore = "end-state gate: the outer loop does not trace once the inner loop is compiled"]
     fn nested_loops_compile_two_keys_in_one_run() {
+        let _gil =
+            (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
         let program = nested_loop_program(3);
         let (got, _touches, counts) = compile_probe(&program, 8);
         let compiles = counts.loops_compiled;

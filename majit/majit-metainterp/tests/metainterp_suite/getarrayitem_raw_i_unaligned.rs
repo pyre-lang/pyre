@@ -34,6 +34,7 @@ fn raw_i32_array_descr() -> BhDescr {
 
 #[test]
 fn do_getarrayitem_raw_i_reads_misaligned_i32() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let cpu = TestBackend::new();
     let mut buf = vec![0u8; 16];
     let base = buf.as_mut_ptr() as usize;

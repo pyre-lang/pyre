@@ -601,6 +601,7 @@ mod tests {
 
     #[test]
     fn jitcode_calldescr_matches_its_published_portal_runner() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let control = CallControl::default();
         let (fnaddr, calldescr) = control.get_jitcode_calldescr(std::ptr::null());
 

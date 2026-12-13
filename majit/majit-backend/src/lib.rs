@@ -158,7 +158,7 @@ pub mod synthetic_cpu;
 pub use finish_descrs::{
     DescrContainer, DoneWithThisFrameDescrFloat, DoneWithThisFrameDescrInt,
     DoneWithThisFrameDescrMulti, DoneWithThisFrameDescrRef, DoneWithThisFrameDescrVoid,
-    ExitFrameWithExceptionDescrRef, PropagateExceptionDescr,
+    ExitFrameWithExceptionDescrRef, PropagateExceptionDescr, attach_done_descrs_to_backend,
     get_or_attach_done_with_this_frame_descr_multi, make_and_attach_done_descrs,
     propagate_exception_handle_fail,
 };
@@ -2848,7 +2848,7 @@ pub trait Backend: Send {
     /// fields (`compiled`, `inputarg_types`, `compiled_loop_token`) are
     /// interior-mutable so they can be written through the shared reference.
     fn compile_loop(
-        &mut self,
+        &self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         token: &JitCellToken,
@@ -2856,11 +2856,11 @@ pub trait Backend: Send {
 
     /// Force the next `compile_loop` / `compile_bridge` call to stamp
     /// this trace id on exits.
-    fn set_next_trace_id(&mut self, _trace_id: u64) {}
+    fn set_next_trace_id(&self, _trace_id: u64) {}
 
     /// Force the next `compile_loop` / `compile_bridge` call to attach
     /// this header PC to synthesised exit recovery layouts.
-    fn set_next_header_pc(&mut self, _header_pc: u64) {}
+    fn set_next_header_pc(&self, _header_pc: u64) {}
 
     /// The compiling driver's override for the `jitcode.py enumerate_vars`
     /// frame box count, when a backend decodes the guards' `rd_numb` itself to
@@ -2872,7 +2872,7 @@ pub trait Backend: Send {
     /// mistyped count rather than failing. `None` (the default) leaves the
     /// backend on the global callback
     /// (`majit_ir::resumedata::set_frame_value_count_fn`).
-    fn set_next_frame_value_count_fn(&mut self, _fvc: Option<fn(i32, i32) -> usize>) {}
+    fn set_next_frame_value_count_fn(&self, _fvc: Option<fn(i32, i32) -> usize>) {}
 
     /// `compile.py` `make_and_attach_done_descrs([self, cpu])` —
     /// per-result-type `DoneWithThisFrame*` singleton shared with
@@ -2881,35 +2881,35 @@ pub trait Backend: Send {
     /// FINISH fast path (dynasm `is_done_with_this_frame_descr`,
     /// cranelift CA dispatch) override to store the `Arc` and publish
     /// `Arc::as_ptr` to the comparison sites.
-    fn set_done_with_this_frame_descr_void(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_done_with_this_frame_descr_void(&self, _descr: Arc<dyn Descr>) {}
 
     /// `compile.py` `done_with_this_frame_descr_int` — INT-typed
     /// variant.  See `set_done_with_this_frame_descr_void` for the
     /// attachment contract.
-    fn set_done_with_this_frame_descr_int(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_done_with_this_frame_descr_int(&self, _descr: Arc<dyn Descr>) {}
 
     /// `compile.py` `done_with_this_frame_descr_ref` — REF-typed
     /// variant.  See `set_done_with_this_frame_descr_void` for the
     /// attachment contract.
-    fn set_done_with_this_frame_descr_ref(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_done_with_this_frame_descr_ref(&self, _descr: Arc<dyn Descr>) {}
 
     /// `compile.py` `done_with_this_frame_descr_float` —
     /// FLOAT-typed variant.  See `set_done_with_this_frame_descr_void`
     /// for the attachment contract.
-    fn set_done_with_this_frame_descr_float(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_done_with_this_frame_descr_float(&self, _descr: Arc<dyn Descr>) {}
 
     /// `compile.py` `exit_frame_with_exception_descr_ref` —
     /// FINISH descr used by `compile_exit_frame_with_exception`
     /// (`pyjitpl.py`).  See `set_done_with_this_frame_descr_void`
     /// for the attachment contract.
-    fn set_exit_frame_with_exception_descr_ref(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_exit_frame_with_exception_descr_ref(&self, _descr: Arc<dyn Descr>) {}
 
     /// `pyjitpl.py` `self.cpu.propagate_exception_descr = exc_descr`
     /// — shared `PropagateExceptionDescr` instance used by
     /// `compile_tmp_callback`'s `GUARD_NO_EXCEPTION` and by the
     /// backend's propagate-exception slow path
     /// (`x86/assembler.py:870`, `aarch64/assembler.py:566-572`).
-    fn set_propagate_exception_descr(&mut self, _descr: Arc<dyn Descr>) {}
+    fn set_propagate_exception_descr(&self, _descr: Arc<dyn Descr>) {}
 
     /// `compile.py do_compile_bridge(metainterp_sd, faildescr, inputargs,
     /// operations, original_loop_token, log, memo)` — RPython's upstream
@@ -2920,7 +2920,7 @@ pub trait Backend: Send {
     /// `lib.rs:969`) and passes it as `original_token`, so the source descr
     /// is always reachable from `original_token.compiled.fail_descrs`.
     fn compile_bridge(
-        &mut self,
+        &self,
         fail_descr: &dyn FailDescr,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
@@ -2947,7 +2947,7 @@ pub trait Backend: Send {
     /// `compile_loop` succeeds.  Default no-op for backends whose
     /// descr-resolution paths do not cross tokens (cranelift resolves
     /// via `CompiledLoop::fail_descrs` directly).
-    fn track_compiled_token(&mut self, _token: Arc<JitCellToken>) {}
+    fn track_compiled_token(&self, _token: Arc<JitCellToken>) {}
 
     /// Mark the most recently compiled bridge on the given guard as a
     /// loop-closing bridge: on Finish, its outputs should re-enter the
@@ -2971,11 +2971,7 @@ pub trait Backend: Send {
     /// (dynasm) or that never expose VStr/VUni recovery_layouts need
     /// not participate. Cranelift overrides this to cache the
     /// collection for `collect_guards` consumption.
-    fn set_callinfocollection(
-        &mut self,
-        _cic: Option<std::sync::Arc<majit_ir::CallInfoCollection>>,
-    ) {
-    }
+    fn set_callinfocollection(&self, _cic: Option<std::sync::Arc<majit_ir::CallInfoCollection>>) {}
 
     /// Whether a bridge is attached to this guard. `assembler.py
     /// patch_jump_for_descr` leaves `faildescr.adr_jump_offset = 0` ("patched")
@@ -3359,7 +3355,7 @@ pub trait Backend: Send {
     }
 
     /// Free resources associated with a compiled loop.
-    fn free_loop(&mut self, _token: &JitCellToken) {
+    fn free_loop(&self, _token: &JitCellToken) {
         // Default: no-op
     }
 
@@ -3742,7 +3738,7 @@ pub trait Backend: Send {
 
     /// Record [`Self::w_class_offset`]. The default stores nothing;
     /// a backend that writes the class word overrides both.
-    fn set_w_class_offset(&mut self, _offset: Option<usize>) {}
+    fn set_w_class_offset(&self, _offset: Option<usize>) {}
 
     // ── model.py:230-236 allocation ──
     /// model.py / llmodel.py bh_new(sizedescr)
@@ -4309,7 +4305,7 @@ pub trait Backend: Send {
     /// `_build_propagate_exception_path` / `_build_malloc_slowpath`)
     /// override this; default is no-op for backends without
     /// setup-time work.
-    fn setup_once(&mut self) {}
+    fn setup_once(&self) {}
 
     /// `backend/x86/vector_ext.py setup_once(asm)` parity, called
     /// by `pyjitpl.py:2298-2299
@@ -4318,7 +4314,7 @@ pub trait Backend: Send {
     /// vector extension override this; pyre's x86 / aarch64 / wasm
     /// backends have no vector_ext, so the default no-op is the honest
     /// port.
-    fn vector_ext_setup_once(&mut self) {}
+    fn vector_ext_setup_once(&self) {}
 
     /// `cpu.vector_ext.register_size` (vector_ext.py): SIMD register width
     /// in bytes, or 0 when the backend has no (enabled) vector unit.
@@ -4345,7 +4341,7 @@ pub trait Backend: Send {
     }
 
     /// model.py: finish_once() — called when the JIT shuts down.
-    fn finish_once(&mut self) {}
+    fn finish_once(&self) {}
 
     // ── model.py: GC integration ──
 
