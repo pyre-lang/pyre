@@ -10336,7 +10336,7 @@ impl CodeWriter {
             ($idx:expr, $py_pc:expr) => {{
                 let py_pc: usize = $py_pc;
                 let v_li: super::flow::FlowValue =
-                    super::flow::Constant::signed(py_pc as i64 - 1).into();
+                    super::flow::Constant::signed(py_pc as i64).into();
                 record_graph_op(
                     &current_block.block(),
                     "setfield_vable_i",
@@ -21601,18 +21601,44 @@ mod tests {
         assert!(guard_class_index < exceptblock_raise_index);
 
         let true_pc = split.next_pc;
-        let true_index = ops
+        let mut cursor = ops
             .iter()
             .position(|op| op.pc == true_pc)
             .expect("the StopIteration-true fallthrough must be an instruction boundary");
-        let true_op = ops[true_index..]
-            .iter()
-            .find(|op| op.opname != "live")
-            .expect("the StopIteration-true edge must reach an operation past its live marker");
-        assert!(
-            !matches!(inline_target(true_op), Some(index) if index == from || index == attach),
-            "the StopIteration-true edge must not enter the operation-error preamble"
-        );
+        let mut visited = std::collections::HashSet::new();
+        let mut hops = 0usize;
+        while visited.insert(cursor) && hops < 64 {
+            hops += 1;
+            let op = &ops[cursor];
+            assert!(
+                !matches!(
+                    inline_target(op),
+                    Some(index) if index == from || index == attach || index == normalize
+                ),
+                "the StopIteration-true edge must not enter the operation-error preamble (pc={})",
+                op.pc
+            );
+            if op.key == "goto/L" {
+                let target_pc = u16::from_le_bytes([bytes[op.pc + 1], bytes[op.pc + 2]]) as usize;
+                cursor = ops
+                    .iter()
+                    .position(|candidate| candidate.pc == target_pc)
+                    .expect("goto/L target on StopIteration-true edge must be an op boundary");
+                continue;
+            }
+            if op.opname == "live"
+                || op.opname.ends_with("_copy")
+                || op.key.starts_with("setfield_vable")
+                || op.key.starts_with("setarrayitem_vable")
+            {
+                cursor += 1;
+                if cursor >= ops.len() {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
     }
 
     #[test]

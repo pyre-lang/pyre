@@ -690,14 +690,6 @@ pub(in crate::front::mir) fn compute_index_write_extra_live(
         // undefined.
         let raw_alloc_flavor_structs = std::collections::HashSet::<String>::new();
         let is_deferred_write_producer = is_workspace_index_regular(reg, llbc)
-            || (is_array_index_mut_call(
-                reg,
-                call.args.get(1).and_then(operand_tyref),
-                llbc,
-                gc_struct_ids,
-                &raw_alloc_flavor_structs,
-                struct_fields,
-            ) && index_mut_result_is_element(llbc, body, p as usize))
             || (is_vec_index_mut_call(
                 reg,
                 call.args.get(1).and_then(operand_tyref),

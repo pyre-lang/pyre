@@ -28,14 +28,14 @@ use crate::front::mir::tests::{
     empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, graph_call_leaves, graph_ops,
     i64_field, ident_path, interior_bb, interior_caller, interior_i64, interior_local,
     interior_meta, interior_opaque, interior_raw_mut, interior_return, interior_struct,
-    interior_usize, leftover_fmt_message_paths, llbc_with_types, lower_object_fn, named_adt,
-    ok_ctor_shape, option_adt_node, option_enum, option_int_arg, option_ok_or_else_site,
-    push_fn_const, replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count,
-    some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
-    type_decl_struct, tyref_to_attr_value_type, window_call_leafs, window_empty_generics,
-    window_graph_ops, window_llbc, window_local, window_meta, window_mut_u8_ptr, window_opaque_fun,
-    window_place, window_shared_slice, window_slice, window_span, window_u8,
-    window_unwind_and_return_blocks, window_usize,
+    interior_usize, leftover_fmt_message_paths, llbc_with_types, llbc_with_types_traits,
+    lower_object_fn, named_adt, ok_ctor_shape, option_adt_node, option_enum, option_int_arg,
+    option_ok_or_else_site, push_fn_const, replace_struct_ctors, result_adt_node, result_enum,
+    rows, same_as_count, some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops,
+    struct_decl, struct_news, type_decl_struct, tyref_to_attr_value_type, window_call_leafs,
+    window_empty_generics, window_graph_ops, window_llbc, window_local, window_meta,
+    window_mut_u8_ptr, window_opaque_fun, window_place, window_shared_slice, window_slice,
+    window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
 
 /// Per-graph simplification after lowering — the model-layer slice of
@@ -3044,6 +3044,7 @@ fn declined_disc_combinator_leaves_disconnected_blocks_that_cleanup_removes() {
         fn_item_resolved_path: None,
         fn_item_ctor: None,
         args_tuple_suffix: String::new(),
+        gc_mut_ref_root: None,
         call_result_ty: ValueType::Int,
         call_result_class: None,
         carrier_recv: false,
@@ -14723,19 +14724,28 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
     }});
     let pointee = serde_json::json!({"RawPtr": [{"Adt": {"id": 7}}, "Mut"]});
     let mut_ref = serde_json::json!({"Ref": ["Erased", pointee, "Mut"]});
-    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
-        "arg_count": 1,
-        "locals": [
-            {
-                "index": 0,
-                "name": null,
-                "span": span,
-                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}}
-            },
-            {"index": 1, "name": "slot", "span": span, "ty": mut_ref}
-        ]
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                {
+                    "index": 0,
+                    "name": null,
+                    "span": span,
+                    "ty": {"Scalar": {"Integer": {"Signed": "I64"}}}
+                },
+                {"index": 1, "name": "slot", "span": span, "ty": mut_ref}
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
     }))
     .unwrap();
+    let locals = &body.locals;
     let pointee_ty: TyRef = serde_json::from_value(pointee).unwrap();
     let root = super::mut_ref_cell_root_of(
         &pointee_ty,
@@ -14757,12 +14767,13 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
     };
 
     let cells = super::gc_mut_ref_param_locals(
-        &locals,
+        &body,
         &llbc,
         tomb,
         &gc_struct_ids,
         false,
         &std::collections::HashSet::<String>::new(),
+        None,
         None,
     );
     assert!(cells.contains(&1));
@@ -14791,12 +14802,13 @@ fn mut_ref_cell_param_input_names_the_cell_unless_residual() {
     assert_eq!(ty, &ValueType::Ref(Some(root)));
 
     let residual = super::gc_mut_ref_param_locals(
-        &locals,
+        &body,
         &llbc,
         tomb,
         &gc_struct_ids,
         true,
         &std::collections::HashSet::<String>::new(),
+        None,
         None,
     );
     assert!(residual.is_empty());
@@ -15104,23 +15116,32 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
             "ty": ty
         })
     };
-    let gc_locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
-        "arg_count": 1,
-        "locals": [
-            local(0, None, &unit),
-            local(1, Some("opt"), &option_ty),
-            local(2, Some("p"), &mut_ref),
-            local(3, Some("tmp"), &mut_ref)
-        ]
+    let gc_body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("opt"), &option_ty),
+                local(2, Some("p"), &mut_ref),
+                local(3, Some("tmp"), &mut_ref)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
     }))
     .unwrap();
     let option_cells = super::gc_mut_ref_option_param_locals(
-        &gc_locals,
+        &gc_body,
         &llbc,
         tomb,
         &gc_struct_ids,
         false,
         &raw_alloc,
+        None,
         None,
     );
     assert!(
@@ -15128,12 +15149,13 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         "Option<&mut GC-handle> is an Option-cell source"
     );
     let cells = super::gc_mut_ref_param_locals(
-        &gc_locals,
+        &gc_body,
         &llbc,
         tomb,
         &gc_struct_ids,
         false,
         &raw_alloc,
+        None,
         None,
     );
     assert!(
@@ -15141,22 +15163,30 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         "the Option parameter itself is not a cell"
     );
 
-    let i64_locals: majit_charon_reader::ullbc::Locals =
-        serde_json::from_value(serde_json::json!({
+    let i64_body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
             "arg_count": 1,
             "locals": [
                 local(0, None, &unit),
                 local(1, Some("opt"), &option_i64)
             ]
-        }))
-        .unwrap();
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
     let i64_option_cells = super::gc_mut_ref_option_param_locals(
-        &i64_locals,
+        &i64_body,
         &llbc,
         tomb,
         &gc_struct_ids,
         false,
         &raw_alloc,
+        None,
         None,
     );
     assert!(
@@ -15164,12 +15194,13 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         "Option<&mut i64> is not a GC cell source"
     );
     let residual = super::gc_mut_ref_option_param_locals(
-        &gc_locals,
+        &gc_body,
         &llbc,
         tomb,
         &gc_struct_ids,
         true,
         &raw_alloc,
+        None,
         None,
     );
     assert!(residual.is_empty());
@@ -15279,7 +15310,7 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
 /// already holds the `MutRef<T>` cell and joins `gc_mut_ref_params` so
 /// passing `err` to a `&mut T` callee does not wrap it in a second cell.
 #[test]
-fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
+fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
     use majit_charon_reader::ullbc::{Place, Rvalue};
 
     let handle = struct_decl(
@@ -15376,7 +15407,9 @@ fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
         "Use": [{"Read": some_field}, "No"]
     }))
     .unwrap();
-    let _ = lowering.lower_assign(0, err_dest, payload_rv);
+    lowering
+        .lower_assign(0, err_dest, payload_rv)
+        .expect("Some payload of tuple-item Option<&mut GC-handle> must lower");
     assert!(
         lowering.gc_mut_ref_params.contains(&2),
         "Some payload of a tuple-item Option<&mut GC-handle> must join gc_mut_ref_params"
@@ -15388,10 +15421,209 @@ fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
         "Use": [{"Read": tuple_item}, "No"]
     }))
     .unwrap();
-    let _ = lowering.lower_assign(0, opt_dest, item_rv);
+    lowering
+        .lower_assign(0, opt_dest, item_rv)
+        .expect("tuple-item Option<&mut GC-handle> copy must lower");
     assert!(
         lowering.gc_mut_ref_option_params.contains(&3),
         "tuple-item Option<&mut GC-handle> copied to a local must join gc_mut_ref_option_params"
+    );
+}
+
+/// Fn-family `tupled_args` is the remaining tuple that carries caller-installed
+/// cells. Locals assigned from `tupled_args.N` join the cell sets.
+#[test]
+fn closure_args_tuple_items_join_the_cell_set() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([]),
+        false,
+    );
+    let fn_once = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"]))
+    });
+    let pointee = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pointee, "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref, option_ty]}}
+    });
+    let env_ty = adt_node(3);
+    let trait_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {"types": [env_ty.clone(), tuple_ty.clone()]}
+        }
+    });
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), handle, payload, env],
+        vec![],
+        vec![fn_once],
+        vec![trait_impl],
+    );
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let unit = serde_json::json!({"Tuple": []});
+    let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let tupled_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
+    let cell_item = serde_json::json!({
+        "kind": {"Projection": [tupled_place.clone(), {"Field": [null, 0]}]},
+        "ty": mut_ref
+    });
+    let option_item = serde_json::json!({
+        "kind": {"Projection": [tupled_place, {"Field": [null, 1]}]},
+        "ty": option_ty
+    });
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 2,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("self"), &env_ty),
+                local(2, Some("tupled_args"), &typevar_args),
+                local(3, Some("err"), &mut_ref),
+                local(4, Some("opt"), &option_ty)
+            ]
+        },
+        "body": [{
+            "statements": [{
+                "span": span,
+                "kind": {"Assign": [
+                    {"kind": {"Local": 3}, "ty": mut_ref},
+                    {"Use": [{"Read": cell_item.clone()}, "No"]}
+                ]}
+            }, {
+                "span": span,
+                "kind": {"Assign": [
+                    {"kind": {"Local": 4}, "ty": option_ty},
+                    {"Use": [{"Read": option_item.clone()}, "No"]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    let seeded = super::gc_mut_ref_param_locals(
+        &body,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        false,
+        &raw_alloc,
+        None,
+        Some(0),
+    );
+    let seeded_option = super::gc_mut_ref_option_param_locals(
+        &body,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        false,
+        &raw_alloc,
+        None,
+        Some(0),
+    );
+    assert!(
+        seeded.contains(&3),
+        "tupled_args.0 of a Fn-family body must seed a cell local"
+    );
+    assert!(
+        seeded_option.contains(&4),
+        "tupled_args.1 of a Fn-family body must seed an Option-cell local"
+    );
+
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let program_oopspec = std::collections::HashSet::new();
+    let mut lowering = super::Lowering::new_with_program_oopspec(
+        &llbc,
+        "fixture::call_once".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        Some(0),
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        tomb,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+        &program_oopspec,
+        None,
+        None,
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(lowering.closure_args_tuple_param, Some(2));
+
+    let err_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": mut_ref})).unwrap();
+    let payload_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": cell_item}, "No"]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, err_dest, payload_rv)
+        .expect("Fn-family tupled_args.0 cell must lower");
+    assert!(
+        lowering.gc_mut_ref_params.contains(&3),
+        "a validated closure Args field must join gc_mut_ref_params"
+    );
+
+    let opt_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 4}, "ty": option_ty})).unwrap();
+    let item_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": option_item}, "No"]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, opt_dest, item_rv)
+        .expect("Fn-family tupled_args.1 Option-cell must lower");
+    assert!(
+        lowering.gc_mut_ref_option_params.contains(&4),
+        "a validated closure Args Option field must join gc_mut_ref_option_params"
     );
 }
 

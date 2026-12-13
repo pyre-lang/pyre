@@ -4,7 +4,7 @@ use super::{
 };
 
 use majit_charon_reader::Llbc;
-use majit_charon_reader::ullbc::Operand;
+use majit_charon_reader::ullbc::{Operand, RegularCall};
 
 use serde_json::json;
 
@@ -12,10 +12,10 @@ use crate::front::mir::tests::{
     adt_node, assign_stmt, bb, call_term, const_artifact, deref_place, empty_generics,
     fixture_llbc, fmt_arguments_adt, fmt_arguments_decl, fmt_format_decl,
     format_as_bytes_window_llbc, hint_must_use_decl, item_meta_json, llbc_with_trait_impls,
-    llbc_with_types, local_of, move_op, opaque_decl, option_adt_node, option_enum, place_of,
-    ptr_ty, ref_rvalue, ref_string, scalar_ty, span_json, string_adt, string_as_bytes_decl,
-    string_decl, subject_decl, type_decl_alias, type_decl_struct, unit_fn_ptr, unit_ty,
-    window_shared_slice, window_slice,
+    llbc_with_types, llbc_with_types_impls, local_of, move_op, opaque_decl, option_adt_node,
+    option_enum, place_of, ptr_ty, ref_rvalue, ref_string, scalar_ty, span_json, string_adt,
+    string_as_bytes_decl, string_decl, subject_decl, type_decl_alias, type_decl_struct,
+    unit_fn_ptr, unit_ty, window_shared_slice, window_slice,
 };
 
 /// Every row of the fn-pointer family decision, including the two the
@@ -3557,5 +3557,204 @@ fn interpreter_ullbc_discovers_app_profile_call_as_profilefunc_member() {
             .iter()
             .any(|s| s == "ProfileFunc" || s.ends_with("::ProfileFunc")),
         "ProfileFunc alias must be published from the interpreter artefact, got {spellings:?}"
+    );
+}
+
+fn builtin_u16_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}})
+}
+
+fn builtin_usize_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}})
+}
+
+fn builtin_array_len(digits: &str) -> serde_json::Value {
+    serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", digits]}},
+        builtin_usize_ty()
+    ])
+}
+
+fn builtin_u16_array4() -> serde_json::Value {
+    serde_json::json!({"Array": [builtin_u16_ty(), builtin_array_len("4"), null]})
+}
+
+fn builtin_symbolic_array() -> serde_json::Value {
+    serde_json::json!({"Array": [
+        {"TypeVar": {"Bound": [0, 0]}},
+        {"ConstGeneric": {"Param": {"name": "N", "index": 0}}},
+        null
+    ]})
+}
+
+fn core_array_impl_fun(def_id: u64, leaf: &str, impl_seg: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["array", 0]},
+                impl_seg,
+                {"Ident": [leaf, 0]}
+            ],
+            "span": span_json(),
+            "source_text": "",
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+        "body": "Opaque"
+    })
+}
+
+fn inline_array_impl_seg(self_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, self_ty]},
+        "kind": "InherentImplBlock"
+    }}})
+}
+
+fn trait_array_impl_seg(trait_id: u64) -> serde_json::Value {
+    serde_json::json!({"Impl": {"Trait": trait_id}})
+}
+
+fn regular_fun_call(id: u64) -> RegularCall {
+    serde_json::from_value(serde_json::json!({
+        "kind": {"Fun": id},
+        "generics": {
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }))
+    .expect("RegularCall parses")
+}
+
+fn tyref_of(node: serde_json::Value) -> super::TyRef {
+    serde_json::from_value::<super::TyRef>(serde_json::json!({"Value": [0, node]}))
+        .expect("fixture TyRef parses")
+}
+
+fn assert_array_index_leaf(llbc: &Llbc, id: u64, leaf: &'static str, index_ty: &super::TyRef) {
+    let call = regular_fun_call(id);
+    assert_eq!(
+        super::array_index_regular_unchecked_leaf(&call, llbc),
+        Some(leaf),
+        "unchecked leaf for fun {id}"
+    );
+    let gc_struct_ids = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    assert_eq!(
+        super::array_index_regular_leaf_with_callsite(
+            &call,
+            Some(index_ty),
+            llbc,
+            &gc_struct_ids,
+            &std::collections::HashSet::<String>::new(),
+            None,
+        ),
+        Some(leaf),
+        "scalar wrapper must admit usize for fun {id}"
+    );
+}
+
+#[test]
+fn builtin_array_index_impl_self_is_recognized() {
+    let array_ty = builtin_u16_array4();
+    let llbc = llbc_with_types_impls(
+        "core",
+        vec![],
+        vec![
+            core_array_impl_fun(0, "index", inline_array_impl_seg(&array_ty)),
+            core_array_impl_fun(1, "index_mut", inline_array_impl_seg(&array_ty)),
+            core_array_impl_fun(2, "index", trait_array_impl_seg(0)),
+            core_array_impl_fun(3, "index_mut", trait_array_impl_seg(0)),
+        ],
+        vec![serde_json::json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [array_ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })],
+    );
+    let usize_ty = tyref_of(builtin_usize_ty());
+    assert_array_index_leaf(&llbc, 0, "index", &usize_ty);
+    assert_array_index_leaf(&llbc, 1, "index_mut", &usize_ty);
+    assert_array_index_leaf(&llbc, 2, "index", &usize_ty);
+    assert_array_index_leaf(&llbc, 3, "index_mut", &usize_ty);
+}
+
+#[test]
+fn builtin_array_index_impl_symbolic_length_is_recognized() {
+    let array_ty = builtin_symbolic_array();
+    let llbc = llbc_with_types(
+        "core",
+        vec![],
+        vec![
+            core_array_impl_fun(0, "index", inline_array_impl_seg(&array_ty)),
+            core_array_impl_fun(1, "index_mut", inline_array_impl_seg(&array_ty)),
+        ],
+    );
+    let usize_ty = tyref_of(builtin_usize_ty());
+    assert_array_index_leaf(&llbc, 0, "index", &usize_ty);
+    assert_array_index_leaf(&llbc, 1, "index_mut", &usize_ty);
+    let self_ty = tyref_of(array_ty);
+    assert!(
+        crate::front::mir::views::tyref_array_parts(&self_ty, &llbc).is_some(),
+        "symbolic [T; N] is still Array"
+    );
+    assert!(
+        crate::front::mir::views::tyref_raw_array_parts(&self_ty, &llbc).is_none(),
+        "symbolic N must not parse as u64"
+    );
+}
+
+#[test]
+fn builtin_array_index_range_and_lookalike_are_rejected() {
+    let array_ty = builtin_u16_array4();
+    let lookalike = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "lookalike", "index"], "", false),
+        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+        "body": "Opaque"
+    });
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            core_array_impl_fun(0, "index", inline_array_impl_seg(&array_ty)),
+            lookalike,
+        ],
+    );
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let range_ty = tyref_of(adt_ty(7));
+    let array_call = regular_fun_call(0);
+    assert_eq!(
+        super::array_index_regular_unchecked_leaf(&array_call, &llbc),
+        Some("index"),
+        "range rejection is the scalar wrapper, not the owner proof"
+    );
+    assert_eq!(
+        super::array_index_regular_leaf_with_callsite(
+            &array_call,
+            Some(&range_ty),
+            &llbc,
+            &gc_struct_ids,
+            &std::collections::HashSet::<String>::new(),
+            None,
+        ),
+        None,
+        "a Range index must stay rejected"
+    );
+    let lookalike_call = regular_fun_call(1);
+    assert_eq!(
+        super::array_index_regular_unchecked_leaf(&lookalike_call, &llbc),
+        None,
+        "a non-core leaf index is not a builtin array impl"
     );
 }

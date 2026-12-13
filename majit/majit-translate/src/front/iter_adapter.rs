@@ -606,6 +606,7 @@ pub(crate) struct MapCollectSite {
     pub payload_class_root: Option<String>,
     /// `<X>` suffix for the closure `Args` tuple `(payload,)`.
     pub args_tuple_suffix: String,
+    pub gc_mut_ref_root: Option<String>,
     /// `F::Output` / `Vec<U>` element kind — the `call_once` result and
     /// the `Vec::push` item.
     pub call_result_ty: ValueType,
@@ -641,6 +642,7 @@ pub(crate) struct IteratorAnySite {
     pub payload_class_root: Option<String>,
     /// `<X>` suffix for the closure `Args` tuple `(payload,)`.
     pub args_tuple_suffix: String,
+    pub gc_mut_ref_root: Option<String>,
     /// Element kind recorded beside the synthesized `next` so
     /// `front::iter_next` can pick the list vs range answer.
     pub inner_item_ty: ValueType,
@@ -664,6 +666,7 @@ pub(crate) struct IteratorFindSite {
     pub payload_ty: ValueType,
     pub payload_class_root: Option<String>,
     pub args_tuple_suffix: String,
+    pub gc_mut_ref_root: Option<String>,
     pub inner_item_ty: ValueType,
     pub option_owner: String,
     pub some_owner: String,
@@ -715,6 +718,7 @@ pub(crate) struct IteratorPositionSite {
     pub payload_class_root: Option<String>,
     /// `<X>` suffix for the closure `Args` tuple `(payload,)`.
     pub args_tuple_suffix: String,
+    pub gc_mut_ref_root: Option<String>,
     /// Element kind recorded beside the synthesized `next` so
     /// `front::iter_next` can pick the list vs range answer.
     pub inner_item_ty: ValueType,
@@ -1412,11 +1416,19 @@ fn emit_call_mut(
     graph: &mut FunctionGraph,
     block: BlockId,
     env: Variable,
-    arg: Option<(Variable, ValueType, Option<String>)>,
+    arg: Option<crate::front::result_exc::ClosureArgsItem>,
     call_owner: &str,
     result_ty: ValueType,
     args_tuple_suffix: &str,
-) -> Variable {
+) -> Result<Variable, String> {
+    if let Some(item) = arg.as_ref()
+        && let Some(root) = item.gc_mut_ref_root.as_ref()
+        && item.value_ty != ValueType::Ref(Some(root.clone()))
+    {
+        return Err(
+            "synthetic FnMut Args rewrites may only forward an existing MutRef cell".to_string(),
+        );
+    }
     let env_borrow = graph.alloc_value_var();
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(env_borrow.clone()),
@@ -1440,10 +1452,12 @@ fn emit_call_mut(
             result_ty: ValueType::Ref(Some(tuple_owner.clone())),
         },
     });
-    if let Some((value, value_ty, class_root)) =
-        arg.filter(|_| majit_ir::descr::is_shaped_tuple_name(&tuple_owner))
-    {
-        let value = emit_narrow(graph, block, value, &class_root);
+    if let Some(item) = arg.filter(|_| majit_ir::descr::is_shaped_tuple_name(&tuple_owner)) {
+        let value = if item.gc_mut_ref_root.is_some() {
+            item.value
+        } else {
+            emit_narrow(graph, block, item.value, &item.class_root)
+        };
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -1462,7 +1476,7 @@ fn emit_call_mut(
                     scalar_word: None,
                 },
                 value: LinkArg::Value(value),
-                ty: value_ty,
+                ty: item.value_ty,
             },
         });
     }
@@ -1475,7 +1489,7 @@ fn emit_call_mut(
             result_ty,
         },
     });
-    call_result
+    Ok(call_result)
 }
 
 fn vec_push_call(
@@ -1787,11 +1801,12 @@ fn rewire_one_map_collect_site(
             pure: true,
         },
     });
-    let mapped_arg = Some((
-        payload,
-        site.payload_ty.clone(),
-        site.payload_class_root.clone(),
-    ));
+    let mapped_arg = Some(crate::front::result_exc::ClosureArgsItem {
+        value: payload,
+        value_ty: site.payload_ty.clone(),
+        class_root: site.payload_class_root.clone(),
+        gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+    });
     let call_result = if site.fn_item_ctor.is_some() || site.fn_item_segments.is_some() {
         crate::front::result_exc::emit_callable(
             graph,
@@ -1814,7 +1829,7 @@ fn rewire_one_map_collect_site(
             &site.call_once_owner,
             site.call_result_ty.clone(),
             &site.args_tuple_suffix,
-        )
+        )?
     };
     let push_result = graph.alloc_value_var();
     graph.block_mut(body_bb).operations.push(vec_push_call(
@@ -2054,15 +2069,16 @@ fn rewire_one_iterator_any_site(
         graph,
         body_bb,
         env_b.clone(),
-        Some((
-            payload,
-            site.payload_ty.clone(),
-            site.payload_class_root.clone(),
-        )),
+        Some(crate::front::result_exc::ClosureArgsItem {
+            value: payload,
+            value_ty: site.payload_ty.clone(),
+            class_root: site.payload_class_root.clone(),
+            gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+        }),
         &site.call_once_owner,
         ValueType::Bool,
         &site.args_tuple_suffix,
-    );
+    )?;
     let true_args: Vec<Variable> = {
         let mut args = Vec::with_capacity(carried.len());
         for v in &carried {
@@ -2355,15 +2371,16 @@ fn rewire_one_iterator_find_site(
         graph,
         body_bb,
         env_b.clone(),
-        Some((
-            payload.clone(),
-            site.payload_ty.clone(),
-            site.payload_class_root.clone(),
-        )),
+        Some(crate::front::result_exc::ClosureArgsItem {
+            value: payload.clone(),
+            value_ty: site.payload_ty.clone(),
+            class_root: site.payload_class_root.clone(),
+            gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+        }),
         &site.call_once_owner,
         ValueType::Bool,
         &site.args_tuple_suffix,
-    );
+    )?;
     let some_payload = if is_position {
         body_inputs[3].clone()
     } else {
@@ -2654,15 +2671,16 @@ fn rewire_one_iterator_position_site(
         graph,
         body_bb,
         env_b.clone(),
-        Some((
-            payload,
-            site.payload_ty.clone(),
-            site.payload_class_root.clone(),
-        )),
+        Some(crate::front::result_exc::ClosureArgsItem {
+            value: payload,
+            value_ty: site.payload_ty.clone(),
+            class_root: site.payload_class_root.clone(),
+            gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+        }),
         &site.call_once_owner,
         ValueType::Bool,
         &site.args_tuple_suffix,
-    );
+    )?;
     let one = graph.alloc_value_var();
     let one_kind = match site.index_ty {
         ValueType::Unsigned => OpKind::ConstUInt(1),
@@ -3476,6 +3494,7 @@ mod tests {
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
+            gc_mut_ref_root: None,
             call_result_ty: ValueType::Ref(None),
             inner_item_ty: ValueType::Int,
             rust_vec_kind: None,
@@ -5114,6 +5133,7 @@ mod tests {
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
+            gc_mut_ref_root: None,
             inner_item_ty: ValueType::Int,
         }
     }
@@ -6236,6 +6256,7 @@ mod tests {
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
+            gc_mut_ref_root: None,
             inner_item_ty: ValueType::Int,
             option_owner: "core::option::Option".into(),
             some_owner: "core::option::Option::Some".into(),
@@ -6453,6 +6474,7 @@ mod tests {
             payload_ty: ValueType::Int,
             payload_class_root: None,
             args_tuple_suffix: "<i64>".into(),
+            gc_mut_ref_root: None,
             inner_item_ty: ValueType::Int,
             option_owner: "core::option::Option".into(),
             some_owner: "core::option::Option::Some".into(),

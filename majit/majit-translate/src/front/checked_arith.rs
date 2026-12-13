@@ -846,7 +846,7 @@ fn rewire_checked_arith_ok_or_else(
         &site.call_once_owner,
         site.err_payload_ty.clone(),
         "",
-    );
+    )?;
     if continuation_is_last_exception {
         crate::front::exc_from_raise::set_raise_from_instance(graph, graph.blocks[c].id, err_value);
     } else {

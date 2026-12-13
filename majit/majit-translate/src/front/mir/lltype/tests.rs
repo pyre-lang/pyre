@@ -4752,6 +4752,53 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
         tyref_positional_aggregate_root(&valued, &llbc),
         Some("Tuple<i64,bool>".to_string())
     );
+
+    // A MutRef-element override used to rewrite this suffix to a cell root.
+    // Ordinary data and Args tuples now share the rendered `&mut` spelling.
+    let mut operation_error = struct_decl(
+        0,
+        ident_path(&["error", "OperationError"]),
+        serde_json::json!([
+            {
+                "name": "a",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            },
+            {
+                "name": "b",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    operation_error["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "C", "transparent": false}
+        }
+    }]);
+    let err_llbc = llbc_with_types("fixture", vec![operation_error], vec![]);
+    let mut_err_tuple = serde_json::json!({
+        "Adt": {
+            "id": 0, "builtin": "Tuple",
+            "generics": {
+                "types": [
+                    { "Ref": ["Erased", {"Adt": {"id": 0}}, "Mut"] }
+                ]
+            }
+        }
+    });
+    let mut_err_suffix = tyref_tuple_suffix(&TyRef::Other(mut_err_tuple.into()), &err_llbc);
+    assert!(
+        mut_err_suffix.contains("&mut")
+            && mut_err_suffix.contains("OperationError")
+            && !mut_err_suffix.contains("MutRef<"),
+        "Tuple<&mut OperationError> keeps the ordinary &mut item spelling, got {mut_err_suffix}"
+    );
 }
 
 #[test]

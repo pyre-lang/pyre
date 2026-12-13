@@ -203,11 +203,26 @@ fn rewire_one_vec_pop_site(graph: &mut FunctionGraph, opt: &Variable) -> Result<
         })
         .ok_or_else(|| format!("{name}: Vec::pop result var has no producer block"))?;
 
+    // Save block A so a decline after collapsing trailing identity recasts
+    // restores its operations, exitswitch, and exits untouched.
+    let saved_a = graph.blocks[a].clone();
     // The dest Option is recast onto its instantiation.  Drop that
     // identity recast so the callee is again the last op and becomes
     // the block's `raising_op`.
     collapse_trailing_recasts_onto(graph, a, opt);
+    let result = rewire_one_vec_pop_site_inner(graph, a, opt, &name);
+    if result.is_err() {
+        graph.blocks[a] = saved_a;
+    }
+    result
+}
 
+fn rewire_one_vec_pop_site_inner(
+    graph: &mut FunctionGraph,
+    a: usize,
+    opt: &Variable,
+    name: &str,
+) -> Result<(), String> {
     let call_idx = graph.blocks[a]
         .operations
         .iter()
@@ -336,11 +351,34 @@ fn rewire_one_vec_pop_site(graph: &mut FunctionGraph, opt: &Variable) -> Result<
         ));
     }
 
+    // If the Some target forwards the Option scrutinee itself on any exit
+    // (e.g. `return opt` or a live phi read downstream), rewriting the slot to
+    // the bare item would corrupt the caller's Option value.
+    for &pos in &payload_positions {
+        let Some(carrier) = graph
+            .blocks
+            .get(some_target.0)
+            .and_then(|b| b.inputargs.get(pos))
+            .cloned()
+        else {
+            return Err(format!("{name}: Some target lacks inputarg {pos}"));
+        };
+        let carrier_escapes = graph.blocks[some_target.0]
+            .exits
+            .iter()
+            .any(|exit| !link_forwards_only_dead(graph, exit, &carrier));
+        if carrier_escapes {
+            return Err(format!(
+                "{name}: Some target forwards the Option value on an exit — unsupported"
+            ));
+        }
+    }
+
     // Inlined `unwrap` / `expect`: the None arm only panics.  A plain
     // goto into the Some arm (no IndexError link) is `dum_nocheck`.
     if block_is_panic_or_abort_sink(graph, none_target) {
         for pos in payload_positions {
-            let _ = collapse_pos0_read(graph, some_target, pos, &name)?;
+            let _ = collapse_pos0_read(graph, some_target, pos, name)?;
         }
         replace_residual_pop_with_marker(graph, a, call_idx, receiver, result_ty);
         let block_a = &mut graph.blocks[a];
@@ -362,8 +400,7 @@ fn rewire_one_vec_pop_site(graph: &mut FunctionGraph, opt: &Variable) -> Result<
     // not carry the raising op's result `opt` (checkgraph: "raising
     // operation result cannot flow into exception link").  Substitute the
     // dead slot with `receiver`, a live operand defined before the op.
-    let opt_dead_in_empty_arm =
-        !crate::front::checked_arith::var_read_in_reachable(graph, none_link.target, &opt_c);
+    let opt_dead_in_empty_arm = link_forwards_only_dead(graph, &none_link, &opt_c);
     let mut none_args: Vec<LinkArg> = Vec::with_capacity(none_link.args.len());
     for arg in &none_link.args {
         match arg {
@@ -502,7 +539,7 @@ fn rewire_unwrap_consumed_vec_pop(
         link.args
             .iter()
             .any(|arg| matches!(arg, LinkArg::Value(v) if *v == opt_c))
-            && crate::front::checked_arith::var_read_in_reachable(graph, link.target, &opt_c)
+            && !link_forwards_only_dead(graph, link, &opt_c)
     });
     if opt_read_after {
         return Err(format!(
@@ -800,7 +837,7 @@ mod tests {
             .unwrap();
         g.set_return(some_t, Some(payload.clone()));
 
-        let none_t = g.create_block();
+        let (none_t, _none_args) = g.create_block_with_arg_vars(1);
         g.set_return(none_t, None);
 
         g.set_goto(a, c, vec![opt.clone()]);
@@ -892,6 +929,232 @@ mod tests {
                 .iter()
                 .any(|arg| matches!(arg, LinkArg::Value(v) if *v == opt)),
             "normal link carries the pop result into the Some arm"
+        );
+        for exit in exits {
+            assert_eq!(
+                exit.args.len(),
+                g.blocks[exit.target.0].inputargs.len(),
+                "rewritten exit arg count must match target inputargs"
+            );
+        }
+    }
+
+    /// If the None arm forwards and returns the Option scrutinee itself, the
+    /// rewrite must decline rather than substituting `receiver` into the
+    /// return slot.
+    #[test]
+    fn rewrite_declines_when_empty_arm_returns_option() {
+        let mut g = FunctionGraph::new("test_vec_pop_empty_arm_returns_opt");
+        let a = g.startblock;
+        let recv = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: pop_target(),
+                    args: crate::model::call_args(vec![recv]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let opt_c = c_args[0].clone();
+        let disc = g
+            .push_op_var(
+                c,
+                OpKind::FieldRead {
+                    base: opt_c.clone(),
+                    field: FieldDescriptor::new("__discriminant", None),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (some_t, some_args) = g.create_block_with_arg_vars(1);
+        let payload = g
+            .push_op_var(
+                some_t,
+                OpKind::FieldRead {
+                    base: some_args[0].clone(),
+                    field: FieldDescriptor::new("__pos_0", None),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        g.set_return(some_t, Some(payload));
+        let (none_t, none_args) = g.create_block_with_arg_vars(1);
+        g.set_return(none_t, Some(none_args[0].clone()));
+
+        g.set_goto(a, c, vec![opt.clone()]);
+        g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
+        g.block_mut(c).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(opt_c.clone())],
+                none_t,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(c),
+            Link::new_mixed(
+                vec![LinkArg::Value(opt_c)],
+                some_t,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(c),
+        ];
+
+        let before = g.blocks[a.0].operations.clone();
+        let rewritten = rewire_vec_pop_call_sites(&mut g, std::slice::from_ref(&opt));
+        assert_eq!(rewritten, 0, "returning Option from None arm must decline");
+        assert_eq!(g.blocks[a.0].operations, before);
+    }
+
+    /// If the Some arm forwards the Option scrutinee itself into a return, the
+    /// rewrite must decline rather than returning the bare item.
+    #[test]
+    fn rewrite_declines_when_some_arm_returns_option() {
+        let mut g = FunctionGraph::new("test_vec_pop_some_arm_returns_opt");
+        let a = g.startblock;
+        let recv = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: pop_target(),
+                    args: crate::model::call_args(vec![recv]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let opt_c = c_args[0].clone();
+        let disc = g
+            .push_op_var(
+                c,
+                OpKind::FieldRead {
+                    base: opt_c.clone(),
+                    field: FieldDescriptor::new("__discriminant", None),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (some_t, some_args) = g.create_block_with_arg_vars(1);
+        g.set_return(some_t, Some(some_args[0].clone()));
+        let none_t = g.create_block();
+        g.set_return(none_t, None);
+
+        g.set_goto(a, c, vec![opt.clone()]);
+        g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
+        g.block_mut(c).exits = vec![
+            Link::new_mixed(
+                Vec::new(),
+                none_t,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(c),
+            Link::new_mixed(
+                vec![LinkArg::Value(opt_c)],
+                some_t,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(c),
+        ];
+
+        let before = g.blocks[a.0].operations.clone();
+        let rewritten = rewire_vec_pop_call_sites(&mut g, std::slice::from_ref(&opt));
+        assert_eq!(rewritten, 0, "returning Option from Some arm must decline");
+        assert_eq!(g.blocks[a.0].operations, before);
+    }
+
+    /// A declined rewrite must restore block A's trailing recast instead of
+    /// leaving it stripped.
+    #[test]
+    fn rewrite_preserves_trailing_recast_on_decline() {
+        let mut g = FunctionGraph::new("test_vec_pop_decline_preserves_recast");
+        let a = g.startblock;
+        let recv = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: pop_target(),
+                    args: crate::model::call_args(vec![recv]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let recast = g
+            .push_op_var(
+                a,
+                crate::model::cast_instance_call("core::option::Option<i64>", opt.clone()),
+                true,
+            )
+            .unwrap();
+        g.set_return(a, Some(recast));
+
+        let before_ops = g.blocks[a.0].operations.clone();
+        let before_exits = g.blocks[a.0].exits.clone();
+        let rewritten = rewire_vec_pop_call_sites(&mut g, std::slice::from_ref(&opt));
+        assert_eq!(rewritten, 0, "escaping recast Option must decline");
+        assert_eq!(
+            g.blocks[a.0].operations, before_ops,
+            "declined rewrite must leave block A's trailing recast intact"
+        );
+        assert_eq!(
+            g.blocks[a.0].exits, before_exits,
+            "declined rewrite must leave block A's exits intact"
         );
     }
 
@@ -1455,7 +1718,7 @@ mod tests {
         g.block_mut(c).exitswitch = Some(ExitSwitch::Value(disc));
         g.block_mut(c).exits = vec![
             Link::new_mixed(
-                vec![LinkArg::Value(opt_c.clone())],
+                Vec::new(),
                 none_t,
                 Some(ExitCase::Const(ConstValue::Int(0))),
             )
@@ -1491,6 +1754,13 @@ mod tests {
                 .all(|link| link.exitcase != Some(indexerror_exitcase())),
             "inlined unwrap must not grow an IndexError link"
         );
+        for exit in exits {
+            assert_eq!(
+                exit.args.len(),
+                g.blocks[exit.target.0].inputargs.len(),
+                "rewritten exit arg count must match target inputargs"
+            );
+        }
     }
 
     fn residual_pop_whose_result_is_read(graph: &FunctionGraph) -> Vec<(usize, OpKind)> {

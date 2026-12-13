@@ -4887,35 +4887,6 @@ pub(in crate::front::mir) fn tuple_element_field_value_type(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
-    // `FnOnce::call_once` receives closure arguments in an ordinary tuple.
-    // Its `&mut &mut T` item is the existing `MutRef<T>` cell pointer, just
-    // like the same field type in any other aggregate (`rtuple.py`
-    // `TupleRepr.getitem_internal`).
-    if let Some(root) = element_ty
-        .as_ref()
-        .and_then(|ty| {
-            tyref_gc_mut_ref_cell_root(
-                ty,
-                llbc,
-                tombstoned,
-                gc_struct_ids,
-                raw_alloc_flavor_structs,
-                struct_fields,
-            )
-        })
-        .or_else(|| {
-            tyref_gc_mut_ref_cell_root(
-                place_ty,
-                llbc,
-                tombstoned,
-                gc_struct_ids,
-                raw_alloc_flavor_structs,
-                struct_fields,
-            )
-        })
-    {
-        return ValueType::Ref(Some(root));
-    }
     if let Some(ccharp) = raw_u8_ccharp_bank(place_ty, llbc).or_else(|| {
         element_ty
             .as_ref()
@@ -15699,20 +15670,127 @@ pub(in crate::front::mir) fn fun_decl_is_residual(
         || !fun_decl_has_body_in_loaded_crate(fd, struct_fields, llbc)
 }
 
-pub(in crate::front::mir) fn gc_mut_ref_param_locals(
+/// Dense, per-local copy of the operands used to build a tuple that is passed
+/// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
+/// A non-Args local is `None`. Multiple assignments fail closed to `None`.
+pub(in crate::front::mir) fn fn_family_args_tuple_operands(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> Vec<Option<Vec<Operand>>> {
+    let mut args_locals = std::collections::HashSet::new();
+    for block in body.body() {
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            continue;
+        };
+        if !regular_call_is_fn_family(reg, llbc) || call.args.len() != 2 {
+            continue;
+        }
+        if let Some(local) = operand_local(call.args.get(1)) {
+            args_locals.insert(local);
+        }
+    }
+
+    let mut found = vec![None; body.locals.locals.len()];
+    let mut conflicted = vec![false; body.locals.locals.len()];
+    for block in body.body() {
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(local) = place.kind else {
+                continue;
+            };
+            let local = local as usize;
+            if !args_locals.contains(&local) {
+                continue;
+            }
+            if found[local].is_some() {
+                conflicted[local] = true;
+                found[local] = None;
+                continue;
+            }
+            if conflicted[local] {
+                continue;
+            }
+            let Rvalue::Aggregate(kind, operands) = rvalue else {
+                conflicted[local] = true;
+                continue;
+            };
+            if aggregate_kind_is_tuple(kind) {
+                found[local] = Some(operands.clone());
+            } else {
+                conflicted[local] = true;
+            }
+        }
+    }
+    found
+}
+
+/// The positional `Args` parameter of a closure body implementing one of the
+/// three Fn-family traits. Rust's generated body has `self` at local 1 and
+/// `tupled_args` at local 2. Validate both the trait identity and tuple type;
+/// a coincidentally named ordinary function is not accepted.
+pub(in crate::front::mir) fn closure_args_tuple_param_local(
     locals: &majit_charon_reader::ullbc::Locals,
+    llbc: &Llbc,
+    trait_impl_id: Option<u64>,
+) -> Option<usize> {
+    let impl_id = trait_impl_id?;
+    let trait_id = llbc
+        .trait_impls_raw()
+        .get(impl_id as usize)?
+        .get("impl_trait")?
+        .get("id")?
+        .as_u64()?;
+    let path = llbc.trait_by_id(trait_id)?.item_meta.name_path();
+    if !matches!(
+        path.as_str(),
+        "core::ops::function::FnOnce" | "core::ops::function::FnMut" | "core::ops::function::Fn"
+    ) {
+        return None;
+    }
+    let local = locals.locals.get(2)?;
+    let args_ty = resolve_fn_family_args_ty(&local.ty, llbc, Some(impl_id))
+        .unwrap_or_else(|| local.ty.clone());
+    tyref_is_tuple(&args_ty, llbc).then_some(2)
+}
+
+fn projected_closure_args_item<'a>(
+    rvalue: &'a Rvalue,
+    args_local: usize,
+    llbc: &Llbc,
+) -> Option<&'a Place> {
+    let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue else {
+        return None;
+    };
+    let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind else {
+        return None;
+    };
+    if field.get("Field").is_none() || !tyref_is_tuple(&inner.ty, llbc) {
+        return None;
+    }
+    matches!(inner.kind, PlaceKind::Local(local) if local as usize == args_local).then_some(src)
+}
+
+pub(in crate::front::mir) fn gc_mut_ref_param_locals(
+    body: &Unstructured,
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     self_dont_look_inside: bool,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+    trait_impl_id: Option<u64>,
 ) -> std::collections::HashSet<usize> {
     // A `dont_look_inside` body is called through the same raw-word ABI
     // its residual callers use, so its parameters are not cells.
     if self_dont_look_inside {
         return std::collections::HashSet::new();
     }
+    let locals = &body.locals;
     let mut params = std::collections::HashSet::new();
     let arg_count = locals.arg_count as usize;
     for index in 1..=arg_count {
@@ -15730,6 +15808,35 @@ pub(in crate::front::mir) fn gc_mut_ref_param_locals(
         .is_some()
         {
             params.insert(index);
+        }
+    }
+
+    let Some(args_local) = closure_args_tuple_param_local(locals, llbc, trait_impl_id) else {
+        return params;
+    };
+    for block in body.body() {
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(dest_local) = dest.kind else {
+                continue;
+            };
+            let Some(src) = projected_closure_args_item(rvalue, args_local, llbc) else {
+                continue;
+            };
+            if tyref_gc_mut_ref_cell_root(
+                &src.ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+            .is_some()
+            {
+                params.insert(dest_local as usize);
+            }
         }
     }
     params
@@ -15818,17 +15925,19 @@ pub(in crate::front::mir) fn tyref_is_raw_or_borrowed_pointer(ty: &TyRef, llbc: 
 /// a MutRef cell. Sibling of [`gc_mut_ref_param_locals`]: members stay
 /// Option-typed so [`gc_mut_ref_param_root`] keeps naming only `&mut T`.
 pub(in crate::front::mir) fn gc_mut_ref_option_param_locals(
-    locals: &majit_charon_reader::ullbc::Locals,
+    body: &Unstructured,
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     self_dont_look_inside: bool,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+    trait_impl_id: Option<u64>,
 ) -> std::collections::HashSet<usize> {
     if self_dont_look_inside {
         return std::collections::HashSet::new();
     }
+    let locals = &body.locals;
     let mut params = std::collections::HashSet::new();
     let arg_count = locals.arg_count as usize;
     for index in 1..=arg_count {
@@ -15846,6 +15955,35 @@ pub(in crate::front::mir) fn gc_mut_ref_option_param_locals(
         .is_some()
         {
             params.insert(index);
+        }
+    }
+
+    let Some(args_local) = closure_args_tuple_param_local(locals, llbc, trait_impl_id) else {
+        return params;
+    };
+    for block in body.body() {
+        for stmt in &block.statements {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(dest_local) = dest.kind else {
+                continue;
+            };
+            let Some(src) = projected_closure_args_item(rvalue, args_local, llbc) else {
+                continue;
+            };
+            if tyref_option_gc_mut_ref_cell_root(
+                &src.ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+            .is_some()
+            {
+                params.insert(dest_local as usize);
+            }
         }
     }
     params
@@ -19487,27 +19625,41 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
         return String::new();
     };
+    node.as_object()
+        .and_then(|m| m.get("Adt"))
+        .and_then(serde_json::Value::as_object)
+        .map(|adt| tuple_shape_suffix(adt, llbc, no_tombstoned_leaves()))
+        .unwrap_or_default()
+}
+
+/// Representation of a tuple in the Args slot of a Fn-family call.
+/// TupleRepr.items_r (rpython/rtyper/rtuple.py) is shared by stores and reads.
+/// Ordinary data tuples continue to use tyref_tuple_suffix.
+pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> String {
+    let plain = tyref_tuple_suffix(ty, llbc);
+    if plain.is_empty() {
+        return plain;
+    }
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
+        return plain;
+    };
     let Some(adt) = node
         .as_object()
         .and_then(|m| m.get("Adt"))
         .and_then(serde_json::Value::as_object)
     else {
-        return String::new();
-    };
-    let plain = tuple_shape_suffix(adt, llbc, no_tombstoned_leaves());
-    if plain.is_empty() {
-        return plain;
-    }
-    let Some(inputs) = llbc_derived(llbc).value_type_inputs.get() else {
         return plain;
     };
-    let arity = tyref_tuple_arity(ty, llbc);
+    let tuple_ty = TyRef::Other(node.clone().into());
     let mut args = render_adt_type_args(adt, llbc, 0, no_tombstoned_leaves());
-    if args.len() != arity {
+    if args.len() != tyref_tuple_arity(&tuple_ty, llbc) {
         return plain;
     }
+    // Initialize from the same corpus facts used by ordinary type lowering.
+    // A cold OnceLock must not silently change the tuple's representation.
+    let inputs = value_type_inputs(llbc);
     for (index, arg) in args.iter_mut().enumerate() {
-        let Some(element) = tyref_tuple_element(ty, index, llbc) else {
+        let Some(element) = tyref_tuple_element(&tuple_ty, index, llbc) else {
             return plain;
         };
         if let Some(root) = tyref_gc_mut_ref_cell_root(
@@ -19748,10 +19900,10 @@ pub(in crate::front::mir) fn option_payload_tuple_suffix(recv_ty: &TyRef, llbc: 
             "generics": { "types": [node.clone()] }
         }
     });
-    // 3. return tyref_tuple_suffix of the wrapper — the same renderer the
+    // 3. return tyref_closure_args_tuple_suffix of the wrapper — the same renderer the
     //    read side routes through, so write and read keys match by
     //    construction.
-    tyref_tuple_suffix(&TyRef::Other(wrapper.into()), llbc)
+    tyref_closure_args_tuple_suffix(&TyRef::Other(wrapper.into()), llbc)
 }
 
 /// The closure-argument tuple spelling for an already projected enum payload.
@@ -19771,7 +19923,7 @@ pub(in crate::front::mir) fn payload_tuple_suffix(payload: &TyRef, llbc: &Llbc) 
             "generics": { "types": [node] }
         }
     });
-    tyref_tuple_suffix(&TyRef::Other(wrapper.into()), llbc)
+    tyref_closure_args_tuple_suffix(&TyRef::Other(wrapper.into()), llbc)
 }
 
 /// Preserve a reference payload's concrete class across a synthesized enum

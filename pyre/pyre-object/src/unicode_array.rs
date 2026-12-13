@@ -236,6 +236,7 @@ impl UnicodeArray {
     /// `len()` of it is `ll_strlen`.
     #[inline]
     pub fn getitem_unerased(&self, index: usize) -> *const UnicodeValueStorage {
+        assert!(index < self.len_relaxed());
         unsafe { *self.base().add(index) as *const UnicodeValueStorage }
     }
 

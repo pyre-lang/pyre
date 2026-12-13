@@ -28,5 +28,5 @@ def target(n):
 assert target(4000) == 4000
 assert len(events) == 4000, len(events)
 assert all(kind is ZeroDivisionError for kind, _ in events)
-assert len({line for _, line in events}) == 1
+assert {line for _, line in events} == {target.__code__.co_firstlineno + 7}
 print("OK")

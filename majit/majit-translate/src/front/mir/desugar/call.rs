@@ -1510,7 +1510,7 @@ impl<'a> Lowering<'a> {
             }
         }
 
-        let op_kind = match (class, call.func) {
+        let op_kind = match (class, call.func.clone()) {
             (CallClass::Direct | CallClass::Trait, CallFunc::Regular(_))
                 if let Some(kind) = vec_extend_kind =>
             {
@@ -3772,6 +3772,7 @@ impl<'a> Lowering<'a> {
                             base_var: array_base,
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
+                            captured_operands: array_index,
                             item_ty,
                             array_type_id,
                             rust_vec: rust_vec_header,
@@ -3871,6 +3872,7 @@ impl<'a> Lowering<'a> {
                             base_var: base,
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
+                            captured_operands: false,
                             item_ty,
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
@@ -3934,6 +3936,7 @@ impl<'a> Lowering<'a> {
                             base_var: base,
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
+                            captured_operands: false,
                             item_ty: ValueType::Ref(None),
                             array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
                             rust_vec: None,
@@ -4019,6 +4022,7 @@ impl<'a> Lowering<'a> {
                             base_var: base,
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: index,
+                            captured_operands: false,
                             item_ty,
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
@@ -4099,6 +4103,7 @@ impl<'a> Lowering<'a> {
                             base_var: args[0].clone(),
                             index_local: arg_locals.get(1).copied().flatten(),
                             index_var: args[1].clone(),
+                            captured_operands: false,
                             item_ty,
                             array_type_id: Some(array_type_id),
                             rust_vec: None,
@@ -9816,6 +9821,14 @@ impl<'a> Lowering<'a> {
                     self.tombstoned_leaves,
                 );
                 let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                let gc_mut_ref_root = tyref_gc_mut_ref_cell_root(
+                    &item_tyref,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                );
                 let rust_vec_kind = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc);
                 // A `usize` / `u64` element is `r_uint` (`rint.py`
                 // `unsigned_repr`). `value_type_of` of a missed type-arg
@@ -9838,6 +9851,7 @@ impl<'a> Lowering<'a> {
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,
+                        gc_mut_ref_root,
                         call_result_ty,
                         inner_item_ty: payload_ty,
                         rust_vec_kind,
@@ -9892,6 +9906,14 @@ impl<'a> Lowering<'a> {
                     self.tombstoned_leaves,
                 );
                 let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                let gc_mut_ref_root = tyref_gc_mut_ref_cell_root(
+                    &item_tyref,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                );
                 self.iterator_any_sites
                     .push(crate::front::iter_adapter::IteratorAnySite {
                         result_var: result_var.clone(),
@@ -9899,6 +9921,7 @@ impl<'a> Lowering<'a> {
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,
+                        gc_mut_ref_root,
                         inner_item_ty: payload_ty,
                     });
             }
@@ -9944,6 +9967,14 @@ impl<'a> Lowering<'a> {
                     self.tombstoned_leaves,
                 );
                 let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                let gc_mut_ref_root = tyref_gc_mut_ref_cell_root(
+                    &item_tyref,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                );
                 let niche = self.tyref_is_niche_option_ptr(&call.dest.ty);
                 let payload_narrow_root = niche
                     .then(|| self.option_niche_payload_class_root(&call.dest.ty))
@@ -9956,6 +9987,7 @@ impl<'a> Lowering<'a> {
                         payload_ty: payload_ty.clone(),
                         payload_class_root,
                         args_tuple_suffix,
+                        gc_mut_ref_root,
                         inner_item_ty: payload_ty,
                         option_owner,
                         some_owner,
@@ -10016,6 +10048,14 @@ impl<'a> Lowering<'a> {
                         self.tombstoned_leaves,
                     );
                     let args_tuple_suffix = payload_tuple_suffix(&item_tyref, self.llbc);
+                    let gc_mut_ref_root = tyref_gc_mut_ref_cell_root(
+                        &item_tyref,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
                     self.iterator_position_sites.push(
                         crate::front::iter_adapter::IteratorPositionSite {
                             result_var: result_var.clone(),
@@ -10023,6 +10063,7 @@ impl<'a> Lowering<'a> {
                             payload_ty: payload_ty.clone(),
                             payload_class_root,
                             args_tuple_suffix,
+                            gc_mut_ref_root,
                             inner_item_ty: payload_ty,
                             option_owner,
                             some_owner,
@@ -10778,7 +10819,7 @@ impl<'a> Lowering<'a> {
             _ => None,
         };
         if let Some((kind, args)) = combinator
-            && let Some(site) = self.recognize_disc_combinator_site(
+            && let Some(mut site) = self.recognize_disc_combinator_site(
                 kind,
                 args,
                 first_arg_ty.as_ref(),
@@ -10788,6 +10829,18 @@ impl<'a> Lowering<'a> {
                 &result_var,
             )?
         {
+            site.gc_mut_ref_root = first_arg_ty.as_ref().and_then(|ty| {
+                let payload = crate::front::result_exc::tyref_option_payload(ty, self.llbc)
+                    .or_else(|| crate::front::result_exc::tyref_result_ok(ty, self.llbc))?;
+                tyref_gc_mut_ref_cell_root(
+                    &payload,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+            });
             self.disc_combinator_sites.push(site);
         }
         let op_kind =
@@ -10846,7 +10899,7 @@ impl<'a> Lowering<'a> {
         }
         // Copy the borrowed GC reference into the cell before the call.
         // The copy-out below rebinds the local before the successor edge.
-        let gc_mut_ref_copies = self.install_gc_mut_ref_call(
+        let mut gc_mut_ref_copies = self.install_gc_mut_ref_call(
             mir_bb,
             &mut op_kind,
             &gc_mut_ref_sig,
@@ -10854,6 +10907,13 @@ impl<'a> Lowering<'a> {
             &arg_operands,
             &resolved_call_args,
         )?;
+        gc_mut_ref_copies.extend(self.install_gc_mut_ref_fn_family_args_call(
+            mir_bb,
+            &call.func,
+            &mut op_kind,
+            &arg_operands,
+            &resolved_call_args,
+        )?);
         let raw_scalar_reloads = self.install_raw_scalar_address_call(
             mir_bb,
             &mut op_kind,

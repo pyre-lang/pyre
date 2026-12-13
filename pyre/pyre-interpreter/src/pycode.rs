@@ -5404,8 +5404,8 @@ pub unsafe extern "C" fn w_code_owning_instruction(obj: PyObjectRef, pos: i64) -
 }
 
 /// Residual ABI is one i64 per slot on every backend, including wasm32.
-pub extern "C" fn w_code_owning_instruction_jit_abi(obj: PyObjectRef, pos: i64) -> i64 {
-    unsafe { w_code_owning_instruction(obj, pos) }
+pub extern "C" fn w_code_owning_instruction_jit_abi(obj: i64, pos: i64) -> i64 {
+    unsafe { w_code_owning_instruction(obj as PyObjectRef, pos) }
 }
 
 /// No handler: `-1`. A hit cannot collide because `target`/`depth` are

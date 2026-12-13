@@ -5037,6 +5037,14 @@ fn block_reachable_from_start(graph: &FunctionGraph, block: usize) -> bool {
     false
 }
 
+#[derive(Clone)]
+pub(crate) struct ClosureArgsItem {
+    pub(crate) value: Variable,
+    pub(crate) value_ty: ValueType,
+    pub(crate) class_root: Option<String>,
+    pub(crate) gc_mut_ref_root: Option<String>,
+}
+
 /// Run a combinator's callable on `arg` (or on nothing) in `block`.  A
 /// constructor function item builds its aggregate from `arg`; any other
 /// function item is a direct `Call(FunctionPath)`; a closure is
@@ -5050,12 +5058,12 @@ pub(crate) fn emit_callable(
     fn_item_segments: Option<&[String]>,
     fn_item_resolved_path: Option<&crate::parse::CallPath>,
     fn_item_ctor: Option<&crate::front::mir::AggregateShape>,
-    arg: Option<(Variable, ValueType, Option<String>)>,
+    arg: Option<ClosureArgsItem>,
     result_ty: ValueType,
     args_tuple_suffix: &str,
 ) -> Result<Variable, String> {
     if let Some(shape) = fn_item_ctor {
-        let args: Vec<Variable> = arg.into_iter().map(|(value, _, _)| value).collect();
+        let args: Vec<Variable> = arg.into_iter().map(|item| item.value).collect();
         return crate::front::mir::emit_aggregate_value(graph, block, shape, &args);
     }
     if let Some(segments) = fn_item_segments {
@@ -5064,12 +5072,12 @@ pub(crate) fn emit_callable(
             block,
             segments,
             fn_item_resolved_path,
-            arg.map(|(value, _, class_root)| (value, class_root)),
+            arg.map(|item| (item.value, item.class_root)),
             result_ty,
         ));
     }
     let env = env.ok_or_else(|| "closure env not threaded".to_string())?;
-    Ok(emit_call_once(
+    emit_call_once(
         graph,
         block,
         env,
@@ -5077,7 +5085,7 @@ pub(crate) fn emit_callable(
         call_once_owner,
         result_ty,
         args_tuple_suffix,
-    ))
+    )
 }
 
 /// Emit `f(x)` / `f()` in `block` as a direct `Call(FunctionPath)` — the
@@ -5130,15 +5138,23 @@ pub(crate) fn emit_call_once(
     graph: &mut FunctionGraph,
     block: BlockId,
     env: Variable,
-    arg: Option<(Variable, ValueType, Option<String>)>,
+    arg: Option<ClosureArgsItem>,
     call_once_owner: &str,
     result_ty: ValueType,
     args_tuple_suffix: &str,
-) -> Variable {
+) -> Result<Variable, String> {
+    if let Some(item) = arg.as_ref()
+        && let Some(root) = item.gc_mut_ref_root.as_ref()
+        && item.value_ty != ValueType::Ref(Some(root.clone()))
+    {
+        return Err(
+            "synthetic FnOnce Args rewrites may only forward an existing MutRef cell".to_string(),
+        );
+    }
     // The `(payload,)` Args tuple keys under the per-shape `Tuple<X>` leaf the
     // extracted `call_once` reads `.0` from at `resolve_place`. A niladic
     // closure's `()` is Void (`TUPLE_TYPE`), not a boxed empty Tuple.
-    let args_tuple = if let Some((value, value_ty, class_root)) = arg {
+    let args_tuple = if let Some(item) = arg {
         let tuple_owner = format!("Tuple{args_tuple_suffix}");
         let args_tuple = graph.alloc_value_var();
         graph.block_mut(block).operations.push(SpaceOperation {
@@ -5156,7 +5172,11 @@ pub(crate) fn emit_call_once(
             // instead of widening every `Tuple<*mut T>.__pos_0` reader to OBJECTPTR.
             // Bare `Tuple` is unit `()`: `TupleRepr.newtuple` of zero items is
             // `inputconst(Void, ())`, so `getattr(Tuple, __pos_0)` raises.
-            let value = emit_narrow(graph, block, value, &class_root);
+            let value = if item.gc_mut_ref_root.is_some() {
+                item.value
+            } else {
+                emit_narrow(graph, block, item.value, &item.class_root)
+            };
             graph.block_mut(block).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::FieldWrite {
@@ -5175,7 +5195,7 @@ pub(crate) fn emit_call_once(
                         scalar_word: None,
                     },
                     value: LinkArg::Value(value),
-                    ty: value_ty,
+                    ty: item.value_ty,
                 },
             });
         }
@@ -5192,7 +5212,7 @@ pub(crate) fn emit_call_once(
             result_ty,
         },
     });
-    call_result
+    Ok(call_result)
 }
 
 #[cfg(test)]
@@ -5210,11 +5230,17 @@ mod emit_callable_tests {
             &mut g,
             block,
             env,
-            Some((payload, ValueType::Ref(None), Some("PyObject".to_string()))),
+            Some(ClosureArgsItem {
+                value: payload,
+                value_ty: ValueType::Ref(None),
+                class_root: Some("PyObject".to_string()),
+                gc_mut_ref_root: None,
+            }),
             "test::closure",
             ValueType::Int,
             "<*mut PyObject>",
-        );
+        )
+        .expect("call_once payload class");
 
         let written = g.blocks[block.0]
             .operations
@@ -5238,6 +5264,81 @@ mod emit_callable_tests {
                     } if crate::model::cast_instance_root(&op.kind) == Some("PyObject")
                 )
         }));
+
+        let mut cell_g = FunctionGraph::new("test_call_once_mut_ref_cell");
+        let cell_block = cell_g.startblock;
+        let cell_env = cell_g
+            .push_op_var(cell_block, OpKind::ConstInt(7), true)
+            .unwrap();
+        let cell_payload = cell_g
+            .push_op_var(cell_block, OpKind::ConstRefNull, true)
+            .unwrap();
+        let cell_root = "MutRef<OperationError>".to_string();
+        emit_call_once(
+            &mut cell_g,
+            cell_block,
+            cell_env,
+            Some(ClosureArgsItem {
+                value: cell_payload,
+                value_ty: ValueType::Ref(Some(cell_root.clone())),
+                class_root: Some(cell_root.clone()),
+                gc_mut_ref_root: Some(cell_root.clone()),
+            }),
+            "test::closure",
+            ValueType::Int,
+            "<MutRef<OperationError>>",
+        )
+        .expect("call_once cell payload");
+        let (owner, write_ty) = cell_g.blocks[cell_block.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, ty, .. } if field.name == "__pos_0" => {
+                    Some((field.owner_root.clone(), ty.clone()))
+                }
+                _ => None,
+            })
+            .expect("closure Args tuple cell write");
+        let owner = owner.expect("tuple owner");
+        assert_eq!(
+            owner,
+            format!("Tuple<{cell_root}>"),
+            "synthetic Args owner must name the stored cell representation"
+        );
+        assert_eq!(write_ty, ValueType::Ref(Some(cell_root)));
+    }
+
+    #[test]
+    fn call_once_declines_a_raw_gc_mut_ref_payload() {
+        let mut g = FunctionGraph::new("test_call_once_fail_closed");
+        let block = g.startblock;
+        let env = g.push_op_var(block, OpKind::ConstInt(7), true).unwrap();
+        let payload = g.push_op_var(block, OpKind::ConstRefNull, true).unwrap();
+        let before = g.blocks[block.0].operations.len();
+        let err = emit_call_once(
+            &mut g,
+            block,
+            env,
+            Some(ClosureArgsItem {
+                value: payload,
+                value_ty: ValueType::Ref(None),
+                class_root: None,
+                gc_mut_ref_root: Some("MutRef<OperationError>".to_string()),
+            }),
+            "test::closure",
+            ValueType::Int,
+            "<&mut OperationError>",
+        )
+        .expect_err("raw GC &mut payload must decline");
+        assert!(
+            err.contains("synthetic FnOnce Args rewrites may only forward an existing MutRef cell"),
+            "{err}"
+        );
+        assert_eq!(
+            g.blocks[block.0].operations.len(),
+            before,
+            "fail-closed rewrite must not emit operations"
+        );
     }
 
     #[test]
@@ -5251,11 +5352,17 @@ mod emit_callable_tests {
             &mut g,
             block,
             env,
-            Some((payload, ValueType::Int, None)),
+            Some(ClosureArgsItem {
+                value: payload,
+                value_ty: ValueType::Int,
+                class_root: None,
+                gc_mut_ref_root: None,
+            }),
             "test::closure",
             ValueType::Int,
             "",
-        );
+        )
+        .expect("call_once unit tuple");
 
         let wrote_unit = g.blocks[block.0].operations.iter().any(|op| {
             matches!(
@@ -5285,7 +5392,8 @@ mod emit_callable_tests {
             "test::closure",
             ValueType::Int,
             "",
-        );
+        )
+        .expect("niladic call_once");
 
         let (args, _) = g.blocks[block.0]
             .operations
@@ -6842,7 +6950,7 @@ fn rewire_one_option_ok_or_else_try_site(
         &site.call_once_owner,
         site.error_ty.clone(),
         "",
-    );
+    )?;
     if exc.target == graph.exceptblock {
         crate::front::exc_from_raise::set_raise_from_instance(graph, none_bb, error);
     } else {
@@ -11390,7 +11498,12 @@ fn emit_toint_overflow_mapper(
         site.fn_item_segments.as_deref(),
         None,
         None,
-        Some((dummy, site.err_ty.clone(), site.err_class_root.clone())),
+        Some(ClosureArgsItem {
+            value: dummy,
+            value_ty: site.err_ty.clone(),
+            class_root: site.err_class_root.clone(),
+            gc_mut_ref_root: None,
+        }),
         site.mapped_err_ty.clone(),
         &site.args_tuple_suffix,
     )?;

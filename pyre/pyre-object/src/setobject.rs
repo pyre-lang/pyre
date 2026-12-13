@@ -1068,6 +1068,18 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
         unreachable!("AbstractUnwrappedSetStrategy::key_from_pinned")
     }
 
+    /// Pack a non-GC key into an `i64` word for [`KeySnap::plain`].
+    fn key_to_plain(&self, key: Self::Key) -> i64 {
+        let _ = key;
+        unreachable!("AbstractUnwrappedSetStrategy::key_to_plain")
+    }
+
+    /// Rebuild a non-GC key from [`KeySnap::plain`].
+    fn key_from_plain(&self, word: i64) -> Self::Key {
+        let _ = word;
+        unreachable!("AbstractUnwrappedSetStrategy::key_from_plain")
+    }
+
     /// `walk_gc_refs` for one key. `i64` has nothing to visit.
     ///
     /// `iter_mut_for_trace` yields `&Key`. The visitor needs the key-block
@@ -1150,13 +1162,13 @@ macro_rules! on_unwrapped {
     }};
 }
 
-struct KeySnap<K> {
+struct KeySnap {
     /// Parallel to `entry_slots`. `false` is a tombstone.
     live: Vec<bool>,
     /// Shadow-stack index of each live GC key, in slot order.
     pins: Vec<usize>,
     /// Live `i64` keys, in slot order. Empty when [`key_is_gc_ref`] is set.
-    plain: Vec<K>,
+    plain: Vec<i64>,
     /// Insertion digests parallel to the live keys.
     /// Empty unless [`AbstractUnwrappedSetStrategy::stores_insertion_hash`].
     hashes: Vec<i64>,
@@ -1180,10 +1192,7 @@ unsafe fn key_at_slot<S: AbstractUnwrappedSetStrategy>(
 /// are therefore pinned, and later reads go through that pin. `i64` keys are
 /// not pointers. `try_gc_alloc_stable_raw` is not used here, so this snapshot
 /// is taken before any collecting `wrap`.
-unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
-    strategy: &S,
-    set_slot: usize,
-) -> KeySnap<S::Key> {
+unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(strategy: &S, set_slot: usize) -> KeySnap {
     let (n, index_len) = {
         let set = unsafe { &*(crate::gc_roots::shadow_stack_get(set_slot) as *const W_SetObject) };
         let storage = unsafe { &*strategy.storage_ptr(set) };
@@ -1207,7 +1216,7 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
             let _ = strategy.pin_key(key);
             pins.push(idx);
         } else {
-            plain.push(key);
+            plain.push(strategy.key_to_plain(key));
         }
     }
     let nlive = if strategy.key_is_gc_ref() {
@@ -1227,13 +1236,13 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
 
 unsafe fn snap_key<S: AbstractUnwrappedSetStrategy>(
     strategy: &S,
-    snap: &KeySnap<S::Key>,
+    snap: &KeySnap,
     live_index: usize,
 ) -> S::Key {
     let key = if strategy.key_is_gc_ref() {
         strategy.key_from_pinned(crate::gc_roots::shadow_stack_get(snap.pins[live_index]))
     } else {
-        snap.plain[live_index]
+        strategy.key_from_plain(snap.plain[live_index])
     };
     if strategy.stores_insertion_hash() {
         strategy.key_with_insertion_hash(key, snap.hashes[live_index])
@@ -2071,6 +2080,12 @@ impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
     }
     unsafe fn wrap(&self, key: i64) -> PyObjectRef {
         crate::w_int_new(key)
+    }
+    fn key_to_plain(&self, key: i64) -> i64 {
+        key
+    }
+    fn key_from_plain(&self, word: i64) -> i64 {
+        word
     }
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool {
         // `IntegerSetStrategy.may_contain_equal_elements`.

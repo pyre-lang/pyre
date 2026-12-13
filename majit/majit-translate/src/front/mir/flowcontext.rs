@@ -29,18 +29,27 @@ pub(in crate::front::mir) struct AtomicShadow {
 pub(crate) const KEEPALIVE_UNTIL_HERE_PATH: &str =
     "rpython::rlib::objectmodel::keepalive_until_here";
 
-/// The `(base, index)` operands of a devirtualized workspace index call,
-/// recorded for the paired `*p = v` write.  Each operand keeps the
-/// resolving-block Variable plus its source MIR local (`None` for a
-/// constant operand) so the write site can re-resolve through
-/// `local_var` after the operand is rebound across the call's block
-/// split.  See [`Lowering::index_elem_alias`].
+/// The `(base, index)` operands of a devirtualized index call, recorded
+/// for the paired `*p = v` write.
+///
+/// Workspace / Vec / items-pointer consumers keep the resolving-block
+/// Variable plus its source MIR local (`None` for a constant operand)
+/// so the write site can re-resolve through `local_var` after the
+/// operand is rebound across the call's block split. Fixed-array
+/// `IndexMut` sets [`Self::captured_operands`] and consumes those
+/// Variables directly; `finish` threads them with `ssa.py`
+/// `SSA_to_SSI` (`thread_undefined_op_operands`), so a later binding
+/// of the MIR local cannot redirect the store.
+/// See [`Lowering::index_elem_alias`].
 #[derive(Clone)]
 pub(in crate::front::mir) struct IndexElemAlias {
     pub(in crate::front::mir) base_local: Option<usize>,
     pub(in crate::front::mir) base_var: Variable,
     pub(in crate::front::mir) index_local: Option<usize>,
     pub(in crate::front::mir) index_var: Variable,
+    /// Consume the call-time SSA operands. Finish threads them into
+    /// block-local inputargs (ssa.py SSA_to_SSI).
+    pub(in crate::front::mir) captured_operands: bool,
     /// External item bank the source-level list exposes.  This can differ
     /// from the Rust pointee spelling: `[str]` is physically `GcArray(GCREF)`
     /// but its get/set boundary is `StringRepr`.
@@ -434,13 +443,17 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// getarrayitem instead and the paired `*p = v` write
     /// ([`Lowering::emit_projection_write`] `Deref` arm) consults
     /// this map to emit `ArrayWrite` rather than the opaque
-    /// `__deref_write` marker.  The base/index are kept as both the
-    /// resolving-block Variable and their source MIR local: the write
-    /// usually lands in a later block (the index call terminates its
-    /// own block), where the operands have been rebound to fresh
-    /// inputarg Variables, so the consumer re-resolves through
-    /// `local_var` by local and only falls back to the recorded
-    /// Variable for a base/index without a backing local (a constant).
+    /// `__deref_write` marker.  Workspace / Vec / items-pointer
+    /// consumers keep the base/index as both the resolving-block
+    /// Variable and their source MIR local: the write usually lands
+    /// in a later block (the index call terminates its own block),
+    /// where the operands have been rebound to fresh inputarg
+    /// Variables, so the consumer re-resolves through `local_var` by
+    /// local and only falls back to the recorded Variable for a
+    /// base/index without a backing local (a constant). Fixed-array
+    /// `IndexMut` records [`IndexElemAlias::captured_operands`] and
+    /// consumes the call-time Variables; `finish` threads them
+    /// (`ssa.py` `SSA_to_SSI`) instead of re-reading the MIR locals.
     pub(in crate::front::mir) index_elem_alias: std::collections::HashMap<usize, IndexElemAlias>,
     /// MIR locals bound by `ptr::add` or `Vec::index_mut` whose result is
     /// used only as `(*dest).field` / `(*dest).field[i]` on a struct
@@ -487,6 +500,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// are not `&mut T`, so [`Lowering::gc_mut_ref_param_root`] keeps
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
+    pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -1089,7 +1103,17 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // one `PyObjectRef` and `pin_roots` takes the slice; the
         // `RootScope` method form puts `&self` first, so stamping index 1
         // there annotates the receiver and leaves the GC pointer untouched.
-        let class_root = if let Some((_, class_root)) = &cell_stamp {
+        let closure_args_root = (closure_args_tuple_param_local(locals, llbc, trait_impl_id)
+            == Some(i))
+        .then(|| tyref_closure_args_tuple_suffix(param_ty, llbc))
+        .filter(|suffix| !suffix.is_empty())
+        .map(|suffix| format!("Tuple{suffix}"));
+        if let Some(root) = &closure_args_root {
+            ty = ValueType::Ref(Some(root.clone()));
+        }
+        let class_root = if let Some(root) = closure_args_root {
+            Some(root)
+        } else if let Some((_, class_root)) = &cell_stamp {
             Some(class_root.clone())
         } else if i == arg_count && gc_root_pin_path(&graph.name) {
             Some("GCREF".to_string())
@@ -1881,23 +1905,27 @@ impl<'a> Lowering<'a> {
     ) -> Result<Self, LowerError> {
         let copied_from_base = crate::flowspace::model::next_var_id();
         let gc_mut_ref_params = gc_mut_ref_param_locals(
-            &body.locals,
+            body,
             llbc,
             tombstoned_leaves,
             gc_struct_ids,
             self_dont_look_inside,
             raw_alloc_flavor_structs,
             struct_fields,
+            trait_impl_id,
         );
         let gc_mut_ref_option_params = gc_mut_ref_option_param_locals(
-            &body.locals,
+            body,
             llbc,
             tombstoned_leaves,
             gc_struct_ids,
             self_dont_look_inside,
             raw_alloc_flavor_structs,
             struct_fields,
+            trait_impl_id,
         );
+        let closure_args_tuple_param =
+            closure_args_tuple_param_local(&body.locals, llbc, trait_impl_id);
         let n_locals = body.locals.locals.len();
         let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
             pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
@@ -2096,7 +2124,16 @@ impl<'a> Lowering<'a> {
                 raw_alloc_flavor_structs,
                 struct_fields,
             );
-            let class_root = if let Some((_, class_root)) = &cell_stamp {
+            let closure_args_root = (closure_args_tuple_param == Some(i))
+                .then(|| tyref_closure_args_tuple_suffix(param_ty, llbc))
+                .filter(|suffix| !suffix.is_empty())
+                .map(|suffix| format!("Tuple{suffix}"));
+            if let Some(root) = &closure_args_root {
+                ty = ValueType::Ref(Some(root.clone()));
+            }
+            let class_root = if let Some(root) = closure_args_root {
+                Some(root)
+            } else if let Some((_, class_root)) = &cell_stamp {
                 Some(class_root.clone())
             } else if i == arg_count && gc_root_pin_path(&graph.name) {
                 Some("GCREF".to_string())
@@ -2751,6 +2788,7 @@ impl<'a> Lowering<'a> {
             atomic_ref_place: std::collections::HashMap::new(),
             gc_mut_ref_params,
             gc_mut_ref_option_params,
+            closure_args_tuple_param,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -4443,23 +4481,31 @@ impl<'a> Lowering<'a> {
                         self.gc_mut_ref_params.insert(dest_local);
                     }
                 }
-                // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
-                // whose repr is a GC-reference cell yields that cell, not
-                // the tuple or the pointee. Preserve it across a local copy
-                // and the subsequent exclusive reborrow.
+                // `rtuple.py` `TupleRepr.items_r` / `getitem_internal`:
+                // each item keeps its own repr through any tuple
+                // projection. A bare `&mut GC` item is a cell only on
+                // the closure Args tuple (`closure_args_tuple_param`);
+                // an `Option<&mut GC>` item is already the nullable
+                // cell and stays one on a data tuple too.
                 if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
                     && field.get("Field").is_some()
                     && tyref_is_tuple(&inner.ty, self.llbc)
                 {
-                    if tyref_gc_mut_ref_cell_root(
-                        &src.ty,
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    )
-                    .is_some()
+                    let closure_args_item = matches!(
+                        inner.kind,
+                        PlaceKind::Local(local)
+                            if Some(local as usize) == self.closure_args_tuple_param
+                    );
+                    if closure_args_item
+                        && tyref_gc_mut_ref_cell_root(
+                            &src.ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .is_some()
                     {
                         self.gc_mut_ref_params.insert(dest_local);
                     } else if tyref_option_gc_mut_ref_cell_root(

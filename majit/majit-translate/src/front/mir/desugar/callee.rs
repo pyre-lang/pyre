@@ -1,6 +1,7 @@
 //! Callee classification helpers (fn-ptr family, registered paths, dest-ref tracing).
 
 use super::*;
+use crate::front::mir::views::tyref_array_parts;
 
 /// Which PBC family an `OpKind::IndirectCall` through a bare function
 /// pointer carries — the `c_graphs` argument `FunctionReprBase.call`
@@ -4062,18 +4063,31 @@ pub(in crate::front::mir) fn array_index_regular_unchecked_leaf(
     let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
         return None;
     };
-    llbc.fn_by_id(*id).and_then(|fd| {
-        impl_method_owner_for_fundecl(llbc, fd).and_then(|(owner, leaf)| {
-            if owner != "array" {
-                return None;
+    let fd = llbc.fn_by_id(*id)?;
+    let names = &fd.item_meta.name;
+    let leaf_pos = names
+        .iter()
+        .rposition(|s| matches!(s, NameSeg::Ident { .. }))?;
+    let NameSeg::Ident { ident: (leaf, _) } = &names[leaf_pos] else {
+        return None;
+    };
+    let leaf = match leaf.as_str() {
+        "index" => "index",
+        "index_mut" => "index_mut",
+        _ => return None,
+    };
+    let path = fd.item_meta.name_path_str();
+    if path.starts_with("core::array::") || path.starts_with("std::array::") {
+        let impl_seg = names.get(leaf_pos.checked_sub(1)?)?;
+        if let Some(self_node) = impl_payload_self_ty(llbc, impl_seg) {
+            let self_ty = TyRef::Other(self_node.clone().into());
+            if tyref_array_parts(&self_ty, llbc).is_some() {
+                return Some(leaf);
             }
-            match leaf.as_str() {
-                "index" => Some("index"),
-                "index_mut" => Some("index_mut"),
-                _ => None,
-            }
-        })
-    })
+        }
+    }
+    let (owner, _) = impl_method_owner_for_fundecl(llbc, fd)?;
+    (owner == "array").then_some(leaf)
 }
 
 /// `Vec<T>::index(_mut)(RangeFull)` creates only a borrowed whole-list view.

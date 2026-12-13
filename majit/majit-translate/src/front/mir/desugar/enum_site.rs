@@ -1748,6 +1748,7 @@ impl<'a> Lowering<'a> {
                     fn_item_resolved_path: None,
                     fn_item_ctor: None,
                     args_tuple_suffix: String::new(),
+                    gc_mut_ref_root: None,
                     call_result_ty: ValueType::Ref(None),
                     call_result_class: None,
                     carrier_recv,

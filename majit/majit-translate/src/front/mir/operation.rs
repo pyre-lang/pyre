@@ -1403,6 +1403,7 @@ impl<'a> Lowering<'a> {
                 base_var: args[0].clone(),
                 index_local: arg_locals.get(1).copied().flatten(),
                 index_var: args[1].clone(),
+                captured_operands: false,
                 item_ty: ValueType::Int,
                 array_type_id: None,
                 rust_vec: None,
@@ -3174,17 +3175,27 @@ impl<'a> Lowering<'a> {
                     .cloned()
                 {
                     // `*p = val` where `p` was bound by a
-                    // devirtualized workspace `index_mut` call is the
-                    // write half of `arr[i] = val` — emit the array
-                    // write directly (setarrayitem).  The index call
-                    // terminates its own block, so the base/index
-                    // operands are typically rebound to fresh inputarg
-                    // Variables here; re-resolve them through
-                    // `local_var` by their source local and fall back
-                    // to the recorded Variable for a constant operand.
+                    // devirtualized `index_mut` call is the write half
+                    // of `arr[i] = val` — emit the array write
+                    // directly (setarrayitem). Workspace / Vec
+                    // consumers re-resolve through `local_var` because
+                    // the index call terminates its own block and
+                    // those locals may be rebound to fresh inputarg
+                    // Variables here. Fixed-array `IndexMut` captured
+                    // the call-time Variables (`rlist.py`
+                    // `rtype_setitem` / `ll_setitem_fast`); `ssa.py`
+                    // `SSA_to_SSI` threads them into this block, so a
+                    // later binding of the MIR local cannot redirect
+                    // the store.
                     let base_var = alias.base_var.clone();
-                    let mut arr = self.realias_operand(alias.base_local, alias.base_var);
-                    let idx = self.realias_operand(alias.index_local, alias.index_var);
+                    let (mut arr, idx) = if alias.captured_operands {
+                        (alias.base_var, alias.index_var)
+                    } else {
+                        (
+                            self.realias_operand(alias.base_local, alias.base_var),
+                            self.realias_operand(alias.index_local, alias.index_var),
+                        )
+                    };
                     // The read already used `ll_items` (`block`). Preferring
                     // the wrapper local here would cast `BytesArray` to
                     // `[str]` without that field (`ll_setitem_fast`).
@@ -5231,6 +5242,30 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    fn data_tuple_borrowed_error_payload(&self, operand: &Operand) -> Option<(usize, Place)> {
+        let local = operand_local(Some(operand))?;
+        let borrowed = self.atomic_ref_place.get(&local)?.clone();
+        let operand_ty = operand_tyref(operand)?;
+        if !tyref_is_error_carrier(&borrowed.ty, self.llbc)
+            || tyref_gc_mut_ref_cell_root(
+                operand_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .is_none()
+            || !matches!(
+                self.place_borrow_takes_address(&borrowed, operand_ty),
+                BorrowAddress::None
+            )
+        {
+            return None;
+        }
+        Some((local, borrowed))
+    }
+
     /// Build the IR for an Rvalue. Returns `(op, result_var)` — `op` is
     /// the `OpKind` to push onto the current block, `result_var` is the
     /// Variable the destination local should be bound to. `op` is
@@ -7050,6 +7085,24 @@ impl<'a> Lowering<'a> {
             // `CallTarget::SyntheticTransparentCtor` for the later rewrites
             // that still match that shape.
             Rvalue::Aggregate(kind, operands) => {
+                if aggregate_kind_is_tuple(&kind) {
+                    let args_tuples = fn_family_args_tuple_operands(self.body, self.llbc);
+                    let is_fn_family_args = dest_local
+                        .and_then(|local| args_tuples.get(local))
+                        .is_some_and(Option::is_some);
+                    if !is_fn_family_args {
+                        for (index, operand) in operands.iter().enumerate() {
+                            if let Some((local, borrowed)) =
+                                self.data_tuple_borrowed_error_payload(operand)
+                            {
+                                return Err(LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: data tuple field {index} stores GC mutable-borrow local {local} as the payload word from {:?}; place_borrow_takes_address returned BorrowAddress::None",
+                                    borrowed.kind
+                                )));
+                            }
+                        }
+                    }
+                }
                 if frame_box::erased_tyref_lowering(dest_ty, self.llbc).is_some() {
                     let chosen =
                         frame_box::construction_operand(dest_ty, self.llbc, &operands, self.body)
@@ -7317,7 +7370,43 @@ impl<'a> Lowering<'a> {
                                 continue;
                             }
                             let op_ty = operand_tyref(&op).map(clone_tyref);
+                            let is_fn_args_source = tyref_is_tuple(dest_ty, self.llbc)
+                                && dest_local
+                                    .and_then(|local| {
+                                        fn_family_args_tuple_operands(self.body, self.llbc)
+                                            .get(local)
+                                            .cloned()
+                                            .flatten()
+                                    })
+                                    .is_some();
+                            let cell_root = if is_fn_args_source {
+                                op_ty.as_ref().and_then(|ty| {
+                                    tyref_gc_mut_ref_cell_root(
+                                        ty,
+                                        self.llbc,
+                                        self.tombstoned_leaves,
+                                        self.gc_struct_ids,
+                                        &self.raw_alloc_flavor_structs,
+                                        self.struct_fields,
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            let unwrap_source_cell = if let Some(root) = cell_root {
+                                match self
+                                    .classify_gc_mut_ref_arg(operand_local(Some(&op)), Some(&op))?
+                                {
+                                    GcMutRefArg::CellParam(_) => Some(root),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
                             let mut var = self.resolve_operand(mir_bb, op)?;
+                            if let Some(root) = unwrap_source_cell {
+                                var = self.emit_gc_mut_ref_field_read(mir_bb, var, &root);
+                            }
                             // Field of an aggregate. Same `UnionError`
                             // adaptation as [`Self::emit_projection_write`].
                             if let Some(ty) = op_ty.as_ref()
@@ -14448,15 +14537,7 @@ impl<'a> Lowering<'a> {
                     // An unresolved projected type (a closure's `tupled_args`
                     // typed as the trait's `Args` parameter) falls back to
                     // the tuple's own element generics.
-                    let ty = tuple_element_field_value_type(
-                        &place_ty,
-                        tyref_tuple_element(&inner.ty, idx, self.llbc),
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    );
+                    let ty = self.tuple_item_value_type_for_place(&inner, idx, &place_ty);
                     let res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -14526,7 +14607,7 @@ impl<'a> Lowering<'a> {
                             )));
                         }
                         // idx == 0: fall through to the base-collapse below.
-                    } else if !tyref_tuple_suffix(&inner.ty, self.llbc).is_empty() {
+                    } else if !self.tuple_suffix_for_place(&inner).is_empty() {
                         // Same spelling the construction-side FieldWrite
                         // chain records for builtin tuple aggregates
                         // (`aggregate_ctor_name` id atom + the per-shape
@@ -14534,7 +14615,8 @@ impl<'a> Lowering<'a> {
                         // types), so read and write attrs key under one
                         // owner. An unresolved suffix is the bare `Tuple`
                         // lattice, not a class named `Tuple`.
-                        let owner = format!("Tuple{}", tyref_tuple_suffix(&inner.ty, self.llbc));
+                        let owner = format!("Tuple{}", self.tuple_suffix_for_place(&inner));
+                        let ty = self.tuple_item_value_type_for_place(&inner, idx, &place_ty);
                         // The element type as the tuple type spells it.  A
                         // closure's `call_once` body reads its `tupled_args`
                         // through a place whose projected type Charon leaves
@@ -14577,15 +14659,7 @@ impl<'a> Lowering<'a> {
                         } else {
                             base
                         };
-                        let ty = tuple_element_field_value_type(
-                            &place_ty,
-                            element_ty,
-                            self.llbc,
-                            self.tombstoned_leaves,
-                            self.gc_struct_ids,
-                            &self.raw_alloc_flavor_structs,
-                            self.struct_fields,
-                        );
+                        // The role-sensitive item type was computed before consuming inner.
                         let res = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -15447,6 +15521,66 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: Place::Unknown"
             ))),
         }
+    }
+
+    fn place_is_closure_args_param(&self, place: &Place) -> bool {
+        matches!(
+            place.kind,
+            PlaceKind::Local(local)
+                if Some(local as usize) == self.closure_args_tuple_param
+        )
+    }
+
+    fn tuple_suffix_for_place(&self, place: &Place) -> String {
+        if self.place_is_closure_args_param(place) {
+            tyref_closure_args_tuple_suffix(&place.ty, self.llbc)
+        } else {
+            tyref_tuple_suffix(&place.ty, self.llbc)
+        }
+    }
+
+    fn tuple_item_value_type_for_place(
+        &self,
+        tuple: &Place,
+        index: usize,
+        place_ty: &TyRef,
+    ) -> ValueType {
+        let element_ty = tyref_tuple_element(&tuple.ty, index, self.llbc);
+        if self.place_is_closure_args_param(tuple)
+            && let Some(root) = element_ty
+                .as_ref()
+                .and_then(|ty| {
+                    tyref_gc_mut_ref_cell_root(
+                        ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                })
+                .or_else(|| {
+                    tyref_gc_mut_ref_cell_root(
+                        place_ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                })
+        {
+            return ValueType::Ref(Some(root));
+        }
+        tuple_element_field_value_type(
+            place_ty,
+            element_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
     }
 
     /// Resolve a Charon `Field` projection payload to the

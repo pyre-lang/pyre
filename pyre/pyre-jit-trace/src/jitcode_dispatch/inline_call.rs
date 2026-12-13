@@ -8878,7 +8878,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             if !match_signature_outcome_is_ok(ctx, result) {
                 if binder_can_cut() {
                     consume_published_residual_error_for_cut(ctx);
-                    cut_declined_subwalk(ctx, saved_pos);
+                    binder_rewind.cut(ctx);
                     return Ok(None);
                 }
                 drop(args_box);
@@ -8904,7 +8904,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
                     holders.join("; ")
                 );
                 if binder_can_cut() {
-                    cut_declined_subwalk(ctx, saved_pos);
+                    binder_rewind.cut(ctx);
                     drop(args_box);
                     return Ok(None);
                 }
@@ -8926,7 +8926,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             // `parse_into_scope` format `fnname() ` + getmsg.
             if binder_can_cut() {
                 consume_published_residual_error_for_cut(ctx);
-                cut_declined_subwalk(ctx, saved_pos);
+                binder_rewind.cut(ctx);
                 return Ok(None);
             }
             drop(args_box);
@@ -8942,7 +8942,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         }
         Ok(_) => {
             if binder_can_cut() {
-                cut_declined_subwalk(ctx, saved_pos);
+                binder_rewind.cut(ctx);
                 return Ok(None);
             }
             drop(args_box);
@@ -8962,7 +8962,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             // `pyjitpl.py do_residual_or_indirect_call`: walker cannot
             // `setup_call` this jitcode (`bytecode_for_address` analogue).
             if binder_can_cut() {
-                cut_declined_subwalk(ctx, saved_pos);
+                binder_rewind.cut(ctx);
                 return Ok(None);
             }
             drop(args_box);
@@ -9066,7 +9066,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         Ok(Some(outcome)) => Ok(Some(outcome)),
         Ok(None) => {
             if binder_can_cut() {
-                cut_declined_subwalk(ctx, saved_pos);
+                binder_rewind.cut(ctx);
                 Ok(None)
             } else {
                 // The binder already executed an effect (a journaled store or an
@@ -11718,7 +11718,6 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                 );
             }
             rewind.cut(ctx);
-            ctx.session.borrow_mut().crossed_inline_subwalk = false;
 
             return Ok(None);
         }
@@ -12209,7 +12208,6 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         // recorded-but-unexecuted residuals the cut removes.
         Err(ref error) if wrapper_capability_gap(error) && rewind.nothing_applied() => {
             rewind.cut(ctx);
-            ctx.session.borrow_mut().crossed_inline_subwalk = false;
 
             return Ok(None);
         }
@@ -26414,6 +26412,11 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         // the helper (`do_residual_call`) the same way
         // `try_execute_residual_call_via_executor_inner` does.
         Err(error @ DispatchError::GuardResumeCoordinateUnavailable { .. }) => {
+            // `handle_operation_error_attach_tb__AccessDirect_None` operates on
+            // the live virtualizable frame (`AccessDirect`); cutting and
+            // residualizing it through a plain `fnaddr` call cannot pass or
+            // sync an unforced virtualizable, so a decline must propagate and
+            // cancel to blackhole.
             if sub_body.jitcode_index
                 == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
             {
@@ -26444,6 +26447,8 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             )
         }
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
+            // See the `GuardResumeCoordinateUnavailable` arm above: this
+            // `AccessDirect` helper must not be residualized via `fnaddr`.
             if sub_body.jitcode_index
                 == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
             {

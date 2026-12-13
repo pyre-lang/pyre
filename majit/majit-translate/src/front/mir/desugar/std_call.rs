@@ -707,6 +707,20 @@ fn rvalue_item_ptr_label(rvalue: &Rvalue) -> &'static str {
     }
 }
 
+pub(in crate::front::mir) fn regular_call_is_fn_family(reg: &RegularCall, llbc: &Llbc) -> bool {
+    let CallKind::Trait(v) = &reg.kind else {
+        return false;
+    };
+    trait_payload_path_and_method(v, llbc).is_some_and(|(trait_path, method_leaf)| {
+        matches!(
+            (trait_path.as_str(), method_leaf.as_str()),
+            ("core::ops::function::FnOnce", "call_once")
+                | ("core::ops::function::Fn", "call")
+                | ("core::ops::function::FnMut", "call_mut")
+        )
+    })
+}
+
 impl<'a> Lowering<'a> {
     /// `w_obj._utf8` — narrow the `PyObjectRef` receiver to
     /// `W_UnicodeObject` and read its `value` field, the rstr `STR`
@@ -8209,17 +8223,7 @@ impl<'a> Lowering<'a> {
     /// `CallKind::Trait` naming `core::ops::function::FnOnce::call_once` /
     /// `Fn::call` / `FnMut::call_mut`. The generated shim for a function item.
     pub(in crate::front::mir) fn is_fn_family_call_once(&self, reg: &RegularCall) -> bool {
-        let CallKind::Trait(v) = &reg.kind else {
-            return false;
-        };
-        trait_payload_path_and_method(v, self.llbc).is_some_and(|(trait_path, method_leaf)| {
-            matches!(
-                (trait_path.as_str(), method_leaf.as_str()),
-                ("core::ops::function::FnOnce", "call_once")
-                    | ("core::ops::function::Fn", "call")
-                    | ("core::ops::function::FnMut", "call_mut")
-            )
-        })
+        regular_call_is_fn_family(reg, self.llbc)
     }
 
     /// rustc's `FnOnce`/`Fn`/`FnMut` shim for a function item unpacks
@@ -8323,6 +8327,18 @@ impl<'a> Lowering<'a> {
         let Some(plan) = array_from_fn_plan(call, self.llbc) else {
             return Ok(false);
         };
+        if tyref_gc_mut_ref_cell_root(
+            &plan.idx_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some()
+        {
+            return Ok(false);
+        }
         let n = usize::try_from(plan.n).map_err(|_| {
             LowerError::Unsupported(format!(
                 "bb{mir_bb}: array::from_fn length does not fit usize"
@@ -8362,11 +8378,17 @@ impl<'a> Lowering<'a> {
                 },
             });
             let tuple_shape = self.aggregate_shape(&tuple_kind, &plan.args_ty, 1)?;
-            let AggregateShape::Ctor(tuple_ctor) = tuple_shape else {
+            let AggregateShape::Ctor(mut tuple_ctor) = tuple_shape else {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: array::from_fn args tuple is not an aggregate"
                 )));
             };
+            let owner = format!(
+                "Tuple{}",
+                tyref_closure_args_tuple_suffix(&plan.args_ty, self.llbc)
+            );
+            tuple_ctor.target = CallTarget::synthetic_transparent_ctor(&owner);
+            tuple_ctor.result_owner = owner;
             let args_tuple = self.emit_tuple_ctor_with_typed_fields(
                 bb_id,
                 &tuple_ctor,

@@ -18032,6 +18032,1108 @@ fn fn_item_call_once_gc_mut_ref_matches_direct_call() {
     );
 }
 
+fn closure_args_call_once_gc_mut_ref_fixture() -> Llbc {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {
+            "regions": [],
+            "types": [mut_ref.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let err_place = place(serde_json::json!({"Local": 1}), &pyerror_ty);
+    let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
+    let mut_place = place(serde_json::json!({"Local": 4}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 5}), &tuple_ty);
+    let after_place = place(serde_json::json!({"Local": 6}), &unit);
+    let dest_place = place(serde_json::json!({"Local": 0}), &pyerror_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "closure_args_call_once"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pyerror_ty.clone(), env_ty.clone()],
+            "output": pyerror_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &pyerror_ty),
+                        local(1, Some("err"), &pyerror_ty),
+                        local(2, Some("env"), &env_ty),
+                        local(3, Some("before"), &pyerror_ty),
+                        local(4, Some("err_ref"), &mut_ref),
+                        local(5, Some("args"), &tuple_ty),
+                        local(6, Some("after"), &unit)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 3}), &pyerror_ty),
+                                    {"Use": [{"Read": err_place.clone()}, "No"]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    mut_place.clone(),
+                                    {"Ref": {
+                                        "place": err_place.clone(),
+                                        "kind": "Mut",
+                                        "ptr_metadata": null
+                                    }}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place.clone(),
+                                    {"Aggregate": ["Tuple", [{"Read": mut_place.clone()}]]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Trait": [
+                                                    {
+                                                        "kind": "Unknown",
+                                                        "trait_decl_ref": {
+                                                            "skip_binder": {"id": 1}
+                                                        }
+                                                    },
+                                                    0
+                                                ]},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [
+                                            {"Read": env_place},
+                                            {"Read": args_place}
+                                        ]
+                                    },
+                                    "dest": after_place,
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "UnwindResume"}
+                    },
+                    {
+                        "statements": [{
+                            "span": span,
+                            "kind": {"Assign": [
+                                dest_place,
+                                {"Use": [{"Read": err_place}, "No"]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), pyerror, payload, env],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes())
+        .expect("closure Args call_once &mut PyError fixture Llbc parses")
+}
+
+fn is_call_once_target(target: &CallTarget) -> bool {
+    match target {
+        CallTarget::Method { name, .. } => name == "call_once",
+        CallTarget::FunctionPath { segments, .. } => {
+            segments.last().map(String::as_str) == Some("call_once")
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn closure_args_call_once_installs_gc_mut_ref_cell_and_writeback() {
+    let llbc = closure_args_call_once_gc_mut_ref_fixture();
+    assert_eq!(
+        llbc.type_by_id(1).unwrap().item_meta.name_path_str(),
+        "error::PyError"
+    );
+    assert_eq!(
+        llbc.type_by_id(2).unwrap().item_meta.name_path_str(),
+        "fixture::Payload"
+    );
+    assert_eq!(
+        llbc.type_by_id(3).unwrap().item_meta.name_path_str(),
+        "fixture::Env"
+    );
+    let mut_ty: TyRef = serde_json::from_value(serde_json::json!({
+        "Ref": ["Erased", {"Adt": {"id": 1}}, "Mut"]
+    }))
+    .unwrap();
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let cell_root =
+        super::tyref_gc_mut_ref_cell_root(&mut_ty, &llbc, tomb, &gc_struct_ids, &raw, None);
+    assert!(
+        cell_root
+            .as_deref()
+            .is_some_and(|root| root.starts_with("MutRef<") && root.contains("PyError")),
+        "fixture &mut PyError must occupy a MutRef cell, got {cell_root:?}"
+    );
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| {
+            fd.item_meta
+                .name_path_str()
+                .ends_with("closure_args_call_once")
+        })
+        .expect("caller FunDecl");
+    let body = fd.unstructured().expect("caller body");
+    let discovered = super::fn_family_args_tuple_operands(&body, &llbc);
+    assert!(
+        discovered.iter().any(Option::is_some),
+        "Fn-family Args tuple must be discovered; locals={discovered:?}"
+    );
+    let graph = crate::test_support::lower_function(&llbc, "closure_args_call_once")
+        .expect("lower Fn-family call_once of a closure over &mut PyError");
+    let ops = graph_ops(&graph);
+    let tuple_ty: TyRef = serde_json::from_value(serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {"types": [
+                {"Ref": ["Erased", {"Adt": {"id": 1}}, "Mut"]}
+            ]}
+        }
+    }))
+    .unwrap();
+    let expected_args_owner = format!("Tuple<{}>", cell_root.as_ref().unwrap());
+    assert_eq!(
+        format!(
+            "Tuple{}",
+            super::tyref_closure_args_tuple_suffix(&tuple_ty, &llbc)
+        ),
+        expected_args_owner,
+        "Args must use the MutRef item representation"
+    );
+    let expected_data_owner = format!("Tuple{}", super::tyref_tuple_suffix(&tuple_ty, &llbc));
+    assert!(
+        !expected_data_owner.contains("MutRef<"),
+        "the same Rust type in a data-tuple role keeps its payload representation"
+    );
+    assert_ne!(expected_args_owner, expected_data_owner);
+
+    let cell_ctor = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name.starts_with("MutRef<") && name.contains("PyError")
+        )
+    });
+    let cell_ctor = cell_ctor.expect(&format!(
+        "SyntheticTransparentCtor for MutRef<PyError>; ops={ops:?}"
+    ));
+    let cell_var = ops[cell_ctor]
+        .result
+        .as_ref()
+        .expect("MutRef cell constructor result");
+    let payload_write = ops.iter().skip(cell_ctor).find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            base, field, value, ..
+        } if base.id() == cell_var.id()
+            && field.name == "value"
+            && field
+                .owner_root
+                .as_deref()
+                .is_some_and(|root| root.starts_with("MutRef<") && root.contains("PyError")) =>
+        {
+            value.as_variable().cloned()
+        }
+        _ => None,
+    });
+    let payload_write = payload_write.expect(&format!(
+        "FieldWrite MutRef<PyError>.value = original payload; ops={ops:?}"
+    ));
+
+    let tuple_cell_write = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite {
+            field,
+            value,
+            ty,
+            ..
+        } if field.name == "__pos_0"
+            && field.owner_root.as_deref() == Some(expected_args_owner.as_str())
+            && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<") && root.contains("PyError")) =>
+        {
+            Some((field.owner_root.clone(), value.as_variable().cloned()))
+        }
+        _ => None,
+    });
+    let (tuple_owner, written_cell) = tuple_cell_write.expect(&format!(
+        "tuple __pos_0 stores the MutRef cell; ops={ops:?}"
+    ));
+    let tuple_owner = tuple_owner.expect("tuple owner");
+    assert_eq!(
+        tuple_owner, expected_args_owner,
+        "Args tuple owner must name the MutRef item representation"
+    );
+    assert_eq!(
+        written_cell.as_ref().map(Variable::id),
+        Some(cell_var.id()),
+        "tuple __pos_0 must receive the MutRef cell; ops={ops:?}"
+    );
+
+    let call_once_idx = ops.iter().position(
+        |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+    );
+    let call_once_idx = call_once_idx.expect(&format!("Fn-family call_once Call; ops={ops:?}"));
+    assert!(
+        call_once_idx > cell_ctor,
+        "cell construction precedes the Fn-family Call"
+    );
+    let OpKind::Call {
+        args: call_args, ..
+    } = &ops[call_once_idx].kind
+    else {
+        panic!("call_once op");
+    };
+    let tuple_arg = call_args
+        .get(1)
+        .and_then(LinkArg::as_variable)
+        .expect("call_once receives the Args tuple");
+    assert!(
+        ops.iter().any(|op| {
+            op.result.as_ref() == Some(tuple_arg)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if name == &expected_args_owner
+                )
+        }),
+        "Fn-family Call arg 1 is the Tuple<MutRef<PyError>> Args tuple; ops={ops:?}"
+    );
+
+    let reload = ops
+        .iter()
+        .skip(call_once_idx)
+        .find_map(|op| match &op.kind {
+            OpKind::FieldRead { base, field, .. }
+                if base.id() == cell_var.id()
+                    && field.name == "value"
+                    && field.owner_root.as_deref().is_some_and(|root| {
+                        root.starts_with("MutRef<") && root.contains("PyError")
+                    }) =>
+            {
+                op.result.clone()
+            }
+            _ => None,
+        });
+    let reload = reload.expect(&format!(
+        "after the Call, FieldRead MutRef<PyError>.value; ops={ops:?}"
+    ));
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.exits.iter())
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first())
+        .and_then(LinkArg::as_variable)
+        .expect("return observes err after the call");
+    assert_eq!(
+        returned.id(),
+        reload.id(),
+        "the reloaded MutRef.value is the value observed from err after the call; payload={payload_write:?} ops={ops:?}"
+    );
+}
+
+fn data_tuple_error_carrier_fixture() -> (Llbc, super::Unstructured) {
+    use majit_charon_reader::ullbc::Unstructured;
+
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), pyerror, payload],
+        vec![],
+        vec![fixture_gctype_trait_decl()],
+        vec![fixture_gctype_impl_for(1)],
+    );
+    let span = fixture_span();
+    let pyerror_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let body: Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("err"), &pyerror_ty),
+                local(2, Some("err_ref"), &mut_ref),
+                local(3, Some("pair"), &tuple_ty)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    (llbc, body)
+}
+
+fn fixture_lowering<'a>(
+    llbc: &'a Llbc,
+    body: &'a super::Unstructured,
+    name: &str,
+    tomb: &'a std::collections::HashSet<String>,
+    gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc: &'a std::collections::HashSet<String>,
+    dont_look_inside: &'a std::collections::HashSet<String>,
+    accum: &'a super::AccumulatorFacts,
+    root_stack: &'a super::RootStackAnalyzer<'a>,
+) -> super::Lowering<'a> {
+    super::Lowering::new(
+        llbc,
+        name.into(),
+        body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        dont_look_inside,
+        super::empty_hint_set(),
+        tomb,
+        gc_struct_ids,
+        super::no_immutable_fields(),
+        raw_alloc,
+        accum,
+        root_stack,
+        false,
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn data_tuple_gc_mut_ref_error_carrier_is_unsupported() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let (llbc, body) = data_tuple_error_carrier_fixture();
+    assert_eq!(
+        llbc.type_by_id(1).unwrap().item_meta.name_path_str(),
+        "error::PyError"
+    );
+    assert_eq!(
+        llbc.type_by_id(2).unwrap().item_meta.name_path_str(),
+        "fixture::Payload"
+    );
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let root_state = super::RootStackState::new(&llbc);
+    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
+    let mut lowering = fixture_lowering(
+        &llbc,
+        &body,
+        "fixture::data_tuple",
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        &dont_look_inside,
+        &accum,
+        &root_stack,
+    );
+
+    let pyerror_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
+    });
+    let err_place = serde_json::json!({"kind": {"Local": 1}, "ty": pyerror_ty});
+    let ref_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 2}, "ty": mut_ref})).unwrap();
+    let ref_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Ref": {"place": err_place, "kind": "Mut", "ptr_metadata": null}
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, ref_dest, ref_rv)
+        .expect("borrow of a whole error-carrier local must lower");
+    let operand_ty: TyRef = serde_json::from_value(mut_ref.clone()).unwrap();
+    let cell_root = super::tyref_gc_mut_ref_cell_root(
+        &operand_ty,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        None,
+    );
+    assert!(
+        cell_root.is_some(),
+        "data-tuple &mut PyError must occupy a MutRef cell so BorrowAddress::None is in scope, got {cell_root:?}; atomic_ref_place has local 2: {}",
+        lowering.atomic_ref_place.contains_key(&2)
+    );
+    let ops_before = lowering
+        .graph
+        .blocks
+        .iter()
+        .map(|block| block.operations.len())
+        .collect::<Vec<_>>();
+
+    let tuple_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": tuple_ty})).unwrap();
+    let tuple_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Aggregate": ["Tuple", [
+            {"Read": {"kind": {"Local": 2}, "ty": mut_ref}},
+            {"Const": [
+                {"Integer": {"Signed": ["I64", "0"]}},
+                i64_ty
+            ]}
+        ]]
+    }))
+    .unwrap();
+    let err = lowering
+        .lower_assign(0, tuple_dest, tuple_rv)
+        .expect_err("data tuple of &mut error-carrier must refuse");
+    match err {
+        super::LowerError::Unsupported(msg)
+            if msg.contains("data tuple field 0") && msg.contains("BorrowAddress::None") => {}
+        other => panic!("expected data-tuple BorrowAddress::None refusal, got {other:?}"),
+    }
+    let ops_after = lowering
+        .graph
+        .blocks
+        .iter()
+        .map(|block| block.operations.len())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ops_before, ops_after,
+        "the data-tuple refusal must not emit a tuple constructor or FieldWrite"
+    );
+    assert!(
+        !graph_ops(&lowering.graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if majit_ir::descr::is_shaped_tuple_name(name)
+        )),
+        "no tuple constructor before the error; ops={:?}",
+        graph_ops(&lowering.graph)
+    );
+}
+
+/// `if let (Some(e), Some(s)) = (opt.as_mut(), slot) { consume(e, s) }`.
+/// `opt.as_mut()` is already the nullable `MutRef<PyError>` cell; the data
+/// tuple stores that item repr (`TupleRepr.items_r`) and `consume(&mut PyError, usize)`
+/// must receive the existing cell.
+fn data_tuple_option_as_mut_payload_fixture() -> Llbc {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [option_ty.clone(), usize_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let opt_place = place(serde_json::json!({"Local": 1}), &option_ty);
+    let slot_place = place(serde_json::json!({"Local": 2}), &usize_ty);
+    let pair_place = place(serde_json::json!({"Local": 3}), &tuple_ty);
+    let err_place = place(serde_json::json!({"Local": 4}), &mut_ref);
+    let dest_place = place(serde_json::json!({"Local": 0}), &unit);
+    let tuple_item = serde_json::json!({
+        "kind": {"Projection": [pair_place.clone(), {"Field": [null, 0]}]},
+        "ty": option_ty
+    });
+    let some_field = serde_json::json!({
+        "kind": {"Projection": [tuple_item, {"Field": [1, 0]}]},
+        "ty": mut_ref
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "data_tuple_option_as_mut"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [option_ty.clone(), usize_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("opt"), &option_ty),
+                        local(2, Some("slot"), &usize_ty),
+                        local(3, Some("pair"), &tuple_ty),
+                        local(4, Some("e"), &mut_ref)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    pair_place,
+                                    {"Aggregate": ["Tuple", [
+                                        {"Read": opt_place},
+                                        {"Read": slot_place.clone()}
+                                    ]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    err_place.clone(),
+                                    {"Use": [{"Read": some_field}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Fun": 1},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [
+                                            {"Read": err_place},
+                                            {"Read": slot_place}
+                                        ]
+                                    },
+                                    "dest": dest_place,
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "UnwindResume"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let consume = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "consume"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mut_ref.clone(), usize_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("e"), &mut_ref),
+                        local(2, Some("s"), &usize_ty)
+                    ]
+                },
+                "body": [{
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }]
+            }
+        }
+    });
+    llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), pyerror, payload],
+        vec![caller, consume],
+        vec![fixture_gctype_trait_decl()],
+        vec![fixture_gctype_impl_for(1)],
+    )
+}
+
+fn is_consume_call(target: &CallTarget) -> bool {
+    match target {
+        CallTarget::Method { name, .. } => name == "consume",
+        CallTarget::FunctionPath { segments, .. } => {
+            segments.last().map(String::as_str) == Some("consume")
+        }
+        _ => false,
+    }
+}
+
+fn is_mut_ref_pyerror_ctor(name: &str) -> bool {
+    name.starts_with("MutRef<") && name.contains("PyError")
+}
+
+/// `fn f(opt: Option<&mut PyError>, slot: usize)` is the `opt.as_mut()`
+/// result already in the data tuple. `consume(&mut PyError, usize)` must
+/// see that cell, not a second `MutRef<PyError>` wrapper.
+#[test]
+fn data_tuple_option_as_mut_payload_reaches_the_call_as_the_existing_cell() {
+    let llbc = data_tuple_option_as_mut_payload_fixture();
+    assert_eq!(
+        llbc.type_by_id(1).unwrap().item_meta.name_path_str(),
+        "error::PyError"
+    );
+    let graph = crate::test_support::lower_function(&llbc, "data_tuple_option_as_mut")
+        .expect("lower data-tuple Option<&mut PyError> Some payload to consume");
+    let ops = graph_ops(&graph);
+
+    let tuple_item_read = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_0"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|root| majit_ir::descr::is_shaped_tuple_name(root))
+        )
+    });
+    let tuple_item_read = tuple_item_read.expect(&format!(
+        "tuple __pos_0 FieldRead of the Option<&mut PyError> item; ops={ops:?}"
+    ));
+    let tuple_item_var = ops[tuple_item_read]
+        .result
+        .as_ref()
+        .expect("tuple item FieldRead result");
+
+    let consume_idx = ops
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::Call { target, .. } if is_consume_call(target)));
+    let consume_idx = consume_idx.expect(&format!("consume Call; ops={ops:?}"));
+    assert!(
+        consume_idx > tuple_item_read,
+        "tuple item read precedes consume; ops={ops:?}"
+    );
+
+    let between = &ops[tuple_item_read + 1..consume_idx];
+    assert!(
+        !between.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if is_mut_ref_pyerror_ctor(name)
+        )),
+        "no SyntheticTransparentCtor MutRef between tuple __pos_0 FieldRead and consume; ops={ops:?}"
+    );
+
+    let bad_cell_into_value = ops.iter().any(|op| match &op.kind {
+        OpKind::FieldWrite { field, value, .. }
+            if field.name == "value"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(is_mut_ref_pyerror_ctor) =>
+        {
+            value.as_variable().is_some_and(|written| {
+                ops.iter().any(|producer| {
+                    producer.result.as_ref() == Some(written)
+                        && matches!(
+                            &producer.kind,
+                            OpKind::Call {
+                                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                                ..
+                            } if name.starts_with("MutRef<")
+                        )
+                })
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        !bad_cell_into_value,
+        "MutRef<PyError>.value must not be written a MutRef cell; ops={ops:?}"
+    );
+
+    let OpKind::Call {
+        args: consume_args, ..
+    } = &ops[consume_idx].kind
+    else {
+        panic!("consume op");
+    };
+    let consume_err = consume_args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .expect("consume receives &mut PyError");
+    assert_eq!(
+        consume_err.id(),
+        tuple_item_var.id(),
+        "consume's first argument is the tuple item cell, not a new ctor; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            op.result.as_ref() == Some(consume_err)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if is_mut_ref_pyerror_ctor(name)
+                )
+        }),
+        "consume's first argument must not be a new MutRef ctor; ops={ops:?}"
+    );
+}
+
+#[test]
+fn get_slot_mut_entry_at_style_data_tuple_does_not_mint_mut_ref() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let object_decl = type_decl_struct(0, &["pyre_object", "pyobject", "PyObject"], vec![]);
+    let object_ref_decl = type_decl_alias(
+        1,
+        &["pyre_object", "pyobject", "PyObjectRef"],
+        serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}),
+    );
+    let entry = struct_decl(
+        2,
+        ident_path(&["fixture", "Entry"]),
+        serde_json::json!([
+            {
+                "name": "key",
+                "ty": {"Adt": {"id": 1, "generics": {"types": []}}},
+                "attr_info": null
+            },
+            {
+                "name": "value",
+                "ty": {"Adt": {"id": 1, "generics": {"types": []}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![object_decl, object_ref_decl, entry],
+        vec![],
+        vec![fixture_gctype_trait_decl()],
+        vec![fixture_gctype_impl_for(0)],
+    );
+    let span = fixture_span();
+    let entry_ty = adt_node(2);
+    let object_ref_ty = adt_node(1);
+    let key_ref = serde_json::json!({"Ref": ["Erased", object_ref_ty.clone(), "Shared"]});
+    let value_ref = serde_json::json!({"Ref": ["Erased", object_ref_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [key_ref.clone(), value_ref.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("entry"), &entry_ty),
+                local(2, Some("k"), &key_ref),
+                local(3, Some("v"), &value_ref),
+                local(4, Some("pair"), &tuple_ty)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let root_state = super::RootStackState::new(&llbc);
+    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
+    let mut lowering = fixture_lowering(
+        &llbc,
+        &body,
+        "fixture::get_slot_mut_tuple",
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        &dont_look_inside,
+        &accum,
+        &root_stack,
+    );
+
+    let entry_place = serde_json::json!({"kind": {"Local": 1}, "ty": entry_ty});
+    let key_place = serde_json::json!({
+        "kind": {"Projection": [entry_place.clone(), {"Field": [null, 0]}]},
+        "ty": object_ref_ty
+    });
+    let value_place = serde_json::json!({
+        "kind": {"Projection": [entry_place, {"Field": [null, 1]}]},
+        "ty": object_ref_ty
+    });
+    let k_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 2}, "ty": key_ref})).unwrap();
+    let k_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Ref": {"place": key_place, "kind": "Shared", "ptr_metadata": null}
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, k_dest, k_rv)
+        .expect("&entry.key must lower");
+    let v_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": value_ref})).unwrap();
+    let v_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Ref": {"place": value_place, "kind": "Mut", "ptr_metadata": null}
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, v_dest, v_rv)
+        .expect("&mut entry.value must lower");
+    let tuple_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 4}, "ty": tuple_ty})).unwrap();
+    let tuple_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Aggregate": ["Tuple", [
+            {"Read": {"kind": {"Local": 2}, "ty": key_ref}},
+            {"Read": {"kind": {"Local": 3}, "ty": value_ref}}
+        ]]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, tuple_dest, tuple_rv)
+        .expect("(&k, &mut v) data tuple of PyObjectRef fields must lower");
+
+    let ops = graph_ops(&lowering.graph);
+    let pos1 = ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldWrite { field, value, .. } if field.name == "__pos_1" => {
+            Some((field.owner_root.clone(), value.as_variable().cloned()))
+        }
+        _ => None,
+    });
+    let (owner, pos1_value) = pos1.expect(&format!("tuple __pos_1 write; ops={ops:?}"));
+    let owner = owner.expect("tuple owner");
+    assert!(
+        majit_ir::descr::is_shaped_tuple_name(&owner) && !owner.contains("MutRef<"),
+        "get_slot_mut-style tuple owner stays ordinary, got {owner}"
+    );
+    assert!(
+        pos1_value.is_some(),
+        "__pos_1 stores the resolved value/pointer word; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if name.starts_with("MutRef<")
+        )),
+        "data tuple of PyObjectRef fields must not mint a MutRef cell; ops={ops:?}"
+    );
+
+    if let Some(object) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    {
+        let slot = object.iter_local_fns().find(|fd| {
+            let path = fd.item_meta.name_path();
+            path.contains("rordereddict") && path.contains("get_slot_mut")
+        });
+        let entry_at = object.iter_local_fns().find(|fd| {
+            let path = fd.item_meta.name_path();
+            path.contains("rordereddict")
+                && path.contains("LiveIterMut")
+                && path.contains("entry_at")
+        });
+        if let (Some(slot), Some(entry_at)) = (slot, entry_at) {
+            crate::test_support::with_shared_lowering(object, |context| {
+                super::lower_fun_decl(context, slot)
+                    .unwrap_or_else(|err| panic!("lower RDict::get_slot_mut: {err:?}"));
+                super::lower_fun_decl(context, entry_at)
+                    .unwrap_or_else(|err| panic!("lower LiveIterMut::entry_at: {err:?}"));
+            });
+        }
+    }
+}
+
 #[test]
 fn ptr_add_of_bytes_is_unscaled_direct_ptradd() {
     let ptr_ty = serde_json::json!({
@@ -57157,6 +58259,7 @@ pub(in crate::front::mir) fn disc_site(
         fn_item_resolved_path: None,
         fn_item_ctor: None,
         args_tuple_suffix: String::new(),
+        gc_mut_ref_root: None,
         call_result_ty: ValueType::Int,
         call_result_class: None,
         carrier_recv: false,
@@ -58035,6 +59138,10 @@ fn interior_u8() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}})
 }
 
+fn interior_u16() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}})
+}
+
 pub(crate) fn interior_adt(id: u64) -> serde_json::Value {
     interior_adt_with(id, vec![])
 }
@@ -58377,6 +59484,10 @@ fn interior_const_f64(text: &str, ty: &serde_json::Value) -> serde_json::Value {
 
 fn interior_const_usize(text: &str, ty: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", text]}}, ty]})
+}
+
+fn interior_const_u16(text: &str, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Const": [{"Integer": {"Unsigned": ["U16", text]}}, ty]})
 }
 
 fn interior_call(
@@ -73092,10 +74203,8 @@ fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
                         .owner_root
                         .as_deref()
                         .is_some_and(|root| root.starts_with("Tuple<MutRef<"))
+                    && matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<"))
                 {
-                    assert!(
-                        matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<"))
-                    );
                     assert_eq!(
                         value.as_variable(),
                         block.inputargs.first(),
@@ -73153,9 +74262,10 @@ fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
     assert!(
         matches!(
             &tupled_args.kind,
-            OpKind::Input { class_root: Some(class_root), .. } if class_root.starts_with("Tuple<MutRef<")
+            OpKind::Input { class_root: Some(class_root), .. }
+                if class_root.starts_with("Tuple<MutRef<")
         ),
-        "FnOnce arguments must remain Tuple<MutRef<PyError>>, got {:?}",
+        "FnOnce arguments must use Tuple<MutRef<PyError>>, got {:?}",
         tupled_args.kind
     );
 
@@ -73164,29 +74274,29 @@ fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
         ..
     } = &tupled_args.kind
     else {
-        unreachable!("tuple shape checked above");
+        unreachable!("Args input owner checked above");
     };
-    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
-    bk.set_struct_fields(std::rc::Rc::new(
-        crate::front::StructFieldRegistry::default(),
-    ));
-    let crate::annotator::model::SomeValue::Tuple(tuple) = bk.project_shaped_tuple(tuple_root)
-    else {
-        panic!("closure input must seed SomeTuple");
+    let args_input = tupled_args
+        .result
+        .as_ref()
+        .expect("tupled_args input result");
+    let args_field = ops
+        .iter()
+        .find(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { base, field, .. }
+                    if base == args_input && field.name == "__pos_0"
+            )
+        })
+        .expect("tupled_args.__pos_0");
+    let OpKind::FieldRead { field, .. } = &args_field.kind else {
+        unreachable!();
     };
-    let crate::annotator::model::SomeValue::Instance(item) = &tuple.items[0] else {
-        panic!(
-            "closure tuple item must seed the cell, got {:?}",
-            tuple.items[0]
-        );
-    };
-    assert!(
-        item.classdef
-            .as_ref()
-            .expect("cell ClassDef")
-            .borrow()
-            .name
-            .starts_with("MutRef<")
+    assert_eq!(
+        field.owner_root.as_deref(),
+        Some(tuple_root.as_str()),
+        "the closure Args Input and item read must name the same tuple"
     );
 
     let (field_result, field_root) = ops
@@ -89274,6 +90384,768 @@ fn interpreter_fixed_array_scalar_indexes_are_array_ops() {
         "{name} must lower fixed-array scalar indexing to array ops; residual={residual:?}\n{}",
         graph.dump()
     );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::ArrayRead { .. } | OpKind::ArrayWrite { .. }
+        )),
+        "{name} must emit ArrayRead/ArrayWrite; graph={}",
+        graph.dump()
+    );
+}
+
+fn interior_u16_array4() -> serde_json::Value {
+    let u16_ty = interior_u16();
+    let len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        interior_usize()
+    ]);
+    serde_json::json!({"Array": [u16_ty, len, null]})
+}
+
+fn interior_core_array_index_opaque(
+    def_id: u64,
+    leaf: &str,
+    array_ty: &serde_json::Value,
+    array_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    let impl_seg = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, array_ty]},
+        "kind": "InherentImplBlock"
+    }}});
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["array", 0]},
+                impl_seg,
+                {"Ident": [leaf, 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [array_ref, usize_ty],
+            "output": elem_ref
+        },
+        "body": "Opaque"
+    })
+}
+
+fn interior_use_const(value: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Use": [value, "No"]})
+}
+
+fn residual_core_array_index_segments(ops: &[&SpaceOperation]) -> Vec<Vec<String>> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.starts_with(&["core".to_string(), "array".to_string()])
+                && segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "index" || leaf == "index_mut") =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn array_write_ops<'a>(ops: &[&'a SpaceOperation]) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+        .collect()
+}
+
+fn array_read_ops<'a>(ops: &[&'a SpaceOperation]) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
+        .collect()
+}
+
+fn incoming_link_vars(
+    graph: &FunctionGraph,
+    block: crate::model::BlockId,
+    slot: usize,
+) -> Vec<(crate::model::BlockId, Variable)> {
+    let mut out = Vec::new();
+    for (pi, pred) in graph.blocks.iter().enumerate() {
+        for link in &pred.exits {
+            if link.target == block {
+                if let Some(var) = link.args.get(slot).and_then(LinkArg::as_variable) {
+                    out.push((crate::model::BlockId(pi), var.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ssa_const_uint(
+    graph: &FunctionGraph,
+    start: crate::model::BlockId,
+    start_var: &Variable,
+) -> Option<u64> {
+    let mut stack = vec![(start, start_var.clone())];
+    let mut seen = std::collections::HashSet::new();
+    let mut found = None;
+    while let Some((block, var)) = stack.pop() {
+        if !seen.insert((block.0, var.id())) {
+            continue;
+        }
+        let b = graph.block(block);
+        if let Some(op) = b
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&var))
+        {
+            match &op.kind {
+                OpKind::ConstUInt(n) => {
+                    if let Some(prev) = found {
+                        if prev != *n {
+                            return None;
+                        }
+                    } else {
+                        found = Some(*n);
+                    }
+                    continue;
+                }
+                OpKind::ConstInt(n) => {
+                    let n = *n as u64;
+                    if let Some(prev) = found {
+                        if prev != n {
+                            return None;
+                        }
+                    } else {
+                        found = Some(n);
+                    }
+                    continue;
+                }
+                OpKind::Input { .. } => {}
+                _ => return None,
+            }
+        }
+        let Some(slot) = b.inputargs.iter().position(|v| v == &var) else {
+            return None;
+        };
+        let incoming = incoming_link_vars(graph, block, slot);
+        if incoming.is_empty() {
+            return None;
+        }
+        stack.extend(incoming);
+    }
+    found
+}
+
+fn ssa_traces_to(
+    graph: &FunctionGraph,
+    start: crate::model::BlockId,
+    start_var: &Variable,
+    target: &Variable,
+) -> bool {
+    let mut stack = vec![(start, start_var.clone())];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((block, var)) = stack.pop() {
+        if var.id() == target.id() {
+            return true;
+        }
+        if !seen.insert((block.0, var.id())) {
+            continue;
+        }
+        let b = graph.block(block);
+        let Some(slot) = b.inputargs.iter().position(|v| v == &var) else {
+            continue;
+        };
+        let incoming = incoming_link_vars(graph, block, slot);
+        if incoming.is_empty() {
+            continue;
+        }
+        stack.extend(incoming);
+    }
+    false
+}
+
+fn assert_array_write_operands_defined(graph: &FunctionGraph) {
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        let bid = crate::model::BlockId(bi);
+        for op in &block.operations {
+            let OpKind::ArrayWrite {
+                base, index, value, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            assert!(
+                graph.variable_defined_in_block(bid, base),
+                "ArrayWrite base undefined in b{bi}; graph={}",
+                graph.dump()
+            );
+            assert!(
+                graph.variable_defined_in_block(bid, index),
+                "ArrayWrite index undefined in b{bi}; graph={}",
+                graph.dump()
+            );
+            if let Some(v) = value.as_variable() {
+                assert!(
+                    graph.variable_defined_in_block(bid, v),
+                    "ArrayWrite value undefined in b{bi}; graph={}",
+                    graph.dump()
+                );
+            }
+        }
+    }
+}
+
+fn find_array_write<'a>(graph: &'a FunctionGraph) -> (crate::model::BlockId, &'a SpaceOperation) {
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        if let Some(op) = block
+            .operations
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+        {
+            return (crate::model::BlockId(bi), op);
+        }
+    }
+    panic!("missing ArrayWrite; graph={}", graph.dump());
+}
+
+fn assert_u16_array4_write(op: &SpaceOperation, graph: &FunctionGraph) {
+    let OpKind::ArrayWrite {
+        item_ty,
+        array_type_id,
+        ..
+    } = &op.kind
+    else {
+        panic!("expected ArrayWrite; graph={}", graph.dump());
+    };
+    assert_eq!(item_ty, &ValueType::Unsigned, "graph={}", graph.dump());
+    assert_eq!(
+        array_type_id.as_deref(),
+        Some("[u16;4]"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+pub(in crate::front::mir) fn builtin_array_index_mut_stable_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_stable",
+        2,
+        vec![array_ty.clone(), usize_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_mut),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &array_mut),
+                    interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                )],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_mut)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+pub(in crate::front::mir) fn builtin_array_index_mut_reassigned_index_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_reassign_index",
+        1,
+        vec![array_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_mut),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &usize_ty),
+                        interior_use_const(interior_const_usize("0", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(3, &array_mut),
+                        interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_mut)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &usize_ty),
+                        interior_use_const(interior_const_usize("1", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+fn builtin_array_index_mut_reassigned_base_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_reassign_base",
+        3,
+        vec![array_mut.clone(), array_mut.clone(), usize_ty.clone()],
+        usize_ty.clone(),
+        vec![
+            interior_local(0, None, &usize_ty),
+            interior_local(1, Some("a"), &array_mut),
+            interior_local(2, Some("other"), &array_mut),
+            interior_local(3, Some("i"), &usize_ty),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &array_mut)),
+                        interior_copy(interior_place(3, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(1, &array_mut),
+                        interior_use(interior_place(2, &array_mut)),
+                    ),
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &usize_ty),
+                        interior_use(interior_place(3, &usize_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+fn builtin_array_index_mut_join_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let bool_ty = interior_bool();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_join",
+        2,
+        vec![array_ty.clone(), bool_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("cond"), &bool_ty),
+            interior_local(3, Some("i"), &usize_ty),
+            interior_local(4, Some("r"), &array_mut),
+            interior_local(5, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &usize_ty),
+                        interior_use_const(interior_const_usize("0", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(4, &array_mut),
+                        interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(4, &array_mut)),
+                        interior_copy(interior_place(3, &usize_ty)),
+                    ],
+                    interior_place(5, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 3, 4),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(2, vec![], interior_place(3, &usize_ty), 5, 1),
+            ),
+            interior_bb(vec![], interior_goto(5)),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(5, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(6),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    let next_index = interior_opaque(2, &["fixture", "next_index"], vec![], usize_ty);
+    llbc_with_types("fixture", vec![], vec![caller, index_mut, next_index])
+}
+
+fn builtin_array_index_scalar_read_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_ref = interior_shared(array_ty.clone());
+    let elem_ref = interior_shared(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_scalar_read",
+        2,
+        vec![array_ty.clone(), usize_ty.clone()],
+        u16_ty.clone(),
+        vec![
+            interior_local(0, None, &u16_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_ref),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &array_ref),
+                    interior_shared_ref_rvalue(interior_place(1, &array_ty)),
+                )],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &u16_ty),
+                    interior_use(interior_deref(4, &elem_ref, &u16_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index =
+        interior_core_array_index_opaque(1, "index", &array_ty, &array_ref, &usize_ty, &elem_ref);
+    llbc_with_types("fixture", vec![], vec![caller, index])
+}
+
+#[test]
+fn builtin_array_index_mut_store_uses_stable_operands() {
+    let llbc = builtin_array_index_mut_stable_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_stable");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "no residual index_mut; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    let writes = array_write_ops(&ops);
+    assert_eq!(writes.len(), 1, "one ArrayWrite; graph={}", graph.dump());
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { base, index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let store_bb = graph.block(store_block);
+    assert!(
+        store_bb.inputargs.iter().any(|v| v.id() == base.id())
+            || graph.variable_defined_in_block(store_block, base),
+        "store base must be linked; graph={}",
+        graph.dump()
+    );
+    assert!(
+        store_bb.inputargs.iter().any(|v| v.id() == index.id())
+            || graph.variable_defined_in_block(store_block, index),
+        "store index must be linked; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_scalar_read_is_array_read() {
+    let llbc = builtin_array_index_scalar_read_llbc();
+    let graph = lower_interior(&llbc, "array_index_scalar_read");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "no trait-shim call; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    let reads = array_read_ops(&ops);
+    assert_eq!(reads.len(), 1, "one ArrayRead; graph={}", graph.dump());
+    let OpKind::ArrayRead {
+        item_ty,
+        array_type_id,
+        ..
+    } = &reads[0].kind
+    else {
+        unreachable!("filtered ArrayRead");
+    };
+    assert_eq!(item_ty, &ValueType::Unsigned, "graph={}", graph.dump());
+    assert_eq!(
+        array_type_id.as_deref(),
+        Some("[u16;4]"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_reassigned_index_keeps_capture() {
+    let llbc = builtin_array_index_mut_reassigned_index_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_reassign_index");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    assert_eq!(
+        ssa_const_uint(&graph, store_block, index),
+        Some(0),
+        "store index origin is i=0, not the later i=1; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_reassigned_base_keeps_capture() {
+    let llbc = builtin_array_index_mut_reassigned_base_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_reassign_base");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { base, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let start = graph.block(graph.startblock);
+    assert!(
+        start.inputargs.len() >= 2,
+        "a and other are start inputargs; inputargs={:?} graph={}",
+        start.inputargs,
+        graph.dump()
+    );
+    let original_a = &start.inputargs[0];
+    let other = &start.inputargs[1];
+    assert!(
+        ssa_traces_to(&graph, store_block, base, original_a),
+        "store base traces to the call-time base; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ssa_traces_to(&graph, store_block, base, other),
+        "store base must not follow the rebound reference; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_join_reassignment_keeps_capture() {
+    let llbc = builtin_array_index_mut_join_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_join");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let store_bb = graph.block(store_block);
+    let slot = store_bb
+        .inputargs
+        .iter()
+        .position(|v| v.id() == index.id())
+        .expect("captured index is an inputarg after SSA_to_SSI");
+    let incoming = incoming_link_vars(&graph, store_block, slot);
+    assert_eq!(
+        incoming.len(),
+        2,
+        "join has two incomings; incoming={incoming:?} graph={}",
+        graph.dump()
+    );
+    for (pred, var) in &incoming {
+        assert_eq!(
+            ssa_const_uint(&graph, *pred, var),
+            Some(0),
+            "both join incomings carry i=0; pred={} graph={}",
+            pred.0,
+            graph.dump()
+        );
+    }
 }
 
 /// A value-used `w_none` function item is the function PBC passed by the caller.

@@ -2230,6 +2230,171 @@ impl<'a> Lowering<'a> {
         Ok(copies)
     }
 
+    pub(in crate::front::mir) fn install_gc_mut_ref_fn_family_args_call(
+        &mut self,
+        mir_bb: usize,
+        func: &CallFunc,
+        op_kind: &mut OpKind,
+        arg_operands: &[Operand],
+        resolved_args: &[Variable],
+    ) -> Result<Vec<GcMutRefCopy>, LowerError> {
+        let CallFunc::Regular(reg) = func else {
+            return Ok(Vec::new());
+        };
+        if !regular_call_is_fn_family(reg, self.llbc) || arg_operands.len() != 2 {
+            return Ok(Vec::new());
+        }
+        let Some(tuple_local) = operand_local(arg_operands.get(1)) else {
+            return Ok(Vec::new());
+        };
+        let Some(tuple_operands) = fn_family_args_tuple_operands(self.body, self.llbc)
+            .get(tuple_local)
+            .cloned()
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let OpKind::Call { args, .. } = op_kind else {
+            return Ok(Vec::new());
+        };
+        let Some(tuple_value) = args.get(1).and_then(LinkArg::as_variable).cloned() else {
+            return Ok(Vec::new());
+        };
+        if resolved_args.get(1) != Some(&tuple_value) {
+            return Ok(Vec::new());
+        }
+
+        let tuple_ty = operand_tyref(&arg_operands[1]).ok_or_else(|| {
+            LowerError::Unsupported(format!(
+                "bb{mir_bb}: Fn-family Args operand has no tuple type"
+            ))
+        })?;
+        let suffix = tyref_closure_args_tuple_suffix(tuple_ty, self.llbc);
+        if suffix == tyref_tuple_suffix(tuple_ty, self.llbc) {
+            return Ok(Vec::new());
+        }
+        let owner = format!("Tuple{suffix}");
+        let args_tuple = self.graph.alloc_value_var();
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(args_tuple.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::synthetic_transparent_ctor(&owner),
+                args: Vec::new(),
+                result_ty: ValueType::Ref(Some(owner.clone())),
+            },
+        });
+        let mut copies = Vec::new();
+
+        for (index, operand) in tuple_operands.iter().enumerate() {
+            let Some(item_ty) = tyref_tuple_element(tuple_ty, index, self.llbc) else {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: Fn-family Args tuple has no item {index}"
+                )));
+            };
+            let root = tyref_gc_mut_ref_cell_root(
+                &item_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            );
+            let Some(root) = root else {
+                let ty = tuple_element_field_value_type(
+                    &item_ty,
+                    Some(item_ty.clone()),
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                );
+                if matches!(ty, ValueType::Void) {
+                    continue;
+                }
+                let value = self.graph.alloc_value_var();
+                let bb_id = self.emit_bb(mir_bb);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(value.clone()),
+                    kind: OpKind::FieldRead {
+                        base: tuple_value.clone(),
+                        field: FieldDescriptor::new(
+                            format!("__pos_{index}"),
+                            Some(format!("Tuple{}", tyref_tuple_suffix(tuple_ty, self.llbc))),
+                        ),
+                        ty: ty.clone(),
+                        pure: false,
+                    },
+                });
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: args_tuple.clone(),
+                        field: FieldDescriptor::new(format!("__pos_{index}"), Some(owner.clone())),
+                        value: LinkArg::Value(value),
+                        ty,
+                    },
+                });
+                continue;
+            };
+            let arg_local = operand_local(Some(operand));
+            let cell = match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
+                GcMutRefArg::WholeLocal(local) => {
+                    let current = self
+                        .local_var
+                        .get(local)
+                        .and_then(Clone::clone)
+                        .ok_or_else(gc_mut_ref_not_whole_local)?;
+                    let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
+                    copies.push(GcMutRefCopy::Local {
+                        cell: cell.clone(),
+                        root: root.clone(),
+                        local,
+                    });
+                    cell
+                }
+                GcMutRefArg::CellParam(local) => self
+                    .local_var
+                    .get(local)
+                    .and_then(Clone::clone)
+                    .ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "bb{mir_bb}: GC reference cell {local} before its definition"
+                        ))
+                    })?
+                    .one()?,
+                GcMutRefArg::Place(place) => {
+                    let current = self.resolve_place(mir_bb, clone_place(&place))?;
+                    let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
+                    copies.push(GcMutRefCopy::Place {
+                        cell: cell.clone(),
+                        root: root.clone(),
+                        place,
+                    });
+                    cell
+                }
+            };
+            self.graph
+                .block_mut(self.emit_bb(mir_bb))
+                .operations
+                .push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: args_tuple.clone(),
+                        field: FieldDescriptor::new(format!("__pos_{index}"), Some(owner.clone())),
+                        value: LinkArg::Value(cell),
+                        ty: ValueType::Ref(Some(root)),
+                    },
+                });
+        }
+        let OpKind::Call { args, .. } = op_kind else {
+            unreachable!("Call shape was validated before constructing Args");
+        };
+        args[1] = LinkArg::Value(args_tuple);
+        Ok(copies)
+    }
+
     /// Residual / `dont_look_inside` callees take the pointer word. A caller
     /// that already holds a cell unwraps `value` and passes that pointer.
     /// The callee writes through the pointer; it does not assign the word.

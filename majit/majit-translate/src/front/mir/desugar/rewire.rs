@@ -321,6 +321,7 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     /// instead of calling it.
     pub(in crate::front::mir) fn_item_ctor: Option<AggregateShape>,
     pub(in crate::front::mir) args_tuple_suffix: String,
+    pub(in crate::front::mir) gc_mut_ref_root: Option<String>,
     pub(in crate::front::mir) call_result_ty: ValueType,
     pub(in crate::front::mir) call_result_class: Option<String>,
     /// The receiver is a `Result<_, carrier>`.  Its `map`/`and_then` is
@@ -1688,7 +1689,16 @@ pub(in crate::front::mir) fn emit_disc_callable(
         site.fn_item_segments.as_deref(),
         site.fn_item_resolved_path.as_ref(),
         site.fn_item_ctor.as_ref(),
-        Some(arg),
+        Some(crate::front::result_exc::ClosureArgsItem {
+            value: arg.0,
+            value_ty: site
+                .gc_mut_ref_root
+                .as_ref()
+                .map(|root| ValueType::Ref(Some(root.clone())))
+                .unwrap_or(arg.1),
+            class_root: arg.2,
+            gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+        }),
         result_ty,
         &site.args_tuple_suffix,
     )
@@ -2210,11 +2220,16 @@ impl CombinatorArmExits<'_> {
             site.fn_item_segments.as_deref(),
             site.fn_item_resolved_path.as_ref(),
             site.fn_item_ctor.as_ref(),
-            Some((
-                payload,
-                site.payload0_ty.clone(),
-                site.payload0_class.clone(),
-            )),
+            Some(crate::front::result_exc::ClosureArgsItem {
+                value: payload,
+                value_ty: site
+                    .gc_mut_ref_root
+                    .as_ref()
+                    .map(|root| ValueType::Ref(Some(root.clone())))
+                    .unwrap_or_else(|| site.payload0_ty.clone()),
+                class_root: site.payload0_class.clone(),
+                gc_mut_ref_root: site.gc_mut_ref_root.clone(),
+            }),
             result_ty,
             &site.args_tuple_suffix,
         )

@@ -287,3 +287,36 @@ fn impossible_one_is_the_provisional_word() {
     assert_eq!(slot.one().expect("provisional word").id(), var.id());
     assert_eq!(slot.link_word().id(), var.id());
 }
+
+fn extra_live_for(llbc: &majit_charon_reader::Llbc, name: &str) -> Vec<Vec<usize>> {
+    let fd = llbc
+        .local_fn(name)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let body = fd
+        .unstructured_shared()
+        .unwrap_or_else(|| panic!("{name} body"));
+    let gc_struct_ids = crate::front::mir::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    super::compute_index_write_extra_live(&body, llbc, &gc_struct_ids, None)
+}
+
+#[test]
+fn array_index_mut_captured_operands_do_not_keep_source_locals_live() {
+    for (llbc, name) in [
+        (
+            crate::front::mir::tests::builtin_array_index_mut_stable_llbc(),
+            "array_index_mut_stable",
+        ),
+        (
+            crate::front::mir::tests::builtin_array_index_mut_reassigned_index_llbc(),
+            "array_index_mut_reassign_index",
+        ),
+    ] {
+        let extra = extra_live_for(&llbc, name);
+        for (bb, locals) in extra.iter().enumerate() {
+            assert!(
+                locals.is_empty(),
+                "{name} bb{bb} must not keep source base/index locals extra-live; extra={locals:?}"
+            );
+        }
+    }
+}

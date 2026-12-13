@@ -9886,17 +9886,23 @@ pub(in crate::front::mir) fn tyref_raw_array_item_kind(
     PAIR_SLICE_ITEM_KINDS.contains(&kind).then_some((kind, len))
 }
 
-/// The item type node and the literal length of a `[T; N]` type,
-/// `{"Array": [item, len, trait_ref]}`.
+/// Structural `[T; N]` parts; N can still be a const parameter.
+pub(in crate::front::mir) fn tyref_array_parts<'l>(
+    ty: &'l TyRef,
+    llbc: &'l Llbc,
+) -> Option<&'l [serde_json::Value]> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    node.get("Array")?
+        .as_array()
+        .filter(|array| array.len() >= 2)
+        .map(Vec::as_slice)
+}
+
 pub(in crate::front::mir) fn tyref_raw_array_parts<'l>(
     ty: &'l TyRef,
     llbc: &'l Llbc,
 ) -> Option<(&'l serde_json::Value, u64)> {
-    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
-    let array = node
-        .get("Array")?
-        .as_array()
-        .filter(|array| array.len() >= 2)?;
+    let array = tyref_array_parts(ty, llbc)?;
     let len = charon_array_len_to_string(&array[1], llbc)
         .parse::<u64>()
         .ok()?;

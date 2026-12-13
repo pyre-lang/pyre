@@ -5032,22 +5032,24 @@ impl<'l> CrateLowering<'l> {
         let mut graph = crate::model::FunctionGraph::new(graph_name_of(self.llbc, fd));
         let residual = fun_decl_is_dont_look_inside(self.llbc, fd, &self.state.dont_look_inside);
         let cells = gc_mut_ref_param_locals(
-            locals,
+            &body,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
             residual,
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
+            trait_impl_id_for_fundecl(fd),
         );
         let option_cells = gc_mut_ref_option_param_locals(
-            locals,
+            &body,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
             residual,
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
+            trait_impl_id_for_fundecl(fd),
         );
         let block_u8 = bytes_block_chars_view_locals(&body, self.llbc);
         pygraph_initial_block(
@@ -5541,22 +5543,24 @@ impl<'l> CrateLowering<'l> {
         );
         let residual = fun_decl_is_dont_look_inside(self.llbc, fd, &self.state.dont_look_inside);
         let cells = gc_mut_ref_param_locals(
-            &spec.body.body.locals,
+            &spec.body.body,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
             residual,
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
+            trait_impl_id_for_fundecl(fd),
         );
         let option_cells = gc_mut_ref_option_param_locals(
-            &spec.body.body.locals,
+            &spec.body.body,
             self.llbc,
             &self.state.tombstoned_leaves,
             &self.state.gc_struct_ids,
             residual,
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
+            trait_impl_id_for_fundecl(fd),
         );
         let block_u8 = bytes_block_chars_view_locals(&spec.body.body, self.llbc);
         pygraph_initial_block(
@@ -12031,6 +12035,7 @@ mod views;
 
 use self::address::*;
 use self::consteval::*;
+pub(in crate::front::mir) use self::desugar::std_call::regular_call_is_fn_family;
 use self::desugar::*;
 pub(crate) use self::flowcontext::KEEPALIVE_UNTIL_HERE_PATH;
 use self::flowcontext::*;
@@ -12449,6 +12454,15 @@ fn lower_unstructured_body(
         result_exc_callee && crate::front::result_exc::tyref_result_ok_is_unit(output, llbc);
     let finish = |lo: &mut Lowering<'_>| -> Result<(), LowerError> {
         lo.emit_pending_vec_frees();
+        // SSA_to_SSI: the array store consumes the operands captured
+        // by IndexMut, even if their MIR locals were reassigned.
+        if lo
+            .index_elem_alias
+            .values()
+            .any(|alias| alias.captured_operands)
+        {
+            crate::model::thread_undefined_op_operands(&mut lo.graph);
+        }
         lo.graph.return_class_root = dont_look_inside_return_class_root(
             output,
             llbc,

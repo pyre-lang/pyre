@@ -330,11 +330,12 @@ fn rewire_one(graph: &mut FunctionGraph, site: &ResultMapErrSite) -> Result<(), 
         site.fn_item_segments.as_deref(),
         None,
         None,
-        Some((
-            err_payload,
-            site.err_ty.clone(),
-            site.err_class_root.clone(),
-        )),
+        Some(crate::front::result_exc::ClosureArgsItem {
+            value: err_payload,
+            value_ty: site.err_ty.clone(),
+            class_root: site.err_class_root.clone(),
+            gc_mut_ref_root: None,
+        }),
         site.mapped_err_ty.clone(),
         &site.args_tuple_suffix,
     )?;
