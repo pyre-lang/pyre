@@ -1251,6 +1251,83 @@ mod tests {
         assert_eq!(ops[0].opname, "alloc_and_set");
     }
 
+    #[test]
+    fn follow_raise_link_feeds_non_null_exception_into_exceptblock() {
+        use crate::annotator::model::{SomeInstance, SomeInteger};
+        use crate::flowspace::model::SpaceOperation;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let graph = mk_minimum_graph("g");
+        let start = graph.borrow().startblock.clone();
+        let ok = Variable::new();
+        ok.annotation
+            .replace(Some(Rc::new(SomeValue::Integer(SomeInteger::new(
+                false, false,
+            )))));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "same_as",
+            vec![Hlvalue::Constant(Constant::new(ConstValue::Int(1)))],
+            Hlvalue::Variable(ok),
+        ));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "same_as",
+            vec![Hlvalue::Constant(Constant::new(ConstValue::Int(2)))],
+            Hlvalue::Variable(Variable::new()),
+        ));
+        ann.annotated
+            .borrow_mut()
+            .insert(BlockKey::of(&start), Some(graph.clone()));
+        let exceptblock = graph.borrow().exceptblock.clone();
+        let (etype, evalue) = {
+            let ex = exceptblock.borrow();
+            let t = match &ex.inputargs[0] {
+                Hlvalue::Variable(v) => v.clone(),
+                _ => panic!("exceptblock.inputargs[0]"),
+            };
+            let v = match &ex.inputargs[1] {
+                Hlvalue::Variable(v) => v.clone(),
+                _ => panic!("exceptblock.inputargs[1]"),
+            };
+            (t, v)
+        };
+        let exc_class = crate::flowspace::model::HOST_ENV
+            .lookup_builtin("Exception")
+            .expect("HOST_ENV missing Exception");
+        let exc_cd = ann
+            .bookkeeper
+            .getuniqueclassdef(&exc_class)
+            .expect("Exception classdef");
+        let s_exc = SomeValue::Instance(SomeInstance::new(Some(exc_cd), false, Default::default()));
+        let mut raise_link = Link::new(
+            vec![
+                Hlvalue::Variable(etype.clone()),
+                Hlvalue::Variable(evalue.clone()),
+            ],
+            Some(exceptblock.clone()),
+            None,
+        );
+        raise_link.extravars(
+            Some(Hlvalue::Variable(etype)),
+            Some(Hlvalue::Variable(evalue.clone())),
+        );
+        let raise_link = raise_link.into_ref();
+        ann.follow_raise_link(&graph, &raise_link, s_exc);
+        match evalue.annotation.borrow().as_ref().map(|rc| (**rc).clone()) {
+            Some(SomeValue::Instance(inst)) => assert!(
+                !inst.can_be_none,
+                "follow_raise_link (annrpython.py) must bind a non-None exception instance"
+            ),
+            other => panic!("expected non-null Exception, got {other:?}"),
+        }
+        cutoff_alwaysraising_block(&ann, &start);
+        match evalue.annotation.borrow().as_ref().map(|rc| (**rc).clone()) {
+            Some(SomeValue::Instance(inst)) => assert!(
+                !inst.can_be_none,
+                "cutoff_alwaysraising_block must setbinding the non-null Exception seed"
+            ),
+            other => panic!("expected non-null Exception after cutoff, got {other:?}"),
+        }
+    }
+
     /// transform.py::cutoff_alwaysraising_block requires an operation whose
     /// result was never annotated. A fully annotated block with no exits is
     /// broken flow/followed-link bookkeeping, not a successful cutoff.
