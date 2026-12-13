@@ -1951,6 +1951,14 @@ mod tests {
             "one Call to cast; ops={call_leaves:?} declared={declared:?}"
         );
         let leaf = cast_calls[0];
+        let expected = format!(
+            "cast{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["i64"])
+        );
+        assert_eq!(
+            leaf, expected,
+            "residual Call names the instantiation; ops={call_leaves:?} declared={declared:?}"
+        );
         assert!(
             !leaf.contains("__spec_"),
             "residual Call leaf has no spec postfix; leaf={leaf} ops={call_leaves:?} declared={declared:?}"
@@ -1985,6 +1993,76 @@ mod tests {
                 other => panic!("cast Call is a FunctionPath; target={other:?}"),
             }
         }
+    }
+
+    /// Opaque import of a defining-crate generic `dont_look_inside`
+    /// `alloc<T>() -> *mut T`: the substituted raw pointer passes the
+    /// residual-inst enqueue gate, so the defining crate declares the
+    /// `leaf__inst_*` copy (`annlowlevel.specialize` /
+    /// `FunctionReprBase.call`).
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_generic_raw_ptr_enqueues_residual_inst() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_alloc_dont_look_inside_llbc(), &["alloc"]);
+        let caller = provider.lower_named_for_test(caller_alloc_llbc(), &["use_item"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut alloc_calls: Vec<&str> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf == "alloc" || leaf.starts_with("alloc__") {
+                alloc_calls.push(leaf);
+            }
+        }
+        let call_leaves: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            alloc_calls.len(),
+            1,
+            "one Call to alloc; ops={call_leaves:?} declared={declared:?}"
+        );
+        let expected = format!(
+            "alloc{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["defn::Item"])
+        );
+        assert_eq!(
+            alloc_calls[0], expected,
+            "residual Call names the instantiation; ops={call_leaves:?} declared={declared:?}"
+        );
+        assert!(
+            !alloc_calls[0].contains("__spec_"),
+            "residual Call leaf has no spec postfix; leaf={} ops={call_leaves:?} declared={declared:?}",
+            alloc_calls[0]
+        );
+        assert!(
+            declared
+                .iter()
+                .any(|path| path.rsplit("::").next() == Some(expected.as_str())),
+            "defining crate declared the residual-inst copy; expected={expected} declared={declared:?}"
+        );
     }
 
     /// Cross-crate non-generic BindingKey `id(&*p)`: the Call names the
@@ -2120,6 +2198,15 @@ mod tests {
 
     fn caller_cast_llbc() -> Llbc {
         Llbc::from_slice(cast_caller_json().as_bytes()).expect("caller cast llbc")
+    }
+
+    fn defining_alloc_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(alloc_defining_json().as_bytes())
+            .expect("defining alloc dont_look_inside llbc")
+    }
+
+    fn caller_alloc_llbc() -> Llbc {
+        Llbc::from_slice(alloc_caller_json().as_bytes()).expect("caller alloc llbc")
     }
 
     fn defining_id_llbc() -> Llbc {
@@ -2825,6 +2912,151 @@ mod tests {
         });
         file.to_string()
     }
+
+    fn alloc_defining_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "alloc"], true),
+                    "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 0,
+                            "locals": [local(0, None, &star_mut_t)]
+                        },
+                        "body": [{
+                            "statements": [],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "_jit_look_inside_alloc"], true),
+                    "global_kind": "NamedConst",
+                    "ty": {"Scalar": "Bool"},
+                    "value": [{"Bool": false}, {"Scalar": "Bool"}]
+                }],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "Item"], true),
+                    "kind": "Opaque",
+                    "src": "Normal"
+                }],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn alloc_caller_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
+        let item_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let star_mut_item = json!({"RawPtr": [item_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "alloc"], false),
+                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "T"}],
+                            "const_generics": [],
+                            "trait_clauses": []
+                        },
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["caller", "use_item"], true),
+                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_item.clone()},
+                        "body": {"Unstructured": {
+                            "span": span,
+                            "locals": {
+                                "arg_count": 0,
+                                "locals": [local(0, None, &star_mut_item)]
+                            },
+                            "body": [
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                    "call": {
+                                        "func": {"Regular": {
+                                            "kind": {"Fun": 0},
+                                            "generics": {"regions": [], "types": [item_ty], "const_generics": [], "trait_refs": []}
+                                        }},
+                                        "args": []
+                                    },
+                                    "dest": place(0, &star_mut_item),
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }}}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                            ]
+                        }}
+                    }
+                ],
+                "global_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "Item"], false),
+                    "kind": "Opaque",
+                    "src": "Normal"
+                }],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
     const OBJECT_LLBC: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-object.ullbc"
