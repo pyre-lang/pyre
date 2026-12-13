@@ -16093,6 +16093,91 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
 }
 
 #[test]
+fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
+    // `rthread.py` `Lock.acquire` is ordinary RPython that calls
+    // `c_thread_acquirelock(self._lock, ...)`: the external leaf takes
+    // the lock handle, the caller does no address arithmetic on a GC
+    // object. `simplequeue_put` is that wrapper; `queue_push_back` and
+    // `queue_notify_one` are the native leaves.
+    let name = "pyre_module::module::_queue::simplequeue_put";
+    let jc = crate::jitcode_runtime::pathed_jitcode(name)
+        .or_else(|| crate::jitcode_runtime::named_jitcode("simplequeue_put"))
+        .expect("simplequeue_put must be a discovered jitcode");
+    let _body = jc
+        .try_body()
+        .expect("simplequeue_put body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("{name} {} ops: {ops:?}", ops.len());
+    let relocs: Vec<&str> = jc
+        .reloc_consts_i
+        .iter()
+        .filter_map(|reloc| match &reloc.kind {
+            majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("{name} residual fnaddrs: {relocs:?}");
+    assert!(
+        !ops.iter().any(|op| op.contains("getsubstruct")),
+        "{name} must not emit getsubstruct; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| *op == "int_add"),
+        "{name} must not int_add a field offset onto the queue object; ops={ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("queue_push_back")),
+        "{name} must residualise queue_push_back; relocs={relocs:?} ops={ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("queue_notify_one")),
+        "{name} must residualise queue_notify_one; relocs={relocs:?} ops={ops:?}"
+    );
+    assert!(
+        relocs
+            .iter()
+            .any(|p| p.contains("try_gc_write_barrier") || p.contains("write_barrier")),
+        "{name} must residualise the write barrier; relocs={relocs:?} ops={ops:?}"
+    );
+    // `queue_push_back` is close_stack (`rffi.call_external_function
+    // ._gctransformer_hint_close_stack_`). Without `can_collect` the
+    // backend emits no gcmap (`aarch64/opassembler.py` `_emit_call`
+    // `check_can_collect`) and a worker that collects during
+    // `before_external_block` leaves JIT gcrefs stale.
+    let mut push_back_can_collect = false;
+    for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let Some(idx) = crate::jitcode_runtime::decoded_op_descr_index(&jc.code, &op) else {
+            continue;
+        };
+        let Some(descr) = crate::jitcode_runtime::descr_ref_table().at(idx as usize) else {
+            continue;
+        };
+        let Some(call) = descr.as_call_descr() else {
+            continue;
+        };
+        let classes = call.arg_classes();
+        let can_collect = call.get_extra_info().check_can_collect();
+        eprintln!(
+            "{name} {} arg_classes={classes} can_collect={can_collect}",
+            op.opname
+        );
+        // `queue_push_back(queue, base: usize)` is `'r'` + `'i'`.
+        if classes.contains('r') && classes.contains('i') && can_collect {
+            push_back_can_collect = true;
+        }
+    }
+    assert!(
+        push_back_can_collect,
+        "{name} queue_push_back residual must check_can_collect; ops={ops:?} relocs={relocs:?}"
+    );
+}
+
+#[test]
 fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     // `functional.py build_iterators_from_args` length-1 arm is
     // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,

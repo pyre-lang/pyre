@@ -37,13 +37,29 @@ const _: () = assert!(
     "W_SimpleQueue must keep W_ObjectObject's storage offset"
 );
 
-/// Only the native acquire is opaque to the tracer; queue operations performed
-/// while the guard is held stay look-inside.  This is the same split as
+/// Native lock acquire used only from residual leaves (`queue_push_back`,
+/// `queue_pop_front`, `queue_is_empty`, `queue_len`, `simplequeue_wait_for_item`).
+/// The traced wrapper never takes an interior address of the GC object; it
+/// passes the object pointer into those leaves. Same split as
 /// `pyre_object::listobject::w_list_lock` and PyPy's `rthread.Lock`: the
-/// wrapper remains RPython while `c_thread_acquirelock{,_timed}` is an
-/// `llexternal` (`rpython/rlib/rthread.py`).  Rust's
+/// wrapper remains look-inside while `c_thread_acquirelock{,_timed}` is an
+/// `llexternal` (`rpython/rlib/rthread.py` `Lock.acquire`). Rust's
 /// `Result<Guard, PoisonError<Guard>>` is consequently an implementation ABI
 /// inside the residual native-lock leaf, not a trace-visible value shape.
+///
+/// `before_external_block` is `rffi.aroundstate.before` / `_RPyGilRelease`.
+/// `c_thread_acquirelock` is `releasegil=True`, so its wrapper carries
+/// `_gctransformer_hint_close_stack_` (`rffi.py` `call_external_function`,
+/// `rgil.py` `yield_thread`) and CollectAnalyzer answers True
+/// (`collectanalyze.py` `analyze_direct_call`). Without that hint the
+/// residual is `can_collect=false`, the backend emits no gcmap
+/// (`aarch64/opassembler.py` `_emit_call` `check_can_collect`), and a
+/// worker that collects during the contended wait leaves JIT gcrefs stale.
+/// `dont_look_inside` is innermost so it still sees a function;
+/// `jit_close_stack` then emits `_gctransformer_hint_close_stack_`
+/// (`rffi_expand` aroundstate wrappers keep close-stack innermost
+/// because they have no `dont_look_inside` trampoline).
+#[majit_macros::jit_close_stack]
 #[majit_macros::dont_look_inside]
 fn queue_lock<'a>(
     mutex: &'a Mutex<VecDeque<PyObjectRef>>,
@@ -57,27 +73,41 @@ fn queue_lock<'a>(
     guard
 }
 
+/// JIT-facing residual: `Lock.acquire` calling `c_thread_acquirelock`.
+/// Close-stack on this leaf so `simplequeue_put`'s `getcalldescr` does not
+/// depend on walking a dont_look_inside graph to `queue_lock`.
+#[majit_macros::jit_close_stack]
 #[majit_macros::dont_look_inside]
-fn queue_push_back(mutex: &Mutex<VecDeque<PyObjectRef>>, base: usize) {
+fn queue_push_back(queue: &W_SimpleQueue, base: usize) {
     // Read the pinned slot after `queue_lock` returns: argument
     // evaluation would snapshot the pointer before the residual
-    // acquire, and `before_external_block` can collect.
-    queue_lock(mutex).push_back(pyre_object::gc_roots::shadow_stack_get(base));
+    // acquire, and `before_external_block` can collect. The C copy of a
+    // `PyObjectRef` argument is not in the jitframe gcmap
+    // (`rthread.py` `c_thread_acquirelock` takes `TLOCKP`, not a GCREF).
+    queue_lock(&queue.queue).push_back(pyre_object::gc_roots::shadow_stack_get(base));
+}
+
+#[majit_macros::jit_close_stack]
+#[majit_macros::dont_look_inside]
+fn queue_pop_front(queue: &W_SimpleQueue) -> Option<PyObjectRef> {
+    queue_lock(&queue.queue).pop_front()
+}
+
+#[majit_macros::jit_close_stack]
+#[majit_macros::dont_look_inside]
+fn queue_is_empty(queue: &W_SimpleQueue) -> bool {
+    queue_lock(&queue.queue).is_empty()
+}
+
+#[majit_macros::jit_close_stack]
+#[majit_macros::dont_look_inside]
+fn queue_len(queue: &W_SimpleQueue) -> usize {
+    queue_lock(&queue.queue).len()
 }
 
 #[majit_macros::dont_look_inside]
-fn queue_pop_front(mutex: &Mutex<VecDeque<PyObjectRef>>) -> Option<PyObjectRef> {
-    queue_lock(mutex).pop_front()
-}
-
-#[majit_macros::dont_look_inside]
-fn queue_is_empty(mutex: &Mutex<VecDeque<PyObjectRef>>) -> bool {
-    queue_lock(mutex).is_empty()
-}
-
-#[majit_macros::dont_look_inside]
-fn queue_len(mutex: &Mutex<VecDeque<PyObjectRef>>) -> usize {
-    queue_lock(mutex).len()
+fn queue_notify_one(queue: &W_SimpleQueue) {
+    queue.not_empty.notify_one();
 }
 
 /// `_queue_SimpleQueue_get_impl` reads `timeout` only on the blocking path:
@@ -134,29 +164,26 @@ fn empty_error() -> pyre_interpreter::PyError {
     pyre_interpreter::PyError::from_type_and_value(cls, pyre_object::PY_NULL)
 }
 
-// `&queue.queue` and `&queue.not_empty` are interior addresses of a GC
-// object, which `jtransform.py rewrite_op_getsubstruct` rejects for
-// `gckind != 'raw'`; the JIT calls this body instead of tracing it.
-#[majit_macros::dont_look_inside]
 fn simplequeue_put(queue: &W_SimpleQueue, item: PyObjectRef) -> PyObjectRef {
     // `_PySimpleQueue.put` keeps `item` as a frame local across the append.
     // There is no `pypy/module/_queue`; this native `put` is the same live
-    // word.  `queue_lock` can take `before_external_block` (`rffi.aroundstate
+    // word. `queue_lock` can take `before_external_block` (`rffi.aroundstate
     // .before` / `_RPyGilRelease`), which leaves the census so another
-    // mutator can collect before `push_back`.  Same-thread reachability
+    // mutator can collect before `push_back`. Same-thread reachability
     // cannot see that collect, so the bracket is kept even when the
-    // intra-function scan reports none.
+    // intra-function scan reports none. The residual takes a slot index,
+    // not a GCREF: `c_thread_acquirelock` takes `TLOCKP` (`rthread.py`).
     let roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(item);
-    queue_push_back(&queue.queue, base);
+    queue_push_back(queue, base);
     // The deque is storage `w_simplequeue_custom_trace` walks. The queue is
     // old (`allocate_stable`), so the item it now holds reaches the next
     // minor only through the barrier's remembered set.
     pyre_object::gc_hook::try_gc_write_barrier(
         queue as *const W_SimpleQueue as pyre_object::gc_hook::GCREF,
     );
-    queue.not_empty.notify_one();
+    queue_notify_one(queue);
     w_none()
 }
 
@@ -166,6 +193,9 @@ fn simplequeue_put(queue: &W_SimpleQueue, item: PyObjectRef) -> PyObjectRef {
 /// acquire beneath PyPy's `rthread.Lock`/semaphore.  The caller keeps timeout
 /// parsing, the non-blocking fast path, and the eventual deque pop visible to
 /// the trace; only the host mutex/condvar wait and Rust poison ABI are opaque.
+/// Close-stack: `before_external_block` is `_RPyGilRelease`; same hint as
+/// `rffi.call_external_function._gctransformer_hint_close_stack_`.
+#[majit_macros::jit_close_stack]
 #[majit_macros::dont_look_inside]
 fn simplequeue_wait_for_item(
     queue: &W_SimpleQueue,
@@ -205,10 +235,13 @@ fn simplequeue_get(
     if block {
         return simplequeue_wait_and_pop(queue, timeout);
     }
-    queue_pop_front(&queue.queue).ok_or_else(empty_error)
+    queue_pop_front(queue).ok_or_else(empty_error)
 }
 
 /// Residual wait+pop so `MutexGuard` never returns into look-inside code.
+/// Close-stack so `simplequeue_get`'s `getcalldescr` records `can_collect`
+/// (`collectanalyze.py` `analyze_direct_call`).
+#[majit_macros::jit_close_stack]
 #[majit_macros::dont_look_inside]
 fn simplequeue_wait_and_pop(
     queue: &W_SimpleQueue,
@@ -273,11 +306,11 @@ mod simplequeue_methods {
         }
 
         fn empty(&self) -> bool {
-            queue_is_empty(&self.queue)
+            queue_is_empty(self)
         }
 
         fn qsize(&self) -> i64 {
-            queue_len(&self.queue) as i64
+            queue_len(self) as i64
         }
 
         #[classmethod]
