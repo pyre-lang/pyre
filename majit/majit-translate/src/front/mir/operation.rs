@@ -16027,6 +16027,26 @@ impl<'a> Lowering<'a> {
                             crate::layout::target_word_size(),
                         )
                         .is_some(),
+                    // Same stamp as `emit_resolved_adt_field_write`:
+                    // `raw_field_address_value_type` then `value_type_of`
+                    // of the substituted field TyRef (`FieldDecl.ty` via
+                    // `resolve_aggregate_adt`).
+                    declared_value_type: declared_ty.map(|ty| {
+                        let field_dest_ty = tyref_subst_bound_typevar(ty, dest_ty, self.llbc);
+                        raw_field_address_value_type(
+                            &field_dest_ty,
+                            &field_dest_ty,
+                            container_declared_gc(
+                                dest_ty,
+                                self.llbc,
+                                self.gc_struct_ids,
+                                self.immutable_fields,
+                                &self.raw_alloc_flavor_structs,
+                            ),
+                            self.llbc,
+                        )
+                        .unwrap_or_else(|| self.value_type_of(&field_dest_ty))
+                    }),
                 }
             })
             .collect();
