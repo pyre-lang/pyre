@@ -24801,7 +24801,9 @@ fn try_walker_inline_user_binop_reflected<Sym: WalkSym>(
             }));
         }
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
+    // The parked decline belongs to the operator residual that follows this
+    // candidate (`run_inline_call_subwalk`); do not consume it here.
+    if operator_residual_decline_parked::<Sym>(op.pc) {
         return Ok(None);
     }
     if forward_method.is_some() {
@@ -24907,7 +24909,9 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             unsafe { pyre_object::typeobject::w_type_get_name(w_class) }
         ));
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
+    // The parked decline belongs to the operator residual that follows this
+    // candidate (`run_inline_call_subwalk`); do not consume it here.
+    if operator_residual_decline_parked::<Sym>(op.pc) {
         return Ok(None);
     }
 
@@ -25248,7 +25252,9 @@ pub(crate) fn try_walker_inline_user_compareop<Sym: WalkSym>(
     if !dunder_body_admissible_on_rewind(w_code) {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
+    // The parked decline belongs to the operator residual that follows this
+    // candidate (`run_inline_call_subwalk`); do not consume it here.
+    if operator_residual_decline_parked::<Sym>(op.pc) {
         return Ok(None);
     }
 
@@ -31086,6 +31092,22 @@ pub(crate) fn take_operator_residual_decline<Sym: WalkSym>(pc: usize) -> bool {
         }
         exchange.operator_residual_pc = None;
         true
+    })
+}
+
+/// Whether a parked operator residualize (`replay_operator_residual`) waits
+/// at `pc`, without consuming it. An operator-dunder candidate that declines
+/// for this reason leaves the token to the route that records the residual
+/// (`run_inline_call_subwalk`, `pyjitpl.py` `do_residual_call`).
+pub(crate) fn operator_residual_decline_parked<Sym: WalkSym>(pc: usize) -> bool {
+    SUBWALK_DRIVER.with(|slot| {
+        let pointer = slot.get();
+        if pointer.is_null() {
+            return false;
+        }
+        // SAFETY: same scoped driver pointer as `take_operator_residual_decline`.
+        let exchange = unsafe { &*(pointer as *const SubWalkExchange<'_, Sym>) };
+        exchange.operator_residual_pc == Some(pc)
     })
 }
 
