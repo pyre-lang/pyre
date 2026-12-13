@@ -3,8 +3,8 @@ use crate::model::{CallTarget, LinkArg, OpKind};
 use majit_charon_reader::{Llbc, ullbc::TyRef};
 
 use crate::front::mir::tests::{
-    fixture_item_meta, graph_ops, ident_path, std_extern_call_fixture_with_types,
-    window_call_leafs, window_empty_generics, window_graph_ops, window_llbc, window_local,
+    fixture_item_meta, graph_ops, ident_path, interior_struct, std_extern_call_fixture_with_types,
+    u64_ty, window_call_leafs, window_empty_generics, window_graph_ops, window_llbc, window_local,
     window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
     window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
@@ -755,10 +755,7 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
         super::spelling_pair_field_kind("&[usize]"),
         Some(VecItemKind::Int)
     );
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("&[u8]"), None);
     assert_eq!(super::spelling_pair_field_kind("[u8]"), None);
     assert_eq!(
@@ -777,22 +774,235 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
     );
 }
 
-/// `tyref_pair_field_kind` peels one extra `Ref`, so `&&[usize]` is a
-/// pair. `*const &[T]` is one pointer word and is not a pair.
+/// `&&[T]` / `&mut &[T]` field storage is one pointer word
+/// (`symbolic.py` `get_size`). `*const &[T]` is already one pointer.
 #[test]
-fn spelling_pair_field_kind_peels_nested_ref_prefixes() {
-    use majit_ir::rvec::VecItemKind;
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
-    assert_eq!(
-        super::spelling_pair_field_kind("&mut &[usize]"),
-        Some(VecItemKind::Int)
-    );
+fn spelling_pair_field_kind_nested_ref_is_one_pointer_word() {
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
+    assert_eq!(super::spelling_pair_field_kind("&mut &[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("*const &[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("*mut &mut [usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("&&[u8]"), None);
+}
+
+/// [`tyref_pair_field_kind`] of `&&[u64]` is `None`; `&[u64]` is `Int`.
+#[test]
+fn tyref_pair_field_kind_nested_ref_is_not_a_pair() {
+    use majit_ir::rvec::VecItemKind;
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [], "trait_impls": [],
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let u64_ty = serde_json::json!({ "Scalar": { "Integer": { "Unsigned": "U64" } } });
+    let slice = serde_json::json!({ "Slice": [u64_ty, null] });
+    let field_kind =
+        |node: serde_json::Value| super::tyref_pair_field_kind(&TyRef::Other(node.into()), &llbc);
+    assert_eq!(
+        field_kind(serde_json::json!({ "Ref": ["'_", slice.clone(), "Shared"] })),
+        Some(VecItemKind::Int)
+    );
+    assert_eq!(
+        field_kind(serde_json::json!({
+            "Ref": ["'_", { "Ref": ["'_", slice, "Shared"] }, "Shared"]
+        })),
+        None
+    );
+}
+
+fn nested_u64_slice_ref_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {
+            "Ref": ["Erased", {"Slice": [u64_ty(), null]}, "Shared"]
+        }, "Shared"]
+    })
+}
+
+fn u64_slice_ref_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Slice": [u64_ty(), null]}, "Shared"]
+    })
+}
+
+fn nested_slice_ref_holder_adt() -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    })
+}
+
+fn nested_slice_ref_holder_decl() -> serde_json::Value {
+    interior_struct(
+        0,
+        &["fixture", "S"],
+        &[
+            ("view", nested_u64_slice_ref_ty()),
+            ("next", window_usize()),
+        ],
+        16,
+        &[0, 8],
+        false,
+    )
+}
+
+fn field_write_names(graph: &crate::model::FunctionGraph) -> Vec<String> {
+    window_graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `S { view: existing.view }` copies a `&&[u64]` field as one word
+/// (`rclass.py` `InstanceRepr.getfield` / `setfield`).
+#[test]
+fn nested_slice_ref_field_ctor_copies_one_word() {
+    let s_ty = nested_slice_ref_holder_adt();
+    let view_ty = nested_u64_slice_ref_ty();
+    let next_ty = window_usize();
+    let src = window_place(serde_json::json!({"Local": 1}), &s_ty);
+    let view_place = window_place(
+        serde_json::json!({"Projection": [src.clone(), {"Field": [null, 0]}]}),
+        &view_ty,
+    );
+    let next_place = window_place(
+        serde_json::json!({"Projection": [src, {"Field": [null, 1]}]}),
+        &next_ty,
+    );
+    let dest = window_place(serde_json::json!({"Local": 0}), &s_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "copy_nested_slice_ref_field"], true),
+        "signature": {"is_unsafe": false, "inputs": [s_ty], "output": s_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &s_ty),
+                window_local(1, &s_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        dest,
+                        {"Aggregate": [
+                            {"Adt": [
+                                {"id": 0, "generics": window_empty_generics()},
+                                0,
+                                null
+                            ]},
+                            [
+                                {"Read": view_place},
+                                {"Read": next_place}
+                            ]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![nested_slice_ref_holder_decl()], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "copy_nested_slice_ref_field")
+        .expect("lower S { view: existing.view }");
+    let names = field_write_names(&graph);
+    let len_name = super::pair_len_field_name("view");
+    assert!(
+        names.iter().any(|n| n == "view"),
+        "one-word view write, got {names:?}; graph={}",
+        graph.dump()
+    );
+    assert!(
+        names.iter().any(|n| n == "next"),
+        "next write, got {names:?}; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !names.iter().any(|n| n == &len_name || n.ends_with(".len")),
+        "&&[u64] field has no .len write, got {names:?}; graph={}",
+        graph.dump()
+    );
+}
+
+/// A pair-shadowed `&&[u64]` body local holds the inner `{data, len}`
+/// (`bind_pair_local`), not the address of a `&[T]` cell. Storing it
+/// into a `&&[T]` field is `Unsupported`.
+#[test]
+fn pair_shadowed_nested_slice_ref_field_store_is_unsupported() {
+    let s_ty = nested_slice_ref_holder_adt();
+    let view_ty = nested_u64_slice_ref_ty();
+    let slice_ty = u64_slice_ref_ty();
+    let next_ty = window_usize();
+    let slice_place = window_place(serde_json::json!({"Local": 1}), &slice_ty);
+    let next_place = window_place(serde_json::json!({"Local": 2}), &next_ty);
+    let view_place = window_place(serde_json::json!({"Local": 3}), &view_ty);
+    let dest = window_place(serde_json::json!({"Local": 0}), &s_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "store_pair_shadowed_nested_slice_ref"], true),
+        "signature": {"is_unsafe": false, "inputs": [slice_ty, next_ty], "output": s_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &s_ty),
+                window_local(1, &slice_ty),
+                window_local(2, &next_ty),
+                window_local(3, &view_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            view_place.clone(),
+                            {"Ref": {"place": slice_place, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    },
+                    {
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            dest,
+                            {"Aggregate": [
+                                {"Adt": [
+                                    {"id": 0, "generics": window_empty_generics()},
+                                    0,
+                                    null
+                                ]},
+                                [
+                                    {"Read": view_place},
+                                    {"Read": next_place}
+                                ]
+                            ]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![nested_slice_ref_holder_decl()], vec![caller]);
+    let err = crate::test_support::lower_function(&llbc, "store_pair_shadowed_nested_slice_ref")
+        .expect_err("pair-shadowed &&[T] local has no &[T] cell address");
+    let crate::front::mir::LowerError::Unsupported(msg) = err else {
+        panic!("expected Unsupported, got {err:?}");
+    };
+    assert!(
+        msg.contains("pair-shadowed") && msg.contains("&&[T]"),
+        "named &&[T] pair-shadowed store, got {msg}"
+    );
+    assert!(
+        !msg.contains(&super::pair_len_field_name("view")),
+        "must not write view.len, got {msg}"
+    );
 }
 
 #[test]
@@ -850,15 +1060,12 @@ fn spelling_pair_field_kind_matches_tyref_pair_shapes() {
         Some(VecItemKind::Int)
     );
 
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
     assert_eq!(
         field_kind(serde_json::json!({
             "Ref": ["'_", { "Ref": ["'_", slice.clone(), "Shared"] }, "Shared"]
         })),
-        Some(VecItemKind::Int)
+        None
     );
 
     assert_eq!(super::spelling_pair_field_kind("*const &[usize]"), None);

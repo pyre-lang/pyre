@@ -2106,6 +2106,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         narrow_root: None,
         window: false,
         dyn_fat: false,
+        pair_slice: false,
         tagged_raw_option: false,
         raw_u8: false,
         str_value: false,

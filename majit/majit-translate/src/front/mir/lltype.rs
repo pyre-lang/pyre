@@ -16991,6 +16991,11 @@ fn transparent_scalar_decl_size(decl: &TypeDecl, llbc: &Llbc) -> u64 {
 }
 
 /// The physical type spelling of a top-level Rust reference field.
+///
+/// Every `Ref` constructor is kept (`&&[T]` stays `&&[T]`). A nested
+/// `Ref` referent is visited here; any other referent still uses
+/// [`charon_type_value_to_ast_string_with`], which strips references
+/// for class-root lookup.
 pub(in crate::front::mir) fn tyref_reference_layout_string_with(
     ty: &TyRef,
     llbc: &Llbc,
@@ -17015,12 +17020,13 @@ pub(in crate::front::mir) fn tyref_reference_layout_string_with(
             return visit(&pair[1], llbc, depth + 1, ambiguous_leaves);
         }
         let reference = obj.get("Ref")?.as_array()?;
-        let inner = charon_type_value_to_ast_string_with(
-            reference.get(1)?,
-            llbc,
-            depth + 1,
-            ambiguous_leaves,
-        );
+        let referent = reference.get(1)?;
+        let inner = match visit(referent, llbc, depth + 1, ambiguous_leaves) {
+            Some(nested) => nested,
+            None => {
+                charon_type_value_to_ast_string_with(referent, llbc, depth + 1, ambiguous_leaves)
+            }
+        };
         let mutable = reference
             .get(2)
             .and_then(serde_json::Value::as_str)

@@ -1071,6 +1071,11 @@ impl<'a> Lowering<'a> {
                 args.push(self.defined_local(mir_bb, local)?);
                 continue;
             }
+            if !decl_wants_pair && self.operand_is_pair_shadowed_nested_slice_ref(&op) {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: &&[T] one-word dest of a pair-shadowed &&[T] local"
+                )));
+            }
             let var = self.resolve_operand(mir_bb, op)?;
             if let Some(ty) = call_arg_tys.get(index).and_then(|ty| ty.as_ref())
                 && self.shared_interior_borrow_is_value_copy(&var, ty)

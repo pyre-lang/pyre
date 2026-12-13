@@ -476,6 +476,11 @@ pub(in crate::front::mir) struct AggregateField {
     /// vtable as a prebuilt constant. The dest type of an `Unsize` to
     /// `dyn` decides this shape (`tyref_is_fat_dyn`).
     pub(in crate::front::mir) dyn_fat: bool,
+    /// One-level `&[T]` / `*const [T]` pair field: store `{ptr, len}`
+    /// under `{field}` and `{field}.len`. `&&[T]` / `&mut &[T]` is one
+    /// pointer word (`tyref_pair_field_kind`; `rclass.py`
+    /// `InstanceRepr.getfield` / `setfield`; `symbolic.py` `get_size`).
+    pub(in crate::front::mir) pair_slice: bool,
     /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
     /// `{field}.__discriminant` at +0 and `{field}` at +word.
     pub(in crate::front::mir) tagged_raw_option: bool,
