@@ -4086,7 +4086,9 @@ impl GcCache {
                     .as_any()
                     .and_then(|old| old.downcast_ref::<SimpleSizeDescr>())
             {
-                sd.assign_all_fielddescrs(new_fields);
+                // The producer already built the list; for a packed layout its
+                // allocation order need not match each leaf's declaring index.
+                sd.assign_listed_fielddescrs(new_fields);
                 FIELD_MINT
                     .fieldless_size_shell_upgrades
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7217,11 +7219,14 @@ fn heaptracker_skips_listed_field(fd: &dyn FieldDescr) -> bool {
     fd.is_typeptr() || cache_fieldname(fd.field_key()).starts_with("c__pad")
 }
 
-fn listed_fielddescrs(all: Vec<Arc<dyn FieldDescr>>) -> Vec<Arc<dyn FieldDescr>> {
-    let listed: Vec<Arc<dyn FieldDescr>> = all
-        .into_iter()
+fn heaptracker_field_list(all: Vec<Arc<dyn FieldDescr>>) -> Vec<Arc<dyn FieldDescr>> {
+    all.into_iter()
         .filter(|fd| !heaptracker_skips_listed_field(fd.as_ref()))
-        .collect();
+        .collect()
+}
+
+fn listed_fielddescrs(all: Vec<Arc<dyn FieldDescr>>) -> Vec<Arc<dyn FieldDescr>> {
+    let listed = heaptracker_field_list(all);
     // `heaptracker.py get_fielddescr_index_in` numbers after skipping
     // `typeptr`; `descr.py get_field_descr` writes that index once at mint.
     // A producer that counted typeptr fails here rather than being rewritten.
@@ -8189,7 +8194,10 @@ impl SimpleSizeDescr {
     /// is that object before the assignment; later producers publish the
     /// list onto the same Arc so `info.py _force_elements` can walk it.
     pub fn assign_all_fielddescrs(&self, all_fielddescrs: Vec<Arc<dyn FieldDescr>>) {
-        let listed = listed_fielddescrs(all_fielddescrs);
+        self.assign_listed_fielddescrs(listed_fielddescrs(all_fielddescrs));
+    }
+
+    fn assign_listed_fielddescrs(&self, listed: Vec<Arc<dyn FieldDescr>>) {
         if listed.is_empty() {
             return;
         }
@@ -8228,7 +8236,12 @@ impl SimpleSizeDescr {
     /// callers thread `all_fielddescrs` in via this builder; the
     /// `gc_fielddescrs` subset is derived by filtering on
     /// `FieldDescr::is_pointer_field()` (heaptracker.py).
-    pub fn with_all_fielddescrs(mut self, all_fielddescrs: Vec<Arc<dyn FieldDescr>>) -> Self {
+    pub fn with_all_fielddescrs(self, all_fielddescrs: Vec<Arc<dyn FieldDescr>>) -> Self {
+        self.with_listed_fielddescrs(listed_fielddescrs(all_fielddescrs))
+    }
+
+    /// Install a filtered list in the order supplied by the layout walker.
+    fn with_listed_fielddescrs(mut self, listed: Vec<Arc<dyn FieldDescr>>) -> Self {
         // `gc_fielddescrs` is `all_fielddescrs(only_gc=True)`: a pointer
         // field inside the fixed part. An inlined array is not a `Ptr`
         // (`offsets_to_gc_pointers` skips `lltype.Array`; `all_fielddescrs`
@@ -8237,7 +8250,6 @@ impl SimpleSizeDescr {
         // or a capture's interior offset adopted onto the closure. Neither
         // is a fixed GC slot. `heaptracker.py all_fielddescrs` also drops
         // `typeptr` before either list is stored.
-        let listed = listed_fielddescrs(all_fielddescrs);
         self.gc_fielddescrs = gc_pointers_in_fixed_part(&listed, self.size);
         self.all_fielddescrs = listed;
         self
@@ -8642,14 +8654,93 @@ impl GcCache {
                 .cloned()
                 .map(|field_descr| field_descr as Arc<dyn FieldDescr>),
         );
+        let size_descr = self.publish_size_with_field_list(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            listed_fielddescrs(all_fielddescrs),
+            &gc_only,
+            &own_field_descrs,
+        );
+        SimpleDescrGroup {
+            size_descr,
+            field_descrs,
+        }
+    }
+
+    /// Publish an already flattened allocation list without renumbering its leaves.
+    /// `heaptracker.py all_fielddescrs` lists fields in traversal order, but a
+    /// nested leaf keeps the identity and positional index of its declaring STRUCT.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the recorded SizeDescr layout"
+    )]
+    pub fn get_size_descr_from_packed_fields(
+        &mut self,
+        index: u32,
+        size: usize,
+        type_id: u32,
+        cache_key: u64,
+        vtable: usize,
+        is_gc_managed: bool,
+        headerless: bool,
+        is_immutable: bool,
+        listed: Vec<Arc<SimpleFieldDescr>>,
+        own: &[Arc<SimpleFieldDescr>],
+    ) -> Arc<SimpleSizeDescr> {
+        debug_assert_ne!(cache_key, 0, "packed size descriptor requires a STRUCT key");
+        let (vtable, type_id) = self.object_shape_for_struct(cache_key, vtable, type_id);
+        let all = listed
+            .into_iter()
+            .map(|fd| fd as Arc<dyn FieldDescr>)
+            .collect();
+        self.publish_size_with_field_list(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            heaptracker_field_list(all),
+            &[],
+            own,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the recorded SizeDescr layout"
+    )]
+    fn publish_size_with_field_list(
+        &mut self,
+        index: u32,
+        size: usize,
+        type_id: u32,
+        cache_key: u64,
+        vtable: usize,
+        is_gc_managed: bool,
+        headerless: bool,
+        is_immutable: bool,
+        all_fielddescrs: Vec<Arc<dyn FieldDescr>>,
+        gc_only: &[Arc<dyn FieldDescr>],
+        own_field_descrs: &[Arc<SimpleFieldDescr>],
+    ) -> Arc<SimpleSizeDescr> {
+        let struct_key = LLType::struct_key(cache_key);
         let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
         sd.set_cache_key(cache_key);
         sd.set_gc_managed(is_gc_managed);
         sd.set_headerless(headerless);
         // descr.py get_size_descr: SizeDescr(size, vtable, is_immutable) in one mint.
         sd.is_immutable = is_immutable;
-        let mut sd = sd.with_all_fielddescrs(all_fielddescrs);
-        for fd in &gc_only {
+        let mut sd = sd.with_listed_fielddescrs(all_fielddescrs);
+        for fd in gc_only {
             sd = sd.with_extra_gc_fielddescr(fd.clone());
         }
         let size_descr = Arc::new(sd);
@@ -8665,7 +8756,7 @@ impl GcCache {
             .cloned()
             .unwrap_or_else(|| size_descr.clone() as DescrRef);
         // descr.py — each shared field reports the current cached SizeDescr.
-        for fd in &own_field_descrs {
+        for fd in own_field_descrs {
             fd.set_parent_descr(&parent);
         }
         // The cache keeps one SizeDescr per struct key. Several classes share
@@ -8692,7 +8783,7 @@ impl GcCache {
             .iter()
             .map(|field| field.offset())
             .collect();
-        let size_descr = match try_downcast_arc::<SimpleSizeDescr>(parent) {
+        match try_downcast_arc::<SimpleSizeDescr>(parent) {
             Ok(cached)
                 if vtable != 0
                     && cached.vtable() != vtable
@@ -8706,7 +8797,7 @@ impl GcCache {
                 let built = if fields.is_empty() {
                     built
                 } else {
-                    Arc::new((*built).clone().with_all_fielddescrs(fields))
+                    Arc::new((*built).clone().with_listed_fielddescrs(fields))
                 };
                 share_struct_collector_tid(&cached, &built);
                 built
@@ -8734,10 +8825,6 @@ impl GcCache {
                 built
             }
             Err(_) => built,
-        };
-        SimpleDescrGroup {
-            size_descr,
-            field_descrs,
         }
     }
 }
@@ -12516,6 +12603,67 @@ mod tests {
         let typeptr = named_ptr(0, "PyObject.ob_type", "ob_type");
         let sd = SimpleSizeDescr::new(0, 32, 7).with_extra_gc_fielddescr(typeptr);
         assert!(sd.gc_fielddescrs().is_empty());
+    }
+
+    #[test]
+    fn packed_field_list_is_published_in_order_even_into_a_fieldless_shell() {
+        let mut gc = gc_cache().lock();
+        for (cache_key, existing_shell) in [
+            (0xf1b1_5000_f0b0_0011, false),
+            (0xf1b1_5000_f0b0_0012, true),
+        ] {
+            let key = LLType::struct_key(cache_key);
+            let shell = existing_shell.then(|| {
+                gc.get_size_descr_fieldless(key.clone(), 32, 0, false, FieldlessShell::NoFields)
+            });
+            let field = |offset, field_type, index| {
+                Arc::new(
+                    SimpleFieldDescr::new(0, offset, 8, field_type, false)
+                        .with_index_in_parent(index),
+                )
+            };
+            let prefix = field(8, Type::Int, 0);
+            let leaf = field(16, Type::Ref, 0);
+            let outside_fixed_part = field(32, Type::Ref, 1);
+            let typeptr = Arc::new(SimpleFieldDescr::new_with_name(
+                0,
+                0,
+                8,
+                Type::Ref,
+                false,
+                ArrayFlag::Pointer,
+                "Outer.typeptr".to_string(),
+                "typeptr".to_string(),
+            ));
+            let result = gc.get_size_descr_from_packed_fields(
+                u32::MAX,
+                32,
+                0,
+                cache_key,
+                0,
+                true,
+                false,
+                false,
+                vec![typeptr, prefix.clone(), leaf.clone(), outside_fixed_part],
+                &[prefix],
+            );
+            let result_ref: DescrRef = result.clone();
+            if let Some(shell) = shell {
+                assert!(Arc::ptr_eq(&shell, &result_ref));
+            }
+            assert!(Arc::ptr_eq(&gc._cache_size[&key], &result_ref));
+            let fields = result.all_fielddescrs();
+            assert_eq!(
+                fields.iter().map(|fd| fd.offset()).collect::<Vec<_>>(),
+                [8, 16, 32]
+            );
+            assert_eq!(fields[1].index_in_parent(), 0);
+            let leaf: Arc<dyn FieldDescr> = leaf;
+            assert!(Arc::ptr_eq(&fields[1], &leaf));
+            let gc_fields = result.gc_fielddescrs();
+            assert_eq!(gc_fields.len(), 1);
+            assert!(Arc::ptr_eq(&gc_fields[0], &leaf));
+        }
     }
 
     #[test]

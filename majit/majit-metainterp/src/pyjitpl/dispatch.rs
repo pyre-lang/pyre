@@ -392,22 +392,21 @@ pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit
             majit_ir::descr::struct_key_from_owner_or_name(owner, display).1
         };
         let (listed, own) = intern_bh_packed_rows(child_key, all_fielddescrs);
-        let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
-            u32::MAX,
-            *size,
-            collector_tid,
-            child_key,
-            *vtable as usize,
-            *is_gc_managed,
-            headerless,
-            false,
-            &[],
-            &[],
-            &listed,
-        );
-        bind_own_fields_to_size(&group.size_descr, &own);
-        let sd: majit_ir::DescrRef = group.size_descr;
-        return sd;
+        let size_descr = majit_ir::descr::gc_cache()
+            .lock()
+            .get_size_descr_from_packed_fields(
+                u32::MAX,
+                *size,
+                collector_tid,
+                child_key,
+                *vtable as usize,
+                *is_gc_managed,
+                headerless,
+                false,
+                listed,
+                &own,
+            );
+        return size_descr;
     }
     let size = descr.as_size();
     let vtable = descr.get_vtable();
@@ -701,8 +700,9 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                             )
                         });
                     if !size_cached {
-                        let group =
-                            majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+                        majit_ir::descr::gc_cache()
+                            .lock()
+                            .get_size_descr_from_packed_fields(
                                 u32::MAX,
                                 p.size,
                                 p.type_id as u32,
@@ -711,11 +711,9 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                                 p.is_gc_managed,
                                 p.headerless,
                                 p.is_immutable,
-                                &[],
-                                &[],
-                                &listed,
+                                listed,
+                                &own,
                             );
-                        bind_own_fields_to_size(&group.size_descr, &own);
                     }
                     let cached = majit_ir::descr::gc_cache()
                         .lock()
@@ -7727,6 +7725,48 @@ mod tests {
         let reconstructed = field_descr_ref_from_bh(&field).1;
         let parent_x_ref: majit_ir::DescrRef = parent_x;
         assert!(Arc::ptr_eq(&reconstructed, &parent_x_ref));
+    }
+
+    #[test]
+    fn packed_nested_field_keeps_declaring_slot_not_allocation_slot() {
+        use majit_ir::descr::{LLType, gc_cache, path_hash};
+        let nested = path_hash("packed_nested_field_Inner");
+        let outer = path_hash("packed_nested_field_Outer");
+        // Mint the nested leaf in its own STRUCT before it is encountered
+        // after an unrelated field in the outer allocation's field list.
+        let nested_size = crate::blackhole::BhDescr::Size {
+            size: 16,
+            type_id: nested,
+            vtable: 0,
+            owner: "Inner".into(),
+            all_fielddescrs: vec![g9s3_disp_int_field("leaf", 0, 8, 0, "Inner.leaf")],
+            is_gc_managed: false,
+        };
+        let nested_size = size_descr_ref_from_bh(&nested_size);
+        let inner_leaf = nested_size.as_size_descr().unwrap().all_fielddescrs()[0].clone();
+        let child_rows = vec![
+            g9s3_disp_int_field("prefix", 0, 0, 0, "Outer.prefix"),
+            g9s3_disp_int_field("leaf", nested, 8, 1, "Inner.leaf"),
+            g9s3_disp_int_field("tail", 0, 16, 2, "Outer.tail"),
+        ];
+        let field = field_descr_with_immutable_parent_gc("prefix", outer, 24, child_rows, false);
+        let (_, prefix) = field_descr_ref_from_bh(&field);
+        let outer_size = gc_cache().lock()._cache_size[&LLType::Struct(outer)].clone();
+        let fields = outer_size.as_size_descr().unwrap().all_fielddescrs();
+        assert_eq!(
+            fields.iter().map(|f| f.offset()).collect::<Vec<_>>(),
+            [0, 8, 16]
+        );
+        assert!(Arc::ptr_eq(&fields[1], &inner_leaf));
+        assert_eq!(fields[1].index_in_parent(), 0);
+        assert_eq!(prefix.as_field_descr().unwrap().index_in_parent(), 0);
+        assert_eq!(
+            crate::optimizeopt::virtualize::parent_list_slot_in(
+                Some(&outer_size),
+                fields[1].as_ref()
+            ),
+            1,
+        );
     }
 
     /// The empty-`all_fielddescrs` twin of
