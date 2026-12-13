@@ -2428,10 +2428,13 @@ fn descent_blocker_summary_of_installed_bodies_is_stable_and_cheap() {
     );
 }
 
-/// Remaining-body helper-resume bits live on the payload per op
-/// (`liveness.py` `compute_liveness`). A second ask of Cfg / must-execute /
+/// Repeat-answer stability and cached-ask speed of the helper-resume
+/// remaining-body memo (`PyJitCodePayload::helper_resume_scans`): pyre's
+/// blackhole-executability scan (`blackhole.py` `_resume_mainloop` /
+/// `reject_unresolved_call`). A second ask of Cfg / must-execute /
 /// success-remaining / abort at pc 0 must match the first, and the cached
-/// round must stay cheap.
+/// round must stay cheap. Upstream `capture_resumedata` numbers live
+/// `MIFrame` boxes and has no such test.
 #[test]
 fn helper_resume_blocker_of_installed_bodies_is_stable_and_cheap() {
     let count = crate::jitcode_runtime::jitcode_count();

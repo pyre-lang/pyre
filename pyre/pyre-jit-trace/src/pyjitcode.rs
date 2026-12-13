@@ -419,6 +419,17 @@ struct BlackholeResumePcScan {
     slots: [std::cell::OnceCell<BlackholeResumeFacts>; 2],
 }
 
+/// Cached `Some(entry_array_len)` slots on an asked op. `tag0` is no
+/// length fact; `by_entry_len[len]` is `Some(len)` for `len < this`.
+///
+/// Histogram of `type_name*` / `exception_*` / `gen*` / `loop*` (78
+/// fixtures, 25506 asks): None=24454, Some(1)=356, Some(2)=567,
+/// Some(3)=129; no 0, no 4..255. `by_entry_len[0..3]` covers every
+/// observed Some; a length of 4 or more would recompute. 8-or-more did
+/// not occur, so there is no extra Vec / wide tail. Asked ops were 3325
+/// against 101575 decoded-op table slots (~3%).
+const HELPER_RESUME_ENTRY_LEN_SLOTS: usize = 4;
+
 /// Remaining-body blocker bits for one helper-resume CFG mode.
 ///
 /// Memo of pyre's blackhole-executability scan (`blackhole.py`
@@ -447,16 +458,16 @@ impl HelperResumeModeCells {
     }
 }
 
-/// Per-op helper-resume remaining-body facts, one slot per `decoded_ops`
-/// entry. `tag0` is no entry-array-length fact; `by_entry_len[len]` is a
-/// known r0 length that fits in the descent entry-length slots. `abort` is
-/// the remaining-CFG `bhimpl_abort` / `bhimpl_unreachable` overlay
+/// Per-asked-op helper-resume remaining-body facts. Allocated only when
+/// that op's pc is asked ([`PyJitCodePayload::helper_resume_scan_at`]).
+/// `tag0` is no entry-array-length fact; `by_entry_len[len]` is a known r0
+/// length in `0..HELPER_RESUME_ENTRY_LEN_SLOTS`. `abort` is the
+/// remaining-CFG `bhimpl_abort` / `bhimpl_unreachable` overlay
 /// (`helper_resume_can_reach_abort`), independent of entry length.
 pub(crate) struct HelperResumePcScan {
     tag0: HelperResumeModeCells,
     pub(crate) abort: std::cell::OnceCell<bool>,
-    by_entry_len:
-        [HelperResumeModeCells; majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS],
+    by_entry_len: [HelperResumeModeCells; HELPER_RESUME_ENTRY_LEN_SLOTS],
 }
 
 impl HelperResumePcScan {
@@ -469,7 +480,7 @@ impl HelperResumePcScan {
     }
 
     /// Slot for `(entry_array_len, mode)`. `None` when the length is past
-    /// the descent entry-length slots: that ask recomputes and is not stored.
+    /// [`HELPER_RESUME_ENTRY_LEN_SLOTS`]: that ask recomputes and is not stored.
     pub(crate) fn blocker_cell(
         &self,
         entry_array_len: Option<usize>,
@@ -477,7 +488,7 @@ impl HelperResumePcScan {
     ) -> Option<&std::cell::OnceCell<bool>> {
         match entry_array_len {
             None => Some(self.tag0.cell(mode)),
-            Some(len) if len < majit_jitcode::codewriter::jitcode::DESCENT_ENTRY_LEN_SLOTS => {
+            Some(len) if len < HELPER_RESUME_ENTRY_LEN_SLOTS => {
                 Some(self.by_entry_len[len].cell(mode))
             }
             Some(_) => None,
@@ -668,9 +679,12 @@ pub struct PyJitCodePayload {
     /// Lazily-built per-pc answers of [`Self::blackhole_resume_facts`],
     /// dropped with the body by `replace_with`.
     pub(crate) blackhole_resume_scans: std::cell::OnceCell<Box<[BlackholeResumePcScan]>>,
-    /// Per-op helper-resume remaining-body blocker bits, one slot per
-    /// [`Self::decoded_ops`] entry. Dropped with the body by `replace_with`.
-    pub(crate) helper_resume_scans: std::cell::OnceCell<Box<[HelperResumePcScan]>>,
+    /// Per-op helper-resume remaining-body blocker bits. The outer table is
+    /// one `OnceCell` per [`Self::decoded_ops`] entry (one pointer until that
+    /// pc is asked); a [`HelperResumePcScan`] is allocated only for an asked
+    /// op. Dropped with the body by `replace_with`.
+    pub(crate) helper_resume_scans:
+        std::cell::OnceCell<Box<[std::cell::OnceCell<Box<HelperResumePcScan>>]>>,
     /// Lazily-built per-`start_pc` answers of `trace.rs
     /// loop_body_abort_permanent_pc`, dropped with the body by `replace_with`.
     pub(crate) loop_body_abort_permanent:
@@ -821,17 +835,21 @@ impl PyJitCodePayload {
     /// Memo of pyre's blackhole-executability scan. Upstream
     /// `capture_resumedata` (`pyjitpl.py` `MetaInterp.capture_resumedata` /
     /// `resume.py` `capture_resumedata`) numbers live `MIFrame` boxes and has
-    /// no such test. The memo lives on this payload in the same shape as
-    /// [`Self::blackhole_resume_scans`], not in a `(pc, tag)` side table.
-    /// A jit pc that is not an op start has no slot.
+    /// no such test. The memo lives on this payload; the outer table is one
+    /// pointer per decoded op until that pc is asked, not a `(pc, tag)` side
+    /// table. A jit pc that is not an op start has no slot.
     pub(crate) fn helper_resume_scan_at(&self, pc: usize) -> Option<&HelperResumePcScan> {
         let ops = self.decoded_ops();
         let i = ops.binary_search_by_key(&pc, |op| op.pc).ok()?;
         let n = ops.len();
         let table = self
             .helper_resume_scans
-            .get_or_init(|| (0..n).map(|_| HelperResumePcScan::new()).collect());
-        Some(&table[i])
+            .get_or_init(|| (0..n).map(|_| std::cell::OnceCell::new()).collect());
+        Some(
+            table[i]
+                .get_or_init(|| Box::new(HelperResumePcScan::new()))
+                .as_ref(),
+        )
     }
 
     /// Remaining-body facts from `pc` under `in_flight_callee_may_raise`.

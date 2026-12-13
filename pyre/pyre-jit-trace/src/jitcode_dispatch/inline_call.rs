@@ -1845,8 +1845,8 @@ fn descent_decline(
 /// `MetaInterp.capture_resumedata` / `resume.py` `capture_resumedata`)
 /// numbers those boxes and has no such test; this scan is a pre-existing
 /// divergence. The memo lives on the owning payload
-/// (`PyJitCodePayload::helper_resume_scan_at`) in the same shape as
-/// `blackhole_resume_scans`, not in a `(pc, tag)` side table.
+/// (`PyJitCodePayload::helper_resume_scan_at`); a scan is allocated only
+/// for an asked op, not in a `(pc, tag)` side table.
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
     pc: usize,
