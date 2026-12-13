@@ -9183,14 +9183,17 @@ impl Bookkeeper {
                 Ok(SomeValue::Integer(s))
             }
             ConstValue::Long(i) => {
-                // `Bookkeeper.immutablevalue` `tp is long`: a value
-                // outside `[-sys.maxint-1, sys.maxint]` raises
+                // `Bookkeeper.immutablevalue` `tp is long`: a value in
+                // `[-sys.maxint-1, sys.maxint]` becomes `int(x)` with
+                // `SomeInteger(nonneg = x>=0)`; any other raises
                 // `ValueError("seeing a prebuilt long (value %s)" % hex(x))`.
-                // `ConstValue::Long` is that case by construction.
-                Err(AnnotatorError::new(format!(
-                    "seeing a prebuilt long (value {})",
-                    python_hex_long(i)
-                )))
+                match i64::try_from(i) {
+                    Ok(x) => self.immutablevalue(&ConstValue::Int(x)),
+                    Err(_) => Err(AnnotatorError::new(format!(
+                        "seeing a prebuilt long (value {})",
+                        python_hex_long(i)
+                    ))),
+                }
             }
             ConstValue::RInt(_, _, _) => {
                 // `immutablevalue` consults `extregistry.is_registered(x)`
@@ -23105,6 +23108,24 @@ mod tests {
                 "seeing a prebuilt long (value 0x100000000000000000000000000000000000000000000000000)"
             )
         );
+    }
+
+    #[test]
+    fn immutablevalue_machine_range_long_is_int() {
+        let bk = bk();
+        for (n, nonneg) in [(-5i64, false), (0, true), (i64::MAX, true)] {
+            match bk
+                .immutablevalue(&ConstValue::Long(malachite_bigint::BigInt::from(n)))
+                .expect("a machine-range long is int(x)")
+            {
+                SomeValue::Integer(si) => {
+                    assert_eq!(si.nonneg, nonneg);
+                    assert!(!si.unsigned);
+                    assert_eq!(si.base.const_box.map(|c| c.value), Some(ConstValue::Int(n)));
+                }
+                other => panic!("expected SomeInteger, got {other:?}"),
+            }
+        }
     }
 
     #[test]

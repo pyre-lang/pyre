@@ -11119,7 +11119,7 @@ fn drive_tuple_hash_trace(
                     if let Some(live) = close_live {
                         drop(driver);
                         let w_type = roots.get(base);
-                        return run_compiled_tuple_hash(green_key, &live, w_type);
+                        return raise_tuple_hash_continue_running_normally(&live, w_type);
                     }
                     return produced;
                 }
@@ -11347,88 +11347,56 @@ enum TupleHashRun {
 /// [`run_compiled_tuple_hash_from_frame`] for `fail_descr.handle_fail`.
 /// A `ContinueRunningNormally` unwinds here so `compile.py
 /// AbstractResumeGuardDescr.handle_fail` `done_compiling` has already
-/// cleared `ST_BUSY_FLAG`.
+/// cleared `ST_BUSY_FLAG`, then goes back to the caller's portal loop,
+/// whatever its greens: `handle_jitexception` always calls
+/// `portal_ptr(*args)`, whose merge point re-enters a compiled loop
+/// through `maybe_compile_and_run`.
 fn handle_tuple_hash_jitexception(
     green_key: u64,
-    mut token: std::sync::Arc<majit_backend::JitCellToken>,
+    token: std::sync::Arc<majit_backend::JitCellToken>,
     w_type: pyre_object::PyObjectRef,
     w_tuple: pyre_object::PyObjectRef,
-    mut len: usize,
-    mut acc: u64,
-    mut i: usize,
+    len: usize,
+    acc: u64,
+    i: usize,
 ) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_type, w_tuple]);
-    loop {
-        let w_tuple = roots.get(base + 1);
-        let raw = pyre_jit_trace::tuplehash_state::tuple_hash_raw_reds(
-            len as i64, acc as i64, i as i64, w_tuple,
-        );
-        let poll = {
-            let (driver, _) = driver_pair();
-            driver
-                .meta_interp_mut()
-                .poll_raw_int_finish_raw(&token, green_key, &raw)
-        };
-        let outcome = match poll {
-            Ok(v) => TupleHashRun::Done(Some(Ok(v as u64))),
-            Err(frame) => {
-                let w_type = roots.get(base);
-                run_compiled_tuple_hash_from_frame(green_key, frame, w_type)
-            }
-        };
-        match outcome {
-            TupleHashRun::Done(result) => {
-                return result.map(|r| Box::new(pyre_interpreter::call::TupleHashJitExit::Done(r)));
-            }
-            TupleHashRun::ContinueRunningNormally {
+    let raw = pyre_jit_trace::tuplehash_state::tuple_hash_raw_reds(
+        len as i64,
+        acc as i64,
+        i as i64,
+        roots.get(base + 1),
+    );
+    let poll = {
+        let (driver, _) = driver_pair();
+        driver
+            .meta_interp_mut()
+            .poll_raw_int_finish_raw(&token, green_key, &raw)
+    };
+    let outcome = match poll {
+        Ok(v) => TupleHashRun::Done(Some(Ok(v as u64))),
+        Err(frame) => run_compiled_tuple_hash_from_frame(green_key, frame, roots.get(base)),
+    };
+    match outcome {
+        TupleHashRun::Done(result) => {
+            result.map(|r| Box::new(pyre_interpreter::call::TupleHashJitExit::Done(r)))
+        }
+        TupleHashRun::ContinueRunningNormally {
+            w_type,
+            w_tuple,
+            len,
+            acc,
+            i,
+        } => Some(Box::new(
+            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
                 w_type,
                 w_tuple,
-                len: next_len,
-                acc: next_acc,
-                i: next_i,
-            } => {
-                let decision_type = roots.get(base);
-                let same_green = w_type == decision_type;
-                roots.set(base, w_type);
-                roots.set(base + 1, w_tuple);
-                len = next_len;
-                acc = next_acc;
-                i = next_i;
-                // warmspot.py handle_jitexception: portal_ptr(*args).
-                if !same_green {
-                    return Some(Box::new(
-                        pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
-                            w_type: roots.get(base),
-                            w_tuple: roots.get(base + 1),
-                            len,
-                            acc,
-                            i,
-                        },
-                    ));
-                }
-                match compiled_procedure_token_on_driver(
-                    pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX,
-                    green_key,
-                ) {
-                    Some(next) => {
-                        token = next;
-                        continue;
-                    }
-                    None => {
-                        return Some(Box::new(
-                            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
-                                w_type: roots.get(base),
-                                w_tuple: roots.get(base + 1),
-                                len,
-                                acc,
-                                i,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
+                len,
+                acc,
+                i,
+            },
+        )),
     }
 }
 
@@ -11437,44 +11405,23 @@ fn handle_tuple_hash_jitexception(
 /// Upstream ignores the new loop token and raises
 /// `ContinueRunningNormally(live_arg_boxes)`; `warmspot.py
 /// handle_jitexception` then calls `portal_ptr(*args)`, whose merge point
-/// enters the cell under the `maybe_compile_and_run` conditions. Enter
-/// [`handle_tuple_hash_jitexception`] when those hold, else
-/// `ContinueRunningNormally` on the merge-point reds (the traced
-/// iteration is not hashed again).
-fn run_compiled_tuple_hash(
-    green_key: u64,
+/// enters the cell under the `maybe_compile_and_run` conditions. The
+/// merge-point reds already include the traced iteration, so the portal
+/// does not hash it again.
+fn raise_tuple_hash_continue_running_normally(
     live_values: &[majit_ir::Value],
     w_type: pyre_object::PyObjectRef,
 ) -> Option<Box<pyre_interpreter::call::TupleHashJitExit>> {
-    let Some((green, len, acc, i, w_tuple)) = tuple_hash_continue_args(live_values) else {
-        return None;
-    };
-    let w_type = green.unwrap_or(w_type);
-    let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&[w_type, w_tuple]);
-    let Some(token) = compiled_procedure_token_on_driver(
-        pyre_jit_trace::tuplehash_state::TUPLEHASH_JD_INDEX,
-        green_key,
-    ) else {
-        return Some(Box::new(
-            pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
-                w_type: roots.get(base),
-                w_tuple: roots.get(base + 1),
-                len: len as usize,
-                acc: acc as u64,
-                i: i as usize,
-            },
-        ));
-    };
-    handle_tuple_hash_jitexception(
-        green_key,
-        token,
-        roots.get(base),
-        roots.get(base + 1),
-        len as usize,
-        acc as u64,
-        i as usize,
-    )
+    let (green, len, acc, i, w_tuple) = tuple_hash_continue_args(live_values)?;
+    Some(Box::new(
+        pyre_interpreter::call::TupleHashJitExit::ContinueRunningNormally {
+            w_type: green.unwrap_or(w_type),
+            w_tuple,
+            len: len as usize,
+            acc: acc as u64,
+            i: i as usize,
+        },
+    ))
 }
 
 /// Guard-fail half of `warmstate.py execute_assembler` for `hash_driver`.
