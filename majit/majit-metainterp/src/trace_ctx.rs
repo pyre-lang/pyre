@@ -7700,32 +7700,32 @@ impl TraceCtx {
         let Some(array) = info.array_fields.get(array_index) else {
             return container;
         };
-        let crate::virtualizable::VableArrayStorage::EmbeddedArray { ptr_offset } = array.storage
-        else {
+        let crate::virtualizable::VableArrayStorage::EmbeddedArray { .. } = array.storage else {
             return container;
         };
-        let word = std::mem::size_of::<usize>();
-        let field = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new_with_name(
-            0,
-            ptr_offset,
-            word,
-            Type::Ref,
-            false,
-            majit_ir::descr::ArrayFlag::Pointer,
-            "buf".to_string(),
-            "buf",
-        ));
-        let mut parent = majit_ir::descr::SimpleSizeDescr::new(0, word * 3, 0);
-        parent.set_gc_managed(false);
-        parent.set_headerless(true);
-        let parent = parent.with_all_fielddescrs(vec![field.clone()]);
-        let parent: majit_ir::DescrRef = std::sync::Arc::new(parent);
-        field.set_parent_descr(&parent);
-        // `get_parent_descr` upgrades a `Weak`. The field descr stored on the
-        // op is the only other owner, so the parent has to stay alive itself.
-        self.keep_embedded_parent(parent);
+        let Some(field_descr) = array.ptr_field_descr.clone() else {
+            return container;
+        };
+        // TODO (heap layout divergence):
+        // `compile.py patch_new_loop_to_load_virtualizable_fields` does
+        // GETFIELD_GC_R of the array field then GETARRAYITEM_GC_* on that
+        // box. Pyre's EmbeddedArray is a `{ptr, len}` container (vs a
+        // flat `GcArray`), so this extra GETFIELD_GC_R of the backing
+        // pointer stays; items then use GETARRAYITEM_GC_* with
+        // `vinfo.array_descrs[ai]`. The backing pointer is typed as a
+        // GC ref. Switching the container to a flat GC-array layout is
+        // out of scope.
+        // `FieldDescr.parent_descr` is a Weak (`descr.py`); gccache holds
+        // the interned SizeDescr, and this vec keeps a strong owner on the
+        // trace as well.
+        if let Some(parent) = field_descr
+            .as_field_descr()
+            .and_then(|fd| majit_ir::descr::FieldDescr::get_parent_descr(fd))
+            .cloned()
+        {
+            self.keep_embedded_parent(parent);
+        }
         let concrete = self.concrete_of_opref(container);
-        let field_descr: majit_ir::DescrRef = field.clone();
         let op = self.record_op_with_descr(OpCode::GetfieldGcR, &[container], field_descr.clone());
         self.stamp_vable_array_base(op, concrete, &field_descr);
         op
@@ -9249,6 +9249,46 @@ mod tests {
             ctx.field_sanity_load(0xCAFE_BABE, &ref_descr, Type::Int),
             Some(Value::Int(0x1234))
         );
+    }
+
+    #[test]
+    fn embedded_array_trace_reuses_vinfo_owned_ptr_descr() {
+        let mut info = crate::virtualizable::VirtualizableInfo::new(0);
+        {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            info.add_embedded_array_field(
+                &mut *gc,
+                "locals",
+                Type::Ref,
+                8,
+                0,
+                8,
+                0,
+                majit_ir::make_array_descr(0, 8, Type::Ref),
+                "trace_ctx::test::locals",
+            );
+        }
+        info.set_parent_descr(majit_ir::descr::make_size_descr(64));
+        let info = std::sync::Arc::new(info);
+        let owned = info
+            .embedded_ptr_field_descr(0)
+            .expect("ptr field descr interned at construction");
+
+        let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        ctx.install_virtualizable_info(info.clone());
+        let container = OpRef::input_arg_ref(0);
+        let _ = ctx.vable_embedded_items_base(container, 0);
+        let _ = ctx.vable_embedded_items_base(container, 0);
+        let getfields: Vec<_> = ctx
+            .ops()
+            .iter()
+            .filter(|op| op.opcode == OpCode::GetfieldGcR)
+            .collect();
+        assert_eq!(getfields.len(), 2);
+        let d1 = getfields[0].getdescr().expect("first GETFIELD descr");
+        let d2 = getfields[1].getdescr().expect("second GETFIELD descr");
+        assert!(std::sync::Arc::ptr_eq(&d1, &owned));
+        assert!(std::sync::Arc::ptr_eq(&d2, &owned));
     }
 
     /// `do_getarrayitem_gc_i` / `_r` / `_f` are chosen by the opnum. The

@@ -131,6 +131,7 @@ fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
 pub(crate) fn vable_array_add_tokens(
     array: &super::VableArrayDecl,
     owner: Option<&syn::Path>,
+    vable_name: &str,
 ) -> TokenStream {
     let aname = array.name.to_string();
     let tp = vable_ir_type(&array.item_type);
@@ -186,8 +187,20 @@ pub(crate) fn vable_array_add_tokens(
                 &tp,
                 &array.item_type,
             );
+            let field = &array.name;
+            let container_identity = if let Some(owner) = owner {
+                quote! {
+                    majit_metainterp::virt_array::type_name_of_field(
+                        |__s: &#owner| &__s.#field,
+                    )
+                }
+            } else {
+                let identity = format!("{vable_name}.{}", array.name);
+                quote! { #identity }
+            };
             quote! {
                 __info.add_embedded_array_field(
+                    &mut *__gc,
                     #aname,
                     #tp,
                     #field_offset,
@@ -195,6 +208,7 @@ pub(crate) fn vable_array_add_tokens(
                     #length_offset,
                     #items_offset,
                     #array_descr,
+                    #container_identity,
                 );
             }
         }
@@ -232,7 +246,7 @@ fn heap_frame_virtualizable_methods(
     let array_adds: Vec<TokenStream> = decl
         .arrays
         .iter()
-        .map(|array| vable_array_add_tokens(array, Some(struct_path)))
+        .map(|array| vable_array_add_tokens(array, Some(struct_path), &name_str))
         .collect();
     let size_descr = interned_size_descr_tokens(struct_path);
     quote! {
