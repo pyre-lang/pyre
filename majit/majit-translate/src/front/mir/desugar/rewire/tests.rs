@@ -2296,6 +2296,7 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         peeled_shared_primitive: false,
         by_value_struct: None,
         option_of_rust_vec: false,
+        pair_slice: false,
         declared_value_type: Some(ty),
     }
 }
