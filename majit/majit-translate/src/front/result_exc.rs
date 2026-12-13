@@ -2169,6 +2169,38 @@ fn replace_link_var(arg: LinkArg, from: &Variable, to: &Variable) -> LinkArg {
     }
 }
 
+/// Exception-sum handler link args (`install_exception_sum_match`).
+///
+/// `remint_call_as_payload` makes the Ok payload the raising op's
+/// result, and `replace_link_var` then copies that identity onto every
+/// planned handler slot that still held the Result shell. `checkgraph`
+/// forbids that identity on a `c_last_exception` link
+/// (`flowspace/model.py` `checkgraph`; `flowcontext.py` `guessexception`
+/// — the result is undefined, `last_exc_value` carries the exception).
+/// A Result/phi thread on the handler is replaced by `last_exc_value`,
+/// already defined as the link extravar: the slot stays occupied so the
+/// handler arity matches, and the raising result does not flow.
+fn exception_sum_handler_link_args(
+    handler_args: Vec<Option<LinkArg>>,
+    result: &Variable,
+    payload: &Variable,
+    exc_value: &Variable,
+) -> Vec<LinkArg> {
+    handler_args
+        .into_iter()
+        .map(|slot| {
+            let Some(arg) = slot else {
+                return LinkArg::Value(exc_value.clone());
+            };
+            let mapped = replace_link_var(arg, result, payload);
+            match &mapped {
+                LinkArg::Value(var) if var == payload => LinkArg::Value(exc_value.clone()),
+                _ => mapped,
+            }
+        })
+        .collect()
+}
+
 fn install_exception_sum_match(
     graph: &mut FunctionGraph,
     call_block: usize,
@@ -2208,28 +2240,14 @@ fn install_exception_sum_match(
         } else if let Some(host) = handler.class_host {
             // `Constant(cls)`: the harvested class object, not a fresh
             // `ClassDef`. `Link::new_mixed` leaves `llexitcase` unset.
-            let args = handler
-                .args
-                .into_iter()
-                .map(|slot| match slot {
-                    Some(arg) => replace_link_var(arg, result, &payload),
-                    None => LinkArg::Value(exc_value.clone()),
-                })
-                .collect();
+            let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
             (
                 handler.target,
                 args,
                 Some(ExitCase::Const(ConstValue::HostObject(host))),
             )
         } else {
-            let args = handler
-                .args
-                .into_iter()
-                .map(|slot| match slot {
-                    Some(arg) => replace_link_var(arg, result, &payload),
-                    None => LinkArg::Value(exc_value.clone()),
-                })
-                .collect();
+            let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
             (
                 handler.target,
                 args,
@@ -30060,6 +30078,55 @@ mod exception_sum_match_installer_tests {
             exit_host(&exits[1].exitcase).expect("class").qualname(),
             hint.classes.base.qualname()
         );
+    }
+
+    #[test]
+    fn dead_result_thread_does_not_ride_the_exception_link() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("dead_result_thread");
+        let cast = open
+            .graph
+            .push_op_var(
+                open.err,
+                crate::model::cast_instance_call("Result::Err", open.err_shell.clone()),
+                true,
+            )
+            .expect("cast");
+        let payload = read_field(&mut open.graph, open.err, cast, "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, _) = open.graph.create_block_with_arg_vars(1);
+        seal(&mut open.graph, handler, 1);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("dead Result thread lowers")
+                .is_some(),
+            "dead Result thread was not an exception-sum match"
+        );
+        let last_res = open.graph.blocks[open.graph.startblock.0]
+            .operations
+            .last()
+            .expect("raising call")
+            .result
+            .clone()
+            .expect("call result");
+        for exc in call_exits(&open).iter().skip(1) {
+            assert!(
+                !exc.args
+                    .iter()
+                    .any(|arg| matches!(arg, LinkArg::Value(v) if *v == last_res)),
+                "raising operation result cannot flow into exception link: {:?}",
+                exc.args
+            );
+        }
     }
 
     #[test]
