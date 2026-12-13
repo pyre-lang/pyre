@@ -3849,7 +3849,13 @@ pub(crate) fn sys_modules_finditem_str(dict: PyObjectRef, name: *mut Utf8Str) ->
                 pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, wtf8.len()),
             )
         });
-        sys_modules_finditem_w(shadow_stack_get(dict_slot), shadow_stack_get(name_slot))
+        match crate::baseobjspace::finditem(
+            shadow_stack_get(dict_slot),
+            shadow_stack_get(name_slot),
+        ) {
+            Ok(Some(m)) if !m.is_null() => m,
+            _ => pyre_object::PY_NULL,
+        }
     }
 }
 

@@ -3264,7 +3264,7 @@ unsafe fn w_module_dict_delitem_str_internal(
         // Post-switch ObjectStrategy: route through `dict_keys_equal`
         // for the same r_dict bucket reason as `w_module_dict_setitem_str`
         // / `w_module_dict_getitem_str` (Item 2.2).
-        let w_key = crate::unicodeobject::w_str_from_wtf8_managed_borrowed(key);
+        let w_key = crate::unicodeobject::w_str_from_wtf8_immortal(key.to_wtf8_buf());
         let entries = w_module_dict_object_storage_mut(obj);
         let (object_key, hash) = object_key_for(w_key);
         if let Some(removed) = entries.remove_with_hash(hash as u64, &object_key) {

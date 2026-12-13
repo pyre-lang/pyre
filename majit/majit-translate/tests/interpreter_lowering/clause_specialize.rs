@@ -1,8 +1,9 @@
 //! Concrete generic instantiations get distinct graphs.
 //!
-//! `RDict::get` for a `String` key must reach `<str as PartialEq>::eq`.
-//! The `ObjectKey` instantiation must reach `ObjectKey::eq`. The two
-//! graphs do not share a key.
+//! `RDict::get` for a `Wtf8Chars` probe into a `StrKey` table must reach
+//! `Wtf8Chars`'s `Equivalent<StrKey>::equivalent`. The `ObjectKey`
+//! instantiation must reach `ObjectKey::eq`. The two graphs do not share
+//! a key.
 
 use crate::common;
 
@@ -48,13 +49,15 @@ fn rdict_string_and_objectkey_instantiations_resolve_distinct_eq() {
         "instantiation keys collided: {names:?}"
     );
 
-    let string_eq = specialized.iter().any(|f| graph_calls_str_eq(f.graph()));
+    let wtf8_eq = specialized
+        .iter()
+        .any(|f| graph_calls_wtf8chars_strkey_equivalent(f.graph()));
     let object_eq = specialized
         .iter()
         .any(|f| graph_calls_object_key_eq(f.graph()));
     assert!(
-        string_eq,
-        "String-key instantiation did not reach <str as PartialEq>::eq"
+        wtf8_eq,
+        "StrKey/Wtf8Chars instantiation did not reach Wtf8Chars Equivalent<StrKey>::equivalent; graphs: {names:?}"
     );
     assert!(
         object_eq,
@@ -63,13 +66,9 @@ fn rdict_string_and_objectkey_instantiations_resolve_distinct_eq() {
     assert!(
         specialized
             .iter()
-            .filter(|f| graph_calls_str_eq(f.graph()))
+            .filter(|f| graph_calls_wtf8chars_strkey_equivalent(f.graph()))
             .all(|f| !graph_calls_object_key_eq(f.graph()))
     );
-}
-
-fn graph_calls_str_eq(graph: &majit_translate::model::FunctionGraph) -> bool {
-    graph_calls_string_eq(graph, false)
 }
 
 /// `fn mk<T: Default>() -> T` at `T = i64` and `T = String` is two graphs.
@@ -112,11 +111,12 @@ fn mk_i64_and_string_spec_graphs_have_int_and_ref_returns() {
     assert_eq!(kinds, vec!["Int", "Ref"]);
 }
 
-/// `fn eqv<Q: Eq, K: Borrow<Q>>` at `Q = str`, `K = StrKey` (the module
-/// dict key) calls `StrKey`'s own `borrow` impl, not the `Borrow::borrow`
-/// trait method, and compares with the `str` eq.
+/// `fn eqv<Q: Eq, K: Borrow<Q>>` at `Q = K = ObjectKey` (the remaining
+/// blanket `Equivalent` instance: reflexive `Borrow<T> for T`) does not
+/// call the `Borrow::borrow` trait method, and compares with
+/// `ObjectKey::eq`. The identity borrow is not a residual call.
 #[test]
-fn str_key_eqv_spec_calls_the_str_key_borrow_and_str_eq() {
+fn object_key_eqv_spec_has_no_borrow_trait_call_and_calls_object_key_eq() {
     let llbc = load_llbc(OBJECT_LLBC);
     let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
         std::slice::from_ref(llbc),
@@ -131,11 +131,11 @@ fn str_key_eqv_spec_calls_the_str_key_borrow_and_str_eq() {
     let eqv: Vec<_> = program
         .functions
         .iter()
-        .filter(|f| f.name.contains("equivalent__spec_") && graph_calls_str_eq(f.graph()))
+        .filter(|f| f.name.contains("equivalent__spec_ObjectKey_ObjectKey_"))
         .collect();
     assert!(
         !eqv.is_empty(),
-        "no str equivalent copy; specs: {:?}",
+        "no ObjectKey equivalent copy; specs: {:?}",
         program
             .functions
             .iter()
@@ -145,20 +145,16 @@ fn str_key_eqv_spec_calls_the_str_key_borrow_and_str_eq() {
     );
     for spec in &eqv {
         assert!(
-            graph_calls_strkey_borrow_impl(spec.graph()),
-            "{} does not call StrKey's Borrow impl: {:?}",
+            !graph_calls_trait_borrow(spec.graph()),
+            "{} still calls the Borrow::borrow trait method: {:?}",
             spec.name,
             op_kinds(spec.graph())
         );
         assert!(
-            !graph_calls_trait_borrow(spec.graph()),
-            "{} still calls the Borrow::borrow trait method",
-            spec.name
-        );
-        assert!(
-            graph_calls_string_eq_impl(spec.graph()),
-            "{} does not call the str eq",
-            spec.name
+            graph_calls_object_key_eq(spec.graph()),
+            "{} does not call ObjectKey::eq: {:?}",
+            spec.name,
+            op_kinds(spec.graph())
         );
     }
 }
@@ -1173,8 +1169,16 @@ fn graph_calls_core_ptr_arith_spec(graph: &majit_translate::model::FunctionGraph
         .any(|op| call_path_leaf(op).is_some_and(core_ptr_arith_spec_leaf))
 }
 
-/// `impl Borrow<str> for StrKey` (`CallControl.graphs_from` identity path).
-fn graph_calls_strkey_borrow_impl(graph: &majit_translate::model::FunctionGraph) -> bool {
+fn path_is_wtf8chars_strkey_equivalent(segments: &[String]) -> bool {
+    segments.last().map(String::as_str) == Some("equivalent")
+        && segments.iter().any(|s| s.contains("Wtf8Chars"))
+        && segments
+            .iter()
+            .any(|s| s.contains("Equivalent") && s.contains("StrKey"))
+}
+
+/// `impl Equivalent<StrKey> for Wtf8Chars` (`celldict.rs`).
+fn graph_calls_wtf8chars_strkey_equivalent(graph: &majit_translate::model::FunctionGraph) -> bool {
     graph
         .blocks
         .iter()
@@ -1183,34 +1187,24 @@ fn graph_calls_strkey_borrow_impl(graph: &majit_translate::model::FunctionGraph)
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => {
-                segments.len() >= 3
-                    && segments[0] == "celldict"
-                    && segments[1] == "StrKey"
-                    && call_leaf_is_borrow(segments)
-                    && segments
-                        .iter()
-                        .any(|s| s.starts_with("<impl ") && s.contains("Borrow"))
-            }
+            } => path_is_wtf8chars_strkey_equivalent(segments),
             OpKind::Call {
                 target:
                     CallTarget::Method {
                         name,
+                        receiver_root,
                         resolved_path,
                         ..
                     },
                 ..
             } => {
-                name == "borrow"
-                    && resolved_path.as_ref().is_some_and(|path| {
-                        path.segments.len() >= 3
-                            && path.segments[0] == "celldict"
-                            && path.segments[1] == "StrKey"
-                            && path
-                                .segments
-                                .iter()
-                                .any(|s| s.starts_with("<impl ") && s.contains("Borrow"))
-                    })
+                resolved_path
+                    .as_ref()
+                    .is_some_and(|path| path_is_wtf8chars_strkey_equivalent(&path.segments))
+                    || (name == "equivalent"
+                        && receiver_root
+                            .as_deref()
+                            .is_some_and(|root| root.contains("Wtf8Chars")))
             }
             _ => false,
         })
@@ -1238,110 +1232,6 @@ fn graph_calls_trait_borrow(graph: &majit_translate::model::FunctionGraph) -> bo
             } => name == "borrow",
             _ => false,
         })
-}
-
-fn graph_calls_string_eq_impl(graph: &majit_translate::model::FunctionGraph) -> bool {
-    graph_calls_string_eq(graph, true)
-}
-
-/// `eq` on `str` / `String` / `&str`: a call whose target is that impl,
-/// or a `BinOp("eq")` whose operands are typed that way.
-fn graph_calls_string_eq(graph: &majit_translate::model::FunctionGraph, spec_leaf: bool) -> bool {
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if string_eq_segments(segments, spec_leaf)
-                || (eq_leaf(segments, spec_leaf)
-                    && args.len() >= 2
-                    && args.iter().take(2).all(|arg| {
-                        arg.as_variable()
-                            .is_some_and(|var| operand_is_string(graph, var))
-                    })) =>
-            {
-                true
-            }
-            OpKind::BinOp { op, lhs, rhs, .. } if op == "eq" => {
-                operand_is_string(graph, lhs) && operand_is_string(graph, rhs)
-            }
-            _ => false,
-        })
-}
-
-fn eq_leaf(segments: &[String], spec_leaf: bool) -> bool {
-    let Some(leaf) = segments.last().map(String::as_str) else {
-        return false;
-    };
-    leaf == "eq" || (spec_leaf && leaf.starts_with("eq__spec_"))
-}
-
-fn string_eq_segments(segments: &[String], spec_leaf: bool) -> bool {
-    segments.len() >= 4
-        && (segments[segments.len() - 4] == "str" || segments[segments.len() - 4] == "String")
-        && segments[segments.len() - 3] == "traits"
-        && segments[segments.len() - 2] == "<Impl>"
-        && eq_leaf(segments, spec_leaf)
-}
-
-fn operand_is_string(
-    graph: &majit_translate::model::FunctionGraph,
-    var: &majit_translate::flowspace::model::Variable,
-) -> bool {
-    use majit_translate::model::ValueType;
-    match reaching_value_type(graph, var, 0) {
-        Some(ValueType::Str) => true,
-        Some(ValueType::Ref(Some(root))) => string_root(root),
-        _ => false,
-    }
-}
-
-/// Producer type of `var`, or of the link value that reaches it when `var`
-/// is only a block input.
-fn reaching_value_type<'a>(
-    graph: &'a majit_translate::model::FunctionGraph,
-    var: &majit_translate::flowspace::model::Variable,
-    depth: usize,
-) -> Option<&'a majit_translate::model::ValueType> {
-    if depth > 8 {
-        return None;
-    }
-    if let Some(ty) = producer_value_type(graph, var) {
-        return Some(ty);
-    }
-    for block in &graph.blocks {
-        let Some(slot) = block.inputargs.iter().position(|arg| arg == var) else {
-            continue;
-        };
-        for pred in &graph.blocks {
-            for link in &pred.exits {
-                if link.target != block.id {
-                    continue;
-                }
-                let Some(src) = link.args.get(slot).and_then(|arg| arg.as_variable()) else {
-                    continue;
-                };
-                if src == var {
-                    continue;
-                }
-                if let Some(ty) = reaching_value_type(graph, src, depth + 1) {
-                    return Some(ty);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn string_root(root: &str) -> bool {
-    matches!(
-        root.rsplit("::").next().unwrap_or(root),
-        "str" | "String" | "&str"
-    )
 }
 
 fn mk_fixture_llbc() -> String {
