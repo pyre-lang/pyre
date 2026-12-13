@@ -67,27 +67,6 @@ pub const BUILTIN_STRING_CHARS_OFFSET: usize = 2 * std::mem::size_of::<usize>();
 /// STR token basesize: hash + length + the extra NUL (`rstr.STR` `extra_item_after_alloc`).
 pub const BUILTIN_STR_TOKEN_BASE_SIZE: usize = 2 * std::mem::size_of::<usize>() + 1;
 
-/// `rpython.rlib.rjitlog.redirect_assembler` — assemblers import
-/// `rjitlog` directly.  The writer lives in `majit-metainterp` (crate
-/// split of `rlib/rjitlog`); backends call this and the metainterp
-/// installs the writer.
-static REDIRECT_ASSEMBLER_LOG: OnceLock<fn(u64, u64, u64)> = OnceLock::new();
-
-pub fn register_redirect_assembler_log(f: fn(u64, u64, u64)) {
-    let _ = REDIRECT_ASSEMBLER_LOG.set(f);
-}
-
-/// `jl.redirect_assembler(oldtoken, newtoken, asm_adr)`.
-pub fn redirect_assembler(old: &JitCellToken, new: &JitCellToken, asm_adr: u64) {
-    if let Some(log) = REDIRECT_ASSEMBLER_LOG.get() {
-        log(
-            old as *const JitCellToken as u64,
-            new as *const JitCellToken as u64,
-            asm_adr,
-        );
-    }
-}
-
 /// `rpython/jit/backend/model.py CPUTotalTracker` — per-CPU totals
 /// bumped by `CompiledLoopToken.__init__` / `compiling_a_bridge` (loops
 /// and bridges created) and by the memory manager (loops and bridges
@@ -2791,6 +2770,14 @@ pub fn alloc_with_del(
     obj.0 as i64
 }
 
+/// `jit_hooks.py LOOP_RUN_CONTAINER` record: `(type, number, counter)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopRun {
+    pub type_: u8,
+    pub number: i64,
+    pub counter: i64,
+}
+
 /// The backend trait — implemented by Cranelift (or other code generators).
 ///
 /// Mirrors rpython/jit/backend/model.py AbstractCPU.
@@ -4359,9 +4346,9 @@ pub trait Backend: Send {
     /// Force updating the version stamp for GC write barrier optimization.
     fn force_head_version(&self) {}
 
-    /// model.py: get_all_loop_runs()
-    /// Return a list of (token_number, loop_run_count) for profiling.
-    fn get_all_loop_runs(&self) -> Vec<(u64, u64)> {
+    /// `model.py` `AbstractCPU.get_all_loop_runs` / `jit_hooks.py`
+    /// `LOOP_RUN_CONTAINER` — one [`LoopRun`] per debug counter.
+    fn get_all_loop_runs(&self) -> Vec<LoopRun> {
         Vec::new()
     }
 

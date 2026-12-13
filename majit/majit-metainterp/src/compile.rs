@@ -246,8 +246,8 @@ impl<'a> CompileData<'a> {
         constants: &mut C,
         optimize: impl FnOnce(&mut C) -> Result<T, E>,
     ) -> Result<T, E> {
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE,
             tid,
             self.inputargs(),
             self.operations(),
@@ -1018,7 +1018,7 @@ pub fn compile_tmp_callback(
     // `compile.py compile_tmp_callback` leaves `JitCellToken.number == -1`.
     let jitcell_token = make_jitcell_token(jitdriver_sd.index);
     // compile.py: `jl.tmp_callback(jitcell_token)` after make_jitcell_token.
-    crate::rjitlog::tmp_callback(
+    majit_rlib::rjitlog::tmp_callback(
         std::sync::Arc::as_ptr(&jitcell_token) as *const () as u64,
         jitcell_token.number() as u64,
     );

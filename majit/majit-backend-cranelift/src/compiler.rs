@@ -22906,7 +22906,11 @@ impl majit_backend::Backend for CraneliftBackend {
         }
         // Non-x86 assemblers log `newlooptoken.number`
         // (`aarch64/assembler.py redirect_call_assembler`).
-        majit_backend::redirect_assembler(old, new, new.number() as u64);
+        majit_rlib::rjitlog::redirect_assembler(
+            old as *const majit_backend::JitCellToken as u64,
+            new as *const majit_backend::JitCellToken as u64,
+            new.number() as u64,
+        );
         Ok(())
     }
 

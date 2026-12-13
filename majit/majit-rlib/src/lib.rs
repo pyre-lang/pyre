@@ -31,6 +31,7 @@ pub mod rbigint;
 #[cfg(any(unix, windows))]
 pub mod rdynload;
 pub mod rffi;
+pub mod rjitlog;
 #[allow(non_snake_case)]
 pub mod rlocale;
 #[cfg(unix)]

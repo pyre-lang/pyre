@@ -8403,10 +8403,8 @@ fn get_location_fields(
 /// `interp_jit.py get_location` for jitlog `DEBUG_MERGE_POINT` greens.
 ///
 /// Greens are `(next_instr, is_being_profiled, pycode)`.
-fn pypyjit_jitlog_get_location(greens: &[i64]) -> Option<Vec<majit_metainterp::rjitlog::MpValue>> {
-    use majit_metainterp::rjitlog::{
-        MP_FILENAME, MP_INDEX, MP_LINENO, MP_OPCODE, MP_SCOPE, MpValue,
-    };
+fn pypyjit_jitlog_get_location(greens: &[i64]) -> Option<Vec<majit_rlib::rjitlog::MpValue>> {
+    use majit_rlib::rjitlog::{MP_FILENAME, MP_INDEX, MP_LINENO, MP_OPCODE, MP_SCOPE, MpValue};
     let &[next_instr, _profiled, pycode] = greens else {
         return None;
     };
@@ -13827,13 +13825,13 @@ pub fn init_jit_hooks() {
         get_printable_location(next_instr, profiled, w_pycode as pyre_object::PyObjectRef)
     });
     // interp_jit.py `@jl.returns(MP_FILENAME, MP_LINENO, MP_SCOPE, MP_INDEX, MP_OPCODE)`.
-    majit_metainterp::rjitlog::register_get_location(
+    majit_rlib::rjitlog::register_get_location(
         &[
-            (majit_metainterp::rjitlog::MP_FILENAME, b's'),
-            (majit_metainterp::rjitlog::MP_LINENO, b'i'),
-            (majit_metainterp::rjitlog::MP_SCOPE, b's'),
-            (majit_metainterp::rjitlog::MP_INDEX, b'i'),
-            (majit_metainterp::rjitlog::MP_OPCODE, b's'),
+            (majit_rlib::rjitlog::MP_FILENAME, b's'),
+            (majit_rlib::rjitlog::MP_LINENO, b'i'),
+            (majit_rlib::rjitlog::MP_SCOPE, b's'),
+            (majit_rlib::rjitlog::MP_INDEX, b'i'),
+            (majit_rlib::rjitlog::MP_OPCODE, b's'),
         ],
         pypyjit_jitlog_get_location,
     );

@@ -7,6 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use majit_backend::LoopRun;
 use majit_ir::debug::{debug_print, debug_start, debug_stop, have_debug_prints_for};
 use majit_ir::{CompileArena, DescrRef, Op, OpCode, OpRc, Value, descr_identity};
 
@@ -25,7 +26,7 @@ pub struct DebugCounter {
 /// `BaseAssembler._debug` + `loop_run_counters`.
 pub struct AssemblerDebug {
     _debug: AtomicBool,
-    loop_run_counters: parking_lot::Mutex<Vec<Box<DebugCounter>>>,
+    loop_run_counters: parking_lot::Mutex<Vec<&'static DebugCounter>>,
 }
 
 impl AssemblerDebug {
@@ -55,22 +56,25 @@ impl AssemblerDebug {
         }
     }
 
-    /// `BaseAssembler.get_loop_run_counters` — `(type, number, i)` for each
-    /// registered counter, in registration order.
-    pub fn get_loop_run_counters(&self) -> Vec<(u8, i64, i64)> {
-        self.loop_run_counters
-            .lock()
-            .iter()
-            .map(|ll_s| (ll_s.type_, ll_s.number, ll_s.i.load(Ordering::Relaxed)))
-            .collect()
+    /// `BaseAssembler.get_loop_run_counters(self, index)`.
+    pub fn get_loop_run_counters(&self, index: usize) -> &'static DebugCounter {
+        self.loop_run_counters.lock()[index]
     }
 
-    /// `model.py` `AbstractCPU.get_all_loop_runs` — `(number, counter)`.
-    pub fn get_all_loop_runs(&self) -> Vec<(u64, u64)> {
+    pub fn loop_run_counters_len(&self) -> usize {
+        self.loop_run_counters.lock().len()
+    }
+
+    /// `x86/runner.py get_all_loop_runs` / `jit_hooks.py LOOP_RUN_CONTAINER`.
+    pub fn get_all_loop_runs(&self) -> Vec<LoopRun> {
         self.loop_run_counters
             .lock()
             .iter()
-            .map(|ll_s| (ll_s.number as u64, ll_s.i.load(Ordering::Relaxed) as u64))
+            .map(|ll_s| LoopRun {
+                type_: ll_s.type_,
+                number: ll_s.number,
+                counter: ll_s.i.load(Ordering::Relaxed),
+            })
             .collect()
     }
 
@@ -82,7 +86,7 @@ impl AssemblerDebug {
         number: i64,
         arena: &CompileArena,
     ) -> Vec<OpRc> {
-        if !self.debug() {
+        if !(self.debug() || majit_rlib::rjitlog::jitlog_enabled()) {
             return operations.to_vec();
         }
         let mut newoperations = Vec::with_capacity(operations.len() + 8);
@@ -133,9 +137,12 @@ impl AssemblerDebug {
                 descr_identity(token) as i64
             },
         });
-        let ptr = &*struct_ as *const DebugCounter;
+        // YYY very minor leak -- we need the counters to stay alive
+        // forever, just because we want to report them at the end
+        // of the process
+        let struct_: &'static DebugCounter = Box::leak(struct_);
         self.loop_run_counters.lock().push(struct_);
-        ptr
+        struct_ as *const DebugCounter
     }
 
     /// `BaseAssembler.finish_once`.
@@ -168,11 +175,23 @@ impl AssemblerDebug {
     }
 
     /// `BaseAssembler.flush_trace_counters`.
-    ///
-    /// `jl._log_jit_counter` lives in `rlib/rjitlog`; this crate has no
-    /// jitlog writer. Counters stay live for `get_all_loop_runs` / the
-    /// text `jit-backend-counts` dump.
-    fn flush_trace_counters(&self) {}
+    fn flush_trace_counters(&self) {
+        // this is always called, the jitlog knows if it is enabled
+        let counters = self.loop_run_counters.lock();
+        for struct_ in counters.iter() {
+            let i = struct_.i.load(Ordering::Relaxed);
+            // only log if it has been executed
+            if i > 0 {
+                majit_rlib::rjitlog::log_jit_counter(struct_.type_, struct_.number, i);
+            }
+            // reset the counter, flush in a later point in time will
+            // add up the counters!
+            struct_.i.store(0, Ordering::Relaxed);
+        }
+        // here would be the point to free some counters
+        // see YYY comment above! but first we should run this every once in a while
+        // not just when jitlog_disable is called
+    }
 }
 
 impl Default for AssemblerDebug {

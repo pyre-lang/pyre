@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
+
 use majit_backend::{Backend, JitCellToken};
 use majit_backend_dynasm::runner::DynasmBackend;
 use majit_ir::forwarding::bound_operand_from_opref;
@@ -68,17 +70,30 @@ fn loop_label_counter_equals_iteration_count_when_debug_on() {
     assert!(!backend.get_latest_descr(&frame).is_finish());
     assert_eq!(backend.get_int_value(&frame, 0), 5);
 
-    let counters = backend.get_loop_run_counters();
-    let label_counts: Vec<i64> = counters
-        .iter()
-        .filter(|(tp, _, _)| *tp == b'l')
-        .map(|(_, _, i)| *i)
-        .collect();
-    assert_eq!(label_counts, vec![n], "l counters: {counters:?}");
-    assert!(
-        counters.iter().any(|(tp, _, i)| *tp == b'e' && *i == 1),
-        "entry counter: {counters:?}"
-    );
+    let n_counters = backend.loop_run_counters_len();
+    let mut label_counts = Vec::new();
+    let mut saw_entry_one = false;
+    for i in 0..n_counters {
+        let c = backend.get_loop_run_counters(i);
+        let count = c.i.load(Ordering::Relaxed);
+        if c.type_ == b'l' {
+            label_counts.push(count);
+        }
+        if c.type_ == b'e' && count == 1 {
+            saw_entry_one = true;
+        }
+    }
+    assert_eq!(label_counts, vec![n], "l counters");
+    assert!(saw_entry_one, "entry counter");
+
+    let runs = backend.get_all_loop_runs();
+    assert_eq!(runs.len(), n_counters);
+    for (i, run) in runs.iter().enumerate() {
+        let c = backend.get_loop_run_counters(i);
+        assert_eq!(run.type_, c.type_);
+        assert_eq!(run.number, c.number);
+        assert_eq!(run.counter, c.i.load(Ordering::Relaxed));
+    }
 
     let mut off = DynasmBackend::new();
     off.attach_default_test_descrs();
@@ -87,10 +102,38 @@ fn loop_label_counter_equals_iteration_count_when_debug_on() {
     let token = compile_add_until_five(&mut off);
     let frame = off.execute_token(&token, &[Value::Int(0)]);
     assert_eq!(off.get_int_value(&frame, 0), 5);
-    assert!(
-        off.get_loop_run_counters().is_empty(),
-        "debug off must not register counters: {:?}",
-        off.get_loop_run_counters()
+    assert_eq!(
+        off.loop_run_counters_len(),
+        0,
+        "debug off must not register counters"
     );
     assert!(off.get_all_loop_runs().is_empty());
+}
+
+#[test]
+fn finish_once_resets_every_counter_i_to_zero() {
+    let mut backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    backend.setup_once();
+    backend.set_debug(true);
+
+    let token = compile_add_until_five(&mut backend);
+    let frame = backend.execute_token(&token, &[Value::Int(0)]);
+    assert_eq!(backend.get_int_value(&frame, 0), 5);
+
+    let n = backend.loop_run_counters_len();
+    assert!(n > 0);
+    assert!(
+        (0..n).any(|i| backend.get_loop_run_counters(i).i.load(Ordering::Relaxed) > 0),
+        "expected a live counter before finish_once"
+    );
+
+    backend.finish_once();
+    for i in 0..n {
+        assert_eq!(
+            backend.get_loop_run_counters(i).i.load(Ordering::Relaxed),
+            0,
+            "counter {i} not reset"
+        );
+    }
 }

@@ -2467,7 +2467,8 @@ impl DynasmBackend {
         }
     }
 
-    /// `assemble_loop` / `assemble_bridge` `_inject_debugging_code` when `_debug`.
+    /// `assemble_loop` / `assemble_bridge` `_inject_debugging_code`
+    /// when `_debug` or `jl.jitlog_enabled()`.
     /// Off: the original slice, no arena, no extra ops.
     fn maybe_inject_debugging_code<'a>(
         &self,
@@ -2475,7 +2476,7 @@ impl DynasmBackend {
         tp: u8,
         number: i64,
     ) -> (Cow<'a, [OpRc]>, Option<Rc<CompileArena>>) {
-        if !self.assembler_debug.debug() {
+        if !(self.assembler_debug.debug() || majit_rlib::rjitlog::jitlog_enabled()) {
             return (Cow::Borrowed(ops), None);
         }
         let arena = CompileArena::new();
@@ -2485,9 +2486,13 @@ impl DynasmBackend {
         (Cow::Owned(injected), Some(arena))
     }
 
-    /// `BaseAssembler.get_loop_run_counters` — `(type, number, i)`.
-    pub fn get_loop_run_counters(&self) -> Vec<(u8, i64, i64)> {
-        self.assembler_debug.get_loop_run_counters()
+    /// `BaseAssembler.get_loop_run_counters(self, index)`.
+    pub fn get_loop_run_counters(&self, index: usize) -> &'static crate::assembler::DebugCounter {
+        self.assembler_debug.get_loop_run_counters(index)
+    }
+
+    pub fn loop_run_counters_len(&self) -> usize {
+        self.assembler_debug.loop_run_counters_len()
     }
 
     /// Test helper: attach synthetic per-cpu `DoneWithThisFrame*` +
@@ -5088,7 +5093,7 @@ impl Backend for DynasmBackend {
         self.assembler_debug.set_debug(value)
     }
 
-    fn get_all_loop_runs(&self) -> Vec<(u64, u64)> {
+    fn get_all_loop_runs(&self) -> Vec<majit_backend::LoopRun> {
         self.assembler_debug.get_all_loop_runs()
     }
 }
