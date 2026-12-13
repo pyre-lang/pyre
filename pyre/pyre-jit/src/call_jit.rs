@@ -10306,20 +10306,6 @@ pub extern "C" fn bh_match_class_fn(
     }
 }
 
-/// LOAD_COMMON_CONSTANT residual (`load_common_constant` HLOp →
-/// `residual_call_ir_r`).  `disc` is the `CommonConstant` discriminant
-/// (0-11).  Resolves the pushed object through the shared
-/// `opcode_ops::load_common_constant_value`, matching the interpreter:
-/// immortal type/exception classes for the class variants, a freshly
-/// built builtin function for `all`/`any` (hence `MayForce` — it
-/// allocates).  Runs no user code and never raises; an out-of-range
-/// discriminant (corrupt bytecode) returns PY_NULL.
-pub extern "C" fn bh_load_common_constant_fn(disc: i64) -> PyObjectRef {
-    match pyre_interpreter::bytecode::CommonConstant::try_from(disc as u32) {
-        Ok(cc) => pyre_interpreter::opcode_ops::load_common_constant_value(cc),
-        Err(_) => pyre_object::PY_NULL,
-    }
-}
 /// UNARY_NOT residual (`unary_not` HLOp → `residual_call_r_r`).  Returns
 /// `not value` as a bool object via `opcode_ops::truth_value`.  A user
 /// `__bool__` / `__len__` may run Python (`MayForce`), matching the

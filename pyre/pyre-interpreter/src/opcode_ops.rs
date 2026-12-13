@@ -800,56 +800,43 @@ pub fn bool_value_from_truth(value: bool) -> PyObjectRef {
     w_bool_from(value)
 }
 
-/// Whether [`load_common_constant_value`] returns one prebuilt object for
-/// `cc` (a singleton, the interned `""` or `-1`, a builtin class), which the
-/// JIT pushes as a constant the way `flowcontext.py LOAD_CONST` does. `all`
-/// and `any` build a fresh builtin function on every call.
-pub fn common_constant_is_prebuilt(cc: crate::bytecode::CommonConstant) -> bool {
-    use crate::bytecode::CommonConstant;
-    !matches!(cc, CommonConstant::BuiltinAll | CommonConstant::BuiltinAny)
-}
-
 /// LOAD_COMMON_CONSTANT — resolve a `CommonConstant` to the object the
-/// interpreter pushes.  Shared by the interpreter's `load_common_constant`
-/// handler and the JIT residual `bh_load_common_constant_fn` so both
-/// resolve identical objects (immortal type/exception classes for the
-/// class variants; a freshly built builtin function for `all`/`any`).
-///
-/// Residualised (`@dont_look_inside`, `rlib/jit.py`) and bound via
-/// `jit_opcode_ops_load_common_constant_value`: the `all`/`any`/fallback arms
-/// call private `gateway::builtin_code_new_full` (itself `dont_look_inside`),
-/// so stepping into this body during tracing or blackhole resume would hit an
-/// unbound symbolic fnaddr.
-#[majit_macros::dont_look_inside]
+/// interpreter pushes.  Every arm is a prebuilt object (`flowcontext.py`
+/// `LOAD_CONST`): immortal type/exception classes, interned singletons, and
+/// the process-global `builtins.all` / `builtins.any` Functions
+/// (`interp2app.get_function` / `space.fromcache(GatewayCache)`).
 pub fn load_common_constant_value(cc: crate::bytecode::CommonConstant) -> PyObjectRef {
     use crate::bytecode::CommonConstant;
     match cc {
-        CommonConstant::AssertionError => crate::builtins::lookup_exc_class("AssertionError")
-            .unwrap_or_else(|| {
+        CommonConstant::AssertionError => {
+            let cls = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                pyre_object::interp_exceptions::ExcKind::AssertionError,
+            );
+            if cls.is_null() {
                 crate::typedef::gettypeobject(
                     &pyre_object::interp_exceptions::EXC_ASSERTION_ERROR_TYPE,
                 )
-            }),
+            } else {
+                cls
+            }
+        }
         CommonConstant::NotImplementedError => {
-            crate::builtins::lookup_exc_class("NotImplementedError").unwrap_or_else(|| {
-                crate::make_builtin_function("NotImplementedError", |_args| {
-                    Err(crate::PyError::type_error("not implemented"))
-                })
-            })
+            let cls = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                pyre_object::interp_exceptions::ExcKind::NotImplementedError,
+            );
+            if cls.is_null() {
+                crate::typedef::gettypeobject(
+                    &pyre_object::interp_exceptions::EXC_NOT_IMPLEMENTED_ERROR_TYPE,
+                )
+            } else {
+                cls
+            }
         }
         CommonConstant::BuiltinTuple => {
             crate::typedef::gettypeobject(&pyre_object::pyobject::TUPLE_TYPE)
         }
-        CommonConstant::BuiltinAll => crate::make_module_builtin_function_with_arity(
-            "all",
-            crate::builtins::builtin_all_fn,
-            1,
-        ),
-        CommonConstant::BuiltinAny => crate::make_module_builtin_function_with_arity(
-            "any",
-            crate::builtins::builtin_any_fn,
-            1,
-        ),
+        CommonConstant::BuiltinAll => crate::builtins::prebuilt_builtin_all(),
+        CommonConstant::BuiltinAny => crate::builtins::prebuilt_builtin_any(),
         CommonConstant::BuiltinList => {
             crate::typedef::gettypeobject(&pyre_object::pyobject::LIST_TYPE)
         }
@@ -1887,16 +1874,6 @@ pub extern "C" fn jit_opcode_ops_list_extend_value(
     match list_extend_value(list, iterable) {
         Ok(()) => 0,
         Err(err) => crate::runtime_ops::jit_publish_residual_error(err),
-    }
-}
-
-/// C-ABI residual entry for [`load_common_constant_value`]: the JIT passes
-/// `CommonConstant` as its `i64` discriminant.
-#[inline(never)]
-pub extern "C" fn jit_opcode_ops_load_common_constant_value(disc: i64) -> PyObjectRef {
-    match crate::bytecode::CommonConstant::try_from(disc as u8) {
-        Ok(cc) => load_common_constant_value(cc),
-        Err(_) => pyre_object::w_none(),
     }
 }
 

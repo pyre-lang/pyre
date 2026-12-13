@@ -4871,26 +4871,12 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "any",
-        || {
-            crate::gateway::make_module_builtin_function_with_arity_and_sig(
-                "any",
-                builtin_any,
-                1,
-                crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-            )
-        },
+        prebuilt_builtin_any,
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "all",
-        || {
-            crate::gateway::make_module_builtin_function_with_arity_and_sig(
-                "all",
-                builtin_all,
-                1,
-                crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-            )
-        },
+        prebuilt_builtin_all,
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
@@ -24999,6 +24985,39 @@ fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
     } else {
         SortCompare::Generic(base)
     }
+}
+
+/// Process-global `builtins.any`. One `Function` per space, matching
+/// `interp2app.get_function` / `space.fromcache(GatewayCache)`.
+/// MiniMark rewrites the slot (`RootedOnceRef::try_register` /
+/// `gc_hook::try_gc_add_root`). Elidable: the identity is stable after the
+/// first `install_default_builtins` call, the same way the GatewayCache
+/// lookup is.
+#[majit_macros::elidable]
+pub fn prebuilt_builtin_any() -> PyObjectRef {
+    static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
+    CELL.get_or_init(|| {
+        crate::gateway::make_module_builtin_function_with_arity_and_sig(
+            "any",
+            builtin_any,
+            1,
+            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+        )
+    })
+}
+
+/// Process-global `builtins.all`. Twin of [`prebuilt_builtin_any`].
+#[majit_macros::elidable]
+pub fn prebuilt_builtin_all() -> PyObjectRef {
+    static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
+    CELL.get_or_init(|| {
+        crate::gateway::make_module_builtin_function_with_arity_and_sig(
+            "all",
+            builtin_all,
+            1,
+            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+        )
+    })
 }
 
 /// `any(iterable)` — PyPy: operation.py any

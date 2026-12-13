@@ -563,10 +563,6 @@ pub struct Cpu {
     /// `bh_unary_positive_fn(value)` — UNARY_POSITIVE `+value` residual
     /// (a user `__pos__` may run Python → fallible).
     pub unary_positive_fn: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
-    /// `bh_load_common_constant_fn(disc)` — LOAD_COMMON_CONSTANT residual
-    /// resolving a `CommonConstant` discriminant to its pushed object
-    /// (allocates for the `all`/`any` builtin variants → `MayForce`).
-    pub load_common_constant_fn: extern "C" fn(i64) -> pyre_object::PyObjectRef,
     /// `bh_list_to_tuple_fn(value)` — CALL_INTRINSIC_1 ListToTuple residual
     /// (`list_to_tuple`, allocates a fresh tuple; non-list → TypeError).
     pub list_to_tuple_fn: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef,
@@ -1027,7 +1023,6 @@ impl Cpu {
             unary_negative_fn: cpu_word!(1, crate::call_jit::bh_unary_negative_fn),
             unary_invert_fn: cpu_word!(1, crate::call_jit::bh_unary_invert_fn),
             unary_positive_fn: cpu_word!(1, crate::call_jit::bh_unary_positive_fn),
-            load_common_constant_fn: cpu_word!(1, crate::call_jit::bh_load_common_constant_fn),
             list_to_tuple_fn: cpu_word!(1, crate::call_jit::bh_list_to_tuple_fn),
             get_len_fn: cpu_word!(1, crate::call_jit::bh_get_len_fn),
             match_sequence_fn: cpu_word!(1, crate::call_jit::bh_match_sequence_fn),

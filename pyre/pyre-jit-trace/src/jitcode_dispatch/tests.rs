@@ -45404,3 +45404,45 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
     }
     assert!(found, "argument::Arguments::new jitcode missing");
 }
+
+/// `PyFrame::load_common_constant` / `load_common_constant_value` push a
+/// prebuilt object for every `CommonConstant` (`flowcontext.py LOAD_CONST`).
+/// The allocating `all`/`any` residual (`bh_load_common_constant_fn` /
+/// `jit_opcode_ops_load_common_constant_value` / `make_module_builtin_*`)
+/// must not remain on the handler.
+#[test]
+fn load_common_constant_handler_has_no_residual_call() {
+    let mut found = false;
+    for jc in crate::jitcode_runtime::all_jitcodes() {
+        let name = jc.name.as_str();
+        if !name.contains("load_common_constant") {
+            continue;
+        }
+        found = true;
+        let Some(body) = jc.try_body() else {
+            panic!("{name} has no body");
+        };
+        let residuals: Vec<String> = crate::jitcode_runtime::decoded_ops(&body.code)
+            .filter(|op| op.opname.starts_with("residual_call"))
+            .map(|op| format!("{}@{}", op.opname, op.pc))
+            .collect();
+        let named = jitcode_named_calls(&body.code);
+        println!("{name} residuals={residuals:?} calls={named:?}");
+        for (opname, callee) in &named {
+            if !opname.starts_with("residual_call") {
+                continue;
+            }
+            assert!(
+                !callee.contains("make_module_builtin")
+                    && !callee.contains("make_builtin_function")
+                    && !callee.contains("bh_load_common_constant")
+                    && !callee.contains("jit_opcode_ops_load_common_constant"),
+                "{name} residual {opname} callee {callee} is the retired all/any allocating path"
+            );
+        }
+    }
+    assert!(
+        found,
+        "load_common_constant handler jitcode missing from the portal closure"
+    );
+}

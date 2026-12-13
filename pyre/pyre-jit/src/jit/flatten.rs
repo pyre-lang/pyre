@@ -2828,7 +2828,6 @@ pub fn graph_op_can_raise(op: &super::flow::SpaceOperation) -> bool {
             | "convert_value"
             | "load_global_value"
             | "load_name_value"
-            | "load_common_constant"
             | "load_deref_value"
             | "make_cell_value"
             | "make_function_value"
@@ -3847,15 +3846,6 @@ pub struct LoweringContext {
     /// `inline_call_r_r` to that body.  The fallback may invoke user `__pos__`
     /// and therefore remains `MayForce`.
     pub unary_positive_fn_idx: u16,
-    /// `load_common_constant_fn` descrs-pool index.  LOAD_COMMON_CONSTANT
-    /// records the `load_common_constant(disc)` HLOp lowered to
-    /// `residual_call_ir_r(ConstInt(fn_idx), ListI([disc]), ListR([]),
-    /// Descr) → reg` via [`lower_load_common_constant_hlop_to_insn`] (the
-    /// `(Int) → Ref` int-only shape, empty `ListR`).
-    /// `bh_load_common_constant_fn` re-resolves the discriminant through
-    /// the shared `opcode_ops::load_common_constant_value`; the `all`/`any`
-    /// variants allocate a builtin function → `MayForce`.
-    pub load_common_constant_fn_idx: u16,
     /// `list_to_tuple_fn` descrs-pool index.  CALL_INTRINSIC_1 ListToTuple
     /// records the `list_to_tuple(value)` HLOp lowered to
     /// `residual_call_r_r(ConstInt(fn_idx), ListR([value]), Descr) → reg`
@@ -6031,9 +6021,6 @@ where
     if let Some(insn) = lower_match_class_hlop_to_insn(op, ctx, get_register, lower_constant) {
         return Some(insn);
     }
-    if let Some(insn) = lower_load_common_constant_hlop_to_insn(op, ctx, get_register) {
-        return Some(insn);
-    }
     if let Some(insn) = lower_unary_not_hlop_to_insn(op, ctx, get_register, lower_constant) {
         return Some(insn);
     }
@@ -7477,48 +7464,6 @@ where
         vec![frame, name],
         dst_reg,
     )
-}
-
-/// Lower the LOAD_COMMON_CONSTANT pyre HLOp `load_common_constant(disc)`
-/// → `result: Ref` to `residual_call_ir_r(ConstInt(
-/// load_common_constant_fn_idx), ListI([disc]), ListR([]), Descr) → reg`,
-/// the `(Int) → Ref` int-only shape (empty `ListR`, sibling of the
-/// box_int form).  `disc` is the compile-time `CommonConstant`
-/// discriminant; `bh_load_common_constant_fn` re-resolves it.  Flavor is
-/// `MayForce` (the `all`/`any` variants allocate a fresh builtin
-/// function); unlike box_int, no `BoxInt` helper tag — the result is a
-/// resolved object, not a boxed int.
-///
-/// Returns `None` for non-`load_common_constant` opnames so the caller can
-/// fall through to other lowering arms.
-pub fn lower_load_common_constant_hlop_to_insn<F>(
-    op: &super::flow::SpaceOperation,
-    ctx: &LoweringContext,
-    get_register: &mut F,
-) -> Option<Insn>
-where
-    F: FnMut(super::flow::Variable) -> Register,
-{
-    if op.opname != "load_common_constant" || op.args.len() != 1 {
-        return None;
-    }
-    let disc = const_int_for_value_arg(&op.args[0])?;
-    let dst_reg = match &op.result {
-        Some(super::flow::FlowValue::Variable(var)) => get_register(*var),
-        _ => return None,
-    };
-    let effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
-    let descr_operand = residual_call_descr_operand(effect_info, vec![Kind::Int], Some(Kind::Ref));
-    Some(Insn::op_with_result(
-        "residual_call_ir_r",
-        vec![
-            Operand::ConstInt(ctx.load_common_constant_fn_idx as i64),
-            Operand::ListOfKind(ListOfKind::new(Kind::Int, vec![Operand::ConstInt(disc)])),
-            Operand::ListOfKind(ListOfKind::new(Kind::Ref, vec![])),
-            descr_operand,
-        ],
-        dst_reg,
-    ))
 }
 
 /// Lower the IMPORT_FROM pyre HLOp `import_from(module, code, name_idx)` →
@@ -12871,15 +12816,14 @@ mod tests {
             set_function_attribute_fn_idx: 132,
             store_slice_fn_idx: 116,
             unary_positive_fn_idx: 118,
-            load_common_constant_fn_idx: 119,
-            set_add_fn_idx: 120,
-            set_update_fn_idx: 121,
-            dict_update_fn_idx: 122,
-            map_add_fn_idx: 123,
-            dict_merge_fn_idx: 124,
-            list_to_tuple_fn_idx: 125,
-            load_from_dict_or_globals_fn_idx: 126,
-            call_function_ex_fn_idx: 127,
+            set_add_fn_idx: 119,
+            set_update_fn_idx: 120,
+            dict_update_fn_idx: 121,
+            map_add_fn_idx: 122,
+            dict_merge_fn_idx: 123,
+            list_to_tuple_fn_idx: 124,
+            load_from_dict_or_globals_fn_idx: 125,
+            call_function_ex_fn_idx: 126,
             call_kw_idx_by_nargs: {
                 let mut t = [0u16; 14];
                 t[2] = 130;
@@ -13374,7 +13318,7 @@ mod tests {
             } => {
                 assert_eq!(opname, "residual_call_r_r");
                 assert!(
-                    matches!(args[0], Operand::ConstInt(127)),
+                    matches!(args[0], Operand::ConstInt(126)),
                     "call_function_ex_fn pool index, got {:?}",
                     args[0]
                 );
@@ -14613,7 +14557,7 @@ mod tests {
     fn lower_list_to_tuple_hlop_emits_list_to_tuple_fn_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
         // MayForce — allocates a fresh tuple / non-list raises TypeError.
-        assert_unary_lowering_emits_residual("list_to_tuple", 125, |op, ctx, gr, lc| {
+        assert_unary_lowering_emits_residual("list_to_tuple", 124, |op, ctx, gr, lc| {
             super::lower_list_to_tuple_hlop_to_insn(op, ctx, &mut |v| gr(v), &mut |c| lc(c))
         });
     }
@@ -14998,78 +14942,6 @@ mod tests {
                 insn.is_none(),
                 "unbound load_name_value has no residual fallback"
             );
-        }
-    }
-
-    #[test]
-    fn lower_load_common_constant_hlop_emits_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `load_common_constant(disc)` →
-        // `residual_call_ir_r(ConstInt(load_common_constant_fn_idx),
-        // ListI([disc]), ListR([]), Descr) → reg` (MayForce — the `all`/`any`
-        // variants allocate).  `disc = 0` is AssertionError; the empty ListR
-        // distinguishes the `(Int) → Ref` int-only shape from the `(Int, Ref)`
-        // convert_value shape.
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "load_common_constant",
-            vec![Constant::signed(0).into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let insn = super::lower_load_common_constant_hlop_to_insn(&op, &ctx, &mut get_register)
-            .expect("load_common_constant lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_ir_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(119)),
-                    "load_common_constant_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Int);
-                        assert!(
-                            matches!(&list.content[..], [Operand::ConstInt(0)]),
-                            "ListI = [disc], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListI, got {other:?}"),
-                }
-                match &args[2] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            list.content.is_empty(),
-                            "ListR must be empty, got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected empty ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
         }
     }
 
@@ -15674,7 +15546,7 @@ mod tests {
             } => {
                 assert_eq!(opname, "residual_call_ir_r");
                 assert!(
-                    matches!(args[0], Operand::ConstInt(126)),
+                    matches!(args[0], Operand::ConstInt(125)),
                     "load_from_dict_or_globals_fn pool index, got {:?}",
                     args[0]
                 );
