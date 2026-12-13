@@ -307,6 +307,9 @@ jobs:
     # otherwise re-judge them. `llbc3-` is the generation whose stamps carry
     # `artefacts=`, the field recording the artefact bytes the stamp was
     # written beside; a stamp without that field is refused, not compared.
+    # `pyre-jit` uses `llbc4-` because #2823 added its cross-target layout
+    # sidecar after `llbc3-pyre-jit-*` entries had been saved without it; a
+    # fresh prefix stops exact hits from restoring those sidecar-less entries.
     #
     # Each entry also takes a `restore-keys` prefix, so a miss falls back to
     # this crate's most recent entry instead of restoring nothing. The exact
@@ -384,9 +387,10 @@ jobs:
           target/llbc/pyre-jit.ullbc
           target/llbc/pyre-jit.ullbc.fingerprint
           target/llbc/pyre-jit.ullbc.readfiles
-        key: llbc3-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+          target/llbc/pyre-jit.*.layouts.ullbc
+        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
         restore-keys: |
-          llbc3-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
       # Runs only when some crate's exact key missed. extract-llbc.py
       # self-skips the crates whose .ullbc + matching .fingerprint stamp
@@ -467,7 +471,8 @@ jobs:
           target/llbc/pyre-jit.ullbc
           target/llbc/pyre-jit.ullbc.fingerprint
           target/llbc/pyre-jit.ullbc.readfiles
-        key: llbc3-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+          target/llbc/pyre-jit.*.layouts.ullbc
+        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
     - name: Drop superseded LLBC cache entries
       # Every push that rewrites a crate saves a new entry under a new
       # fingerprint and nothing reclaims the one before it. That entry can no
@@ -493,7 +498,11 @@ jobs:
         gh cache list --ref "$REF" --limit 100 --sort created_at --order desc \
           --json id,key --jq '.[] | [.id, .key] | @tsv' > "$entries"
         for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
-          prefix="llbc3-$crate-$RUNNER_OS-$RUNNER_ARCH-$CHARON_VERSION-"
+          gen="llbc3"
+          if [ "$crate" = "pyre-jit" ]; then
+            gen="llbc4"
+          fi
+          prefix="${gen}-$crate-$RUNNER_OS-$RUNNER_ARCH-$CHARON_VERSION-"
           # Newest first, so every match after the first is superseded.
           awk -v p="$prefix" 'index($2, p) == 1 { n++; if (n > 1) print $1 }' "$entries" |
             while read -r id; do
