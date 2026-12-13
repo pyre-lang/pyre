@@ -3930,6 +3930,7 @@ fn format_spec_err(
             "{s} not allowed with integer format specifier 'c'"
         )),
         E::UnableToConvert => crate::PyError::value_error("Unable to convert int to float"),
+        E::AllocationFailed => crate::PyError::memory_error(""),
         E::CodeNotInRange => crate::PyError::overflow_error("%c arg not in range(0x110000)"),
         // A `c` code is read through `PyLong_AsLong`, so a value outside the C
         // long range is reported as that conversion failing rather than as the

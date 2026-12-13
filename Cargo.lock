@@ -151,35 +151,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "attribute-derive"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f9ef7a68684657ce9da341c934c73b63df7a3585a61e366d84c84ed5d3d167"
-dependencies = [
- "attribute-derive-macro",
- "manyhow",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
-name = "attribute-derive-macro"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300d426e5e73549125bb8e4649bdd5508f82c94ddf898fb0517246e71dfb8e98"
-dependencies = [
- "collection_literals",
- "interpolator",
- "manyhow",
- "proc-macro-utils",
- "proc-macro2",
- "quote",
- "quote-use",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -457,9 +428,9 @@ dependencies = [
 
 [[package]]
 name = "char_str"
-version = "0.0.4"
+version = "0.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9cba78a5abb515610e10af297615434b019755b5d7be14e559ff5340dff50c4"
+checksum = "243d126bb3dd2afb1cd119791c13ce9b3f9614d2856bd3ac1a52ccb884e9045b"
 dependencies = [
  "castaway",
  "get-size2",
@@ -510,12 +481,6 @@ checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.18",
 ]
-
-[[package]]
-name = "collection_literals"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2550f75b8cfac212855f6b1885455df8eaee8fe8e246b647d69146142e016084"
 
 [[package]]
 name = "compact_str"
@@ -657,7 +622,7 @@ dependencies = [
  "cranelift-entity",
  "cranelift-isle",
  "gimli",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "libm",
  "log",
  "postcard",
@@ -719,7 +684,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bc727c856bf57eae76c72ac4f9b1eaf49947a2b02f699798262fc8399557b7a"
 dependencies = [
  "cranelift-codegen",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "log",
  "smallvec",
  "target-lexicon",
@@ -761,7 +726,7 @@ dependencies = [
  "anyhow",
  "cranelift-codegen",
  "cranelift-control",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -959,7 +924,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -993,7 +958,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1104,7 +1069,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1256,24 +1221,24 @@ dependencies = [
 
 [[package]]
 name = "get-size-derive2"
-version = "0.11.1"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28f0daa179069133df60523e0f59d0a6bd2d3db9ccae01b630896d269c4a802e"
+checksum = "f12acc43d78db96af2d7b544fa9bf97d5dcfb5dcf04800a801afe6e0aee48c19"
 dependencies = [
- "attribute-derive",
+ "proc-macro2",
  "quote",
  "syn 3.0.9",
 ]
 
 [[package]]
 name = "get-size2"
-version = "0.11.1"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "050a5d07359ebfac7f0b74916d94cfa30575e45fdc7e9bfbb0f76d5d4203325a"
+checksum = "faaafc5494d7daff51771d2fc9c1a0166b829af36f6718ac0ebbb10235a5fd9e"
 dependencies = [
  "compact_str",
  "get-size-derive2",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "ordermap",
  "smallvec",
  "thin-vec",
@@ -1355,9 +1320,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash 0.2.0",
  "serde",
@@ -1586,7 +1551,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "serde",
  "serde_core",
 ]
@@ -1612,12 +1577,6 @@ dependencies = [
  "similar",
  "tempfile",
 ]
-
-[[package]]
-name = "interpolator"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71dd52191aae121e8611f1e8dc3e324dd0dd1dee1e6dd91d10ee07a3cfb4d9d8"
 
 [[package]]
 name = "is-macro"
@@ -1703,7 +1662,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "160f2eade097f30263b548aae5deb12ad349c909baa710fa24b92c9090b2e006"
 dependencies = [
  "scopeguard",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2284,29 +2243,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "manyhow"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1704b073316272a6785b70599f91f73b49022c2e290b065591ee6b9109ed8c7"
-dependencies = [
- "manyhow-macros",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
-name = "manyhow-macros"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31601db71f1f5fb6f831a18aa3052d13a62528ee4f2cba7e8c9a5e258d953725"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
-]
-
-[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2520,7 +2456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
  "crc32fast",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "indexmap",
  "memchr",
 ]
@@ -2811,17 +2747,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
-]
-
-[[package]]
-name = "proc-macro-utils"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071"
-dependencies = [
- "proc-macro2",
- "quote",
- "smallvec",
 ]
 
 [[package]]
@@ -3183,28 +3108,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quote-use"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48356e493823dc3c1d7e9fc7b3ff204ecec48afbdd718fc4134091b88eb63f3d"
-dependencies = [
- "quote",
- "quote-use-macros",
-]
-
-[[package]]
-name = "quote-use-macros"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf1c5de6a7cc231c71e03c77aa4c7019097859ea7029156b54d2894a8430704"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3373,7 +3276,7 @@ checksum = "757712e8e61590d6d4f5d563483755538b5aa13467837a3b41cd9832509a7f85"
 dependencies = [
  "allocator-api2",
  "bumpalo",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "log",
  "rustc-hash",
  "serde",
@@ -3426,8 +3329,8 @@ dependencies = [
 
 [[package]]
 name = "ruff_unicode_names2"
-version = "0.0.22"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.0.24"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "phf 0.14.0",
  "ruff_unicode_names2_generator",
@@ -3435,8 +3338,8 @@ dependencies = [
 
 [[package]]
 name = "ruff_unicode_names2_generator"
-version = "0.0.22"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.0.24"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "phf_codegen 0.14.0",
  "rand 0.10.3",
@@ -3473,7 +3376,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3535,7 +3438,7 @@ dependencies = [
 [[package]]
 name = "rustpython-codegen"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "bitflags 2.13.0",
  "indexmap",
@@ -3559,7 +3462,7 @@ dependencies = [
 [[package]]
 name = "rustpython-common"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "ascii",
  "bitflags 2.13.0",
@@ -3598,7 +3501,7 @@ dependencies = [
 [[package]]
 name = "rustpython-compiler"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "rustpython-codegen",
  "rustpython-compiler-core",
@@ -3613,7 +3516,7 @@ dependencies = [
 [[package]]
 name = "rustpython-compiler-core"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "bitflags 2.13.0",
  "bitflagset",
@@ -3629,7 +3532,7 @@ dependencies = [
 [[package]]
 name = "rustpython-host_env"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "bitflags 2.13.0",
  "bitflagset",
@@ -3673,7 +3576,7 @@ dependencies = [
 [[package]]
 name = "rustpython-literal"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "hexf-parse",
  "is-macro",
@@ -3688,8 +3591,8 @@ dependencies = [
 
 [[package]]
 name = "rustpython-ruff_python_ast"
-version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.17.7"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "aho-corasick",
  "arrayvec",
@@ -3709,14 +3612,14 @@ dependencies = [
 
 [[package]]
 name = "rustpython-ruff_python_parser"
-version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.17.7"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "bitflags 2.13.0",
  "bstr",
  "drop_bomb",
  "get-size2",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "icu_properties",
  "memchr",
  "ruff_unicode_names2",
@@ -3733,9 +3636,10 @@ dependencies = [
 
 [[package]]
 name = "rustpython-ruff_python_trivia"
-version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.17.7"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
+ "bstr",
  "itertools 0.15.0",
  "memchr",
  "rustc-hash",
@@ -3747,8 +3651,8 @@ dependencies = [
 
 [[package]]
 name = "rustpython-ruff_source_file"
-version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.17.7"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "memchr",
  "rustpython-ruff_text_size",
@@ -3756,8 +3660,8 @@ dependencies = [
 
 [[package]]
 name = "rustpython-ruff_text_size"
-version = "0.17.5"
-source = "git+https://github.com/RustPython/ruff.git?rev=bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4#bd0bb627bc1eb39d239a1378f97fde8b7c10fbf4"
+version = "0.17.7"
+source = "git+https://github.com/RustPython/ruff.git?rev=cd0a3400ce2a99f49d9faaf79ff09d77785d5439#cd0a3400ce2a99f49d9faaf79ff09d77785d5439"
 dependencies = [
  "get-size2",
 ]
@@ -3765,7 +3669,7 @@ dependencies = [
 [[package]]
 name = "rustpython-sre_engine"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "bitflags 2.13.0",
  "num_enum",
@@ -3777,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "rustpython-unicode"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "icu_casemap",
  "icu_locale",
@@ -3792,7 +3696,7 @@ dependencies = [
 [[package]]
 name = "rustpython-wtf8"
 version = "0.6.1"
-source = "git+https://github.com/RustPython/RustPython.git?rev=78ad8cbbfbf13056612df034cef0727476a35ea0#78ad8cbbfbf13056612df034cef0727476a35ea0"
+source = "git+https://github.com/RustPython/RustPython.git?rev=ae70461f6e31c00357fe7456e79f874b8f763f68#ae70461f6e31c00357fe7456e79f874b8f763f68"
 dependencies = [
  "ascii",
  "bstr",
@@ -4101,7 +4005,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4154,7 +4058,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4260,7 +4164,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4283,9 +4187,9 @@ dependencies = [
 
 [[package]]
 name = "thin-vec"
-version = "0.2.19"
+version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79def32ffcd477db1ff26f76dab9e3a91f0bd42a85ca96577089b24623056f9d"
+checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"
@@ -4811,7 +4715,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f20f20e44f7e8aeb6744823ea9d869ede51e51be4fdaedede2852282e54d2d8"
 dependencies = [
  "bitflags 2.13.0",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "indexmap",
  "semver",
  "serde",
@@ -4903,7 +4807,7 @@ dependencies = [
  "cranelift-bitset",
  "cranelift-entity",
  "gimli",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "indexmap",
  "log",
  "object 0.40.0",
@@ -4969,7 +4873,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e765a08b721bf2b2e5cbd3e9365a71b497d57fc5e8b2cf73ddf12d85d502d7fa"
 dependencies = [
  "anyhow",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "libm",
  "serde",
 ]
@@ -5143,7 +5047,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5346,7 +5250,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "962e43c4db2da607b50839a531e5b63473268b40efdf8028d5c54b572ca4f6f6"
 dependencies = [
  "anyhow",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "id-arena",
  "indexmap",
  "log",

@@ -16550,6 +16550,64 @@ fn keyword_generator_assignment_span(source: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// `group` in `python-in-rpython.gram` accepts `'(' yield_expr ')'`; when a
+/// comprehension clause follows the yield expression the parser stops at
+/// that clause's first keyword, `for` or the `async` of `async for`.
+fn yield_generator_element_span(source: &str, yield_start: usize) -> Option<(usize, usize)> {
+    use rustpython_compiler::ast::token::TokenKind;
+
+    let parsed = crate::compile::parser::parse_unchecked_source(
+        source,
+        rustpython_compiler::ast::PySourceType::Python,
+    );
+    let significant: Vec<_> = parsed
+        .tokens()
+        .iter()
+        .filter_map(|token| {
+            let (kind, range) = token.as_tuple();
+            (!matches!(
+                kind,
+                TokenKind::Comment
+                    | TokenKind::Newline
+                    | TokenKind::NonLogicalNewline
+                    | TokenKind::EndOfFile
+                    | TokenKind::Indent
+                    | TokenKind::Dedent
+            ))
+            .then_some((kind, range))
+        })
+        .collect();
+
+    let mut depth = 0;
+    for (index, &(kind, range)) in significant.iter().enumerate() {
+        if range.start().to_usize() < yield_start {
+            continue;
+        }
+        match kind {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            TokenKind::For if depth == 0 => {
+                return Some((range.start().to_usize(), range.end().to_usize()));
+            }
+            TokenKind::Async if depth == 0 => {
+                if significant
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| *next == TokenKind::For)
+                {
+                    return Some((range.start().to_usize(), range.end().to_usize()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// `action_helpers.c _PyPegen_get_expr_name`: the noun `python.gram`'s
 /// assignment diagnostics print for a target expression.
 fn assignment_expr_name(expr: &rustpython_compiler::ast::Expr) -> Option<&'static str> {
@@ -18706,8 +18764,12 @@ fn compile_err_to_syntax_error_maybe_incomplete(
             ParseErrorType::InvalidStarredExpressionUsage => "invalid syntax".to_owned(),
             // `return yield 42`: the grammar has no expression alternative
             // there, so the diagnostic is the generic one pointing at `yield`.
-            // Match the variant; ruff's Display for it changed case.
-            ParseErrorType::InvalidYieldExpressionUsage => "invalid syntax".to_owned(),
+            // Match `UnparenthesizedYieldExpression`; ruff's Display for it
+            // names the yield expression rather than the generic syntax error.
+            ParseErrorType::UnparenthesizedYieldExpression => "invalid syntax".to_owned(),
+            // `(yield x for x in xs)`: `group` takes the yield expression and then
+            // wants `)`, so the generic error names the comprehension keyword.
+            ParseErrorType::YieldAsGeneratorElement => "invalid syntax".to_owned(),
             // `tok_get_normal_mode` says what it found rather than what it
             // wanted: a backslash is a continuation only when the newline is
             // the next character, and anything else after it -- a space, a
@@ -18965,11 +19027,12 @@ fn compile_err_to_syntax_error_maybe_incomplete(
     // An unparenthesized `yield` where the grammar has no expression
     // alternative for it (`return yield 42`) matches no rule, so the parser's
     // generic error names the `yield` token itself.
+    // A yield expression followed by a comprehension clause stops at that clause's keyword.
     let yield_span = match &e {
         crate::compile::CompileError::Parse(parse_error)
             if matches!(
                 parse_error.error,
-                ParseErrorType::InvalidYieldExpressionUsage
+                ParseErrorType::UnparenthesizedYieldExpression
             ) =>
         {
             let start = parse_error.raw_location.start().to_usize();
@@ -18977,6 +19040,11 @@ fn compile_err_to_syntax_error_maybe_incomplete(
                 .get(start..)
                 .is_some_and(|rest| rest.starts_with("yield"))
                 .then_some((start, start + "yield".len()))
+        }
+        crate::compile::CompileError::Parse(parse_error)
+            if matches!(parse_error.error, ParseErrorType::YieldAsGeneratorElement) =>
+        {
+            yield_generator_element_span(source, parse_error.raw_location.start().to_usize())
         }
         _ => None,
     };
@@ -30885,6 +30953,115 @@ mod tests {
             unsafe { pyre_object::intobject::w_int_get_value(end_offset) },
             17
         );
+    }
+
+    #[test]
+    fn yield_before_comprehension_reports_invalid_syntax_at_the_clause_keyword() {
+        let _ = new_builtin_module_dict();
+        for (source, mode, expected_msg, lineno, offset, end_lineno, end_offset) in [
+            (
+                "(yield x for x in xs)",
+                crate::compile::Mode::Eval,
+                "invalid syntax",
+                1,
+                10,
+                1,
+                13,
+            ),
+            (
+                "(yield from x for x in xs)",
+                crate::compile::Mode::Eval,
+                "invalid syntax",
+                1,
+                15,
+                1,
+                18,
+            ),
+            (
+                "(yield for x in xs)",
+                crate::compile::Mode::Eval,
+                "invalid syntax",
+                1,
+                8,
+                1,
+                11,
+            ),
+            (
+                "(  yield  x  for x in xs)",
+                crate::compile::Mode::Eval,
+                "invalid syntax",
+                1,
+                14,
+                1,
+                17,
+            ),
+            (
+                "def g():\n    return (yield x for x in xs)\n",
+                crate::compile::Mode::Exec,
+                "invalid syntax",
+                2,
+                21,
+                2,
+                24,
+            ),
+            (
+                "async def g():\n    (yield x async for x in xs)\n",
+                crate::compile::Mode::Exec,
+                "invalid syntax",
+                2,
+                14,
+                2,
+                19,
+            ),
+            (
+                "f(yield x for x in xs)",
+                crate::compile::Mode::Eval,
+                "invalid syntax",
+                1,
+                3,
+                1,
+                8,
+            ),
+            (
+                "((yield x) for x in xs)",
+                crate::compile::Mode::Eval,
+                "'yield' inside generator expression",
+                1,
+                3,
+                1,
+                10,
+            ),
+        ] {
+            let err = crate::pyparser::pyparse::compile_source(source, mode)
+                .expect_err("yield before comprehension must fail to compile");
+            let mut pyerr = compile_err_to_syntax_error(err, source, mode);
+            let exc = pyerr.to_exc_object();
+            let msg = crate::baseobjspace::syntax_error_attr(exc, "msg");
+            assert_eq!(
+                unsafe { pyre_object::w_str_get_value_opt(msg) },
+                Some(expected_msg)
+            );
+            let got_lineno = crate::baseobjspace::syntax_error_attr(exc, "lineno");
+            let got_offset = crate::baseobjspace::syntax_error_attr(exc, "offset");
+            let got_end_lineno = crate::baseobjspace::syntax_error_attr(exc, "end_lineno");
+            let got_end_offset = crate::baseobjspace::syntax_error_attr(exc, "end_offset");
+            assert_eq!(
+                unsafe { pyre_object::intobject::w_int_get_value(got_lineno) },
+                lineno
+            );
+            assert_eq!(
+                unsafe { pyre_object::intobject::w_int_get_value(got_offset) },
+                offset
+            );
+            assert_eq!(
+                unsafe { pyre_object::intobject::w_int_get_value(got_end_lineno) },
+                end_lineno
+            );
+            assert_eq!(
+                unsafe { pyre_object::intobject::w_int_get_value(got_end_offset) },
+                end_offset
+            );
+        }
     }
 
     #[test]
