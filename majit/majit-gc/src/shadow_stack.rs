@@ -312,15 +312,15 @@ thread_local! {
     /// `push`/`pop_to` scopes.  RPython assigns these values fixed shadow-stack
     /// frame slots; keeping a separate slot vector preserves that ownership
     /// when Rust RAII scopes nest across a `FrameBox`.
-    static OWNER_ROOTS: RefCell<Vec<Option<GcRef>>> = const { RefCell::new(Vec::new()) };
+    ///
+    /// No destructor on this key (mirroring [`SHADOW_STACK`]): [`OWNER_ROOTS_OWNER`]
+    /// frees the boxed table on thread exit after clearing the cell to null, so
+    /// [`OwnerRootGuard`] can cache `*const OwnerRootsCell` once in `new` and pay
+    /// zero TLS lookups on `get`, `set`, and `Drop`.
+    static OWNER_ROOTS: OwnerRootsCell = const { OwnerRootsCell::new() };
 
-    /// Interior `OWNER_ROOTS` slots that have been released but still sit
-    /// below the live tail.  Popping one is what keeps `acquire_owner_root`
-    /// O(1): searching for the first `None` instead is a linear scan, and a
-    /// recursion `depth` frames deep pays O(depth²) just to root its frames.
-    /// Trailing slots never land here — `release_owner_root` shrinks those
-    /// away so an unwound recursion leaves no walked tail behind.
-    static OWNER_ROOTS_FREE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Registered on the first [`OwnerRootsCell::init_slow`]; see [`OwnerRootsOwner`].
+    static OWNER_ROOTS_OWNER: OwnerRootsOwner = const { OwnerRootsOwner };
 
     /// Thread-local flat jitframe root stack. Rust tests run multiple
     /// JIT/GC tests in parallel, so using one process-global root stack lets
@@ -374,7 +374,7 @@ struct MutatorEntry {
     /// minor and whenever the arena cursor is rewritten wholesale.
     nursery_ptrs: *mut crate::nursery::NurseryPtrs,
     shadow_stack: *const ShadowStack,
-    owner_roots: *const RefCell<Vec<Option<GcRef>>>,
+    owner_roots: *const OwnerRootsCell,
     jf_root_stack: *const RefCell<JitFrameShadowStack>,
     bh_regs_stack: *const RefCell<Vec<BhRegsEntry>>,
     bh_interp_roots: *const RefCell<Vec<BhInterpEntry>>,
@@ -514,7 +514,10 @@ pub fn register_mutator() {
         stack.init();
         stack as *const ShadowStack
     });
-    let owner_roots = OWNER_ROOTS.with(|roots| roots as *const _);
+    let owner_roots = OWNER_ROOTS.with(|roots| {
+        let _ = roots.get_table();
+        roots as *const OwnerRootsCell
+    });
     let jf_root_stack = JF_ROOT_STACK.with(|stack| stack as *const _);
     let bh_regs_stack = BH_REGS_STACK.with(|stack| stack as *const _);
     let bh_interp_roots = BH_INTERP_ROOTS.with(|roots| roots as *const _);
@@ -1165,46 +1168,170 @@ pub fn get(index: usize) -> GcRef {
     SHADOW_STACK.with(|ss| ss.get(index))
 }
 
-/// Acquire a fixed translated-livevar root slot.
-pub fn acquire_owner_root(root: GcRef) -> usize {
-    OWNER_ROOTS.with(|roots| {
-        let mut roots = roots.borrow_mut();
-        let reused = OWNER_ROOTS_FREE.with(|free| free.borrow_mut().pop());
-        if let Some(index) = reused {
-            debug_assert!(roots[index].is_none(), "reusing a live owner-root slot");
-            roots[index] = Some(root);
-            index
-        } else {
-            let index = roots.len();
-            roots.push(Some(root));
-            index
+/// Backing table for [`OWNER_ROOTS`]: live slot vector plus interior free-list.
+///
+/// Keeping `slots` and `free` together behind one no-destructor TLS cell
+/// collapses acquire + drop from five TLS lookups and four `RefCell` borrows
+/// down to one TLS lookup in `OwnerRootGuard::new` and zero in `get`/`set`/`Drop`.
+struct OwnerRootsTable {
+    slots: Vec<Option<GcRef>>,
+    /// Interior `slots` indices that have been released below the live tail.
+    /// Popping one keeps acquire O(1) while tail releases shrink `slots` in O(1)
+    /// without scanning `free` whenever `free` is empty.
+    free: Vec<usize>,
+}
+
+struct OwnerRootsCell {
+    table: Cell<*mut OwnerRootsTable>,
+}
+
+impl OwnerRootsCell {
+    const fn new() -> Self {
+        Self {
+            table: Cell::new(std::ptr::null_mut()),
         }
+    }
+
+    #[inline(always)]
+    fn get_table(&self) -> *mut OwnerRootsTable {
+        let ptr = self.table.get();
+        if !ptr.is_null() {
+            ptr
+        } else {
+            self.init_slow()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow(&self) -> *mut OwnerRootsTable {
+        // Registering `OwnerRootsOwner` here keeps the hot key destructor-free.
+        // Once it has run, the thread is past `shadowstack.py` `thread_die`
+        // ("no more gc operation"): refuse instead of publishing a table that
+        // nothing would free.
+        if OWNER_ROOTS_OWNER.try_with(|_| {}).is_err() {
+            owner_roots_after_thread_exit();
+        }
+        let boxed = Box::into_raw(Box::new(OwnerRootsTable {
+            slots: Vec::with_capacity(16),
+            free: Vec::new(),
+        }));
+        self.table.set(boxed);
+        boxed
+    }
+}
+
+struct OwnerRootsOwner;
+
+impl Drop for OwnerRootsOwner {
+    fn drop(&mut self) {
+        let _ = OWNER_ROOTS.try_with(|cell| {
+            let ptr = cell.table.replace(std::ptr::null_mut());
+            if !ptr.is_null() {
+                // SAFETY: `ptr` came from `Box::into_raw` in `init_slow` and
+                // the cell naming it has just been cleared.
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+        });
+    }
+}
+
+#[inline]
+fn acquire_owner_root_in(table: &mut OwnerRootsTable, root: GcRef) -> usize {
+    if let Some(index) = table.free.pop() {
+        debug_assert!(
+            table.slots[index].is_none(),
+            "reusing a live owner-root slot"
+        );
+        table.slots[index] = Some(root);
+        index
+    } else {
+        let index = table.slots.len();
+        table.slots.push(Some(root));
+        index
+    }
+}
+
+#[inline]
+fn release_owner_root_in(table: &mut OwnerRootsTable, index: usize) {
+    assert!(
+        index < table.slots.len() && table.slots[index].is_some(),
+        "releasing an inactive owner-root slot"
+    );
+    if index + 1 < table.slots.len() {
+        // An interior hole: hand it to the next acquire.
+        table.slots[index] = None;
+        table.free.push(index);
+        return;
+    }
+    // The tail — the ordinary LIFO case for nested Rust scopes. Shrink directly
+    // and skip the free-list scan whenever no interior holes are queued.
+    table.slots.pop();
+    if !table.free.is_empty() {
+        while table.slots.last().is_some_and(Option::is_none) {
+            table.slots.pop();
+        }
+        let live = table.slots.len();
+        table.free.retain(|&i| i < live);
+    }
+}
+
+/// `shadowstack.py` `walk_stack_root` over the owner-root table: visit each
+/// live non-null slot in place.
+///
+/// The slot value is copied out, visited, and written back, re-reading the
+/// table on every step, so no reference into `slots` lives across `visitor`:
+/// a visitor that acquires, releases or sets an owner root (growing,
+/// shrinking or reallocating `slots`) leaves the walk memory-safe.
+///
+/// # Safety
+/// `table` must point to a live `OwnerRootsTable` that no other thread is
+/// mutating for the duration of the walk.
+unsafe fn walk_owner_table(table: *mut OwnerRootsTable, visitor: &mut impl FnMut(&mut GcRef)) {
+    let mut index = 0;
+    loop {
+        // SAFETY: caller contract; the borrow ends before `visitor` runs.
+        let root = match unsafe { (&(*table).slots).get(index) } {
+            None => break,
+            Some(&Some(root)) if !root.is_null() => root,
+            Some(_) => {
+                index += 1;
+                continue;
+            }
+        };
+        let mut forwarded = root;
+        visitor(&mut forwarded);
+        // SAFETY: as above; re-read after the visitor ran.
+        if let Some(Some(slot)) = unsafe { (&mut (*table).slots).get_mut(index) } {
+            if *slot == root {
+                *slot = forwarded;
+            }
+        }
+        index += 1;
+    }
+}
+
+/// Acquire a fixed translated-livevar root slot.
+#[inline]
+pub fn acquire_owner_root(root: GcRef) -> usize {
+    OWNER_ROOTS.with(|cell| {
+        // SAFETY: `OWNER_ROOTS` is thread-local and no collector walk runs
+        // inside `acquire_owner_root_in`.
+        let table = unsafe { &mut *cell.get_table() };
+        acquire_owner_root_in(table, root)
     })
 }
 
 /// Release a fixed translated-livevar root slot.
+#[inline]
 pub fn release_owner_root(index: usize) {
-    let _ = OWNER_ROOTS.try_with(|roots| {
-        let mut roots = roots.borrow_mut();
-        assert!(
-            index < roots.len() && roots[index].is_some(),
-            "releasing an inactive owner-root slot"
-        );
-        roots[index] = None;
-        if index + 1 < roots.len() {
-            // An interior hole: hand it to the next acquire.
-            let _ = OWNER_ROOTS_FREE.try_with(|free| free.borrow_mut().push(index));
-            return;
+    let _ = OWNER_ROOTS.try_with(|cell| {
+        let ptr = cell.table.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is this thread's live table and no collector walk
+            // runs inside `release_owner_root_in`.
+            release_owner_root_in(unsafe { &mut *ptr }, index);
         }
-        // The tail — the ordinary case, since these guards nest with the Rust
-        // scopes that own them.  Shrink rather than queueing, so the walked
-        // range tracks the live depth, and drop the queued indices the shrink
-        // just took out of range.
-        while roots.last().is_some_and(Option::is_none) {
-            roots.pop();
-        }
-        let live = roots.len();
-        let _ = OWNER_ROOTS_FREE.try_with(|free| free.borrow_mut().retain(|&i| i < live));
     });
 }
 
@@ -1213,8 +1340,15 @@ pub fn release_owner_root(index: usize) {
 /// The slot belongs to the current thread and must still be acquired. This is
 /// the handle-based counterpart of [`OwnerRootGuard::get`] for Rust-owned
 /// containers whose dependency layer cannot store the guard type directly.
+#[inline]
 pub fn get_owner_root(index: usize) -> GcRef {
-    OWNER_ROOTS.with(|roots| roots.borrow()[index].expect("reading an inactive owner-root slot"))
+    OWNER_ROOTS.with(|cell| {
+        let ptr = cell.table.get();
+        assert!(!ptr.is_null(), "reading an inactive owner-root slot");
+        // SAFETY: `ptr` is this thread's live table.
+        let slots = unsafe { &(*ptr).slots };
+        slots[index].expect("reading an inactive owner-root slot")
+    })
 }
 
 /// Overwrite a live owner-root slot with a newly published value.
@@ -1223,14 +1357,18 @@ pub fn get_owner_root(index: usize) -> GcRef {
 /// local is reassigned; it does not acquire a second slot. Host-side guards
 /// that replace an `rbigint` handle use this so the same slot names the new
 /// digit array.
+#[inline]
 pub fn set_owner_root(index: usize, root: GcRef) {
-    OWNER_ROOTS.with(|roots| {
-        let mut roots = roots.borrow_mut();
+    OWNER_ROOTS.with(|cell| {
+        let ptr = cell.table.get();
+        assert!(!ptr.is_null(), "writing an inactive owner-root slot");
+        // SAFETY: `ptr` is this thread's live table.
+        let slots = unsafe { &mut (*ptr).slots };
         assert!(
-            index < roots.len() && roots[index].is_some(),
+            index < slots.len() && slots[index].is_some(),
             "writing an inactive owner-root slot"
         );
-        roots[index] = Some(root);
+        slots[index] = Some(root);
     });
 }
 
@@ -1242,36 +1380,43 @@ pub struct OwnerRootGuard {
     /// A guard is read back on every access to the value it roots, so paying
     /// the thread-local resolution (`_tlv_get_addr` on macOS) each time would
     /// make re-reading the root cost more than the stale copy it replaces.
-    /// The cell never moves once created — the same invariant `MutatorEntry`
-    /// and [`ShadowStackSlot`] rely on — and RPython's translated code
-    /// likewise resolves its root-stack base once per function
-    /// (`gc_enter_roots_frame`) and then addresses slots by fixed offset.
+    /// `OwnerRootsCell` has no destructor (mirroring [`ShadowStack`]), so
+    /// the pointer stays valid for the lifetime of the thread and `Drop`
+    /// observes `table == null` if [`OWNER_ROOTS_OWNER`] has already run.
     ///
     /// It also pins the guard to one thread: `index` names a slot in that
     /// thread's `OWNER_ROOTS`, and a bare `usize` would make the guard
     /// auto-`Send`, so dropping it elsewhere would release a foreign thread's
     /// slot (or trip the inactive-slot assert).
-    roots: *const RefCell<Vec<Option<GcRef>>>,
+    roots: *const OwnerRootsCell,
 }
 
 impl OwnerRootGuard {
+    #[inline]
     pub fn new(root: GcRef) -> Self {
-        Self {
-            index: acquire_owner_root(root),
-            roots: OWNER_ROOTS.with(|roots| roots as *const _),
-        }
+        OWNER_ROOTS.with(|cell| {
+            // SAFETY: `OWNER_ROOTS` is thread-local and no collector walk runs
+            // inside `acquire_owner_root_in`.
+            let table = unsafe { &mut *cell.get_table() };
+            let index = acquire_owner_root_in(table, root);
+            Self {
+                index,
+                roots: cell as *const OwnerRootsCell,
+            }
+        })
     }
 
     #[inline(always)]
     pub fn get(&self) -> GcRef {
-        // SAFETY: `roots` is this thread's own `OWNER_ROOTS` cell, alive for
-        // as long as the guard (which cannot leave the thread), and the slot
-        // stays acquired until `Drop`. The slot is read through the cell's
-        // raw view, the way a translated function reads its root-stack slot
-        // by fixed offset (`shadowstack.py` `push_roots`): no reference into
-        // the vector is held across this statement, so a collector walk or
-        // an `acquire_owner_root` on this thread cannot observe one.
-        let slots = unsafe { &*(*self.roots).as_ptr() };
+        // SAFETY: `roots` is this thread's no-destructor `OWNER_ROOTS` anchor,
+        // alive for as long as the guard (which is `!Send`), and the slot stays
+        // acquired until `Drop`. No reference into the vector is held across
+        // this statement (`shadowstack.py` `push_roots`).
+        let ptr = unsafe { (*self.roots).table.get() };
+        if ptr.is_null() {
+            inactive_owner_root_guard();
+        }
+        let slots = unsafe { &(*ptr).slots };
         match slots.get(self.index) {
             Some(Some(root)) => *root,
             _ => inactive_owner_root_guard(),
@@ -1280,9 +1425,12 @@ impl OwnerRootGuard {
 
     #[inline]
     pub fn set(&self, root: GcRef) {
-        // SAFETY: same cell and slot lifetime as [`Self::get`]. The slot is
-        // written through the same raw view.
-        let slots = unsafe { &mut *(*self.roots).as_ptr() };
+        // SAFETY: same cell and slot lifetime as [`Self::get`].
+        let ptr = unsafe { (*self.roots).table.get() };
+        if ptr.is_null() {
+            inactive_owner_root_guard();
+        }
+        let slots = unsafe { &mut (*ptr).slots };
         match slots.get_mut(self.index) {
             Some(slot) => *slot = Some(root),
             None => inactive_owner_root_guard(),
@@ -1296,9 +1444,22 @@ fn inactive_owner_root_guard() -> ! {
     panic!("inactive owner-root guard")
 }
 
+#[cold]
+#[inline(never)]
+fn owner_roots_after_thread_exit() -> ! {
+    panic!("owner-root acquire after thread teardown")
+}
+
 impl Drop for OwnerRootGuard {
+    #[inline]
     fn drop(&mut self) {
-        release_owner_root(self.index);
+        // SAFETY: `self.roots` is this thread's no-destructor `OWNER_ROOTS`
+        // anchor. If `OWNER_ROOTS_OWNER` has already torn down the boxed table
+        // on thread exit, `ptr` is null and the drop is a no-op.
+        let ptr = unsafe { (*self.roots).table.get() };
+        if !ptr.is_null() {
+            release_owner_root_in(unsafe { &mut *ptr }, self.index);
+        }
     }
 }
 
@@ -1615,11 +1776,11 @@ pub fn walk_roots(mut visitor: impl FnMut(&mut GcRef)) {
             }
         }
     });
-    OWNER_ROOTS.with(|roots| {
-        for root in roots.borrow_mut().iter_mut().flatten() {
-            if !root.is_null() {
-                visitor(root);
-            }
+    OWNER_ROOTS.with(|cell| {
+        let ptr = cell.table.get();
+        if !ptr.is_null() {
+            // SAFETY: this thread's table.
+            unsafe { walk_owner_table(ptr, &mut visitor) }
         }
     });
 }
@@ -1645,11 +1806,10 @@ pub fn walk_all_roots(mut visitor: impl FnMut(&mut GcRef)) {
                 visitor(entry);
             }
         }
-        let owner_roots = unsafe { &mut *(*mutator.owner_roots).as_ptr() };
-        for root in owner_roots.iter_mut().flatten() {
-            if !root.is_null() {
-                visitor(root);
-            }
+        let owner_table = unsafe { (*mutator.owner_roots).table.get() };
+        if !owner_table.is_null() {
+            // SAFETY: quiesced mutator (STW).
+            unsafe { walk_owner_table(owner_table, &mut visitor) }
         }
     }
 }
@@ -1688,13 +1848,14 @@ pub fn describe_root_slot(slot_addr: usize) -> String {
              ss_contains={in_ss} ss_idx={idx} ss_val={val:#x?}"
         )
     });
-    // `walk_roots` already holds `OWNER_ROOTS.borrow_mut()` on this path, so
-    // do not `borrow()` here. `as_ptr` is the same raw view `walk_all_roots`
-    // uses under STW.
-    let oroot = OWNER_ROOTS.with(|roots| {
-        let roots = unsafe { &*roots.as_ptr() };
-        let ptr = roots.as_ptr() as usize;
-        let len = roots.len();
+    let oroot = OWNER_ROOTS.with(|cell| {
+        let table_ptr = cell.table.get();
+        let (ptr, len) = if table_ptr.is_null() {
+            (0usize, 0usize)
+        } else {
+            let slots = unsafe { &(*table_ptr).slots };
+            (slots.as_ptr() as usize, slots.len())
+        };
         let bytes = len.saturating_mul(std::mem::size_of::<Option<GcRef>>());
         let in_or = ptr != 0 && slot_addr >= ptr && slot_addr < ptr.saturating_add(bytes);
         format!("or_ptr={ptr:#x} or_len={len} or_bytes={bytes} or_contains={in_or}")
@@ -1731,14 +1892,27 @@ pub fn increase_root_stack_depth(new_depth: usize) {
 /// Live [`OwnerRootGuard`] slots on this thread.
 #[cfg(test)]
 pub(crate) fn owner_root_live_count() -> usize {
-    OWNER_ROOTS.with(|roots| roots.borrow().iter().flatten().count())
+    OWNER_ROOTS.with(|cell| {
+        let ptr = cell.table.get();
+        if ptr.is_null() {
+            0
+        } else {
+            unsafe { &(*ptr).slots }.iter().flatten().count()
+        }
+    })
 }
 
 /// Clear both shadow stacks.
 pub fn clear() {
     SHADOW_STACK.with(|ss| ss.truncate(0));
-    OWNER_ROOTS.with(|roots| roots.borrow_mut().clear());
-    let _ = OWNER_ROOTS_FREE.try_with(|free| free.borrow_mut().clear());
+    OWNER_ROOTS.with(|cell| {
+        let ptr = cell.table.get();
+        if !ptr.is_null() {
+            let table = unsafe { &mut *ptr };
+            table.slots.clear();
+            table.free.clear();
+        }
+    });
     JF_ROOT_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
         stack.ensure_init();
@@ -3215,6 +3389,86 @@ mod tests {
         walked.clear();
         walk_roots(|root| walked.push(*root));
         assert!(walked.is_empty());
+    }
+
+    #[test]
+    fn test_owner_root_guard_lifo_and_interior_hole_reuse() {
+        let _lock = TEST_MUTEX.lock();
+        clear();
+        {
+            let a = OwnerRootGuard::new(GcRef(0x1000));
+            let b = OwnerRootGuard::new(GcRef(0x2000));
+            let c = OwnerRootGuard::new(GcRef(0x3000));
+            assert_eq!(a.get(), GcRef(0x1000));
+            assert_eq!(b.get(), GcRef(0x2000));
+            assert_eq!(c.get(), GcRef(0x3000));
+            assert_eq!(owner_root_live_count(), 3);
+
+            // Release interior hole `b`, then acquire `d` which must reuse `b`'s slot.
+            let b_idx = b.index;
+            drop(b);
+            assert_eq!(owner_root_live_count(), 2);
+            let d = OwnerRootGuard::new(GcRef(0x4000));
+            assert_eq!(d.index, b_idx);
+            assert_eq!(d.get(), GcRef(0x4000));
+
+            // Forward via `walk_roots` and verify `get()` sees updated values.
+            walk_roots(|root| root.0 += 0x10);
+            assert_eq!(a.get(), GcRef(0x1010));
+            assert_eq!(d.get(), GcRef(0x4010));
+            assert_eq!(c.get(), GcRef(0x3010));
+
+            // Release interior `d`, then tail `c` so the tail shrinks past `d`
+            // and prunes `free`.
+            drop(d);
+            drop(c);
+            assert_eq!(owner_root_live_count(), 1);
+            let e = OwnerRootGuard::new(GcRef(0x5000));
+            assert_eq!(e.index, 1);
+            drop(e);
+            drop(a);
+        }
+        assert_eq!(owner_root_live_count(), 0);
+        OWNER_ROOTS.with(|cell| {
+            let ptr = cell.table.get();
+            assert!(!ptr.is_null());
+            let table = unsafe { &*ptr };
+            assert!(table.slots.is_empty());
+            assert!(table.free.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_walk_roots_tolerates_owner_root_mutation_in_visitor() {
+        let _lock = TEST_MUTEX.lock();
+        std::thread::spawn(|| {
+            let live_before = owner_root_live_count();
+            let a = OwnerRootGuard::new(GcRef(0x1000));
+            let b = OwnerRootGuard::new(GcRef(0x2000));
+            let mut extra = Vec::new();
+            walk_roots(|root| match root.0 {
+                0x1000 => {
+                    for i in 0..64 {
+                        extra.push(acquire_owner_root(GcRef(0x9000 + 8 * i)));
+                    }
+                    *root = GcRef(0x1100);
+                }
+                0x2000 => {
+                    *root = GcRef(0x2200);
+                }
+                _ => {}
+            });
+            assert_eq!(a.get(), GcRef(0x1100));
+            assert_eq!(b.get(), GcRef(0x2200));
+            for index in extra.into_iter().rev() {
+                release_owner_root(index);
+            }
+            drop(b);
+            drop(a);
+            assert_eq!(owner_root_live_count(), live_before);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -330,19 +330,30 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   find/extend, `array`, `_pickle`, `itertools.islice`, `_cffi_backend`). Loops
   inside all of these execute un-JITted in pyre while PyPy JIT-compiles them.
 - **P4 — Interpreter call/frame, dispatch, and exception hot-path overhead. [v]**
-  - `FrameBox::new_placed` (`pyre-interpreter/src/pyframe.rs`; bare no-arg
-    Python call ~381 ns with mimalloc / ~541 ns without): pays `push_roots`,
-    8-slot `publish` + `normalize`, indirect `try_gc_alloc_collecting`, a
-    104 B `memset(0)` immediately overwritten by `ptr::write(104 B)`,
-    `pin_roots`, indirect `try_gc_write_barrier_managed`, 8 TLS `get()`s, and
-    `OwnerRootGuard` (`shadow_stack.rs`: 5 TLS lookups, 2 `RefCell` borrows,
-    `OWNER_ROOTS_FREE.retain()` on drop).
+  *Closed:* `OwnerRootGuard` (`majit-gc/src/shadow_stack.rs`) now uses a
+  single no-destructor TLS `OwnerRootsTable` pointer with direct LIFO
+  tail-pop (1 TLS lookup on `new`, 0 on `get`/`set`/`Drop`, 0 `RefCell`
+  borrows, no `free.retain()` on LIFO pop).
+  *Kept (load-bearing):* the `FrameBox::new_placed` payload zero-fill is
+  `gct_zero_gc_pointers_inside` (`framework.py`; the nursery is not
+  cleared, and a collection reached before `ptr::write` traces the
+  frame), and the post-alloc `pin_roots` + `frame_root.get` reload is
+  the `push_roots`/`pop_roots` around a moving malloc (`shadowstack.py`);
+  removing them crashed `stop_iteration_mro_consumers.py` (nursery poison
+  in `PyFrame.w_class`). `POLL_TICKER` stays one counter shared by every
+  thread, as the object space's single `space.actionflag` ticker is
+  (`executioncontext.py` `ActionFlag`, created in `baseobjspace.py`
+  `ObjSpace.__init__`); a per-thread `Cell<i32>` measured 1.000x
+  instructions.
+  *Remaining:*
+  - `FrameBox::new_placed` (`pyre-interpreter/src/pyframe.rs`): still pays
+    the 104 B zero-fill and `pin_roots` (load-bearing), plus `push_roots`,
+    8-slot `publish` + `normalize`, indirect `try_gc_alloc_collecting`,
+    indirect `try_gc_write_barrier_managed`, and 8 TLS `get()`s.
   - `eval_loop` (`eval.rs`): `EvalActivationGuard` calls the
     `#[dont_look_inside]` `note_eval_activation_enter` / `_exit` (a TLS bump,
     plus an `Acquire` load of `EXPLICIT_OLDGEN_REQUEST` on exit) on every
-    frame entry/exit; `POLL_TICKER` (`pyre-object/src/gc_interp.rs`) is a
-    single process-global `AtomicI32`, a shared cache line under
-    free-threading.
+    frame entry/exit.
   - `make_pyerror` (`error.rs`): `#[dont_look_inside]`, heap-copies message
     into `Wtf8Buf` then allocates a second GC `STR`; `exception_object_matches_stop_iteration`
     is also `#[dont_look_inside]`.
@@ -468,9 +479,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 - **Performance fast-wins (parallel to structural chains):**
   1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
      P5 (inline `GCFLAG_TRACK_YOUNG_PTRS` before `try_gc_owns_object`/hook;
-     inline `malloc_fast_bump`), P4 (`FrameBox::new_placed` double zero-write,
-     `OwnerRootGuard` TLS/retain cleanup, per-thread `POLL_TICKER`), F30
-     (`wasm_float_tol`).
+     inline `malloc_fast_bump`), F30 (`wasm_float_tol`).
   2. *Medium-term:* P1 (`w_int_gc_alloc`/`w_float_gc_alloc` lowering), P2
      (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census), P8 (zero-copy `handle_fail` for `PyFrame` portals),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
