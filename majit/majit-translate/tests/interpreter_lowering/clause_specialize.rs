@@ -938,8 +938,9 @@ fn lookup_int_strategy_is_looked_inside_from_checked() {
 }
 
 /// `rordereddict.py` `fnkeyhash` for `IntDictStrategy` is `ll_hash_int`
-/// (`rint.py`). `ll_dict_hash_of` is looked inside so that monomorph
-/// records `write_i64` / `finish` instead of a residual hash CALL.
+/// (`rint.py`). `ll_dict_hash_of` is looked inside so IntegerRepr
+/// `Hash::hash` / `Hasher::finish` / `BuildHasher::build_hasher` run
+/// from their bodies. Identity is what those bodies do.
 #[test]
 fn rdict_hash_of_is_looked_inside() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
@@ -1001,28 +1002,34 @@ fn rdict_hash_of_is_looked_inside() {
             _ => None,
         })
         .collect();
-    for residual in [
-        ["Hash", "hash"].as_slice(),
-        ["BuildHasher", "build_hasher"].as_slice(),
-        ["Hasher", "finish"].as_slice(),
-    ] {
-        assert!(
-            !calls.iter().any(|s| s == residual),
-            "i64 fnkeyhash residualized {residual:?}; calls={calls:?}"
-        );
-    }
+    let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
     assert!(
-        !calls.iter().any(|s| s
-            .last()
-            .is_some_and(|leaf| { leaf.contains("write_i64") || leaf.contains("finish") })),
-        "i64 fnkeyhash is ll_hash_int identity of the key (rint.py); calls={calls:?}"
+        calls.iter().any(|s| leaf(s).starts_with("write_i")),
+        "i64 Hash::hash is write_i* (`core::hash`); calls={calls:?}"
+    );
+    assert!(
+        calls.iter().any(|s| {
+            let l = leaf(s);
+            l == "finish" || l.starts_with("finish__")
+        }),
+        "i64 fnkeyhash must Call Hasher::finish so the hasher body runs; calls={calls:?}"
+    );
+    assert!(
+        calls.iter().any(|s| {
+            let l = leaf(s);
+            l == "default" || l.contains("default") || l == "build_hasher"
+        }),
+        "i64 fnkeyhash must run Default / build_hasher; calls={calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|s| s.as_slice() == ["Hash", "hash"]),
+        "i64 Hash::hash must not residualize the trait method; calls={calls:?}"
     );
 }
 
 /// IntegerRepr `Hash::hash` (`rint.py` `ll_hash_int`): `&mut H` is the
-/// hasher word in and the hasher word out. `Hasher::write_i64` is
-/// identity of that word, so a specialized graph does not residualize
-/// it and the CFG returns Int.
+/// hasher word in and the hasher word out. Integer keys lower to the
+/// hasher's `write_*` (`core::hash`); identity is what that body does.
 #[test]
 fn integer_repr_hash_hash_is_int_inout() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
@@ -1070,60 +1077,37 @@ fn integer_repr_hash_hash_is_int_inout() {
     let hash_leaf = |name: &str| {
         let leaf = name.rsplit("::").next().unwrap_or(name);
         leaf.starts_with("hash__spec_")
+            || leaf.starts_with("write_i")
+            || leaf.starts_with("write_u")
     };
     let hashes: Vec<_> = program
         .functions
         .iter()
         .filter(|f| {
-            hash_leaf(&f.name) && {
+            hash_leaf(&f.name) && f.graph().return_type.as_deref() != Some("()") && {
                 let inputs = start_inputs(f);
                 inputs.len() >= 2
-                    && matches!(inputs.last(), Some(ValueType::Int | ValueType::Unsigned))
+                    && inputs
+                        .iter()
+                        .any(|ty| matches!(ty, ValueType::Int | ValueType::Unsigned))
             }
         })
         .collect();
     assert!(
         !hashes.is_empty(),
-        "no IntegerRepr Hash::hash spec (hasher Input Int); graphs {:?}",
+        "no IntegerRepr Hash::hash / write_* in-out (hasher Input Int); graphs {:?}",
         program
             .functions
             .iter()
             .filter(|f| {
                 let leaf = f.name.rsplit("::").next().unwrap_or(&f.name);
-                leaf.contains("hash")
+                leaf.contains("hash") || leaf.contains("write_i") || leaf.contains("write_u")
             })
             .map(|f| (f.name.as_str(), start_inputs(f), call_segments(f)))
             .collect::<Vec<_>>()
     );
-    if std::env::var_os("PYRE_DUMP_HASH_GRAPHS").is_some() {
-        for f in program.functions.iter().filter(|f| {
-            let leaf = f.name.rsplit("::").next().unwrap_or(&f.name);
-            leaf.starts_with("hash__spec_") || leaf.contains("ll_dict_hash_of")
-        }) {
-            eprintln!(
-                "GRAPH {} inputs={:?} return={:?} calls={:?}",
-                f.name,
-                start_inputs(f),
-                f.graph().return_type,
-                call_segments(f)
-            );
-            for (bi, block) in f.graph().blocks.iter().enumerate() {
-                for op in &block.operations {
-                    eprintln!("  bb{bi} {op:?}");
-                }
-            }
-        }
-    }
     for f in &hashes {
         let calls = call_segments(f);
-        assert!(
-            !calls
-                .iter()
-                .any(|s| s.last().is_some_and(|leaf| leaf.contains("write_i64"))),
-            "{} residualized write_i64 (rint.py ll_hash_int identity); calls={calls:?} return={:?}",
-            f.name,
-            f.graph().return_type
-        );
         assert_ne!(
             f.graph().return_type.as_deref(),
             Some("()"),
@@ -1140,8 +1124,9 @@ fn integer_repr_hash_hash_is_int_inout() {
             f.name
         );
         // `write_i64` rebinds the hasher formal to the written word
-        // (`rint.py` `ll_hash_int`). Returning the Input itself means
-        // the rebind hit a reborrow, not the in-out local.
+        // (`rint.py` `ll_hash_int`). The block that Calls it must
+        // forward that result, not the hasher Input
+        // (`PtrRepr.rtype_setattr`).
         let hasher_input = graph
             .block(graph.startblock)
             .operations
@@ -1151,24 +1136,51 @@ fn integer_repr_hash_hash_is_int_inout() {
                 _ => None,
             })
             .last();
-        let has_int_call = graph.blocks.iter().any(|b| {
-            b.operations.iter().any(|op| {
-                matches!(
-                    &op.kind,
+        for block in &graph.blocks {
+            let write_results: Vec<_> = block
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
                     OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
                         result_ty: ValueType::Int | ValueType::Unsigned,
                         ..
+                    } if segments.last().is_some_and(|leaf| {
+                        leaf.starts_with("write_i") || leaf.starts_with("write_u")
+                    }) =>
+                    {
+                        op.result.clone()
                     }
-                )
-            })
-        });
-        if has_int_call {
-            assert_ne!(
-                ret.inputargs.first(),
-                hasher_input.as_ref(),
-                "{} returns the hasher Input unrebound; calls={calls:?}",
-                f.name
-            );
+                    _ => None,
+                })
+                .collect();
+            if write_results.is_empty() {
+                continue;
+            }
+            for link in &block.exits {
+                let args: Vec<_> = link
+                    .args
+                    .iter()
+                    .filter_map(|arg| arg.as_variable().cloned())
+                    .collect();
+                if args.is_empty() {
+                    continue;
+                }
+                assert!(
+                    !hasher_input
+                        .as_ref()
+                        .is_some_and(|h| args.iter().any(|a| a == h)),
+                    "{} write_* block still forwards the hasher Input; calls={calls:?}\n{}",
+                    f.name,
+                    graph.dump()
+                );
+                assert!(
+                    write_results.iter().any(|w| args.iter().any(|a| a == w)),
+                    "{} write_* block forwards the Call result; calls={calls:?}\n{}",
+                    f.name,
+                    graph.dump()
+                );
+            }
         }
     }
 }
@@ -1218,6 +1230,44 @@ fn intkeyhasher_write_i64_is_setfield_not_raw_store() {
             "{} {:?} rebinds the IntegerRepr word, not raw_store/setfield; ops={ops:?}",
             f.name,
             f.call_segments
+        );
+        let graph = f.graph();
+        if graph.return_type.as_deref() == Some("()") {
+            continue;
+        }
+        let kind = graph
+            .block(graph.returnblock)
+            .inputargs
+            .first()
+            .map(FunctionGraph::concretetype_of);
+        assert_eq!(
+            kind,
+            Some(ConcreteType::Signed),
+            "{} CFG return is {kind:?}, expected Int hasher word",
+            f.name
+        );
+        let inputs: Vec<_> = graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::Input { .. } => op.result.clone(),
+                _ => None,
+            })
+            .collect();
+        let ret_arg = graph.blocks.iter().find_map(|block| {
+            block.exits.iter().find_map(|link| {
+                (link.target == graph.returnblock)
+                    .then(|| link.args.first().and_then(|arg| arg.as_variable().cloned()))
+                    .flatten()
+            })
+        });
+        assert_ne!(
+            ret_arg.as_ref(),
+            inputs.first(),
+            "{} return-link is the hasher Input unrebound\n{}",
+            f.name,
+            graph.dump()
         );
     }
 }

@@ -10245,7 +10245,9 @@ impl FuncEffects {
                 self.oopspec = Some(spec.to_string());
                 // `support.py parse_oopspec` reads `ll_func.oopspec` and
                 // `ll_func.__code__.co_varnames` of one function object.
-                self.oopspec_argnames.clear();
+                // Names belong to the function: a later spec does not
+                // drop them. A companion `oopspec_argnames:` token still
+                // replaces the list.
             }
             return;
         }
@@ -10299,9 +10301,12 @@ impl FuncEffects {
     pub fn merge_from(&mut self, other: &FuncEffects) {
         if other.oopspec.is_some() {
             self.oopspec = other.oopspec.clone();
-            // Same funcobj: `parse_oopspec` pairs `oopspec` with
-            // `co_varnames`. An empty companion list is still that pair.
-            self.oopspec_argnames = other.oopspec_argnames.clone();
+            // `parse_oopspec` pairs `oopspec` with `co_varnames` of one
+            // funcobj. Names belong to the function: an empty companion
+            // list on `other` does not wipe names already recorded.
+            if !other.oopspec_argnames.is_empty() {
+                self.oopspec_argnames = other.oopspec_argnames.clone();
+            }
         } else if !other.oopspec_argnames.is_empty() {
             self.oopspec_argnames = other.oopspec_argnames.clone();
         }
@@ -13326,7 +13331,8 @@ mod tests {
         );
 
         // `parse_oopspec` pairs `oopspec` with `co_varnames` of one funcobj.
-        // A later spec with no companion names must not keep the earlier list.
+        // Names belong to the function: a later spec with no companion
+        // names keeps the earlier list.
         let mut kept_names = FuncEffects {
             oopspec: Some("raw_write_f64(data, value)".to_string()),
             oopspec_argnames: vec!["data".to_string(), "value".to_string()],
@@ -13337,9 +13343,10 @@ mod tests {
             ..FuncEffects::default()
         });
         assert_eq!(kept_names.oopspec.as_deref(), Some("raw_write_f64(p, v)"));
-        assert!(
-            kept_names.oopspec_argnames.is_empty(),
-            "a new oopspec drops the previous funcobj's co_varnames"
+        assert_eq!(
+            kept_names.oopspec_argnames,
+            vec!["data".to_string(), "value".to_string()],
+            "a new oopspec keeps the function's co_varnames"
         );
 
         let mut from_default = set.clone();

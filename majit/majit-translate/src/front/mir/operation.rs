@@ -2613,6 +2613,18 @@ impl<'a> Lowering<'a> {
         if variant.is_some() {
             return false;
         }
+        // A one-integer tuple struct is IntegerRepr (`rint.py`): the unique
+        // non-ZST field is the word whether or not Charon marked
+        // `repr(transparent)`. A leading ZST is not that word.
+        if let Some(node) =
+            tyref_node(&inner.ty, self.llbc).and_then(|node| strip_ty_wrappers(node, self.llbc))
+            && let Some(decl) = self
+                .llbc
+                .type_by_id(adt_node_def_id(node).unwrap_or(u64::MAX))
+            && let Some(payload) = integer_newtype_payload_index(decl, self.llbc)
+        {
+            return index == payload;
+        }
         // The cell descr (`tyref_primitive_or_transparent_primitive_node`)
         // already admits every primitive Scalar, including Float.
         // `rewrite_op_raw_store` takes its kind from the stored type.
@@ -2915,6 +2927,95 @@ impl<'a> Lowering<'a> {
             .is_some_and(|result| self.pointer_word_arrays.contains(result))
     }
 
+    /// Payload of a one-integer tuple struct. A `Ref` of this place
+    /// aliases storage (`PtrRepr.rtype_setattr`); a Copy/Move of the
+    /// payload of `&mut` IntegerRepr storage snapshots in
+    /// `resolve_operand` (`rint.py` `IntegerRepr`). A shared or by-value
+    /// field read is the word itself.
+    fn resolve_integer_newtype_payload(
+        &mut self,
+        mir_bb: usize,
+        inner: Place,
+        _dest_ty: &TyRef,
+    ) -> Result<Variable, LowerError> {
+        self.resolve_place(mir_bb, inner)
+    }
+
+    fn place_is_integer_newtype_payload_field(&self, place: &Place) -> bool {
+        match &place.kind {
+            PlaceKind::Projection(inner, elem) => {
+                self.integer_newtype_field_projection(inner, elem)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `place` names IntegerRepr storage a later store rebinds
+    /// (`PtrRepr.rtype_setattr`). A shared or by-value wrapper is not
+    /// that storage: field get is the word (`rint.py` `IntegerRepr`).
+    fn place_aliases_mut_integer_newtype_storage(&self, place: &Place) -> bool {
+        match &place.kind {
+            PlaceKind::Local(i) => {
+                let i = *i as usize;
+                self.body
+                    .locals
+                    .locals
+                    .get(i)
+                    .is_some_and(|loc| tyref_is_borrowed_mut_integer_newtype(&loc.ty, self.llbc))
+                    || self.mut_integer_newtype_alias_word(i).is_some()
+            }
+            PlaceKind::Projection(inner, _) => {
+                self.place_aliases_mut_integer_newtype_storage(inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_integer_newtype_payload_use(
+        &mut self,
+        mir_bb: usize,
+        place: Place,
+    ) -> Result<Variable, LowerError> {
+        if self.place_is_integer_newtype_payload_field(&place)
+            && self.place_aliases_mut_integer_newtype_storage(&place)
+        {
+            let dest_ty = clone_tyref(&place.ty);
+            let word = self.resolve_place(mir_bb, place)?;
+            Ok(self.emit_integer_newtype_word_copy(mir_bb, word, &dest_ty))
+        } else {
+            self.resolve_place(mir_bb, place)
+        }
+    }
+
+    fn emit_integer_newtype_word_copy(
+        &mut self,
+        mir_bb: usize,
+        word: Variable,
+        dest_ty: &TyRef,
+    ) -> Variable {
+        let result_ty = self.value_type_of(dest_ty);
+        let fresh = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        copy_concretetype(&word, &fresh);
+        if fresh.concretetype().is_none() {
+            crate::model::FunctionGraph::set_concretetype_of_inline(
+                &fresh,
+                crate::model::ConcreteType::Signed,
+            );
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(fresh.clone()),
+            kind: OpKind::UnaryOp {
+                op: "same_as".to_string(),
+                operand: word,
+                result_ty,
+            },
+        });
+        fresh
+    }
+
     pub(in crate::front::mir) fn emit_projection_write(
         &mut self,
         mir_bb: usize,
@@ -2941,16 +3042,9 @@ impl<'a> Lowering<'a> {
             value = LinkArg::Value(copied);
         }
         // `IntegerRepr` has no field (`rint.py`): a store into the pointee's
-        // only field is a store of the whole word — the same op a named
-        // field read loads (`tyref_transparent_nonzst_field`). A STR
-        // pointer newtype is the same one-word peel (`rordereddict.py`
-        // `get_ll_dict` key is STR; construction and `.0` are identity).
-        // By-value is that word. A write through `&mut` is `setfield` of
-        // that field on the pointer, matching FieldRead of `(*self).0`
-        // (`integer_newtype_shared_ref_method_returns_the_inner_integer`).
-        // Rewriting `(*p).0 = v` to `*p = v` (`raw_store`) puts a GCREF
-        // MutRef in `rewrite_op_raw_store`; assembler `raw_store` base is
-        // int-kind (`IntKeyHasher::write_i64`).
+        // only field is a store of the whole word. By-value rebinds the
+        // local. A write through `&mut` rebinds that argument; the callee
+        // returns the word and every caller rebinds (`ll_hash_int`).
         if self.integer_newtype_field_projection(&inner, &elem) {
             let borrowed = output_type_is_ref(&inner.ty, self.llbc);
             match &inner.kind {
@@ -3029,7 +3123,13 @@ impl<'a> Lowering<'a> {
                                 variable
                             }
                         };
-                        self.local_var[local as usize] = Some(LocalValue::One(variable));
+                        // `PtrRepr.rtype_setattr` writes the referenced
+                        // storage. The formal and reborrows share that
+                        // word; a scalar already read is a distinct
+                        // Variable (`rint.py` `IntegerRepr`). A non-in-out
+                        // body cannot return that word.
+                        self.refuse_unsupported_mut_integer_newtype_store(mir_bb, local as usize)?;
+                        self.rebind_mut_integer_newtype_local(local as usize, variable);
                         return Ok(());
                     }
                     // A `repr(transparent)` scalar borrow / cell address is
@@ -3238,6 +3338,44 @@ impl<'a> Lowering<'a> {
                 }
                 _ => false,
             };
+        // `*_4 = v` of `&mut (*self).0`: IntegerRepr has no field
+        // (`rint.py`). The local aliases the hasher word
+        // (`PtrRepr.rtype_setattr`).
+        if matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+            && let Some(local) = inner_local
+            && let Some(from) = self.mut_integer_newtype_alias_word(local)
+        {
+            let variable = match value {
+                LinkArg::Value(variable) => variable,
+                constant @ LinkArg::Const(_) => {
+                    let kind = tyref_to_value_type_with(
+                        dest_ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let op = link_arg_as_alias_op(&constant, &kind).ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "bb{mir_bb}: integer-newtype deref constant is not materialisable"
+                        ))
+                    })?;
+                    let variable = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(variable.clone()),
+                        kind: op,
+                    });
+                    variable
+                }
+            };
+            self.refuse_unsupported_mut_integer_newtype_store(mir_bb, local)?;
+            self.rebind_locals_holding(&from, variable);
+            return Ok(());
+        }
         // Field-only interior: setfield on the owner Variable in `p`
         // (`InteriorPtrRepr.rtype_setattr`). Do not walk the recorded
         // Place — that names the owner MIR local, which may be dead.
@@ -8937,7 +9075,7 @@ impl<'a> Lowering<'a> {
             return Ok(self.emit_decoded_const(bb_id, decoded));
         }
         match op {
-            Operand::Copy(place) => self.resolve_place(mir_bb, place),
+            Operand::Copy(place) => self.resolve_integer_newtype_payload_use(mir_bb, place),
             Operand::Move(place) => {
                 // A `move c` of a builder-mode accumulator is its single
                 // `ll_build` materialisation point
@@ -8954,7 +9092,7 @@ impl<'a> Lowering<'a> {
                 {
                     return self.resolve_builder_build(mir_bb, i as usize);
                 }
-                self.resolve_place(mir_bb, place)
+                self.resolve_integer_newtype_payload_use(mir_bb, place)
             }
             Operand::Const(value) => self.emit_constant(mir_bb, &value),
         }
@@ -14019,6 +14157,12 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok(var);
                 }
+                // `IntegerRepr` has no field (`rint.py`). The projection
+                // is the word; a `Ref` of it aliases storage
+                // (`PtrRepr.rtype_setattr`).
+                if self.integer_newtype_field_projection(&inner, &elem) {
+                    return self.resolve_integer_newtype_payload(mir_bb, *inner, &place_ty);
+                }
                 // Adt-container `Field` projections emit a typed
                 // `OpKind::FieldRead` carrying the field name and
                 // `owner_root` so downstream consumers (codewriter
@@ -14290,11 +14434,9 @@ impl<'a> Lowering<'a> {
                     // registry-linked scalar whose layout omitted
                     // `repr(transparent)` names its one word `.bits` / `.0`.
                     // A by-value integer newtype (`VersionTag(u64)`) is
-                    // the same word (`history.getkind`).
-                    // A `&Newtype` is an address: `(*self).0` loads that
-                    // integer (`history.getkind` of the field). Aliasing
-                    // the deref would return the Ref receiver as the
-                    // payload.
+                    // the same word (`history.getkind`). A borrow of that
+                    // newtype is the word too (`IntegerRepr` has no field):
+                    // `(*self).0` aliases the Int receiver.
                     if is_transparent_scalar_payload_field_name(&field_name)
                         && tyref_transparent_inner_value_type(
                             &inner.ty,
@@ -14310,6 +14452,11 @@ impl<'a> Lowering<'a> {
                             PlaceKind::Projection(pre, ProjectionElem::Atom(atom))
                                 if atom == "Deref" =>
                             {
+                                // A borrow of a one-integer tuple struct is
+                                // the word (`tyref_to_value_type` /
+                                // `IntegerRepr` has no field). `(*self).0`
+                                // aliases that Int receiver. A raw pointer
+                                // to the same ADT still loads.
                                 tyref_transparent_inner_value_type(
                                     &pre.ty,
                                     self.llbc,
@@ -14319,6 +14466,7 @@ impl<'a> Lowering<'a> {
                                     self.struct_fields,
                                 )
                                 .is_none()
+                                    && !tyref_is_borrowed_integer_newtype(&pre.ty, self.llbc)
                             }
                             _ => false,
                         };

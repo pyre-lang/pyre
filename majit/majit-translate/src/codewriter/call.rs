@@ -3417,7 +3417,6 @@ impl FuncObjAttrs {
             let token = match attr {
                 DecoratorAttr::Oopspec(spec) => {
                     func.oopspec = Some(spec);
-                    func.oopspec_argnames.clear();
                     None
                 }
                 DecoratorAttr::OopspecArgnames(argnames) => {
@@ -5039,6 +5038,44 @@ pub(crate) fn trait_impl_funcobj_alias_paths(
     paths
 }
 
+/// `oopspec_argnames:` token that follows the last `oopspec:` in `hints`.
+/// `support.py parse_oopspec` pairs one function's spec with that same
+/// function's `co_varnames`; an earlier companion list must not attach
+/// to a later spec that has none.
+fn last_oopspec_companion_argnames(hints: &[String]) -> Vec<String> {
+    let mut last_spec = None;
+    for (i, hint) in hints.iter().enumerate() {
+        if hint
+            .strip_prefix("oopspec:")
+            .is_some_and(|spec| !spec.is_empty())
+        {
+            last_spec = Some(i);
+        }
+    }
+    let start = last_spec.map(|i| i + 1).unwrap_or(0);
+    for hint in hints.iter().skip(start) {
+        if hint
+            .strip_prefix("oopspec:")
+            .is_some_and(|spec| !spec.is_empty())
+        {
+            break;
+        }
+        let Some(names) = hint.strip_prefix("oopspec_argnames:") else {
+            continue;
+        };
+        let parsed: Vec<String> = names
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
 /// A funcobj's `graph.func`, or the record of an external funcobj.
 pub(crate) enum FuncRef<'a> {
     Graph(std::rc::Rc<FunctionGraph>),
@@ -5061,8 +5098,9 @@ impl FuncRef<'_> {
         })
     }
 
-    /// `func.oopspec_argnames`, or the `oopspec_argnames:` token still
-    /// sitting on `graph.hints` (`support.py` `co_varnames[:nb_args]`).
+    /// `func.oopspec_argnames`, or the `oopspec_argnames:` token that
+    /// accompanies the last `oopspec:` in `graph.hints` (`support.py`
+    /// `co_varnames[:nb_args]` of that same function).
     fn recorded_oopspec_argnames(&self) -> Vec<String> {
         if !self.oopspec_argnames.is_empty() {
             return self.oopspec_argnames.clone();
@@ -5070,20 +5108,7 @@ impl FuncRef<'_> {
         let FuncRef::Graph(graph) = self else {
             return Vec::new();
         };
-        graph
-            .hints
-            .iter()
-            .find_map(|hint| {
-                let names = hint.strip_prefix("oopspec_argnames:")?;
-                let parsed: Vec<String> = names
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                (!parsed.is_empty()).then_some(parsed)
-            })
-            .unwrap_or_default()
+        last_oopspec_companion_argnames(&graph.hints)
     }
 
     /// Declared llop opname, or the `llop:` token still sitting on `graph.hints`.
@@ -15635,10 +15660,9 @@ impl CallControl {
         func.oopspec = Some(spec);
         // `support.py parse_oopspec` reads `ll_func.oopspec` and
         // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
-        // A later spec on a `free_function_alias_paths` leaf alias must
-        // drop the previous funcobj's names; `mark_oopspec_argnames` on
-        // the same hint batch fills the companion list.
-        func.oopspec_argnames.clear();
+        // Names belong to the function, not the spec string: re-applying
+        // `oopspec` keeps `oopspec_argnames`. A later
+        // `oopspec_argnames:` token still replaces the list.
     }
 
     /// RPython: `getattr(func, 'oopspec', None)` — look up oopspec for a target.
@@ -34602,12 +34626,10 @@ mod tests {
     }
 
     #[test]
-    fn mark_decorator_hints_oopspec_clears_previous_funcobj_argnames() {
+    fn mark_decorator_hints_oopspec_keeps_funcobj_argnames() {
         // `support.py parse_oopspec` reads `ll_func.oopspec` and
         // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
-        // `free_function_alias_paths` stamps two `raw_write_f64` funcobjs
-        // onto the same leaf; a later spec without companion names must
-        // not keep the earlier `co_varnames`.
+        // Names belong to the function: re-applying oopspec keeps them.
         let mut cc = CallControl::new();
         let path = CallPath::from_segments(["raw_write_f64"]);
         cc.mark_decorator_hints(
@@ -34623,7 +34645,10 @@ mod tests {
             cc.get_oopspec(&target).as_deref(),
             Some("raw_write_f64(p, v)")
         );
-        assert_eq!(cc.get_oopspec_argnames(&target), None);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["data".to_string(), "value".to_string()])
+        );
         cc.mark_decorator_hints(
             &path,
             &[
@@ -34634,6 +34659,70 @@ mod tests {
         assert_eq!(
             cc.get_oopspec_argnames(&target),
             Some(vec!["p".to_string(), "v".to_string()])
+        );
+    }
+
+    #[test]
+    fn get_oopspec_argnames_pairs_last_oopspec_with_its_hint_token() {
+        // `GraphStore::insert` projects `hints` onto `func`. Names belong
+        // to the function (`parse_oopspec` `co_varnames`): a later spec
+        // keeps them.
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+        ]);
+        cc.register_function_graph(CallPath::from_segments(["raw_write_f64"]), graph);
+        let target = CallTarget::function_path(["raw_write_f64"]);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["data".to_string(), "value".to_string()]),
+            "re-applying oopspec keeps the function's co_varnames"
+        );
+
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+            "oopspec_argnames:p,v".to_string(),
+        ]);
+        cc.register_function_graph(CallPath::from_segments(["raw_write_f64"]), graph);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["p".to_string(), "v".to_string()])
+        );
+
+        // Empty-attribute fallback: the companion after the last
+        // `oopspec:` (`recorded_oopspec_argnames`). An earlier list
+        // must not attach to a later spec that has none.
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+        ]);
+        assert!(graph.func.oopspec_argnames.is_empty());
+        let empty_attr = FuncRef::Graph(std::rc::Rc::new(graph));
+        assert!(
+            empty_attr.recorded_oopspec_argnames().is_empty(),
+            "last oopspec with no companion must not reuse an earlier list"
+        );
+
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+            "oopspec_argnames:p,v".to_string(),
+        ]);
+        let with_companion = FuncRef::Graph(std::rc::Rc::new(graph));
+        assert_eq!(
+            with_companion.recorded_oopspec_argnames(),
+            vec!["p".to_string(), "v".to_string()]
         );
     }
 

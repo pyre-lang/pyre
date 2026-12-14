@@ -171,11 +171,8 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                 // has a `(...)` pattern.
                 let spec_hint = format!("oopspec:{spec}");
                 for key in marker_keys(gd, "oopspec_") {
-                    // Spec first, then `co_varnames`. `mark_oopspec` /
-                    // `merge_hints_into_graph` drop leftover argnames when
-                    // a new spec lands so a later `oopspec_argnames:` token
-                    // still belongs to this `ll_func` (`support.py
-                    // parse_oopspec` reads both off the same function).
+                    // Spec first, then `co_varnames` of this function
+                    // (`support.py parse_oopspec`).
                     push_hint(&mut out, key.clone(), &spec_hint);
                     if spec.contains('(')
                         && let Some(fd) = fun_decl_for_hint_key(llbc, &key)
@@ -1493,9 +1490,9 @@ pub fn harvested_callee_llop<'a>(
 /// projected: a direct assignment of `graph.hints` has not set `func`.
 pub fn merge_hints_into_graph(graph: &mut crate::model::FunctionGraph, hints: &[String]) {
     for hint in hints {
-        // `apply_policy_hint` last-wins `func.oopspec` and clears
-        // `oopspec_argnames`, so a later `oopspec:` token cannot keep
-        // another funcobj's `co_varnames` (`support.py parse_oopspec`).
+        // `apply_policy_hint` last-wins `func.oopspec`. Names belong to
+        // the function (`support.py parse_oopspec` `co_varnames`); a
+        // later spec keeps them unless a companion token replaces them.
         graph.push_hint(hint.clone());
         if graph.func.oopspec_argnames.is_empty()
             && let Some(names) = hint.strip_prefix("oopspec_argnames:")
@@ -2458,9 +2455,22 @@ mod tests {
             ],
         );
         assert_eq!(g.func.oopspec.as_deref(), Some("raw_write_f64(p, v)"));
-        assert!(
-            g.func.oopspec_argnames.is_empty(),
-            "a later spec drops the previous funcobj's co_varnames"
+        assert_eq!(
+            g.func.oopspec_argnames,
+            vec!["data".to_string(), "value".to_string()],
+            "a later spec keeps the function's co_varnames"
+        );
+        super::merge_hints_into_graph(
+            &mut g,
+            &[
+                "oopspec:raw_write_f64(p, v)".to_string(),
+                "oopspec_argnames:p,v".to_string(),
+            ],
+        );
+        assert_eq!(
+            g.func.oopspec_argnames,
+            vec!["p".to_string(), "v".to_string()],
+            "a companion token replaces the function's co_varnames"
         );
     }
 

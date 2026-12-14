@@ -22402,11 +22402,13 @@ fn newlist_clear_shape(
     fn struct_item_array_shape(
         a: &crate::translator::rtyper::lltypesystem::lltype::Array,
     ) -> NewlistClearShape {
-        let gc_array = crate::translator::rtyper::lltypesystem::lltype::Array::gc(a.OF.clone());
+        // `descr.py get_array_descr` uses the ARRAY itself, including
+        // `_hints['nolength']` and `_gckind`. Rebuilding `GcArray(OF)`
+        // would drop those.
         NewlistClearShape::Fixed {
             item_ty: ValueType::Ref(None),
-            array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(&gc_array)),
-            array: Some(gc_array),
+            array_type_id: Some(crate::codewriter::call::array_type_id_of_lltype(a)),
+            array: Some(a.clone()),
         }
     }
 
@@ -56199,6 +56201,56 @@ mod tests {
                     "ARRAY identity must keep the STRUCT item name, got {id}"
                 );
                 assert!(array.is_some(), "ARRAY lltype is interned for the descr");
+            }
+            NewlistClearShape::Resized { .. } => panic!("expected Fixed, got Resized"),
+            NewlistClearShape::Fallback => panic!("expected Fixed, got Fallback"),
+        }
+    }
+
+    /// `descr.py get_array_descr` keeps ARRAY `_hints` (`nolength`) and
+    /// `_gckind`. `struct_item_array_shape` must not rebuild `GcArray(OF)`.
+    /// The pointee is the ARRAY itself (`Ptr(GcArray(STRUCT))`); a Gc
+    /// ARRAY cannot sit as a non-first field of a Gc struct
+    /// (`Struct.__init__`).
+    #[test]
+    fn newlist_clear_shape_struct_item_array_keeps_hints() {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, GcKind, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        use crate::translator::rtyper::rtyper::variable_with_lltype;
+
+        let entry = Struct::new(
+            "odictentry",
+            vec![
+                ("key".to_string(), LowLevelType::Signed),
+                ("f_valid".to_string(), LowLevelType::Bool),
+                ("value".to_string(), OBJECTPTR.clone()),
+                ("f_hash".to_string(), LowLevelType::Unsigned),
+            ],
+        );
+        let items_array = Array::gc_with_hints(
+            LowLevelType::Struct(Box::new(entry)),
+            vec![("nolength".into(), ConstValue::Bool(true))],
+        );
+        let array_ptr = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(items_array.clone()),
+        }));
+        let result = variable_with_lltype("a", array_ptr);
+        match newlist_clear_shape(Some(&result), None) {
+            NewlistClearShape::Fixed { array, .. } => {
+                let array = array.expect("ARRAY lltype is interned for the descr");
+                assert_eq!(
+                    array, items_array,
+                    "struct-item ARRAY must keep _hints and _gckind"
+                );
+                assert_eq!(array._gckind, GcKind::Gc);
+                assert_eq!(
+                    array._hints.get("nolength"),
+                    Some(&ConstValue::Bool(true)),
+                    "nolength must survive struct_item_array_shape"
+                );
             }
             NewlistClearShape::Resized { .. } => panic!("expected Fixed, got Resized"),
             NewlistClearShape::Fallback => panic!("expected Fixed, got Fallback"),

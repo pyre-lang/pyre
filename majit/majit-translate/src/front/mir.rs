@@ -6319,14 +6319,13 @@ impl SemanticFunctionHeader {
         // A clause-spec copy may substitute a signature whose output
         // no longer looks like the empty-tuple ADT; the FunDecl's own
         // output is still unit. Either one is `FUNC.RESULT = void`.
-        // IntegerRepr `Hash::hash` is `fn(&K, hasher) -> hasher` in-out
-        // (`rint.py` `ll_hash_int`): skip the unit stamp so FUNC.RESULT
-        // follows the CFG Int.
-        let integer_repr_hash_hash = signature
-            .inputs
-            .last()
-            .is_some_and(|hasher| integer_repr_hash_hash_inout_ty(llbc, fd, hasher));
-        let return_type = if integer_repr_hash_hash {
+        // A unit-return function whose unique `&mut` IntegerRepr argument
+        // is in-out of that word (`rint.py` `IntegerRepr`): skip the unit
+        // stamp so FUNC.RESULT follows the CFG Int.
+        let mut_integer_newtype_inout =
+            sig_mut_integer_newtype_inout(llbc, &signature.output, &signature.inputs)
+                || sig_mut_integer_newtype_inout(llbc, &fd.signature.output, &fd.signature.inputs);
+        let return_type = if mut_integer_newtype_inout {
             None
         } else if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc)
         {
@@ -12941,9 +12940,9 @@ fn lower_unstructured_body(
         {
             // A plain `fn(...) -> ()` is the same Void RESULT: the CFG
             // still returns the unit shell as Ref. Stamp FUNC.RESULT only;
-            // do not rewrite the return value here. IntegerRepr
-            // `Hash::hash` returns the hasher word (`rint.py`
-            // `ll_hash_int`) and must not stamp void.
+            // do not rewrite the return value here. A unit-return
+            // `&mut` IntegerRepr argument is in-out of that word
+            // (`rint.py` `IntegerRepr`) and must not stamp void.
             lo.graph.return_type = Some("()".to_string());
         }
         // The `?`-diamond rewrite (`rewire_result_exc_call_sites`) detaches

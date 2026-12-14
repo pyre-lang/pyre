@@ -3519,8 +3519,15 @@ fn code_flags_methods_call_translated_bodies() {
                     &op.kind,
                     OpKind::Input { class_root: Some(root), .. }
                         if root.contains("InternalBitFlags")
+                )) || inner_ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::Input {
+                        ty: majit_translate::model::ValueType::Unsigned
+                            | majit_translate::model::ValueType::Int,
+                        ..
+                    }
                 )),
-                "sibling contains FunDecl must be InternalBitFlags, got {}",
+                "sibling contains FunDecl must be InternalBitFlags or its IntegerRepr word, got {}",
                 inner_graph.dump()
             );
             assert!(

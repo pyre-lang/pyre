@@ -8563,35 +8563,10 @@ impl<'a> Lowering<'a> {
         regular_call_name_path(reg, self.llbc).is_some_and(|p| is_core_hasher_finish_path(&p))
     }
 
-    /// `Hasher::write_i64` — Trait payload, the core Fun impl path, or a
-    /// FunDecl that is that trait method on a `Hasher` impl (resolved
-    /// through the impl's trait ref).
-    pub(in crate::front::mir) fn is_core_hasher_write_i64_call(&self, reg: &RegularCall) -> bool {
-        if let CallKind::Trait(v) = &reg.kind {
-            return trait_payload_path_and_method(v, self.llbc).is_some_and(
-                |(trait_path, method_leaf)| {
-                    matches!(
-                        trait_path.as_str(),
-                        "core::hash::Hasher" | "std::hash::Hasher"
-                    ) && method_leaf == "write_i64"
-                },
-            );
-        }
-        if let CallKind::Fun(FunId::Regular { id }) = &reg.kind
-            && let Some(fd) = self.llbc.fn_by_id(*id)
-            && fun_decl_impl_trait_method(self.llbc, fd).is_some_and(|(path, method)| {
-                matches!(path.as_str(), "core::hash::Hasher" | "std::hash::Hasher")
-                    && method == "write_i64"
-            })
-        {
-            return true;
-        }
-        regular_call_name_path(reg, self.llbc).is_some_and(|p| is_core_hasher_write_i64_path(&p))
-    }
-
     /// `i64::hash(&v, s)` is `s.write_i64(v)` (`core::hash` integer impls).
-    /// An IntegerRepr hasher (`IntKeyHasher`) is `ll_hash_int`: the hasher
-    /// word becomes the key (`rint.py`).
+    /// IntegerRepr `&mut H` is in-out of that word (`rint.py`
+    /// `IntegerRepr`): the hasher's own `write_*` runs. Identity is
+    /// what those bodies do (`ll_hash_int`).
     pub(in crate::front::mir) fn try_lower_integer_hash_hash(
         &mut self,
         mir_bb: usize,
@@ -8600,6 +8575,7 @@ impl<'a> Lowering<'a> {
         second_arg_ty: Option<&TyRef>,
         dest_local: usize,
         args: &[Variable],
+        hasher_op: Option<&Operand>,
         target: usize,
         spec_bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<bool, LowerError> {
@@ -8612,67 +8588,104 @@ impl<'a> Lowering<'a> {
         let Some(hasher_ty) = second_arg_ty else {
             return Ok(false);
         };
-        // IntegerRepr (`rint.py` `ll_hash_int`): `&mut H` is in-out. An
-        // integer key rebinds the hasher word to the key. Any other key
-        // calls `Hash::hash`, which returns the hasher word after
-        // `write_i64` identity in the callee (`rstr.py`
-        // `AbstractStringRepr.get_ll_hash_function` is that body when the
-        // impl writes the STR hash into the hasher word).
-        if hasher_is_integer_repr(hasher_ty, self.llbc) {
+        let inout = hasher_is_integer_repr(hasher_ty, self.llbc);
+        if let Some(write_leaf) = integer_hasher_write_leaf(key_ty, self.llbc) {
             let bb_id = self.emit_bb(mir_bb);
-            if integer_hasher_write_leaf(key_ty, self.llbc).is_some() {
-                self.rebind_locals_holding(&args[1], args[0].clone());
+            let Some((fn_id, segments)) = self.hasher_method_target(hasher_ty, write_leaf) else {
+                return Ok(false);
+            };
+            let res = self.graph.alloc_value_var_with_type(if inout {
+                crate::model::ConcreteType::Signed
             } else {
-                let segments = self
-                    .integer_repr_hash_hash_spec_segments(reg, first_arg_ty, hasher_ty)
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        self.call_target_segments(mir_bb, reg, first_arg_ty, spec_bindings)
-                            .map(|(segments, _)| segments)
-                    })?;
-                let res = self
-                    .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: Some(res.clone()),
-                    kind: OpKind::Call {
-                        target: CallTarget::function_path(segments),
-                        args: crate::model::call_args(args.to_vec()),
-                        result_ty: ValueType::Int,
+                crate::model::ConcreteType::Void
+            });
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(res.clone()),
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(segments).with_fun_decl_id(fn_id),
+                    args: crate::model::call_args(vec![args[1].clone(), args[0].clone()]),
+                    result_ty: if inout {
+                        ValueType::Int
+                    } else {
+                        ValueType::Void
                     },
-                });
-                self.rebind_locals_holding(&args[1], res);
+                },
+            });
+            if inout {
+                self.copy_back_mut_integer_newtype_operand(
+                    mir_bb,
+                    hasher_op,
+                    &args[1],
+                    res.clone(),
+                )?;
+                let unit = self.emit_unit(bb_id);
+                self.local_var[dest_local] = Some(LocalValue::One(unit));
+                if let Some(op) = hasher_op
+                    && let Some(root) = self.mut_integer_newtype_operand_root_local(op)
+                {
+                    self.rebind_mut_integer_newtype_local(root, res);
+                }
+            } else {
+                self.local_var[dest_local] = Some(LocalValue::One(res));
             }
-            let res = self.emit_unit(bb_id);
-            self.local_var[dest_local] = Some(LocalValue::One(res));
             let target_bb = self.block_id[target];
             let link_args = self.edge_args(mir_bb, target)?;
             self.graph.set_goto(bb_id, target_bb, link_args);
             return Ok(true);
         }
-        let Some(write_leaf) = integer_hasher_write_leaf(key_ty, self.llbc) else {
+        if !inout {
             return Ok(false);
-        };
+        }
         let bb_id = self.emit_bb(mir_bb);
-        let Some((fn_id, segments)) = self.hasher_method_target(hasher_ty, write_leaf) else {
-            return Ok(false);
-        };
+        let segments = self
+            .integer_repr_hash_hash_spec_segments(reg, first_arg_ty, hasher_ty)
+            .map(Ok)
+            .unwrap_or_else(|| {
+                self.call_target_segments(mir_bb, reg, first_arg_ty, spec_bindings)
+                    .map(|(segments, _)| segments)
+            })?;
         let res = self
             .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Void);
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::Call {
-                target: CallTarget::function_path(segments).with_fun_decl_id(fn_id),
-                args: crate::model::call_args(vec![args[1].clone(), args[0].clone()]),
-                result_ty: ValueType::Void,
+                target: CallTarget::function_path(segments),
+                args: crate::model::call_args(args.to_vec()),
+                result_ty: ValueType::Int,
             },
         });
-        self.local_var[dest_local] = Some(LocalValue::One(res));
+        self.copy_back_mut_integer_newtype_operand(mir_bb, hasher_op, &args[1], res.clone())?;
+        let unit = self.emit_unit(bb_id);
+        self.local_var[dest_local] = Some(LocalValue::One(unit));
+        if let Some(op) = hasher_op
+            && let Some(root) = self.mut_integer_newtype_operand_root_local(op)
+        {
+            self.rebind_mut_integer_newtype_local(root, res);
+        }
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);
         Ok(true)
+    }
+
+    /// Rebind locals holding the passed hasher word (`PtrRepr.rtype_setattr`).
+    /// The enclosing function's `&mut` IntegerRepr formal is not rebound
+    /// unless it is the root of that operand.
+    fn copy_back_mut_integer_newtype_operand(
+        &mut self,
+        mir_bb: usize,
+        operand: Option<&Operand>,
+        hasher: &Variable,
+        word: Variable,
+    ) -> Result<(), LowerError> {
+        self.rebind_locals_holding(hasher, word);
+        if let Some(op) = operand
+            && let Some(root) = self.mut_integer_newtype_operand_root_local(op)
+        {
+            self.refuse_mut_integer_newtype_copy_back_to_non_inout_formal(mir_bb, root)?;
+        }
+        Ok(())
     }
 
     /// `Hasher::finish(&state)` is the hasher impl's `finish` (`ll_hash_int`).
@@ -8693,13 +8706,6 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         };
         let bb_id = self.emit_bb(mir_bb);
-        if hasher_is_integer_repr(hasher_ty, self.llbc) {
-            self.local_var[dest_local] = Some(LocalValue::One(args[0].clone()));
-            let target_bb = self.block_id[target];
-            let link_args = self.edge_args(mir_bb, target)?;
-            self.graph.set_goto(bb_id, target_bb, link_args);
-            return Ok(true);
-        }
         let Some((fn_id, segments)) = self.hasher_method_target(hasher_ty, "finish") else {
             return Ok(false);
         };
@@ -8722,97 +8728,189 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
-    /// `Hasher::write_i64(&mut state, value)` of IntegerRepr is
-    /// `state = value` (`rint.py` `ll_hash_int` / `IntKeyHasher::write_i64`).
-    /// The trait default writes the integer as bytes and stays residual.
-    pub(in crate::front::mir) fn try_lower_hasher_write_i64(
-        &mut self,
-        mir_bb: usize,
-        reg: &RegularCall,
-        first_arg_ty: Option<&TyRef>,
-        dest_local: usize,
-        args: &[Variable],
-        target: usize,
-    ) -> Result<bool, LowerError> {
-        if args.len() != 2 || !self.is_core_hasher_write_i64_call(reg) {
-            return Ok(false);
-        }
-        // Default `Hasher::write_i64` is `write(&i.to_ne_bytes())`. Skip
-        // when the receiver is a known non-IntegerRepr hasher.
-        if let Some(hasher_ty) = first_arg_ty
-            && !hasher_is_integer_repr(hasher_ty, self.llbc)
-            && let Some((fn_id, _)) = self.hasher_method_target(hasher_ty, "write_i64")
-            && let Some(fd) = self.llbc.fn_by_id(fn_id)
-            && is_core_hasher_write_i64_path(&fd.item_meta.name_path_str())
-        {
-            return Ok(false);
-        }
-        // IntegerRepr hasher is the Int word (`rint.py` `ll_hash_int`).
-        // `Hash::hash<H>` still types `write_i64` as `&mut H`; the
-        // receiver may be a reborrow, so rebind the hasher formal (the
-        // in-out word) as well as the receiver.
-        let hasher_word = if let Some(word) = self.integer_repr_hash_hash_return_word() {
-            Some(word)
-        } else if matches!(
-            crate::model::FunctionGraph::concretetype_of(&args[0]),
-            crate::model::ConcreteType::Signed
-        ) {
-            Some(args[0].clone())
-        } else if let Some(param) = self.integer_last_arg() {
-            Some(param)
-        } else if first_arg_ty.is_some_and(|ty| {
-            hasher_is_integer_repr(ty, self.llbc)
-                || matches!(
-                    self.value_type_of(ty),
-                    crate::model::ValueType::Int | crate::model::ValueType::Unsigned
-                )
-        }) {
-            Some(args[0].clone())
-        } else {
-            None
-        };
-        let Some(hasher_word) = hasher_word else {
-            return Ok(false);
-        };
-        let bb_id = self.emit_bb(mir_bb);
-        let value = args[1].clone();
-        self.rebind_locals_holding(&hasher_word, value.clone());
-        if args[0] != hasher_word {
-            self.rebind_locals_holding(&args[0], value);
-        }
-        let res = self.emit_unit(bb_id);
-        self.local_var[dest_local] = Some(LocalValue::One(res));
-        let target_bb = self.block_id[target];
-        let link_args = self.edge_args(mir_bb, target)?;
-        self.graph.set_goto(bb_id, target_bb, link_args);
-        Ok(true)
-    }
-
-    /// Last formal when it is already the IntegerRepr hasher word. `Hash::hash`
-    /// is `(self, hasher)`; local 0 is the return slot. The inner field
-    /// may be Signed or Unsigned (`ObjectKeyHasher(u64)`).
-    fn integer_last_arg(&self) -> Option<Variable> {
-        if self.arg_count < 2 {
-            return None;
-        }
-        let LocalValue::One(v) = self.local_var.get(self.arg_count)?.as_ref()? else {
-            return None;
-        };
-        matches!(
-            crate::model::FunctionGraph::concretetype_of(v),
-            crate::model::ConcreteType::Signed
-        )
-        .then(|| v.clone())
-    }
-
-    fn rebind_locals_holding(&mut self, from: &Variable, to: Variable) {
+    pub(in crate::front::mir) fn rebind_locals_holding(&mut self, from: &Variable, to: Variable) {
+        // `IntegerRepr` has no field (`rint.py`): FieldInterior /
+        // ScalarAddress of that word is the same storage. A snapshot
+        // Copy is a distinct Variable and is not in this set.
         for slot in &mut self.local_var {
-            if let Some(LocalValue::One(v)) = slot
-                && v == from
-            {
-                *slot = Some(LocalValue::One(to.clone()));
+            match slot {
+                Some(
+                    LocalValue::One(v)
+                    | LocalValue::FieldInterior(v, _)
+                    | LocalValue::ScalarAddress(v, _),
+                ) if v == from => {
+                    *slot = Some(LocalValue::One(to.clone()));
+                }
+                _ => {}
             }
         }
+    }
+
+    /// `PtrRepr.rtype_setattr` writes the referenced storage. Locals that
+    /// still hold that word — the formal and reborrows — rebind together.
+    /// A scalar already read is a distinct Variable (`rint.py`
+    /// `IntegerRepr`) and is not in this set.
+    pub(in crate::front::mir) fn rebind_mut_integer_newtype_local(
+        &mut self,
+        local: usize,
+        word: Variable,
+    ) {
+        let from = match self.local_var.get(local).and_then(Option::as_ref) {
+            Some(
+                LocalValue::One(v)
+                | LocalValue::FieldInterior(v, _)
+                | LocalValue::ScalarAddress(v, _),
+            ) => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(from) = from {
+            self.rebind_locals_holding(&from, word);
+        } else {
+            self.local_var[local] = Some(LocalValue::One(word));
+        }
+    }
+
+    /// Word a local aliases when it names IntegerRepr storage
+    /// (`PtrRepr.rtype_setattr`). The formal's type is the wrapper;
+    /// a field reborrow is `&mut u64` of the same word.
+    pub(in crate::front::mir) fn mut_integer_newtype_alias_word(
+        &self,
+        local: usize,
+    ) -> Option<Variable> {
+        if self.is_cell_local(local) {
+            return None;
+        }
+        let word = self
+            .local_var
+            .get(local)
+            .and_then(Option::as_ref)?
+            .link_word();
+        let aliases = self.body.locals.locals.iter().enumerate().any(|(i, loc)| {
+            tyref_is_borrowed_mut_integer_newtype(&loc.ty, self.llbc)
+                && self
+                    .local_var
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|value| value.link_word() == word)
+        });
+        aliases.then_some(word)
+    }
+
+    /// In-out IntegerRepr argument of the body being lowered
+    /// (`rint.py` `ll_hash_int`).
+    pub(in crate::front::mir) fn current_mut_integer_newtype_inout_local(&self) -> Option<usize> {
+        locals_mut_integer_newtype_inout_local(self.llbc, &self.body.locals).or_else(|| {
+            let fd = self.llbc.fn_by_id(self.fn_id)?;
+            mut_integer_newtype_inout_local(self.llbc, fd, &self.body.locals)
+        })
+    }
+
+    fn local_is_mut_integer_newtype_arg(&self, local: usize) -> bool {
+        let n = self.body.locals.arg_count as usize;
+        (1..=n).contains(&local)
+            && self
+                .body
+                .locals
+                .locals
+                .get(local)
+                .is_some_and(|loc| tyref_is_borrowed_mut_integer_newtype(&loc.ty, self.llbc))
+    }
+
+    pub(in crate::front::mir) fn mut_integer_newtype_operand_root_local(
+        &self,
+        op: &Operand,
+    ) -> Option<usize> {
+        let start = match op {
+            Operand::Copy(p) | Operand::Move(p) => place_root_local(p)?,
+            Operand::Const(_) => return None,
+        };
+        Some(follow_copy_reborrow_root(
+            &copy_reborrow_parent_locals(&self.body),
+            start,
+        ))
+    }
+
+    pub(in crate::front::mir) fn refuse_mut_integer_newtype_copy_back_to_non_inout_formal(
+        &self,
+        mir_bb: usize,
+        root: usize,
+    ) -> Result<(), LowerError> {
+        if self.current_mut_integer_newtype_inout_local().is_none()
+            && self.local_is_mut_integer_newtype_arg(root)
+        {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: in-out integer-newtype copy-back into a non-in-out formal (rptr.py PtrRepr.rtype_setattr)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A store through a `&mut` IntegerRepr formal (or a reborrow of it)
+    /// in a body that is not in-out cannot propagate the update
+    /// (`rptr.py` `PtrRepr.rtype_setattr`). The graph declines.
+    pub(in crate::front::mir) fn refuse_unsupported_mut_integer_newtype_store(
+        &self,
+        mir_bb: usize,
+        local: usize,
+    ) -> Result<(), LowerError> {
+        if self.current_mut_integer_newtype_inout_local().is_some() {
+            return Ok(());
+        }
+        let aliases = mut_integer_newtype_formal_alias_flags(self.llbc, &self.body);
+        if aliases.get(local).copied().unwrap_or(false) {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: store through &mut integer-newtype is not in-out (rptr.py PtrRepr.rtype_setattr)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Word-passing a `&mut` IntegerRepr argument is the in-out protocol
+    /// or a read of a look-inside body. Anything else would hand the
+    /// flattened word to a pointer ABI (`rptr.py` `PtrRepr.rtype_setattr`).
+    pub(in crate::front::mir) fn refuse_unsupported_mut_integer_newtype_word_call(
+        &self,
+        mir_bb: usize,
+        call_arg_tys: &[Option<TyRef>],
+        look_inside_fds: &[&FunDecl],
+        inout_index: Option<usize>,
+    ) -> Result<(), LowerError> {
+        if inout_index.is_some() {
+            return Ok(());
+        }
+        let mut any_mut = call_arg_tys
+            .iter()
+            .flatten()
+            .any(|ty| tyref_is_borrowed_mut_integer_newtype(ty, self.llbc));
+        if !any_mut {
+            for fd in look_inside_fds {
+                if fd
+                    .signature
+                    .inputs
+                    .iter()
+                    .any(|ty| tyref_is_borrowed_mut_integer_newtype(ty, self.llbc))
+                {
+                    any_mut = true;
+                    break;
+                }
+            }
+        }
+        if !any_mut {
+            return Ok(());
+        }
+        if look_inside_fds.is_empty() {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: &mut integer-newtype argument of a non-in-out call (rptr.py PtrRepr.rtype_setattr)"
+            )));
+        }
+        for fd in look_inside_fds {
+            if fun_decl_writes_mut_integer_newtype_formals(self.llbc, fd) {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: &mut integer-newtype argument of a non-in-out writer (rptr.py PtrRepr.rtype_setattr)"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `BuildHasherDefault<H>::build_hasher` is `H::default()`.
@@ -8903,16 +9001,15 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// Hasher word `Hash::hash` returns when `&mut H` is IntegerRepr
-    /// (`rint.py` `ll_hash_int`). The last formal's local holds that word
-    /// after `write_i64` rebinds it.
+    /// Hasher word a unit-return unique `&mut` IntegerRepr argument
+    /// returns (`rint.py` `IntegerRepr`). The in-out local is that
+    /// argument, not the last formal (`write_i64` last is the value).
     pub(in crate::front::mir) fn integer_repr_hash_hash_return_word(&self) -> Option<Variable> {
-        let fd = self.llbc.fn_by_id(self.fn_id)?;
-        if !integer_repr_hash_hash_inout(self.llbc, fd, &self.body.locals) {
-            return None;
-        }
-        match self.local_var.get(self.arg_count)?.as_ref()? {
-            LocalValue::One(v) => Some(v.clone()),
+        let local = self.current_mut_integer_newtype_inout_local()?;
+        match self.local_var.get(local)?.as_ref()? {
+            LocalValue::One(v)
+            | LocalValue::FieldInterior(v, _)
+            | LocalValue::ScalarAddress(v, _) => Some(v.clone()),
             _ => None,
         }
     }
@@ -9183,7 +9280,6 @@ impl<'a> Lowering<'a> {
         // and empty rstr `STR` in the lifted model.
         tyref_default_is_unit(ty, self.llbc)
             || tyref_is_primitive_scalar(ty, self.llbc)
-            || tyref_by_value_integer_newtype_inner(ty, self.llbc, self.gc_struct_ids).is_some()
             || tyref_is_vec_value(ty, self.llbc)
             || tyref_is_string_value(ty, self.llbc)
             || tyref_is_rust_heap_string(ty, self.llbc)
@@ -9207,10 +9303,6 @@ impl<'a> Lowering<'a> {
         }
         if tyref_is_primitive_scalar(ty, self.llbc) {
             return self.emit_zero_constant_of_ty(bb_id, ty);
-        }
-        if let Some(inner) = tyref_by_value_integer_newtype_inner(ty, self.llbc, self.gc_struct_ids)
-        {
-            return self.emit_zero_constant_of_ty(bb_id, inner);
         }
         if tyref_is_vec_value(ty, self.llbc) {
             return Some(self.emit_vec_new(bb_id, ty));

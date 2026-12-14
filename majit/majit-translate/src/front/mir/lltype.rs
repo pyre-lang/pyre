@@ -2517,17 +2517,115 @@ pub(in crate::front::mir) fn fun_decl_impl_trait_method(
     None
 }
 
-/// `Hash::hash` whose hasher formal is IntegerRepr (`rint.py`
-/// `ll_hash_int`): `&mut H` is in-out of the hasher word, so the graph
-/// returns that Int rather than unit.
-pub(in crate::front::mir) fn integer_repr_hash_hash_inout_ty(
+/// Unit-return function whose unique `&mut` one-integer-tuple-struct
+/// argument is in-out of that integer word (`rint.py` `IntegerRepr` has
+/// no field). The callee returns the updated word; every caller rebinds.
+/// A non-unit return or several `&mut` formals cannot copy every update
+/// through one CFG return (`rptr.py` `PtrRepr.rtype_setattr` is
+/// independent of the return type); a store through those formals is
+/// `LowerError` so the graph declines.
+pub(in crate::front::mir) fn mut_integer_newtype_inout_local(
     llbc: &Llbc,
     fd: &FunDecl,
-    hasher_ty: &TyRef,
-) -> bool {
-    fun_decl_impl_trait_method(llbc, fd).is_some_and(|(path, method)| {
-        matches!(path.as_str(), "core::hash::Hash" | "std::hash::Hash") && method == "hash"
-    }) && tyref_is_borrowed_mut_integer_newtype(hasher_ty, llbc)
+    locals: &majit_charon_reader::ullbc::Locals,
+) -> Option<usize> {
+    let output = locals
+        .locals
+        .first()
+        .map(|local| &local.ty)
+        .unwrap_or(&fd.signature.output);
+    if !is_unit_type(output, llbc) && !is_unit_type(&fd.signature.output, llbc) {
+        return None;
+    }
+    unique_mut_integer_newtype_arg_local(llbc, locals)
+}
+
+/// Unit-return unique `&mut` IntegerRepr argument from the body's locals
+/// (`rint.py` `IntegerRepr`). Used when the FunDecl is not at hand
+/// (`extra_live` of the in-out formal so Return sees the rebound word).
+pub(in crate::front::mir) fn locals_mut_integer_newtype_inout_local(
+    llbc: &Llbc,
+    locals: &majit_charon_reader::ullbc::Locals,
+) -> Option<usize> {
+    let output = locals.locals.first().map(|local| &local.ty)?;
+    if !is_unit_type(output, llbc) {
+        return None;
+    }
+    unique_mut_integer_newtype_arg_local(llbc, locals)
+}
+
+fn unique_mut_integer_newtype_arg_local(
+    llbc: &Llbc,
+    locals: &majit_charon_reader::ullbc::Locals,
+) -> Option<usize> {
+    let n = locals.arg_count as usize;
+    let mut found = None;
+    for i in 1..=n {
+        let Some(local) = locals.locals.get(i) else {
+            continue;
+        };
+        if tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// Payload index of a by-value one-integer tuple struct (`unique_nonzst_field`).
+/// A leading ZST (`PhantomData`) is not the word.
+pub(in crate::front::mir) fn integer_newtype_payload_index(
+    decl: &TypeDecl,
+    llbc: &Llbc,
+) -> Option<usize> {
+    if !type_decl_is_by_value_integer_newtype(decl, llbc) {
+        return None;
+    }
+    unique_nonzst_field(decl, llbc).map(|(index, _)| index)
+}
+
+/// Call-site index of the unique `&mut` one-integer-tuple-struct
+/// argument. Several such arguments, or none, decline so a caller does
+/// not guess which word is in-out. `None` slots keep their original
+/// positions (`enumerate` then skip); dropping them first would shift
+/// the index onto the caller's argument vector.
+pub(in crate::front::mir) fn unique_mut_integer_newtype_arg_index(
+    llbc: &Llbc,
+    tys: &[Option<TyRef>],
+) -> Option<usize> {
+    let mut found = None;
+    for (i, ty) in tys.iter().enumerate() {
+        let Some(ty) = ty else {
+            continue;
+        };
+        if tyref_is_borrowed_mut_integer_newtype(ty, llbc) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// Call-site index from callee formals (`Hash::hash` types `write_i64` as
+/// `&mut H`; the FunDecl after look-inside is `&mut ObjectKeyHasher`).
+pub(in crate::front::mir) fn unique_mut_integer_newtype_arg_index_from_inputs<'a>(
+    llbc: &Llbc,
+    tys: impl IntoIterator<Item = &'a TyRef>,
+) -> Option<usize> {
+    let mut found = None;
+    for (i, ty) in tys.into_iter().enumerate() {
+        if tyref_is_borrowed_mut_integer_newtype(ty, llbc) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
 }
 
 pub(in crate::front::mir) fn integer_repr_hash_hash_inout(
@@ -2535,12 +2633,281 @@ pub(in crate::front::mir) fn integer_repr_hash_hash_inout(
     fd: &FunDecl,
     locals: &majit_charon_reader::ullbc::Locals,
 ) -> bool {
-    let hasher = locals.arg_count as usize;
-    hasher >= 2
-        && locals
+    mut_integer_newtype_inout_local(llbc, fd, locals).is_some()
+}
+
+pub(in crate::front::mir) fn sig_mut_integer_newtype_inout(
+    llbc: &Llbc,
+    output: &TyRef,
+    inputs: &[TyRef],
+) -> bool {
+    is_unit_type(output, llbc)
+        && inputs
+            .iter()
+            .filter(|ty| tyref_is_borrowed_mut_integer_newtype(ty, llbc))
+            .count()
+            == 1
+}
+
+pub(in crate::front::mir) fn fun_decl_is_mut_integer_newtype_inout(
+    llbc: &Llbc,
+    fd: &FunDecl,
+) -> bool {
+    if let Some(locals) = fd.unstructured_locals()
+        && mut_integer_newtype_inout_local(llbc, fd, &locals).is_some()
+    {
+        return true;
+    }
+    sig_mut_integer_newtype_inout(llbc, &fd.signature.output, &fd.signature.inputs)
+}
+
+/// Locals that alias a `&mut` IntegerRepr formal, following copies and
+/// reborrows of that borrow (`PtrRepr.rtype_setattr` writes the
+/// referenced storage).
+pub(in crate::front::mir) fn mut_integer_newtype_formal_alias_flags(
+    llbc: &Llbc,
+    body: &Unstructured,
+) -> Vec<bool> {
+    let n_locals = body.locals.locals.len();
+    let mut aliases = vec![false; n_locals];
+    let n_args = body.locals.arg_count as usize;
+    for i in 1..=n_args {
+        if body
             .locals
-            .get(hasher)
-            .is_some_and(|local| integer_repr_hash_hash_inout_ty(llbc, fd, &local.ty))
+            .locals
+            .get(i)
+            .is_some_and(|local| tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc))
+        {
+            aliases[i] = true;
+        }
+    }
+    if !aliases.iter().any(|flag| *flag) {
+        return aliases;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in body.body() {
+            if bb.is_cleanup {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(i) = &dest.kind else {
+                    continue;
+                };
+                let i = *i as usize;
+                if i >= aliases.len() || aliases[i] {
+                    continue;
+                }
+                if rvalue_copies_mut_integer_newtype_alias(rvalue, &aliases) {
+                    aliases[i] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn rvalue_copies_mut_integer_newtype_alias(rvalue: &Rvalue, aliases: &[bool]) -> bool {
+    match rvalue {
+        Rvalue::Use(op, _) => {
+            operand_root_local(op).is_some_and(|root| aliases.get(root).copied().unwrap_or(false))
+        }
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            place_root_local(place).is_some_and(|root| aliases.get(root).copied().unwrap_or(false))
+        }
+        _ => false,
+    }
+}
+
+fn operand_root_local(op: &Operand) -> Option<usize> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_root_local(p),
+        Operand::Const(_) => None,
+    }
+}
+
+fn operand_is_borrowed_mut_integer_newtype(op: &Operand, llbc: &Llbc) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => tyref_is_borrowed_mut_integer_newtype(&p.ty, llbc),
+        Operand::Const(_) => false,
+    }
+}
+
+fn place_stores_through_alias(place: &Place, aliases: &[bool]) -> bool {
+    matches!(place.kind, PlaceKind::Projection(..))
+        && place_root_local(place).is_some_and(|root| aliases.get(root).copied().unwrap_or(false))
+}
+
+/// Copy / reborrow source of each local (`Use` / `Ref` / `RawPtr` of
+/// another place). The in-out copy-back follows this chain to the local
+/// whose borrow was passed, not the enclosing function's formal.
+pub(in crate::front::mir) fn copy_reborrow_parent_locals(
+    body: &Unstructured,
+) -> Vec<Option<usize>> {
+    let mut parent = vec![None; body.locals.locals.len()];
+    for bb in body.body() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                continue;
+            };
+            let PlaceKind::Local(i) = &dest.kind else {
+                continue;
+            };
+            let i = *i as usize;
+            if i >= parent.len() {
+                continue;
+            }
+            let src = match rvalue {
+                Rvalue::Use(op, _) => operand_root_local(op),
+                Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => place_root_local(place),
+                _ => None,
+            };
+            if let Some(src) = src
+                && src != i
+            {
+                parent[i] = Some(src);
+            }
+        }
+    }
+    parent
+}
+
+pub(in crate::front::mir) fn follow_copy_reborrow_root(
+    parent: &[Option<usize>],
+    mut local: usize,
+) -> usize {
+    let mut guard = 0usize;
+    while guard < parent.len() {
+        guard += 1;
+        match parent.get(local).copied().flatten() {
+            Some(src) if src != local => local = src,
+            _ => break,
+        }
+    }
+    local
+}
+
+fn call_func_fun_decls<'a>(llbc: &'a Llbc, func: &CallFunc) -> Vec<&'a FunDecl> {
+    match func {
+        CallFunc::Regular(RegularCall {
+            kind: CallKind::Fun(FunId::Regular { id }),
+            ..
+        }) => llbc.fn_by_id(*id).into_iter().collect(),
+        CallFunc::Regular(RegularCall {
+            kind: CallKind::Trait(v),
+            ..
+        }) => crate::front::clause_spec::trait_impl_method(v, llbc)
+            .and_then(|(id, _)| llbc.fn_by_id(id))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// True when `fd` stores through a `&mut` IntegerRepr formal, or passes
+/// that borrow to a callee that may write. No body is a possible write
+/// (`rptr.py` `PtrRepr.rtype_setattr`).
+pub(in crate::front::mir) fn fun_decl_writes_mut_integer_newtype_formals(
+    llbc: &Llbc,
+    fd: &FunDecl,
+) -> bool {
+    fun_decl_writes_mut_integer_newtype_formals_visiting(llbc, fd, &mut Vec::new())
+}
+
+fn fun_decl_writes_mut_integer_newtype_formals_visiting(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    visiting: &mut Vec<u64>,
+) -> bool {
+    if visiting.contains(&fd.def_id) {
+        return true;
+    }
+    let Some(body) = fd.unstructured_shared() else {
+        return true;
+    };
+    visiting.push(fd.def_id);
+    let writes = body_writes_mut_integer_newtype_formals(llbc, &body, visiting);
+    visiting.pop();
+    writes
+}
+
+fn body_writes_mut_integer_newtype_formals(
+    llbc: &Llbc,
+    body: &Unstructured,
+    visiting: &mut Vec<u64>,
+) -> bool {
+    let aliases = mut_integer_newtype_formal_alias_flags(llbc, body);
+    if !aliases.iter().any(|flag| *flag) {
+        return false;
+    }
+    for bb in body.body() {
+        if bb.is_cleanup {
+            continue;
+        }
+        for stmt in &bb.statements {
+            if let Ok(StmtKind::Assign(dest, _)) = stmt.stmt_kind_ref()
+                && place_stores_through_alias(dest, &aliases)
+            {
+                return true;
+            }
+        }
+        let Ok(term) = bb.term_ref(llbc) else {
+            continue;
+        };
+        match term {
+            TermKind::Call { call, .. } => {
+                if place_stores_through_alias(&call.dest, &aliases) {
+                    return true;
+                }
+                if call_passes_mut_integer_newtype_alias_to_writer(llbc, call, &aliases, visiting) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn call_passes_mut_integer_newtype_alias_to_writer(
+    llbc: &Llbc,
+    call: &majit_charon_reader::ullbc::CallPayload,
+    aliases: &[bool],
+    visiting: &mut Vec<u64>,
+) -> bool {
+    let mut passed = false;
+    for op in &call.args {
+        if !operand_is_borrowed_mut_integer_newtype(op, llbc) {
+            continue;
+        }
+        let Some(root) = operand_root_local(op) else {
+            continue;
+        };
+        if !aliases.get(root).copied().unwrap_or(false) {
+            continue;
+        }
+        passed = true;
+        break;
+    }
+    if !passed {
+        return false;
+    }
+    let callees = call_func_fun_decls(llbc, &call.func);
+    if callees.is_empty() {
+        return true;
+    }
+    callees.iter().any(|fd| {
+        fun_decl_is_mut_integer_newtype_inout(llbc, fd)
+            || fun_decl_writes_mut_integer_newtype_formals_visiting(llbc, fd, visiting)
+    })
 }
 
 /// Return the concrete Charon trait-impl id carried by an impl-owned
@@ -4661,12 +5028,11 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
         return ValueType::Int;
     }
-    // `&mut` of a one-integer tuple struct is that integer (`rint.py`
-    // `IntegerRepr`). `Rvalue::Ref` aliases the hasher word, so
-    // `write_i64(&mut self, value)` receives two int args — a GCREF
-    // self plus the key is `InlineCallIntArityMismatch`. Shared `&T`
-    // stays an address (`(*self).0` FieldRead).
-    if let Some(inner) = tyref_borrowed_mut_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
+    // A borrow of a one-integer tuple struct is that integer (`rint.py`
+    // `IntegerRepr` has no field). `Rvalue::Ref` aliases the word, so
+    // `write_i64(&mut self, value)` / `finish(&self)` receive the Int
+    // word. A GCREF self plus the key is `InlineCallIntArityMismatch`.
+    if let Some(inner) = tyref_borrowed_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
         return inner;
     }
     // `is_none` / `is_some` take `&self`. The borrow is identity on a
@@ -5769,8 +6135,7 @@ pub(in crate::front::mir) fn tyref_is_borrowed_fieldless_enum_free(
 ///
 /// The wrapper is `IntegerRepr` by value (`history.getkind`). `Rvalue::Ref`
 /// aliases that word, so a `fn write_i64(&mut self, value: i64)` method
-/// receives the hasher word, not a GCREF (`rint.py` `ll_hash_int`). Shared
-/// `&T` stays an address: `(*self).0` is FieldRead of the integer.
+/// receives the hasher word, not a GCREF (`rint.py` `ll_hash_int`).
 pub(in crate::front::mir) fn tyref_is_borrowed_mut_integer_newtype(
     ty: &TyRef,
     llbc: &Llbc,
@@ -5778,16 +6143,41 @@ pub(in crate::front::mir) fn tyref_is_borrowed_mut_integer_newtype(
     tyref_borrowed_mut_integer_newtype_def(ty, llbc).is_some()
 }
 
-pub(in crate::front::mir) fn tyref_borrowed_mut_integer_newtype_value_type(
+/// Any borrow of a by-value one-integer tuple struct. `IntegerRepr` has
+/// no field (`rint.py`): `&H` and `&mut H` are the hasher word.
+pub(in crate::front::mir) fn tyref_is_borrowed_integer_newtype(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_borrowed_integer_newtype_def(ty, llbc).is_some()
+}
+
+pub(in crate::front::mir) fn tyref_borrowed_integer_newtype_value_type(
     ty: &TyRef,
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> Option<ValueType> {
-    let decl = tyref_borrowed_mut_integer_newtype_def(ty, llbc)?;
+    let decl = tyref_borrowed_integer_newtype_def(ty, llbc)?;
     let TypeDeclKind::Struct(fields) = &decl.kind else {
         return None;
     };
     integer_newtype_inner_value_type(decl, fields, llbc, gc_struct_ids)
+}
+
+fn tyref_borrowed_integer_newtype_from_pointee<'l>(
+    pointee: &serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<&'l TypeDecl> {
+    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    let def_id = inline_adt_def_id(pointee).or_else(|| adt_node_def_id(pointee))?;
+    llbc.type_by_id(def_id)
+        .filter(|td| type_decl_is_by_value_integer_newtype(td, llbc))
+}
+
+pub(in crate::front::mir) fn tyref_borrowed_integer_newtype_def<'l>(
+    ty: &TyRef,
+    llbc: &'l Llbc,
+) -> Option<&'l TypeDecl> {
+    let node = tyref_node(ty, llbc)?;
+    let pointee = type_node_ref_pointee(node, llbc)?;
+    tyref_borrowed_integer_newtype_from_pointee(pointee, llbc)
 }
 
 pub(in crate::front::mir) fn tyref_borrowed_mut_integer_newtype_def<'l>(
@@ -5796,10 +6186,7 @@ pub(in crate::front::mir) fn tyref_borrowed_mut_integer_newtype_def<'l>(
 ) -> Option<&'l TypeDecl> {
     let node = tyref_node(ty, llbc)?;
     let pointee = type_node_mut_ref_pointee(node, llbc)?;
-    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
-    let def_id = inline_adt_def_id(pointee).or_else(|| adt_node_def_id(pointee))?;
-    llbc.type_by_id(def_id)
-        .filter(|td| type_decl_is_by_value_integer_newtype(td, llbc))
+    tyref_borrowed_integer_newtype_from_pointee(pointee, llbc)
 }
 
 /// Pointee of one shared borrow of `Option<T>` (`&Option<T>`).
@@ -7604,9 +7991,9 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_with(
     if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
         return ValueType::Int;
     }
-    // Matching [`tyref_to_value_type`]: `&mut` of a one-integer tuple
+    // Matching [`tyref_to_value_type`]: a borrow of a one-integer tuple
     // struct is that integer (`rint.py` `IntegerRepr`).
-    if let Some(inner) = tyref_borrowed_mut_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
+    if let Some(inner) = tyref_borrowed_integer_newtype_value_type(ty, llbc, gc_struct_ids) {
         return inner;
     }
     // Matching [`tyref_to_value_type`]: a shared borrow of a one-word
@@ -8531,10 +8918,10 @@ fn alias_resolved_ast_string(node: &serde_json::Value, llbc: &Llbc) -> String {
     charon_type_value_to_ast_string(peeled, llbc, 0)
 }
 
-fn type_node_mut_ref_pointee<'l>(
+fn type_node_ref_pointee_and_mut<'l>(
     mut node: &'l serde_json::Value,
     llbc: &'l Llbc,
-) -> Option<&'l serde_json::Value> {
+) -> Option<(&'l serde_json::Value, bool)> {
     for _ in 0..24 {
         let obj = node.as_object()?;
         if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
@@ -8556,13 +8943,26 @@ fn type_node_mut_ref_pointee<'l>(
             continue;
         }
         let arr = obj.get("Ref").and_then(serde_json::Value::as_array)?;
-        let kind = arr.get(2).and_then(serde_json::Value::as_str)?;
-        if kind.to_ascii_lowercase().contains("mut") {
-            return arr.get(1);
-        }
-        return None;
+        let kind = arr.get(2).and_then(serde_json::Value::as_str).unwrap_or("");
+        let is_mut = kind.to_ascii_lowercase().contains("mut");
+        return Some((arr.get(1)?, is_mut));
     }
     None
+}
+
+fn type_node_ref_pointee<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<&'l serde_json::Value> {
+    type_node_ref_pointee_and_mut(node, llbc).map(|(pointee, _)| pointee)
+}
+
+fn type_node_mut_ref_pointee<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<&'l serde_json::Value> {
+    type_node_ref_pointee_and_mut(node, llbc)
+        .and_then(|(pointee, is_mut)| is_mut.then_some(pointee))
 }
 
 /// lltype identity of the rstr `STR` `{hash, len}` overlay
@@ -11369,20 +11769,6 @@ pub(in crate::front::mir) fn type_decl_is_by_value_integer_newtype(
     integer_newtype_scalar_field_structural(field, llbc).is_some()
 }
 
-/// Inner integer of a by-value one-integer tuple struct (`IntKeyHasher(u64)`).
-pub(in crate::front::mir) fn tyref_by_value_integer_newtype_inner<'a>(
-    ty: &'a TyRef,
-    llbc: &'a Llbc,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-) -> Option<&'a TyRef> {
-    let node = tyref_node(ty, llbc).and_then(|node| strip_ty_wrappers(node, llbc))?;
-    let decl = llbc.type_by_id(adt_node_def_id(node)?)?;
-    let TypeDeclKind::Struct(fields) = &decl.kind else {
-        return None;
-    };
-    integer_newtype_inner_field(decl, fields, llbc, gc_struct_ids)
-}
-
 /// True when `ty` is a primitive word, not an instance with a classdef.
 ///
 /// RPython `history.getkind` of that word is `'int'` / `'float'`
@@ -13194,7 +13580,10 @@ pub(in crate::front::mir) fn fn_ptr_tyref_to_lltype(
     // `SomePtr.call`. `tyref_to_value_type` paints an unharvested
     // fieldless struct as Int (`ty_is_raw_address`); FUNC.ARGS still
     // need the instance pointer so `SomePtr.call` matches.
-    if let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc))
+    // A borrow of a one-integer tuple struct is that integer
+    // (`rint.py` `IntegerRepr`); FUNC.ARGS is the word, not OBJECTPTR.
+    if !tyref_is_borrowed_integer_newtype(ty, llbc)
+        && let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc))
         && let Some(pointee) = one_level_pointer_pointee(node, llbc)
     {
         let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
@@ -17707,7 +18096,7 @@ fn borrowed_mut_integer_newtype_field_layout_spelling(
     ambiguous_leaves: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
-    let decl = tyref_borrowed_mut_integer_newtype_def(ty, llbc)?;
+    let decl = tyref_borrowed_integer_newtype_def(ty, llbc)?;
     let TypeDeclKind::Struct(fields) = &decl.kind else {
         return None;
     };
@@ -17807,10 +18196,10 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     if let Some(spelling) = fieldless_enum_field_layout_spelling(ty, llbc) {
         return spelling;
     }
-    // `&mut` of a one-integer tuple struct is that integer
-    // (`tyref_to_value_type` / `tyref_is_borrowed_mut_integer_newtype`).
+    // A borrow of a one-integer tuple struct is that integer
+    // (`tyref_to_value_type` / `tyref_is_borrowed_integer_newtype`).
     // Spell it as the inner scalar before the reference arm, which would
-    // otherwise keep `&mut Word` as a pointer row against an Int FORCE.
+    // otherwise keep `&Word` / `&mut Word` as a pointer row against an Int FORCE.
     if let Some(spelling) = borrowed_mut_integer_newtype_field_layout_spelling(
         ty,
         llbc,
@@ -21007,7 +21396,7 @@ pub(in crate::front::mir) fn enum_payload_instance_class_root(
     // by value, with no ClassDef: a scalar payload carries no class root.
     if tyref_is_fieldless_enum_free(payload, llbc)
         || tyref_is_borrowed_fieldless_enum_free(payload, llbc)
-        || tyref_is_borrowed_mut_integer_newtype(payload, llbc)
+        || tyref_is_borrowed_integer_newtype(payload, llbc)
     {
         return None;
     }

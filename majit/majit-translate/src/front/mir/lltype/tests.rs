@@ -83,7 +83,7 @@ use crate::front::mir::tests::llbc_with_types_traits_globals;
 use crate::front::mir::tests::opaque_type;
 use crate::front::mir::tests::{field_keys, size_parent};
 
-use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
+use crate::model::{CallTarget, ConcreteType, FunctionGraph, LinkArg, OpKind, ValueType};
 
 use majit_charon_reader::{
     Llbc,
@@ -19787,8 +19787,30 @@ fn by_value_integer_newtype_types_as_the_inner_integer() {
     });
 }
 
-/// `&self` of a one-integer tuple struct is an address. `self.0` is
-/// that integer (`history.getkind` of the field), not the Ref receiver.
+fn graph_input_results(graph: &FunctionGraph) -> Vec<crate::flowspace::model::Variable> {
+    graph
+        .block(graph.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { .. } => op.result.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn graph_returned_var(graph: &FunctionGraph) -> Option<crate::flowspace::model::Variable> {
+    graph.blocks.iter().find_map(|block| {
+        block.exits.iter().find_map(|link| {
+            (link.target == graph.returnblock)
+                .then(|| link.args.first().and_then(LinkArg::as_variable).cloned())
+                .flatten()
+        })
+    })
+}
+
+/// `&self` of a one-integer tuple struct is that integer (`rint.py`
+/// `IntegerRepr` has no field). `self.0` aliases the Int receiver.
 #[test]
 fn integer_newtype_shared_ref_method_returns_the_inner_integer() {
     let span = fixture_span();
@@ -19861,12 +19883,10 @@ fn integer_newtype_shared_ref_method_returns_the_inner_integer() {
     let word_ty = TyRef::Other(word_adt.into());
     let ref_ty = TyRef::Other(word_ref.into());
     assert_eq!(super::tyref_to_value_type(&word_ty, &llbc), ValueType::Int);
-    assert!(
-        matches!(
-            super::tyref_to_value_type(&ref_ty, &llbc),
-            ValueType::Ref(_)
-        ),
-        "&Word is an address, got {:?}",
+    assert_eq!(
+        super::tyref_to_value_type(&ref_ty, &llbc),
+        ValueType::Int,
+        "&Word is the IntegerRepr word, got {:?}",
         super::tyref_to_value_type(&ref_ty, &llbc)
     );
     let graph = super::lower_function(&llbc, "as_raw").expect("lower as_raw");
@@ -19882,20 +19902,26 @@ fn integer_newtype_shared_ref_method_returns_the_inner_integer() {
             )
         })
         .collect();
+    assert!(
+        reads.is_empty(),
+        "(*self).0 of &Word aliases the Int receiver; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
     assert_eq!(
-        reads.len(),
-        1,
-        "(*self).0 of &Word must be a FieldRead of the integer, graph={}",
+        ret.as_ref(),
+        inputs.first(),
+        "as_raw returns the hasher word; graph={}",
         graph.dump()
     );
 }
 
 /// `&mut self` of a one-integer tuple struct is that integer (`rint.py`
-/// `IntegerRepr`). `self.0 = v` rebinds the hasher word (`ll_hash_int`);
-/// `raw_store` / `setfield` of the Int-bank word would treat the hash
-/// value as an address.
+/// `IntegerRepr`). `self.0 = v` rebinds the hasher word; the callee
+/// returns that word and every caller rebinds (`ll_hash_int`).
 #[test]
-fn integer_newtype_mut_ref_field_store_is_setfield() {
+fn integer_newtype_mut_ref_field_store_returns_the_written_word() {
     let span = fixture_span();
     let empty_generics = serde_json::json!({
         "regions": [], "types": [], "const_generics": [], "trait_refs": []
@@ -19952,13 +19978,71 @@ fn integer_newtype_mut_ref_field_store_is_setfield() {
             }]
         }}
     });
+    let apply = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "apply"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "word", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": {
+                                        "Regular": {
+                                            "kind": {"Fun": 0},
+                                            "generics": empty_generics
+                                        }
+                                    },
+                                    "args": [
+                                        {"Move": place(serde_json::json!({"Local": 1}), &word_mut)},
+                                        {"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}
+                                    ]
+                                },
+                                "dest": place(serde_json::json!({"Local": 0}), &unit),
+                                "target": 2,
+                                "on_unwind": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
             "crate_name": "fixture",
             "type_decls": [word_decl],
-            "fun_decls": [set_raw],
+            "fun_decls": [set_raw, apply],
             "global_decls": [],
             "trait_decls": [],
             "trait_impls": []
@@ -19983,6 +20067,1002 @@ fn integer_newtype_mut_ref_field_store_is_setfield() {
             .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
         "(*self).0 = v of &mut Word rebinds the integer word; graph={}",
         graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    assert!(
+        inputs.len() >= 2,
+        "set_raw hasher and value Inputs; graph={}",
+        graph.dump()
+    );
+    let ret = graph_returned_var(&graph);
+    assert_eq!(
+        ret.as_ref(),
+        inputs.get(1),
+        "set_raw returns the written word; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        ret.as_ref().map(FunctionGraph::concretetype_of),
+        Some(ConcreteType::Signed),
+        "set_raw CFG return is the Int hasher word; graph={}",
+        graph.dump()
+    );
+
+    let apply_graph = super::lower_function(&llbc, "apply").expect("lower apply");
+    let apply_ops: Vec<_> = apply_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let set_raw_calls: Vec<_> = apply_ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } => {
+                segments.last().is_some_and(|leaf| leaf.contains("set_raw"))
+                    && matches!(result_ty, ValueType::Int | ValueType::Unsigned)
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        set_raw_calls.len(),
+        1,
+        "apply Calls set_raw as Int in-out; graph={}",
+        apply_graph.dump()
+    );
+    let apply_inputs = graph_input_results(&apply_graph);
+    let apply_ret = graph_returned_var(&apply_graph);
+    assert_ne!(
+        apply_ret.as_ref(),
+        apply_inputs.first(),
+        "apply rebinds the hasher to set_raw's result; graph={}",
+        apply_graph.dump()
+    );
+    assert_eq!(
+        apply_ret.as_ref().map(FunctionGraph::concretetype_of),
+        Some(ConcreteType::Signed),
+        "apply CFG return is the updated hasher word; graph={}",
+        apply_graph.dump()
+    );
+}
+
+fn integer_newtype_word_is_snapshot_of(
+    graph: &FunctionGraph,
+    word: &crate::flowspace::model::Variable,
+    of: &crate::flowspace::model::Variable,
+) -> bool {
+    word == of
+        || graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                op.result.as_ref() == Some(word)
+                    && matches!(
+                        &op.kind,
+                        OpKind::UnaryOp { op, operand, .. } if op == "same_as" && operand == of
+                    )
+            })
+}
+
+/// Saving `(*self).0` then writing a new word must keep the saved value
+/// (`PtrRepr.rtype_setattr` mutates storage; `IntegerRepr` scalars already
+/// read are unaffected). Writing the saved word back is the hasher Input.
+#[test]
+fn integer_newtype_mut_ref_saved_word_survives_later_store() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_of = |local: u64| {
+        place(
+            serde_json::json!({"Projection": [
+                place(
+                    serde_json::json!({"Projection": [
+                        place(serde_json::json!({"Local": local}), &word_mut),
+                        "Deref"
+                    ]}),
+                    &word_adt
+                ),
+                {"Field": [null, 0]}
+            ]}),
+            &i64_ty,
+        )
+    };
+    let restore_old = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "restore_old"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty},
+                    {"index": 3, "name": "tmp", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &i64_ty),
+                            {"Use": [{"Read": field_of(1)}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_of(1),
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_of(1),
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 3}), &i64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [restore_old],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "restore_old").expect("lower restore_old");
+    let inputs = graph_input_results(&graph);
+    assert!(
+        inputs.len() >= 2,
+        "restore_old hasher and value Inputs; graph={}",
+        graph.dump()
+    );
+    let ret = graph_returned_var(&graph);
+    assert_ne!(
+        ret.as_ref(),
+        inputs.get(1),
+        "saved word is not the later store; graph={}",
+        graph.dump()
+    );
+    assert!(
+        ret.as_ref().is_some_and(|word| {
+            integer_newtype_word_is_snapshot_of(&graph, word, inputs.first().unwrap())
+        }),
+        "writing the saved word back restores the hasher Input; graph={}",
+        graph.dump()
+    );
+}
+
+/// `_4 = &mut (*_1); (*_4).0 = v` writes the referenced storage, so the
+/// in-out return is `v` (`PtrRepr.rtype_setattr`, `ll_hash_int`).
+#[test]
+fn integer_newtype_mut_ref_reborrow_field_store_returns_the_written_word() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let deref_self = place(
+        serde_json::json!({"Projection": [
+            place(serde_json::json!({"Local": 1}), &word_mut),
+            "Deref"
+        ]}),
+        &word_adt,
+    );
+    let field_through_reborrow = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 3}), &word_mut),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &i64_ty,
+    );
+    let set_via_reborrow = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "set_via_reborrow"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty},
+                    {"index": 3, "name": "recv", "span": span, "ty": word_mut}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &word_mut),
+                            {"Ref": {
+                                "place": deref_self,
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_through_reborrow,
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [set_via_reborrow],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "set_via_reborrow").expect("lower set_via_reborrow");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
+        "reborrow store of &mut Word rebinds the integer word; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    assert!(
+        inputs.len() >= 2,
+        "set_via_reborrow hasher and value Inputs; graph={}",
+        graph.dump()
+    );
+    let ret = graph_returned_var(&graph);
+    assert_eq!(
+        ret.as_ref(),
+        inputs.get(1),
+        "store through a reborrow returns the written word; graph={}",
+        graph.dump()
+    );
+}
+
+/// `_4 = &mut (*_1).0; *_4 = v` writes the referenced storage, so the
+/// in-out return is `v` (`PtrRepr.rtype_setattr`, `ll_hash_int`).
+#[test]
+fn integer_newtype_mut_ref_field_reborrow_deref_store_returns_the_written_word() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let i64_mut = serde_json::json!({"Ref": ["Erased", i64_ty, "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_of_self = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 1}), &word_mut),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &i64_ty,
+    );
+    let deref_recv = place(
+        serde_json::json!({"Projection": [
+            place(serde_json::json!({"Local": 3}), &i64_mut),
+            "Deref"
+        ]}),
+        &i64_ty,
+    );
+    let set_via_field_reborrow = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "set_via_field_reborrow"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty},
+                    {"index": 3, "name": "recv", "span": span, "ty": i64_mut}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &i64_mut),
+                            {"Ref": {
+                                "place": field_of_self,
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            deref_recv,
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [set_via_field_reborrow],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "set_via_field_reborrow")
+        .expect("lower set_via_field_reborrow");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
+        "field-reborrow store of &mut Word rebinds the integer word; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    assert!(
+        inputs.len() >= 2,
+        "set_via_field_reborrow hasher and value Inputs; graph={}",
+        graph.dump()
+    );
+    let ret = graph_returned_var(&graph);
+    assert_eq!(
+        ret.as_ref(),
+        inputs.get(1),
+        "store through a field reborrow returns the written word; graph={}",
+        graph.dump()
+    );
+}
+
+/// Leading ZST is not the IntegerRepr word; field 1 of `((), i64)` is.
+#[test]
+fn integer_newtype_payload_field_after_zst_store_returns_the_written_word() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let fields = serde_json::json!([
+        {"name": null, "ty": unit, "attr_info": null},
+        {"name": null, "ty": i64_ty, "attr_info": null}
+    ]);
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), fields, false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_place = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 1}), &word_mut),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 1]}
+        ]}),
+        &i64_ty,
+    );
+    let set_raw = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "set_raw"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        field_place,
+                        {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [set_raw],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "set_raw").expect("lower set_raw");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
+        "field 1 of ((), i64) rebinds the integer word; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    assert_eq!(
+        ret.as_ref(),
+        inputs.get(1),
+        "payload field 1 store returns the written word; graph={}",
+        graph.dump()
+    );
+}
+
+/// Unit dest + unique `&mut` IntegerRepr through a function pointer is
+/// the same in-out word as a direct Call (`rint.py` `IntegerRepr`).
+#[test]
+fn integer_newtype_mut_ref_indirect_call_rebinds_the_hasher_word() {
+    if !super::fnptr_indirect_enabled() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "front::mir::lltype::tests::integer_newtype_mut_ref_indirect_call_rebinds_the_hasher_word",
+            ])
+            .env("MAJIT_FNPTR_INDIRECT", "1")
+            .output()
+            .expect("run integer-newtype IndirectCall mode");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let fn_ptr = serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [word_mut.clone(), i64_ty.clone()],
+                "output": unit.clone(),
+                "is_unsafe": false
+            }
+        }
+    });
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_place = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 1}), &word_mut),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &i64_ty,
+    );
+    let set_raw = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "set_raw"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        field_place,
+                        {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &i64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let apply_ptr = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "apply_ptr"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ptr, word_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 3,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "callback", "span": span, "ty": fn_ptr},
+                    {"index": 2, "name": "word", "span": span, "ty": word_mut},
+                    {"index": 3, "name": "value", "span": span, "ty": i64_ty}
+                ]
+            },
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": {
+                                        "Dynamic": [
+                                            {"Read": place(serde_json::json!({"Local": 1}), &fn_ptr)},
+                                            {"regions": []}
+                                        ]
+                                    },
+                                    "args": [
+                                        {"Move": place(serde_json::json!({"Local": 2}), &word_mut)},
+                                        {"Move": place(serde_json::json!({"Local": 3}), &i64_ty)}
+                                    ]
+                                },
+                                "dest": place(serde_json::json!({"Local": 0}), &unit),
+                                "target": 2,
+                                "on_unwind": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [set_raw, apply_ptr],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "apply_ptr").expect("lower apply_ptr");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let indirect: Vec<_> = ops
+        .iter()
+        .filter(|op| match &op.kind {
+            OpKind::IndirectCall { result_ty, .. } => {
+                matches!(result_ty, ValueType::Int | ValueType::Unsigned)
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        indirect.len(),
+        1,
+        "apply_ptr IndirectCalls the in-out hasher word; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    let indirect_result = ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall {
+            result_ty: ValueType::Int | ValueType::Unsigned,
+            ..
+        } => op.result.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        ret.as_ref(),
+        indirect_result.as_ref(),
+        "apply_ptr rebinds the hasher to the IndirectCall result; graph={}",
+        graph.dump()
+    );
+    assert_ne!(
+        ret.as_ref(),
+        inputs.get(1),
+        "apply_ptr hasher Input is not the in-out return; graph={}",
+        graph.dump()
+    );
+}
+
+/// A one-integer tuple struct whose Default / write / finish are not
+/// identity of the storage word: the impl bodies run (`ll_hash_int` is
+/// what those bodies do, not a layout assumption).
+#[test]
+fn integer_newtype_nonzero_default_and_non_identity_hasher_ops() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let mix_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let mix_mut = serde_json::json!({"Ref": ["Erased", mix_adt, "Mut"]});
+    let mix_ref = serde_json::json!({"Ref": ["Erased", mix_adt, "Shared"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let u64_field = serde_json::json!([{
+        "name": null,
+        "ty": u64_ty,
+        "attr_info": null
+    }]);
+    let mix_decl = struct_decl(0, ident_path(&["fixture", "Mix"]), u64_field, false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_of = |local: u64, recv: &serde_json::Value| {
+        place(
+            serde_json::json!({"Projection": [
+                place(
+                    serde_json::json!({"Projection": [
+                        place(serde_json::json!({"Local": local}), recv),
+                        "Deref"
+                    ]}),
+                    &mix_adt
+                ),
+                {"Field": [null, 0]}
+            ]}),
+            &u64_ty,
+        )
+    };
+    // FNV-1a offset basis (`0xcbf2_9ce4_8422_2325`).
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    // FNV-1a prime (`0x100_0000_01b3`).
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let offset_const = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", OFFSET.to_string()]}},
+        u64_ty
+    ]});
+    let one_const = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", "1"]}},
+        u64_ty
+    ]});
+    let prime_const = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", PRIME.to_string()]}},
+        u64_ty
+    ]});
+    let mix_default = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "mix_default"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": mix_adt
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 0,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": mix_adt}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &mix_adt),
+                        {"Use": [offset_const, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let mix_write = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "mix_write"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mix_mut, i64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": mix_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": i64_ty},
+                    {"index": 3, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &u64_ty),
+                            {"BinaryOp": [
+                                "Add",
+                                {"Read": field_of(1, &mix_mut)},
+                                one_const
+                            ]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_of(1, &mix_mut),
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 3}), &u64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let mix_finish = serde_json::json!({
+        "def_id": 2,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "mix_finish"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mix_ref],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "self", "span": span, "ty": mix_ref}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &u64_ty),
+                        {"BinaryOp": [
+                            "Mul",
+                            {"Read": field_of(1, &mix_ref)},
+                            prime_const
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [mix_decl],
+            "fun_decls": [mix_default, mix_write, mix_finish],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+
+    let default_graph = super::lower_function(&llbc, "mix_default").expect("lower mix_default");
+    let default_consts: Vec<u64> = default_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::ConstUInt(n) => Some(*n),
+            OpKind::ConstInt(n) => Some(*n as u64),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        default_consts.contains(&OFFSET),
+        "Mix::default keeps the impl constant {OFFSET:#x}; consts={default_consts:?} graph={}",
+        default_graph.dump()
+    );
+    assert!(
+        !default_consts.iter().all(|n| *n == 0),
+        "Mix::default is not replaced with zero; graph={}",
+        default_graph.dump()
+    );
+
+    let write_graph = super::lower_function(&llbc, "mix_write").expect("lower mix_write");
+    let write_ops: Vec<_> = write_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        write_ops
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "add")),
+        "mix_write runs wrapping add, not identity of the value; graph={}",
+        write_graph.dump()
+    );
+    assert!(
+        write_ops
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldWrite { .. } | OpKind::RawStore { .. })),
+        "mix_write rebinds the IntegerRepr word; graph={}",
+        write_graph.dump()
+    );
+    let write_inputs = graph_input_results(&write_graph);
+    let write_ret = graph_returned_var(&write_graph);
+    assert_ne!(
+        write_ret.as_ref(),
+        write_inputs.first(),
+        "mix_write returns the mixed word, not the hasher Input; graph={}",
+        write_graph.dump()
+    );
+    assert_ne!(
+        write_ret.as_ref(),
+        write_inputs.get(1),
+        "mix_write is not identity of the value argument; graph={}",
+        write_graph.dump()
+    );
+
+    let finish_graph = super::lower_function(&llbc, "mix_finish").expect("lower mix_finish");
+    let finish_ops: Vec<_> = finish_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        finish_ops
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "mul")),
+        "mix_finish runs the mix multiply, not identity of the argument; graph={}",
+        finish_graph.dump()
+    );
+    let finish_inputs = graph_input_results(&finish_graph);
+    let finish_ret = graph_returned_var(&finish_graph);
+    assert_ne!(
+        finish_ret.as_ref(),
+        finish_inputs.first(),
+        "mix_finish returns the mixed digest, not the hasher Input; graph={}",
+        finish_graph.dump()
     );
 }
 
@@ -20178,6 +21258,740 @@ fn integer_newtype_inherent_get_is_a_direct_call() {
         )),
         "Pair::get stays CallTarget::Method, graph={}",
         graph.dump()
+    );
+}
+
+fn word_u64_parts() -> (
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+) {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let word_mut = serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]});
+    let word_ref = serde_json::json!({"Ref": ["Erased", word_adt, "Shared"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let word_decl = struct_decl(
+        0,
+        ident_path(&["fixture", "W"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": u64_ty,
+            "attr_info": null
+        }]),
+        false,
+    );
+    (
+        span,
+        empty_generics,
+        word_adt,
+        u64_ty,
+        word_mut,
+        word_ref,
+        unit,
+        word_decl,
+    )
+}
+
+fn word_place(kind: serde_json::Value, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": kind, "ty": ty})
+}
+
+fn word_field_of(
+    local: u64,
+    recv: &serde_json::Value,
+    word_adt: &serde_json::Value,
+    u64_ty: &serde_json::Value,
+) -> serde_json::Value {
+    word_place(
+        serde_json::json!({"Projection": [
+            word_place(
+                serde_json::json!({"Projection": [
+                    word_place(serde_json::json!({"Local": local}), recv),
+                    "Deref"
+                ]}),
+                word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        u64_ty,
+    )
+}
+
+fn word_u64_const(value: &str, u64_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", value]}},
+        u64_ty
+    ]})
+}
+
+fn word_unwind_return_bbs(
+    span: &serde_json::Value,
+    call_term: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": call_term}
+        },
+        {
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "UnwindResume"}
+        },
+        {
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }
+    ])
+}
+
+fn assert_integer_newtype_unsupported(err: crate::front::mir::LowerError, name: &str) {
+    let msg = err.to_string();
+    assert!(
+        msg.contains("integer-newtype") && msg.contains("in-out"),
+        "{name} must decline with an in-out integer-newtype LowerError, got {msg}"
+    );
+}
+
+/// `fn f(h: &mut W) -> u64 { h.0 = h.0 + 1; 7 }` is not in-out: a store
+/// through the formal cannot ride the u64 return (`PtrRepr.rtype_setattr`).
+#[test]
+fn integer_newtype_mut_ref_store_with_value_return_is_unsupported() {
+    let (span, _empty_generics, word_adt, u64_ty, word_mut, _, _, word_decl) = word_u64_parts();
+    let field = word_field_of(1, &word_mut, &word_adt, &u64_ty);
+    let one = word_u64_const("1", &u64_ty);
+    let seven = word_u64_const("7", &u64_ty);
+    let f = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "f"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "h", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            word_place(serde_json::json!({"Local": 2}), &u64_ty),
+                            {"BinaryOp": ["Add", {"Read": field}, one]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field,
+                            {"Use": [{"Move": word_place(serde_json::json!({"Local": 2}), &u64_ty)}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            word_place(serde_json::json!({"Local": 0}), &u64_ty),
+                            {"Use": [seven, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [f],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let err = super::lower_function(&llbc, "f")
+        .expect_err("store through &mut W with a u64 return must decline");
+    assert_integer_newtype_unsupported(err, "f");
+}
+
+/// `fn g(a: &mut W, b: &mut W) { a.0 = 1; b.0 = 2; }` has two `&mut`
+/// formals, so it is not in-out.
+#[test]
+fn integer_newtype_two_mut_formals_store_is_unsupported() {
+    let (span, _, word_adt, u64_ty, word_mut, _, unit, word_decl) = word_u64_parts();
+    let field_a = word_field_of(1, &word_mut, &word_adt, &u64_ty);
+    let field_b = word_field_of(2, &word_mut, &word_adt, &u64_ty);
+    let one = word_u64_const("1", &u64_ty);
+    let two = word_u64_const("2", &u64_ty);
+    let g = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "g"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, word_mut],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "a", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "b", "span": span, "ty": word_mut}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_a,
+                            {"Use": [one, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_b,
+                            {"Use": [two, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [g],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let err = super::lower_function(&llbc, "g")
+        .expect_err("stores through two &mut W formals must decline");
+    assert_integer_newtype_unsupported(err, "g");
+}
+
+/// A caller of `f` passing `&mut w` must not lower as a word-passing call.
+#[test]
+fn integer_newtype_caller_of_value_return_store_is_unsupported() {
+    let (span, empty_generics, word_adt, u64_ty, word_mut, _, _, word_decl) = word_u64_parts();
+    let field = word_field_of(1, &word_mut, &word_adt, &u64_ty);
+    let one = word_u64_const("1", &u64_ty);
+    let seven = word_u64_const("7", &u64_ty);
+    let f = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "f"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "h", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            word_place(serde_json::json!({"Local": 2}), &u64_ty),
+                            {"BinaryOp": ["Add", {"Read": field}, one]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field,
+                            {"Use": [{"Move": word_place(serde_json::json!({"Local": 2}), &u64_ty)}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            word_place(serde_json::json!({"Local": 0}), &u64_ty),
+                            {"Use": [seven, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "caller"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "w", "span": span, "ty": word_mut}
+                ]
+            },
+            "body": word_unwind_return_bbs(&span, serde_json::json!({
+                "Call": {
+                    "call": {
+                        "func": {
+                            "Regular": {
+                                "kind": {"Fun": 0},
+                                "generics": empty_generics
+                            }
+                        },
+                        "args": [
+                            {"Move": word_place(serde_json::json!({"Local": 1}), &word_mut)}
+                        ]
+                    },
+                    "dest": word_place(serde_json::json!({"Local": 0}), &u64_ty),
+                    "target": 2,
+                    "on_unwind": 1
+                }
+            }))
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [f, caller],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let err = super::lower_function(&llbc, "caller")
+        .expect_err("caller of non-in-out &mut W writer must decline");
+    assert_integer_newtype_unsupported(err, "caller");
+}
+
+/// In-out `fn w(h: &mut W, v: u64) { h.0 = h.0 ^ v; }` still returns the
+/// written word, and `fn r(h: &W) -> u64 { h.0 }` still lowers.
+#[test]
+fn integer_newtype_inout_xor_and_shared_read_still_lower() {
+    let (span, empty_generics, word_adt, u64_ty, word_mut, word_ref, unit, word_decl) =
+        word_u64_parts();
+    let field_mut = word_field_of(1, &word_mut, &word_adt, &u64_ty);
+    let field_ref = word_field_of(1, &word_ref, &word_adt, &u64_ty);
+    let w = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "w"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, u64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "h", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "v", "span": span, "ty": u64_ty},
+                    {"index": 3, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            word_place(serde_json::json!({"Local": 3}), &u64_ty),
+                            {"BinaryOp": [
+                                "BitXor",
+                                {"Read": field_mut},
+                                {"Move": word_place(serde_json::json!({"Local": 2}), &u64_ty)}
+                            ]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_mut,
+                            {"Use": [{"Move": word_place(serde_json::json!({"Local": 3}), &u64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let r = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "r"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_ref],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "h", "span": span, "ty": word_ref}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        word_place(serde_json::json!({"Local": 0}), &u64_ty),
+                        {"Use": [{"Read": field_ref}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let apply = serde_json::json!({
+        "def_id": 2,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "apply"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, u64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "h", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "v", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": word_unwind_return_bbs(&span, serde_json::json!({
+                "Call": {
+                    "call": {
+                        "func": {
+                            "Regular": {
+                                "kind": {"Fun": 0},
+                                "generics": empty_generics
+                            }
+                        },
+                        "args": [
+                            {"Move": word_place(serde_json::json!({"Local": 1}), &word_mut)},
+                            {"Move": word_place(serde_json::json!({"Local": 2}), &u64_ty)}
+                        ]
+                    },
+                    "dest": word_place(serde_json::json!({"Local": 0}), &unit),
+                    "target": 2,
+                    "on_unwind": 1
+                }
+            }))
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [w, r, apply],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "w").expect("lower w");
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    assert_ne!(
+        ret.as_ref(),
+        inputs.first(),
+        "w returns the xor'd word, not the hasher Input; graph={}",
+        graph.dump()
+    );
+    let r_graph = super::lower_function(&llbc, "r").expect("lower r");
+    let r_inputs = graph_input_results(&r_graph);
+    let r_ret = graph_returned_var(&r_graph);
+    assert_eq!(
+        r_ret.as_ref(),
+        r_inputs.first(),
+        "r returns the hasher word; graph={}",
+        r_graph.dump()
+    );
+    let apply_graph = super::lower_function(&llbc, "apply").expect("lower apply");
+    let apply_ops: Vec<_> = apply_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let w_calls: Vec<_> = apply_ops
+        .iter()
+        .filter(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                result_ty,
+                ..
+            } => {
+                segments.last().is_some_and(|leaf| leaf.contains("w"))
+                    && matches!(
+                        result_ty,
+                        crate::model::ValueType::Int | crate::model::ValueType::Unsigned
+                    )
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        w_calls.len(),
+        1,
+        "apply Calls w as Int in-out; graph={}",
+        apply_graph.dump()
+    );
+    let apply_inputs = graph_input_results(&apply_graph);
+    let apply_ret = graph_returned_var(&apply_graph);
+    assert_ne!(
+        apply_ret.as_ref(),
+        apply_inputs.first(),
+        "apply rebinds the hasher to w's result; graph={}",
+        apply_graph.dump()
+    );
+}
+
+/// `fn outer(a: &mut W) { let mut b = W(0); upd(&mut b, 3); }` must not
+/// rebind `a` to `b`'s in-out word.
+#[test]
+fn integer_newtype_inout_copy_back_rebinds_the_passed_local() {
+    let (span, empty_generics, word_adt, u64_ty, word_mut, _, unit, word_decl) = word_u64_parts();
+    let field = word_field_of(1, &word_mut, &word_adt, &u64_ty);
+    let upd = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "upd"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut, u64_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "h", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "v", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        field,
+                        {"Use": [{"Move": word_place(serde_json::json!({"Local": 2}), &u64_ty)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let zero = word_u64_const("0", &u64_ty);
+    let three = word_u64_const("3", &u64_ty);
+    let outer = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "outer"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_mut],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "a", "span": span, "ty": word_mut},
+                    {"index": 2, "name": "b", "span": span, "ty": word_adt},
+                    {"index": 3, "name": "tmp", "span": span, "ty": word_mut},
+                    {"index": 4, "name": "three", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [
+                {
+                    "statements": [
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                word_place(serde_json::json!({"Local": 2}), &word_adt),
+                                {"Use": [zero, "No"]}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                word_place(serde_json::json!({"Local": 3}), &word_mut),
+                                {"Ref": {
+                                    "place": word_place(serde_json::json!({"Local": 2}), &word_adt),
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}
+                            ]}
+                        },
+                        {
+                            "span": span,
+                            "kind": {"Assign": [
+                                word_place(serde_json::json!({"Local": 4}), &u64_ty),
+                                {"Use": [three, "No"]}
+                            ]}
+                        }
+                    ],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": {
+                                        "Regular": {
+                                            "kind": {"Fun": 0},
+                                            "generics": empty_generics
+                                        }
+                                    },
+                                    "args": [
+                                        {"Move": word_place(serde_json::json!({"Local": 3}), &word_mut)},
+                                        {"Move": word_place(serde_json::json!({"Local": 4}), &u64_ty)}
+                                    ]
+                                },
+                                "dest": word_place(serde_json::json!({"Local": 0}), &unit),
+                                "target": 2,
+                                "on_unwind": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [upd, outer],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "outer").expect("lower outer");
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    assert_eq!(
+        ret.as_ref(),
+        inputs.first(),
+        "outer keeps formal a; upd of b must not copy-back onto a; graph={}",
+        graph.dump()
+    );
+}
+
+/// `None` argument types keep their original index; `[None, Some(&mut W)]`
+/// is 1, not 0.
+#[test]
+fn unique_mut_integer_newtype_arg_index_keeps_original_positions() {
+    let (_, _, _, _, word_mut, _, _, word_decl) = word_u64_parts();
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let mut_ty = TyRef::Other(word_mut.clone().into());
+    assert_eq!(
+        super::unique_mut_integer_newtype_arg_index(&llbc, &[None, Some(mut_ty.clone())]),
+        Some(1),
+        "None slots must not shift the in-out index"
+    );
+    assert_eq!(
+        super::unique_mut_integer_newtype_arg_index(&llbc, &[Some(mut_ty.clone())]),
+        Some(0)
+    );
+    assert_eq!(
+        super::unique_mut_integer_newtype_arg_index(
+            &llbc,
+            &[Some(mut_ty.clone()), Some(mut_ty.clone())]
+        ),
+        None,
+        "two &mut IntegerRepr arguments are not unique"
     );
 }
 

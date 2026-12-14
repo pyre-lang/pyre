@@ -1159,6 +1159,30 @@ impl<'a> Lowering<'a> {
                 .clone();
         }
         let resolved_call_args = args.clone();
+        // Unit dest + unique `&mut` IntegerRepr argument: callee returns
+        // that word (`rint.py` `IntegerRepr`); every caller rebinds.
+        // Operand type may stay `&mut H` (`TypeVar`); the look-inside
+        // FunDecl is the specialized hasher (`ll_hash_int`).
+        let inout_hasher_index = if pair_lens.is_empty()
+            && tagged_discs.is_empty()
+            && is_unit_type(&call.dest.ty, self.llbc)
+        {
+            unique_mut_integer_newtype_arg_index(self.llbc, &call_arg_tys)
+                .or_else(|| {
+                    unique_mut_integer_newtype_arg_index_from_inputs(self.llbc, &call_formals)
+                })
+                .or_else(|| {
+                    (look_inside_fds.len() == 1).then_some(()).and_then(|_| {
+                        let fd = look_inside_fds[0];
+                        fd.unstructured_locals().and_then(|locals| {
+                            mut_integer_newtype_inout_local(self.llbc, fd, &locals)
+                                .and_then(|local| local.checked_sub(1))
+                        })
+                    })
+                })
+        } else {
+            None
+        };
         let gc_mut_ref_sig = self.gc_mut_ref_signature(&call.func, &call_arg_tys);
         // Captured before `call.func` moves into the call-shape match.
         // BindingKey ScalarAddress / FieldInterior args already pass
@@ -1694,19 +1718,6 @@ impl<'a> Lowering<'a> {
                     arg_operands.get(1),
                     first_arg_ty.as_ref(),
                     dest_local,
-                    target,
-                )? {
-                    return Ok(());
-                }
-                // IntegerRepr `write_i64` is `ll_hash_int` identity. Must
-                // win over `scalar_field_stores` FieldWrite of the Int
-                // word (`rint.py`; a residual hasher pointer is unbound).
-                if self.try_lower_hasher_write_i64(
-                    mir_bb,
-                    &reg,
-                    first_arg_ty.as_ref(),
-                    dest_local,
-                    &args,
                     target,
                 )? {
                     return Ok(());
@@ -2956,6 +2967,7 @@ impl<'a> Lowering<'a> {
                     second_arg_ty.as_ref(),
                     dest_local,
                     &args,
+                    arg_operands.get(1),
                     target,
                     &spec_bindings,
                 )? {
@@ -9470,13 +9482,13 @@ impl<'a> Lowering<'a> {
         // Allocate the result Variable now. Bind it to the destination
         // local after copy-in so `p = f(&mut p)` still reads the previous
         // local, not this not-yet-defined result.
-        let result_var = self
-            .graph
-            .alloc_value_var_with_type(if callee_is_std_alloc_raw {
+        let result_var = self.graph.alloc_value_var_with_type(
+            if callee_is_std_alloc_raw || inout_hasher_index.is_some() {
                 crate::model::ConcreteType::Signed
             } else {
                 crate::model::ConcreteType::Unknown
-            });
+            },
+        );
         if string_return_is_ll_str {
             stamp_as_rstr_str(&result_var);
         }
@@ -11259,6 +11271,33 @@ impl<'a> Lowering<'a> {
         {
             *result_ty = ValueType::Ref(Some(root.clone()));
         }
+        self.refuse_unsupported_mut_integer_newtype_word_call(
+            mir_bb,
+            &call_arg_tys,
+            &look_inside_fds,
+            inout_hasher_index,
+        )?;
+        let inout_hasher = if let Some(i) = inout_hasher_index {
+            match &mut op_kind {
+                OpKind::Call {
+                    args, result_ty, ..
+                } => {
+                    *result_ty = ValueType::Int;
+                    args.get(i)
+                        .and_then(crate::model::LinkArg::as_variable)
+                        .cloned()
+                }
+                OpKind::IndirectCall {
+                    args, result_ty, ..
+                } => {
+                    *result_ty = ValueType::Int;
+                    args.get(i).cloned()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.note_rust_heap_string_attr_call(
             &op_kind,
             &resolved_call_args,
@@ -11398,6 +11437,23 @@ impl<'a> Lowering<'a> {
             // The producer value is bound to the destination; `new` reads it
             // there and rebinds the destination to the handle.
             return self.lower_call(mir_bb, reroot, target, on_unwind);
+        }
+        if let Some(i) = inout_hasher_index {
+            if let Some(hasher) = inout_hasher {
+                self.rebind_locals_holding(&hasher, result_var.clone());
+            }
+            self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+            // rustc may pass a reborrow; dest may be the unit return
+            // place. Rebind the local whose borrow was passed, following
+            // copies / reborrows to that root (`PtrRepr.rtype_setattr`).
+            let root = arg_operands
+                .get(i)
+                .and_then(|op| self.mut_integer_newtype_operand_root_local(op))
+                .or_else(|| arg_locals.get(i).copied().flatten());
+            if let Some(local) = root {
+                self.refuse_mut_integer_newtype_copy_back_to_non_inout_formal(mir_bb, local)?;
+                self.rebind_mut_integer_newtype_local(local, result_var.clone());
+            }
         }
         let _ = on_unwind;
         let target_bb = self.block_id[target];

@@ -1205,7 +1205,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     })
                     .or_else(|| {
                         if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
-                            || tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc)
+                            || tyref_is_borrowed_integer_newtype(&local.ty, llbc)
                         {
                             None
                         } else if let Some(root) =
@@ -1830,7 +1830,7 @@ fn exception_transformed_formal_class_root(
         .or_else(|| niche_option_storage_raw_struct_root(ty, llbc, tombstoned))
         .or_else(|| {
             if tyref_is_borrowed_fieldless_enum_free(ty, llbc)
-                || tyref_is_borrowed_mut_integer_newtype(ty, llbc)
+                || tyref_is_borrowed_integer_newtype(ty, llbc)
             {
                 None
             } else {
@@ -2263,7 +2263,7 @@ impl<'a> Lowering<'a> {
                         })
                         .or_else(|| {
                             if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
-                                || tyref_is_borrowed_mut_integer_newtype(&local.ty, llbc)
+                                || tyref_is_borrowed_integer_newtype(&local.ty, llbc)
                             {
                                 None
                             } else if let Some(root) =
@@ -2513,6 +2513,19 @@ impl<'a> Lowering<'a> {
         }
         for (bb_idx, locals) in cell_extra.into_iter().enumerate() {
             extra_live[bb_idx].extend(locals);
+        }
+        // Unit-return unique `&mut` IntegerRepr argument is in-out of
+        // that word (`rint.py` `IntegerRepr`). Keep it live at Return
+        // so the rebound word is the CFG return (`ll_hash_int`).
+        if let Some(local) = locals_mut_integer_newtype_inout_local(llbc, &body.locals) {
+            if extra_live.len() < body.body().len() {
+                extra_live.resize(body.body().len(), Vec::new());
+            }
+            for (bb_idx, slots) in extra_live.iter_mut().enumerate() {
+                if bb_idx != 0 {
+                    slots.push(local);
+                }
+            }
         }
         // Panic-abort blocks stay in the fixpoint above so their uses still
         // flow into the switch that targets them. Only the lowered closure
@@ -6027,11 +6040,11 @@ impl<'a> Lowering<'a> {
                             "return bindings disagree (convert_from_to)".to_string(),
                         )
                     })?;
-                    // IntegerRepr `Hash::hash` is `fn(&K, hasher)`; write_i64
-                    // rebinds the hasher formal (`rint.py` `ll_hash_int`).
-                    // Return that local so the caller can rebind (`&mut H`
-                    // is in-out). Stamp Signed: the hasher Input may still
-                    // be Unknown, and the returnblock phi is a distinct var.
+                    // A unit-return unique `&mut` IntegerRepr argument is
+                    // in-out of that word (`rint.py` `IntegerRepr`). Return
+                    // the current binding so every caller rebinds. Stamp
+                    // Signed: the Input may still be Unknown, and the
+                    // returnblock phi is a distinct var.
                     if let Some(word) = self.integer_repr_hash_hash_return_word() {
                         crate::model::FunctionGraph::set_concretetype_of_inline(
                             &word,
