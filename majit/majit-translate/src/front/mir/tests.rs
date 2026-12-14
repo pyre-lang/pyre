@@ -54457,6 +54457,53 @@ fn str_contains_lowers_as_binop_contains() {
     );
 }
 
+/// `char::encode_utf8(c, buf)` is `unichr_as_utf8` (`rutf8.py
+/// unichr_as_utf8`) with a returned dest, so the call survives
+/// `prune_dead_phis`.
+#[test]
+fn char_encode_utf8_lowers_as_unichr_as_utf8() {
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let buf_ty = window_mut_slice();
+    let dest_ty = serde_json::json!({"Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Mut"]});
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture(
+            "char_encode_utf8",
+            &["core", "char", "methods", "<Impl>", "encode_utf8"],
+            &[char_ty, buf_ty],
+            dest_ty,
+        ),
+        "char_encode_utf8",
+    )
+    .expect("lower char::encode_utf8");
+    let paths = oefmt_call_paths(&graph);
+    assert!(
+        paths.iter().any(|segments| {
+            segments.last().map(String::as_str)
+                == Some(crate::runtime_names::shims::UNICHAR_AS_UTF8)
+        }),
+        "encode_utf8 must become unichr_as_utf8: {paths:#?}"
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|segments| { segments.last().map(String::as_str) == Some("encode_utf8") }),
+        "encode_utf8 must not remain residual: {paths:#?}"
+    );
+    let unaryops: Vec<&str> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::UnaryOp { op, .. } => Some(op.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        unaryops.contains(&"ord"),
+        "non-constant char must become UnaryOp ord; unaryops={unaryops:?} paths={paths:#?}"
+    );
+}
+
 /// Signed find result is compared with `-1`; the Some-arm `usize`
 /// payload is `r_uint` of the mapped index (`rarithmetic.py` `r_uint`).
 fn assert_find_option_r_uint(graph: &crate::model::FunctionGraph, method: &str) {

@@ -5434,6 +5434,41 @@ pub(in crate::front::mir) fn inherent_impl_callee_identity(
         .then_some(identity)
 }
 
+/// Trait-impl sibling of [`inherent_impl_callee_identity`]: a trait-impl
+/// method whose `Self` has no TypeDecl (`impl Pattern for char`,
+/// `impl Pattern for &str`) renders `name_path` as `<Impl>::leaf` for
+/// every impl. `Bookkeeper.getdesc` keys on the function object; the
+/// impl's trait ref and Self type (`render_trait_impl`) is that identity.
+/// Same gating as the inherent form: a bodyful template whose `name_path`
+/// another FunDecl shares. A unique impl, and a bodyless foreign residual,
+/// keep the `<Impl>` token std matchers read.
+pub(in crate::front::mir) fn primitive_trait_impl_callee_identity(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    leaf: &str,
+) -> Option<String> {
+    if instance_leaf(llbc, fd).is_some() {
+        return None;
+    }
+    if !crate::front::clause_spec::decl_has_unstructured_body(fd) {
+        return None;
+    }
+    let impl_id = trait_impl_id_for_fundecl(fd)?;
+    if impl_method_owner_for_fundecl(llbc, fd).is_some() {
+        return None;
+    }
+    let stripped = fd.item_meta.name_path_stripped().to_string();
+    let (module, path_leaf) = stripped.rsplit_once("::")?;
+    if module.is_empty() || path_leaf != leaf {
+        return None;
+    }
+    let identity = crate::front::clause_spec::render_trait_impl(llbc, impl_id)?;
+    let path = fd.item_meta.name_path_str();
+    llbc.iter_fun_decls()
+        .any(|other| other.def_id != fd.def_id && other.item_meta.name_path_str() == path)
+        .then_some(identity)
+}
+
 pub(in crate::front::mir) fn inherent_impl_self_identity(
     llbc: &Llbc,
     fd: &FunDecl,

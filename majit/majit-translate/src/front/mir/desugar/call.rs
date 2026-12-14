@@ -7714,6 +7714,39 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // `char::encode_utf8(c, buf)` is the one-code-point UTF-8 string
+                // (`rutf8.py unichr_as_utf8`), a fresh STR; `buf` is not written.
+                // The Rust body returns `buf` viewed as `&mut str`, which has no
+                // RPython counterpart (no byte list is ever a string).
+                if args.len() == 2
+                    && fmt_path_ends_with(&segments, &["char", "methods", "<Impl>", "encode_utf8"])
+                {
+                    // `rutf8.py unichr_as_utf8` takes the code point: `ord(c)` of the
+                    // `char` (`rstr.py` `rtype_ord`). A constant `char` folds to its
+                    // UTF-8 text inside `emit_codepoint_as_utf8`.
+                    let code = if matches!(arg_operands.get(0), Some(Operand::Const(_))) {
+                        args[0].clone()
+                    } else {
+                        let ord = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(ord.clone()),
+                            kind: OpKind::UnaryOp {
+                                op: "ord".to_string(),
+                                operand: args[0].clone(),
+                                result_ty: ValueType::Int,
+                            },
+                        });
+                        ord
+                    };
+                    let res = self.emit_codepoint_as_utf8(mir_bb, &code, arg_operands.get(0))?;
+                    self.local_var[dest_local] = Some(LocalValue::One(res));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
                 // `<str>::is_empty(s)` is `len(s) == 0` (`ll_strlen` then a
                 // `ConstInt(0)` compare) — emit the `__len` + `BinOp("eq")`
                 // decomposition instead of leaving the graph-less
@@ -12101,7 +12134,9 @@ impl<'a> Lowering<'a> {
         // Charon recorded. `spec_segments` is that harvest/registry key
         // (inherent `for_impl_method`, trait-impl identity path, inherent
         // Self identity) so std matchers keep `[.., "<Impl>", leaf]` only
-        // on the `name_path` branch below.
+        // on the `name_path` branch below. A primitive-Self trait impl
+        // whose `name_path` another impl shares takes the same identity
+        // (`primitive_trait_impl_callee_identity`).
         let segments: Vec<String> = if method_hint.is_none() {
             if let Some((_, leaf)) = impl_method_owner_for_fundecl(self.llbc, fd) {
                 spec_segments(self.llbc, fd, &leaf)
@@ -12113,7 +12148,9 @@ impl<'a> Lowering<'a> {
                     .next()
                     .unwrap_or("fn")
                     .to_string();
-                if inherent_impl_callee_identity(self.llbc, fd, &leaf).is_some() {
+                if inherent_impl_callee_identity(self.llbc, fd, &leaf).is_some()
+                    || primitive_trait_impl_callee_identity(self.llbc, fd, &leaf).is_some()
+                {
                     spec_segments(self.llbc, fd, &leaf)
                 } else {
                     fd.item_meta

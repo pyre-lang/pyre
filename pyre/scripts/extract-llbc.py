@@ -63,6 +63,28 @@ CHARON_BODY_SHAPE_ARGS = ["--reconstruct-panic-calls", "--inline-anon-consts"]
 CHARON_CORE_INCLUDE = [
     "--include",
     "core::str::_::floor_char_boundary",
+    # `str::starts_with` / `ends_with` and the `Pattern` methods they call
+    # (`is_prefix_of` / `is_suffix_of`): looked-inside interpreter graphs
+    # call them (`importing.rs` `name.starts_with('_')`).
+    "--include",
+    "core::str::_::starts_with",
+    "--include",
+    "core::str::_::ends_with",
+    "--include",
+    "core::str::pattern::_::is_prefix_of",
+    "--include",
+    "core::str::pattern::_::is_suffix_of",
+    # What those reach: the `&str` pattern compares bytes through
+    # `[u8]::starts_with` / `ends_with`; the `&String` pattern impl lives
+    # in `alloc::string`.
+    "--include",
+    "core::slice::_::starts_with",
+    "--include",
+    "core::slice::_::ends_with",
+    "--include",
+    "alloc::string::_::is_prefix_of",
+    "--include",
+    "alloc::string::_::is_suffix_of",
     "--include",
     "core::num::_::is_utf8_char_boundary",
     "--include",

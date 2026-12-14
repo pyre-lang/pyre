@@ -15117,6 +15117,127 @@ fn spec_segments_distinguishes_scalar_trait_impls() {
     );
 }
 
+#[test]
+fn primitive_trait_impl_callee_identity_distinguishes_shared_name_path() {
+    // `impl Pattern for char` and `impl Pattern for u8` share
+    // `name_path` `core::str::pattern::<Impl>::is_prefix_of`.
+    // `Bookkeeper.getdesc` keys on the function object; the impl's
+    // trait ref and Self type is that identity.
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let meta = |name: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "name": name,
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        })
+    };
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let is_prefix_of_fd = |def_id: u64, impl_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": meta(vec![
+                ident("core"),
+                ident("str"),
+                ident("pattern"),
+                serde_json::json!({"Impl": {"Trait": impl_id}}),
+                ident("is_prefix_of"),
+            ]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [{"Scalar": "Bool"}],
+                "output": {"Scalar": "Bool"}
+            },
+            "body": {"Unstructured": {
+                "span": span.clone(),
+                "locals": {"arg_count": 2, "locals": []},
+                "body": []
+            }}
+        })
+    };
+    let file_for = |fun_decls: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [],
+                "fun_decls": fun_decls,
+                "global_decls": [],
+                "trait_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(vec![
+                        ident("core"), ident("str"), ident("pattern"), ident("Pattern")
+                    ]),
+                    "methods": [{"skip_binder": {"name": "is_prefix_of"}}]
+                }],
+                "trait_impls": [
+                    {
+                        "impl_trait": {"id": 0, "generics": {"types": [char_ty.clone()]}},
+                        "generics": {"types": [char_ty.clone()]},
+                        "methods": []
+                    },
+                    {
+                        "impl_trait": {"id": 0, "generics": {"types": [u8_ty.clone()]}},
+                        "generics": {"types": [u8_ty.clone()]},
+                        "methods": []
+                    }
+                ]
+            }
+        })
+    };
+    let llbc = Llbc::from_slice(
+        file_for(vec![
+            serde_json::Value::Null,
+            is_prefix_of_fd(1, 0),
+            is_prefix_of_fd(2, 1),
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("shared name_path Pattern fixture parses");
+    let char_fd = llbc.fn_by_id(1).expect("char is_prefix_of");
+    let u8_fd = llbc.fn_by_id(2).expect("u8 is_prefix_of");
+    let char_identity = super::primitive_trait_impl_callee_identity(&llbc, char_fd, "is_prefix_of");
+    let u8_identity = super::primitive_trait_impl_callee_identity(&llbc, u8_fd, "is_prefix_of");
+    assert!(char_identity.is_some(), "shared char Pattern impl");
+    assert!(u8_identity.is_some(), "shared u8 Pattern impl");
+    assert_ne!(char_identity, u8_identity);
+    let char_path = super::spec_segments(&llbc, char_fd, "is_prefix_of");
+    let u8_path = super::spec_segments(&llbc, u8_fd, "is_prefix_of");
+    let char_render =
+        crate::front::clause_spec::render_trait_impl(&llbc, 0).expect("char Pattern identity");
+    let u8_render =
+        crate::front::clause_spec::render_trait_impl(&llbc, 1).expect("u8 Pattern identity");
+    assert_eq!(char_identity.as_deref(), Some(char_render.as_str()));
+    assert_eq!(u8_identity.as_deref(), Some(u8_render.as_str()));
+    assert_eq!(
+        char_path,
+        super::trait_impl_identity_path("str::pattern::<Impl>", &char_render, "is_prefix_of")
+    );
+    assert_eq!(
+        u8_path,
+        super::trait_impl_identity_path("str::pattern::<Impl>", &u8_render, "is_prefix_of")
+    );
+    assert_ne!(char_path, u8_path);
+    let unique = Llbc::from_slice(
+        file_for(vec![serde_json::Value::Null, is_prefix_of_fd(1, 0)])
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("unique Pattern fixture parses");
+    let unique_fd = unique.fn_by_id(1).expect("unique is_prefix_of");
+    assert_eq!(
+        super::primitive_trait_impl_callee_identity(&unique, unique_fd, "is_prefix_of"),
+        None
+    );
+}
+
 /// `[Impl{Trait}, Ident{getitem}, Builtin{VTableMethod}]` keeps `getitem`
 /// between the impl identity and `{vtable_method}`.
 #[test]
