@@ -1401,13 +1401,14 @@ jobs:
       run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Compute prepass cache key
       # Cross-run reuse of `target/pyre-jit-trace-cache` (~14-28 MB after
-      # dropping the opt-in debug JSON). Linux dynasm stays on full prepass so
-      # `MAJIT_DECLINE_LOG=1` emits the live skip-subject census for the
-      # ratchet step below; macOS, Windows, and Linux cranelift restore an
-      # exact hit from `main` and skip compiling host `majit-translate`,
-      # `pyre-interpreter`, `pyre-module`, and running the prepass.
+      # dropping the opt-in debug JSON). On macOS, Windows, and Linux
+      # cranelift, restoring an exact hit skips compiling host
+      # `majit-translate`, `pyre-interpreter`, `pyre-module`, and running the
+      # prepass. On Linux dynasm, native `pyre-dynasm` keeps `MAJIT_DECLINE_LOG=1`
+      # (and skips `PYRE_PREPASS_CACHE_ONLY`) so it still emits the live
+      # skip-subject census, while `pyre-wasm` strips `MAJIT_DECLINE_LOG` in
+      # `check.py` and restores its cached wasm32 prepass outputs in-process.
       # Cache keys cannot contain commas.
-      if: runner.os != 'Linux' || matrix.backend != 'dynasm'
       id: jit-trace-cache-key
       shell: bash
       env:
@@ -1421,7 +1422,6 @@ jobs:
       # Exact-key match only (no `restore-keys`): stale entries are never
       # downloaded, and `pyre-jit-trace/build/cache_restore.rs` still validates
       # its own authoritative Rust `codegen_cache_key` on restore.
-      if: runner.os != 'Linux' || matrix.backend != 'dynasm'
       id: jit-trace-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -1472,7 +1472,7 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
-        PYRE_PREPASS_CACHE_ONLY: ${{ steps.jit-trace-cache.outputs.cache-hit == 'true' && 'auto' || '' }}
+        PYRE_PREPASS_CACHE_ONLY: ${{ (runner.os != 'Linux' || matrix.backend != 'dynasm') && steps.jit-trace-cache.outputs.cache-hit == 'true' && 'auto' || '' }}
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to
@@ -1495,8 +1495,7 @@ jobs:
       # benchmark or jitstats drift does not discard a valid prepass cache.
       if: >-
         github.ref == 'refs/heads/main' &&
-        steps.jit-trace-cache.outputs.cache-hit != 'true' &&
-        (runner.os != 'Linux' || matrix.backend != 'dynasm')
+        steps.jit-trace-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: target/pyre-jit-trace-cache
@@ -1504,8 +1503,7 @@ jobs:
     - name: Drop superseded prepass cache entries
       if: >-
         github.ref == 'refs/heads/main' &&
-        steps.jit-trace-cache.outputs.cache-hit != 'true' &&
-        (runner.os != 'Linux' || matrix.backend != 'dynasm')
+        steps.jit-trace-cache.outputs.cache-hit != 'true'
       continue-on-error: true
       shell: bash
       env:

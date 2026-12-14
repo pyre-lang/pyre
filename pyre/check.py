@@ -4973,6 +4973,16 @@ class Check:
         flags) and the host runner binary.
         """
         open_build_window()
+        wasm_env = {
+            **os.environ,
+            "RUSTFLAGS": WASM_RUSTFLAGS,
+        }
+        # `scripts/check-rtyper-skip-subjects.py --no-build` only reads native
+        # `target/release/build/`, never `target/wasm32-unknown-unknown/`.
+        # Leaving `MAJIT_DECLINE_LOG` set here trips `cache_bypass_reason` in
+        # `pyre/pyre-jit-trace/build/cache_restore.rs` and prevents restoring
+        # the cached wasm32 prepass from `target/pyre-jit-trace-cache`.
+        wasm_env.pop("MAJIT_DECLINE_LOG", None)
         steps = [
             (
                 "pyre-wasm (wasm32, --features wasm-host)",
@@ -4983,10 +4993,7 @@ class Check:
                     "--no-default-features", "--features", "wasm-host",
                     *WASM_BUILD_STD_FLAGS,
                 ],
-                {
-                    **os.environ,
-                    "RUSTFLAGS": WASM_RUSTFLAGS,
-                },
+                wasm_env,
             ),
             (
                 "pyre-wasm-runner (native wasmtime host)",
