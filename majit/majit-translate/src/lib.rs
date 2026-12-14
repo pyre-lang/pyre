@@ -614,14 +614,8 @@ fn symbolic_fnaddr_targets_from(
         .iter()
         .map(|(_, path)| {
             let call_path = crate::parse::CallPath::from_segments(path.split("::"));
-            let abi = call_control.calldescr_abi_for_path(&call_path).or_else(|| {
-                let jitcode = call_control.jitcodes().get(&call_path)?;
-                let calldescr = jitcode.calldescr.get()?;
-                Some(call::calldescr_abi_string(
-                    &calldescr.arg_classes,
-                    calldescr.result_type,
-                ))
-            });
+            let call_path = call_control.resolve_symbolic_fnaddr_path(&call_path);
+            let abi = call_control.calldescr_abi_for_path(&call_path);
             let exception_transformed = call_control
                 .function_graphs()
                 .get(&call_path)

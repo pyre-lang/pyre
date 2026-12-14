@@ -2234,6 +2234,28 @@ impl<'a> Lowering<'a> {
         Ok(copies)
     }
 
+    pub(in crate::front::mir) fn call_passes_fn_family_args_tuple(
+        &self,
+        func: &CallFunc,
+        arg_operands: &[Operand],
+    ) -> bool {
+        let CallFunc::Regular(reg) = func else {
+            return false;
+        };
+        if arg_operands.len() != 2 {
+            return false;
+        }
+        if regular_call_is_fn_family(reg, self.llbc) {
+            return true;
+        }
+        operand_local(arg_operands.get(1)).is_some_and(|local| {
+            matches!(
+                fn_family_args_tuple_operands(self.body, self.llbc).get(local),
+                Some(Some(_))
+            )
+        })
+    }
+
     pub(in crate::front::mir) fn install_gc_mut_ref_fn_family_args_call(
         &mut self,
         mir_bb: usize,
@@ -2242,11 +2264,28 @@ impl<'a> Lowering<'a> {
         arg_operands: &[Operand],
         resolved_args: &[Variable],
     ) -> Result<Vec<GcMutRefCopy>, LowerError> {
-        let CallFunc::Regular(reg) = func else {
+        if !self.call_passes_fn_family_args_tuple(func, arg_operands) {
             return Ok(Vec::new());
-        };
-        if !regular_call_is_fn_family(reg, self.llbc) || arg_operands.len() != 2 {
-            return Ok(Vec::new());
+        }
+        let tuple_local = operand_local(arg_operands.get(1));
+        // Trait `FnOnce`/`Fn`/`FnMut` is the LLBC calling convention.
+        // A DirectCall of the closure body (`FunctionReprBase.call` of
+        // that PBC) keeps the same Args tuple; rebuild MutRef items
+        // either way (`rtuple.py` `TupleRepr.items_r`). For non-Fn-family
+        // callees require a harvested Args tuple so ordinary 2-arg calls
+        // stay untouched; for Fn-family callees fall through so the
+        // `src_cell_mask` / fail-closed check below still governs.
+        let mut cached_tuple_operands: Option<Option<Vec<Operand>>> = None;
+        if let CallFunc::Regular(reg) = func
+            && !regular_call_is_fn_family(reg, self.llbc)
+        {
+            let harvested = tuple_local.and_then(|local| {
+                fn_family_args_tuple_operands(self.body, self.llbc)
+                    .get(local)
+                    .cloned()
+                    .flatten()
+            });
+            cached_tuple_operands = Some(harvested);
         }
         let OpKind::Call { args, .. } = op_kind else {
             return Ok(Vec::new());
@@ -2263,7 +2302,6 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: Fn-family Args operand has no tuple type"
             ))
         })?;
-        let tuple_local = operand_local(arg_operands.get(1));
         let src_cell_fields = self.operand_tuple_cell_fields(&arg_operands[1]);
         let src_suffix = if !src_cell_fields.is_empty() {
             tyref_tuple_suffix_with_cell_mask(tuple_ty, self.llbc, &src_cell_fields)
@@ -2274,11 +2312,13 @@ impl<'a> Lowering<'a> {
         if suffix == src_suffix {
             return Ok(Vec::new());
         }
-        let Some(tuple_operands) = tuple_local.and_then(|local| {
-            fn_family_args_tuple_operands(self.body, self.llbc)
-                .get(local)
-                .cloned()
-                .flatten()
+        let Some(tuple_operands) = cached_tuple_operands.unwrap_or_else(|| {
+            tuple_local.and_then(|local| {
+                fn_family_args_tuple_operands(self.body, self.llbc)
+                    .get(local)
+                    .cloned()
+                    .flatten()
+            })
         }) else {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: Fn-family Args tuple requires Tuple{suffix} but its construction operands are unavailable (source Tuple{src_suffix})"

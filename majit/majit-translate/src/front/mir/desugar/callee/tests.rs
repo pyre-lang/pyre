@@ -1,22 +1,26 @@
 use super::{
     FnPtrFamily, collect_fnptr_family_inputs, discover_fnptr_field_families, fn_ptr_family_for,
-    profilefunc_graphs_for_call, publish_fnptr_field_families_across, resolve_fnptr_field_families,
+    fnptr_struct_field_target, operand_place, profilefunc_graphs_for_call,
+    publish_fnptr_field_families_across, resolve_fnptr_field_families,
 };
 
 use majit_charon_reader::Llbc;
-use majit_charon_reader::ullbc::{Operand, RegularCall};
+use majit_charon_reader::ullbc::{
+    CallFunc, CallPayload, Operand, RegularCall, TermKind, Unstructured,
+};
 
 use serde_json::json;
 
 use crate::front::mir::tests::{
-    adt_node, assign_stmt, bb, call_term, const_artifact, deref_place, empty_generics,
+    adt_node, assign_stmt, bb, call_leafs, call_term, const_artifact, deref_place, empty_generics,
     fixture_llbc, fmt_arguments_adt, fmt_arguments_decl, fmt_format_decl,
-    format_as_bytes_window_llbc, hint_must_use_decl, item_meta_json, llbc_with_trait_impls,
-    llbc_with_types, llbc_with_types_impls, local_of, move_op, opaque_decl, option_adt_node,
-    option_enum, place_of, ptr_ty, ref_rvalue, ref_string, scalar_ty, span_json, string_adt,
-    string_as_bytes_decl, string_decl, subject_decl, type_decl_alias, type_decl_struct,
+    format_as_bytes_window_llbc, graph_ops, hint_must_use_decl, i64_ty, item_meta_json,
+    llbc_with_trait_impls, llbc_with_types, llbc_with_types_impls, local_of, move_op, opaque_decl,
+    option_adt_node, option_enum, place_of, ptr_ty, ref_rvalue, ref_string, scalar_ty, span_json,
+    string_adt, string_as_bytes_decl, string_decl, subject_decl, type_decl_alias, type_decl_struct,
     unit_fn_ptr, unit_ty, window_shared_slice, window_slice,
 };
+use crate::model::OpKind;
 
 /// Every row of the fn-pointer family decision, including the two the
 /// fixture corpus structurally cannot reach: it declares one fn-pointer
@@ -772,6 +776,693 @@ fn fnptr_field_family_unions_constructor_parameter_call_sites() {
     );
 }
 
+fn option_fn_table_type(
+    def_id: u64,
+    option_id: u64,
+    path: &[&str],
+    field: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "kind": {"Struct": [{
+            "name": field,
+            "ty": option_adt_node(option_id, fnptr_ty()),
+            "attr_info": null
+        }]}
+    })
+}
+
+fn option_fn_field_setter(
+    def_id: u64,
+    path: &[&str],
+    type_id: u64,
+    option_id: u64,
+) -> serde_json::Value {
+    let struct_ty = adt_ty(type_id);
+    let struct_ptr = serde_json::json!({"RawPtr": [struct_ty.clone(), "Mut"]});
+    let fn_ty = fnptr_ty();
+    let option_ty = option_adt_node(option_id, fn_ty.clone());
+    let field_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": struct_ptr.clone()},
+                "Deref"
+            ]}, "ty": struct_ty},
+            {"Field": [null, 0]}
+        ]},
+        "ty": option_ty.clone()
+    });
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [struct_ptr.clone(), fn_ty.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &struct_ptr),
+                local_ty(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [field_place, {
+                        "Aggregate": [{"Adt": [option_id, 1]}, [
+                            move_local(2, &fn_ty)
+                        ]]
+                    }]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn option_fn_none_init(
+    def_id: u64,
+    path: &[&str],
+    type_id: u64,
+    option_id: u64,
+) -> serde_json::Value {
+    let struct_ty = adt_ty(type_id);
+    let option_ty = option_adt_node(option_id, fnptr_ty());
+    let none = serde_json::json!({"Const": [{"Adt": [0]}, option_ty]});
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": struct_ty.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [local_ty(0, &struct_ty)]},
+            "body": [{
+                "statements": [assign_local(
+                    0,
+                    &struct_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [type_id, null]}, [none]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn call_option_fn_setter(
+    def_id: u64,
+    path: &[&str],
+    setter_id: u64,
+    stored_fun: u64,
+    type_id: u64,
+) -> serde_json::Value {
+    let struct_ty = adt_ty(type_id);
+    let struct_ptr = serde_json::json!({"RawPtr": [struct_ty.clone(), "Mut"]});
+    let fn_ty = fnptr_ty();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": unit_ty()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &fn_ty),
+                local_ty(2, &struct_ty),
+                local_ty(3, &struct_ptr)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        assign_local(
+                            1,
+                            &fn_ty,
+                            fn_def_to_fn_ptr(fn_def_const(stored_fun))
+                        ),
+                        assign_local(
+                            3,
+                            &struct_ptr,
+                            serde_json::json!({"RawPtr": {
+                                "place": typed_local(2, &struct_ty),
+                                "kind": "Mut"
+                            }})
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": setter_id},
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                move_local(3, &struct_ptr),
+                                move_local(1, &fn_ty)
+                            ]
+                        },
+                        "dest": typed_local(0, &unit_ty()),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    })
+}
+
+/// `Option<fn-ptr>` field: `Some(param)` stores union call sites;
+/// `None` is `can_be_None` and does not Unknown-poison the family.
+#[test]
+fn fnptr_field_family_option_fn_some_and_none_do_not_poison() {
+    let table = adt_ty(1);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Const"]});
+    let fn_ty = fnptr_ty();
+    let option_ty = option_adt_node(0, fn_ty.clone());
+    let option_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table},
+            {"Field": [null, 0]}
+        ]},
+        "ty": option_ty.clone()
+    });
+    let payload_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 2}, "ty": option_ty.clone()},
+            {"Field": [1, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let harvested = dynamic_call_fun(
+        30,
+        &["c", "mod", "harvested_caller"],
+        vec![
+            assign_local(
+                2,
+                &option_ty,
+                serde_json::json!({"Use": [{"Read": option_field}, "No"]}),
+            ),
+            assign_local(
+                3,
+                &fn_ty,
+                serde_json::json!({"Use": [{"Read": payload_place}, "No"]}),
+            ),
+        ],
+        copy_local(3, &fn_ty),
+        vec![
+            local_ty(0, &unit_ty()),
+            local_ty(1, &table_ptr),
+            local_ty(2, &option_ty),
+            local_ty(3, &fn_ty),
+        ],
+        1,
+        vec![table_ptr],
+    );
+    let llbc = fnptr_family_llbc(
+        vec![
+            option_enum(0),
+            option_fn_table_type(1, 0, &["c", "mod", "Table"], "slot"),
+        ],
+        vec![
+            unit_fun(1, &["c", "mod", "f"]),
+            unit_fun(2, &["c", "mod", "g"]),
+            option_fn_field_setter(21, &["c", "mod", "set_slot"], 1, 0),
+            call_option_fn_setter(22, &["c", "mod", "call_f"], 21, 1, 1),
+            call_option_fn_setter(23, &["c", "mod", "call_g"], 21, 2, 1),
+            option_fn_none_init(24, &["c", "mod", "none_init"], 1, 0),
+            harvested,
+        ],
+        vec![],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Table", "slot"),
+        ["c::mod::f", "c::mod::g"],
+        "Some(param) call sites union f and g; None does not poison: {rows:?}"
+    );
+    let cg = crate::memory::gctransform::framework::build(&llbc);
+    let harvested_callees = cg.callees.get(&30).expect("harvested caller");
+    assert!(
+        harvested_callees.contains(&1) && harvested_callees.contains(&2),
+        "Option unwrap + call follows both members: {harvested_callees:?}"
+    );
+}
+
+/// Copy of a FnPtr field into another struct (a closure env capture)
+/// aliases the source family; it does not Unknown-poison the dest.
+#[test]
+fn fnptr_field_family_alias_copy_does_not_poison() {
+    let table = adt_ty(0);
+    let env = adt_ty(1);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Const"]});
+    let env_ptr = serde_json::json!({"RawPtr": [env.clone(), "Mut"]});
+    let fn_ty = fnptr_ty();
+    let src_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let dest_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 2}, "ty": env_ptr.clone()},
+                "Deref"
+            ]}, "ty": env},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let copier = serde_json::json!({
+        "def_id": 22,
+        "item_meta": item_meta_json(&["c", "mod", "capture"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [table_ptr.clone(), env_ptr.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &table_ptr),
+                local_ty(2, &env_ptr)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [dest_field, {"Use": [{"Read": src_field}, "No"]}]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let env_type = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["c", "mod", "Env"], "", true),
+        "kind": {"Struct": [{
+            "name": "_0",
+            "is_positional": true,
+            "ty": fn_ty,
+            "attr_info": null
+        }]}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![table_type(0, &["c", "mod", "Table"], &["slot"]), env_type],
+        vec![
+            unit_fun(2, &["c", "mod", "f"]),
+            unit_fun(3, &["c", "mod", "g"]),
+            table_initializer(
+                20,
+                &["c", "mod", "TABLE"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(2))],
+            ),
+            table_runtime_constructor(
+                21,
+                &["c", "mod", "make"],
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(3))],
+            ),
+            copier,
+        ],
+        vec![table_static(10, &["c", "mod", "TABLE"], 0, 20)],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Table", "slot"),
+        ["c::mod::f", "c::mod::g"],
+        "source slot family: {rows:?}"
+    );
+    assert_eq!(
+        family_members(&rows, "mod::Env", "__pos_0"),
+        ["c::mod::f", "c::mod::g"],
+        "capture aliases the source slot: {rows:?}"
+    );
+}
+
+/// A Dynamic call through a tuple/closure Aggregate of a harvested slot
+/// names the source field (`FunctionReprBase.call` `s_pbc.descriptions`).
+#[test]
+fn fnptr_field_under_use_walks_capture_aggregate_to_source_slot() {
+    let table = adt_ty(0);
+    let env = adt_ty(1);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Const"]});
+    let fn_ty = fnptr_ty();
+    let src_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let env_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 3}, "ty": env.clone()},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let harvested = dynamic_call_fun(
+        30,
+        &["c", "mod", "captured_caller"],
+        vec![
+            assign_local(
+                2,
+                &fn_ty,
+                serde_json::json!({"Use": [{"Read": src_field}, "No"]}),
+            ),
+            assign_local(
+                3,
+                &env,
+                serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                    copy_local(2, &fn_ty)
+                ]]}),
+            ),
+            assign_local(
+                4,
+                &fn_ty,
+                serde_json::json!({"Use": [{"Read": env_field}, "No"]}),
+            ),
+        ],
+        copy_local(4, &fn_ty),
+        vec![
+            local_ty(0, &unit_ty()),
+            local_ty(1, &table_ptr),
+            local_ty(2, &fn_ty),
+            local_ty(3, &env),
+            local_ty(4, &fn_ty),
+        ],
+        1,
+        vec![table_ptr],
+    );
+    let env_type = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["c", "mod", "Env"], "", true),
+        "src": {"Closure": {
+            "kind": "FnOnce",
+            "closure_body_id": null,
+            "fn_mut_impl_id": null
+        }},
+        "kind": {"Struct": [{
+            "name": null,
+            "ty": fn_ty,
+            "attr_info": null
+        }]}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![table_type(0, &["c", "mod", "Table"], &["slot"]), env_type],
+        vec![
+            unit_fun(2, &["c", "mod", "f"]),
+            unit_fun(3, &["c", "mod", "g"]),
+            table_initializer(
+                20,
+                &["c", "mod", "TABLE"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(2))],
+            ),
+            table_runtime_constructor(
+                21,
+                &["c", "mod", "make"],
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(3))],
+            ),
+            harvested,
+        ],
+        vec![table_static(10, &["c", "mod", "TABLE"], 0, 20)],
+    );
+    let fd = llbc.fn_by_id(30).expect("captured caller");
+    let body = fd.unstructured_shared().expect("body");
+    let call = unique_dynamic_call(&llbc, &body).expect("dynamic call");
+    let CallFunc::Dynamic(op, _) = &call.func else {
+        panic!("expected Dynamic, got {:?}", call.func);
+    };
+    let target = fnptr_struct_field_target(&llbc, &body, operand_place(op).expect("place"));
+    assert_eq!(
+        target
+            .as_ref()
+            .map(|(path, field)| (path.as_str(), field.as_str())),
+        Some(("mod::Table", "slot")),
+        "capture Dynamic names the source slot, not the env field: {target:?}"
+    );
+}
+
+/// Closure env of a `Ref` of an `Option<fn>` payload aliases the source
+/// field (`FunctionDesc` of that PBC).
+#[test]
+fn fnptr_field_family_follows_ref_of_option_payload_into_closure_env() {
+    let table = adt_ty(1);
+    let env = adt_ty(2);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Const"]});
+    let fn_ty = fnptr_ty();
+    let fn_ref = serde_json::json!({"Ref": ["Erased", fn_ty.clone(), "Shared"]});
+    let option_ty = option_adt_node(0, fn_ty.clone());
+    let option_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table},
+            {"Field": [null, 0]}
+        ]},
+        "ty": option_ty.clone()
+    });
+    let payload_place = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 2}, "ty": option_ty.clone()},
+            {"Field": [1, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let capture = serde_json::json!({
+        "def_id": 30,
+        "item_meta": item_meta_json(&["c", "mod", "capture_ref"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [table_ptr.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &table_ptr),
+                local_ty(2, &option_ty),
+                local_ty(3, &fn_ty),
+                local_ty(4, &fn_ref),
+                local_ty(5, &env)
+            ]},
+            "body": [{
+                "statements": [
+                    assign_local(
+                        2,
+                        &option_ty,
+                        serde_json::json!({"Use": [{"Read": option_field}, "No"]}),
+                    ),
+                    assign_local(
+                        3,
+                        &fn_ty,
+                        serde_json::json!({"Use": [{"Read": payload_place}, "No"]}),
+                    ),
+                    assign_local(4, &fn_ref, ref_rvalue(typed_local(3, &fn_ty), "Shared")),
+                    assign_local(
+                        5,
+                        &env,
+                        serde_json::json!({"Aggregate": [{"Adt": [2, null]}, [
+                            move_local(4, &fn_ref)
+                        ]]}),
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            option_enum(0),
+            option_fn_table_type(1, 0, &["c", "mod", "Table"], "slot"),
+            closure_env_type(2, &["c", "mod", "Env"], 99, &fn_ref),
+        ],
+        vec![
+            unit_fun(3, &["c", "mod", "f"]),
+            unit_fun(4, &["c", "mod", "g"]),
+            option_fn_field_setter(21, &["c", "mod", "set_slot"], 1, 0),
+            call_option_fn_setter(22, &["c", "mod", "call_f"], 21, 3, 1),
+            call_option_fn_setter(23, &["c", "mod", "call_g"], 21, 4, 1),
+            option_fn_none_init(24, &["c", "mod", "none_init"], 1, 0),
+            capture,
+        ],
+        vec![],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Table", "slot"),
+        ["c::mod::f", "c::mod::g"],
+        "source Option slot family: {rows:?}"
+    );
+    assert_eq!(
+        family_members(&rows, "mod::Env", "__pos_0"),
+        ["c::mod::f", "c::mod::g"],
+        "Ref of Option payload aliases the source slot: {rows:?}"
+    );
+}
+
+/// Closure env of a builtin-Tuple payload aliases the source field
+/// (`FunctionReprBase.call` `s_pbc.descriptions`).
+#[test]
+fn fnptr_field_family_follows_tuple_payload_into_closure_env() {
+    let table = adt_ty(0);
+    let env = adt_ty(1);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Const"]});
+    let fn_ty = fnptr_ty();
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {
+            "regions": [],
+            "types": [fn_ty.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let src_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let tuple_payload = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Local": 3}, "ty": tuple_ty.clone()},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let capture = serde_json::json!({
+        "def_id": 30,
+        "item_meta": item_meta_json(&["c", "mod", "capture_tuple"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [table_ptr.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &table_ptr),
+                local_ty(2, &fn_ty),
+                local_ty(3, &tuple_ty),
+                local_ty(4, &fn_ty),
+                local_ty(5, &env)
+            ]},
+            "body": [{
+                "statements": [
+                    assign_local(
+                        2,
+                        &fn_ty,
+                        serde_json::json!({"Use": [{"Read": src_field}, "No"]}),
+                    ),
+                    assign_local(
+                        3,
+                        &tuple_ty,
+                        serde_json::json!({"Aggregate": [
+                            {"Adt": {"builtin": "Tuple", "generics": {
+                                "regions": [],
+                                "types": [fn_ty.clone()],
+                                "const_generics": [],
+                                "trait_refs": []
+                            }}},
+                            [move_local(2, &fn_ty)]
+                        ]}),
+                    ),
+                    assign_local(
+                        4,
+                        &fn_ty,
+                        serde_json::json!({"Use": [{"Read": tuple_payload}, "No"]}),
+                    ),
+                    assign_local(
+                        5,
+                        &env,
+                        serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                            move_local(4, &fn_ty)
+                        ]]}),
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            table_type(0, &["c", "mod", "Table"], &["slot"]),
+            closure_env_type(1, &["c", "mod", "Env"], 99, &fn_ty),
+        ],
+        vec![
+            unit_fun(2, &["c", "mod", "f"]),
+            unit_fun(3, &["c", "mod", "g"]),
+            table_initializer(
+                20,
+                &["c", "mod", "TABLE"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(2))],
+            ),
+            table_runtime_constructor(
+                21,
+                &["c", "mod", "make"],
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(3))],
+            ),
+            capture,
+        ],
+        vec![table_static(10, &["c", "mod", "TABLE"], 0, 20)],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Table", "slot"),
+        ["c::mod::f", "c::mod::g"],
+        "source slot family: {rows:?}"
+    );
+    assert_eq!(
+        family_members(&rows, "mod::Env", "__pos_0"),
+        ["c::mod::f", "c::mod::g"],
+        "tuple payload aliases the source slot: {rows:?}"
+    );
+}
+
 fn opaque_fun(
     def_id: u64,
     path: &[&str],
@@ -1429,6 +2120,17 @@ fn fnptr_field_family_unions_cyclic_local_phis_on_second_query() {
         ["c::mod::f", "c::mod::g"],
         "second query b must still include f: {rows:?}"
     );
+}
+
+fn unique_dynamic_call(llbc: &Llbc, body: &Unstructured) -> Option<CallPayload> {
+    for bb in body.body() {
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && matches!(call.func, CallFunc::Dynamic(_, _))
+        {
+            return Some(call.clone());
+        }
+    }
+    None
 }
 
 fn dynamic_call_fun(
@@ -3925,4 +4627,827 @@ fn builtin_array_index_range_and_lookalike_are_rejected() {
         None,
         "a non-core leaf index is not a builtin array impl"
     );
+}
+
+fn i64_fn_ptr() -> serde_json::Value {
+    serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [i64_ty()],
+                "output": i64_ty(),
+                "is_unsafe": false
+            }
+        }
+    })
+}
+
+fn unit_tuple_ty() -> serde_json::Value {
+    serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": empty_generics()
+    }})
+}
+
+fn fn_once_trait_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["core", "ops", "function", "FnOnce"], "", false),
+        "methods": []
+    })
+}
+
+fn fn_once_trait_kind() -> serde_json::Value {
+    serde_json::json!({"Trait": [
+        {
+            "kind": "Unknown",
+            "trait_decl_ref": {"skip_binder": {"id": 0}}
+        },
+        0
+    ]})
+}
+
+fn closure_env_type(
+    def_id: u64,
+    path: &[&str],
+    body_id: u64,
+    field_ty: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "src": {"Closure": {"info": {
+            "kind": "FnOnce",
+            "closure_body": {"id": body_id, "generics": empty_generics()},
+            "fn_mut_impl": null,
+            "fn_once_impl": null,
+            "fn_impl": null
+        }}},
+        "kind": {"Struct": [{
+            "name": null,
+            "ty": field_ty,
+            "attr_info": null
+        }]}
+    })
+}
+
+fn call_through_llbc(
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    with_fn_once: bool,
+) -> Llbc {
+    let trait_decls = if with_fn_once {
+        vec![fn_once_trait_decl()]
+    } else {
+        Vec::new()
+    };
+    let assoc = if with_fn_once {
+        serde_json::json!([{"types": [], "methods": ["call_once"], "consts": []}])
+    } else {
+        serde_json::json!([])
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "c",
+            "type_decls": pad_by_def_id(types),
+            "fun_decls": pad_by_def_id(funs),
+            "global_decls": [],
+            "trait_decls": pad_by_def_id(trait_decls),
+            "trait_impls": [],
+            "assoc_item_names": assoc
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("call-through fixture parses")
+}
+
+fn regular_fun_call_blocks(
+    dest: serde_json::Value,
+    _dest_ty: &serde_json::Value,
+    fun_id: u64,
+    args: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {
+                        "kind": {"Fun": fun_id},
+                        "generics": empty_generics()
+                    }},
+                    "args": args
+                },
+                "dest": dest,
+                "target": 2,
+                "on_unwind": 1
+            }}}
+        }),
+        serde_json::json!({
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "UnwindResume"}
+        }),
+        serde_json::json!({
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }),
+    ]
+}
+
+fn graph_call_leafs(graph: &crate::model::FunctionGraph) -> Vec<String> {
+    call_leafs(&graph_ops(graph))
+}
+
+fn graph_has_indirect(graph: &crate::model::FunctionGraph) -> bool {
+    graph_ops(graph)
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::IndirectCall { .. }))
+}
+
+fn graph_has_neg(graph: &crate::model::FunctionGraph) -> bool {
+    graph_ops(graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == "neg"))
+}
+
+fn graph_has_const_int(graph: &crate::model::FunctionGraph, n: i64) -> bool {
+    graph_ops(graph)
+        .iter()
+        .any(|op| matches!(op.kind, OpKind::ConstInt(v) if v == n))
+}
+
+/// Finding 1: a wrapper `side_effect(); f(x)` stays a call of the wrapper
+/// (`inline.py` `BaseInliner.copy_block`).
+#[test]
+fn wrapper_with_side_effect_stays_a_graph_call() {
+    let fn_ty = i64_fn_ptr();
+    let i64 = i64_ty();
+    let unit = unit_ty();
+    let side_effect = unit_fun(1, &["c", "mod", "side_effect"]);
+    let wrapper = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["c", "mod", "wrapper_keeps_side_effect"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), i64.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &fn_ty),
+                local_ty(2, &i64),
+                local_ty(3, &unit)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": empty_generics()
+                            }},
+                            "args": []
+                        },
+                        "dest": typed_local(3, &unit),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Dynamic": [copy_local(1, &fn_ty), {"regions": []}]},
+                            "args": [copy_local(2, &i64)]
+                        },
+                        "dest": typed_local(0, &i64),
+                        "target": 4,
+                        "on_unwind": 3
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(&["c", "mod", "caller_of_wrapper_keeps_side_effect"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), i64.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &fn_ty),
+                local_ty(2, &i64)
+            ]},
+            "body": regular_fun_call_blocks(
+                typed_local(0, &i64),
+                &i64,
+                2,
+                vec![copy_local(1, &fn_ty), copy_local(2, &i64)],
+            )
+        }}
+    });
+    let llbc = call_through_llbc(vec![], vec![side_effect, wrapper, caller], false);
+    let caller_graph =
+        crate::front::mir::lower_function(&llbc, "caller_of_wrapper_keeps_side_effect")
+            .expect("lower caller of wrapper");
+    let leafs = graph_call_leafs(&caller_graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "wrapper_keeps_side_effect"),
+        "caller must keep the wrapper call; leafs={leafs:?} ops={:?}",
+        graph_ops(&caller_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !graph_has_indirect(&caller_graph),
+        "the wrapper must not be rewritten to the inner Dynamic; ops={:?}",
+        graph_ops(&caller_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+    let wrapper_graph = crate::front::mir::lower_function(&llbc, "wrapper_keeps_side_effect")
+        .expect("lower wrapper");
+    let wrapper_leafs = graph_call_leafs(&wrapper_graph);
+    assert!(
+        wrapper_leafs.iter().any(|leaf| leaf == "side_effect"),
+        "wrapper body keeps side_effect; leafs={wrapper_leafs:?}"
+    );
+}
+
+/// Finding 3: a wrapper that forwards `f(-x)` keeps the negation
+/// (`inline.py` `BaseInliner.copy_operation`).
+#[test]
+fn wrapper_forwarding_negated_arg_keeps_neg() {
+    let fn_ty = i64_fn_ptr();
+    let i64 = i64_ty();
+    let wrapper = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["c", "mod", "wrapper_keeps_neg"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), i64.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &fn_ty),
+                local_ty(2, &i64),
+                local_ty(3, &i64)
+            ]},
+            "body": [
+                {
+                    "statements": [assign_local(
+                        3,
+                        &i64,
+                        serde_json::json!({"UnaryOp": ["Neg", copy_local(2, &i64)]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Dynamic": [copy_local(1, &fn_ty), {"regions": []}]},
+                            "args": [copy_local(3, &i64)]
+                        },
+                        "dest": typed_local(0, &i64),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["c", "mod", "caller_of_wrapper_keeps_neg"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), i64.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &fn_ty),
+                local_ty(2, &i64)
+            ]},
+            "body": regular_fun_call_blocks(
+                typed_local(0, &i64),
+                &i64,
+                1,
+                vec![copy_local(1, &fn_ty), copy_local(2, &i64)],
+            )
+        }}
+    });
+    let llbc = call_through_llbc(vec![], vec![wrapper, caller], false);
+    let caller_graph = crate::front::mir::lower_function(&llbc, "caller_of_wrapper_keeps_neg")
+        .expect("lower caller of neg wrapper");
+    let leafs = graph_call_leafs(&caller_graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "wrapper_keeps_neg"),
+        "caller must keep the wrapper call; leafs={leafs:?}"
+    );
+    assert!(
+        !graph_has_indirect(&caller_graph),
+        "f(-x) must not become an IndirectCall of f(x) on the caller"
+    );
+    let wrapper_graph =
+        crate::front::mir::lower_function(&llbc, "wrapper_keeps_neg").expect("lower neg wrapper");
+    assert!(
+        graph_has_neg(&wrapper_graph),
+        "wrapper body keeps Neg; ops={:?}",
+        graph_ops(&wrapper_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Finding 2: FnOnce of `|| { f(); 7 }` is a direct call of the closure
+/// body, which keeps the 7 (`inline.py` `BaseInliner.copy_link`).
+#[test]
+fn closure_call_once_keeps_const_result() {
+    let fn_ty = unit_fn_ptr();
+    let i64 = i64_ty();
+    let unit = unit_ty();
+    let env = adt_ty(0);
+    let args_ty = unit_tuple_ty();
+    let env_type = closure_env_type(0, &["c", "mod", "Env"], 1, &fn_ty);
+    let body = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["c", "mod", "closure_body_keeps_const"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [env.clone(), args_ty.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &env),
+                local_ty(2, &args_ty),
+                local_ty(3, &fn_ty),
+                local_ty(4, &unit)
+            ]},
+            "body": [
+                {
+                    "statements": [assign_local(
+                        3,
+                        &fn_ty,
+                        serde_json::json!({"Use": [{
+                            "Read": {
+                                "kind": {"Projection": [
+                                    {"kind": {"Local": 1}, "ty": env.clone()},
+                                    {"Field": [null, 0]}
+                                ]},
+                                "ty": fn_ty.clone()
+                            }
+                        }, "No"]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Dynamic": [copy_local(3, &fn_ty), {"regions": []}]},
+                            "args": []
+                        },
+                        "dest": typed_local(4, &unit),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [assign_local(
+                        0,
+                        &i64,
+                        serde_json::json!({"Use": [{
+                            "Const": [{"Integer": {"Signed": ["I64", "7"]}}, i64.clone()]
+                        }, "No"]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["c", "mod", "caller_of_closure_keeps_const"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [env.clone()],
+            "output": i64.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &i64),
+                local_ty(1, &env),
+                local_ty(2, &args_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [assign_local(
+                        2,
+                        &args_ty,
+                        serde_json::json!({"Aggregate": [
+                            {"Adt": {"builtin": "Tuple", "generics": empty_generics()}},
+                            []
+                        ]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": fn_once_trait_kind(),
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                copy_local(1, &env),
+                                move_local(2, &args_ty)
+                            ]
+                        },
+                        "dest": typed_local(0, &i64),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = call_through_llbc(vec![env_type], vec![body, caller], true);
+    let caller_graph = crate::front::mir::lower_function(&llbc, "caller_of_closure_keeps_const")
+        .expect("lower FnOnce of closure");
+    let leafs = graph_call_leafs(&caller_graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "closure_body_keeps_const"),
+        "FnOnce of the closure must become a direct call of the body; leafs={leafs:?} ops={:?}",
+        graph_ops(&caller_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !graph_has_indirect(&caller_graph),
+        "the closure result must not become the inner f() Dynamic"
+    );
+    let body_graph = crate::front::mir::lower_function(&llbc, "closure_body_keeps_const")
+        .expect("lower closure body");
+    assert!(
+        graph_has_const_int(&body_graph, 7),
+        "closure body keeps ConstInt 7; ops={:?}",
+        graph_ops(&body_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Finding 4: a captured fn pointer is called through the captured value
+/// (`rpbc.py` `FunctionReprBase.call` `vfn = hop.inputarg(self, arg=0)`).
+#[test]
+fn captured_fnptr_call_uses_captured_value_not_overwritten_field() {
+    let table = adt_ty(0);
+    let env = adt_ty(1);
+    let table_ptr = serde_json::json!({"RawPtr": [table.clone(), "Mut"]});
+    let fn_ty = unit_fn_ptr();
+    let unit = unit_ty();
+    let args_ty = unit_tuple_ty();
+    let src_field = serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": 1}, "ty": table_ptr.clone()},
+                "Deref"
+            ]}, "ty": table.clone()},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fn_ty.clone()
+    });
+    let table_type = table_type(0, &["c", "mod", "Table"], &["slot"]);
+    let env_type = closure_env_type(1, &["c", "mod", "Env"], 2, &fn_ty);
+    let f = unit_fun(3, &["c", "mod", "f"]);
+    let g = unit_fun(4, &["c", "mod", "g"]);
+    let body = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta_json(&["c", "mod", "captured_closure_body"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [env.clone(), args_ty.clone()],
+            "output": unit.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit),
+                local_ty(1, &env),
+                local_ty(2, &args_ty),
+                local_ty(3, &fn_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [assign_local(
+                        3,
+                        &fn_ty,
+                        serde_json::json!({"Use": [{
+                            "Read": {
+                                "kind": {"Projection": [
+                                    {"kind": {"Local": 1}, "ty": env.clone()},
+                                    {"Field": [null, 0]}
+                                ]},
+                                "ty": fn_ty.clone()
+                            }
+                        }, "No"]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Dynamic": [copy_local(3, &fn_ty), {"regions": []}]},
+                            "args": []
+                        },
+                        "dest": typed_local(0, &unit),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let caller = serde_json::json!({
+        "def_id": 5,
+        "item_meta": item_meta_json(&["c", "mod", "captured_then_overwritten"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [table_ptr.clone()],
+            "output": unit.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                local_ty(0, &unit),
+                local_ty(1, &table_ptr),
+                local_ty(2, &fn_ty),
+                local_ty(3, &env),
+                local_ty(4, &args_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [{"Read": src_field.clone()}, "No"]})
+                        ),
+                        assign_local(
+                            3,
+                            &env,
+                            serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                                copy_local(2, &fn_ty)
+                            ]]})
+                        ),
+                        {
+                            "span": span_json(),
+                            "kind": {"Assign": [src_field, fn_def_to_fn_ptr(fn_def_const(4))]}
+                        },
+                        assign_local(
+                            4,
+                            &args_ty,
+                            serde_json::json!({"Aggregate": [
+                                {"Adt": {"builtin": "Tuple", "generics": empty_generics()}},
+                                []
+                            ]})
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": fn_once_trait_kind(),
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                move_local(3, &env),
+                                move_local(4, &args_ty)
+                            ]
+                        },
+                        "dest": typed_local(0, &unit),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = call_through_llbc(vec![table_type, env_type], vec![body, f, g, caller], true);
+    let caller_graph = crate::front::mir::lower_function(&llbc, "captured_then_overwritten")
+        .expect("lower capture-then-overwrite caller");
+    let leafs = graph_call_leafs(&caller_graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "captured_closure_body"),
+        "FnOnce of the captured env must call the closure body; leafs={leafs:?} ops={:?}",
+        graph_ops(&caller_graph)
+            .iter()
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !graph_has_indirect(&caller_graph),
+        "the callable must not be a reload of the overwritten source field"
+    );
+}
+
+/// Finding 5: `pick(f, g) -> Some(g)` must not put `f` in the destination
+/// field family (`description.py` `FunctionDesc.pycall`).
+#[test]
+fn pick_option_fn_does_not_take_first_argument_as_payload() {
+    let option_ty = option_adt_node(0, fnptr_ty());
+    let fn_ty = fnptr_ty();
+    let table = adt_ty(1);
+    let pick = serde_json::json!({
+        "def_id": 4,
+        "item_meta": item_meta_json(&["c", "mod", "pick"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), fn_ty.clone()],
+            "output": option_ty.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &option_ty),
+                local_ty(1, &fn_ty),
+                local_ty(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [assign_local(
+                    0,
+                    &option_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [0, 1]}, [
+                        copy_local(2, &fn_ty)
+                    ]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let store = serde_json::json!({
+        "def_id": 5,
+        "item_meta": item_meta_json(&["c", "mod", "store_pick"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": table.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                local_ty(0, &table),
+                local_ty(1, &fn_ty),
+                local_ty(2, &fn_ty),
+                local_ty(3, &option_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        assign_local(1, &fn_ty, fn_def_to_fn_ptr(fn_def_const(2))),
+                        assign_local(2, &fn_ty, fn_def_to_fn_ptr(fn_def_const(3)))
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 4},
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                copy_local(1, &fn_ty),
+                                copy_local(2, &fn_ty)
+                            ]
+                        },
+                        "dest": typed_local(3, &option_ty),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [assign_local(
+                        0,
+                        &table,
+                        serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                            copy_local(3, &option_ty)
+                        ]]})
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            option_enum(0),
+            option_fn_table_type(1, 0, &["c", "mod", "Table"], "slot"),
+        ],
+        vec![
+            unit_fun(2, &["c", "mod", "f"]),
+            unit_fun(3, &["c", "mod", "g"]),
+            pick,
+            store,
+        ],
+        vec![],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    let members = family_members(&rows, "mod::Table", "slot");
+    assert!(
+        !members.contains(&"c::mod::f"),
+        "pick(f, g) -> Some(g) must not put f in the family: {rows:?}"
+    );
+    assert_eq!(members, ["c::mod::g"], "pick's return is Some(g): {rows:?}");
 }

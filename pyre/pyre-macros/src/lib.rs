@@ -283,15 +283,11 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 #body
             }
         };
-        let n_pos_u16 = n_pos as u16;
+        let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n_pos);
         let stamp_code = quote! {
             #[allow(non_snake_case)]
             unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                ::pyre_interpreter::gateway::builtin_code_set_fastfunc(
-                    code,
-                    #n_pos_u16,
-                    #fastfunc_name as *const (),
-                );
+                ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
             }
         };
         (
@@ -4152,7 +4148,6 @@ fn expand_pyre_methods(
             let fast_params = ws.iter().map(|w| {
                 quote! { #w: ::pyre_object::PyObjectRef }
             });
-            let n_pos_u16 = method_n as u16;
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
                 fn #fastfunc_name(
@@ -4168,14 +4163,11 @@ fn expand_pyre_methods(
                     #body
                 }
             });
+            let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", method_n);
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
                 unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
-                    ::pyre_interpreter::gateway::builtin_code_set_fastfunc(
-                        code,
-                        #n_pos_u16,
-                        #fastfunc_name as *const (),
-                    );
+                    ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
                 }
             });
             let pub_vis: syn::Visibility = parse_quote! { pub };

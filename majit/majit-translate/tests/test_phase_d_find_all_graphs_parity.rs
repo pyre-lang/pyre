@@ -46,6 +46,7 @@ fn build_caller_graph(name: &str, callee_path: &CallPath) -> FunctionGraph {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: majit_translate::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: Vec::new(),
                 result_ty: ValueType::Int,

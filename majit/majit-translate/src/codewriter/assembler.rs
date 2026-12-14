@@ -8508,7 +8508,16 @@ fn op_kind_to_opname(kind: &crate::model::OpKind) -> String {
              must lower this load-through to getinteriorfield \
              (InteriorPtrRepr.rtype_getattr)"
         ),
-        OpKind::Call { result_ty, .. } => {
+        OpKind::Call {
+            target, result_ty, ..
+        } => {
+            if target.is_closure_body() {
+                panic!(
+                    "leftover DirectCall of closure-body FunDecl {target}; \
+                     residual getfunctionptr cannot bind it, and direct_call_* \
+                     is not a blackhole op (`call.py guess_call_kind` / `is_candidate`)"
+                );
+            }
             format!("direct_call_{}", value_type_to_kind(result_ty))
         }
         OpKind::GuardTrue { .. } => "guard_true".into(),
@@ -8679,9 +8688,18 @@ fn op_kind_to_opname(kind: &crate::model::OpKind) -> String {
         // out of graphs that drop to the legacy walker.  The opname exists
         // only for exhaustiveness / diagnostics.
         OpKind::GetSlice { .. } => "getslice".into(),
-        // `extend_with_charp` is rtyped to a `direct_call` of the minted
-        // helper; it must not reach the assembler as a jitcode op.
-        OpKind::ExtendWithCharp { .. } => "extend_with_charp".into(),
+        // High-level `extend_with_charp(lst, cp, count)` does not exist as
+        // a jitcode op. `rtype_extend_with_charp` (`rlist.py`) replaces it
+        // with a `direct_call` of `ll_extend_with_charp`, and the rich
+        // spine mints that helper (`codewriter::extend_charp`) the same
+        // way `rewrite_fixed_newlist` expands `NewList`. Reaching this
+        // arm would emit `extend_with_charp/rii`, which has no blackhole
+        // handler.
+        OpKind::ExtendWithCharp { .. } => panic!(
+            "OpKind::ExtendWithCharp reached the JitCode assembler; jtransform \
+             must redirect it to ll_extend_with_charp \
+             (codewriter::extend_charp / rtype_extend_with_charp)"
+        ),
         // The opname-dispatch spine lowers the rtyper helper graphs to
         // register-shaped blackhole insns, carrying the resolved opname
         // (`strlen`/`strgetitem`/`strsetitem`/`newstr`/…) verbatim.  The

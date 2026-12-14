@@ -1111,6 +1111,67 @@ fn list_extend_drain_match_fuses_to_kind_test() {
     );
 }
 
+/// `core::result::Result` / `result::Result`, including `::Ok` / `::Err`.
+/// An `Option<Result<…>>` owner is not this spelling.
+fn owner_is_result_shell(owner: &str) -> bool {
+    let owner = owner
+        .strip_suffix("::Ok")
+        .or_else(|| owner.strip_suffix("::Err"))
+        .unwrap_or(owner);
+    let base = owner.split('<').next().unwrap_or(owner);
+    matches!(
+        base,
+        "core::result::Result" | "std::result::Result" | "result::Result"
+    )
+}
+
+fn leftover_result_shell_ops(graph: &majit_translate::model::FunctionGraph) -> Vec<String> {
+    let mut leftover = Vec::new();
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        for (oi, op) in block.operations.iter().enumerate() {
+            match &op.kind {
+                OpKind::FieldRead { field, .. }
+                    if field.name == "__discriminant"
+                        && field
+                            .owner_root
+                            .as_deref()
+                            .is_some_and(owner_is_result_shell) =>
+                {
+                    leftover.push(format!(
+                        "b{bi}.{oi} FieldRead disc {} gc={:?}",
+                        field.owner_root.as_deref().unwrap_or(""),
+                        field.owner_declared_gc
+                    ));
+                }
+                OpKind::New { owner, .. } if owner_is_result_shell(owner) => {
+                    leftover.push(format!("b{bi}.{oi} New {owner}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    leftover
+}
+
+/// `list_extend_portal`'s `if let Some(result) = jit_merge_point(...)`
+/// must not leave a Result `__discriminant` FieldRead. That getfield
+/// is of a host niche tag (`read_int_at_mem(0x1)`). The marker is
+/// Void (`ExtEnterLeaveMarker.jit_merge_point`); Ok/Err of a Result
+/// the graph built are raise links (`result_exc`).
+#[test]
+fn list_extend_portal_has_no_leftover_result_exc_shell() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::type_methods::list_extend_portal",
+    )
+    .expect("lower list_extend_portal");
+    let leftover = leftover_result_shell_ops(&graph);
+    assert!(
+        leftover.is_empty(),
+        "list_extend_portal leftover Result shell ops: {leftover:?}"
+    );
+}
+
 fn call_target_leaf(target: &CallTarget) -> String {
     match target {
         CallTarget::FunctionPath { segments, .. } => segments.last().cloned().unwrap_or_default(),

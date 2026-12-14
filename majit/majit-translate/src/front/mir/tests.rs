@@ -55953,6 +55953,7 @@ fn decompose_valuefmt_lowers_string_accumulator_push_and_take() {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             })
         })
         .cloned()
@@ -62607,6 +62608,7 @@ pub(in crate::front::mir) fn push_fn_const(
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Int,
@@ -95510,12 +95512,7 @@ fn fmt_collapse_admits_a_str_ref_interpolant() {
     let bf = graph.create_block();
     let bret = graph.create_block();
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        specialization: crate::parse::GraphSpecialization::Regular,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().copied());
 
     let x = Variable::new();
     let y = Variable::new();

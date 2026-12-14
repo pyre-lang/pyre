@@ -6154,6 +6154,7 @@ pub(crate) struct SemanticFunctionHeader {
     call_segments: Vec<String>,
     harvest_segments: Vec<String>,
     module: Option<String>,
+    is_closure_body: bool,
 }
 
 impl SemanticFunctionHeader {
@@ -6444,6 +6445,7 @@ impl SemanticFunctionHeader {
             call_segments,
             harvest_segments,
             module: fundecl_module(fd),
+            is_closure_body: fun_decl_is_closure_body(llbc, fd),
         }
     }
 
@@ -6504,6 +6506,7 @@ impl SemanticFunctionHeader {
             return_interior_type: self.return_interior_type.clone(),
             return_container_root: self.return_container_root.clone(),
             return_can_be_none: self.return_can_be_none,
+            is_closure_body: self.is_closure_body,
         }
     }
 
@@ -6602,6 +6605,7 @@ pub(crate) struct GraphStamp {
     return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     return_container_root: Option<String>,
     return_can_be_none: bool,
+    is_closure_body: bool,
 }
 
 impl GraphStamp {
@@ -6630,6 +6634,7 @@ impl GraphStamp {
                 .and_then(|var| var.concretetype()),
             return_container_root: graph.return_container_root.clone(),
             return_can_be_none: graph.return_can_be_none,
+            is_closure_body: graph.func.is_closure_body,
         }
     }
 
@@ -6670,6 +6675,7 @@ impl GraphStamp {
         }
         graph.return_container_root = self.return_container_root.clone();
         graph.return_can_be_none = self.return_can_be_none;
+        graph.func.is_closure_body = self.is_closure_body;
         graph
     }
 }
@@ -14160,6 +14166,7 @@ pub(crate) fn emit_rust_vec_drop_if_allocated(
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![header.clone()]),
             result_ty: ValueType::Void,

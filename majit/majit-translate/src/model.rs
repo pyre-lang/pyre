@@ -326,6 +326,13 @@ pub enum CallTarget {
         /// target is reconstructed (`description.py FunctionDesc.cachedgraph`).
         #[serde(default)]
         specialization: crate::parse::GraphSpecialization,
+        /// DirectCall of a compiler-generated closure body
+        /// (`TypeDeclSrc::Closure` `closure_body_id`). Residual graphs
+        /// need `getfunctionptr`; a closure body has no nameable Rust
+        /// path, so the call stays `regular` (`call.py guess_call_kind`
+        /// / `is_candidate`).
+        #[serde(default)]
+        is_closure_body: bool,
     },
     /// Rust frontend adaptation for constructors that RPython's rtyper erases
     /// before jtransform. This variant must only be produced after frontend
@@ -447,12 +454,14 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
             resolved_path,
             fun_decl_id,
             specialization,
+            is_closure_body,
             ..
         } => Some(CallTarget::FunctionPath {
             segments,
             resolved_path: resolved_path.clone(),
             fun_decl_id: *fun_decl_id,
             specialization: *specialization,
+            is_closure_body: *is_closure_body,
         }),
         _ => None,
     }
@@ -554,6 +563,28 @@ impl CallTarget {
         self
     }
 
+    /// DirectCall of a compiler-generated closure body FunDecl.
+    pub fn is_closure_body(&self) -> bool {
+        matches!(
+            self,
+            CallTarget::FunctionPath {
+                is_closure_body: true,
+                ..
+            }
+        )
+    }
+
+    /// Stamp that this FunctionPath names a closure-body FunDecl.
+    pub fn with_closure_body(mut self) -> Self {
+        if let CallTarget::FunctionPath {
+            is_closure_body, ..
+        } = &mut self
+        {
+            *is_closure_body = true;
+        }
+        self
+    }
+
     pub fn function_path<I, S>(segments: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -564,6 +595,7 @@ impl CallTarget {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -574,6 +606,7 @@ impl CallTarget {
             resolved_path: None,
             fun_decl_id: None,
             specialization: path.specialization,
+            is_closure_body: false,
         }
     }
 
@@ -2364,8 +2397,11 @@ pub enum OpKind {
     /// `rlist.py` `ll_extend_with_str_slice_startonly` as one high-level
     /// operation: `extend_with_charp(lst, cp, count)`. The rtyper mints
     /// a low-level helper (`_ll_list_resize_ge` then `ll_setitem_fast`
-    /// of each CCHARP byte). Annotator: SomeList + SomePtr(CCHARP) +
-    /// SomeInteger, `listdef.resize()`, no result cell.
+    /// of each CCHARP byte). A graph on the rich-`OpKind` spine never
+    /// meets the rtyper, so jtransform redirects this op to the minted
+    /// `ll_extend_with_charp` (`codewriter::extend_charp`). Annotator:
+    /// SomeList + SomePtr(CCHARP) + SomeInteger, `listdef.resize()`,
+    /// no result cell.
     ExtendWithCharp {
         lst: crate::flowspace::model::Variable,
         cp: crate::flowspace::model::Variable,
@@ -10197,6 +10233,11 @@ pub struct FuncEffects {
     /// `func._jit_unroll_safe_`. The missing attribute is false, so a
     /// backedge still makes `contains_loop` true.
     pub unroll_safe: bool,
+    /// Compiler-generated closure body (`TypeDeclSrc::Closure`
+    /// `closure_body_id`). Residual `getfunctionptr` cannot bind this
+    /// graph; `guess_call_kind` keeps the call `regular` when it is a
+    /// candidate (`call.py is_candidate`).
+    pub is_closure_body: bool,
     /// `func.__module__`, the defining module's path as Rust's
     /// `module_path!()` spells it (`pyre_module::module::unicodedata`).
     /// `JitPolicy.look_inside_function` subclasses read it
@@ -10226,6 +10267,7 @@ impl Default for FuncEffects {
             dont_inline: false,
             jit_look_inside: None,
             unroll_safe: false,
+            is_closure_body: false,
             module: None,
         }
     }
@@ -10333,6 +10375,7 @@ impl FuncEffects {
             self.jit_look_inside = other.jit_look_inside;
         }
         self.unroll_safe |= other.unroll_safe;
+        self.is_closure_body |= other.is_closure_body;
         if other.module.is_some() {
             self.module = other.module.clone();
         }
@@ -13319,6 +13362,7 @@ mod tests {
             dont_inline: true,
             jit_look_inside: Some(false),
             unroll_safe: true,
+            is_closure_body: true,
             module: Some("m".to_string()),
             ..FuncEffects::default()
         };
@@ -15215,6 +15259,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![destination.clone(), carried[0].clone()]),
                 result_ty: ValueType::Void,
@@ -15317,6 +15362,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![destination.clone(), aggregate]),
                 result_ty: ValueType::Void,
@@ -15412,6 +15458,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![destination, joined[0].clone()]),
                 result_ty: ValueType::Void,
@@ -15456,6 +15503,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                     result_ty: ValueType::Void,
@@ -15560,6 +15608,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                     result_ty: ValueType::Void,
@@ -15686,6 +15735,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![write_args[0].clone(), write_args[1].clone()]),
                 result_ty: ValueType::Void,
@@ -15762,6 +15812,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![write_args[0].clone(), write_args[1].clone()]),
                 result_ty: ValueType::Void,
@@ -15815,6 +15866,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![destination.clone(), source.clone()]),
                         result_ty: ValueType::Void,
@@ -15967,6 +16019,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), aggregate]),
                     result_ty: ValueType::Void,
@@ -16278,6 +16331,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination, source]),
                     result_ty: ValueType::Void,
@@ -16357,6 +16411,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![destination.clone(), aggregate]),
                     result_ty: ValueType::Void,
@@ -16893,6 +16948,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![instantiate_arg]),
                     result_ty: ValueType::Ref(Some("object".into())),
@@ -17015,6 +17071,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -17171,6 +17228,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -17366,6 +17424,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -17381,6 +17440,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![uninit.clone(), agg.clone()]),
                 result_ty: ValueType::Void,
@@ -17396,6 +17456,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![uninit.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -17680,6 +17741,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -17796,6 +17858,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ComplexObject".into())),
@@ -17871,6 +17934,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("SomeOtherStruct".into())),
@@ -17924,6 +17988,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -18153,6 +18218,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -18321,6 +18387,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -18457,6 +18524,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![gc_args[1].clone(), gc_args[0].clone()]),
                 result_ty: ValueType::Void,
@@ -18606,6 +18674,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -18934,6 +19003,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -19053,6 +19123,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![base.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -19182,6 +19253,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![carried.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -19253,6 +19325,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -19509,6 +19582,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![instantiate_arg]),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -19552,6 +19626,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -19656,6 +19731,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -19804,6 +19880,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -20018,6 +20095,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![w_class_cast]),
                     result_ty: ValueType::Ref(Some("object".into())),
@@ -20082,6 +20160,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -20232,6 +20311,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -20396,6 +20476,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("L0".into())),
@@ -20548,6 +20629,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -20685,6 +20767,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -20789,6 +20872,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -20896,6 +20980,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -21017,6 +21102,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -21118,6 +21204,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -21227,6 +21314,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -21354,6 +21442,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("Derived".into())),
@@ -21488,6 +21577,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_SetObject".into())),
@@ -21677,6 +21767,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -21795,6 +21886,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -21881,6 +21973,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -22021,6 +22114,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -22107,6 +22201,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -22263,6 +22358,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
@@ -22336,6 +22432,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -22436,6 +22533,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![alloc_args[0].clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -22593,6 +22691,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![]),
                         result_ty: ValueType::Ref(Some("Payload".into())),
@@ -22680,6 +22779,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![agg.clone()]),
                         result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -22940,6 +23040,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -23194,6 +23295,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -23425,6 +23527,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -23549,6 +23652,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -23630,6 +23734,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
@@ -23649,6 +23754,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -23792,6 +23898,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -23807,6 +23914,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
@@ -23892,6 +24000,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -24037,6 +24146,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Ref(Some("IntArray".into())),
@@ -24157,6 +24267,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -24400,6 +24511,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -24599,6 +24711,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_DictObject".into())),
@@ -24704,6 +24817,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
@@ -24804,6 +24918,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(None),
@@ -24921,6 +25036,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: ValueType::Ref(Some("object".into())),
@@ -25230,6 +25346,7 @@ mod tests {
                                         resolved_path: None,
                                         fun_decl_id: None,
                                         specialization: crate::parse::GraphSpecialization::Regular,
+                                        is_closure_body: false,
                                     },
                                     args: crate::model::call_args(vec![base]),
                                     result_ty: ValueType::Ref(Some("object".into())),
@@ -25276,6 +25393,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![agg]),
                         result_ty: ValueType::Ref(Some("W_IntObject".into())),
@@ -25461,6 +25579,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
@@ -25572,6 +25691,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
@@ -25659,6 +25779,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
@@ -25744,6 +25865,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_IntObject".into())),
@@ -25900,6 +26022,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26043,6 +26166,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![a.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26188,6 +26312,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26289,6 +26414,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26415,6 +26541,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
@@ -26500,6 +26627,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -26593,6 +26721,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![header.clone()]),
                 result_ty: ValueType::Void,
@@ -26648,6 +26777,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26752,6 +26882,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_FloatObject".into())),
@@ -26848,6 +26979,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![nested.clone()]),
                 result_ty: ValueType::Void,
@@ -26933,6 +27065,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![agg.clone()]),
                     result_ty: ValueType::Ref(Some("W_ListObject".into())),
@@ -27212,6 +27345,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![arg.clone()]),
             result_ty: ValueType::Ref(Some("object".into())),
@@ -27382,6 +27516,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![]),
             result_ty: ValueType::Ref(Some("Box".into())),
@@ -29004,6 +29139,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -29021,6 +29157,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![iter_phi.clone()]),
                 result_ty: ValueType::Int,
@@ -29301,6 +29438,7 @@ mod tests {
             resolved_path: Some(path),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let json = serde_json::to_string(&t).expect("encode");
         assert!(

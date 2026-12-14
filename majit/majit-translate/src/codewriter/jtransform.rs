@@ -6478,6 +6478,17 @@ impl<'a> Transformer<'a> {
             OpKind::NewList { args } => {
                 rewrite_fixed_newlist(graph, op, args, self.callcontrol.as_deref())
             }
+            // `extend_with_charp(lst, cp, count)` — the front's deferred
+            // CHAR-list window extend. `rtype_extend_with_charp` (`rlist.py`)
+            // turns the lifted graph's op into a direct call of
+            // `ll_extend_with_charp`; a graph on this spine never met the
+            // rtyper, so mint that helper here and redirect (`codewriter::extend_charp`).
+            OpKind::ExtendWithCharp { lst, cp, count } => {
+                let lst = lst.clone();
+                let cp = cp.clone();
+                let count = count.clone();
+                self.rewrite_extend_with_charp(op, lst, cp, count, graph_name, graph)
+            }
             // `rewrite_op_malloc`: flavor `'raw'` residualizes
             // `raw_malloc_fixedsize` (`_rewrite_raw_malloc`); a raw Ptr is
             // Int and never becomes `new(descr)`. A GC STRUCT whose
@@ -8702,6 +8713,77 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// Redirect leftover `OpKind::ExtendWithCharp` to the minted
+    /// `ll_extend_with_charp` helper (`codewriter::extend_charp`).
+    /// `raw_load` of the Vec header needs an int-kind base, so a Ref
+    /// `lst` is `cast_ptr_to_int` here before the helper args.
+    fn rewrite_extend_with_charp(
+        &mut self,
+        op: &SpaceOperation,
+        lst: crate::flowspace::model::Variable,
+        cp: crate::flowspace::model::Variable,
+        count: crate::flowspace::model::Variable,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        if self.callcontrol.is_none() {
+            return RewriteResult::Keep;
+        }
+        let mut prefix = Vec::new();
+        let lst = self.ensure_int_header_arg(graph, lst, &mut prefix);
+        let cp = self.ensure_int_header_arg(graph, cp, &mut prefix);
+        let count = self.ensure_int_header_arg(graph, count, &mut prefix);
+        let path = {
+            let cc = self
+                .callcontrol
+                .as_deref_mut()
+                .expect("callcontrol checked above");
+            crate::codewriter::extend_charp::extend_with_charp_path(cc)
+        };
+        let helper_call = SpaceOperation {
+            result: op.result.clone(),
+            kind: OpKind::Call {
+                target: CallTarget::from_call_path(&path),
+                args: crate::model::call_args(vec![lst, cp, count]),
+                result_ty: ValueType::Void,
+            },
+        };
+        let rewritten = self.rewrite_operation(&helper_call, graph_name, graph);
+        match rewritten {
+            RewriteResult::Replace(ops) => {
+                prefix.extend(ops);
+                RewriteResult::Replace(prefix)
+            }
+            RewriteResult::Keep => {
+                prefix.push(helper_call);
+                RewriteResult::Replace(prefix)
+            }
+            other => other,
+        }
+    }
+
+    fn ensure_int_header_arg(
+        &self,
+        graph: &mut FunctionGraph,
+        value: crate::flowspace::model::Variable,
+        prefix: &mut Vec<SpaceOperation>,
+    ) -> crate::flowspace::model::Variable {
+        if self.get_value_kind_var(&value) == 'i' {
+            return value;
+        }
+        let as_int =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        prefix.push(SpaceOperation {
+            result: Some(as_int.clone()),
+            kind: OpKind::UnaryOp {
+                op: "cast_ptr_to_int".into(),
+                operand: value,
+                result_ty: ValueType::Int,
+            },
+        });
+        as_int
+    }
+
     /// `jtransform.py rewrite_op_threadlocalref_get`.
     ///
     /// Residual-call `support.py _ll_1_threadlocalref_get` with
@@ -10048,6 +10130,7 @@ impl<'a> Transformer<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![lhs, rhs, zero, v_end]),
                 result_ty: ValueType::Int,
@@ -13508,6 +13591,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
@@ -13538,6 +13622,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
@@ -13566,6 +13651,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
@@ -13594,6 +13680,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
@@ -13620,6 +13707,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args.iter().cloned()),
                     result_ty: result_ty.clone(),
@@ -14311,6 +14399,7 @@ impl<'a> Transformer<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![args[1].clone(), args[0].clone()]),
                     result_ty: ValueType::Ref(None),
@@ -14529,6 +14618,12 @@ impl<'a> Transformer<'a> {
                 info,
             );
             self.handle_residual_call(graph, op, target, descriptor, args, result_ty, graph_name)
+        } else if target.is_closure_body() {
+            panic!(
+                "closure-body FunDecl {target} has no CallControl candidate graph; \
+                 leftover DirectCall assembles as direct_call_* \
+                 (`call.py guess_call_kind` / `is_candidate`)"
+            );
         } else {
             RewriteResult::Keep
         }
@@ -18508,6 +18603,41 @@ impl<'a> Transformer<'a> {
         graph_name: &str,
         indirect_targets: Option<crate::model::IndirectCallTargets>,
     ) -> RewriteResult {
+        // A closure-body FunDecl has no nameable `getfunctionptr`. If the
+        // body is a candidate, the call is `regular` (`call.py
+        // guess_call_kind` / `is_candidate`). If it is not, the enclosing
+        // graph is not a candidate (`poison_unbound_closure_residuals`);
+        // leftover `OpKind::Call` would assemble as `direct_call_*`.
+        if target.is_closure_body() {
+            let as_regular = self
+                .callcontrol
+                .as_deref()
+                .is_some_and(|cc| cc.graphs_from(op).is_some());
+            if as_regular {
+                return self.handle_regular_call(op, target, args, result_ty, graph_name, graph);
+            }
+            panic!(
+                "closure-body FunDecl {target} is not a candidate graph; \
+                 residual getfunctionptr cannot bind it, and leftover DirectCall \
+                 assembles as direct_call_* (`call.py guess_call_kind` / `is_candidate`)"
+            );
+        }
+        // Spec `cachedgraph` copy that DirectCalls a closure-body FunDecl.
+        // Residual of that copy has no `getfunctionptr`; poison must have
+        // dropped the enclosing graph so the nameable callee stays residual.
+        // A nameable helper (`jit_ll_arraycopy`) whose body DirectCalls
+        // a closure still residualizes as that funcobj.
+        if self
+            .callcontrol
+            .as_deref()
+            .is_some_and(|cc| cc.residual_names_unbindable_closure(op, target))
+        {
+            panic!(
+                "spec cachedgraph copy {target} DirectCalls a closure-body FunDecl \
+                 and is not a candidate; residual getfunctionptr cannot bind it \
+                 (`call.py guess_call_kind` / `is_candidate`)"
+            );
+        }
         let note_detail = match &indirect_targets {
             Some(t) => format!(
                 "call {target} → residual indirect ({} candidates)",
@@ -27101,12 +27231,14 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let unsplit = CallTarget::FunctionPath {
             segments: vec!["core::ptr".into(), "null".into()],
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         assert_eq!(split.to_string(), unsplit.to_string());
         assert!(call_target_matches_loose(&split, &split));
@@ -27160,12 +27292,14 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let inert = CallTarget::FunctionPath {
             segments: vec!["__probe135::inert".into(), "leaf".into()],
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let overrides = vec![
             CallEffectOverride::new(live.clone(), CallEffectKind::Elidable),
@@ -52569,6 +52703,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![tid, size]),
                     result_ty: ValueType::Ref(Some("W_ObjectObject".into())),
@@ -55642,6 +55777,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(None),
@@ -55683,6 +55819,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(Some("lltypesystem::rlist::TypedItemsBlock".into())),
@@ -55735,6 +55872,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(std::iter::once(count.clone())),
                 result_ty: ValueType::Ref(Some("lltypesystem::rlist::TypedItemsBlock".into())),

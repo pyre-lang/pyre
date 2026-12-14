@@ -1301,34 +1301,33 @@ pub fn builtin_code_fn_eq(a: BuiltinCodeFn, b: BuiltinCodeFn) -> bool {
     a as usize == b as usize
 }
 
-/// Stamp `BuiltinCodeN.fastfunc_N` (`BuiltinCode.__init__` `make_fastfunc`).
-///
-/// `n` is the natural arity 0..=4. `ptr` is the generated `__fastfunc_*`
-/// item as `*const ()`.
+/// Stamp `BuiltinCode.$field` (`gateway.py` `BuiltinCode.__init__`
+/// `make_fastfunc`). The stored value is a typed fn item so the
+/// annotator PBC of the field is the FunDecl set (`FunctionReprBase.call`
+/// `descs = list(s_pbc.descriptions)`).
 ///
 /// # Safety
-/// `code` must point to a valid `BuiltinCode`. `ptr` must be a
-/// `BuiltinFastFnN` for the given `n`.
-pub unsafe fn builtin_code_set_fastfunc(code: PyObjectRef, n: u16, ptr: *const ()) {
-    let code = code as *mut BuiltinCode;
-    unsafe {
-        match n {
-            0 => (*code).fastfunc_0 = Some(std::mem::transmute::<_, BuiltinFastFn0>(ptr)),
-            1 => (*code).fastfunc_1 = Some(std::mem::transmute::<_, BuiltinFastFn1>(ptr)),
-            2 => (*code).fastfunc_2 = Some(std::mem::transmute::<_, BuiltinFastFn2>(ptr)),
-            3 => (*code).fastfunc_3 = Some(std::mem::transmute::<_, BuiltinFastFn3>(ptr)),
-            4 => (*code).fastfunc_4 = Some(std::mem::transmute::<_, BuiltinFastFn4>(ptr)),
-            _ => {}
+/// `code` must point to a valid `BuiltinCode`.
+macro_rules! builtin_code_set_fastfunc_n {
+    ($name:ident, $field:ident, $ty:ty) => {
+        pub unsafe fn $name(code: PyObjectRef, ptr: $ty) {
+            unsafe {
+                (*(code as *mut BuiltinCode)).$field = Some(ptr);
+            }
         }
-    }
+    };
 }
+
+builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_0, fastfunc_0, BuiltinFastFn0);
+builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_1, fastfunc_1, BuiltinFastFn1);
+builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_2, fastfunc_2, BuiltinFastFn2);
+builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_3, fastfunc_3, BuiltinFastFn3);
+builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_4, fastfunc_4, BuiltinFastFn4);
 
 /// `BuiltinCode0.fastcall_0`.
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
 pub unsafe fn builtin_code_fastcall_0(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1350,8 +1349,6 @@ pub unsafe fn builtin_code_fastcall_0(
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
 pub unsafe fn builtin_code_fastcall_1(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1376,8 +1373,6 @@ pub unsafe fn builtin_code_fastcall_1(
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
 pub unsafe fn builtin_code_fastcall_2(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1405,8 +1400,6 @@ pub unsafe fn builtin_code_fastcall_2(
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
 pub unsafe fn builtin_code_fastcall_3(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1437,8 +1430,6 @@ pub unsafe fn builtin_code_fastcall_3(
 ///
 /// # Safety
 /// `code` must point to a valid `BuiltinCode`.
-#[majit_macros::dont_look_inside]
-#[inline(never)]
 pub unsafe fn builtin_code_fastcall_4(
     code: PyObjectRef,
     w_func: PyObjectRef,
@@ -1593,9 +1584,11 @@ pub(crate) unsafe fn builtin_code_check_receiver(
 /// # Safety
 /// `obj` must point to a valid `BuiltinCode`.
 ///
-/// The body ends in a call through a runtime function pointer. That
-/// pointer has no pre-rtyper family, so the trace stops at this
-/// function and the call stays residual.
+/// `gateway.py` `interp_internal_space_call` / `BuiltinCode.__call__`.
+/// The body calls `self.func` (or `wrapper.call`) through a runtime
+/// pointer inside `host_seam::catch_sandbox_stub`. `func_args0` /
+/// `func_args1` are not read here. `fastfunc_N` is the `make_fastfunc`
+/// family used by `fastcall_N`; this slow path stays residual.
 #[majit_macros::dont_look_inside]
 #[inline(never)]
 pub unsafe fn builtin_code_call(

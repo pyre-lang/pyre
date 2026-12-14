@@ -458,6 +458,30 @@ fn closure_env_of_operand<'a>(op: &Operand, llbc: &'a Llbc) -> Option<&'a TypeDe
     type_decl_is_closure_env(td).then_some(td)
 }
 
+fn operand_ty_is_fnptr(op: &Operand, llbc: &Llbc) -> bool {
+    operand_tyref(op)
+        .cloned()
+        .or_else(|| const_operand_tyref(op, llbc))
+        .is_some_and(|ty| tyref_is_fnptr(&ty, llbc))
+}
+
+fn fnptr_operand_arity(op: &Operand, llbc: &Llbc) -> Option<usize> {
+    let ty = operand_tyref(op)
+        .cloned()
+        .or_else(|| const_operand_tyref(op, llbc))?;
+    let owned = crate::front::result_exc::tyref_option_payload(&ty, llbc);
+    let ty = owned.as_ref().unwrap_or(&ty);
+    let node = tyref_node(ty, llbc)?;
+    let peeled = type_node_peel_aliases(node, llbc)?;
+    let fnptr = peeled.as_object()?.get("FnPtr")?;
+    let sig = fnptr.get("skip_binder").unwrap_or(fnptr).as_object()?;
+    Some(
+        sig.get("inputs")
+            .and_then(serde_json::Value::as_array)?
+            .len(),
+    )
+}
+
 fn closure_call_fn_id(td: &TypeDecl, llbc: &Llbc) -> Option<u64> {
     let TypeDeclSrc::Closure(info) = &td.src else {
         return None;
@@ -2356,6 +2380,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![sum]),
                 result_ty: ValueType::Ref(None),
@@ -2610,6 +2635,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: Vec::new(),
                                 // `AbstractStringBuilderRepr.rtyper_new`.
@@ -2863,6 +2889,7 @@ impl<'a> Lowering<'a> {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
         };
         target = target.with_fun_decl_id(fd.def_id);
@@ -5593,6 +5620,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![header.clone()]),
                 result_ty: ValueType::Int,
@@ -5609,6 +5637,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![header]),
                 result_ty: ValueType::Int,
@@ -5640,6 +5669,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![list]),
                 result_ty: ValueType::Int,
@@ -5707,6 +5737,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![list]),
                 result_ty: ValueType::Int,
@@ -7261,6 +7292,7 @@ impl<'a> Lowering<'a> {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
         .with_fun_decl_id(fun_decl_id);
         if let Some(fd) = self.llbc.fn_by_id(fun_decl_id) {
@@ -9138,6 +9170,159 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// `FnOnce`/`Fn`/`FnMut` of a stored fn-pointer: unpack `Args` and
+    /// emit the Dynamic call the pointer's own graph would see.
+    pub(in crate::front::mir) fn fn_ptr_call_once_direct_call(
+        &self,
+        call: &CallPayload,
+    ) -> Option<CallPayload> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return None;
+        };
+        if !self.is_fn_family_call_once(reg) {
+            return None;
+        }
+        if call.args.len() != 2 {
+            return None;
+        }
+        let f = call.args.first()?;
+        if !operand_ty_is_fnptr(f, self.llbc) {
+            return None;
+        }
+        let n = fnptr_operand_arity(f, self.llbc)?;
+        let args = if n == 0 {
+            let unit = match &call.args[1] {
+                Operand::Copy(p) | Operand::Move(p) => is_unit_type(&p.ty, self.llbc),
+                Operand::Const(_) => const_operand_tyref(&call.args[1], self.llbc)
+                    .is_some_and(|ty| is_unit_type(&ty, self.llbc)),
+            };
+            if !unit {
+                return None;
+            }
+            Vec::new()
+        } else {
+            let (is_move, place) = match &call.args[1] {
+                Operand::Copy(p) => (false, p),
+                Operand::Move(p) => (true, p),
+                Operand::Const(_) => return None,
+            };
+            if tyref_tuple_arity(&place.ty, self.llbc) != n {
+                return None;
+            }
+            let mut args = Vec::with_capacity(n);
+            for i in 0..n {
+                let ty = tyref_tuple_element(&place.ty, i, self.llbc)?;
+                let field = Place {
+                    kind: PlaceKind::Projection(
+                        Box::new(place.clone()),
+                        ProjectionElem::Tagged(
+                            serde_json::json!({
+                                "Field": [serde_json::Value::Null, i]
+                            })
+                            .into(),
+                        ),
+                    ),
+                    ty,
+                };
+                args.push(if is_move {
+                    Operand::Move(field)
+                } else {
+                    Operand::Copy(field)
+                });
+            }
+            args
+        };
+        Some(CallPayload {
+            func: CallFunc::Dynamic(f.clone(), serde_json::json!({"regions": []})),
+            args,
+            dest: call.dest.clone(),
+        })
+    }
+
+    /// FnOnce/Fn/FnMut of a closure ADT is a direct call of the
+    /// closure body graph. `FunctionReprBase.call` of that PBC names the
+    /// body; the trait method is rustc's calling convention, not a
+    /// second graph. Arguments stay the env and Args tuple the
+    /// FnOnce call already holds when that matches the body's
+    /// formals (`inline.py` `BaseInliner` copies the body's own
+    /// operations later).
+    pub(in crate::front::mir) fn closure_call_once_direct_call(
+        &self,
+        call: &CallPayload,
+    ) -> Option<CallPayload> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return None;
+        };
+        if !self.is_fn_family_call_once(reg) {
+            return None;
+        }
+        let env = call.args.first()?;
+        let td = closure_env_of_operand(env, self.llbc)?;
+        let TypeDeclSrc::Closure(info) = &td.src else {
+            return None;
+        };
+        let body_id = info.closure_body_id?;
+        if let CallFunc::Regular(reg) = &call.func
+            && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && *id == body_id
+        {
+            return None;
+        }
+        let fd = self.llbc.fn_by_id(body_id)?;
+        if !fd.has_unstructured_body() {
+            return None;
+        }
+        let n = fd.signature.inputs.len();
+        let args = if n == call.args.len() {
+            call.args.clone()
+        } else if n == 1 {
+            vec![env.clone()]
+        } else if call.args.len() == 2 && n > 1 {
+            let (is_move, place) = match call.args.get(1)? {
+                Operand::Copy(p) => (false, p),
+                Operand::Move(p) => (true, p),
+                Operand::Const(_) => return None,
+            };
+            let unpacked = n - 1;
+            if tyref_tuple_arity(&place.ty, self.llbc) != unpacked {
+                return None;
+            }
+            let mut args = Vec::with_capacity(n);
+            args.push(env.clone());
+            for i in 0..unpacked {
+                let ty = tyref_tuple_element(&place.ty, i, self.llbc)?;
+                let field = Place {
+                    kind: PlaceKind::Projection(
+                        Box::new(place.clone()),
+                        ProjectionElem::Tagged(
+                            serde_json::json!({ "Field": [serde_json::Value::Null, i] }).into(),
+                        ),
+                    ),
+                    ty,
+                };
+                args.push(if is_move {
+                    Operand::Move(field)
+                } else {
+                    Operand::Copy(field)
+                });
+            }
+            args
+        } else {
+            return None;
+        };
+        Some(CallPayload {
+            func: CallFunc::Regular(RegularCall {
+                kind: CallKind::Fun(FunId::Regular { id: body_id }),
+                generics: serde_json::json!({
+                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                })
+                .into(),
+            }),
+            args,
+            dest: call.dest.clone(),
+        })
+    }
+
     /// `core::array::from_fn::<T, N, F>(f)` is `[f(0), …, f(N-1)]`. Each
     /// element is the same Call of `F`'s `call_mut` (or the `Fn`/`FnMut`
     /// closure body) a direct `f(i)` would emit, then the Array aggregate
@@ -10497,6 +10682,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![header]),
                 result_ty: ValueType::Ref(None),
@@ -11148,6 +11334,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![pat]),
                             result_ty: ValueType::Int,
@@ -11168,6 +11355,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![hay, plen]),
                             result_ty: ValueType::Str,
@@ -11343,6 +11531,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![hay.clone(), i.clone()]),
                             result_ty: ValueType::Str,
@@ -11362,6 +11551,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![pat]),
                             result_ty: ValueType::Int,
@@ -11397,6 +11587,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![hay, start]),
                             result_ty: ValueType::Str,
@@ -11869,6 +12060,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![base.clone()]),
                 result_ty: ValueType::Int,
@@ -11880,6 +12072,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![base.clone()]),
                 result_ty: ValueType::Int,
@@ -13192,6 +13385,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![lhs, rhs]),
                 result_ty,
@@ -13471,6 +13665,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![operand]),
                 result_ty,

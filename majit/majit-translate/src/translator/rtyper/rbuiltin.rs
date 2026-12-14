@@ -5769,7 +5769,8 @@ fn repr_is_ptr_to_int_origin(r: &dyn Repr) -> bool {
 /// cast_ptr_to_int]` per `rbuiltin.py` registry pattern.
 /// `front::mir` lowers `expr as i64` for a Ref-typed source into
 /// `Call { target: FunctionPath { segments: ["rpython", "rtyper",
-/// "lltypesystem", "lltype", "cast_ptr_to_int"], fun_decl_id: None }, args: [operand] }`,
+/// "lltypesystem", "lltype", "cast_ptr_to_int"], fun_decl_id: None },
+/// args: [operand] }`,
 /// picked up by the flowspace_adapter's module-qualified FunctionPath
 /// resolver → HOST_ENV.import_module(...).module_get("cast_ptr_to_int")
 /// → BUILTIN_TYPER lookup.

@@ -158,7 +158,10 @@ pub use majit_jitcode::artifacts::CompiledJitDriver;
 pub struct SymbolicFnaddrTarget {
     /// `CallPath::canonical_key()`, exactly the string in `symbolic_fnaddr_paths`.
     pub path: String,
-    /// `CallControl::calldescr_abi_for_path` (`"ww>w"`-style), `None` when it has none.
+    /// `CallControl::calldescr_abi_for_path` (`"ww>w"`-style): declared
+    /// residual signatures, else the graph's JitCode calldescr, else the
+    /// `FunctionDesc` header (`call.py` `get_jitcode_calldescr` /
+    /// `getfunctionptr`). `None` when it has none.
     pub abi: Option<String>,
     /// The graph's `exceptiontransformed`: its `Result<T, E>` return was peeled to `T`.
     pub exception_transformed: bool,

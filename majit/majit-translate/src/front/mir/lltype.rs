@@ -5639,6 +5639,28 @@ pub(in crate::front::mir) fn type_decl_is_closure_env(td: &TypeDecl) -> bool {
     matches!(td.src, TypeDeclSrc::Closure(_))
 }
 
+/// Whether `fd` is the compiler-generated body of a closure env.
+///
+/// The first input is `TypeDeclSrc::Closure` whose `closure_body_id` is
+/// this FunDecl. Not a name gate: Charon stamps that origin on the env,
+/// and the body id is the FunDecl the FnOnce rewrite DirectCalls.
+pub(in crate::front::mir) fn fun_decl_is_closure_body(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let Some(ty) = fd.signature.inputs.first() else {
+        return false;
+    };
+    let Some(td) = tyref_node(ty, llbc)
+        .and_then(|node| strip_ty_wrappers(node, llbc))
+        .and_then(adt_node_def_id)
+        .and_then(|id| llbc.type_by_id(id))
+    else {
+        return false;
+    };
+    match &td.src {
+        TypeDeclSrc::Closure(info) => info.closure_body_id == Some(fd.def_id),
+        _ => false,
+    }
+}
+
 /// Intern key and FieldRead owner of a compiler env.
 ///
 /// One spelling for [`tyref_input_class_root`], [`struct_copy_owner_keys`],
@@ -6615,6 +6637,7 @@ pub(crate) fn unichr_call(arg: Variable) -> OpKind {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         },
         args: crate::model::call_args(vec![arg]),
         result_ty: ValueType::Int,
@@ -23074,7 +23097,7 @@ pub(in crate::front::mir) fn field_label_from_payload(payload: &serde_json::Valu
 ///
 /// Used by the `CallKind::Trait` arm of
 /// [`Lowering::call_target_segments`] to emit
-/// `CallTarget::FunctionPath { segments: [trait_leaf, method_leaf], specialization: crate::parse::GraphSpecialization::Regular}`,
+/// `CallTarget::FunctionPath { segments: [trait_leaf, method_leaf] }`,
 /// matching the direct-path key
 /// `register_function_graph(direct_path, …)` at `lib.rs`
 /// (`extract_trait_impls`'s `<default methods of <Trait>>` branch).
