@@ -1689,7 +1689,15 @@ jobs:
       shell: bash
       run: |
         sudo sysctl -w vm.overcommit_memory=1 || echo "note: could not relax overcommit; fork-heavy modules may report ENOMEM"
-        ${{ steps.cpython.outputs.python-path }} pyre/cpython_tests/run.py --backend dynasm --baseline pyre/cpython_tests/baseline.json --jobs 3 --timeout 600
+        ${{ steps.cpython.outputs.python-path }} pyre/cpython_tests/run.py --backend dynasm --baseline pyre/cpython_tests/baseline.json --jobs 3 --timeout 600 --crash-log-dir "${{ runner.temp }}/cpython-crash-logs"
+    - name: Upload CPython crash output
+      if: ${{ !cancelled() && runner.os == 'Linux' && matrix.backend == 'dynasm' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: cpython-crash-logs-Linux-X64
+        path: ${{ runner.temp }}/cpython-crash-logs
+        if-no-files-found: ignore
+        retention-days: 7
     # The graphs the two-phase rtyper prepass still Skips to the legacy walker
     # (#346), held to a shrinking list of names rather than a count: a family
     # closed and a family reopened cancel in a total, and the reopening is the
