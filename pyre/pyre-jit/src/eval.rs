@@ -6633,8 +6633,8 @@ fn register_thread_root_areas() {
 /// `Cell` slots and do not touch interpreter state.
 fn install_pyre_object_hooks() {
     majit_gc::set_active_jit_backend_memory_stats(Some(active_jit_backend_memory_stats));
-    pyre_object::register_gc_alloc_hook(pyre_object_gc_alloc_trampoline);
-    pyre_object::register_gc_alloc_with_placement_hook(
+    pyre_object::register_gc_alloc_hook_direct(pyre_object_gc_alloc_trampoline);
+    pyre_object::register_gc_alloc_with_placement_hook_direct(
         pyre_object_gc_alloc_with_placement_trampoline,
     );
     pyre_object::register_gc_alloc_stable_hook(pyre_object_gc_alloc_stable_trampoline);
@@ -6644,7 +6644,7 @@ fn install_pyre_object_hooks() {
     pyre_object::gc_hook::register_gc_alloc_young_nonmoving_no_collect_hook(
         pyre_object_gc_alloc_young_nonmoving_no_collect_trampoline,
     );
-    pyre_object::gc_hook::register_gc_alloc_collecting_hook(
+    pyre_object::gc_hook::register_gc_alloc_collecting_hook_direct(
         pyre_object_gc_alloc_collecting_trampoline,
     );
     pyre_object::register_gc_collect_hook(pyre_object_gc_collect_trampoline);

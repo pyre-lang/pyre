@@ -121,9 +121,30 @@ majit_gc::global_hook!(
     static GC_ALLOC_WITH_PLACEMENT_HOOK: GcAllocWithPlacementHookFn
 );
 
-/// Install the allocation callback. Overwrites any previously-installed hook.
+/// Armed only when `pyre-jit` installed the standard `majit_gc` nursery
+/// trampolines (`register_gc_alloc*_hook_direct`). Custom or test hooks via
+/// `register_gc_alloc*_hook` / `clear_gc_alloc*_hook` clear these so the hook
+/// callback runs unconditionally.
+static GC_ALLOC_DIRECT_BUMP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static GC_ALLOC_COLLECTING_DIRECT_BUMP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Install the allocation callback. Overwrites any previously-installed hook
+/// and disarms the inline `majit_gc` bump fast path so custom hooks run.
 pub fn register_gc_alloc_hook(hook: GcAllocHookFn) {
+    GC_ALLOC_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_HOOK.set(Some(hook));
+}
+
+/// Install the standard `majit_gc` allocation callback with the inline
+/// nursery bump (`majit_gc::try_alloc_nursery_fast_inline`) enabled ahead of
+/// the indirect trampoline.
+pub fn register_gc_alloc_hook_direct(hook: GcAllocHookFn) {
+    GC_ALLOC_HOOK.set(Some(hook));
+    GC_ALLOC_DIRECT_BUMP.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Test-only owner gate. Compiled for `pyre-object`'s own unit tests
@@ -194,6 +215,7 @@ pub use hook_test_owner::{HookTestGuard, hook_test_guard};
 /// Remove the callback. Subsequent [`try_gc_alloc`] returns `None` until a
 /// new hook is registered.
 pub fn clear_gc_alloc_hook() {
+    GC_ALLOC_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_HOOK.set(None);
 }
 
@@ -222,6 +244,12 @@ pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
     if !hook_test_effects_visible() {
         return None;
     }
+    if GC_ALLOC_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire) {
+        assert_gil_held_for_alloc();
+        if let Some(obj) = majit_gc::try_alloc_nursery_fast_inline(type_id, payload_size) {
+            return Some(obj.0 as GCREF);
+        }
+    }
     let f = GC_ALLOC_HOOK.get()?;
     assert_gil_held_for_alloc();
     Some(f(type_id, payload_size))
@@ -233,10 +261,17 @@ pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
 pub use majit_gc::{GcAllocOutcome, gc_alloc_failed, gc_alloc_failed_pending};
 
 pub fn register_gc_alloc_with_placement_hook(hook: GcAllocWithPlacementHookFn) {
+    GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_WITH_PLACEMENT_HOOK.set(Some(hook));
 }
 
+pub fn register_gc_alloc_with_placement_hook_direct(hook: GcAllocWithPlacementHookFn) {
+    GC_ALLOC_WITH_PLACEMENT_HOOK.set(Some(hook));
+    GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.store(true, std::sync::atomic::Ordering::Release);
+}
+
 pub fn clear_gc_alloc_with_placement_hook() {
+    GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_WITH_PLACEMENT_HOOK.set(None);
 }
 
@@ -252,6 +287,13 @@ pub fn try_gc_alloc_with_placement(
     #[cfg(any(test, feature = "test-hooks"))]
     if !hook_test_effects_visible() {
         return None;
+    }
+    if GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire) {
+        assert_gil_held_for_alloc();
+        if let Some(obj) = majit_gc::try_alloc_nursery_fast_inline(type_id, payload_size) {
+            *needs_write_barrier = obj.is_null();
+            return Some(obj.0 as GCREF);
+        }
     }
     if let Some(f) = GC_ALLOC_WITH_PLACEMENT_HOOK.get() {
         assert_gil_held_for_alloc();
@@ -491,11 +533,21 @@ majit_gc::global_hook!(static GC_ALLOC_COLLECTING_HOOK: GcAllocHookFn);
 /// `super` (`w_super_new`), `w_weakref_new`, and builtin `str()`'s
 /// `w_str_from_wtf8_managed_collecting`.
 pub fn register_gc_alloc_collecting_hook(hook: GcAllocHookFn) {
+    GC_ALLOC_COLLECTING_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_COLLECTING_HOOK.set(Some(hook));
+}
+
+/// Install the standard `majit_gc` collecting nursery callback with the inline
+/// bump (`majit_gc::try_alloc_nursery_fast_inline`) enabled ahead of the
+/// indirect trampoline.
+pub fn register_gc_alloc_collecting_hook_direct(hook: GcAllocHookFn) {
+    GC_ALLOC_COLLECTING_HOOK.set(Some(hook));
+    GC_ALLOC_COLLECTING_DIRECT_BUMP.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Remove the collecting-allocation callback.
 pub fn clear_gc_alloc_collecting_hook() {
+    GC_ALLOC_COLLECTING_DIRECT_BUMP.store(false, std::sync::atomic::Ordering::Release);
     GC_ALLOC_COLLECTING_HOOK.set(None);
 }
 
@@ -513,6 +565,12 @@ pub fn try_gc_alloc_collecting(type_id: u32, payload_size: usize) -> Option<GCRE
     #[cfg(any(test, feature = "test-hooks"))]
     if !hook_test_effects_visible() {
         return None;
+    }
+    if GC_ALLOC_COLLECTING_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire) {
+        assert_gil_held_for_alloc();
+        if let Some(obj) = majit_gc::try_alloc_nursery_fast_inline(type_id, payload_size) {
+            return Some(obj.0 as GCREF);
+        }
     }
     let collecting = GC_ALLOC_COLLECTING_HOOK.get()?;
     assert_gil_held_for_alloc();
@@ -1746,6 +1804,42 @@ mod tests {
         register_gc_alloc_collecting_hook(mock_hook);
         let result = try_gc_alloc_collecting(7, 24);
         assert_eq!(result, Some(last_mock_call().ptr));
+        clear_gc_alloc_collecting_hook();
+    }
+
+    #[test]
+    fn direct_bump_registration_arms_and_custom_hook_disarms() {
+        let _hook_lock = hook_test_guard();
+        clear_gc_alloc_hook();
+        clear_gc_alloc_with_placement_hook();
+        clear_gc_alloc_collecting_hook();
+
+        register_gc_alloc_hook_direct(mock_hook);
+        assert!(GC_ALLOC_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(try_gc_alloc(1, 8), Some(last_mock_call().ptr));
+
+        register_gc_alloc_hook(mock_hook);
+        assert!(!GC_ALLOC_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+
+        register_gc_alloc_with_placement_hook_direct(nursery_placement_hook);
+        assert!(GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+        let mut wb = true;
+        assert_eq!(
+            try_gc_alloc_with_placement(1, 8, &mut wb),
+            Some(last_mock_call().ptr)
+        );
+        assert!(!wb);
+        register_gc_alloc_with_placement_hook(nursery_placement_hook);
+        assert!(!GC_ALLOC_WITH_PLACEMENT_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+
+        register_gc_alloc_collecting_hook_direct(mock_hook);
+        assert!(GC_ALLOC_COLLECTING_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(try_gc_alloc_collecting(1, 8), Some(last_mock_call().ptr));
+        register_gc_alloc_collecting_hook(mock_hook);
+        assert!(!GC_ALLOC_COLLECTING_DIRECT_BUMP.load(std::sync::atomic::Ordering::Acquire));
+
+        clear_gc_alloc_hook();
+        clear_gc_alloc_with_placement_hook();
         clear_gc_alloc_collecting_hook();
     }
 

@@ -10459,9 +10459,20 @@ impl MiniMarkGC {
     /// to remember_young_pointer_from_array2 (card path) or
     /// remember_young_pointer (generic).
     pub fn do_write_barrier_card(&mut self, obj: GcRef, index: usize, card_page_shift: u32) {
-        // A non-GC (`Box::into_raw`) PyObject can reach the barrier here too;
-        // ignore any address the GC does not own (see `do_write_barrier`).
-        if obj.is_null() || !self.is_managed_heap_object(obj.0) {
+        // incminimark.py write_barrier_from_array / write_barrier: nursery
+        // objects never carry TRACK_YOUNG_PTRS, and an aligned object whose
+        // header word has the bit clear needs no ownership lookup. Check
+        // null, nursery bounds, and a clear TRACK_YOUNG_PTRS bit before paying
+        // `is_managed_heap_object`.
+        if obj.is_null() || self.is_in_nursery(obj.0) {
+            return;
+        }
+        if obj.0.is_multiple_of(GcHeader::ALIGN)
+            && unsafe { !(*header_of(obj.0)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
+        {
+            return;
+        }
+        if !self.is_managed_heap_object(obj.0) {
             return;
         }
         let hdr = unsafe { header_of(obj.0) };
@@ -11776,6 +11787,17 @@ impl GcAllocator for MiniMarkGC {
     /// `assign_inheritance_ids` (normalizecalls.py).
     fn freeze_types(&mut self) {
         self.types.freeze_types();
+        if crate::gc_sync::is_singleton(self as *const MiniMarkGC) {
+            let table = self.types.type_info_table();
+            crate::publish_singleton_type_info(table.as_ptr() as usize, table.len());
+        }
+    }
+
+    fn frozen_type_info_table(&self) -> Option<(usize, usize)> {
+        self.types.is_frozen().then(|| {
+            let table = self.types.type_info_table();
+            (table.as_ptr() as usize, table.len())
+        })
     }
 
     fn assign_inheritance_ids_now(&mut self) {
@@ -16327,6 +16349,37 @@ mod tests {
             gc.old_objects_pointing_to_young.is_empty(),
             "card path does not whole-object-remember"
         );
+    }
+
+    /// `incminimark.py write_barrier_from_array`: nursery objects and clean old
+    /// objects without `GCFLAG_TRACK_YOUNG_PTRS` return before any card work or
+    /// `is_managed_heap_object` lookup; old objects with the flag set mark
+    /// the targeted card.
+    #[test]
+    fn do_write_barrier_card_skips_nursery_and_clear_track_flag() {
+        let mut gc = test_gc(4096);
+        let ptr_size = std::mem::size_of::<GcRef>();
+        let arr_tid = gc.register_type(TypeInfo::varsize(8, ptr_size, 0, true, Vec::new()));
+
+        let young = gc.alloc_with_type(arr_tid, 8 + ptr_size * 4);
+        assert!(gc.is_in_nursery(young.0));
+        gc.do_write_barrier_card(young, 0, DEFAULT_CARD_PAGE_SHIFT);
+        assert!(gc.old_objects_with_cards_set.is_empty());
+        assert!(gc.old_objects_pointing_to_young.is_empty());
+
+        let (arr, _) = alloc_card_array(&mut gc, 512);
+        let hdr = unsafe { header_of(arr.0) };
+        unsafe { (*hdr).clear_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) };
+        gc.do_write_barrier_card(arr, 200, DEFAULT_CARD_PAGE_SHIFT);
+        assert!(gc.dirty_cards(arr).is_empty());
+        assert!(gc.old_objects_with_cards_set.is_empty());
+        assert!(gc.old_objects_pointing_to_young.is_empty());
+
+        unsafe { (*hdr).set_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) };
+        gc.do_write_barrier_card(arr, 200, DEFAULT_CARD_PAGE_SHIFT);
+        let card_idx = (200 >> DEFAULT_CARD_PAGE_SHIFT) as usize;
+        assert!(gc.is_card_dirty(arr, card_idx));
+        assert_eq!(gc.old_objects_with_cards_set, vec![arr.0]);
     }
 
     #[test]

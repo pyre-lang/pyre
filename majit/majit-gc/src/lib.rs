@@ -1632,6 +1632,12 @@ pub trait GcAllocator: Send {
         true
     }
 
+    /// Base pointer and entry count of the frozen `type_info_group`
+    /// (`gctypelayout.py`), once [`Self::freeze_types`] has published it.
+    fn frozen_type_info_table(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Whether this allocator keeps a type table at all
     /// (`gctypelayout.py` `TypeLayoutBuilder` — a collector translated
     /// without one has no `type_info_group` to name a shape in).
@@ -2334,6 +2340,9 @@ impl GcAllocator for GcHandle {
     }
     fn freeze_types(&mut self) {
         gc_sync::gc_op(|gc| gc.freeze_types())
+    }
+    fn frozen_type_info_table(&self) -> Option<(usize, usize)> {
+        gc_sync::gc_query_reentrant(|gc| gc.frozen_type_info_table())
     }
     fn assign_inheritance_ids_now(&mut self) {
         gc_sync::gc_op(|gc| gc.assign_inheritance_ids_now())
@@ -3088,6 +3097,116 @@ pub unsafe fn standalone_alloc_fast_nursery_collecting_typed_rooted(
     unsafe { malloc_fast_via_gc_sync(type_id, payload_size, root, 1, needs_write_barrier) }
 }
 
+/// `gctypelayout.py encode_type_shape`: infobits that disqualify a type from
+/// `malloc_fast`'s bump-only path (`type_needs_young_registration` /
+/// `type_has_old_style_finalizer`).
+const NON_FAST_TYPE_INFOBITS: usize = trace::TypeInfoLayout::T_IS_WEAKREF
+    | trace::TypeInfoLayout::T_HAS_OLDSTYLE_FINALIZER
+    | trace::TypeInfoLayout::T_HAS_DESTRUCTOR;
+
+/// Pure check against a frozen `type_info_group` slice (`gctypelayout.py`).
+///
+/// # Safety
+/// When `table_base != 0`, it must name a frozen slice of at least `table_len`
+/// [`trace::TypeEntry`] elements that remains valid for the call.
+#[inline(always)]
+unsafe fn type_entry_is_fast(table_base: usize, table_len: usize, type_id: u32) -> bool {
+    if table_base == 0 || (type_id as usize) >= table_len {
+        return false;
+    }
+    let infobits = unsafe {
+        (*(table_base as *const trace::TypeEntry).add(type_id as usize))
+            .type_info
+            .infobits
+    };
+    (infobits & NON_FAST_TYPE_INFOBITS) == 0
+}
+
+/// Whether the singleton collector's frozen `type_info_group` guarantees
+/// `type_id` carries neither a weakref flag, an old-style finalizer, nor a
+/// destructor.
+#[inline(always)]
+fn published_type_is_fast(type_id: u32) -> bool {
+    let base = PUBLISHED_BUMP
+        .type_info_base
+        .load(std::sync::atomic::Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let len = PUBLISHED_BUMP
+        .type_info_len
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `publish_singleton_type_info` only publishes the frozen slice from
+    // `TypeRegistry::freeze_types`, which never shrinks or reallocates while the
+    // singleton GC lives.
+    unsafe { type_entry_is_fast(base, len, type_id) }
+}
+
+/// Lock-free `malloc_fast` nursery bump (`framework.py` `malloc_fast`) against
+/// the published singleton bump cursor or this thread's GIL-disabled chunk.
+/// Returns `Some(GcRef(0))` on size overflow, `Some(obj)` on bump hit, or
+/// `None` when the slow path must handle the request.
+///
+/// # Safety
+/// `type_id` must name a type with no weakref flag, destructor, or old-style
+/// finalizer.
+#[inline(always)]
+unsafe fn try_malloc_fast_bump_only(type_id: u32, payload_size: usize) -> Option<GcRef> {
+    let Some(raw) = header::GcHeader::SIZE.checked_add(payload_size) else {
+        return Some(GcRef(0));
+    };
+    let free_addr = PUBLISHED_BUMP
+        .free_addr
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let large = PUBLISHED_BUMP
+        .large
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // 0 = disarmed; 1 = GIL-disabled sentinel (each thread's own pair).
+    if free_addr <= PUBLISHED_BUMP_GIL_DISABLED {
+        if free_addr == PUBLISHED_BUMP_GIL_DISABLED
+            && !gc_sync::stw_requested()
+            && !gc_stress_trace_alloc_enabled()
+        {
+            return unsafe { malloc_fast_bump_threadlocal(type_id, payload_size) };
+        }
+        return None;
+    }
+    if raw >= large || gc_stress_trace_alloc_enabled() {
+        return None;
+    }
+    let total = raw.max(header::GcHeader::MIN_NURSERY_OBJ_SIZE);
+    let total = (total + header::MEMORY_ALIGNMENT - 1) & !(header::MEMORY_ALIGNMENT - 1);
+    // `nursery_free` is the first field of `NurseryPtrs` (`repr(C)`),
+    // so the published free address is the struct the JIT bakes.
+    let ptrs = free_addr as *mut crate::nursery::NurseryPtrs;
+    let result = unsafe { (*ptrs).free };
+    let new_free = result.wrapping_add(total);
+    if (new_free as usize) > (unsafe { (*ptrs).top } as usize) {
+        return None;
+    }
+    unsafe {
+        (*ptrs).free = new_free;
+        (result as *mut u64).write(u64::from(type_id));
+    }
+    Some(GcRef((result as usize) + header::GcHeader::SIZE))
+}
+
+/// Attempt a lock-free `malloc_fast` nursery bump (`framework.py` `malloc_fast`)
+/// when the singleton GC's frozen `type_info_group` (`gctypelayout.py`) confirms
+/// `type_id` carries no weakref, destructor, or old-style finalizer.
+///
+/// Returns `None` if the bump is disarmed, a per-thread GC box is installed,
+/// the type needs registration, the request is large, stress-alloc is on, or
+/// the nursery has no room.
+#[inline(always)]
+pub fn try_alloc_nursery_fast_inline(type_id: u32, payload_size: usize) -> Option<GcRef> {
+    if gc_box_installed() || !published_type_is_fast(type_id) {
+        return None;
+    }
+    // SAFETY: `published_type_is_fast` verified no weakref/destructor/old-style finalizer.
+    unsafe { try_malloc_fast_bump_only(type_id, payload_size) }
+}
+
 /// `malloc_fast` (`framework.py`, `inline=True`) / `malloc_varsize`
 /// (`incminimark.py`): load `nursery_free`, add, compare `nursery_top`,
 /// store `nursery_free`, store tid. The addresses are the same words
@@ -3107,50 +3226,18 @@ unsafe fn malloc_fast_bump(
     needs_write_barrier: *mut bool,
 ) -> GcRef {
     unsafe { *needs_write_barrier = false };
-    let Some(raw) = header::GcHeader::SIZE.checked_add(payload_size) else {
-        return GcRef(0);
-    };
-    let free_addr = PUBLISHED_BUMP
-        .free_addr
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let large = PUBLISHED_BUMP
-        .large
-        .load(std::sync::atomic::Ordering::Relaxed);
-    // 0 = disarmed; 1 = GIL-disabled sentinel (each thread's own pair).
-    if free_addr <= PUBLISHED_BUMP_GIL_DISABLED || raw >= large || gc_stress_trace_alloc_enabled() {
-        return unsafe {
-            malloc_fast_slow(
-                type_id,
-                payload_size,
-                roots,
-                root_count,
-                needs_write_barrier,
-            )
-        };
-    }
-    let total = raw.max(header::GcHeader::MIN_NURSERY_OBJ_SIZE);
-    let total = (total + header::MEMORY_ALIGNMENT - 1) & !(header::MEMORY_ALIGNMENT - 1);
-    // `nursery_free` is the first field of `NurseryPtrs` (`repr(C)`),
-    // so the published free address is the struct the JIT bakes.
-    let ptrs = free_addr as *mut crate::nursery::NurseryPtrs;
-    let result = unsafe { (*ptrs).free };
-    let new_free = result.wrapping_add(total);
-    if (new_free as usize) > (unsafe { (*ptrs).top } as usize) {
-        return unsafe {
-            malloc_fast_slow(
-                type_id,
-                payload_size,
-                roots,
-                root_count,
-                needs_write_barrier,
-            )
-        };
+    if let Some(obj) = unsafe { try_malloc_fast_bump_only(type_id, payload_size) } {
+        return obj;
     }
     unsafe {
-        (*ptrs).free = new_free;
-        (result as *mut u64).write(u64::from(type_id));
+        malloc_fast_slow(
+            type_id,
+            payload_size,
+            roots,
+            root_count,
+            needs_write_barrier,
+        )
     }
-    GcRef((result as usize) + header::GcHeader::SIZE)
 }
 
 /// GIL-disabled bump through this thread's `tlfield_nursery_*` pair.
@@ -3547,7 +3634,12 @@ pub fn gc_alloc_failed(payload_size: usize) -> ! {
 /// null pointer and fall back to their non-GC path).
 pub fn alloc_nursery_typed(type_id: u32, payload_size: usize) -> GcRef {
     match ACTIVE_ALLOC_NURSERY_TYPED.get() {
-        Some(_) if !gc_box_installed() => standalone_alloc_nursery_typed(type_id, payload_size),
+        Some(_) if !gc_box_installed() => {
+            if let Some(obj) = try_alloc_nursery_fast_inline(type_id, payload_size) {
+                return obj;
+            }
+            standalone_alloc_nursery_typed(type_id, payload_size)
+        }
         Some(f) => f(type_id, payload_size),
         None => GcRef(0),
     }
@@ -3578,9 +3670,12 @@ pub fn try_alloc_nursery_bump_typed(type_id: u32, payload_size: usize) -> GcRef 
 /// `type_id` must name a type with no destructor and no weakref flag.
 pub unsafe fn alloc_fast_nursery_typed(type_id: u32, payload_size: usize) -> GcRef {
     match ACTIVE_ALLOC_NURSERY_TYPED.get() {
-        Some(_) if !gc_box_installed() => unsafe {
-            standalone_alloc_fast_nursery_typed(type_id, payload_size)
-        },
+        Some(_) if !gc_box_installed() => {
+            if let Some(obj) = unsafe { try_malloc_fast_bump_only(type_id, payload_size) } {
+                return obj;
+            }
+            unsafe { standalone_alloc_fast_nursery_typed(type_id, payload_size) }
+        }
         Some(f) => f(type_id, payload_size),
         None => GcRef(0),
     }
@@ -3646,7 +3741,13 @@ pub unsafe fn alloc_nursery_typed_with_placement(
     needs_write_barrier: *mut bool,
 ) -> GcRef {
     match ACTIVE_ALLOC_NURSERY_TYPED_WITH_PLACEMENT.get() {
-        Some(f) => unsafe { f(type_id, payload_size, needs_write_barrier) },
+        Some(f) => {
+            if let Some(obj) = try_alloc_nursery_fast_inline(type_id, payload_size) {
+                unsafe { *needs_write_barrier = obj.is_null() };
+                return obj;
+            }
+            unsafe { f(type_id, payload_size, needs_write_barrier) }
+        }
         None => {
             // No backend installed placement reporting, so keep the
             // conservative creation barrier the sibling fallbacks report.
@@ -3671,13 +3772,19 @@ pub unsafe fn alloc_fast_nursery_typed_with_placement(
     needs_write_barrier: *mut bool,
 ) -> GcRef {
     match ACTIVE_ALLOC_NURSERY_TYPED_WITH_PLACEMENT.get() {
-        Some(_) if !gc_box_installed() => gc_sync::gc_op(|g| unsafe {
-            g.try_alloc_fast_nursery_no_collect_typed_with_placement(
-                type_id,
-                payload_size,
-                needs_write_barrier,
-            )
-        }),
+        Some(_) if !gc_box_installed() => {
+            if let Some(obj) = unsafe { try_malloc_fast_bump_only(type_id, payload_size) } {
+                unsafe { *needs_write_barrier = obj.is_null() };
+                return obj;
+            }
+            gc_sync::gc_op(|g| unsafe {
+                g.try_alloc_fast_nursery_no_collect_typed_with_placement(
+                    type_id,
+                    payload_size,
+                    needs_write_barrier,
+                )
+            })
+        }
         Some(f) => unsafe { f(type_id, payload_size, needs_write_barrier) },
         None => {
             unsafe { *needs_write_barrier = true };
@@ -3782,7 +3889,12 @@ pub fn alloc_nursery_collecting_typed_installed() -> bool {
 /// treat this as null and fall back to the no-collect path).
 pub fn alloc_nursery_collecting_typed(type_id: u32, payload_size: usize) -> GcRef {
     match ACTIVE_ALLOC_NURSERY_COLLECTING_TYPED.get() {
-        Some(f) => f(type_id, payload_size),
+        Some(f) => {
+            if let Some(obj) = try_alloc_nursery_fast_inline(type_id, payload_size) {
+                return obj;
+            }
+            f(type_id, payload_size)
+        }
         None => GcRef(0),
     }
 }
@@ -4683,13 +4795,36 @@ struct PublishedBump {
     free_addr: std::sync::atomic::AtomicUsize,
     top_addr: std::sync::atomic::AtomicUsize,
     large: std::sync::atomic::AtomicUsize,
+    type_info_base: std::sync::atomic::AtomicUsize,
+    type_info_len: std::sync::atomic::AtomicUsize,
 }
 
 static PUBLISHED_BUMP: PublishedBump = PublishedBump {
     free_addr: std::sync::atomic::AtomicUsize::new(0),
     top_addr: std::sync::atomic::AtomicUsize::new(0),
     large: std::sync::atomic::AtomicUsize::new(0),
+    type_info_base: std::sync::atomic::AtomicUsize::new(0),
+    type_info_len: std::sync::atomic::AtomicUsize::new(0),
 };
+
+/// Publish the singleton's frozen `type_info_group` (`gctypelayout.py`) so
+/// inline `malloc_fast` checks can tell fast types without entering `gc_op`.
+pub(crate) fn publish_singleton_type_info(base: usize, len: usize) {
+    if PUBLISHED_NURSERY
+        .refused
+        .load(std::sync::atomic::Ordering::Acquire)
+        || base == 0
+        || len == 0
+    {
+        return;
+    }
+    PUBLISHED_BUMP
+        .type_info_len
+        .store(len, std::sync::atomic::Ordering::Relaxed);
+    PUBLISHED_BUMP
+        .type_info_base
+        .store(base, std::sync::atomic::Ordering::Release);
+}
 
 /// `PUBLISHED_BUMP.free_addr` when the GIL is disabled. Distinct from 0
 /// (disarmed) so the existing unpublished test falls to the cold path.
@@ -4767,6 +4902,9 @@ pub fn republish_singleton_bump(gc: &dyn GcAllocator) {
     {
         return;
     }
+    if let Some((base, len)) = gc.frozen_type_info_table() {
+        publish_singleton_type_info(base, len);
+    }
     if PUBLISHED_BUMP
         .free_addr
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -4802,6 +4940,9 @@ pub fn publish_singleton_nursery(gc: &dyn GcAllocator) {
     majit_ir::value::disarm_ir_nursery_window();
     if n.refused.load(std::sync::atomic::Ordering::Acquire) {
         return;
+    }
+    if let Some((base, len)) = gc.frozen_type_info_table() {
+        publish_singleton_type_info(base, len);
     }
     if PUBLISHED_BUMP
         .free_addr
@@ -4864,6 +5005,12 @@ pub fn disarm_published_nursery() {
         .store(0, std::sync::atomic::Ordering::Release);
     PUBLISHED_BUMP
         .large
+        .store(0, std::sync::atomic::Ordering::Release);
+    PUBLISHED_BUMP
+        .type_info_base
+        .store(0, std::sync::atomic::Ordering::Release);
+    PUBLISHED_BUMP
+        .type_info_len
         .store(0, std::sync::atomic::Ordering::Release);
 }
 
@@ -6418,5 +6565,40 @@ mod write_barrier_dispatch_tests {
         assert!(!gc_writebarrier_before_copy(source, dest, 1, 2, 3));
         assert!(BEFORE_COPY_CALLED.load(Ordering::SeqCst));
         assert_eq!(BEFORE_COPY_DEST.load(Ordering::SeqCst), 0x2000);
+    }
+}
+
+#[cfg(test)]
+mod fast_bump_type_filter_tests {
+    use super::*;
+    use crate::trace::{TypeInfo, TypeRegistry};
+
+    unsafe fn noop_dtor(_addr: usize) {}
+
+    #[test]
+    fn frozen_type_entry_fast_filter_excludes_weakrefs_destructors_and_finalizers() {
+        let mut reg = TypeRegistry::new();
+        let plain_tid = reg.register(TypeInfo::simple(16));
+        let mut weak_info = TypeInfo::simple(16);
+        weak_info.is_weakref = true;
+        let weak_tid = reg.register(weak_info);
+        let dtor_tid = reg.register(TypeInfo::with_destructor(16, noop_dtor));
+        let mut old_fin_info = TypeInfo::simple(16);
+        old_fin_info.old_style_finalizer = Some(noop_dtor);
+        let old_fin_tid = reg.register(old_fin_info);
+
+        reg.freeze_types();
+        let table = reg.type_info_table();
+        let base = table.as_ptr() as usize;
+        let len = table.len();
+
+        unsafe {
+            assert!(!type_entry_is_fast(0, len, plain_tid));
+            assert!(type_entry_is_fast(base, len, plain_tid));
+            assert!(!type_entry_is_fast(base, len, weak_tid));
+            assert!(!type_entry_is_fast(base, len, dtor_tid));
+            assert!(!type_entry_is_fast(base, len, old_fin_tid));
+            assert!(!type_entry_is_fast(base, len, len as u32));
+        }
     }
 }

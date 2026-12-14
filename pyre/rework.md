@@ -358,19 +358,28 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     into `Wtf8Buf` then allocates a second GC `STR`; `exception_object_matches_stop_iteration`
     is also `#[dont_look_inside]`.
 - **P5 — GC write-barrier, `try_rawmalloc_block`, and interpreter-alloc overhead. [v]**
-  - `try_gc_write_barrier_from_array` (`gc_hook.rs`) and `do_write_barrier_card`
-    (`collector.rs`) run `try_gc_owns_object` / `is_managed_heap_object`
-    (indirect hook + arena/page-bitmap/`AddressSet` check) **before** testing
-    `GCFLAG_TRACK_YOUNG_PTRS`; `try_gc_write_barrier` skips the inline flag
-    check for all non-nursery objects and always invokes the indirect hook.
+  *Closed:* `MiniMarkGC::do_write_barrier_card` (`collector.rs`) now checks
+  `is_in_nursery` and a clear `GCFLAG_TRACK_YOUNG_PTRS` bit before paying
+  `is_managed_heap_object` (`incminimark.py write_barrier_from_array`,
+  matching `do_write_barrier`). `majit-gc` publishes the singleton's frozen
+  `type_info_group` (`gctypelayout.py`) on `PUBLISHED_BUMP`, so
+  `try_alloc_nursery_fast_inline` / `alloc_*nursery_typed*` /
+  `alloc_nursery_collecting_typed` and `pyre-object` (`try_gc_alloc`,
+  `try_gc_alloc_with_placement`, `try_gc_alloc_collecting` when armed via
+  `register_gc_alloc*_hook_direct`) take the lock-free `malloc_fast` bump
+  without crossing an indirect `global_hook!` trampoline or `gc_op` mutex
+  for fast types.
+  *Remaining:*
+  - `try_gc_write_barrier_from_array` and `try_gc_write_barrier` (`gc_hook.rs`)
+    still cross the `gc_hook` boundary (`try_gc_owns_object` + indirect
+    `global_hook!` when non-nursery) for unowned bootstrap/test addresses;
+    `try_gc_write_barrier_managed` already checks `TRACK_YOUNG_PTRS` inline.
   - `#[pyre_class]` (`pyre-macros`) and dict storage boxes (`gc_storage.rs`)
     route through `alloc_young_nonmoving_typed` → `OldGen::try_rawmalloc_block`
     (`oldgen.rs`), paying `std::alloc::alloc` + **`AddressSet::insert` on every
     birth** and per-object `AddressSet::remove` + `dealloc` at minor GC instead
     of O(1) nursery bump/reset.
-  - Almost all `pyre-object` nursery allocations go through indirect
-    `global_hook!` fn pointers instead of inline `malloc_fast_bump`;
-    `w_int_gc_alloc`/`w_float_gc_alloc` use no-collect allocs and
+  - `w_int_gc_alloc`/`w_float_gc_alloc` use no-collect allocs and
     `at_outermost_activation()` (`EVAL_NESTING <= 2`) disables interpreter
     minor GC at Python call depth ≥ 3, spilling allocations straight to oldgen.
   - Hybrid-heap `is_managed_heap_object` checks (`collector.rs`) and per-pin
@@ -478,8 +487,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   and deliver F20 (process-global shared JIT + JIT enabled under `PYRE_GIL=0`).
 - **Performance fast-wins (parallel to structural chains):**
   1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
-     P5 (inline `GCFLAG_TRACK_YOUNG_PTRS` before `try_gc_owns_object`/hook;
-     inline `malloc_fast_bump`), F30 (`wasm_float_tol`).
+     F30 (`wasm_float_tol`).
   2. *Medium-term:* P1 (`w_int_gc_alloc`/`w_float_gc_alloc` lowering), P2
      (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census), P8 (zero-copy `handle_fail` for `PyFrame` portals),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
