@@ -984,6 +984,95 @@ enum WarmEntryDoor {
     FunctionEntry,
 }
 
+/// Who calls `confirm_enter_jit(*args)` once
+/// [`WarmEnterState::maybe_compile_and_run_decision`] reaches
+/// `EnterJitAssembler`.
+#[derive(Clone, Copy)]
+enum ConfirmAt {
+    /// The decision calls it while `self` is borrowed. Only for a state the
+    /// caller owns outright.
+    Here,
+    /// The decision returns `RunCompiled` unconfirmed and the caller runs
+    /// the hook after its borrow of the shared `jitdriver_sd.warmstate`
+    /// ends, so a hook that releases the GIL or re-enters the JIT does not
+    /// find that state borrowed. Nothing in the decision follows the hook,
+    /// so moving it out does not reorder any effect.
+    Caller,
+}
+
+/// The `confirm_enter_jit` hook a portal declared
+/// (`jd._confirm_enter_jit_ptr`).
+pub type ConfirmEnterJitFn = fn(&[Value]) -> bool;
+
+/// `confirm_enter_jit(*args)` for a hook copied out of the warm state.
+///
+/// Packs greens then reds into one portal tuple
+/// (`warmspot.py` `_make_hook_graph(..., onlygreens=False)`).
+pub fn call_confirm_enter_jit(
+    hook: ConfirmEnterJitFn,
+    greens: &[i64],
+    green_types: &[GreenType],
+    reds: &[Value],
+) -> bool {
+    assert_eq!(
+        greens.len(),
+        green_types.len(),
+        "confirm_enter_jit(*args): one type per green (_green_args_spec)"
+    );
+    let mut args = SmallVec::<[Value; 8]>::new();
+    for (&word, &tp) in greens.iter().zip(green_types.iter()) {
+        args.push(value_from_green_word(word, tp));
+    }
+    args.extend_from_slice(reds);
+    // Packed `args` is dead after `hook(&args)` (`get_livevars_for_roots`).
+    // The hook is the callee and roots its own locals.
+    hook(&args)
+}
+
+/// Consult the compiled-entry veto for a resolved cell.
+///
+/// `live_greens` is this invocation's arguments when the caller holds them
+/// (`warmstate.py` `maybe_compile_and_run` `confirm_enter_jit(*args)`).
+/// `None` falls back to `stored_greens`, the cell's greens
+/// (`JitCell.__init__` `setattr`, [`WarmEnterState::cell_confirm_greens`]),
+/// for key-only doors. `stored_greens` returns owned words, so a caller's
+/// borrow of the warm state ends before the hook runs.
+pub(crate) fn confirm_compiled_entry(
+    hook: ConfirmEnterJitFn,
+    live_greens: Option<&[i64]>,
+    stored_greens: impl FnOnce() -> Option<SmallVec<[i64; GREEN_INLINE]>>,
+    green_types: &[GreenType],
+    reds: &[Value],
+) -> bool {
+    let stored;
+    let greens = match live_greens {
+        Some(values) => Some(values),
+        None => {
+            stored = stored_greens();
+            stored.as_deref()
+        }
+    };
+    call_confirm_enter_jit_with(hook, greens, green_types, reds)
+}
+
+/// [`call_confirm_enter_jit`] for a door that may not hold the greens. A
+/// hook with no greens in hand refuses (`mc_diag` 95) rather than
+/// inventing a tuple.
+pub fn call_confirm_enter_jit_with(
+    hook: ConfirmEnterJitFn,
+    greens: Option<&[i64]>,
+    green_types: &[GreenType],
+    reds: &[Value],
+) -> bool {
+    match greens {
+        Some(values) => call_confirm_enter_jit(hook, values, green_types, reds),
+        None => {
+            crate::mc_diag_bump(95); // confirm_enter_jit_missing_key
+            false
+        }
+    }
+}
+
 impl std::fmt::Debug for WarmEnterState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WarmEnterState")
@@ -1143,6 +1232,7 @@ impl WarmEnterState {
         green_types: &[GreenType],
         reds: &[Value],
         door: WarmEntryDoor,
+        confirm_at: ConfirmAt,
     ) -> (HotResult, Option<Arc<JitCellToken>>) {
         let function_entry = match door {
             WarmEntryDoor::BackEdge => false,
@@ -1217,7 +1307,9 @@ impl WarmEnterState {
         };
 
         // warmstate.py maybe_compile_and_run: confirm_enter_jit before EnterJitAssembler.
-        if !self.confirm_enter_jit_if_available(greenargs, green_types, reds) {
+        if matches!(confirm_at, ConfirmAt::Here)
+            && !self.confirm_enter_jit_if_available(greenargs, green_types, reds)
+        {
             return (HotResult::NotHot, None);
         }
         (HotResult::RunCompiled, Some(procedure_token))
@@ -1250,6 +1342,12 @@ impl WarmEnterState {
         if !self.confirm_enter_jit(greens, green_types, reds) {
             return false;
         }
+        self.bound_reached_after_confirm()
+    }
+
+    /// `warmstate.py bound_reached` steps 2-3, for a caller that ran
+    /// `confirm_enter_jit(*args)` itself outside its borrow of this state.
+    pub fn bound_reached_after_confirm(&mut self) -> bool {
         self.decay_counters();
         if crate::stack_almost_full() {
             return false;
@@ -1384,6 +1482,7 @@ impl WarmEnterState {
                 green_types,
                 reds,
                 WarmEntryDoor::BackEdge,
+                ConfirmAt::Here,
             )
             .0,
             HotResult::StartTracing
@@ -1431,6 +1530,7 @@ impl WarmEnterState {
             green_types,
             reds,
             WarmEntryDoor::BackEdge,
+            ConfirmAt::Here,
         )
         .0
     }
@@ -1471,6 +1571,7 @@ impl WarmEnterState {
                 &[],
                 &[],
                 WarmEntryDoor::BackEdge,
+                ConfirmAt::Here,
             )
             .0
         {
@@ -1553,6 +1654,7 @@ impl WarmEnterState {
                 &live.types,
                 reds,
                 WarmEntryDoor::BackEdge,
+                ConfirmAt::Here,
             )
             .0;
         (result, cell)
@@ -2265,11 +2367,34 @@ impl WarmEnterState {
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
     ) -> FunctionEntryStep {
+        self.function_entry_step_confirming_at(resolved, pin_live, reds, ConfirmAt::Here)
+    }
+
+    /// [`Self::function_entry_step`] whose `RunCompiled` answer is not yet
+    /// confirmed: the caller runs `confirm_enter_jit(*args)` with
+    /// [`call_confirm_enter_jit_with`] after its borrow of this shared
+    /// state ends, and treats a refusal as `NotHot`.
+    pub fn function_entry_step_unconfirmed(
+        &mut self,
+        resolved: ResolvedJitCell,
+        reds: &[Value],
+    ) -> FunctionEntryStep {
+        self.function_entry_step_confirming_at(resolved, None, reds, ConfirmAt::Caller)
+    }
+
+    fn function_entry_step_confirming_at(
+        &mut self,
+        resolved: ResolvedJitCell,
+        pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
+        reds: &[Value],
+        confirm_at: ConfirmAt,
+    ) -> FunctionEntryStep {
         match self.maybe_compile_and_run_step(
             &resolved,
             pin_live,
             reds,
             WarmEntryDoor::FunctionEntry,
+            confirm_at,
         ) {
             (HotResult::RunCompiled, procedure_token) => {
                 FunctionEntryStep::RunCompiled(procedure_token.expect("runnable compiled token"))
@@ -2293,8 +2418,34 @@ impl WarmEnterState {
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
     ) -> (HotResult, u64, Option<Arc<JitCellToken>>) {
-        let (result, procedure_token) =
-            self.maybe_compile_and_run_step(&resolved, pin_live, reds, WarmEntryDoor::BackEdge);
+        self.back_edge_step_confirming_at(resolved, pin_live, reds, ConfirmAt::Here)
+    }
+
+    /// [`Self::back_edge_step`] whose `RunCompiled` answer is not yet
+    /// confirmed; see [`Self::function_entry_step_unconfirmed`]. A refusal
+    /// is `(NotHot, key, None)` with the same `key`.
+    pub fn back_edge_step_unconfirmed(
+        &mut self,
+        resolved: ResolvedJitCell,
+        reds: &[Value],
+    ) -> (HotResult, u64, Option<Arc<JitCellToken>>) {
+        self.back_edge_step_confirming_at(resolved, None, reds, ConfirmAt::Caller)
+    }
+
+    fn back_edge_step_confirming_at(
+        &mut self,
+        resolved: ResolvedJitCell,
+        pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
+        reds: &[Value],
+        confirm_at: ConfirmAt,
+    ) -> (HotResult, u64, Option<Arc<JitCellToken>>) {
+        let (result, procedure_token) = self.maybe_compile_and_run_step(
+            &resolved,
+            pin_live,
+            reds,
+            WarmEntryDoor::BackEdge,
+            confirm_at,
+        );
         let key = match result {
             HotResult::RunCompiled => resolved
                 .cell_key()
@@ -2313,6 +2464,7 @@ impl WarmEnterState {
         pin_live: Option<(&GreenRefPin, &mut GreenKey)>,
         reds: &[Value],
         door: WarmEntryDoor,
+        confirm_at: ConfirmAt,
     ) -> (HotResult, Option<Arc<JitCellToken>>) {
         let increment = match door {
             WarmEntryDoor::BackEdge => self.increment_threshold,
@@ -2339,6 +2491,7 @@ impl WarmEnterState {
             green_types,
             reds,
             door,
+            confirm_at,
         )
     }
 
@@ -2373,6 +2526,7 @@ impl WarmEnterState {
                 &live.types,
                 &[],
                 WarmEntryDoor::FunctionEntry,
+                ConfirmAt::Here,
             )
             .0,
             HotResult::StartTracing
@@ -2596,22 +2750,10 @@ impl WarmEnterState {
         green_types: &[GreenType],
         reds: &[Value],
     ) -> bool {
-        let Some(hook) = self.confirm_enter_jit_ptr.get() else {
-            return true;
-        };
-        assert_eq!(
-            greens.len(),
-            green_types.len(),
-            "confirm_enter_jit(*args): one type per green (_green_args_spec)"
-        );
-        let mut args = SmallVec::<[Value; 8]>::new();
-        for (&word, &tp) in greens.iter().zip(green_types.iter()) {
-            args.push(value_from_green_word(word, tp));
+        match self.confirm_enter_jit_ptr.get() {
+            Some(hook) => call_confirm_enter_jit(hook, greens, green_types, reds),
+            None => true,
         }
-        args.extend_from_slice(reds);
-        // Packed `args` is dead after `hook(&args)` (`get_livevars_for_roots`).
-        // The hook is the callee and roots its own locals.
-        hook(&args)
     }
 
     /// Call the installed `confirm_enter_jit` hook with `greenargs` when both
@@ -2625,41 +2767,19 @@ impl WarmEnterState {
         green_types: &[GreenType],
         reds: &[Value],
     ) -> bool {
-        match (self.confirm_enter_jit_ptr.get(), greens) {
-            (None, _) => true,
-            (Some(_), Some(values)) => self.confirm_enter_jit(values, green_types, reds),
-            (Some(_), None) => {
-                crate::mc_diag_bump(95); // confirm_enter_jit_missing_key
-                false
-            }
+        match self.confirm_enter_jit_ptr.get() {
+            Some(hook) => call_confirm_enter_jit_with(hook, greens, green_types, reds),
+            None => true,
         }
     }
 
-    /// Consult the compiled-entry veto for a resolved cell key.
-    ///
-    /// `live_greens` is this invocation's arguments when the caller holds
-    /// them (`warmstate.py` `maybe_compile_and_run` `confirm_enter_jit(*args)`).
-    /// `None` falls back to the cell's greens (`JitCell.__init__` `setattr`)
-    /// for key-only doors.
-    #[inline]
-    pub(crate) fn confirm_compiled_entry_for_cell_key(
+    /// The greens `JitCell.__init__` stored on the cell `cell_key`, which a
+    /// key-only door hands `confirm_enter_jit(*args)`.
+    pub(crate) fn cell_confirm_greens(
         &self,
         cell_key: u64,
-        live_greens: Option<&[i64]>,
-        green_types: &[GreenType],
-        reds: &[Value],
-    ) -> bool {
-        if self.confirm_enter_jit_ptr.get().is_none() {
-            return true;
-        }
-        let stored;
-        let greens = if let Some(values) = live_greens {
-            Some(values)
-        } else {
-            stored = self.cell_by_key(cell_key).map(|c| c.current_greens());
-            stored.as_deref()
-        };
-        self.confirm_enter_jit_if_available(greens, green_types, reds)
+    ) -> Option<SmallVec<[i64; GREEN_INLINE]>> {
+        self.cell_by_key(cell_key).map(|c| c.current_greens())
     }
 
     /// `warmspot.py` `make_driverhook_graphs` —
@@ -2669,11 +2789,10 @@ impl WarmEnterState {
     /// below the declaration can know what it said, so an interpreter installs
     /// its own here. `None` restores the no-hook default.
     ///
-    /// The entry decision calls the hook while it holds this driver's
-    /// `WarmEnterState` borrow, which every thread reaches under the GIL. The
-    /// hook must not release the GIL or re-enter the JIT; another thread's
-    /// entry decision would find the state already borrowed.
-    pub fn set_confirm_enter_jit(&mut self, hook: Option<fn(&[Value]) -> bool>) {
+    /// The doors reached through the shared `jitdriver_sd.warmstate` copy the
+    /// hook out and call it after their borrow of this state ends, so the
+    /// hook may release the GIL or re-enter the JIT.
+    pub fn set_confirm_enter_jit(&mut self, hook: Option<ConfirmEnterJitFn>) {
         self.confirm_enter_jit_ptr.set(hook);
     }
 
@@ -2683,6 +2802,12 @@ impl WarmEnterState {
     #[inline]
     pub fn has_confirm_enter_jit(&self) -> bool {
         self.confirm_enter_jit_ptr.get().is_some()
+    }
+
+    /// The installed `confirm_enter_jit` hook, copied out so the caller can
+    /// run it after its borrow of this state ends.
+    pub fn confirm_enter_jit_hook(&self) -> Option<ConfirmEnterJitFn> {
+        self.confirm_enter_jit_ptr.get()
     }
 
     /// The `make_entry_point` capture of `confirm_enter_jit`. `JitDriver`
@@ -7870,9 +7995,11 @@ mod tests {
         ws.set_confirm_enter_jit(Some(record));
 
         SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert!(ws.confirm_compiled_entry_for_cell_key(
-            cell_key,
+        let hook = ws.confirm_enter_jit_hook().expect("hook installed");
+        assert!(confirm_compiled_entry(
+            hook,
             Some(&[neg_bits as i64]),
+            || ws.cell_confirm_greens(cell_key),
             &[GreenType::Float],
             &[],
         ));
@@ -7883,7 +8010,13 @@ mod tests {
         );
 
         SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert!(ws.confirm_compiled_entry_for_cell_key(cell_key, None, &[GreenType::Float], &[],));
+        assert!(confirm_compiled_entry(
+            hook,
+            None,
+            || ws.cell_confirm_greens(cell_key),
+            &[GreenType::Float],
+            &[],
+        ));
         assert_eq!(
             SEEN.load(std::sync::atomic::Ordering::Relaxed),
             pos_bits,

@@ -6703,8 +6703,16 @@ impl<M: Clone> MetaInterp<M> {
         green_types: &[majit_ir::GreenType],
         reds: &[Value],
     ) -> bool {
+        // The hook runs after the shared warm-state borrow ends: it may
+        // release the GIL or re-enter the JIT (`warmstate.py bound_reached`).
+        let hook = self.warm_state_for_driver(jd_no).confirm_enter_jit_hook();
+        if let Some(hook) = hook
+            && !crate::warmstate::call_confirm_enter_jit(hook, greens, green_types, reds)
+        {
+            return false;
+        }
         self.warm_state_for_driver(jd_no)
-            .bound_reached_prelude(greens, green_types, reds)
+            .bound_reached_after_confirm()
     }
 
     /// `warmstate.py bound_reached` steps 4-5: install the cell if needed
@@ -13849,34 +13857,61 @@ impl<M: Clone> MetaInterp<M> {
                 .unwrap_or(false),
             "entry door used before register_jitdriver_sd/make_enter_function"
         );
-        let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
-        if !warm_state.has_confirm_enter_jit() {
-            return warm_state.back_edge_step(resolved, None, reds);
+        // `confirm_enter_jit(*args)` runs after the shared warm-state borrow
+        // ends: the hook may release the GIL or re-enter the JIT. Nothing in
+        // `maybe_compile_and_run` follows the hook, so the decision is
+        // complete before it.
+        let (hook, step) = {
+            let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
+            let hook = warm_state.confirm_enter_jit_hook();
+            (
+                hook,
+                warm_state.back_edge_step_unconfirmed(resolved.clone(), reds),
+            )
+        };
+        let Some(hook) = hook else {
+            return step;
+        };
+        if !matches!(step.0, crate::warmstate::HotResult::RunCompiled) {
+            return step;
         }
-        match Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
-            let mut live = typed_pin.live_clone(key);
-            warm_state.back_edge_step(resolved.clone(), Some((typed_pin, &mut live)), reds)
-        }) {
-            Some(step) => step,
-            None => match resolved.cell.as_ref() {
-                // Non-portal driver: `confirm_enter_jit(*args)` still needs
-                // the greens `JitCell` stored (`warmstate.py maybe_compile_and_run`).
-                Some(cell) => {
-                    let types = self
-                        .staticdata
-                        .with_jitdriver_sd(jd_no, |d| d.green_args_spec())
-                        .unwrap_or_default();
-                    let greens = cell.current_greens();
-                    if greens.len() != types.len() {
-                        return warm_state.back_edge_step(resolved, None, reds);
+        let confirmed =
+            match Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
+                let mut live = typed_pin.live_clone(key);
+                typed_pin.reload(&mut live);
+                crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
+            }) {
+                Some(confirmed) => confirmed,
+                None => match resolved.cell.as_ref() {
+                    // Non-portal driver: `confirm_enter_jit(*args)` still needs
+                    // the greens `JitCell` stored (`warmstate.py maybe_compile_and_run`).
+                    Some(cell) => {
+                        let types = self
+                            .staticdata
+                            .with_jitdriver_sd(jd_no, |d| d.green_args_spec())
+                            .unwrap_or_default();
+                        let greens = cell.current_greens();
+                        if greens.len() != types.len() {
+                            crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds)
+                        } else {
+                            let pin = crate::warmstate::GreenRefPin::pin_slices(&greens, &types);
+                            let mut live = majit_ir::GreenKey::with_types(greens.to_vec(), types);
+                            pin.reload(&mut live);
+                            crate::warmstate::call_confirm_enter_jit(
+                                hook,
+                                &live.values,
+                                &live.types,
+                                reds,
+                            )
+                        }
                     }
-                    let pin = crate::warmstate::GreenRefPin::pin_slices(&greens, &types);
-                    let mut live = majit_ir::GreenKey::with_types(greens.to_vec(), types);
-                    pin.reload(&mut live);
-                    warm_state.back_edge_step(resolved, Some((&pin, &mut live)), reds)
-                }
-                None => warm_state.back_edge_step(resolved, None, reds),
-            },
+                    None => crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds),
+                },
+            };
+        if confirmed {
+            step
+        } else {
+            (crate::warmstate::HotResult::NotHot, step.1, None)
         }
     }
 
@@ -13909,22 +13944,38 @@ impl<M: Clone> MetaInterp<M> {
                 .unwrap_or(false),
             "entry door used before register_jitdriver_sd/make_enter_function"
         );
-        let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
-        if !warm_state.has_confirm_enter_jit() {
-            return warm_state.function_entry_step(resolved, None, reds);
+        // `confirm_enter_jit(*args)` runs after the shared warm-state borrow
+        // ends; see `maybe_compile_and_run_step_on_driver`.
+        let (hook, step) = {
+            let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
+            let hook = warm_state.confirm_enter_jit_hook();
+            let step = warm_state.function_entry_step_unconfirmed(resolved.clone(), reds);
+            (hook, step)
+        };
+        let Some(hook) = hook else {
+            return step;
+        };
+        if !matches!(step, crate::warmstate::FunctionEntryStep::RunCompiled(_)) {
+            return step;
         }
-        let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
-        if let Some((values, types)) = greenargs {
+        let confirmed = if let Some((values, types)) = greenargs {
+            let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
             let key = majit_ir::GreenKey::from_greenargs(values, types);
             let mut live = pin.live_clone(&key);
-            return warm_state.function_entry_step(resolved, Some((&pin, &mut live)), reds);
-        }
-        match Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
-            let mut live = typed_pin.live_clone(key);
-            warm_state.function_entry_step(resolved.clone(), Some((typed_pin, &mut live)), reds)
-        }) {
-            Some(step) => step,
-            None => warm_state.function_entry_step(resolved, None, reds),
+            pin.reload(&mut live);
+            crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
+        } else {
+            Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
+                let mut live = typed_pin.live_clone(key);
+                typed_pin.reload(&mut live);
+                crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
+            })
+            .unwrap_or_else(|| crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds))
+        };
+        if confirmed {
+            step
+        } else {
+            crate::warmstate::FunctionEntryStep::NotHot
         }
     }
 
@@ -25848,6 +25899,83 @@ mod metainterp_static_data_tests {
             CALLS.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "confirm_enter_jit ran once before RunCompiled"
+        );
+    }
+
+    /// `warmstate.py maybe_compile_and_run` / `bound_reached` call
+    /// `confirm_enter_jit(*args)` as an ordinary callback. The shared
+    /// `jitdriver_sd.warmstate` must not be borrowed while it runs: the hook
+    /// may release the GIL, and another thread's entry then borrows the same
+    /// state.
+    #[test]
+    fn confirm_enter_jit_runs_with_the_shared_warm_state_unborrowed() {
+        let _test_gil = crate::test_gil();
+        type SharedWarm = std::rc::Rc<std::cell::RefCell<crate::warmstate::WarmEnterState>>;
+        thread_local! {
+            static WARM: std::cell::RefCell<Option<SharedWarm>> =
+                const { std::cell::RefCell::new(None) };
+            static FREE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn probe(_args: &[majit_ir::Value]) -> bool {
+            let free = WARM.with(|warm| {
+                warm.borrow()
+                    .as_ref()
+                    .is_some_and(|rc| rc.try_borrow_mut().is_ok())
+            });
+            FREE.with(|seen| seen.borrow_mut().push(free));
+            true
+        }
+
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first = crate::jitdriver::JitDriverStaticData::new(
+            vec![("g0", majit_ir::Type::Int), ("g1", majit_ir::Type::Int)],
+            vec![],
+        );
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let key = majit_ir::GreenKey::new(vec![0x7e26, 0x7e27]);
+        let mut token = majit_backend::JitCellToken::new(77);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(probe));
+        let shared = meta
+            .staticdata
+            .with_jitdriver_sd(idx0, |jd| jd.warmstate.clone())
+            .flatten()
+            .expect("make_enter_function ran at register_jitdriver_sd");
+        WARM.with(|warm| *warm.borrow_mut() = Some(shared));
+        FREE.with(|seen| seen.borrow_mut().clear());
+
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
+            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &[])
+                .0
+        };
+        assert!(matches!(decided, crate::warmstate::HotResult::RunCompiled));
+        assert!(meta.bound_reached_prelude(idx0, &key.values, &key.types, &[]));
+
+        WARM.with(|warm| *warm.borrow_mut() = None);
+        let seen = FREE.with(|seen| std::mem::take(&mut *seen.borrow_mut()));
+        assert_eq!(
+            seen,
+            [true, true],
+            "the back-edge door and bound_reached each ran the hook once, unborrowed"
         );
     }
 

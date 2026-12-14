@@ -8073,18 +8073,12 @@ impl<S: JitState> JitDriver<S> {
                     live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs);
                 let confirm_types = self.confirm_enter_jit_green_types(confirm_args);
                 let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
-                if !self
-                    .meta_shared
-                    .warm_state_ref_for_driver(jd_no)
-                    .is_some_and(|warm| {
-                        warm.confirm_compiled_entry_for_cell_key(
-                            green_key,
-                            confirm_args.map(|(v, _)| v),
-                            &confirm_types,
-                            &confirm_reds,
-                        )
-                    })
-                {
+                if !self.confirm_compiled_entry_for_cell_key(
+                    green_key,
+                    confirm_args.map(|(v, _)| v),
+                    &confirm_types,
+                    &confirm_reds,
+                ) {
                     return None;
                 }
             }
@@ -11729,17 +11723,39 @@ impl<S: JitState> JitDriver<S> {
         reds: &[Value],
     ) -> bool {
         self.has_runnable_compiled_loop(green_key)
-            && self
-                .meta_shared
-                .warm_state_ref_for_driver(self.index().unwrap_or(0))
-                .is_some_and(|warm| {
-                    warm.confirm_compiled_entry_for_cell_key(
-                        green_key,
-                        live_greens,
-                        green_types,
-                        reds,
-                    )
-                })
+            && self.confirm_compiled_entry_for_cell_key(green_key, live_greens, green_types, reds)
+    }
+
+    /// The compiled-entry veto for the cell `cell_key` on this driver
+    /// ([`crate::warmstate::confirm_compiled_entry`]). No warm state refuses.
+    /// The hook runs after the shared warm-state borrow ends: it may release
+    /// the GIL or re-enter the JIT.
+    fn confirm_compiled_entry_for_cell_key(
+        &self,
+        cell_key: u64,
+        live_greens: Option<&[i64]>,
+        green_types: &[GreenType],
+        reds: &[Value],
+    ) -> bool {
+        let jd_no = self.index().unwrap_or(0);
+        let hook = match self.meta_shared.warm_state_ref_for_driver(jd_no) {
+            Some(warm) => warm.confirm_enter_jit_hook(),
+            None => return false,
+        };
+        let Some(hook) = hook else {
+            return true;
+        };
+        crate::warmstate::confirm_compiled_entry(
+            hook,
+            live_greens,
+            || {
+                self.meta_shared
+                    .warm_state_ref_for_driver(jd_no)
+                    .and_then(|warm| warm.cell_confirm_greens(cell_key))
+            },
+            green_types,
+            reds,
+        )
     }
 
     /// The key half of [`Self::resolved_entry_procedure_token`].
