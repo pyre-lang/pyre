@@ -3722,9 +3722,17 @@ fn nullable_to_option(w: PyObjectRef) -> Option<PyObjectRef> {
 /// UTF-8 view of an rstr `STR` argument (`rstr.py` `STR.chars`).
 ///
 /// The view is not a root: re-derive it after any allocation from a rooted
-/// owner, or copy what is needed before allocating.
-unsafe fn utf8_str_as_str(name: *mut Utf8Str) -> &'static str {
-    unsafe { std::str::from_utf8_unchecked(utf8_payload_bytes(name)) }
+/// owner, or copy what is needed before allocating. `None` is a lone
+/// surrogate: `finditem_str` and the process `HashMap<String>` registry
+/// still take `&str`. Module-dict probes use the WTF-8 payload instead
+/// (`celldict.py try_unwrap_key` / `W_UnicodeObject.text_w`).
+unsafe fn utf8_str_as_str(name: *mut Utf8Str) -> Option<&'static str> {
+    let wtf8 = unsafe { pyre_object::unicodeobject::utf8_payload_wtf8(name) };
+    if unsafe { pyre_object::dictmultiobject::wtf8_key_is_utf8(wtf8) } {
+        Some(unsafe { pyre_object::dictmultiobject::wtf8_key_as_str_unchecked(wtf8) })
+    } else {
+        None
+    }
 }
 
 /// Managed `STR` for a host `&str` that has no `W_UnicodeObject` owner.
@@ -3808,12 +3816,46 @@ fn sys_modules_dict_entry(dict: PyObjectRef, name: *mut Utf8Str) -> Option<PyObj
 /// calls share one ABI.
 #[majit_macros::dont_look_inside]
 pub(crate) fn sys_modules_finditem_str(dict: PyObjectRef, name: *mut Utf8Str) -> PyObjectRef {
+    let strategy = unsafe { pyre_object::dictmultiobject::w_module_dict_strategy_or_null(dict) };
+    if !strategy.is_null() {
+        // `celldict.py getitem_str` probes the unwrapped `_utf8`, including
+        // surrogates. Neither the cell lookup nor unwrap collects.
+        return unsafe {
+            (*strategy)
+                .getitem_str(dict, pyre_object::unicodeobject::utf8_payload_wtf8(name))
+                .unwrap_or(pyre_object::PY_NULL)
+        };
+    }
     // `finditem_str` may wrap the key. Copy the chars first: an interior
     // `&str` into `STR.chars` is not a root.
-    let owned = unsafe { utf8_str_as_str(name) }.to_owned();
-    match crate::baseobjspace::finditem_str(dict, &owned) {
-        Ok(Some(m)) if !m.is_null() => m,
-        _ => pyre_object::PY_NULL,
+    if let Some(owned) = unsafe { utf8_str_as_str(name) }.map(str::to_owned) {
+        match crate::baseobjspace::finditem_str(dict, &owned) {
+            Ok(Some(m)) if !m.is_null() => m,
+            _ => pyre_object::PY_NULL,
+        }
+    } else {
+        use pyre_object::gc_roots::{pin_root, push_roots, shadow_stack_get, shadow_stack_len};
+        let _roots = push_roots();
+        let dict_slot = shadow_stack_len();
+        let _ = pin_root(dict);
+        let name_str_slot = shadow_stack_len();
+        let _ = pin_root(name as pyre_object::PyObjectRef);
+        let name_slot = shadow_stack_len();
+        let _ = pin_root(unsafe {
+            let storage = shadow_stack_get(name_str_slot) as *mut Utf8Str;
+            let wtf8 = pyre_object::unicodeobject::utf8_payload_wtf8(storage);
+            pyre_object::unicodeobject::w_str_from_storage_and_length(
+                storage,
+                pyre_object::rutf8::codepoints_in_utf8(wtf8, 0, wtf8.len()),
+            )
+        });
+        match crate::baseobjspace::finditem(
+            shadow_stack_get(dict_slot),
+            shadow_stack_get(name_slot),
+        ) {
+            Ok(Some(m)) if !m.is_null() => m,
+            _ => pyre_object::PY_NULL,
+        }
     }
 }
 
@@ -3855,13 +3897,17 @@ pub(crate) fn sys_modules_finditem_str_exact(
     dict: PyObjectRef,
     w_name: PyObjectRef,
 ) -> PyObjectRef {
+    let strategy = unsafe { pyre_object::dictmultiobject::w_module_dict_strategy_or_null(dict) };
+    if !strategy.is_null() {
+        return unsafe {
+            (*strategy)
+                .getitem_str(dict, pyre_object::w_str_get_wtf8(w_name))
+                .unwrap_or(pyre_object::PY_NULL)
+        };
+    }
     let Some(key) = (unsafe { pyre_object::w_str_get_value_opt(w_name) }) else {
         return pyre_object::PY_NULL;
     };
-    let strategy = unsafe { pyre_object::dictmultiobject::w_module_dict_strategy_or_null(dict) };
-    if !strategy.is_null() {
-        return unsafe { (*strategy).getitem_str(dict, key) }.unwrap_or(pyre_object::PY_NULL);
-    }
     let hash = unsafe { pyre_object::w_str_hash_memoized(w_name) };
     if majit_metainterp::jit::we_are_jitted() {
         let key_str = unsafe { pyre_object::unicodeobject::w_str_storage(w_name) };
@@ -3950,7 +3996,9 @@ pub(crate) fn check_sys_modules_w(w_name: PyObjectRef) -> Option<PyObjectRef> {
 /// check does not drag lock/hash helpers into `__import__`.
 #[majit_macros::dont_look_inside]
 pub(crate) fn sys_modules_registry_get(name: *mut Utf8Str) -> PyObjectRef {
-    let name = unsafe { utf8_str_as_str(name) };
+    let Some(name) = (unsafe { utf8_str_as_str(name) }) else {
+        return pyre_object::PY_NULL;
+    };
     SYS_MODULES
         .lock()
         .get(name)
@@ -7016,7 +7064,7 @@ unsafe fn bootstrap_handle_fromlist_lookup() -> PyObjectRef {
         return pyre_object::PY_NULL;
     }
     let raw = (*strategy)
-        .getdictvalue_no_unwrapping(dict, "_handle_fromlist")
+        .getdictvalue_no_unwrapping(dict, Wtf8::new("_handle_fromlist"))
         .unwrap_or(pyre_object::PY_NULL);
     if raw.is_null() {
         return pyre_object::PY_NULL;
@@ -7040,7 +7088,7 @@ unsafe fn sys_modules_exact_str(name: &str) -> PyObjectRef {
     let module_strategy = pyre_object::dictmultiobject::w_module_dict_strategy_or_null(dict);
     if !module_strategy.is_null() {
         return (*module_strategy)
-            .getitem_str(dict, name)
+            .getitem_str(dict, Wtf8::new(name))
             .unwrap_or(pyre_object::PY_NULL);
     }
     let name_str = pyre_object::with_roots!(dict => {
@@ -7494,7 +7542,7 @@ pub(crate) fn module_dict_cell_get_spec(dict: PyObjectRef) -> PyObjectRef {
     if strategy.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { (*strategy).getdictvalue_no_unwrapping(dict, "__spec__") }
+    unsafe { (*strategy).getdictvalue_no_unwrapping(dict, Wtf8::new("__spec__")) }
         .unwrap_or(pyre_object::PY_NULL)
 }
 
@@ -7529,7 +7577,7 @@ pub(crate) fn module_dict_cell_get_path(dict: PyObjectRef) -> PyObjectRef {
     if strategy.is_null() {
         return pyre_object::PY_NULL;
     }
-    unsafe { (*strategy).getdictvalue_no_unwrapping(dict, "__path__") }
+    unsafe { (*strategy).getdictvalue_no_unwrapping(dict, Wtf8::new("__path__")) }
         .unwrap_or(pyre_object::PY_NULL)
 }
 
@@ -7626,11 +7674,15 @@ pub(crate) fn dunder_import_absolute_head(
     use pyre_object::gc_roots::{pin_root, push_roots, shadow_stack_get, shadow_stack_len};
 
     // `import a.b` answers `a`.  `name.find(".")` does not allocate.
-    let dotindex = rpython_str_find_char(
-        unsafe { utf8_str_as_str(pyre_object::w_str_storage(w_name)) },
-        '.',
-        0,
-    );
+    let storage = unsafe { pyre_object::w_str_storage(w_name) };
+    let dotindex = match unsafe { utf8_str_as_str(storage) } {
+        Some(s) => rpython_str_find_char(s, '.', 0),
+        None => unsafe { utf8_payload_bytes(storage) }
+            .iter()
+            .position(|&b| b == b'.')
+            .map(|i| i as i64)
+            .unwrap_or(-1),
+    };
     if dotindex < 0 {
         return Ok(w_mod);
     }
@@ -7843,7 +7895,10 @@ pub(crate) fn dunder_import_slow(
     // `absolute_import` execs the on-disk bootstrap source under that name.
     let name = unsafe { pyre_object::w_str_storage(shadow_stack_get(name_slot)) };
     let name_s = unsafe { utf8_str_as_str(name) };
-    if matches!(name_s, "_frozen_importlib" | "_frozen_importlib_external") {
+    if matches!(
+        name_s,
+        Some("_frozen_importlib") | Some("_frozen_importlib_external")
+    ) {
         let name_wtf8 = unsafe { utf8_payload_wtf8(name) }.to_owned();
         return importhook(
             &name_wtf8,
@@ -7879,8 +7934,8 @@ pub(crate) fn dunder_import_slow(
             // raises AttributeError there instead of the KeyError the
             // interpreter entry point reports.
             let name = unsafe { pyre_object::w_str_storage(shadow_stack_get(name_slot)) };
-            let name_owned = unsafe { utf8_str_as_str(name) }.to_owned();
-            if level > 0
+            if let Some(name_owned) = unsafe { utf8_str_as_str(name) }.map(str::to_owned)
+                && level > 0
                 && !name_owned.is_empty()
                 && !(!fromlist_missing
                     && crate::baseobjspace::is_true(shadow_stack_get(fromlist_slot))?)

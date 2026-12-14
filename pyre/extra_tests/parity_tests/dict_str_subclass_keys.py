@@ -4,6 +4,7 @@
 """MapDict transitions must preserve non-exact-str key behavior."""
 
 import sys
+import types
 
 
 class MyStr(str):
@@ -59,5 +60,101 @@ except HashError:
     pass
 else:
     raise AssertionError("MapDictStrategy swallowed the key's __hash__ error")
+
+# Lone-surrogate keys are WTF-8, not UTF-8: kwargs, setattr/getattr,
+# exec dicts, and module globals must probe those bytes on both the
+# interpreter and a traced loop.
+sur = "\ud800"
+
+
+def f(**kw):
+    return kw[sur]
+
+
+assert f(**{sur: 1}) == 1
+
+obj = Holder()
+setattr(obj, sur, 2)
+assert getattr(obj, sur) == 2
+
+class SurClass:
+    pass
+
+
+setattr(SurClass, sur, 2)
+assert getattr(SurClass, sur) == 2
+
+g = {}
+exec("x = 1", g)
+g[sur] = 3
+assert g[sur] == 3
+
+globals()[sur] = 4
+assert globals()[sur] == 4
+
+mod = types.ModuleType("sur_mod")
+setattr(mod, sur, 5)
+assert getattr(mod, sur) == 5
+assert vars(mod)[sur] == 5
+
+acc = 0
+for _ in range(2000):
+    acc += f(**{sur: 1})
+    setattr(obj, sur, 2)
+    acc += getattr(obj, sur)
+    setattr(SurClass, sur, 2)
+    acc += getattr(SurClass, sur)
+    g[sur] = 3
+    acc += g[sur]
+    globals()[sur] = 4
+    acc += globals()[sur]
+assert acc == 2000 * (1 + 2 + 2 + 3 + 4)
+
+# Module-dict surrogate key identity: `_wrapkey` intern, so iteration
+# hands back one exact-str object per value (`celldict.py _wrapkey`).
+mod_sur_keys = [k for k in vars(mod) if k == sur]
+assert len(mod_sur_keys) == 1
+assert type(mod_sur_keys[0]) is str
+assert next(k for k in vars(mod) if k == sur) is next(k for k in vars(mod) if k == sur)
+
+# globals() surrogate get / set / del on a hot loop, still on the
+# module strategy (no subclass key has switched it yet).
+for _ in range(2000):
+    globals()[sur] = 7
+    assert globals()[sur] == 7
+    del globals()[sur]
+    assert sur not in globals()
+
+# Collision compare: a stored custom `__eq__` must see `len("é") == 1`
+# (`objspace.py newtext` counts code points, not UTF-8 bytes).
+class Collide:
+    last_len = None
+
+    def __hash__(self):
+        return hash("é")
+
+    def __eq__(self, other):
+        Collide.last_len = len(other)
+        return False
+
+
+probe = {}
+probe[Collide()] = 1
+assert probe.get("é") is None
+assert Collide.last_len == 1
+
+# A str-subclass key in globals() is not exact `str`
+# (`try_unwrap_key`), so the module dict switches and keeps identity.
+class GStr(str):
+    pass
+
+
+gkey = GStr("__gstr_key__")
+globals()[gkey] = 99
+got = next(k for k in globals() if k == "__gstr_key__")
+assert got is gkey
+assert globals()[gkey] == 99
+assert globals()["__gstr_key__"] == 99
+del globals()[gkey]
 
 print("OK")

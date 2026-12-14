@@ -388,13 +388,15 @@ impl DictStrategy for IdentityDictStrategy {
         key: *mut crate::unicodeobject::Utf8Str,
         mut w_value: PyObjectRef,
     ) {
-        let mut key_ref = key as PyObjectRef;
-        crate::with_roots!(w_dict, w_value, key_ref => self.switch_to_object_strategy(w_dict));
-        let key_bytes = unsafe {
-            crate::unicodeobject::utf8_payload_bytes(key_ref as *mut crate::unicodeobject::Utf8Str)
-        };
-        let key = unsafe { std::str::from_utf8_unchecked(key_bytes) };
-        crate::dictmultiobject::w_dict_setitem_str(w_dict, key, w_value);
+        let mut w_key = key as PyObjectRef;
+        crate::with_roots!(w_dict, w_key, w_value => {
+            self.switch_to_object_strategy(w_dict);
+        });
+        crate::dictmultiobject::setitem_str_on_current_strategy(
+            w_dict,
+            w_key as *mut crate::unicodeobject::Utf8Str,
+            w_value,
+        );
     }
 
     /// `dictmultiobject.py delitem` — identity-keyed remove;
