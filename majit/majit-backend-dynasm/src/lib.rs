@@ -15,6 +15,7 @@
 /// arch.rs, codebuf.rs, guard.rs, regloc.rs are from llsupport/.
 // ── Shared modules (llsupport/ parity) ──
 pub mod arch;
+pub mod assembler;
 pub mod callbuilder;
 pub mod codebuf;
 pub mod gcmap;

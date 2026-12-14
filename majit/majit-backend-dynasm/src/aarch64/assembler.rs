@@ -5550,7 +5550,11 @@ impl<'a> AssemblerARM64<'a> {
         unsafe { Self::write_redirect_branch(old_addr as usize, new_addr as usize, false) };
         // `aarch64/assembler.py redirect_call_assembler`:
         // `jl.redirect_assembler(..., newlooptoken.number)`.
-        majit_backend::redirect_assembler(old, new, new.number() as u64);
+        majit_rlib::rjitlog::redirect_assembler(
+            old as *const majit_backend::JitCellToken as u64,
+            new as *const majit_backend::JitCellToken as u64,
+            new.number() as u64,
+        );
     }
 
     // genop_* — integer arithmetic

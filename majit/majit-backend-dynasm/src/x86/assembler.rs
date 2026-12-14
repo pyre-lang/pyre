@@ -6476,7 +6476,11 @@ impl<'a> Assembler386<'a> {
         });
         // `x86/assembler.py redirect_call_assembler`:
         // `asm_adr = newlooptoken._ll_raw_start`.
-        majit_backend::redirect_assembler(old, new, new.ll_raw_start() as u64);
+        majit_rlib::rjitlog::redirect_assembler(
+            old as *const majit_backend::JitCellToken as u64,
+            new as *const majit_backend::JitCellToken as u64,
+            new.ll_raw_start() as u64,
+        );
     }
 
     // genop_* — integer arithmetic

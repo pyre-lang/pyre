@@ -821,7 +821,7 @@ impl JitlogAbortGuard {
 impl Drop for JitlogAbortGuard {
     fn drop(&mut self) {
         if self.armed {
-            crate::rjitlog::trace_aborted(self.tid);
+            majit_rlib::rjitlog::trace_aborted(self.tid);
         }
     }
 }
@@ -4570,8 +4570,9 @@ impl<M: Clone> MetaInterp<M> {
     /// `compile.py compile_trace`; `compile_loop` / `compile_retrace`
     /// leave it empty.
     fn jitlog_start_new_trace(&mut self, is_bridge: bool, descr_or_entry: u64, jd_name: &str) {
-        self.jitlog_trace_id = crate::rjitlog::start_new_trace(is_bridge, descr_or_entry, jd_name);
-        crate::rjitlog::set_addr2name(self.jitlog_addr2name_pairs());
+        self.jitlog_trace_id =
+            majit_rlib::rjitlog::start_new_trace(is_bridge, descr_or_entry, jd_name);
+        majit_rlib::rjitlog::set_addr2name(self.jitlog_addr2name_pairs());
     }
 
     /// `rjitlog.py JitLogger.start_new_trace`: snapshot metainterp_sd
@@ -4590,7 +4591,7 @@ impl<M: Clone> MetaInterp<M> {
     /// rjitlog.py `JitLogger.trace_aborted`. Binary abort marker only;
     /// warm-state abort counts stay on `abort_tracing`.
     fn jitlog_trace_aborted(&mut self) {
-        crate::rjitlog::trace_aborted(self.jitlog_trace_id);
+        majit_rlib::rjitlog::trace_aborted(self.jitlog_trace_id);
     }
 
     fn new_shell(
@@ -9801,8 +9802,8 @@ impl<M: Clone> MetaInterp<M> {
         // logger.py:15-24 wraps it in the `jit-log-noopt` section and heads the
         // dump with the traced op count. This is the only view of the trace as
         // the optimizer receives it; every other section is post-optimization.
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE,
             self.jitlog_trace_id,
             &trace.inputargs,
             &trace.ops,
@@ -10644,8 +10645,8 @@ impl<M: Clone> MetaInterp<M> {
         }
         let compile_start = Instant::now();
         // compile.py do_compile_loop: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &inputargs,
             &compiled_ops,
@@ -11172,8 +11173,8 @@ impl<M: Clone> MetaInterp<M> {
         };
         // compile.py compile_trace: start_new_trace after tracing_done.
         // Field write so it does not fight the live `ctx` borrow.
-        self.jitlog_trace_id = crate::rjitlog::start_new_trace(true, descr_id, &jd_name);
-        crate::rjitlog::set_addr2name(addr2name);
+        self.jitlog_trace_id = majit_rlib::rjitlog::start_new_trace(true, descr_id, &jd_name);
+        majit_rlib::rjitlog::set_addr2name(addr2name);
 
         let ctx = self.tracing.as_mut().unwrap();
         // pyjitpl.py compile_trace: `try: compile.compile_trace(...) finally:
@@ -11879,8 +11880,8 @@ impl<M: Clone> MetaInterp<M> {
         unroll_opt.emit_start_label = false;
 
         // compile.py UnrolledLoopData.optimize_trace: log_trace(MARK_TRACE).
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE,
             self.jitlog_trace_id,
             &trace.inputargs,
             &trace.ops,
@@ -12123,8 +12124,8 @@ impl<M: Clone> MetaInterp<M> {
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
         let compile_start = Instant::now();
         // compile.py do_compile_loop: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &inputargs,
             &combined_ops,
@@ -12348,8 +12349,8 @@ impl<M: Clone> MetaInterp<M> {
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &inputargs,
             &combined_ops,
@@ -12385,7 +12386,7 @@ impl<M: Clone> MetaInterp<M> {
 
         match result {
             Ok(info) => {
-                crate::rjitlog::log_patch_guard(
+                majit_rlib::rjitlog::log_patch_guard(
                     (fail_descr as *const dyn majit_ir::FailDescr).cast::<()>() as u64,
                     info.code_addr as u64,
                 );
@@ -13225,8 +13226,8 @@ impl<M: Clone> MetaInterp<M> {
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
         let compile_start = Instant::now();
         // compile.py do_compile_loop: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &inputargs,
             &optimized_ops,
@@ -13519,7 +13520,7 @@ impl<M: Clone> MetaInterp<M> {
                     );
                 }
                 // compile.py compile_simple_loop: jitlog.trace_aborted()
-                crate::rjitlog::trace_aborted(self.jitlog_trace_id);
+                majit_rlib::rjitlog::trace_aborted(self.jitlog_trace_id);
                 // compile.py:228-230: trace.cut_at(cut_at); return None
                 self.abort_tracing_on_compiling_driver(green_key, false);
                 self.compile_snapshot_refs.clear();
@@ -13665,8 +13666,8 @@ impl<M: Clone> MetaInterp<M> {
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
         let compile_start = Instant::now();
         // compile.py do_compile_loop: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &inputargs,
             &compiled_ops,
@@ -14855,7 +14856,6 @@ impl<M: Clone> MetaInterp<M> {
             // `cpu.redirect_call_assembler(old, new)`. A mismatch is an
             // assert inside `redirect_call_assembler`
             // (`assert old_nbargs == new_nbargs`).
-            crate::rjitlog::install_backend_hooks();
             if let Err(e) = self
                 .backend
                 .redirect_call_assembler(&old_token, &attach_token)
@@ -16044,8 +16044,8 @@ impl<M: Clone> MetaInterp<M> {
         let retrace_limit = self.warm_state_for_driver(compiling_jd).retrace_limit();
         // compile.py compile_trace → CompileData.optimize_trace:
         // log_trace(MARK_TRACE) and logger_noopt before optimize_bridge.
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE,
             self.jitlog_trace_id,
             bridge_inputargs,
             bridge_ops,
@@ -16198,8 +16198,8 @@ impl<M: Clone> MetaInterp<M> {
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
         let compile_start = Instant::now();
         // compile.py do_compile_loop: log_trace(MARK_TRACE_OPT).write(...)
-        crate::rjitlog::write_trace(
-            crate::rjitlog::MARK_TRACE_OPT,
+        majit_rlib::rjitlog::write_trace(
+            majit_rlib::rjitlog::MARK_TRACE_OPT,
             self.jitlog_trace_id,
             &entry_inputargs,
             &optimized_ops,
@@ -16884,8 +16884,8 @@ impl<M: Clone> MetaInterp<M> {
             forget_optimization_info(&optimized_ops);
             forget_optimization_info(bridge_inputargs);
             // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
-            crate::rjitlog::write_trace(
-                crate::rjitlog::MARK_TRACE_OPT,
+            majit_rlib::rjitlog::write_trace(
+                majit_rlib::rjitlog::MARK_TRACE_OPT,
                 self.jitlog_trace_id,
                 bridge_inputargs,
                 &optimized_ops,
@@ -16938,7 +16938,7 @@ impl<M: Clone> MetaInterp<M> {
             Ok(info) => {
                 // x86/assembler.py assemble_bridge: log_patch_guard after
                 // the guard JMP is patched to the new bridge.
-                crate::rjitlog::log_patch_guard(
+                majit_rlib::rjitlog::log_patch_guard(
                     (fail_descr as *const dyn majit_ir::FailDescr).cast::<()>() as u64,
                     info.code_addr as u64,
                 );
@@ -21755,6 +21755,11 @@ impl<M: Clone> MetaInterp<M> {
         self.backend.assembler_memory_stats()
     }
 
+    /// `warmspot.py` `add_finish`'s `self.metainterp_sd.cpu.finish_once()`.
+    pub fn cpu_finish_once(&self) {
+        self.backend.finish_once();
+    }
+
     /// Access the backend mutably (for advanced operations).
     pub fn backend_mut(&self) -> &BackendImpl {
         &self.backend
@@ -24179,7 +24184,7 @@ impl MetaInterpStaticData {
              before the first trace start (pyjitpl.py:2274-2281; \
              warmspot.py:1013-1017)"
         );
-        crate::rjitlog::setup_once();
+        majit_rlib::rjitlog::setup_once();
         self.debug_print_jit_starting_line();
         backend.setup_once();
         backend.vector_ext_setup_once();
@@ -34503,10 +34508,11 @@ mod tests {
         )]);
         guard.set_fail_arg_types(vec![Type::Int]);
         let ops = vec![
-            mk_op(
+            mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                crate::history::TargetToken::new_loop(0).as_jump_target_descr(),
                 &arena,
             ),
             guard,
@@ -34724,10 +34730,11 @@ mod tests {
         )]);
         guard.set_fail_arg_types(vec![Type::Int]);
         let ops = vec![
-            mk_op(
+            mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                crate::history::TargetToken::new_loop(0).as_jump_target_descr(),
                 &arena,
             ),
             guard,
@@ -38006,10 +38013,11 @@ mod tests {
             bound_operand(OpRef::input_arg_int(1), &arena),
         ]);
         let ops = vec![
-            mk_op(
+            mk_op_with_descr(
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                crate::history::TargetToken::new_loop(0).as_jump_target_descr(),
                 &arena,
             ),
             mk_op(
@@ -38273,14 +38281,14 @@ mod tests {
         }
         let log_path = std::env::temp_dir().join("pyre-retrace-tag-overflow.jitlog");
         let _ = std::fs::remove_file(&log_path);
-        if !crate::rjitlog::jitlog_enabled() {
+        if !majit_rlib::rjitlog::jitlog_enabled() {
             // `JITLOG` is process-global. The test opens it only when no
             // earlier test already did.
             unsafe { std::env::set_var("JITLOG", &log_path) };
-            crate::rjitlog::setup_once();
+            majit_rlib::rjitlog::setup_once();
         }
         assert!(
-            crate::rjitlog::jitlog_enabled(),
+            majit_rlib::rjitlog::jitlog_enabled(),
             "jitlog must be open so trace_aborted writes MARK_ABORT_TRACE"
         );
         let before_log = std::fs::read(&log_path).unwrap_or_default();
@@ -38339,7 +38347,7 @@ mod tests {
         let after_log = std::fs::read(&log_path).expect("jitlog file");
         let tid = meta.jitlog_trace_id.to_le_bytes();
         let mut needle = Vec::with_capacity(1 + tid.len());
-        needle.push(crate::rjitlog::MARK_ABORT_TRACE);
+        needle.push(majit_rlib::rjitlog::MARK_ABORT_TRACE);
         needle.extend_from_slice(&tid);
         let count_from = |bytes: &[u8]| -> usize {
             bytes.windows(needle.len()).filter(|w| *w == needle).count()

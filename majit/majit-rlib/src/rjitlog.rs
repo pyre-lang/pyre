@@ -26,6 +26,7 @@ pub const MARK_TRACE: u8 = MARK_BASE + 6;
 pub const MARK_TRACE_OPT: u8 = MARK_BASE + 7;
 pub const MARK_STITCH_BRIDGE: u8 = MARK_BASE + 9;
 pub const MARK_START_TRACE: u8 = MARK_BASE + 10;
+pub const MARK_JITLOG_COUNTER: u8 = MARK_BASE + 11;
 pub const MARK_INIT_MERGE_POINT: u8 = MARK_BASE + 12;
 pub const MARK_JITLOG_HEADER: u8 = MARK_BASE + 13;
 pub const MARK_MERGE_POINT: u8 = MARK_BASE + 14;
@@ -143,6 +144,23 @@ pub fn jitlog_enabled() -> bool {
     JITLOG_READY.load(Ordering::Relaxed)
 }
 
+/// `rjitlog.py _log_jit_counter`.
+///
+/// Upstream takes the backend `DEBUG_COUNTER` struct; pass its three fields.
+pub fn log_jit_counter(type_: u8, number: i64, i: i64) {
+    if !jitlog_enabled() {
+        return;
+    }
+    let mut state = lock();
+    if state.file.is_none() {
+        return;
+    }
+    let mut payload = encode_le_addr(number as u64).to_vec();
+    payload.push(type_);
+    payload.extend_from_slice(&encode_le_64bit(i));
+    write_marked(&mut state, MARK_JITLOG_COUNTER, &payload);
+}
+
 /// `rjitlog.py JitLogger.start_new_trace`. Increments even when disabled.
 ///
 /// `descr_or_entry` is `compute_unique_id(faildescr)` for a bridge, or
@@ -178,18 +196,9 @@ pub fn register_get_location(types: &[(u8, u8)], get_location: GetLocation) {
     state.get_location = Some(get_location);
 }
 
-/// `rpython.rlib.rjitlog.redirect_assembler` — assemblers call
-/// `majit_backend::redirect_assembler`; this is the writer they install.
-pub fn install_backend_hooks() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        majit_backend::register_redirect_assembler_log(redirect_assembler);
-    });
-}
-
-/// `rjitlog.py redirect_assembler`.
+/// `rjitlog.py redirect_assembler`. Callers pass
+/// `compute_unique_id(oldtoken)` / `compute_unique_id(newtoken)`.
 pub fn redirect_assembler(old_id: u64, new_id: u64, asm_adr: u64) {
-    install_backend_hooks();
     // `rjitlog.py redirect_assembler` writes through `jitlog_write_marked`,
     // which returns when `!jitlog_ready`.
     if !jitlog_enabled() {
@@ -624,6 +633,11 @@ pub fn encode_le_addr(val: u64) -> [u8; 8] {
     val.to_le_bytes()
 }
 
+/// `rjitlog.py encode_le_64bit`.
+fn encode_le_64bit(val: i64) -> [u8; 8] {
+    val.to_le_bytes()
+}
+
 /// `rjitlog.py int_could_be_an_address` after translation.
 fn int_could_be_an_address(x: i64) -> bool {
     !(-32768..=32767).contains(&x)
@@ -697,6 +711,7 @@ mod tests {
         assert_eq!(MARK_TRACE, 0x17);
         assert_eq!(MARK_STITCH_BRIDGE, 0x1a);
         assert_eq!(MARK_START_TRACE, 0x1b);
+        assert_eq!(MARK_JITLOG_COUNTER, 0x1c);
         assert_eq!(MARK_INIT_MERGE_POINT, 0x1d);
         assert_eq!(MARK_JITLOG_HEADER, 0x1e);
         assert_eq!(MARK_MERGE_POINT, 0x1f);
