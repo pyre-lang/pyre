@@ -7704,6 +7704,9 @@ pub fn dict_init_or_update_args(
         pyre_object::PY_NULL,
         0,
     )?;
+    // `parse_obj` returns the `_parse` `scope_w` array. Take the slice
+    // ABI only for the two `init_or_update` slots (`w_src`, `w_kwds`).
+    let scope = crate::argument::scope_array_as_slice(scope);
     let scope_base = pyre_object::gc_roots::pin_roots(&scope);
     let w_src = pyre_object::gc_roots::shadow_stack_get(scope_base);
     if !w_src.is_null() {

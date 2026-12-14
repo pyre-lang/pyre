@@ -1430,7 +1430,7 @@
       "live": [
         "at"
       ],
-      "line": 3209,
+      "line": 3212,
       "col": 19
     },
     {
@@ -1445,7 +1445,7 @@
       "live": [
         "at"
       ],
-      "line": 3223,
+      "line": 3226,
       "col": 15
     },
     {
@@ -1460,7 +1460,7 @@
       "live": [
         "t"
       ],
-      "line": 3307,
+      "line": 3310,
       "col": 19
     },
     {
@@ -1475,7 +1475,7 @@
       "live": [
         "ba"
       ],
-      "line": 3389,
+      "line": 3392,
       "col": 18
     },
     {
@@ -1490,7 +1490,7 @@
       "live": [
         "arg"
       ],
-      "line": 3447,
+      "line": 3450,
       "col": 7
     },
     {
@@ -1505,7 +1505,7 @@
       "live": [
         "arg"
       ],
-      "line": 3451,
+      "line": 3454,
       "col": 7
     },
     {
@@ -1520,7 +1520,7 @@
       "live": [
         "arg"
       ],
-      "line": 3453,
+      "line": 3456,
       "col": 17
     },
     {
@@ -1535,7 +1535,7 @@
       "live": [
         "arg"
       ],
-      "line": 3461,
+      "line": 3464,
       "col": 7
     },
     {
@@ -1550,7 +1550,7 @@
       "live": [
         "arg"
       ],
-      "line": 3527,
+      "line": 3530,
       "col": 28
     },
     {
@@ -1565,7 +1565,7 @@
       "live": [
         "arg"
       ],
-      "line": 3532,
+      "line": 3535,
       "col": 20
     },
     {
@@ -1580,7 +1580,7 @@
       "live": [
         "arg"
       ],
-      "line": 3551,
+      "line": 3554,
       "col": 7
     },
     {
@@ -1595,7 +1595,7 @@
       "live": [
         "arg"
       ],
-      "line": 3554,
+      "line": 3557,
       "col": 7
     },
     {
@@ -1610,7 +1610,7 @@
       "live": [
         "arg"
       ],
-      "line": 3560,
+      "line": 3563,
       "col": 7
     },
     {
@@ -2713,38 +2713,8 @@
     },
     {
       "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
-      "func": "pyre_module::module::_lsprof::create_spec_for_method",
-      "func_key": "pyre_module::module::_lsprof::create_spec_for_method",
-      "fn_ident": "create_spec_for_method",
-      "impl_self": null,
-      "segment": "lookup_where_pair",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_type"
-      ],
-      "line": 395,
-      "col": 17
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
-      "func": "pyre_module::module::_lsprof::prepare_spec",
-      "func_key": "pyre_module::module::_lsprof::prepare_spec",
-      "fn_ident": "prepare_spec",
-      "impl_self": null,
-      "segment": "create_spec_for_function",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "w_arg"
-      ],
-      "line": 441,
-      "col": 22
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_lsprof/mod.rs",
       "func": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@695",
+      "func_key": "pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__@1038",
       "fn_ident": "__new__",
       "impl_self": "W_Profiler",
       "segment": "check_user_subclass",
@@ -2754,7 +2724,7 @@
         "cls",
         "w_callable"
       ],
-      "line": 702,
+      "line": 1045,
       "col": 12
     },
     {
@@ -2837,7 +2807,7 @@
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@260",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "check_user_subclass",
@@ -2846,13 +2816,13 @@
       "live": [
         "cls"
       ],
-      "line": 232,
+      "line": 269,
       "col": 12
     },
     {
       "file": "pyre/pyre-module/src/module/_queue/mod.rs",
       "func": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__",
-      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@223",
+      "func_key": "pyre_module::module::_queue::simplequeue_methods::<Impl>::__new__@260",
       "fn_ident": "__new__",
       "impl_self": "W_SimpleQueue",
       "segment": "allocate_stable",
@@ -2861,7 +2831,7 @@
       "live": [
         "cls"
       ],
-      "line": 233,
+      "line": 270,
       "col": 22
     },
     {
@@ -3375,7 +3345,7 @@
     {
       "file": "pyre/pyre-module/src/module/gc/hook.rs",
       "func": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once",
-      "func_key": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once@691",
+      "func_key": "pyre_module::module::gc::hook::gc_collect_step_stats_type::<Impl>::call_once@698",
       "fn_ident": "call_once",
       "impl_self": "closure",
       "segment": "set_type_hasdict",
@@ -3384,7 +3354,7 @@
       "live": [
         "tp"
       ],
-      "line": 752,
+      "line": 759,
       "col": 17
     },
     {
@@ -3399,7 +3369,7 @@
       "live": [
         "tp"
       ],
-      "line": 908,
+      "line": 915,
       "col": 13
     },
     {

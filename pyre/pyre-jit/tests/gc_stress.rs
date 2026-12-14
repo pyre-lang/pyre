@@ -3334,13 +3334,12 @@ assert raised
     );
 }
 
-/// `parse_into_fresh_frame` copies `_match_signature`'s scope into the
-/// frame locals array after `parse_into_scope` has allocated
-/// (`space.newdict(kwargs=True)`). That array is a nursery GcArray
+/// `pycode.py PyCode.funcrun` writes `_match_signature` into
+/// `fresh_frame.locals_cells_stack_w`. That array is a nursery GcArray
 /// (`createframe_obj` `NurseryGc`); a one-byte nursery either moves it
-/// during the dict alloc or spills it old while the dict is still young.
-/// The copy must reload the array and remember it (`framework.py`
-/// `transform_generic_set`).
+/// during `_match_signature`'s `space.newdict(kwargs=True)` or spills it
+/// old while the dict is still young. Stores go through `set_ref`
+/// (`setarrayitem_gc` write-barrier).
 #[test]
 fn kwargs_dict_survives_collection_inside_parse_into_scope() {
     const CHILD: &str = "PYRE_PARSE_INTO_SCOPE_KWARGS_GC_TEST_CHILD";
@@ -3399,7 +3398,7 @@ assert saved["y"] == 8
 "#,
         "parse_into_scope_kwargs.py",
         "parse_into_scope kwargs dict",
-        "a **kwargs dict created in parse_into_scope must survive the copy into frame locals",
+        "a **kwargs dict created in parse_into_scope must survive in frame locals",
     );
 }
 

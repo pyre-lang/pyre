@@ -1815,8 +1815,11 @@ pub fn builtin_code_call_positional(
                         });
                     }
                 };
+            // `scope_array_as_slice` is a `push_roots` query safepoint; read
+            // the BuiltinCode from its slot afterwards (`pop_roots`).
+            let bound_items = crate::argument::scope_array_as_slice(bound);
             let code_now = unsafe { crate::getcode(roots.get(fn_slot)) } as PyObjectRef;
-            return unsafe { crate::builtin_code_call(code_now, &bound) };
+            return unsafe { crate::builtin_code_call(code_now, &bound_items) };
         }
     }
     unsafe { crate::builtin_code_call(current_code, current_args) }
@@ -2417,14 +2420,16 @@ fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
 }
 
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
-/// `fresh_frame.locals_cells_stack_w`. `_match_signature` takes a list;
-/// passing the virtualizable array type-unions that list with a vable
-/// slice and gives every `_match_signature` caller
-/// `ForcesVirtualOrVirtualizable` extraeffect (`get_attr_elidable` among
-/// them). Parse into a plain list, then copy under the same
-/// `access_directly` / `fresh_virtualizable` hints. The copy loop lives
-/// here so `funcrun` stays loop-free (`look_inside_graph` residualizes a
-/// loopy graph; `funcrun` is not `unroll_safe`).
+/// `fresh_frame.locals_cells_stack_w`:
+///
+/// ```python
+/// fresh_frame = jit.hint(frame, access_directly=True, fresh_virtualizable=True)
+/// args.parse_into_scope(None, fresh_frame.locals_cells_stack_w, func.qualname,
+///                      sig, func.defs_w, func.w_kw_defs)
+/// ```
+///
+/// The parse lives here so `funcrun` stays loop-free (`look_inside_graph`
+/// residualizes a loopy graph; `funcrun` is not `unroll_safe`).
 #[majit_macros::unroll_safe]
 fn parse_into_fresh_frame(
     args: &crate::argument::Arguments,
@@ -2449,8 +2454,6 @@ fn parse_into_fresh_frame(
     let frame_ptr = frame as *mut PyFrame;
     let frame_slot = pyre_object::gc_roots::publish_roots(&[frame_ptr as PyObjectRef]);
     pyre_object::gc_roots::normalize_roots(args_gc_slot, 6 + ndef);
-    let scopelen = signature.scope_length();
-    let mut scope_w: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; scopelen];
     let defaults_w: Vec<PyObjectRef> = (0..ndef)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
         .collect();
@@ -2459,7 +2462,7 @@ fn parse_into_fresh_frame(
     // `locals_cells_stack_w` is a nursery GcArray (`createframe_obj`
     // `NurseryGc` / `try_gc_alloc`) and moves. `parse_into_scope`
     // allocates (`_match_signature` `space.newdict(kwargs=True)`).
-    // Pin the array as a livevar and reload it after that call
+    // Pin the array as a livevar and reload it for that call
     // (`framework.py` `push_roots` / `pop_roots`). The getfield that
     // names it sits on `hint(frame, access_directly=True,
     // fresh_virtualizable=True)` so `jtransform.py
@@ -2476,30 +2479,12 @@ fn parse_into_fresh_frame(
     };
     args.parse_into_scope(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
-        &mut scope_w,
+        pyre_object::gc_roots::shadow_stack_get(locals_slot) as *mut pyre_object::FixedObjectArray,
         fnname,
         signature,
         &defaults_w,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
     )?;
-    let scope_base = pyre_object::gc_roots::pin_roots(&scope_w);
-    {
-        let locals = unsafe {
-            &mut *(pyre_object::gc_roots::shadow_stack_get(locals_slot)
-                as *mut pyre_object::FixedObjectArray)
-        };
-        let n = scopelen.min(locals.len());
-        let mut i = 0usize;
-        while i < n {
-            locals.set_ref(i, pyre_object::gc_roots::shadow_stack_get(scope_base + i));
-            i += 1;
-        }
-        // `framework.py transform_generic_set` write-barriers every GC store
-        // into a GC array. The loop itself cannot collect; one remember of
-        // the array that received the stores covers the batch
-        // (`incminimark.py write_barrier` / `remember_frame_locals_array`).
-        crate::pyframe::remember_frame_locals_array(locals as *mut pyre_object::FixedObjectArray);
-    }
     let frame =
         unsafe { &mut *(pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut PyFrame) };
     let fresh_frame = majit_metainterp::jit::hint_fresh_virtualizable(
@@ -2513,9 +2498,7 @@ fn parse_into_fresh_frame(
 /// `jit.hint(frame, access_directly=True, fresh_virtualizable=True)` then
 /// `Arguments.parse_into_scope` into `fresh_frame.locals_cells_stack_w`,
 /// then `init_cells` and `frame.run`. The copies pin `Arguments` across
-/// `createframe` (`ShadowStackFrameworkGCTransformer`). A getfield on a
-/// `fresh_virtualizable` is not a virtualizable access (`jtransform.py`
-/// `is_virtualizable_getset`), so the array may be passed.
+/// `createframe` (`ShadowStackFrameworkGCTransformer`).
 pub(crate) fn funcrun(func: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
     funcrun_obj(func, PY_NULL, args)
 }
@@ -2616,8 +2599,6 @@ pub(crate) fn funcrun_obj(
     // `pycode.py PyCode.funcrun` — `fresh_frame = jit.hint(frame,
     // access_directly=True, fresh_virtualizable=True)` then
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
-    // `_match_signature` never sees the virtualizable array: parse into a
-    // list, then copy under those hints (`parse_into_fresh_frame`).
     parse_into_fresh_frame(
         &parsed,
         pyre_object::gc_roots::shadow_stack_get(first_slot),
@@ -4026,7 +4007,7 @@ fn bind_from_callable(
     pos_args: &[PyObjectRef],
     keyword_names_w: &[PyObjectRef],
     keywords_w: &[PyObjectRef],
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
+) -> Result<PyObjectRef, crate::PyError> {
     let defaults = function_defaults_vec(callable);
     let w_kw_defs = unsafe { crate::function_get_kwdefaults(callable) };
     parse_builtin_signature(
@@ -4050,7 +4031,7 @@ pub fn parse_builtin_signature(
     keywords_w: &[PyObjectRef],
     defaults_w: Option<&[PyObjectRef]>,
     w_kw_defs: PyObjectRef,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
+) -> Result<PyObjectRef, crate::PyError> {
     // `Arguments::with_kw` allocates. `ShadowStackFrameworkGCTransformer.push_roots`
     // writes the whole livevar set before that call; `pin_roots` / `pin_root`
     // would query after the first write and leave later groups unpublished.
@@ -4139,7 +4120,7 @@ pub fn parse_builtin_signature(
         let npos_user = npos.saturating_sub(skip);
         crate::builtins::clinic_arity(fname, npos_user, nkw, 0, n, 0)?;
     }
-    let mut scope_w = match arguments._parse(
+    let scope_w = match arguments._parse(
         pyre_object::PY_NULL,
         sig,
         defaults.unwrap_or(&[]),
@@ -4911,14 +4892,13 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                             return Err(err);
                         }
                     };
-                    // `c_return_trace` runs application code. Publish the bound
-                    // slice before the call and read it back from those slots.
-                    let nbound = bound.len();
-                    let bound_slot = pyre_object::gc_roots::publish_roots(&bound);
-                    pyre_object::gc_roots::normalize_roots(bound_slot, nbound);
-                    let bound: Vec<PyObjectRef> = (0..nbound)
-                        .map(|index| pyre_object::gc_roots::shadow_stack_get(bound_slot + index))
-                        .collect();
+                    // `c_return_trace` runs application code. Pin the bound
+                    // `_parse` array and take the slice ABI only at the call.
+                    let bound_slot = pyre_object::gc_roots::shadow_stack_len();
+                    let _ = pyre_object::gc_roots::pin_root(bound);
+                    let bound = crate::argument::scope_array_as_slice(
+                        pyre_object::gc_roots::shadow_stack_get(bound_slot),
+                    );
                     let called = unsafe {
                         let current_code = crate::getcode(current_callable());
                         crate::builtin_code_call(current_code as pyre_object::PyObjectRef, &bound)
@@ -4982,15 +4962,16 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                         });
                     }
                 };
-                // `bound` is already the final flat slice (positional slots
-                // plus packed `*args` / `**kwargs` tail), so invoke the
-                // builtin directly — routing back through `call_callable`
-                // would re-enter `call_builtin_code_positional` and pack the
-                // tail a second time.
+                // `bound` is the `_parse` array (positional slots plus packed
+                // `*args` / `**kwargs` tail). Take the slice ABI only at the
+                // call — routing back through `call_callable` would re-enter
+                // `call_builtin_code_positional` and pack the tail a second
+                // time.
+                let bound_items = crate::argument::scope_array_as_slice(bound);
                 return unsafe {
                     crate::builtin_code_call(
                         crate::getcode(current_callable()) as pyre_object::PyObjectRef,
-                        &bound,
+                        &bound_items,
                     )
                 };
             }
