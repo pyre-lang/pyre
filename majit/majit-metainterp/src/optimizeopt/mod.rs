@@ -1784,6 +1784,10 @@ pub struct OptContext {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Copied from [`crate::jitdriver::JitDriverStaticData::stack_resident_reds`].
+    /// False (the default) keeps `optimizer.py make_constant` /
+    /// `resume.py _number_boxes` unchanged.
+    pub stack_resident_reds: bool,
     /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
     /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
     /// hold clones).
@@ -2180,20 +2184,23 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
         // asserts `b.const_value().is_none()`). A stack-resident red InputArg
         // is refused from forwarding to Const in `make_equal_to` /
         // `make_constant_box`; here only `PtrInfo::Constant` on a non-Const
-        // box checks stack residency so it stays a TAGBOX.
+        // box checks stack residency so it stays a TAGBOX, and only for a
+        // driver with `stack_resident_reds`.
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
         if box_.const_value().is_some() {
             return true;
         }
         box_.with_ptr_info(|info| match info {
             Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
-                !OptContext::ref_addr_is_stack_resident(gcref.0)
+                !(self.ctx.stack_resident_reds && OptContext::ref_addr_is_stack_resident(gcref.0))
             }
             _ => false,
         })
     }
 
     fn get_const(&self, box_: &Operand) -> (i64, majit_ir::Type) {
+        // resume.py getconst is only called after is_const. The
+        // `stack_resident_reds` gate lives in `is_const` so both agree.
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
         if let Some(value) = box_.const_value() {
             return const_value_as_word(value);
@@ -2202,8 +2209,7 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
             Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
                 (gcref.0 as i64, majit_ir::Type::Ref)
             }
-            // resume.py getconst is only called after is_const. Keep the
-            // existing unrecognized-box contract instead of panicking.
+            // Keep the existing unrecognized-box contract instead of panicking.
             _ => (0, majit_ir::Type::Int),
         })
     }
@@ -2772,6 +2778,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            stack_resident_reds: false,
             arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
@@ -3075,6 +3082,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            stack_resident_reds: false,
             arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
@@ -5014,12 +5022,12 @@ impl OptContext {
     /// Grain's reds (`Vm`, frame, `Scope`) live on the thread stack and
     /// change address every `Vm::new`. Folding such an InputArg to
     /// `ConstPtr` makes resume number it TAGCONST, so the next evaluation
-    /// has no live box to rebind. PyPy heap frames have stable GC identity
-    /// and stay foldable: only a Ref whose bits sit in this thread's stack
-    /// window is refused. Null / low sentinels (`addr <= 0x1000`) are not
-    /// stack objects.
-    fn operand_is_stack_resident_inputarg(op: &Operand) -> bool {
-        if !op.is_inputarg() {
+    /// has no live box to rebind. Applies only when this context's driver
+    /// set `stack_resident_reds`; heap-red drivers follow
+    /// `optimizer.py make_constant` / `resume.py _number_boxes`. Null /
+    /// low sentinels (`addr <= 0x1000`) are not stack objects.
+    fn operand_is_stack_resident_inputarg(&self, op: &Operand) -> bool {
+        if !self.stack_resident_reds || !op.is_inputarg() {
             return false;
         }
         match op.get_value() {
@@ -5086,10 +5094,12 @@ impl OptContext {
         // to `ConstPtr` becomes TAGCONST in resume numbering
         // (`isinstance(box, Const)` after `get_box_replacement`). The
         // next evaluation has a different stack address, so the live
-        // InputArg must stay a TAGBOX.
+        // InputArg must stay a TAGBOX. Only a driver with
+        // `stack_resident_reds` takes this exception.
         if newop.is_constant()
-            && (Self::operand_is_stack_resident_inputarg(op)
-                || (op.is_inputarg()
+            && (self.operand_is_stack_resident_inputarg(op)
+                || (self.stack_resident_reds
+                    && op.is_inputarg()
                     && newop.get_value().is_some_and(
                         |v| matches!(v, Value::Ref(g) if Self::ref_addr_is_stack_resident(g.0)),
                     )))
@@ -5764,8 +5774,9 @@ impl OptContext {
 
     /// optimizer.py make_constant(box, constbox)
     pub fn make_constant_box(&mut self, op: &Operand, value: Value) {
-        if Self::operand_is_stack_resident_inputarg(op)
-            || (op.is_inputarg()
+        if self.operand_is_stack_resident_inputarg(op)
+            || (self.stack_resident_reds
+                && op.is_inputarg()
                 && matches!(value, Value::Ref(g) if Self::ref_addr_is_stack_resident(g.0)))
         {
             return;
@@ -9486,11 +9497,12 @@ mod boxref_forwarding_tests {
 
     /// A stack-resident red InputArg must stay a TAGBOX. Folding it to
     /// `ConstPtr` drops it from resume liveboxes; the next `Vm::new` then
-    /// has no InputArg to rebind.
+    /// has no InputArg to rebind. Requires `stack_resident_reds`.
     #[test]
     fn stack_resident_inputarg_is_not_folded_to_const() {
         use majit_ir::GcRef;
         let mut ctx = OptContext::with_num_inputs_and_start_pos(0, 1, 0, 1);
+        ctx.stack_resident_reds = true;
         let (b0, ia0) = bound_inputarg_operand(Type::Ref, 0);
         let probe = 0usize;
         let stack_addr = std::ptr::addr_of!(probe) as usize;
@@ -9526,6 +9538,24 @@ mod boxref_forwarding_tests {
         let heap = Box::new(123usize);
         let heap_addr = (&*heap as *const usize) as usize;
         assert!(!OptContext::ref_addr_is_stack_resident(heap_addr));
+    }
+
+    /// Without `stack_resident_reds`, a Ref whose bits sit in the stack
+    /// window is a heap Const like any other: `optimizer.py make_constant`
+    /// folds it.
+    #[test]
+    fn stack_address_ref_folds_to_const_without_stack_resident_reds() {
+        use majit_ir::GcRef;
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(0, 1, 0, 1);
+        let (b0, ia0) = bound_inputarg_operand(Type::Ref, 0);
+        let probe = 0usize;
+        let stack_addr = std::ptr::addr_of!(probe) as usize;
+        ia0.set_value(Value::Ref(GcRef(stack_addr)));
+        ctx.make_constant_box(&b0, Value::Ref(GcRef(stack_addr)));
+        assert!(
+            b0.get_box_replacement(false).is_constant(),
+            "without stack_resident_reds a stack-address Ref folds to ConstPtr"
+        );
     }
 
     /// `make_constant` mirrors PyPy optimizer.py
