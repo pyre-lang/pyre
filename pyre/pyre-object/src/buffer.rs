@@ -20,6 +20,20 @@ pub enum RawAddressError {
     Memory,
 }
 
+/// Host `Buffer` lives inside the off-heap `BufferView` box, never as a
+/// GC object. `rclass.py getgcflavor` / `classdesc.py ClassDesc.get_param`
+/// read `_alloc_flavor_`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _alloc_flavor_Buffer: &str = "raw";
+
+/// `rlib/buffer.py` Buffer subclasses are immutable after construction.
+/// A GC field on a raw owner is `getfield_raw_r` only when the load is
+/// `_pure`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _immutable_fields_Buffer: &str = "w_obj,address,size,readonly,carrier,parent,offset";
+
 /// Flat byte storage behind a buffer-protocol exporter.
 ///
 /// `Clone` shares the storage, not the bytes: a variant holds only the

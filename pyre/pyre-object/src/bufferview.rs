@@ -231,6 +231,22 @@ pub fn addressable_window(shape: &[i64], strides: &[i64], itemsize: i64) -> (i64
     (low, high)
 }
 
+/// Host `BufferView` is the off-heap box `W_MemoryView.view` holds
+/// (`bufferview_alloc` = `Box::into_raw`), never a GC object. The custom
+/// trace walks the box contents. `rclass.py getgcflavor` /
+/// `classdesc.py ClassDesc.get_param` read `_alloc_flavor_`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _alloc_flavor_BufferView: &str = "raw";
+
+/// `buffer.py BufferView._immutable_ = True` (and the same flag on
+/// `SimpleView` / `RawBufferView` / `BufferSlice` / `BufferView1D` /
+/// `BufferViewND` / `ReadonlyWrapper`). A GC field on a raw owner is
+/// `getfield_raw_r` only when the load is `_pure`.
+#[doc(hidden)]
+#[allow(non_upper_case_globals)]
+pub const _immutable_fields_BufferView: &str = "backing,w_obj,length,w_fmt,itemsize,parent,start,step,ndim,w_shape,w_strides,offset,shape,strides,suboffsets,view";
+
 /// A view of a [`Buffer`]'s bytes with offset / shape / stride geometry and a
 /// buffer-protocol format.
 ///

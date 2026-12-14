@@ -5290,18 +5290,11 @@ impl OpcodeStepExecutor for PyFrame {
     fn load_common_constant(&mut self, cc: crate::bytecode::CommonConstant) -> Result<(), PyError> {
         // `LOAD_ASSERTION_ERROR` pushes the `AssertionError` class itself,
         // so `assert x` raises `AssertionError()` and `assert x, msg`
-        // raises `AssertionError(msg)`.  The resolution is shared with the
-        // JIT residual via `opcode_ops::load_common_constant_value`.
-        // `make_module_builtin_function_with_arity` / `make_builtin_function`
-        // collect. framework.py `gct_direct_call` / shadowstack.py `pop_roots`
-        // rewrite the frame before the push (`pyopcode.py` LOAD_ASSERTION_ERROR).
-        // `pin_root` of the frame: this graph is looked-inside, so
-        // `FrameAnchor.live()` (`dont_look_inside`) would Skip it.
-        let roots = pyre_object::gc_roots::push_roots();
-        let frame_slot = roots.base();
-        let _ = roots.pin_root(self as *mut PyFrame as PyObjectRef);
+        // raises `AssertionError(msg)`.  Every arm of
+        // `opcode_ops::load_common_constant_value` is a prebuilt object
+        // (`flowcontext.py LOAD_CONST`), so this push cannot collect.
         let val = crate::opcode_ops::load_common_constant_value(cc);
-        unsafe { &mut *(roots.get(frame_slot) as *mut PyFrame) }.push(val);
+        self.push(val);
         Ok(())
     }
 

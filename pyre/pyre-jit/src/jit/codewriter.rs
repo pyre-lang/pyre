@@ -5387,15 +5387,11 @@ fn frontend_load_const_flow_value(
     pyobject_const_ref_value(pyre_interpreter::pyframe::load_const_from_code(code, idx))
 }
 
-/// `flowcontext.py LOAD_CONST`: a prebuilt common constant is a static const
-/// push. `all` / `any` allocate a fresh builtin function in
-/// `load_common_constant_value`, so those stay a residual.
+/// `flowcontext.py LOAD_CONST`: every common constant is a static const push.
 fn frontend_load_common_constant_flow_value(
     cc: pyre_interpreter::bytecode::CommonConstant,
-) -> Option<super::flow::FlowValue> {
-    pyre_interpreter::opcode_ops::common_constant_is_prebuilt(cc).then(|| {
-        pyobject_const_ref_value(pyre_interpreter::opcode_ops::load_common_constant_value(cc))
-    })
+) -> super::flow::FlowValue {
+    pyobject_const_ref_value(pyre_interpreter::opcode_ops::load_common_constant_value(cc))
 }
 
 fn set_last_bool_exitcase(block: &super::flow::BlockRef, branch_taken: bool) {
@@ -6145,7 +6141,6 @@ struct FnPtrIndices {
     unary_negative_fn: HelperHandle,
     unary_invert_fn: HelperHandle,
     unary_positive_fn: HelperHandle,
-    load_common_constant_fn: HelperHandle,
     list_to_tuple_fn: HelperHandle,
     get_len_fn: HelperHandle,
     match_sequence_fn: HelperHandle,
@@ -6718,14 +6713,6 @@ fn register_helper_fn_pointers(
         cpu.unary_positive_fn as *const (),
         CallFlavor::MayForce,
     );
-    // `bh_load_common_constant_fn` resolves a CommonConstant discriminant;
-    // the `all`/`any` variants allocate a builtin function → `MayForce`.
-    // Appended last to preserve fn_ptr indices.
-    let load_common_constant_fn = bind(
-        assembler,
-        cpu.load_common_constant_fn as *const (),
-        CallFlavor::MayForce,
-    );
     // Comprehension/display accumulators (`bh_set_add_fn` etc.) mutate a
     // peeked container in place; a user `__hash__`/iterator may run Python
     // → `MayForce`.  Appended last to preserve fn_ptr indices.
@@ -7084,7 +7071,6 @@ fn register_helper_fn_pointers(
         for_iter_next_fn,
         for_iter_exception_match_fn,
         unary_positive_fn,
-        load_common_constant_fn,
         set_add_fn,
         set_update_fn,
         dict_update_fn,
@@ -9228,11 +9214,6 @@ impl CodeWriter {
                     idx: unary_positive_fn_idx,
                     flavor: _unary_positive_fn_flavor,
                 },
-            load_common_constant_fn:
-                HelperHandle {
-                    idx: load_common_constant_fn_idx,
-                    flavor: _load_common_constant_fn_flavor,
-                },
             list_to_tuple_fn:
                 HelperHandle {
                     idx: list_to_tuple_fn_idx,
@@ -9584,7 +9565,6 @@ impl CodeWriter {
             unary_negative_fn_idx,
             unary_invert_fn_idx,
             unary_positive_fn_idx,
-            load_common_constant_fn_idx,
             list_to_tuple_fn_idx,
             get_len_fn_idx,
             match_sequence_fn_idx,
@@ -16459,33 +16439,12 @@ impl CodeWriter {
                         // CommonConstant object). Net +1.
                         //
                         // `flowcontext.py LOAD_CONST` pushes interned
-                        // singletons (`None`, `True`, `False`, empty str, `-1`)
-                        // and builtin types as `Hlvalue::Constant`. Residualise
-                        // only the allocating variants (`all`/`any`): those
-                        // keep `load_common_constant(disc)`
-                        // → `residual_call_ir_r(load_common_constant_fn,
-                        // ListI[disc], ListR[])` with `MayForce`.
+                        // singletons (`None`, `True`, `False`, empty str, `-1`),
+                        // builtin types, and the prebuilt `all` / `any`
+                        // Functions as `Hlvalue::Constant`.
                         Instruction::LoadCommonConstant { idx } => {
                             let cc = pyre_interpreter::pyopcode::common_constant_arg(idx, op_arg);
-                            if let Some(value) = frontend_load_common_constant_flow_value(cc) {
-                                push_and_bump!(value, py_pc);
-                            } else {
-                                let disc: u32 = cc.into();
-                                let result_value = emit_graph_op_with_result(
-                                    &mut graph,
-                                    &current_block.block(),
-                                    "load_common_constant",
-                                    vec![
-                                        super::flow::FlowValue::Constant(
-                                            super::flow::Constant::signed(disc as i64),
-                                        )
-                                        .into(),
-                                    ],
-                                    Kind::Ref,
-                                    py_pc as i64,
-                                );
-                                push_and_bump!(result_value.into(), py_pc);
-                            }
+                            push_and_bump!(frontend_load_common_constant_flow_value(cc), py_pc);
                         }
 
                         // pyopcode.py `PyFrame.LOAD_LOCALS` and
@@ -22355,7 +22314,7 @@ mod tests {
             pyre_interpreter::bytecode::CommonConstant::None,
         );
         match (first, second) {
-            (Some(FlowValue::Constant(a)), Some(FlowValue::Constant(b))) => {
+            (FlowValue::Constant(a), FlowValue::Constant(b)) => {
                 assert_eq!(a.kind, Some(Kind::Ref));
                 assert_eq!(a.value, b.value);
                 assert_eq!(
@@ -22370,19 +22329,33 @@ mod tests {
     }
 
     #[test]
-    fn frontend_load_common_constant_all_stays_residual() {
+    fn frontend_load_common_constant_all_any_are_interned_refs() {
         let _test_gil = crate::TestGilGuard::acquire();
-        assert!(
-            frontend_load_common_constant_flow_value(
-                pyre_interpreter::bytecode::CommonConstant::BuiltinAll,
-            )
-            .is_none()
+        let check = |cc: pyre_interpreter::bytecode::CommonConstant, label: &str| {
+            let first = frontend_load_common_constant_flow_value(cc);
+            let second = frontend_load_common_constant_flow_value(cc);
+            match (first, second) {
+                (FlowValue::Constant(a), FlowValue::Constant(b)) => {
+                    assert_eq!(a.kind, Some(Kind::Ref));
+                    assert_eq!(a.value, b.value);
+                    assert_ne!(
+                        a.value,
+                        super::super::flow::ConstantValue::Signed(0),
+                        "LOAD_COMMON_CONSTANT {label} must be a live Ref constant"
+                    );
+                }
+                other => panic!(
+                    "LOAD_COMMON_CONSTANT {label} must be an interned Ref constant, got {other:?}"
+                ),
+            }
+        };
+        check(
+            pyre_interpreter::bytecode::CommonConstant::BuiltinAll,
+            "all",
         );
-        assert!(
-            frontend_load_common_constant_flow_value(
-                pyre_interpreter::bytecode::CommonConstant::BuiltinAny,
-            )
-            .is_none()
+        check(
+            pyre_interpreter::bytecode::CommonConstant::BuiltinAny,
+            "any",
         );
     }
 

@@ -4173,9 +4173,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // dictmultiobject.py W_BaseDictMultiIterObject is a normal GC object.
     // The six concrete Python types (forward + reversed × keys/values/items)
-    // share one payload layout and the traced `w_dict` edge, just as the
-    // W_DictMultiIter*Object subclasses do in PyPy.  Auto-register at the tail
-    // so no fixed frame/type ids shift.
+    // share one payload layout and the traced `w_dict` / `strategy` edges
+    // (`BaseIteratorImplementation`). Auto-register at the tail so no
+    // fixed frame/type ids shift.
     let w_dict_view_iterator_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::dictmultiobject::W_DICT_VIEW_ITERATOR_GC_TYPE_ID),
         || {

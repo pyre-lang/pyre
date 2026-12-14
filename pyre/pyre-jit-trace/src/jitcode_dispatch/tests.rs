@@ -16012,6 +16012,247 @@ fn build_iterators_from_args_jitcode_is_the_descr_new_leaf() {
 }
 
 #[test]
+fn itertools_constructor_jitcodes_are_new_with_vtable() {
+    // `interp_itertools.py` `W_TeeChainedListNode.__init__` /
+    // `W_TeeIterable.__init__` / `W_GroupByIterator.__init__` have no JIT
+    // hint. `malloc_typed_managed` + `fuse_boxing_alloc` records
+    // `new_with_vtable` + setfields, matching `w_zip_allocate`.
+    // `w_tee_chained_list_node_new` is a callee of harvested
+    // `tee_iterable_next_w`. The other two live only under
+    // `groupby_next_w` / descr_new / `tee` copy, which the prepass does
+    // not take as graphs; when they are harvested they
+    // must be the same shape, not `allocate_stable`.
+    let required = ["pyre_object::interp_itertools::w_tee_chained_list_node_new"];
+    let optional = [
+        "pyre_object::interp_itertools::w_tee_iterable_new",
+        "pyre_object::interp_itertools::w_groupby_iterator_new",
+    ];
+    for name in required.iter().chain(optional.iter()) {
+        let Some(jc) = crate::jitcode_runtime::pathed_jitcode(name) else {
+            assert!(
+                optional.contains(name),
+                "{name} must be a discovered jitcode"
+            );
+            eprintln!("{name} not in the prepass callee set");
+            continue;
+        };
+        let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|op| op.opname)
+            .collect();
+        eprintln!("{name} {} ops: {ops:?}", ops.len());
+        assert!(
+            ops.iter().any(|op| *op == "new_with_vtable"),
+            "{name} must box via new_with_vtable; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("residual")),
+            "{name} must not residualise allocate_stable; ops={ops:?}"
+        );
+    }
+}
+
+#[test]
+fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
+    // `generator.py` `GeneratorIterator` / `Coroutine` / `AsyncGenerator`
+    // and `memoryobject.py` `W_MemoryView.__init__` have no JIT hint.
+    // `malloc_typed_managed` + `fuse_boxing_alloc` records
+    // `new_with_vtable` + setfields, matching `w_zip_allocate`.
+    // `w_memoryview_alloc_header` is a callee of harvested memoryview
+    // methods. The three generator constructors live only under
+    // `initialize_as_generator`, which the prepass does not take as a
+    // graph; when they are harvested they must be the same shape, not
+    // `try_gc_alloc_nursery_raw`.
+    let required = ["pyre_object::memoryview::w_memoryview_alloc_header"];
+    let optional = [
+        "pyre_object::generator::w_generator_new",
+        "pyre_object::generator::w_coroutine_new",
+        "pyre_object::generator::w_async_generator_new",
+    ];
+    for name in required.iter().chain(optional.iter()) {
+        let Some(jc) = crate::jitcode_runtime::pathed_jitcode(name) else {
+            assert!(
+                optional.contains(name),
+                "{name} must be a discovered jitcode"
+            );
+            eprintln!("{name} not in the prepass callee set");
+            continue;
+        };
+        let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|op| op.opname)
+            .collect();
+        eprintln!("{name} {} ops: {ops:?}", ops.len());
+        assert!(
+            ops.iter().any(|op| *op == "new_with_vtable"),
+            "{name} must box via new_with_vtable; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op.contains("residual")),
+            "{name} must not residualise try_gc_alloc_nursery_raw; ops={ops:?}"
+        );
+    }
+}
+
+#[test]
+fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
+    // `rthread.py` `Lock.acquire` is ordinary RPython that calls
+    // `c_thread_acquirelock(self._lock, ...)`: the external leaf takes
+    // the lock handle, the caller does no address arithmetic on a GC
+    // object. `simplequeue_put` is that wrapper; `queue_push_back` and
+    // `queue_notify_one` are the native leaves.
+    let name = "pyre_module::module::_queue::simplequeue_put";
+    let jc = crate::jitcode_runtime::pathed_jitcode(name)
+        .or_else(|| crate::jitcode_runtime::named_jitcode("simplequeue_put"))
+        .expect("simplequeue_put must be a discovered jitcode");
+    let _body = jc
+        .try_body()
+        .expect("simplequeue_put body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("{name} {} ops: {ops:?}", ops.len());
+    let relocs: Vec<&str> = jc
+        .reloc_consts_i
+        .iter()
+        .filter_map(|reloc| match &reloc.kind {
+            majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("{name} residual fnaddrs: {relocs:?}");
+    assert!(
+        !ops.iter().any(|op| op.contains("getsubstruct")),
+        "{name} must not emit getsubstruct; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| *op == "int_add"),
+        "{name} must not int_add a field offset onto the queue object; ops={ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("queue_push_back")),
+        "{name} must residualise queue_push_back; relocs={relocs:?} ops={ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("queue_notify_one")),
+        "{name} must residualise queue_notify_one; relocs={relocs:?} ops={ops:?}"
+    );
+    assert!(
+        relocs
+            .iter()
+            .any(|p| p.contains("try_gc_write_barrier") || p.contains("write_barrier")),
+        "{name} must residualise the write barrier; relocs={relocs:?} ops={ops:?}"
+    );
+    // `queue_push_back` is close_stack (`rffi.call_external_function
+    // ._gctransformer_hint_close_stack_`). Without `can_collect` the
+    // backend emits no gcmap (`aarch64/opassembler.py` `_emit_call`
+    // `check_can_collect`) and a worker that collects during
+    // `before_external_block` leaves JIT gcrefs stale.
+    let mut push_back_can_collect = false;
+    for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let Some(idx) = crate::jitcode_runtime::decoded_op_descr_index(&jc.code, &op) else {
+            continue;
+        };
+        let Some(descr) = crate::jitcode_runtime::descr_ref_table().at(idx as usize) else {
+            continue;
+        };
+        let Some(call) = descr.as_call_descr() else {
+            continue;
+        };
+        let classes = call.arg_classes();
+        let can_collect = call.get_extra_info().check_can_collect();
+        eprintln!(
+            "{name} {} arg_classes={classes} can_collect={can_collect}",
+            op.opname
+        );
+        // `queue_push_back(queue, base: usize)` is `'r'` + `'i'`.
+        if classes.contains('r') && classes.contains('i') && can_collect {
+            push_back_can_collect = true;
+        }
+    }
+    assert!(
+        push_back_can_collect,
+        "{name} queue_push_back residual must check_can_collect; ops={ops:?} relocs={relocs:?}"
+    );
+}
+
+#[test]
+fn w_str_from_wtf8_managed_borrowed_jitcode_is_the_newtext_leaf() {
+    // `objspace.py` `newtext`: `rutf8.codepoints_in_utf8` then
+    // `W_UnicodeObject(s, lgt)` (`newutf8` / `w_str_from_storage_and_length`).
+    let name = "pyre_object::unicodeobject::w_str_from_wtf8_managed_borrowed";
+    let jc = crate::jitcode_runtime::pathed_jitcode(name)
+        .or_else(|| crate::jitcode_runtime::named_jitcode("w_str_from_wtf8_managed_borrowed"))
+        .expect("w_str_from_wtf8_managed_borrowed must be a discovered jitcode");
+    let _body = jc
+        .try_body()
+        .expect("w_str_from_wtf8_managed_borrowed body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("{name} {} ops: {ops:?}", ops.len());
+    let relocs: Vec<&str> = jc
+        .reloc_consts_i
+        .iter()
+        .filter_map(|reloc| match &reloc.kind {
+            majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("{name} residual fnaddrs: {relocs:?}");
+    let has_new_with_vtable = ops.iter().any(|op| *op == "new_with_vtable");
+    let newutf8_ops: Vec<&str> = crate::jitcode_runtime::newutf8_jitcode()
+        .map(|n| {
+            crate::jitcode_runtime::decoded_ops(&n.code)
+                .map(|op| op.opname)
+                .collect()
+        })
+        .unwrap_or_default();
+    let inlined_newutf8 = ops
+        .iter()
+        .any(|op| op.starts_with("inline_call_") && op.ends_with("_r"))
+        && newutf8_ops.iter().any(|op| *op == "new_with_vtable");
+    assert!(
+        has_new_with_vtable || inlined_newutf8,
+        "{name} must record new_with_vtable (body or inlined newutf8); ops={ops:?} newutf8={newutf8_ops:?}"
+    );
+    assert!(
+        relocs.iter().any(|p| p.contains("codepoints_in_utf8")),
+        "{name} must residualise codepoints_in_utf8; relocs={relocs:?} ops={ops:?}"
+    );
+    let runtime = crate::jitcode_runtime::get_runtime_jitcode_by_index(jc.index());
+    let mut saw_elidable_codepoints = false;
+    for op in crate::jitcode_runtime::decoded_ops(&jc.code) {
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let debug = crate::jitcode_runtime::call_op_effect_debug(&jc.code, &op, runtime.as_deref());
+        eprintln!("  residual {} {debug}", op.opname);
+        let ee = crate::jitcode_runtime::call_op_extraeffect(&jc.code, &op, runtime.as_deref());
+        let elidable = matches!(
+            ee,
+            Some(majit_ir::ExtraEffect::ElidableCannotRaise)
+                | Some(majit_ir::ExtraEffect::ElidableCanRaise)
+                | Some(majit_ir::ExtraEffect::ElidableOrMemoryError)
+        );
+        if elidable {
+            saw_elidable_codepoints = true;
+        }
+    }
+    assert!(
+        saw_elidable_codepoints,
+        "{name} codepoints_in_utf8 must be an elidable residual_call; ops={ops:?} relocs={relocs:?}"
+    );
+    assert!(
+        !relocs
+            .iter()
+            .any(|p| p.contains("try_gc_alloc_nursery_raw")),
+        "{name} must not residualise try_gc_alloc_nursery_raw; relocs={relocs:?} ops={ops:?}"
+    );
+}
+
+#[test]
 fn build_iterators_from_args_one_item_list_is_the_newlist_leaf() {
     // `functional.py build_iterators_from_args` length-1 arm is
     // `rlist.py ll_newlist` / `jtransform.py do_fixed_newlist` of count 1,
@@ -45162,4 +45403,46 @@ fn arguments_new_residual_funcptrs_are_constant_window() {
         );
     }
     assert!(found, "argument::Arguments::new jitcode missing");
+}
+
+/// `PyFrame::load_common_constant` / `load_common_constant_value` push a
+/// prebuilt object for every `CommonConstant` (`flowcontext.py LOAD_CONST`).
+/// The allocating `all`/`any` residual (`bh_load_common_constant_fn` /
+/// `jit_opcode_ops_load_common_constant_value` / `make_module_builtin_*`)
+/// must not remain on the handler.
+#[test]
+fn load_common_constant_handler_has_no_residual_call() {
+    let mut found = false;
+    for jc in crate::jitcode_runtime::all_jitcodes() {
+        let name = jc.name.as_str();
+        if !name.contains("load_common_constant") {
+            continue;
+        }
+        found = true;
+        let Some(body) = jc.try_body() else {
+            panic!("{name} has no body");
+        };
+        let residuals: Vec<String> = crate::jitcode_runtime::decoded_ops(&body.code)
+            .filter(|op| op.opname.starts_with("residual_call"))
+            .map(|op| format!("{}@{}", op.opname, op.pc))
+            .collect();
+        let named = jitcode_named_calls(&body.code);
+        println!("{name} residuals={residuals:?} calls={named:?}");
+        for (opname, callee) in &named {
+            if !opname.starts_with("residual_call") {
+                continue;
+            }
+            assert!(
+                !callee.contains("make_module_builtin")
+                    && !callee.contains("make_builtin_function")
+                    && !callee.contains("bh_load_common_constant")
+                    && !callee.contains("jit_opcode_ops_load_common_constant"),
+                "{name} residual {opname} callee {callee} is the retired all/any allocating path"
+            );
+        }
+    }
+    assert!(
+        found,
+        "load_common_constant handler jitcode missing from the portal closure"
+    );
 }

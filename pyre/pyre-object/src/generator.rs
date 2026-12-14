@@ -139,14 +139,13 @@ impl crate::lltype::GcType for GeneratorIterator {
 
 /// `generator.py` `GeneratorIterator` / `Coroutine` / `AsyncGenerator` and
 /// `PyFrame.initialize_as_generator` instantiate each class directly.
-/// Residualised (`@dont_look_inside`) until `GeneratorIterator`, `Coroutine`
-/// and `AsyncGenerator` each carry their own `SizeDescr` / `NewWithVtable`
-/// struct: `jtransform.rs rewrite_op_setfield` drops `ob_type` stores
-/// unconditionally, so looking inside a raw `try_gc_alloc_nursery_raw`
-/// constructor leaves `ob_type` uninitialized.
+/// `malloc_typed_managed` so `fuse_boxing_alloc` (`model.rs`) emits
+/// `new_with_vtable`; `try_gc_alloc_nursery_raw` residualises
+/// (`dont_look_inside`). `#[inline(never)]` keeps a Charon graph for the
+/// constructor, matching `w_tee_chained_list_node_new`.
 macro_rules! define_generator_ctor {
     ($fn_name:ident, $TYPE:ident, $cr_origin:expr) => {
-        #[majit_macros::dont_look_inside]
+        #[inline(never)]
         pub fn $fn_name(frame_ptr: crate::gc_hook::GCREF, pycode: PyObjectRef) -> PyObjectRef {
             let _roots = crate::gc_roots::push_roots();
             let pycode_slot = crate::gc_roots::shadow_stack_len();
@@ -166,7 +165,17 @@ macro_rules! define_generator_ctor {
             } else {
                 frame_ptr
             };
-            let value = GeneratorIterator {
+            // A generator must be GC-managed, not immortal `malloc_typed`: the
+            // collector never reaches an immortal object, so the registered
+            // `generator_object_custom_trace` (which walks the SUSPENDED frame's
+            // locals/cells/valuestack via `walk_suspended_generator_frame`) would
+            // never run, and a value live only across a `yield` would be reclaimed by
+            // a major collection — resuming the generator then dereferences freed
+            // memory. Same `malloc_fixedsize` bump as `w_exception_new_empty_impl`.
+            // `generator_object_custom_trace` already forwards `frame_ptr` as a
+            // GCREF when the frame is GC-owned. Fall back to immortal only when
+            // the GC is not installed (`malloc_typed_managed`).
+            crate::lltype::malloc_typed_managed(GeneratorIterator {
                 ob: PyObject {
                     ob_type: &$TYPE as *const PyType,
                     w_class,
@@ -186,33 +195,7 @@ macro_rules! define_generator_ctor {
                 ag_running: false,
                 w_finalizer: PY_NULL,
                 lifeline: PY_NULL,
-            };
-            // A generator must be GC-managed, not immortal `malloc_typed`: the
-            // collector never reaches an immortal object, so the registered
-            // `generator_object_custom_trace` (which walks the SUSPENDED frame's
-            // locals/cells/valuestack via `walk_suspended_generator_frame`) would
-            // never run, and a value live only across a `yield` would be reclaimed by
-            // a major collection — resuming the generator then dereferences freed
-            // memory. Same `malloc_fixedsize` bump as `w_exception_new_empty_impl`.
-            // `generator_object_custom_trace` already forwards `frame_ptr` as a
-            // GCREF when the frame is GC-owned. Fall back to immortal only when
-            // the GC is not installed.
-            let raw = crate::gc_hook::try_gc_alloc_nursery_raw(
-                W_GENERATOR_GC_TYPE_ID,
-                W_GENERATOR_OBJECT_SIZE,
-            );
-            if !raw.is_null() {
-                unsafe {
-                    std::ptr::write(raw as *mut GeneratorIterator, value);
-                }
-                crate::gc_hook::try_gc_write_barrier(raw);
-                return raw as PyObjectRef;
-            }
-            if crate::gc_hook::gc_alloc_failed_pending() {
-                PY_NULL
-            } else {
-                crate::lltype::malloc_typed(value) as PyObjectRef
-            }
+            }) as PyObjectRef
         }
     };
 }

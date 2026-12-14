@@ -505,10 +505,7 @@ impl W_BytesIO {
         let _guard = bytesio_lock(pyre_object::gc_roots::shadow_stack_get(slot));
         let this = Self::from_slot(slot);
         this.check_closed()?;
-        Ok(crate::builtins::w_memoryview_new_simple_with_owner(
-            this.buffer,
-            this.self_obj(),
-        ))
+        crate::builtins::w_memoryview_new_simple_with_owner(this.buffer, this.self_obj())
     }
 
     fn getvalue(&self) -> Result<PyObjectRef, crate::PyError> {

@@ -164,9 +164,9 @@ pub(crate) fn newmemoryview(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError
             }
         }
     }
-    Ok(unsafe {
+    unsafe {
         crate::builtins::w_memoryview_new_formatted_nd(w_obj, &fmt, itemsize, &shape, &strides)
-    })
+    }
 }
 
 fn dimensions(obj: PyObjectRef) -> Result<Vec<i64>, PyError> {
@@ -336,7 +336,7 @@ impl W_PickleBuffer {
         }
         // Normalize to the raw byte layout so an `array('i')` or other
         // non-`'B'` source still yields a byte view.
-        Ok(crate::builtins::memoryview_raw_bytes(mv))
+        crate::builtins::memoryview_raw_bytes(mv)
     }
 
     /// PEP 688 exporter slot exposed by CPython 3.14's `pickle.PickleBuffer`.
@@ -557,7 +557,7 @@ pub fn buffer_view(mut obj: PyObjectRef) -> Result<(Vec<u8>, bool), PyError> {
         // the two orders differ for a Fortran-contiguous export, so the raw
         // 1-D reinterpretation is what goes into the stream.  The only caller
         // has already refused a buffer contiguous in neither order.
-        let raw = crate::builtins::memoryview_raw_bytes(obj);
+        let raw = crate::builtins::memoryview_raw_bytes(obj)?;
         let w_data =
             pyre_object::with_roots!(obj => crate::baseobjspace::call_method(raw, "tobytes", &[]));
         if w_data.is_null() {

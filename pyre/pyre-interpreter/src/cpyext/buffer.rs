@@ -354,7 +354,13 @@ fn acquire(
         .map(pyre_object::gc_roots::shadow_stack_get)
         .unwrap_or_else(pyre_object::w_none);
     unsafe { pyre_object::cpybuffer::set_w_obj(cpy_buffer, r_obj) };
+    // `wrap_getbuffer` registers the carrier's finalizer before `buf.wrap`,
+    // so a refused memoryview allocation still releases the export.
+    fq_register_finalizer(cpy_buffer.cast());
     let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     let mv_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(mv);
     let w_obj = owner_slot
@@ -376,7 +382,6 @@ fn acquire(
         WindowOwner::CPyBuffer(pyre_object::gc_roots::shadow_stack_get(cpy_buffer_slot)
             as *mut pyre_object::cpybuffer::CPyBufferCarrier),
     );
-    fq_register_finalizer(pyre_object::gc_roots::shadow_stack_get(cpy_buffer_slot));
     let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
     unsafe {
         pyre_object::memoryview::w_memoryview_set_view(
@@ -1573,6 +1578,10 @@ pub unsafe extern "C" fn PyMemoryView_GetContiguous(
     let copy = pyre_object::gc_roots::shadow_stack_get(copy_slot);
     let w_fmt = pyre_object::gc_roots::shadow_stack_get(fmt_slot);
     let out = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && out.is_null() {
+        super::pyerrors::set_pending_error(crate::runtime_ops::fetch_memory_error());
+        return std::ptr::null_mut();
+    }
     let backing = pyre_object::buffer::Buffer::String { w_obj: copy };
     let length = block.len() as i64;
     let built = if shape.len() <= 1 {
@@ -1619,6 +1628,10 @@ fn unowned_view(
     let fmt_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(pyre_object::w_str_new_managed(format));
     let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+        super::pyerrors::set_pending_error(crate::runtime_ops::fetch_memory_error());
+        return pyre_object::PY_NULL;
+    }
     let w_obj = pyre_object::w_none();
     let built = BufferView::Raw {
         backing: Buffer::External {
@@ -1647,6 +1660,10 @@ fn unowned_view_nd(geometry: Geometry, format: &str) -> PyObjectRef {
     let fmt_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(pyre_object::w_str_new_managed(format));
     let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+        super::pyerrors::set_pending_error(crate::runtime_ops::fetch_memory_error());
+        return pyre_object::PY_NULL;
+    }
     let w_obj = pyre_object::w_none();
     let built = carrier_for(
         geometry,

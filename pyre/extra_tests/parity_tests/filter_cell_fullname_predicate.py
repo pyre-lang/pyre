@@ -56,4 +56,68 @@ for i in range(400):
     got = loader.get_names(SampleCase)
     assert got == ["test_1"], (i, got)
 
+# LOAD_COMMON_CONSTANT all/any must be the original builtins.all / builtins.any
+# objects (`interp2app.get_function`). Rebinding builtins.all while the
+# function globals still name the original must keep the inlined genexpr
+# path (IS_OP holds); the wrapper must not run.
+import builtins
+import sys
+
+real_all = builtins.all
+real_any = builtins.any
+
+
+def f_all(xs):
+    return all(x > 0 for x in xs)
+
+
+def f_any(xs):
+    return any(x < 0 for x in xs)
+
+
+f_all.__globals__["all"] = real_all
+f_any.__globals__["any"] = real_any
+all_wraps = []
+any_wraps = []
+
+
+def wrap_all(iterable):
+    all_wraps.append(1)
+    return real_all(iterable)
+
+
+def wrap_any(iterable):
+    any_wraps.append(1)
+    return real_any(iterable)
+
+
+builtins.all = wrap_all
+builtins.any = wrap_any
+ccalls = []
+
+
+def prof(frame, event, arg):
+    if event == "c_call":
+        name = getattr(arg, "__name__", None)
+        if name in ("all", "any"):
+            ccalls.append(name)
+    return prof
+
+
+sys.setprofile(prof)
+try:
+    assert f_all([1, 2, 3]) is True
+    assert f_any([1, 2, -1]) is True
+    for _ in range(5000):
+        assert f_all([1, 2, 3]) is True
+finally:
+    sys.setprofile(None)
+builtins.all = real_all
+builtins.any = real_any
+del f_all.__globals__["all"]
+del f_any.__globals__["any"]
+assert all_wraps == [], all_wraps
+assert any_wraps == [], any_wraps
+assert ccalls == [], ccalls
+
 print("OK")

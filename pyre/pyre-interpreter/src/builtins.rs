@@ -152,17 +152,20 @@ unsafe fn memoryview_wrap_dims(dims: &[i64]) -> PyObjectRef {
 /// off-heap box alive and updated in place, so the clone reads post-collection
 /// refs.  Keep this as a concrete operation, matching PyPy's `copy`, rather
 /// than passing a Rust closure through the translated graph.
-unsafe fn w_memoryview_copy_derived(mv_src: PyObjectRef) -> PyObjectRef {
+unsafe fn w_memoryview_copy_derived(mv_src: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv_src);
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_src = pyre_object::gc_roots::shadow_stack_get(sp);
         let view = pyre_object::memoryview::w_memoryview_view(r_src).clone();
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        mv
+        Ok(mv)
     }
 }
 
@@ -171,12 +174,17 @@ unsafe fn w_memoryview_copy_derived(mv_src: PyObjectRef) -> PyObjectRef {
 /// This is deliberately separate from [`w_memoryview_copy_derived`], just as
 /// the two constructions are separate upstream; a callback-valued helper
 /// would manufacture an `FnOnce::call_once` graph with no RPython analogue.
-unsafe fn w_memoryview_readonly_derived(mv_src: PyObjectRef) -> PyObjectRef {
+unsafe fn w_memoryview_readonly_derived(
+    mv_src: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv_src);
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_src = pyre_object::gc_roots::shadow_stack_get(sp);
         let src_view = pyre_object::memoryview::w_memoryview_view(r_src);
         let view = pyre_object::bufferview::BufferView::Readonly {
@@ -185,7 +193,7 @@ unsafe fn w_memoryview_readonly_derived(mv_src: PyObjectRef) -> PyObjectRef {
         };
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        mv
+        Ok(mv)
     }
 }
 
@@ -194,13 +202,20 @@ unsafe fn w_memoryview_readonly_derived(mv_src: PyObjectRef) -> PyObjectRef {
 /// memoryview and the fresh format object are pinned across the header
 /// allocation (the sole collection point); the source view then clones over
 /// as the boxed parent with post-collection refs.
-unsafe fn w_memoryview_cast_1d(mv_src: PyObjectRef, fmt: &str, itemsize: i64) -> PyObjectRef {
+unsafe fn w_memoryview_cast_1d(
+    mv_src: PyObjectRef,
+    fmt: &str,
+    itemsize: i64,
+) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv_src);
         let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(fmt));
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_src = pyre_object::gc_roots::shadow_stack_get(sp);
         let r_fmt = pyre_object::gc_roots::shadow_stack_get(sp + 1);
         let src_view = pyre_object::memoryview::w_memoryview_view(r_src);
@@ -212,7 +227,7 @@ unsafe fn w_memoryview_cast_1d(mv_src: PyObjectRef, fmt: &str, itemsize: i64) ->
         };
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        mv
+        Ok(mv)
     }
 }
 
@@ -224,7 +239,7 @@ unsafe fn w_memoryview_cast_1d(mv_src: PyObjectRef, fmt: &str, itemsize: i64) ->
 /// format, ndim, itemsize, shape and strides and marks the result contiguous
 /// both ways — so it takes an `'A'`-order source.  The caller owns the
 /// contiguity check; this only reinterprets.
-pub(crate) fn memoryview_raw_bytes(mv: PyObjectRef) -> PyObjectRef {
+pub(crate) fn memoryview_raw_bytes(mv: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
     unsafe { w_memoryview_cast_1d(mv, "B", 1) }
 }
 
@@ -238,7 +253,7 @@ unsafe fn w_memoryview_cast_nd(
     itemsize: i64,
     shape: &[i64],
     strides: &[i64],
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
@@ -250,6 +265,9 @@ unsafe fn w_memoryview_cast_nd(
         let _ = pyre_object::gc_roots::pin_root(memoryview_wrap_dims(shape));
         let _ = pyre_object::gc_roots::pin_root(memoryview_wrap_dims(strides));
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_src = pyre_object::gc_roots::shadow_stack_get(sp);
         let r_fmt = pyre_object::gc_roots::shadow_stack_get(sp + 1);
         let r_shape = pyre_object::gc_roots::shadow_stack_get(sp + 2);
@@ -269,7 +287,7 @@ unsafe fn w_memoryview_cast_nd(
         };
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        mv
+        Ok(mv)
     }
 }
 
@@ -283,7 +301,7 @@ pub(crate) unsafe fn w_memoryview_new_formatted_nd(
     itemsize: i64,
     shape: &[i64],
     strides: &[i64],
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
     unsafe { w_memoryview_cast_nd(mv_src, fmt, itemsize, shape, strides) }
 }
 
@@ -300,7 +318,7 @@ unsafe fn w_memoryview_new_plain(
     fmt: &str,
     itemsize: i64,
     length: i64,
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
     use pyre_object::bufferview::BufferView;
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
@@ -317,6 +335,9 @@ unsafe fn w_memoryview_new_plain(
         }
         // Root view over an exporter: it owns the backing's buffer export.
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, true);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let mv_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv);
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
@@ -349,7 +370,7 @@ unsafe fn w_memoryview_new_plain(
         let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
         memoryview_register_finalizer(mv);
-        mv
+        Ok(mv)
     }
 }
 
@@ -360,12 +381,15 @@ unsafe fn w_memoryview_new_plain(
 pub(crate) fn w_memoryview_new_simple_with_owner(
     w_backing: PyObjectRef,
     w_obj: PyObjectRef,
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
     use pyre_object::bufferview::BufferView;
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::pin_roots(&[w_backing, w_obj]);
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, true);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let mv_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv);
         let r_backing = pyre_object::gc_roots::shadow_stack_get(sp);
@@ -382,7 +406,7 @@ pub(crate) fn w_memoryview_new_simple_with_owner(
         let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
         memoryview_register_finalizer(mv);
-        mv
+        Ok(mv)
     }
 }
 
@@ -400,7 +424,10 @@ pub(crate) fn w_memoryview_new_simple_with_owner(
 /// NULL" says.  The window names memory the caller owns for the length of one
 /// call, so the caller releases the view when that call returns rather than
 /// leaving a stashed one able to write into memory that is gone.
-pub(crate) fn w_memoryview_new_raw_window(address: usize, length: usize) -> PyObjectRef {
+pub(crate) fn w_memoryview_new_raw_window(
+    address: usize,
+    length: usize,
+) -> Result<PyObjectRef, crate::PyError> {
     use pyre_object::buffer::Buffer;
     use pyre_object::bufferview::BufferView;
     unsafe {
@@ -408,6 +435,9 @@ pub(crate) fn w_memoryview_new_raw_window(address: usize, length: usize) -> PyOb
         // `bufferview_alloc` the same way `w_memoryview_new_plain` does.
         let _roots = pyre_object::gc_roots::push_roots();
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let mv_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv);
         let view = BufferView::Simple {
@@ -423,7 +453,7 @@ pub(crate) fn w_memoryview_new_raw_window(address: usize, length: usize) -> PyOb
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        mv
+        Ok(mv)
     }
 }
 
@@ -435,7 +465,7 @@ unsafe fn w_memoryview_new_mmap(
     address: usize,
     length: usize,
     readonly: bool,
-) -> PyObjectRef {
+) -> Result<PyObjectRef, crate::PyError> {
     use pyre_object::buffer::Buffer;
     use pyre_object::bufferview::BufferView;
     unsafe {
@@ -443,6 +473,9 @@ unsafe fn w_memoryview_new_mmap(
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, true);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
         let view = BufferView::Simple {
             backing: Buffer::External {
@@ -461,7 +494,7 @@ unsafe fn w_memoryview_new_mmap(
         // must keep it from being unmapped while this view can still read it.
         pyre_object::buffer::external_buffer_acquire(r_obj);
         memoryview_register_finalizer(mv);
-        mv
+        Ok(mv)
     }
 }
 
@@ -619,16 +652,24 @@ unsafe fn w_memoryview_new_python_buffer(
             ));
         }
 
+        // The outer header is allocated before the export is taken, so a
+        // refused allocation leaves nothing acquired to release.
+        let outer = w_memoryview_alloc_header(false, true);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && outer.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let _ = pyre_object::gc_roots::pin_root(outer);
+        let outer_slot = sp + 4;
         // PyObject_GetBuffer(ret, buffer, flags): the returned memoryview may
         // not be released while this copied Py_buffer is outstanding.
-        w_memoryview_exports_incref(r_ret);
+        w_memoryview_exports_incref(pyre_object::gc_roots::shadow_stack_get(ret_slot));
         let wrapper = w_buffer_wrapper_new(
             pyre_object::gc_roots::shadow_stack_get(ret_slot),
             pyre_object::gc_roots::shadow_stack_get(sp),
         );
         let _ = pyre_object::gc_roots::pin_root(wrapper);
-        let wrapper_slot = sp + 4;
-        let outer = w_memoryview_alloc_header(false, true);
+        let wrapper_slot = sp + 5;
+        let outer = pyre_object::gc_roots::shadow_stack_get(outer_slot);
         let r_ret = pyre_object::gc_roots::shadow_stack_get(ret_slot);
         let r_wrapper = pyre_object::gc_roots::shadow_stack_get(wrapper_slot);
         let copied = w_memoryview_view(r_ret).clone_with_obj(r_wrapper);
@@ -724,7 +765,7 @@ fn w_memoryview_new_with_flags_impl(
             // `W_MemoryView.copy` shares the source's (immutable) view; the
             // clone preserves the variant, so copying a sliced / plain view
             // keeps its zero-copy window and derived geometry.
-            return Ok(w_memoryview_copy_derived(w_obj));
+            return w_memoryview_copy_derived(w_obj);
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((address, length)) = (hooks.mini_buffer_params)(w_obj)
@@ -735,6 +776,9 @@ fn w_memoryview_new_with_flags_impl(
             let owner_slot = roots.base();
             let _ = roots.pin_root(w_obj);
             let mv = w_memoryview_alloc_header(false, true);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             let owner = roots.get(owner_slot);
             let view = BufferView::Simple {
                 backing: Buffer::External {
@@ -755,12 +799,12 @@ fn w_memoryview_new_with_flags_impl(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
         ) {
             let (address, length, readonly) = view.map_err(crate::PyError::value_error)?;
-            return Ok(w_memoryview_new_mmap(
+            return w_memoryview_new_mmap(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 address,
                 length,
                 readonly,
-            ));
+            );
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing_obj, offset, byte_len, fmt, itemsize, shape)) =
@@ -784,6 +828,9 @@ fn w_memoryview_new_with_flags_impl(
             let _ = pyre_object::gc_roots::pin_root(memoryview_wrap_dims(&shape_i64));
             let _ = pyre_object::gc_roots::pin_root(memoryview_wrap_dims(&strides));
             let mv = w_memoryview_alloc_header(false, true);
+            if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+                return Err(crate::runtime_ops::fetch_memory_error());
+            }
             let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
             let r_backing = pyre_object::gc_roots::shadow_stack_get(sp + 1);
             let r_fmt = pyre_object::gc_roots::shadow_stack_get(sp + 2);
@@ -843,12 +890,12 @@ fn w_memoryview_new_with_flags_impl(
         // A plain view derives its geometry: a bytes / bytearray backing builds
         // a `SimpleView`, an array.array a `RawBufferView` (readonly follows the
         // backing kind).
-        Ok(w_memoryview_new_plain(
+        w_memoryview_new_plain(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
             &fmt,
             itemsize,
             byte_len as i64,
-        ))
+        )
     }
 }
 
@@ -1258,6 +1305,9 @@ unsafe fn memoryview_slice_view(
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::pin_roots(&[mv, index]);
         let sliced = w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && sliced.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_mv = pyre_object::gc_roots::shadow_stack_get(sp);
         let snapshot = w_memoryview_view(r_mv).clone();
         w_memoryview_set_view(sliced, bufferview_alloc(snapshot));
@@ -2112,7 +2162,7 @@ fn memoryview_cast(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
             ));
         }
         if !has_shape {
-            return Ok(w_memoryview_cast_1d(mv, &fmt, new_itemsize));
+            return w_memoryview_cast_1d(mv, &fmt, new_itemsize);
         }
         // `copy_shape` then `cast_to_ND`: every extent must be positive — a
         // dimension may be empty in general, but not for a cast — and only
@@ -2140,13 +2190,7 @@ fn memoryview_cast(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
             ));
         }
         let strides_v = strides_from_shape(&dims, new_itemsize);
-        Ok(w_memoryview_cast_nd(
-            mv,
-            &fmt,
-            new_itemsize,
-            &dims,
-            &strides_v,
-        ))
+        w_memoryview_cast_nd(mv, &fmt, new_itemsize, &dims, &strides_v)
     }
 }
 
@@ -2162,7 +2206,7 @@ fn memoryview_toreadonly(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
             ));
         }
         // `ReadonlyWrapper(self.view)` (memoryobject.py).
-        Ok(w_memoryview_readonly_derived(mv))
+        w_memoryview_readonly_derived(mv)
     }
 }
 
@@ -2287,12 +2331,17 @@ unsafe fn memoryview_call_python_release_unraisable(
 /// `PyMemoryView_FromBuffer(buffer)` in `releasebuffer_call_python`, followed
 /// by `_Py_MEMORYVIEW_RESTRICTED`.  The snapshot owns no second native export:
 /// it exists only for the duration of the release callback.
-unsafe fn w_memoryview_new_restricted_snapshot(source: PyObjectRef) -> PyObjectRef {
+unsafe fn w_memoryview_new_restricted_snapshot(
+    source: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(source);
         let restricted = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && restricted.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let r_source = pyre_object::gc_roots::shadow_stack_get(sp);
         let snapshot = pyre_object::memoryview::w_memoryview_view(r_source).clone();
         pyre_object::memoryview::w_memoryview_set_view(
@@ -2300,7 +2349,7 @@ unsafe fn w_memoryview_new_restricted_snapshot(source: PyObjectRef) -> PyObjectR
             pyre_object::memoryview::bufferview_alloc(snapshot),
         );
         pyre_object::memoryview::w_memoryview_set_restricted(restricted, true);
-        restricted
+        Ok(restricted)
     }
 }
 
@@ -2317,8 +2366,28 @@ unsafe fn memoryview_release_native_python_slot(exporter: PyObjectRef, source: P
             return;
         };
         let _ = pyre_object::gc_roots::pin_root(descr);
-        let restricted =
-            w_memoryview_new_restricted_snapshot(pyre_object::gc_roots::shadow_stack_get(sp + 1));
+        let restricted = match w_memoryview_new_restricted_snapshot(
+            pyre_object::gc_roots::shadow_stack_get(sp + 1),
+        ) {
+            Ok(restricted) => restricted,
+            Err(mut error) => {
+                let r_exporter = pyre_object::gc_roots::shadow_stack_get(sp);
+                error.write_unraisable_with_traceback(
+                    w_none(),
+                    rustpython_wtf8::Wtf8::new(
+                        format!(
+                            "in __release_buffer__ of {}",
+                            crate::baseobjspace::object_functionstr_type_name(r_exporter)
+                        )
+                        .as_str(),
+                    ),
+                    r_exporter,
+                    true,
+                    rustpython_wtf8::Wtf8::new(""),
+                );
+                return;
+            }
+        };
         let _ = pyre_object::gc_roots::pin_root(restricted);
         memoryview_call_python_release_unraisable(
             pyre_object::gc_roots::shadow_stack_get(sp),
@@ -4802,26 +4871,12 @@ pub fn install_default_builtins(mut ns: PyObjectRef) {
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "any",
-        || {
-            crate::gateway::make_module_builtin_function_with_arity_and_sig(
-                "any",
-                builtin_any,
-                1,
-                crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-            )
-        },
+        prebuilt_builtin_any,
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
         "all",
-        || {
-            crate::gateway::make_module_builtin_function_with_arity_and_sig(
-                "all",
-                builtin_all,
-                1,
-                crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
-            )
-        },
+        prebuilt_builtin_all,
     );
     crate::module_ns_get_or_insert_with(
         pyre_object::gc_roots::shadow_stack_get(ns_slot),
@@ -24930,6 +24985,39 @@ fn sort_compare_for(base: usize, len: usize, keyed: bool) -> SortCompare {
     } else {
         SortCompare::Generic(base)
     }
+}
+
+/// Process-global `builtins.any`. One `Function` per space, matching
+/// `interp2app.get_function` / `space.fromcache(GatewayCache)`.
+/// MiniMark rewrites the slot (`RootedOnceRef::try_register` /
+/// `gc_hook::try_gc_add_root`). Elidable: the identity is stable after the
+/// first `install_default_builtins` call, the same way the GatewayCache
+/// lookup is.
+#[majit_macros::elidable]
+pub fn prebuilt_builtin_any() -> PyObjectRef {
+    static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
+    CELL.get_or_init(|| {
+        crate::gateway::make_module_builtin_function_with_arity_and_sig(
+            "any",
+            builtin_any,
+            1,
+            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+        )
+    })
+}
+
+/// Process-global `builtins.all`. Twin of [`prebuilt_builtin_any`].
+#[majit_macros::elidable]
+pub fn prebuilt_builtin_all() -> PyObjectRef {
+    static CELL: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
+    CELL.get_or_init(|| {
+        crate::gateway::make_module_builtin_function_with_arity_and_sig(
+            "all",
+            builtin_all,
+            1,
+            crate::gateway::Signature::new(vec!["iterable"], None, None, 0, 1),
+        )
+    })
 }
 
 /// `any(iterable)` — PyPy: operation.py any
