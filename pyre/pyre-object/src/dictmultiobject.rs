@@ -272,7 +272,7 @@ unsafe fn try_unwrap_key(key: PyObjectRef) -> Option<&'static rustpython_wtf8::W
 /// `rutf8.codepoints_in_utf8` as `_length`. [`crate::unicodeobject::w_str_from_storage`]
 /// assumes ASCII (byte length as the code-point count).
 #[inline]
-unsafe fn wrap_str_storage(key: *mut Utf8Str) -> PyObjectRef {
+pub(crate) unsafe fn wrap_str_storage(key: *mut Utf8Str) -> PyObjectRef {
     let n = if key.is_null() {
         0
     } else {
@@ -2780,12 +2780,12 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
     let roots = crate::gc_roots::push_roots();
     let dict_slot = roots.base();
     let obj = roots.pin_root(obj);
-    // Snapshot names and raw cells before `_wrapkey` (a collecting nursery
-    // birth). The module-dict header and strategy box are
+    // Snapshot stored blocks and raw cells before `_wrapkey` (a collecting
+    // nursery birth). The module-dict header and strategy box are
     // `malloc_fixedsize` and can move. Cells stay wrapped here so
     // `unwrap_cell` (which may allocate) runs in the destination copy
     // loop, after the strategy pointer is no longer live.
-    let mut key_strs = Vec::new();
+    let mut key_blocks = Vec::new();
     let mut values = Vec::new();
     {
         let raw = &mut *(obj as *mut W_ModuleDictObject);
@@ -2793,24 +2793,25 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
         debug_assert_eq!(holder.strategy_kind(), StrategyKind::Module);
         let storage = &*(raw.dstorage as *mut crate::celldict::ModuleDictStorage);
         for (k, v) in storage.iter() {
-            key_strs.push(k.as_wtf8().to_owned());
+            key_blocks.push(k.0 as PyObjectRef);
             values.push(*v);
         }
     }
     let values_base = roots.pin_roots(&values);
+    let blocks_base = roots.pin_roots(&key_blocks);
     // `celldict.py switch_to_object_strategy`: `get_empty_storage`, then
     // the `_wrapkey` / `unwrap_cell` copy into `d_new`. Box the empty
     // `RDict` so `_ll_malloc_entries` stores the array into a
     // collector-owned dict rather than a stack local. Pin the box
-    // across `_wrapkey` (a collecting intern).
+    // across `_wrapkey` (a collecting wrap of the stored block).
     let storage_slot = roots.pin_roots(&[crate::gc_storage::gc_alloc_young_storage_box(
         object_dict_storage_new(),
         object_dict_storage_gc_type_id(),
     ) as PyObjectRef]);
-    let mut hashes = Vec::with_capacity(key_strs.len());
+    let mut hashes = Vec::with_capacity(key_blocks.len());
     let mut keys_base = 0usize;
-    for (i, k) in key_strs.iter().enumerate() {
-        let key_obj = crate::celldict::_wrapkey(k);
+    for i in 0..key_blocks.len() {
+        let key_obj = crate::celldict::_wrapkey(roots.get(blocks_base + i) as *mut Utf8Str);
         let (object_key, hash) = object_key_for(key_obj);
         hashes.push(hash);
         let slot = roots.pin_roots(&[object_key.0]);
@@ -3124,6 +3125,24 @@ unsafe fn w_module_dict_setitem_str_module_strategy(
     crate::with_roots!(obj => strategy.setitem_str(obj, key, w_value));
 }
 
+/// `celldict.py setitem` / `setdefault` after `try_unwrap_key`: the stored
+/// key is `w_key._utf8` (`unicodeobject.py` `text_w`).
+///
+/// # Safety
+/// `obj` is a `W_ModuleDictObject` still on `ModuleDictStrategy`. `key_block`
+/// is a live rstr `STR`.
+pub unsafe fn w_module_dict_setitem_str_storage(
+    mut obj: PyObjectRef,
+    key_block: *mut Utf8Str,
+    mut w_value: PyObjectRef,
+) {
+    let mut key_block_obj = key_block as PyObjectRef;
+    crate::with_roots!(obj, key_block_obj, w_value => {
+        let strategy = w_module_dict_module_strategy_mut(obj);
+        strategy.setitem_str_storage(obj, key_block_obj as *mut Utf8Str, w_value);
+    });
+}
+
 /// `celldict.py getitem_str`.
 ///
 /// # Safety
@@ -3245,13 +3264,17 @@ unsafe fn w_module_dict_delitem_str_internal(
 ) -> Option<PyObjectRef> {
     lock_dict_refs!(_module_guard, obj);
     if w_module_dict_is_object_strategy(obj) {
-        // Post-switch ObjectStrategy: route through `dict_keys_equal`
-        // for the same r_dict bucket reason as `w_module_dict_setitem_str`
-        // / `w_module_dict_getitem_str` (Item 2.2).
-        let w_key = crate::unicodeobject::w_str_from_wtf8_immortal(key.to_wtf8_buf());
-        let entries = w_module_dict_object_storage_mut(obj);
-        let (object_key, hash) = object_key_for(w_key);
-        if let Some(removed) = entries.remove_with_hash(hash as u64, &object_key) {
+        // `baseobjspace.py` `W_Root.deldictvalue`: `space.delitem(w_dict,
+        // space.newtext(attr))` — a collectable probe, then the object-
+        // strategy wrapped-key delete.
+        let mut w_key = crate::unicodeobject::w_str_from_wtf8_managed_borrowed(key);
+        let mut obj = _module_guard.root(0);
+        let removed = crate::with_roots!(obj, w_key => {
+            let (object_key, hash) = object_key_for(w_key);
+            obj = _module_guard.root(0);
+            w_module_dict_object_storage_mut(obj).remove_with_hash(hash as u64, &object_key)
+        });
+        if let Some(removed) = removed {
             w_dict_bump_keys_version(obj);
             return Some(removed);
         }
@@ -4625,10 +4648,12 @@ pub unsafe fn w_module_dict_store_inner(obj: PyObjectRef, key: PyObjectRef, valu
     lock_dict_refs!(_module_guard, obj, key, value);
     // Prebuilt-family store (see `w_module_dict_setitem_str_internal`).
     crate::gc_roots::mark_prebuilt_roots_dirty();
-    if !w_module_dict_is_object_strategy(obj)
-        && let Some(ks) = try_unwrap_key(key)
-    {
-        return w_module_dict_setitem_wtf8(obj, ks, value);
+    if !w_module_dict_is_object_strategy(obj) && try_unwrap_key(key).is_some() {
+        return w_module_dict_setitem_str_storage(
+            obj,
+            crate::unicodeobject::w_str_storage(key),
+            value,
+        );
     }
     if !w_module_dict_is_object_strategy(obj) {
         w_module_dict_switch_to_object_strategy(obj);
@@ -4682,10 +4707,8 @@ pub unsafe fn w_module_dict_store_inner_checked(
     lock_dict_refs!(_module_guard, obj, key, value);
     // `celldict.py` `ModuleDictStrategy.setitem_str` stays in this graph.
     // A non-str key promotes, then one object-strategy `ll_dict_setitem`.
-    if !w_module_dict_is_object_strategy(obj)
-        && let Some(ks) = try_unwrap_key(key)
-    {
-        w_module_dict_setitem_wtf8(obj, ks, value);
+    if !w_module_dict_is_object_strategy(obj) && try_unwrap_key(key).is_some() {
+        w_module_dict_setitem_str_storage(obj, crate::unicodeobject::w_str_storage(key), value);
         // `celldict.py setitem_str` raises MemoryError from the key's STR
         // allocation; the caller fetches it (`take_pending_dict_key_error`).
         if crate::gc_hook::gc_alloc_failed_pending() {
@@ -6899,15 +6922,14 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
         }
         items
     } else {
-        // Wrapping a name the intern table has not seen allocates, so a value
-        // zipped in before a later wrap would be pre-move in the Rust-heap
-        // result.  Wrap every name into a root slot first, then walk the
-        // values — which the cell storage keeps traced. Re-derive the
-        // strategy from the pinned dict after every `_wrapkey` /
-        // `unwrap_cell`: the box is `malloc_fixedsize` and can move.
+        // Wrapping a stored block allocates, so a value zipped in before a
+        // later wrap would be pre-move in the Rust-heap result. Pin every
+        // stored block, wrap those into root slots, then walk the values —
+        // which the cell storage keeps traced. Re-derive the strategy from
+        // the pinned dict after every `_wrapkey` / `unwrap_cell`: the box is
+        // `malloc_fixedsize` and can move.
         let roots = crate::gc_roots::push_roots();
-        let keys_base = roots.base();
-        let mut n = 0usize;
+        let mut key_blocks = Vec::new();
         let mut slot = 0usize;
         loop {
             let obj = _module_guard.root(0);
@@ -6916,12 +6938,22 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
             let Some(i) = strategy.next_entry_slot(storage, slot) else {
                 break;
             };
-            let name = storage.get_slot(i).map(|(k, _)| k.as_wtf8()).unwrap();
-            let _ = roots.pin_root(crate::celldict::_wrapkey(name));
-            n += 1;
+            let block = storage.get_slot(i).map(|(k, _)| k.0).unwrap();
+            key_blocks.push(block as PyObjectRef);
             slot = i + 1;
         }
-        let values_base = crate::gc_roots::shadow_stack_len();
+        let n = key_blocks.len();
+        let blocks_base = roots.pin_roots(&key_blocks);
+        let mut keys_base = 0usize;
+        for i in 0..n {
+            let slot = roots.pin_roots(&[crate::celldict::_wrapkey(
+                roots.get(blocks_base + i) as *mut Utf8Str
+            )]);
+            if i == 0 {
+                keys_base = slot;
+            }
+        }
+        let mut values_base = 0usize;
         slot = 0;
         let mut out = 0usize;
         while out < n {
@@ -6932,7 +6964,10 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
                 break;
             };
             let value = strategy.nth_unwrapped_value(storage, i).unwrap();
-            let _ = roots.pin_root(value);
+            let value_slot = roots.pin_roots(&[value]);
+            if out == 0 {
+                values_base = value_slot;
+            }
             out += 1;
             slot = i + 1;
         }
@@ -6955,31 +6990,29 @@ pub unsafe fn w_module_dict_items_inner(obj: PyObjectRef) -> Vec<(PyObjectRef, P
 /// cursor from the default `nth_key` — `self.items(w_dict).into_iter()
 /// .nth(index)` — makes the stand-in quadratic: [`w_module_dict_items_inner`]
 /// wraps EVERY name, so an `n`-entry dict costs `n` wraps per step.
-/// The wrap itself is [`crate::celldict::_wrapkey`], which interns rather
-/// than minting; what it costs on a repeat is a table hit, and the per-step
-/// count is still what this cursor exists to hold at one.
+/// The wrap itself is [`crate::celldict::_wrapkey`] of the stored block;
+/// the per-step count is still what this cursor exists to hold at one.
 ///
 /// # Safety
 /// `obj` must point to a valid `W_ModuleDictObject`.
 pub unsafe fn w_module_dict_nth_key_inner(obj: PyObjectRef, index: usize) -> PyObjectRef {
     lock_dict_refs!(_module_guard, obj);
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(obj);
-    let obj = || crate::gc_roots::shadow_stack_get(obj_slot);
-    if let Some(entries) = w_module_dict_object_storage(obj()) {
+    let roots = crate::gc_roots::push_roots();
+    let obj_slot = roots.pin_roots(&[obj]);
+    if let Some(entries) = w_module_dict_object_storage(roots.get(obj_slot)) {
         return match entries.get_slot(index) {
             Some((k, _)) => k.0,
             None => PY_NULL,
         };
     }
-    let Some(key) = w_module_dict_module_storage(obj())
+    let Some(block) = w_module_dict_module_storage(roots.get(obj_slot))
         .get_slot(index)
-        .map(|(k, _)| k.as_wtf8())
+        .map(|(k, _)| k.0)
     else {
         return PY_NULL;
     };
-    crate::celldict::_wrapkey(key)
+    let block_slot = roots.pin_roots(&[block as PyObjectRef]);
+    crate::celldict::_wrapkey(roots.get(block_slot) as *mut Utf8Str)
 }
 
 /// [`w_module_dict_nth_key_inner`]'s value half, which wraps no name —

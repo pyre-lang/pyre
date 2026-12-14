@@ -465,20 +465,15 @@ impl VersionTag {
 ///     return space.newtext(key)
 /// ```
 ///
-/// Wraps an unwrapped module-dict key as a Python `str`.
-///
-/// The canonical object for the characters, not a fresh one.  This storage
-/// half keeps names as unwrapped STR blocks, so the key object user code sees is
-/// rebuilt on every read, and building it is what two separate defects came
-/// from: `next(iter(d)) is next(iter(d))` answered false where both CPython
-/// and PyPy answer true, and `w_str_new` allocates the immortal flavour, so
-/// nothing reclaimed the copies -- measured over `globals()`, 118 bytes per
-/// key read, 2.1 GB across a 1.2M-iteration walk that a plain dict serves in
-/// a flat 60 MB.  Interning answers both: the table hands back one object per
-/// value, and `intern_wtf8_value` builds nothing on a hit.
+/// Collectable wrap of the stored `_utf8` block (`objspace.py` `newtext` /
+/// [`crate::dictmultiobject::wrap_str_storage`]: `rutf8.codepoints_in_utf8`
+/// then `w_str_from_storage_and_length`). The wrapper is a fresh
+/// `W_UnicodeObject`; `unicodeobject.py` `W_UnicodeObject.is_w` compares
+/// `_utf8` identity for `_len() > 1` and value for shorter strings, so `is`
+/// follows the stored payload without interning.
 #[inline]
-pub fn _wrapkey(key: &Wtf8) -> PyObjectRef {
-    crate::intern_wtf8_value(key)
+pub fn _wrapkey(key: *mut crate::unicodeobject::Utf8Str) -> PyObjectRef {
+    unsafe { crate::dictmultiobject::wrap_str_storage(key) }
 }
 
 /// Strategy-owned storage for `ModuleDictStrategy`.
@@ -668,22 +663,57 @@ pub fn module_dict_entries_insert(
     if let Some(slot) = entries.get_mut(&Wtf8Chars(key)) {
         return Some(crate::rordereddict::replace_value(slot, w_value));
     }
-    // `module_dict_key_block` is interned or `bh_alloc_str_nofill` (no
-    // collect). Insert can reindex (`alloc_typed_items_block` collects).
-    // Pin the value (a nursery Function on STORE_NAME) and the new key
-    // block and reload both before `insert`.
-    let _roots = crate::gc_roots::push_roots();
-    let value_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(w_value);
+    // `module_dict_key_block` may allocate (`alloc_utf8_payload`). Pin the
+    // value (a nursery Function on STORE_NAME) first, then share the
+    // miss-insert with [`module_dict_entries_insert_storage`].
+    let roots = crate::gc_roots::push_roots();
+    let value_slot = roots.pin_roots(&[w_value]);
     let block = module_dict_key_block(key);
-    if block.is_null() {
+    module_dict_entries_insert_block(entries, block, roots.get(value_slot))
+}
+
+/// [`module_dict_entries_insert`] when the new slot should keep the caller's
+/// `_utf8` block (`celldict.py setitem` after `try_unwrap_key`: `text_w`
+/// returns `w_key._utf8`, and `setitem_str` stores that object). Overwrite
+/// still probes by `&Wtf8` and keeps the existing block.
+fn module_dict_entries_insert_storage_iff(
+    entries: &mut ModuleDictEntries,
+    key: &Wtf8,
+    _key_block: *mut crate::unicodeobject::Utf8Str,
+    _w_value: PyObjectRef,
+) -> bool {
+    majit_rlib::jit::isvirtual(entries) && majit_rlib::jit::isconstant(key)
+}
+
+#[majit_macros::look_inside_iff(module_dict_entries_insert_storage_iff)]
+pub fn module_dict_entries_insert_storage(
+    entries: &mut ModuleDictEntries,
+    key: &Wtf8,
+    key_block: *mut crate::unicodeobject::Utf8Str,
+    w_value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    if let Some(slot) = entries.get_mut(&Wtf8Chars(key)) {
+        return Some(crate::rordereddict::replace_value(slot, w_value));
+    }
+    module_dict_entries_insert_block(entries, key_block, w_value)
+}
+
+/// Pin `w_value` and `key_block`, then insert. Insert can reindex
+/// (`alloc_typed_items_block` collects).
+fn module_dict_entries_insert_block(
+    entries: &mut ModuleDictEntries,
+    key_block: *mut crate::unicodeobject::Utf8Str,
+    w_value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    if key_block.is_null() {
         return None;
     }
-    let block_slot = crate::gc_roots::shadow_stack_len();
-    let _ = crate::gc_roots::pin_root(block as PyObjectRef);
+    let roots = crate::gc_roots::push_roots();
+    let value_slot = roots.pin_roots(&[w_value]);
+    let block_slot = roots.pin_roots(&[key_block as PyObjectRef]);
     entries.insert(
-        StrKey(crate::gc_roots::shadow_stack_get(block_slot) as *mut crate::unicodeobject::Utf8Str),
-        crate::gc_roots::shadow_stack_get(value_slot),
+        StrKey(roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str),
+        roots.get(value_slot),
     )
 }
 
@@ -695,10 +725,32 @@ pub fn module_dict_storage_set(
     key: &Wtf8,
     w_value: PyObjectRef,
 ) -> Option<PyObjectRef> {
+    module_dict_storage_set_inner(storage, key, None, w_value)
+}
+
+/// [`module_dict_storage_set`] storing `key_block` on a miss.
+pub fn module_dict_storage_set_storage(
+    storage: &mut ModuleDictStorage,
+    key: &Wtf8,
+    key_block: *mut crate::unicodeobject::Utf8Str,
+    w_value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    module_dict_storage_set_inner(storage, key, Some(key_block), w_value)
+}
+
+fn module_dict_storage_set_inner(
+    storage: &mut ModuleDictStorage,
+    key: &Wtf8,
+    key_block: Option<*mut crate::unicodeobject::Utf8Str>,
+    w_value: PyObjectRef,
+) -> Option<PyObjectRef> {
     // Storage is a GC `dicttable`. `remember_young_pointer` records the
     // prebuilt walk on the write, independently of the stored pointer.
     crate::gc_roots::mark_prebuilt_roots_dirty();
-    module_dict_entries_insert(storage, key, w_value)
+    match key_block {
+        Some(block) => module_dict_entries_insert_storage(storage, key, block, w_value),
+        None => module_dict_entries_insert(storage, key, w_value),
+    }
 }
 
 /// The `STR` a new module-dict entry is keyed by.
@@ -1228,6 +1280,18 @@ impl ModuleDictStrategy {
         self._setitem_str_cell_known(cell, w_dict, key, w_value);
     }
 
+    /// `celldict.py setitem` after `try_unwrap_key`: store `w_key._utf8`.
+    pub fn setitem_str_storage(
+        &mut self,
+        w_dict: PyObjectRef,
+        key_block: *mut crate::unicodeobject::Utf8Str,
+        w_value: PyObjectRef,
+    ) {
+        let key = unsafe { crate::unicodeobject::utf8_payload_wtf8(key_block) };
+        let cell = self.getdictvalue_no_unwrapping(w_dict, key);
+        self.setitem_str_cell_known_inner(cell, w_dict, key, Some(key_block), w_value);
+    }
+
     /// `celldict.py _setitem_str_cell_known`:
     ///
     /// ```python
@@ -1251,15 +1315,31 @@ impl ModuleDictStrategy {
     /// the cell kind — reaches `mutated()`.  That is what keeps a hot
     /// module-level counter increment from invalidating every loop that
     /// folded a module-global.
+    pub fn _setitem_str_cell_known(
+        &mut self,
+        cell: Option<PyObjectRef>,
+        w_dict: PyObjectRef,
+        key: &Wtf8,
+        w_value: PyObjectRef,
+    ) {
+        self.setitem_str_cell_known_inner(cell, w_dict, key, None, w_value);
+    }
+
+    /// Shared body of [`Self::_setitem_str_cell_known`]. `None` stores through
+    /// [`module_dict_storage_set`]; `Some(block)` through
+    /// [`module_dict_storage_set_storage`] (`celldict.py setitem` after
+    /// `try_unwrap_key`). The `None` arm must not pin a key block: a
+    /// `pin_root` residual there lands in every STORE_GLOBAL loop.
     #[expect(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "PyObjectRef is a GC-managed VM handle whose validity is established at the interpreter boundary; this item is the safe object-space facade"
     )]
-    pub fn _setitem_str_cell_known(
+    fn setitem_str_cell_known_inner(
         &mut self,
         cell: Option<PyObjectRef>,
         mut w_dict: PyObjectRef,
         key: &Wtf8,
+        key_block: Option<*mut crate::unicodeobject::Utf8Str>,
         w_value: PyObjectRef,
     ) {
         let cell_was_none = cell.is_none();
@@ -1272,9 +1352,15 @@ impl ModuleDictStrategy {
         // `remove_constptr`).
         // `write_cell` can collect, so the strategy is pinned across it.
         let mut strategy = self as *mut Self as PyObjectRef;
-        let Some(mut w_to_store) =
+        let mut key_block_obj = key_block
+            .map(|block| block as PyObjectRef)
+            .unwrap_or(PY_NULL);
+        let stored = if key_block.is_some() {
+            crate::with_roots!(w_dict, strategy, key_block_obj => unsafe { write_cell(cell, w_value) })
+        } else {
             crate::with_roots!(w_dict, strategy => unsafe { write_cell(cell, w_value) })
-        else {
+        };
+        let Some(mut w_to_store) = stored else {
             // In-place cell mutation: storage slot unchanged, version
             // stays valid (matches the JIT-cache-stable fast path).
             return;
@@ -1292,13 +1378,26 @@ impl ModuleDictStrategy {
         unsafe {
             (*(strategy as *mut Self)).mutated();
         }
-        crate::with_roots!(w_dict, w_to_store, strategy => unsafe {
-            module_dict_storage_set(
-                crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict),
-                key,
-                w_to_store,
-            );
-        });
+        if key_block.is_some() {
+            crate::with_roots!(w_dict, w_to_store, strategy, key_block_obj => unsafe {
+                let key_block = key_block_obj as *mut crate::unicodeobject::Utf8Str;
+                let key = crate::unicodeobject::utf8_payload_wtf8(key_block);
+                module_dict_storage_set_storage(
+                    crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict),
+                    key,
+                    key_block,
+                    w_to_store,
+                );
+            });
+        } else {
+            crate::with_roots!(w_dict, w_to_store, strategy => unsafe {
+                module_dict_storage_set(
+                    crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict),
+                    key,
+                    w_to_store,
+                );
+            });
+        }
         if crate::gc_hook::gc_alloc_failed_pending() {
             return;
         }
@@ -1309,9 +1408,18 @@ impl ModuleDictStrategy {
         // with the new stored value so subsequent LOAD_GLOBAL through
         // the cache reads the fresh entry without an invalidation
         // round-trip. Reload `self`: the strategy box is `malloc_fixedsize`.
+        let cache_key = if key_block.is_some() {
+            unsafe {
+                crate::unicodeobject::utf8_payload_wtf8(
+                    key_block_obj as *mut crate::unicodeobject::Utf8Str,
+                )
+            }
+        } else {
+            key
+        };
         caches_set_cell(
             unsafe { &mut *(strategy as *mut Self) },
-            key,
+            cache_key,
             Some(w_to_store),
         );
         // A missing key is a structural insert.  Value-only replacement
@@ -1547,11 +1655,7 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
         key: *mut crate::unicodeobject::Utf8Str,
         w_value: PyObjectRef,
     ) {
-        crate::dictmultiobject::w_module_dict_setitem_wtf8(
-            w_dict,
-            crate::unicodeobject::utf8_payload_wtf8(key),
-            w_value,
-        );
+        crate::dictmultiobject::w_module_dict_setitem_str_storage(w_dict, key, w_value);
     }
 
     /// `celldict.py delitem` — str fast path, else
@@ -1588,14 +1692,14 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
 
     /// `celldict.py items` — branches on `is_object_strategy`
     /// and emits whichever storage half is live, wrapping str keys
-    /// via `w_str_new`.
+    /// via `_wrapkey`.
     unsafe fn items(&self, w_dict: PyObjectRef) -> Vec<(PyObjectRef, PyObjectRef)> {
         crate::dictmultiobject::w_module_dict_items_inner(w_dict)
     }
 
     /// `celldict.py getiterkeys`/`getitervalues` — one entry, not the
     /// whole storage.  The trait default rebuilds `items()` per step, and this
-    /// strategy's `items` wraps every name into a fresh immortal string, so the
+    /// strategy's `items` wraps every name from the stored block, so the
     /// default makes a single view walk quadratic in unreclaimable allocations.
     unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
         crate::dictmultiobject::w_module_dict_nth_key_inner(w_dict, index)
@@ -1658,10 +1762,12 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
         let (key, cell) = storage.pop()?;
         strategy.mutated();
         crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
-        let key_buf = key.as_wtf8().to_owned();
         let roots = crate::gc_roots::push_roots();
         let cell_slot = roots.pin_roots(&[cell]);
-        let key_slot = roots.pin_roots(&[_wrapkey(&key_buf)]);
+        let block_slot = roots.pin_roots(&[key.0 as PyObjectRef]);
+        let key_slot = roots.pin_roots(&[_wrapkey(
+            roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str
+        )]);
         let value = unwrap_cell(roots.get(cell_slot));
         Some((roots.get(key_slot), value))
     }
@@ -1678,21 +1784,24 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
         }
         let roots = crate::gc_roots::push_roots();
         let dict_slot = roots.pin_roots(&[w_dict]);
-        let mut key_strs = Vec::new();
+        let mut key_blocks = Vec::new();
         let mut cells = Vec::new();
         {
             let storage =
                 crate::dictmultiobject::w_module_dict_module_storage(roots.get(dict_slot));
             for (k, &cell) in storage.iter().rev() {
-                key_strs.push(k.as_wtf8().to_owned());
+                key_blocks.push(k.0 as PyObjectRef);
                 cells.push(cell);
             }
         }
         let cells_base = roots.pin_roots(&cells);
-        let mut key_slots = Vec::with_capacity(key_strs.len());
-        let mut value_slots = Vec::with_capacity(key_strs.len());
-        for (i, k) in key_strs.iter().enumerate() {
-            key_slots.push(roots.pin_roots(&[_wrapkey(k)]));
+        let blocks_base = roots.pin_roots(&key_blocks);
+        let mut key_slots = Vec::with_capacity(key_blocks.len());
+        let mut value_slots = Vec::with_capacity(key_blocks.len());
+        for i in 0..key_blocks.len() {
+            key_slots.push(roots.pin_roots(&[_wrapkey(
+                roots.get(blocks_base + i) as *mut crate::unicodeobject::Utf8Str
+            )]));
             value_slots.push(roots.pin_roots(&[unwrap_cell(roots.get(cells_base + i))]));
         }
         key_slots
@@ -1715,24 +1824,25 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
     unsafe fn copy(&self, w_dict: PyObjectRef) -> PyObjectRef {
         let roots = crate::gc_roots::push_roots();
         let dict_slot = roots.pin_roots(&[w_dict]);
-        // Snapshot names and raw cells while the source is pinned, then
+        // Snapshot stored blocks and raw cells while the source is pinned, then
         // unwrap through root slots. `_wrapkey` / `unwrap_cell` /
         // `w_dict_store` collect; the dest is a moving nursery `W_Dict`
         // (`w_dict_new_with`), so each store reloads it.
-        let mut key_strs = Vec::new();
+        let mut key_blocks = Vec::new();
         let mut cells = Vec::new();
         {
             let storage =
                 crate::dictmultiobject::w_module_dict_module_storage(roots.get(dict_slot));
             for (key, &cell) in storage.iter() {
-                key_strs.push(key.as_wtf8().to_owned());
+                key_blocks.push(key.0 as PyObjectRef);
                 cells.push(cell);
             }
         }
         let cells_base = roots.pin_roots(&cells);
-        let mut keys = Vec::new();
+        let blocks_base = roots.pin_roots(&key_blocks);
+        let mut kept_blocks = Vec::new();
         let mut value_slots = Vec::new();
-        for (i, key) in key_strs.iter().enumerate() {
+        for i in 0..key_blocks.len() {
             let unwrapped = unwrap_cell(roots.get(cells_base + i));
             // An empty cell names nothing — `getitem_str` reads a null unwrap
             // as absence — so it does not become a null-valued entry of the
@@ -1740,16 +1850,19 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
             if unwrapped.is_null() {
                 continue;
             }
-            keys.push(key.clone());
+            kept_blocks.push(roots.get(blocks_base + i));
             value_slots.push(roots.pin_roots(&[unwrapped]));
         }
+        let kept_base = roots.pin_roots(&kept_blocks);
         let strategy = crate::dictmultiobject::unicode_dict_strategy_ref();
         let new_slot = roots.publish(&[crate::dictmultiobject::w_dict_new_with(
             strategy,
             strategy.get_empty_storage(),
         )]);
-        for (i, key) in keys.iter().enumerate() {
-            let key_slot = roots.pin_roots(&[_wrapkey(key)]);
+        for i in 0..value_slots.len() {
+            let key_slot = roots.pin_roots(&[_wrapkey(
+                roots.get(kept_base + i) as *mut crate::unicodeobject::Utf8Str
+            )]);
             crate::dictmultiobject::w_dict_store(
                 roots.get(new_slot),
                 roots.get(key_slot),

@@ -110,8 +110,9 @@ for _ in range(2000):
     acc += globals()[sur]
 assert acc == 2000 * (1 + 2 + 2 + 3 + 4)
 
-# Module-dict surrogate key identity: `_wrapkey` intern, so iteration
-# hands back one exact-str object per value (`celldict.py _wrapkey`).
+# Module-dict surrogate key identity: `_wrapkey` wraps the stored `_utf8`
+# (`celldict.py _wrapkey`); `is` for a 1-char key compares by value
+# (`unicodeobject.py W_UnicodeObject.is_w`).
 mod_sur_keys = [k for k in vars(mod) if k == sur]
 assert len(mod_sur_keys) == 1
 assert type(mod_sur_keys[0]) is str
@@ -156,5 +157,26 @@ assert got is gkey
 assert globals()[gkey] == 99
 assert globals()["__gstr_key__"] == 99
 del globals()[gkey]
+
+# Module-dict keys keep the caller's payload identity (`celldict.py`
+# `setitem` stores `text_w(w_key)`; `_wrapkey` rewraps that block).
+m = types.ModuleType("m")
+d = m.__dict__
+k = "".join(["ab", "cd"])
+d[k] = 1
+print([x is k for x in d if x == k])
+s = "".join(["\ud800", "x"])
+d[s] = 2
+print([x is s for x in d if x == s])
+m2 = types.ModuleType("m2")
+d2 = m2.__dict__
+k2 = "".join(["ab", "cd"])
+d2[k2] = 1
+print(next(x for x in d if x == "abcd") is next(x for x in d2 if x == "abcd"))
+d[1] = 0
+del d[s]
+print(s in d)
+delattr(m, "abcd")
+print(hasattr(m, "abcd"))
 
 print("OK")
