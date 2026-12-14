@@ -10,6 +10,28 @@ pub(crate) enum Backing {
     Mapped(memmap2::Mmap),
 }
 
+impl Backing {
+    /// Release clean page-table entries for the read-only `.ullbc` mapping
+    /// once metadata parsing finishes. Lazy `RawBody` reads fault pages back
+    /// from the kernel page cache on demand instead of pinning ~1.55 GiB in
+    /// `ru_maxrss`.
+    #[allow(unsafe_code)]
+    pub(crate) fn advise_dont_need(&self) {
+        #[cfg(unix)]
+        {
+            let Backing::Mapped(map) = self;
+            // SAFETY: `RawBody` holds only `(Arc<Backing>, start, len)` with
+            // no live slice borrows at this point, the mapping is read-only,
+            // and the `.ullbc` artefact is published atomically via rename and
+            // never rewritten in place, so re-faulting pages returns the
+            // exact same bytes from the OS page cache.
+            unsafe {
+                let _ = map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+            }
+        }
+    }
+}
+
 impl std::ops::Deref for Backing {
     type Target = [u8];
 

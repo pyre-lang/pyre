@@ -1280,8 +1280,19 @@ fn hash_ullbc_file(h: &mut CacheHasher, repo_root: &std::path::Path, path: &std:
         h.write_str("missing");
         return;
     };
+    #[cfg(unix)]
+    let _ = map.advise(memmap2::Advice::Sequential);
     h.write_str("semantic");
     ullbc_semantic::feed_semantic_ullbc(&map[..], &mut |chunk| h.write_bytes(chunk));
+    #[cfg(unix)]
+    {
+        // SAFETY: `&map[..]` borrow has ended, the mapping is read-only, and
+        // `.ullbc` artefacts are published atomically via rename, so
+        // `MADV_DONTNEED` only drops clean page-table entries from RSS.
+        unsafe {
+            let _ = map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+        }
+    }
 }
 
 fn hash_rs_dir_content(h: &mut CacheHasher, repo_root: &std::path::Path, dir: &std::path::Path) {

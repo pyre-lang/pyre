@@ -476,8 +476,12 @@ impl Llbc {
         // temp file and `os.replace` it — so a mapped file is never
         // truncated or rewritten while a reader holds it
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(SchemaError::Io)?;
+        #[cfg(unix)]
+        let _ = map.advise(memmap2::Advice::Sequential);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
-        raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))
+        let llbc = raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))?;
+        backing.advise_dont_need();
+        Ok(llbc)
     }
 
     /// Parse a `.llbc` / `.ullbc` artefact from an in-memory byte slice.
@@ -2362,5 +2366,51 @@ mod tests {
         assert_eq!(assoc.trait_id, Some(1));
         assert_eq!(assoc.assoc, Some(serde_json::json!({"name":"Item"})));
         assert_eq!(assoc.value, Some(serde_json::json!({"Deduplicated":4})));
+    }
+
+    #[test]
+    fn llbc_load_preserves_lazy_raw_body_after_advise_dont_need() {
+        let doc = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": {
+                        "name": [{"Ident": ["f", 0]}],
+                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}, "generated_from_span": null},
+                        "source_text": null,
+                        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                        "is_local": true
+                    },
+                    "signature": {"is_unsafe": false, "inputs": [], "output": {"Deduplicated": 0}},
+                    "body": {"Unstructured": {
+                        "span": {"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}, "generated_from_span": null},
+                        "locals": {"arg_count": 0, "locals": []},
+                        "body": [{"statements": [], "kind": "Regular", "terminator": {"kind": "Return"}}]
+                    }}
+                }]
+            },
+            "pad": "x".repeat(64 * 1024)
+        });
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = TempFile(std::env::temp_dir().join(format!(
+            "majit-charon-reader-advise-{}.ullbc",
+            std::process::id()
+        )));
+        std::fs::write(&path.0, serde_json::to_vec(&doc).unwrap()).expect("write temp llbc");
+
+        let llbc = Llbc::load(&path.0).expect("load temp llbc");
+        let fun = llbc.fn_by_id(0).unwrap().unstructured().unwrap();
+        assert!(matches!(
+            fun.body()[0].term(&llbc).unwrap(),
+            ullbc::TermKind::Return
+        ));
     }
 }

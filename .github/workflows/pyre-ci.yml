@@ -754,8 +754,27 @@ jobs:
             prepass_feature="cache-restore"
           fi
         fi
-        cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
-          --exclude majit-backend-wasm "${extra_excludes[@]}"
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          # Isolate `pyre-jit-trace`'s translation prepass (~6.8 GiB peak RSS)
+          # from the workspace test-harness compiles/links (`majit-translate`,
+          # `majit-metainterp`, `pyre-interpreter`, `pyre-module`) so the two
+          # never overlap on the 16 GiB `ubuntu-24.04` runner and OOM-kill the
+          # worker VM. Both passes name the exact same `--all --features
+          # --exclude` flags so Cargo unifies features identically and Phase 2
+          # recompiles zero crates from Phase 1. `-j 2` caps concurrent heavy
+          # `rustc`/GNU `ld` processes while `rustc`'s internal `codegen-units`
+          # still saturates all 4 vCPUs.
+          cargo test --all --no-run -j 2 --no-default-features \
+            --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+            --exclude majit-backend-wasm \
+            --test llbc_fingerprint_format_test
+          cargo test --all --no-run -j 2 --no-default-features \
+            --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+            --exclude majit-backend-wasm "${extra_excludes[@]}"
+        else
+          cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+            --exclude majit-backend-wasm "${extra_excludes[@]}"
+        fi
 
     - name: Run cargo tests (dynasm)
       shell: bash
