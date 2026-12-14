@@ -954,22 +954,30 @@ fn is_core_iterator_method_segments(segments: &[String], leaf: &str) -> bool {
 }
 
 /// Harvest `segments` are `trait_default_call_segments` display spelling.
-/// `resolved_path` is the callable (`operation.py` `SimpleCall.eval`).
+/// `resolved_path` is the callable (`operation.py` `SimpleCall.eval` /
+/// `SPECIAL_CASES`). When present and fully named, only that callable is
+/// consulted. Charon's `FUN_DECL_IDENT` may stamp a `"<Impl>"` template
+/// that does not name the impl's trait; that unresolved template falls
+/// back to harvest.
 fn function_path_callable_or_harvest(
     segments: &[String],
     resolved_path: Option<&crate::parse::CallPath>,
     pred: impl Fn(&[String]) -> bool,
 ) -> bool {
-    resolved_path.is_some_and(|path| pred(&path.segments)) || pred(segments)
+    let segs = match resolved_path {
+        Some(path) if path.segments.iter().any(|s| s == "<Impl>") => segments,
+        Some(path) => path.segments.as_slice(),
+        None => segments,
+    };
+    pred(segs)
 }
 
 /// `Iterator::{leaf}` identity on a FunctionPath. When `resolved_path` is
-/// present, its segments (crate prefix peeled, impl-identity stripped by
-/// `is_core_iterator_method_segments`) are the callable; a core trait
-/// default or core Iterator impl owner plus `leaf` matches. Charon
-/// `FUN_DECL_IDENT` may stamp a `<Impl>` template that this predicate
-/// rejects, so harvest is still consulted. `resolved_path == None` uses
-/// harvest only.
+/// present and fully named, its segments (crate prefix peeled, impl-identity
+/// stripped by `is_core_iterator_method_segments`) are the callable; harvest
+/// is not consulted. Charon `FUN_DECL_IDENT` may stamp a `"<Impl>"` template
+/// that this predicate rejects; that unresolved template falls back to
+/// harvest. `resolved_path == None` uses harvest only.
 fn function_path_is_core_iterator_method(
     segments: &[String],
     resolved_path: Option<&crate::parse::CallPath>,
@@ -5479,6 +5487,71 @@ mod tests {
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
         }));
+    }
+
+    fn harvest_core_resolved_other_trait(leaf: &str) -> CallTarget {
+        CallTarget::function_path(["slice", "iter", "Iter", leaf]).with_resolved_path(
+            crate::parse::CallPath::from_segments(["mycrate", "OtherTrait", leaf]),
+        )
+    }
+
+    /// Display harvest of `slice::iter::Iter::{leaf}` must not accept a
+    /// conflicting fully named callable (`SimpleCall.eval` / `SPECIAL_CASES`).
+    #[test]
+    fn display_harvest_does_not_override_resolved_callable() {
+        assert!(!is_iterator_any_target(&harvest_core_resolved_other_trait(
+            "any"
+        )));
+        assert!(!is_map_ctor_target(&harvest_core_resolved_other_trait(
+            "map"
+        )));
+        assert!(!is_map_collect_target(&harvest_core_resolved_other_trait(
+            "collect"
+        )));
+        assert!(!is_iterator_skip_target(
+            &harvest_core_resolved_other_trait("skip")
+        ));
+        assert!(
+            is_iterator_find_or_position_target(&harvest_core_resolved_other_trait("position"))
+                .is_none()
+        );
+    }
+
+    fn slice_iter_fun_decl_ident_target(leaf: &str) -> CallTarget {
+        CallTarget::function_path([
+            "slice",
+            "iter",
+            "Iter",
+            "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+            leaf,
+        ])
+        .with_resolved_path(crate::parse::CallPath::from_segments([
+            "core",
+            "slice",
+            "iter",
+            "<Impl>",
+            "<impl core::iter::traits::iterator::Iterator<core::slice::iter::Iter<v0>>>",
+            leaf,
+        ]))
+    }
+
+    /// `FUN_DECL_IDENT` stamps `"<Impl>"` in place of Self; harvest names
+    /// the `slice::iter::Iter` impl. That unresolved template falls back
+    /// to harvest.
+    #[test]
+    fn unresolved_impl_template_falls_back_to_harvest() {
+        assert!(is_iterator_any_target(&slice_iter_fun_decl_ident_target(
+            "any"
+        )));
+        assert_eq!(
+            is_iterator_find_or_position_target(&slice_iter_fun_decl_ident_target("find")),
+            Some(IteratorFindKind::Find)
+        );
+        assert_eq!(
+            is_iterator_find_or_position_target(&slice_iter_fun_decl_ident_target("position")),
+            Some(IteratorFindKind::Position)
+        );
+        assert!(is_iterator_skip_target(&iterator_skip_placeholder_target()));
     }
 
     fn iterator_next_path_target() -> CallTarget {
