@@ -1504,12 +1504,28 @@ jobs:
             echo "deleting superseded $prefix entry $id"
             gh cache delete "$id" || true
           done
+    - name: Restore CPython oracle cache
+      # Content-addressed CPython 3.15.2 reference outputs for synthetic
+      # fixtures and `parity_tests` (~2 MB compressed; timings that feed a
+      # performance gate are never cached). Each entry is keyed by CPython
+      # binary digest + `sys.version` + fixture & local-import sha256, so
+      # `restore-keys` reuses unchanged fixtures even on PRs that add or edit
+      # a fixture, saving ~7-8 min of CPython runs per check leg (~110 weighted
+      # min/run across macOS/Windows/Linux).
+      id: oracle-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .pyre-build/oracle-cache
+        key: oracle-cache-v2-${{ runner.os }}-${{ runner.arch }}-3.15.2-${{ hashFiles('pyre/bench/synth/**', 'pyre/extra_tests/parity_tests/**', 'pyre/oracle_cache.py') }}
+        restore-keys: |
+          oracle-cache-v2-${{ runner.os }}-${{ runner.arch }}-3.15.2-
     - name: Run pyre/check.py
       # `--build=no` measures the artefacts the step above built and stamped.
       # Keep the `--backend` list identical to that step's.
       env:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
+        PYRE_ORACLE_CACHE: .pyre-build/oracle-cache
       run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=no
     - name: Run pyre/extra_tests/parity_tests
       # Every script must exit 0 and print "OK" as its last line under CPython
@@ -1534,7 +1550,44 @@ jobs:
       if: ${{ !cancelled() && contains(matrix.backend, 'dynasm') }}
       env:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
+        PYRE_ORACLE_CACHE: .pyre-build/oracle-cache
       run: ${{ steps.cpython.outputs.python-path }} pyre/extra_tests/parity_tests/run.py --dynasm-only
+    - name: Save CPython oracle cache
+      # Save only on `main` (and only on a miss, from the leg that runs both
+      # `check.py` and `parity_tests`) so PRs never multiply entries against
+      # the 10 GB cache budget. Saved even if `check.py` failed on a benchmark
+      # or jitstats drift: CPython's reference outputs remain valid.
+      if: >-
+        !cancelled() &&
+        github.ref == 'refs/heads/main' &&
+        steps.oracle-cache.outputs.cache-hit != 'true' &&
+        matrix.backend != 'cranelift'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .pyre-build/oracle-cache
+        key: oracle-cache-v2-${{ runner.os }}-${{ runner.arch }}-3.15.2-${{ hashFiles('pyre/bench/synth/**', 'pyre/extra_tests/parity_tests/**', 'pyre/oracle_cache.py') }}
+    - name: Drop superseded CPython oracle cache entries
+      if: >-
+        !cancelled() &&
+        github.ref == 'refs/heads/main' &&
+        steps.oracle-cache.outputs.cache-hit != 'true' &&
+        matrix.backend != 'cranelift'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        REF: ${{ github.ref }}
+      run: |
+        set -uo pipefail
+        prefix="oracle-cache-v2-${RUNNER_OS}-${RUNNER_ARCH}-3.15.2-"
+        gh cache list --ref "$REF" --limit 100 --sort created_at --order desc \
+          --json id,key --jq '.[] | [.id, .key] | @tsv' |
+          awk -v p="$prefix" 'index($2, p) == 1 { n++; if (n > 1) print $1 }' |
+          while read -r id; do
+            echo "deleting superseded $prefix entry $id"
+            gh cache delete "$id" || true
+          done
     - name: Run pyre/extra_tests/snippets (gated subset)
       # The snippet corpus is mostly imported from RustPython and is not all
       # green, so only the scripts declaring `# pyre-check: gate=1` run here —

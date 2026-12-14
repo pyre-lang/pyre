@@ -33,6 +33,24 @@ DEFAULT_MAX_AGE_DAYS = 30
 LAST_PRUNE_NAME = ".last-prune"
 
 _PYTHON_VERSION_CACHE: dict[str, str] = {}
+_PYTHON_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _python_binary_hash(real: str, st: os.stat_result) -> str:
+    """sha256 of the interpreter executable, cached per `(realpath, size, mtime_ns)`.
+
+    Using the binary digest instead of `st_mtime_ns` keeps keys stable across
+    CI runners where `actions/setup-python` unpacks the same pinned CPython
+    build with a fresh mtime, while still missing when a local interpreter is
+    rebuilt in place.
+    """
+    cache_key = (real, st.st_size, st.st_mtime_ns)
+    cached = _PYTHON_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256(_read_bytes(Path(real))).hexdigest()
+    _PYTHON_HASH_CACHE[cache_key] = digest
+    return digest
 
 
 def repo_root() -> Path:
@@ -170,10 +188,11 @@ def _env_value(env) -> str:
 def entry_key(*, kind, python, argv, timeout, fixture, env=None) -> str:
     """sha256 of the newline-joined `name=value` lines that identify a run.
 
-    `python=` uses the executable's realpath plus `st_size` / `st_mtime_ns` so
-    a rebuilt interpreter at the same path misses. `args=` includes the
-    effective timeout so a budget change misses. `env=inherit` when the
-    runner did not set extra variables on the child.
+    `python=` uses the executable's realpath plus `st_size` and binary sha256
+    so a rebuilt interpreter at the same path misses while identical pinned
+    installs across CI runners share entries regardless of file mtime. `args=`
+    includes the effective timeout so a budget change misses. `env=inherit`
+    when the runner did not set extra variables on the child.
     """
     python = str(python)
     real = os.path.realpath(python)
@@ -188,7 +207,7 @@ def entry_key(*, kind, python, argv, timeout, fixture, env=None) -> str:
     lines = [
         f"schema={SCHEMA}",
         f"kind={kind}",
-        f"python={real} {st.st_size} {st.st_mtime_ns}",
+        f"python={real} {st.st_size} {_python_binary_hash(real, st)}",
         f"python_version={json.dumps(python_version(python), ensure_ascii=False)}",
         f"args={args_value}",
         f"fixture={hash_fixture(fixture)}",
@@ -434,7 +453,12 @@ def _self_test() -> int:
         key_dummy = entry_key(**dummy_base)
         st = dummy.stat()
         os.utime(dummy, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-        check(entry_key(**dummy_base) != key_dummy, "key changes when python mtime changes")
+        check(
+            entry_key(**dummy_base) == key_dummy,
+            "key is stable when python mtime changes without byte changes",
+        )
+        dummy.write_bytes(b"rebuilt-interpreter\n")
+        check(entry_key(**dummy_base) != key_dummy, "key changes when python bytes change")
 
         other_timeout = dict(base)
         other_timeout["timeout"] = 30
