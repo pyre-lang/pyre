@@ -3181,18 +3181,18 @@ pub fn publish_host_hooks(hooks: HostHooks) {
 }
 
 /// The published `criticalcode_start` hook, read without the lock.
-#[inline]
+#[inline(always)]
 pub(crate) fn criticalcode_start_hook() -> Option<fn()> {
-    let p = CRITICALCODE_START.load(Ordering::Acquire);
-    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    let p = CRITICALCODE_START.load(Ordering::Relaxed);
+    // SAFETY: only `publish_host_hooks` stores here, always a static `fn()` or null.
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
 }
 
 /// The published `criticalcode_stop` hook, read without the lock.
-#[inline]
+#[inline(always)]
 pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
-    let p = CRITICALCODE_STOP.load(Ordering::Acquire);
-    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    let p = CRITICALCODE_STOP.load(Ordering::Relaxed);
+    // SAFETY: only `publish_host_hooks` stores here, always a static `fn()` or null.
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
 }
 

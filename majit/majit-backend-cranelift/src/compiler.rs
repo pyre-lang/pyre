@@ -24273,10 +24273,12 @@ mod tests {
     /// frame through raw pointer writes, and a frame reaches the old generation
     /// as soon as one minor collection promotes the one it finds on the shadow
     /// stack.  `large_object_threshold` here sits below the frame size, so both
-    /// frames are born old and start with `TRACK_YOUNG_PTRS` set —
-    /// `remember_young_pointer` clearing that flag is the observable, since an
-    /// old-generation object can only lose it by being recorded in the
-    /// remembered set.
+    /// frames are born old through the no-collect spill, which is born remembered
+    /// (`incminimark.py` `remember_young_pointer`); one minor collection
+    /// (`collect_oldrefs_to_nursery`) re-arms the old frame's
+    /// `GCFLAG_TRACK_YOUNG_PTRS`, so `jf_forward`'s barrier clearing it again is
+    /// the observable, since an old-generation object can only lose it by being
+    /// recorded in the remembered set.
     #[test]
     fn realloc_frame_write_barriers_both_frames() {
         let _test_gil = crate::test_gil();
@@ -24310,9 +24312,10 @@ mod tests {
             !in_nursery(old.0),
             "the old frame must be born old-gen here"
         );
+        with_cranelift_gc_required(|gc| gc.collect_nursery());
         assert!(
             tracks_young(old.0),
-            "an old-generation object starts out tracking young pointers"
+            "the minor re-armed GCFLAG_TRACK_YOUNG_PTRS"
         );
 
         let new_jf = unsafe { cranelift_realloc_frame(old.0 as *mut i64, depth * 2) };
@@ -24325,7 +24328,8 @@ mod tests {
         );
         assert!(
             !tracks_young(new_jf as usize),
-            "the copied frame items are old→young edges the barrier must remember"
+            "the new frame is remembered (born remembered by the no-collect spill, \
+             and barriered by realloc_frame's `llop.gc_writebarrier(new_frame)`)"
         );
         assert!(
             !tracks_young(old.0),

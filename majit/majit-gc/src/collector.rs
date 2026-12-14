@@ -2718,9 +2718,10 @@ impl MiniMarkGC {
             return self.alloc_in_oldgen_nursery_substitute(type_id, total_size);
         }
 
-        // Both fallbacks stand in for the nursery bump below, which clears
-        // nothing — the same reading `spill_to_oldgen_or_null` takes for this
-        // function's fallible counterpart.
+        // Both fallbacks stand in for the nursery bump below. The bump
+        // itself clears nothing; the old-gen spill is cleared because it
+        // is born remembered and the next minor traces it
+        // (`incminimark.py` `collect_oldrefs_to_nursery`).
         //
         // The oversized arm is born OLD here, unlike `alloc_with_type_slow`'s
         // and `alloc_nursery_collecting_typed_rooted`'s, which take
@@ -2972,7 +2973,10 @@ impl MiniMarkGC {
     /// leaves out of line, for a large object or a nursery with no room.
     ///
     /// Old, not young: [`Self::alloc_with_type_no_collect`] records why the
-    /// no-collect paths withhold `external_malloc`'s `alloc_young` arm.
+    /// no-collect paths withhold `external_malloc`'s `alloc_young` arm. The
+    /// substitute is born remembered (`incminimark.py` `remember_young_pointer`)
+    /// because it stands in for a young birth whose stores
+    /// `find_initializing_stores` leaves unbarriered.
     ///
     /// A `ItemsBlock` past `large_object_threshold` — a list of roughly
     /// 16,900 items or more — reaches the old generation through here, and so
@@ -3468,12 +3472,8 @@ impl MiniMarkGC {
     /// the GC-pointer fields only (rewrite.py:498-504) — so a payload byte
     /// outside those fields is the caller's to write on either arm.
     ///
-    /// [`alloc_with_type_no_collect`](Self::alloc_with_type_no_collect) and the
-    /// spill stand in for the plain `malloc_fixedsize` instead, and take
-    /// [`alloc_in_oldgen`](Self::alloc_in_oldgen) directly. On the clearing
-    /// axis only: `gct_do_malloc_fixedsize` appends no memclear, which is what
-    /// those two want. They part from it on the collection axis, where its
-    /// nursery overflow collects (incminimark.py) and they spill.
+    /// The no-collect spill takes [`alloc_in_oldgen_nursery_substitute`](Self::alloc_in_oldgen_nursery_substitute),
+    /// which clears too because its object is born remembered.
     fn alloc_in_oldgen_clear(&mut self, type_id: u32, total_size: usize) -> GcRef {
         let obj = self.alloc_in_oldgen(type_id, total_size);
         Self::raw_memclear(obj, total_size);
@@ -3494,28 +3494,32 @@ impl MiniMarkGC {
         }
     }
 
-    /// Old-gen spill of a nursery request. JIT helpers zero the payload they
-    /// return; interpreter constructors write their own fields. Recycled
-    /// bytes stay dirty on every target.
-    #[inline]
-    fn clear_nursery_substitute(_obj: GcRef, _total_size: usize) {}
-
     /// [`alloc_in_oldgen`](Self::alloc_in_oldgen) for a request the nursery
-    /// could not serve; see [`clear_nursery_substitute`](Self::clear_nursery_substitute).
+    /// could not serve. [`raw_memclear`](Self::raw_memclear) the payload and
+    /// remember it (`incminimark.py` `remember_young_pointer`) because it
+    /// stands in for a young birth whose initializing stores
+    /// `find_initializing_stores` leaves unbarriered; the next minor traces it
+    /// (`collect_oldrefs_to_nursery`).
     fn alloc_in_oldgen_nursery_substitute(&mut self, type_id: u32, total_size: usize) -> GcRef {
         let obj = self.alloc_in_oldgen(type_id, total_size);
-        Self::clear_nursery_substitute(obj, total_size);
+        if !obj.is_null() {
+            Self::raw_memclear(obj, total_size);
+            self.remember_young_pointer(obj);
+        }
         obj
     }
 
     /// [`try_alloc_in_oldgen`](Self::try_alloc_in_oldgen) for the same.
+    /// A non-null result is born remembered for the same reason as
+    /// [`alloc_in_oldgen_nursery_substitute`](Self::alloc_in_oldgen_nursery_substitute).
     fn try_alloc_in_oldgen_nursery_substitute(
         &mut self,
         type_id: u32,
         total_size: usize,
     ) -> Option<GcRef> {
         let obj = self.try_alloc_in_oldgen(type_id, total_size)?;
-        Self::clear_nursery_substitute(obj, total_size);
+        Self::raw_memclear(obj, total_size);
+        self.remember_young_pointer(obj);
         Some(obj)
     }
 
@@ -14724,6 +14728,31 @@ mod tests {
         };
         assert!(!gc.is_in_nursery(oversized.0));
         assert!(needs_write_barrier);
+    }
+
+    /// A no-collect nursery-full spill stands in for a young birth whose
+    /// initializing stores `find_initializing_stores` leaves unbarriered, so
+    /// it is born in the `remember_young_pointer` state.
+    #[test]
+    fn no_collect_oldgen_spill_is_born_remembered() {
+        let mut gc = test_gc(1024);
+        let tid = gc.register_type(TypeInfo::simple(16));
+        let mut needs_write_barrier = true;
+
+        while gc.nursery.remaining() >= GcHeader::SIZE + 16 {
+            let filler = gc.alloc_with_type_no_collect(tid, 16);
+            assert!(gc.is_in_nursery(filler.0));
+        }
+        let spilled = unsafe {
+            gc.try_alloc_with_type_no_collect_with_placement(tid, 16, &mut needs_write_barrier)
+        };
+        assert!(!spilled.is_null());
+        assert!(!gc.is_in_nursery(spilled.0));
+        assert!(needs_write_barrier);
+        assert!(unsafe { !(*header_of(spilled.0)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) });
+        assert!(gc.old_objects_pointing_to_young.contains(&spilled.0));
+        let payload = unsafe { std::slice::from_raw_parts(spilled.0 as *const u8, 16) };
+        assert!(payload.iter().all(|&byte| byte == 0));
     }
 
     /// incminimark.py `malloc_fixedsize` and gc.py

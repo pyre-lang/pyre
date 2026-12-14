@@ -345,12 +345,14 @@ impl<'a> Reader<'a> {
     /// `numb_next_item` then indexes that GCREF. Call before
     /// `bind_deadframe_root` so the field is the one the collection
     /// rewrites.
+    #[inline(always)]
     pub fn bind_numbering(&mut self, numb: &'a NumberingRef) {
         self.code = crate::GcRef(numb.payload_addr());
         self.bound = true;
         self.from_gc = !unsafe { numb.slot.as_ref().host };
     }
 
+    #[inline(always)]
     pub fn from_numbering(numb: &'a NumberingRef) -> Self {
         let mut reader = Reader::new(&[]);
         reader.bind_numbering(numb);

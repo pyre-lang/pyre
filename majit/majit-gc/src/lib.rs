@@ -4728,6 +4728,26 @@ pub fn live_bump_cursor_addrs() -> (usize, usize) {
     }
 }
 
+/// Same as [`live_bump_cursor_addrs`] using an already-resolved
+/// [`crate::threadlocal::threadlocalref_addr`] base pointer.
+///
+/// # Safety
+/// `tl_base` must be the current thread's `threadlocalref_addr()` pointer.
+#[inline]
+pub unsafe fn live_bump_cursor_addrs_from_tl(tl_base: *const i64) -> (usize, usize) {
+    if rgil::gil_disabled() {
+        let ptrs = unsafe { crate::threadlocal::nursery_ptrs_from_tl_base(tl_base) };
+        unsafe {
+            (
+                std::ptr::addr_of!((*ptrs).free) as usize,
+                std::ptr::addr_of!((*ptrs).top) as usize,
+            )
+        }
+    } else {
+        published_bump_cursor_addrs()
+    }
+}
+
 /// Pin `PUBLISHED_BUMP.free_addr` at the GIL-disabled sentinel so the
 /// mode-off fast path's unpublished test falls to the per-thread bump.
 pub(crate) fn arm_gil_disabled_published_bump() {

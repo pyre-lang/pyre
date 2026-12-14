@@ -795,9 +795,14 @@ pub fn set_portal_crn_hook(hook: Option<fn(usize, usize) -> bool>) {
     });
 }
 
+#[inline(always)]
+pub(crate) fn has_portal_crn_hooks() -> bool {
+    PORTAL_CRN_HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 #[inline]
 pub(crate) fn handle_portal_crn_hook(target_pc: usize, green_pc: usize) -> bool {
-    if PORTAL_CRN_HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if !has_portal_crn_hooks() {
         return false;
     }
     handle_portal_crn_hook_slow(target_pc, green_pc)

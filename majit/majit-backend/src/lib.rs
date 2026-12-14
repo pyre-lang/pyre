@@ -4511,15 +4511,37 @@ impl JittedGuard {
     /// One thread-local resolution per tracing/blackhole entry, shared with
     /// the drop; measured 2.4 ns for the pair on cel's entry probe when each
     /// side resolved its own.
+    #[inline]
     pub fn enter() -> Self {
         let flag = JIT_MODE_FLAG.with(|f| f as *const Cell<bool>);
         // The cell outlives the guard: see the type's doc.
         let prev = unsafe { (*flag).replace(true) };
         JittedGuard { flag, prev }
     }
+
+    /// Temporarily restore the saved `we_are_jitted()` value while running
+    /// `f`, then re-establish `true` on return or unwind.
+    ///
+    /// Used by `blackhole.py` `_run_forever` (`run_forever_with_portal`) so
+    /// one guard covers the entire frame chain while `_handle_jitexception`
+    /// (and any recursive portal runner it calls) still sees the outer flag.
+    #[inline]
+    pub fn with_restored<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Reenter(*const Cell<bool>);
+        impl Drop for Reenter {
+            #[inline]
+            fn drop(&mut self) {
+                unsafe { (*self.0).set(true) };
+            }
+        }
+        unsafe { (*self.flag).set(self.prev) };
+        let _reenter = Reenter(self.flag);
+        f()
+    }
 }
 
 impl Drop for JittedGuard {
+    #[inline]
     fn drop(&mut self) {
         unsafe { (*self.flag).set(self.prev) };
     }

@@ -771,6 +771,19 @@ impl BlackholeInterpreter {
     /// Grow only when the bank is too small; copy `nconsts` entries at
     /// `num_regs` via a single slice check (no per-element bounds checks).
     /// A jitcode that declares no registers of a kind leaves that bank alone.
+    #[cold]
+    #[inline(never)]
+    fn grow_register_bank(regs: &mut Vec<i64>, need: usize) {
+        regs.clear();
+        regs.resize(need, 0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_constants_slice(dst: &mut [i64], constants: &[i64]) {
+        dst.copy_from_slice(constants);
+    }
+
     #[inline(always)]
     fn init_register_file_from_i64s(regs: &mut Vec<i64>, num_regs: usize, constants: &[i64]) {
         let nconsts = constants.len();
@@ -779,26 +792,26 @@ impl BlackholeInterpreter {
             return;
         }
         if regs.len() < need {
-            regs.clear();
-            regs.resize(need, 0);
+            Self::grow_register_bank(regs, need);
         }
         if nconsts != 0 {
-            let dst = &mut regs[num_regs..need];
             // Small constant suffixes (2–4 entries on `regex` jitcodes) pay
             // a PLT `memcpy` call under `copy_from_slice`; copy <= 8 words
-            // inline with one slice check and fall back to `copy_from_slice`
-            // for larger tables.
+            // inline and fall back to `copy_constants_slice` for larger tables.
             if nconsts <= 8 {
-                let mut i = nconsts;
-                while i > 0 {
-                    i -= 1;
-                    // SAFETY: `dst.len() == constants.len() == nconsts` and `i < nconsts`.
+                // SAFETY: `regs.len() >= need == num_regs + nconsts`, so
+                // `regs[num_regs..need]` has `nconsts` initialized slots.
+                let dst = unsafe { regs.as_mut_ptr().add(num_regs) };
+                let src = constants.as_ptr();
+                let mut i = 0;
+                while i < nconsts {
                     unsafe {
-                        *dst.get_unchecked_mut(i) = *constants.get_unchecked(i);
+                        *dst.add(i) = *src.add(i);
                     }
+                    i += 1;
                 }
             } else {
-                dst.copy_from_slice(constants);
+                Self::copy_constants_slice(&mut regs[num_regs..need], constants);
             }
         }
     }
@@ -815,13 +828,16 @@ impl BlackholeInterpreter {
             return;
         }
         if regs.len() < need {
-            regs.clear();
-            regs.resize(need, 0);
+            Self::grow_register_bank(regs, need);
         }
         if nconsts != 0 {
-            let dst = &mut regs[num_regs..need];
-            for (slot, c) in dst.iter_mut().zip(constants.iter()) {
-                *slot = c.get();
+            // SAFETY: `regs.len() >= need == num_regs + nconsts`, so
+            // `regs[num_regs..need]` has `nconsts` initialized slots.
+            let dst = unsafe { regs.as_mut_ptr().add(num_regs) };
+            for (i, c) in constants.iter().enumerate() {
+                unsafe {
+                    *dst.add(i) = c.get();
+                }
             }
         }
     }
@@ -936,10 +952,15 @@ impl BlackholeInterpreter {
     /// re-copies constants and grows only when the bank is too small.
     /// The `Arc::ptr_eq` test skips only the `Arc` clone when the jitcode
     /// is unchanged.
+    #[inline(never)]
+    fn replace_jitcode(&mut self, jitcode: &std::sync::Arc<JitCode>) {
+        self.jitcode = std::sync::Arc::clone(jitcode);
+    }
+
     #[inline]
     pub fn setposition_ref(&mut self, jitcode: &std::sync::Arc<JitCode>, position: usize) {
         if !std::sync::Arc::ptr_eq(&self.jitcode, jitcode) {
-            self.jitcode = std::sync::Arc::clone(jitcode);
+            self.replace_jitcode(jitcode);
         }
         self.init_register_files_from_runtime_jitcode(jitcode);
         self.reset_position_state(position);
@@ -1353,104 +1374,105 @@ impl BlackholeInterpreter {
     /// or Err(JitException) for JIT-level control flow exits.
     pub fn resume_mainloop(&mut self, current_exc: i64) -> Result<i64, JitException> {
         let explicit_roots = self.chain_needs_run_rooting();
+        let _jitted = crate::JittedGuard::enter();
+        let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
         self.resume_mainloop_in_chain(current_exc, explicit_roots)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn propagate_frame_exception(&mut self, exc: i64) -> Result<i64, JitException> {
+        // No handler: propagate.  The exception leaves this frame here,
+        // so record its node — see [`Self::record_frame_traceback`].
+        // The record allocates a nursery traceback and the minor moves
+        // the exception; take the forwarded address it returns.
+        let exc = self.record_frame_traceback(exc);
+        self.exception_last_value = exc;
+        if self.nextblackholeinterp.is_none() {
+            return Err(self.exit_frame_with_exception(exc));
+        }
+        Ok(exc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_abort_in_chain(&mut self) -> Result<i64, JitException> {
+        self.note_abort_residual();
+        // No upstream counterpart — see `JitException::BailToInterpreter`.
+        // The abort leaves this frame unfinished at every level, so it
+        // propagates instead of being absorbed: `Ok(0)` would have popped
+        // to the caller and resumed it right after the call whose callee
+        // bailed, with the result register never written.
+        //
+        // One variant covers both aborts because only one of them is
+        // resumable, and which one it is travels beside the exception in
+        // `abort_permanent_bail` — on the frame here, and on the register
+        // image the drivers hand out.  Every consumer checks that flag
+        // before it treats the bailed frame as a resume point.
+        Err(JitException::BailToInterpreter)
+    }
+
+    /// `blackhole.py` `_resume_mainloop` inside an active `JittedGuard` and
+    /// `BhProbePhase("blackhole")` (entered once by [`run_forever_with_portal`]
+    /// or [`Self::resume_mainloop`]).
+    #[inline]
     pub(crate) fn resume_mainloop_in_chain(
         &mut self,
         current_exc: i64,
         explicit_roots: bool,
     ) -> Result<i64, JitException> {
-        // blackhole.py:1614-1618
+        // `blackhole.py` `BlackholeInterpreter._resume_mainloop`:
         // If there is a current exception, raise it now
-        // (it may be caught by a catch_operation in this frame)
+        // (it may be caught by a catch_operation in this frame).
         if current_exc != 0 && !self.handle_exception_in_frame(current_exc) {
-            // No handler: propagate.  The exception leaves this frame here,
-            // so record its node — see [`Self::record_frame_traceback`].
-            // The record allocates a nursery traceback and the minor moves
-            // the exception; take the forwarded address it returns.
-            let current_exc = self.record_frame_traceback(current_exc);
-            self.exception_last_value = current_exc;
-            if self.nextblackholeinterp.is_none() {
-                return Err(self.exit_frame_with_exception(current_exc));
-            }
-            return Ok(current_exc);
+            return self.propagate_frame_exception(current_exc);
         }
 
-        // blackhole.py — run the bytecode.
-        // blackhole.py `_resume_mainloop` does not catch
-        // ContinueRunningNormally; it propagates out to `_run_forever`
-        // and then to `handle_jitexception` (warmspot.py).
-        match self.run_with_rooting(explicit_roots) {
-            BhRunOutcome::ContinueRunningNormally(args) => {
-                return Err(JitException::ContinueRunningNormally(args));
-            }
-            BhRunOutcome::LeaveFrame | BhRunOutcome::Exception => {}
+        // `blackhole.py` `BlackholeInterpreter._resume_mainloop` — run the
+        // bytecode. `_resume_mainloop` does not catch `ContinueRunningNormally`;
+        // it propagates out to `_run_forever` and then to `handle_jitexception`
+        // (`warmspot.py`).
+        let outcome = if !explicit_roots {
+            self.run_after_rooting()
+        } else {
+            self.run_with_explicit_roots()
+        };
+        if let BhRunOutcome::ContinueRunningNormally(args) = outcome {
+            return Err(JitException::ContinueRunningNormally(args));
         }
 
         // Check for exception during execution
         if self.got_exception {
-            // `run` reached the end of the frame with an uncaught exception, so
-            // the frame is left here — see [`Self::record_frame_traceback`].
-            let exc = self.record_frame_traceback(self.exception_last_value);
-            self.exception_last_value = exc;
-            if self.nextblackholeinterp.is_none() {
-                // blackhole.py:1629
-                return Err(self.exit_frame_with_exception(exc));
-            }
-            return Ok(exc);
+            return self.propagate_frame_exception(self.exception_last_value);
         }
 
         if self.aborted {
-            self.note_abort_residual();
-            // No upstream counterpart — see `JitException::BailToInterpreter`.
-            // The abort leaves this frame unfinished at every level, so it
-            // propagates instead of being absorbed: `Ok(0)` would have popped
-            // to the caller and resumed it right after the call whose callee
-            // bailed, with the result register never written.
-            //
-            // One variant covers both aborts because only one of them is
-            // resumable, and which one it is travels beside the exception in
-            // `abort_permanent_bail` — on the frame here, and on the register
-            // image the drivers hand out.  Every consumer checks that flag
-            // before it treats the bailed frame as a resume point.
-            return Err(JitException::BailToInterpreter);
+            return self.handle_abort_in_chain();
         }
 
-        // blackhole.py:1633 — pass the frame's return value to the caller
-        if self.nextblackholeinterp.is_none() {
-            // blackhole.py:1635 — bottommost frame
+        // `blackhole.py` `BlackholeInterpreter._resume_mainloop` — pass the
+        // frame's return value to the caller.
+        let Some(caller) = self.nextblackholeinterp.as_mut() else {
+            // bottommost frame
             return Err(self.done_with_this_frame());
-        }
+        };
 
-        // blackhole.py `_resume_mainloop`: `caller._setup_return_value_r(self.get_tmpreg_r())`.
-        let ret_type = self.return_type;
-        match ret_type {
+        // `blackhole.py` `_resume_mainloop`: `caller._setup_return_value_r(self.get_tmpreg_r())`.
+        match self.return_type {
             BhReturnType::Int => {
-                let tmp_i = self.get_tmpreg_i();
-                self.nextblackholeinterp
-                    .as_mut()
-                    .unwrap()
-                    .setup_return_value_i(tmp_i);
+                caller.setup_return_value_i(self.tmpreg_i);
             }
             BhReturnType::Ref => {
-                let tmp_r = self.get_tmpreg_r();
-                self.nextblackholeinterp
-                    .as_mut()
-                    .unwrap()
-                    .setup_return_value_r(tmp_r);
+                let tmp_r = self.tmpreg_r;
+                self.tmpreg_r = 0;
+                caller.setup_return_value_r(tmp_r);
             }
             BhReturnType::Float => {
-                let tmp_f = self.get_tmpreg_f();
-                self.nextblackholeinterp
-                    .as_mut()
-                    .unwrap()
-                    .setup_return_value_f(tmp_f);
+                caller.setup_return_value_f(self.tmpreg_f);
             }
             BhReturnType::Void => {}
         }
 
-        // blackhole.py:1645 — return no exception
         Ok(0)
     }
 
@@ -1466,57 +1488,10 @@ impl BlackholeInterpreter {
         }
     }
 
-    // -- Bytecode reading helpers (matching MIFrame.next_u8/next_u16) --
-
-    fn next_u8(&mut self) -> u8 {
-        jitcode::read_u8(&self.jitcode.code, &mut self.position)
-    }
-
-    /// Read one register operand ([`jitcode::JitcodeReg`]); register operands
-    /// are always one byte. Use this at register reads instead of `next_u8`
-    /// so the 1-byte register width stays enforced in one place.
-    fn next_reg(&mut self) -> jitcode::JitcodeReg {
-        self.next_u8()
-    }
-
-    /// blackhole.py _get_list_of_values parity.
-    ///
-    /// Decodes a bytecode-encoded register list: [length:u8][indices:u8...].
-    /// Returns a Vec of register values looked up from the appropriate
-    /// register file (registers_i for 'I', registers_r for 'R').
-    /// Every index in the list names a register the jitcode declared, so the
-    /// bank is indexed directly: upstream's `self.registers_i[index]` raises
-    /// on an out-of-range index, and its untranslated builds seed the bank
-    /// with `MissingValue()` so that even an in-range-but-never-written slot
-    /// is caught at the read.  Substituting `0` instead turned a codewriter
-    /// bug — a list built against a different register allocation — into a
-    /// call made with a zero argument.
-    fn _get_list_of_values_i_into(&mut self, values: &mut Vec<i64>) {
-        get_list_of_values_into(
-            &self.jitcode.code,
-            &mut self.position,
-            &self.registers_i,
-            values,
-        );
-    }
-
-    /// blackhole.py _get_list_of_values(self, code, position, 'R')
-    fn _get_list_of_values_r_into(&mut self, values: &mut Vec<i64>) {
-        get_list_of_values_into(
-            &self.jitcode.code,
-            &mut self.position,
-            &self.registers_r,
-            values,
-        );
-    }
-
-    fn _get_list_of_values_f_into(&mut self, values: &mut Vec<i64>) {
-        get_list_of_values_into(
-            &self.jitcode.code,
-            &mut self.position,
-            &self.registers_f,
-            values,
-        );
+    #[cold]
+    #[inline(never)]
+    fn alloc_merge_point_args() -> Box<crate::jitexc::ContinueRunningNormallyArgs> {
+        Box::default()
     }
 
     /// blackhole.py `bhimpl_jit_merge_point`. Decodes
@@ -1527,24 +1502,31 @@ impl BlackholeInterpreter {
     /// raises `LeaveFrame`.
     ///
     /// `opcode` selects how the jdindex byte is decoded
-    /// (blackhole.py): `BC_JIT_MERGE_POINT` reads it as a
-    /// `registers_i` pool slot index (`'i'` argcode); `BC_JIT_MERGE_POINT_C`
-    /// reads it as a raw signed byte (`'c'` argcode, assembler.py:312
+    /// (`blackhole.py` `bhimpl_jit_merge_point`): `BC_JIT_MERGE_POINT` reads it
+    /// as a `registers_i` pool slot index (`'i'` argcode); `BC_JIT_MERGE_POINT_C`
+    /// reads it as a raw signed byte (`'c'` argcode, `assembler.py`
     /// `USE_C_FORM`).
     pub(crate) fn bhimpl_jit_merge_point(&mut self, opcode: u8) -> Result<(), DispatchError> {
-        let jdindex_byte = self.next_reg();
-        let jdindex = if opcode == jitcode::insns::BC_JIT_MERGE_POINT_C {
-            (jdindex_byte as i8) as usize
-        } else {
-            self.registers_i[jdindex_byte as usize] as usize
+        // SAFETY: `bhimpl_jit_merge_point` runs from `run_inner` on a seated
+        // jitcode (`setposition_ref` published its body). Reading `code` once
+        // avoids seven `JitCode::Deref` acquire loads across the merge point's
+        // jdindex byte and six register lists.
+        let code: &[u8] = unsafe { self.jitcode.body_assume_published().code.as_slice() };
+        let mut pos = self.position;
+        debug_assert!(pos < code.len());
+        let jdindex_byte = unsafe { *code.get_unchecked(pos) };
+        pos += 1;
+        let mut args = match self.merge_point_args_scratch.take() {
+            Some(buf) => buf,
+            None => Self::alloc_merge_point_args(),
         };
-        let mut args = self.merge_point_args_scratch.take().unwrap_or_default();
-        self._get_list_of_values_i_into(&mut args.green_int);
-        self._get_list_of_values_r_into(&mut args.green_ref);
-        self._get_list_of_values_f_into(&mut args.green_float);
-        self._get_list_of_values_i_into(&mut args.red_int);
-        self._get_list_of_values_r_into(&mut args.red_ref);
-        self._get_list_of_values_f_into(&mut args.red_float);
+        get_list_of_values_into(code, &mut pos, &self.registers_i, &mut args.green_int);
+        get_list_of_values_into(code, &mut pos, &self.registers_r, &mut args.green_ref);
+        get_list_of_values_into(code, &mut pos, &self.registers_f, &mut args.green_float);
+        get_list_of_values_into(code, &mut pos, &self.registers_i, &mut args.red_int);
+        get_list_of_values_into(code, &mut pos, &self.registers_r, &mut args.red_ref);
+        get_list_of_values_into(code, &mut pos, &self.registers_f, &mut args.red_float);
+        self.position = pos;
 
         if self.nextblackholeinterp.is_none() {
             // `bhimpl_jit_merge_point`, bottommost level:
@@ -1563,7 +1545,23 @@ impl BlackholeInterpreter {
             majit_gc::charge_translated_nursery(6 * 16 + items * 8 + (8 + 6 * 8));
             return Err(DispatchError::ContinueRunningNormally(args));
         }
-        // blackhole.py:1074-1093: recursive portal level.
+        self.bhimpl_jit_merge_point_recursive(opcode, jdindex_byte, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bhimpl_jit_merge_point_recursive(
+        &mut self,
+        opcode: u8,
+        jdindex_byte: u8,
+        mut args: Box<crate::jitexc::ContinueRunningNormallyArgs>,
+    ) -> Result<(), DispatchError> {
+        let jdindex = if opcode == jitcode::insns::BC_JIT_MERGE_POINT_C {
+            (jdindex_byte as i8) as usize
+        } else {
+            self.registers_i[jdindex_byte as usize] as usize
+        };
+        // `blackhole.py` `bhimpl_jit_merge_point`: recursive portal level.
         //   sd = self.builder.metainterp_sd
         //   result_type = sd.jitdrivers_sd[jdindex].result_type
         //   if result_type == 'v': bhimpl_recursive_call_v + void_return
@@ -1854,10 +1852,12 @@ impl BlackholeInterpreter {
         exc_value
     }
 
-    /// blackhole.py handle_rvmprof_enter.
-    #[inline]
+    /// `blackhole.py` `BlackholeInterpreter.handle_rvmprof_enter`.
+    #[inline(always)]
     pub fn handle_rvmprof_enter(&mut self) {
-        let code: &[u8] = self.jitcode.code.as_slice();
+        // SAFETY: `setposition_ref` published `self.jitcode`'s body before
+        // `handle_rvmprof_enter` runs (`resume.py` `blackhole_from_resumedata`).
+        let code: &[u8] = unsafe { self.jitcode.body_assume_published().code.as_slice() };
         let mut position = self.position;
         debug_assert!(position < code.len());
         // SAFETY: `position` is a resume pc inside the seated jitcode
@@ -1871,11 +1871,18 @@ impl BlackholeInterpreter {
             opcode = unsafe { *code.get_unchecked(position) };
         }
         if opcode == self.op_rvmprof_code {
-            let leaving = self.registers_i[code[position + 1] as usize];
-            let unique_id = self.registers_i[code[position + 2] as usize];
-            if leaving == 1 {
-                self.bhimpl_rvmprof_code(0, unique_id);
-            }
+            self.handle_rvmprof_code_slow(position);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_rvmprof_code_slow(&mut self, position: usize) {
+        let code: &[u8] = unsafe { self.jitcode.body_assume_published().code.as_slice() };
+        let leaving = self.registers_i[code[position + 1] as usize];
+        let unique_id = self.registers_i[code[position + 2] as usize];
+        if leaving == 1 {
+            self.bhimpl_rvmprof_code(0, unique_id);
         }
     }
 
@@ -3295,13 +3302,25 @@ impl BlackholeInterpBuilder {
         false
     }
 
+    #[cold]
+    #[inline(never)]
+    fn rebind_jitdrivers_sd(&self, bh: &mut BlackholeInterpreter) {
+        bh.jitdrivers_sd = std::sync::Arc::clone(&self.jitdrivers_sd);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_bail_residual(slot: &mut Option<String>) {
+        *slot = None;
+    }
+
     /// Acquire an interpreter from the pool or create a new one.
     ///
     /// `blackhole.py` `BlackholeInterpBuilder.acquire_interp` pops
     /// `self.blackholeinterps` and only constructs when the list is empty.
     /// Construction (`BlackholeInterpreter.__init__`) copies the six
     /// builder-shared fields once; a pool hit returns that same object.
-    #[inline]
+    #[inline(always)]
     pub fn acquire_interp(&mut self) -> Box<BlackholeInterpreter> {
         // `res` is the pooled object itself, not a copy of it: upstream
         // returns the same instance the free list held, so a pool hit costs
@@ -3319,13 +3338,15 @@ impl BlackholeInterpBuilder {
                 // a derived table onto the chain without bumping
                 // `shared_fields_gen`, so a gen-matched pool hit still
                 // rebinds when the Arcs differ.
-                head.jitdrivers_sd = std::sync::Arc::clone(&self.jitdrivers_sd);
+                self.rebind_jitdrivers_sd(&mut head);
             }
             // Pool-hit resets: each field is read before the next writer.
             // `resume_mainloop` reads `aborted` / `got_exception` after `run()`.
             head.aborted = false;
             head.abort_permanent_bail = false;
-            head.bail_residual = None;
+            if head.bail_residual.is_some() {
+                Self::clear_bail_residual(&mut head.bail_residual);
+            }
             head.got_exception = false;
             // `run` / `chain_needs_run_rooting` dereference `virtualizable_ptr`
             // when `virtualizable_info` is non-null; a novable
@@ -3362,6 +3383,7 @@ impl BlackholeInterpBuilder {
 
     /// `blackhole.py` `BlackholeInterpreter.__init__(builder)`: allocate,
     /// register the GC-traced slots, and copy the six builder-shared fields.
+    #[cold]
     #[inline(never)]
     fn acquire_interp_new(&mut self) -> Box<BlackholeInterpreter> {
         let mut bh = Box::new(BlackholeInterpreter::default());
@@ -3388,6 +3410,8 @@ impl BlackholeInterpBuilder {
     /// (`blackhole.py`: cpu, dispatch_loop, descrs, op_catch_exception,
     /// op_rvmprof_code, op_live) plus the jitdrivers snapshot that stands
     /// in for `self.builder.metainterp_sd`.
+    #[cold]
+    #[inline(never)]
     fn bind_shared_fields(&self, bh: &mut BlackholeInterpreter) {
         bh.cpu = self.cpu;
         bh.descrs = self.descrs;
@@ -4079,42 +4103,51 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // and the portal frame `handle_jitexception` returns are both members
     // of it), so the answer for the whole chain covers every later level.
     let explicit_roots = bh.chain_needs_run_rooting();
+    // `rlib/jit.py` `we_are_jitted`: true across the blackhole chain. Hold one
+    // guard and one `BhProbePhase` for the loop and restore `we_are_jitted`
+    // around external callbacks (`on_enter_level`, `on_leave_level`,
+    // `handle_jitexception`), instead of resolving TLS and the `OnceLock` on
+    // every frame in the chain.
+    let jitted = crate::JittedGuard::enter();
+    let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
     loop {
         // executioncontext.py enter: publish this level's frame as
         // `ec.topframeref` before its residuals run (pyjitpl multi-frame
         // resume only; None on the guard-failure path where the chain is
         // already correct via the compiled trace's real stores).
         if let Some(on_enter_level) = on_enter_level {
-            on_enter_level(bh.virtualizable_ptr);
+            jitted.with_restored(|| on_enter_level(bh.virtualizable_ptr));
         }
-        // blackhole.py:1754-1755
+        // `blackhole.py` `_run_forever`
         debug_assert!(explicit_roots || !bh.chain_needs_run_rooting());
         match bh.resume_mainloop_in_chain(bh.pending_exc, explicit_roots) {
             Ok(exc) => {
                 bh.pending_exc = exc;
             }
             Err(jit_exc) => {
-                // blackhole.py:1756-1758
-                match handle_jitexception(
-                    builder,
-                    bh,
-                    jit_exc,
-                    portal_runner,
-                    on_leave_level,
-                    terminal_out.as_deref_mut(),
-                ) {
+                // `blackhole.py` `_run_forever` → `_handle_jitexception`
+                let handled = jitted.with_restored(|| {
+                    handle_jitexception(
+                        builder,
+                        bh,
+                        jit_exc,
+                        portal_runner,
+                        on_leave_level,
+                        terminal_out.as_deref_mut(),
+                    )
+                });
+                match handled {
                     Ok((mut new_bh, exc)) => {
                         // Handled at a recursive portal level.  `new_bh` is
-                        // that portal frame (blackhole.py:1780 returns
-                        // `blackholeinterp`), and its caller already holds the
-                        // re-entered portal's result
-                        // (`_handle_jitexception_in_portal` →
-                        // warmspot.py:1041-1050), so the frame is finished.
-                        // Fall through to the shared release + step below —
-                        // blackhole.py sit outside the `try`, so
-                        // they run on this arm too.  Re-entering `new_bh`
-                        // instead would execute its tail a second time and
-                        // overwrite the installed result.
+                        // that portal frame (`blackhole.py` `_handle_jitexception`
+                        // returns `blackholeinterp`), and its caller already
+                        // holds the re-entered portal's result
+                        // (`_handle_jitexception_in_portal` → `warmspot.py`),
+                        // so the frame is finished. Fall through to the shared
+                        // release + step below — `blackhole.py` `_run_forever`
+                        // sits outside the `try`, so they run on this arm too.
+                        // Re-entering `new_bh` instead would execute its tail a
+                        // second time and overwrite the installed result.
                         new_bh.pending_exc = exc;
                         bh = new_bh;
                     }
@@ -4126,7 +4159,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
             }
         }
 
-        // blackhole.py:1759
+        // `blackhole.py` `_run_forever`
         let next = bh.nextblackholeinterp.take();
         // The level reached here has returned to its caller. `RETURN_VALUE`'s
         // `frame_finished_execution` store is the jitcode `setfield_gc` this
@@ -4141,7 +4174,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
         if let Some(on_leave_level) = on_leave_level {
             // `blackhole.py _run_forever`: `current_exc` after `_resume_mainloop`.
             let exit = level_exit_after_resume(&bh, next.as_deref(), bh.pending_exc);
-            if let Some(e) = on_leave_level(bh.virtualizable_ptr, exit) {
+            if let Some(e) = jitted.with_restored(|| on_leave_level(bh.virtualizable_ptr, exit)) {
                 // pyframe.py execute_frame: return_trace/leave replace the
                 // pending outcome; the next `_resume_mainloop(current_exc)`
                 // raises it at the call site.
@@ -11493,29 +11526,51 @@ fn jit_merge_point_jdindex_out_of_range(
     );
 }
 
+#[cold]
+#[inline(never)]
+fn reserve_i64_vec(values: &mut Vec<i64>, length: usize) {
+    values.reserve(length);
+}
+
 /// blackhole.py `@arguments` decode of an `'I'` / `'R'` / `'F'` operand:
 /// `length = ord(code[position])`, then `registers[ord(code[position + i])]`
 /// for each `i`, then `position += length`.
-#[inline]
+#[inline(always)]
 fn get_list_of_values_into(
     code: &[u8],
     position: &mut usize,
     registers: &[i64],
     values: &mut Vec<i64>,
 ) {
-    let length = code[*position] as usize;
-    *position += 1;
+    let pos = *position;
+    debug_assert!(pos < code.len());
+    // SAFETY: an `'I'`/`'R'`/`'F'` argcode length byte sits at `pos` and names
+    // `length` following register-index bytes, each `< num_regs + nconsts`
+    // (`blackhole.py` `_get_method` / `_get_list_of_values`).
+    let length = unsafe { *code.get_unchecked(pos) } as usize;
+    let start = pos + 1;
+    *position = start + length;
     values.clear();
-    values.reserve(length);
-    for i in 0..length {
-        // SAFETY: an `'I'`/`'R'`/`'F'` argcode length byte names that many
-        // following register-index bytes, each `< num_regs + nconsts`
-        // (`blackhole.py` `_get_method` / `_get_list_of_values`).
-        let index = unsafe { *code.get_unchecked(*position + i) } as usize;
-        debug_assert!(index < registers.len());
-        values.push(unsafe { *registers.get_unchecked(index) });
+    if length == 0 {
+        return;
     }
-    *position += length;
+    if values.capacity() < length {
+        reserve_i64_vec(values, length);
+    }
+    let dst = values.as_mut_ptr();
+    let regs = registers.as_ptr();
+    let src = unsafe { code.as_ptr().add(start) };
+    for i in 0..length {
+        let index = unsafe { *src.add(i) } as usize;
+        debug_assert!(index < registers.len());
+        unsafe {
+            *dst.add(i) = *regs.add(index);
+        }
+    }
+    // SAFETY: all `length` slots were written above and `values.capacity() >= length`.
+    unsafe {
+        values.set_len(length);
+    }
 }
 
 #[cfg(test)]

@@ -7286,6 +7286,7 @@ impl ResumeCursor<'_> {
 
 impl<'a> ResumeDataDirectReader<'a> {
     /// resume.py __init__
+    #[inline]
     pub fn new(
         rd_numb: &'a [u8],
         rd_consts: &'a [majit_ir::Const],
@@ -7294,8 +7295,47 @@ impl<'a> ResumeDataDirectReader<'a> {
         all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
         allocator: &'a dyn BlackholeAllocator,
     ) -> Self {
+        Self::new_with_reader(
+            Reader::new(rd_numb),
+            rd_consts,
+            all_liveness,
+            deadframe,
+            all_virtuals,
+            allocator,
+        )
+    }
+
+    /// `resume.py __init__` directly over a bound [`majit_ir::NumberingRef`],
+    /// skipping the intermediate slice + post-hoc `bind_numbering` step.
+    #[inline]
+    pub fn new_bound(
+        numb_root: &'a majit_ir::NumberingRef,
+        rd_consts: &'a [majit_ir::Const],
+        all_liveness: &'a [u8],
+        deadframe: FailArgSource<'a>,
+        all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
+        allocator: &'a dyn BlackholeAllocator,
+    ) -> Self {
+        Self::new_with_reader(
+            Reader::from_numbering(numb_root),
+            rd_consts,
+            all_liveness,
+            deadframe,
+            all_virtuals,
+            allocator,
+        )
+    }
+
+    #[inline(always)]
+    fn new_with_reader(
+        mut resumecodereader: Reader<'a>,
+        rd_consts: &'a [majit_ir::Const],
+        all_liveness: &'a [u8],
+        deadframe: FailArgSource<'a>,
+        all_virtuals: Option<(Vec<i64>, Vec<i64>)>,
+        allocator: &'a dyn BlackholeAllocator,
+    ) -> Self {
         // resume.py _init
-        let mut resumecodereader = Reader::new(rd_numb);
         let items_resume_section = resumecodereader.next_item();
         let count = resumecodereader.next_item();
 
@@ -7819,12 +7859,13 @@ impl<'a> ResumeDataDirectReader<'a> {
     // AbstractResumeDataReader methods (resume.py)
 
     /// resume.py `read_jitcode_pos_pc`.
+    #[inline]
     pub fn read_jitcode_pos_pc(&mut self) -> (i32, i32) {
         let mut cur_pos = self.resumecodereader.cur_pos;
         let mut items_read = self.resumecodereader.items_read;
-        let code = self.resumecodereader.code_addr();
-        let jitcode_pos = Reader::next_item_from(code, &mut cur_pos, &mut items_read);
-        let pc = Reader::next_item_from(code, &mut cur_pos, &mut items_read);
+        let (ptr, len) = Reader::bound_payload(self.resumecodereader.code_addr());
+        let jitcode_pos = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
+        let pc = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
         self.resumecodereader.cur_pos = cur_pos;
         self.resumecodereader.items_read = items_read;
         (jitcode_pos, pc)
@@ -7864,6 +7905,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py done_reading
+    #[inline(always)]
     pub fn done_reading(&self) -> bool {
         self.resumecodereader.items_read >= self.items_resume_section as usize
     }
@@ -8242,24 +8284,24 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py consume_virtualref_info
+    #[inline]
     pub fn consume_virtualref_info(&mut self, vrefinfo: Option<&dyn VRefInfo>) {
-        // resume.py:1389
         let size = self.resumecodereader.next_item_bound();
-        // resume.py:1390-1391
-        if vrefinfo.is_none() || size == 0 {
-            // resume.py:1391: assert size == 0
-            assert!(
-                size == 0,
-                "consume_virtualref_info: vrefinfo is None but size={size} != 0"
-            );
+        if size == 0 {
             return;
         }
-        let vrefinfo = vrefinfo.unwrap();
-        // resume.py:1393-1397
+        self.consume_virtualref_pairs(vrefinfo, size);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn consume_virtualref_pairs(&mut self, vrefinfo: Option<&dyn VRefInfo>, size: i32) {
+        let Some(vrefinfo) = vrefinfo else {
+            panic!("consume_virtualref_info: vrefinfo is None but size={size} != 0");
+        };
         for _i in 0..size {
             let virtual_val = self.next_ref();
             let vref = self.next_ref();
-            // resume.py:1397
             vrefinfo.continue_tracing(vref, virtual_val);
         }
     }
@@ -8305,6 +8347,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     }
 
     /// resume.py consume_vref_and_vable
+    #[inline]
     pub fn consume_vref_and_vable(
         &mut self,
         vrefinfo: Option<&dyn VRefInfo>,
@@ -9788,34 +9831,160 @@ where
     majit_gc::charge_translated_nursery(
         RESUME_DIRECT_READER_NURSERY_BYTES + RESUMECODE_READER_NURSERY_BYTES,
     );
-    let mut resumereader = ResumeDataDirectReader::new(
-        numb_root.as_slice(),
+    let mut resumereader = ResumeDataDirectReader::new_bound(
+        numb_root,
         rd_consts,
         all_liveness,
         deadframe,
         all_virtuals,
         allocator,
     );
-    resumereader.resumecodereader.bind_numbering(numb_root);
 
-    // resume.py: `_prepare` — and so both `_prepare_virtuals` and
-    // `_prepare_pendingfields` — runs only in the `all_virtuals is None`
-    // case. Resuming after a GUARD_NOT_FORCED, the force's own reader
-    // already built the virtuals and applied the pending fields; redoing
-    // either would rebuild the objects it handed to the interpreter and
-    // replay its heap writes.
     let empty_pending = rd_guard_pendingfields.is_none_or(|p| p.is_empty());
     let empty_virtuals = rd_virtuals.is_none_or(|v| v.is_empty());
     let skip_prepare = !resuming_after_guard_not_forced && empty_virtuals && empty_pending;
-    // `resume.py` traces `self.deadframe` and `Reader.code`. The jitframe
-    // is the `DeadFrame` owner slot; bind registers MiniMark numbering.
-    // The guard keeps the reader from moving. `numb_next_item` indexes
-    // `Reader.code` for the rest of this window (`ResumeGuardDescr.rd_numb`
-    // holds the numbering).
+
+    // Fast path (`resume.py blackhole_from_resumedata`): when there are no
+    // virtuals, no pending fields, no virtualizable, and `vref_size == 0`,
+    // neither `consume_vref_and_vable` nor the frame-rebuild loop allocates
+    // on the GC heap, so `bind_deadframe_root` (TLS shadow-stack push/pop of
+    // `Reader.code`) can be skipped. Debug builds assert zero collections.
+    let mut needs_root_guard = !(skip_prepare && vinfo.is_none());
+    let mut deferred_vref_size = 0i32;
+    if !needs_root_guard {
+        let (ptr, len) = Reader::bound_payload(resumereader.resumecodereader.code_addr());
+        let mut cur_pos = resumereader.resumecodereader.cur_pos;
+        let mut items_read = resumereader.resumecodereader.items_read;
+        let _vable_size = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
+        if ginfo.is_some() {
+            let _ginfo_item = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
+        }
+        deferred_vref_size = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
+        resumereader.resumecodereader.cur_pos = cur_pos;
+        resumereader.resumecodereader.items_read = items_read;
+        if deferred_vref_size != 0 {
+            needs_root_guard = true;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    let unrooted_gc_counts = if !needs_root_guard && majit_gc::gc_sync::is_initialized() {
+        Some(majit_gc::gc_sync::gc_query_reentrant(|gc| {
+            majit_gc::GcAllocator::collection_counts(gc)
+        }))
+    } else {
+        None
+    };
+
+    if needs_root_guard {
+        return blackhole_from_resumedata_rooted(
+            resumereader,
+            builder,
+            resolve_jitcode,
+            rd_virtuals,
+            rd_guard_pendingfields,
+            vrefinfo,
+            vinfo,
+            ginfo,
+            resuming_after_guard_not_forced,
+            skip_prepare,
+            deferred_vref_size,
+            numb_root,
+            _cc_guard,
+        );
+    }
+
+    drop(_cc_guard);
+
+    let result = rebuild_bh_frames(
+        &mut resumereader,
+        builder,
+        &resolve_jitcode,
+        vinfo,
+        numb_root,
+    );
+
+    #[cfg(debug_assertions)]
+    if let Some(before) = unrooted_gc_counts {
+        debug_assert_eq!(
+            majit_gc::gc_sync::gc_query_reentrant(|gc| {
+                majit_gc::GcAllocator::collection_counts(gc)
+            }),
+            before,
+            "blackhole_from_resumedata collected on unrooted fast path",
+        );
+    }
+
+    result
+}
+
+#[inline(always)]
+fn rebuild_bh_frames<'a, 'jc, F>(
+    reader: &mut ResumeDataDirectReader<'a>,
+    builder: &mut crate::blackhole::BlackholeInterpBuilder,
+    resolve_jitcode: &F,
+    vinfo: Option<&dyn VirtualizableInfo>,
+    numb_root: &'a majit_ir::NumberingRef,
+) -> (Box<BlackholeInterpreter>, i64)
+where
+    F: Fn(i32, i32) -> Option<ResolvedJitCode<'jc>>,
+{
+    // Build chain bottom-up: first frame acquired is the outermost.
+    let mut curbh: Option<Box<BlackholeInterpreter>> = None;
+
+    while !reader.done_reading() {
+        let mut nextbh = builder.acquire_interp();
+        if curbh.is_none() {
+            nextbh.state_field_layout = builder.state_field_layout.clone();
+        }
+        nextbh.nextblackholeinterp = curbh;
+
+        let (jitcode_pos, pc) = reader.read_jitcode_pos_pc();
+        let resolved = resolve_jitcode(jitcode_pos, pc).unwrap_or_else(|| {
+            stale_numbering_panic(numb_root, reader, jitcode_pos, pc);
+        });
+        if crate::bh_debug_enabled() {
+            log_bh_frame(jitcode_pos, pc, resolved.pc);
+        }
+        nextbh.setposition_ref(resolved.jitcode.as_arc(), resolved.pc);
+        if let Some(stack_base) = resolved.virtualizable_stack_base {
+            nextbh.virtualizable_stack_base = stack_base;
+        }
+
+        reader.consume_one_section(&mut nextbh, vinfo);
+        nextbh.handle_rvmprof_enter();
+
+        curbh = Some(nextbh);
+    }
+
+    let virtualizable_ptr = reader.virtualizable_ptr;
+    let curbh = curbh.expect("blackhole_from_resumedata: resume data contains no frame");
+    (curbh, virtualizable_ptr)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blackhole_from_resumedata_rooted<'a, 'jc, F>(
+    mut resumereader: ResumeDataDirectReader<'a>,
+    builder: &mut crate::blackhole::BlackholeInterpBuilder,
+    resolve_jitcode: F,
+    rd_virtuals: Option<&'a [VirtualInfo]>,
+    rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
+    vrefinfo: Option<&dyn VRefInfo>,
+    vinfo: Option<&dyn VirtualizableInfo>,
+    ginfo: Option<&dyn GreenfieldInfo>,
+    resuming_after_guard_not_forced: bool,
+    skip_prepare: bool,
+    deferred_vref_size: i32,
+    numb_root: &'a majit_ir::NumberingRef,
+    _cc_guard: crate::CriticalCodeGuard,
+) -> (Box<BlackholeInterpreter>, i64)
+where
+    F: Fn(i32, i32) -> Option<ResolvedJitCode<'jc>>,
+{
     let mut resumereader = resumereader.bind_deadframe_root();
     let _resume_roots = if resuming_after_guard_not_forced {
-        // Virtuals already live in the cache; a collection during
-        // consume still rereads the owner slot (`live_deadframe`).
         Some(prepare_resume_heap_with_roots(
             &mut *resumereader,
             None,
@@ -9831,83 +10000,55 @@ where
         ))
     };
 
-    // resume.py:1325
-    resumereader.consume_vref_and_vable(vrefinfo, vinfo, ginfo);
+    if skip_prepare && vinfo.is_none() {
+        if deferred_vref_size != 0 {
+            resumereader.consume_virtualref_pairs(vrefinfo, deferred_vref_size);
+        }
+    } else {
+        resumereader.consume_vref_and_vable(vrefinfo, vinfo, ginfo);
+    }
     drop(_cc_guard);
 
-    // consume_vable_info rooted `virtualizable_ptr` before restoring any
-    // fields.  The reader owns that root through this chain build and drops it
-    // with its `virtualizable_root_base_depth` scope.
+    rebuild_bh_frames(
+        &mut *resumereader,
+        builder,
+        &resolve_jitcode,
+        vinfo,
+        numb_root,
+    )
+}
 
-    // resume.py:1332-1343
-    // Build chain bottom-up: first frame acquired is the outermost.
-    let mut curbh: Option<Box<BlackholeInterpreter>> = None;
+#[cold]
+#[inline(never)]
+fn log_bh_frame(jitcode_pos: i32, pc: i32, resolved_pc: usize) {
+    eprintln!("[bh-frame] jitcode_pos={jitcode_pos} encoded_pc={pc} resolved_pc={resolved_pc}");
+}
 
-    while !resumereader.done_reading() {
-        // resume.py:1334-1336
-        let mut nextbh = builder.acquire_interp();
-        // First acquired is the outermost (dispatch) frame. State-field
-        // ops live there; inlined callees keep the default empty layout.
-        if curbh.is_none() {
-            nextbh.state_field_layout = builder.state_field_layout.clone();
-        }
-        nextbh.nextblackholeinterp = curbh;
-
-        // resume.py:1338-1340
-        let (jitcode_pos, pc) = resumereader.read_jitcode_pos_pc();
-        // resume.py:1339-1340: jitcode = jitcodes[jitcode_pos]; curbh.setposition(jitcode, pc).
-        let resolved = resolve_jitcode(jitcode_pos, pc).unwrap_or_else(|| {
-            let live = numb_root.as_slice();
-            let n = live.len().min(16);
-            let unpacked = majit_ir::resumecode::unpack_all(live);
-            eprintln!(
-                "STALE_NUMBERING site=blackhole_from_resumedata payload={:#x} len={} first={:02x?} \
-                 jitcode_pos={jitcode_pos} pc={pc} cur_pos={} items_read={} \
-                 items_resume={} count={} live_ptr={:#x} unpacked={unpacked:?}",
-                numb_root.payload_addr(),
-                live.len(),
-                &live[..n],
-                resumereader.resumecodereader.cur_pos,
-                resumereader.resumecodereader.items_read,
-                resumereader.items_resume_section,
-                resumereader.count,
-                live.as_ptr() as usize,
-            );
-            panic!("blackhole_from_resumedata: invalid jitcode index {jitcode_pos} at pc {pc}")
-        });
-        if crate::bh_debug_enabled() {
-            eprintln!(
-                "[bh-frame] jitcode_pos={jitcode_pos} encoded_pc={pc} resolved_pc={}",
-                resolved.pc
-            );
-        }
-        nextbh.setposition_ref(resolved.jitcode.as_arc(), resolved.pc);
-        if let Some(stack_base) = resolved.virtualizable_stack_base {
-            nextbh.virtualizable_stack_base = stack_base;
-        }
-
-        // `acquire_interp` roots every interpreter (`BlackholeInterpreter.__init__`
-        // is a GC object; a pool hit stays registered for its whole life).
-        // `setposition` only indexes `registers_r`, so consume does not need a
-        // second `push_resume_ref_roots`.
-
-        // resume.py:1341
-        resumereader.consume_one_section(&mut nextbh, vinfo);
-
-        // `blackhole_from_resumedata` always calls `handle_rvmprof_enter`.
-        // The helper already no-ops when the opcode is not `op_rvmprof_code`.
-        nextbh.handle_rvmprof_enter();
-
-        curbh = Some(nextbh);
-    }
-
-    // Read the (possibly forwarded) virtualizable pointer back from the rooted
-    // reader slot: a minor collection during the loop above rewrites it in
-    // place to the to-space address.
-    let virtualizable_ptr = resumereader.virtualizable_ptr;
-
-    let curbh = curbh.expect("blackhole_from_resumedata: resume data contains no frame");
-    (curbh, virtualizable_ptr)
+#[cold]
+#[inline(never)]
+fn stale_numbering_panic(
+    numb_root: &majit_ir::NumberingRef,
+    reader: &ResumeDataDirectReader<'_>,
+    jitcode_pos: i32,
+    pc: i32,
+) -> ! {
+    let live = numb_root.as_slice();
+    let n = live.len().min(16);
+    let unpacked = majit_ir::resumecode::unpack_all(live);
+    eprintln!(
+        "STALE_NUMBERING site=blackhole_from_resumedata payload={:#x} len={} first={:02x?} \
+         jitcode_pos={jitcode_pos} pc={pc} cur_pos={} items_read={} \
+         items_resume={} count={} live_ptr={:#x} unpacked={unpacked:?}",
+        numb_root.payload_addr(),
+        live.len(),
+        &live[..n],
+        reader.resumecodereader.cur_pos,
+        reader.resumecodereader.items_read,
+        reader.items_resume_section,
+        reader.count,
+        live.as_ptr() as usize,
+    );
+    panic!("blackhole_from_resumedata: invalid jitcode index {jitcode_pos} at pc {pc}")
 }
 
 /// resume.py force_from_resumedata

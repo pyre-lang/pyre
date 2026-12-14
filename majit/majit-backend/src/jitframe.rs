@@ -845,13 +845,38 @@ pub fn try_bump_nursery_jitframe(
     facts: JitframeDescrFacts,
     size_bytes: usize,
 ) -> Option<*mut JitFrame> {
+    let (pub_free, pub_top) = majit_gc::live_bump_cursor_addrs();
+    try_bump_nursery_jitframe_with_cursors(facts, size_bytes, pub_free, pub_top)
+}
+
+/// Same as [`try_bump_nursery_jitframe`] using an already-resolved
+/// `threadlocalref_addr()` pointer (`tl_base`) to avoid a second TLS read.
+///
+/// # Safety
+/// `tl_base` must be the current thread's `threadlocalref_addr()` pointer.
+#[inline]
+pub unsafe fn try_bump_nursery_jitframe_from_tl(
+    facts: JitframeDescrFacts,
+    size_bytes: usize,
+    tl_base: *const i64,
+) -> Option<*mut JitFrame> {
+    let (pub_free, pub_top) = unsafe { majit_gc::live_bump_cursor_addrs_from_tl(tl_base) };
+    try_bump_nursery_jitframe_with_cursors(facts, size_bytes, pub_free, pub_top)
+}
+
+#[inline(always)]
+fn try_bump_nursery_jitframe_with_cursors(
+    facts: JitframeDescrFacts,
+    size_bytes: usize,
+    pub_free: usize,
+    pub_top: usize,
+) -> Option<*mut JitFrame> {
     let total = nursery_jitframe_total(size_bytes)?;
     // gc.py `can_use_nursery_malloc`: `size < max_size_of_young_obj`
     // (exclusive; the field is `nonlarge_max + 1`). 0 therefore never bumps.
     if total >= facts.max_size_of_young_obj {
         return None;
     }
-    let (pub_free, pub_top) = majit_gc::live_bump_cursor_addrs();
     let free_cell = if pub_free != 0 {
         pub_free
     } else {

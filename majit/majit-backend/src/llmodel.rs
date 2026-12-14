@@ -23,7 +23,7 @@ use majit_ir::{FailDescr, GcRef, Type};
 
 use crate::jitframe::{
     FIRST_ITEM_OFFSET, JitFrame, JitframeDescrFacts, malloc_gc_jitframe_via_descr,
-    malloc_host_jitframe, reuse_off_gc_jitframe, try_bump_nursery_jitframe,
+    malloc_host_jitframe, reuse_off_gc_jitframe,
 };
 
 /// llmodel.py — get_latest_descr.
@@ -806,43 +806,28 @@ impl Drop for RawEntryArgRoots {
 /// # Safety
 /// `num_slots` is the `jf_frame` length ([`JitFrame::alloc_size`]).
 /// `first_slot + args.len()` must fit in that length.
-#[inline(always)]
-pub unsafe fn prepare_done_raw_entry_frame(
+#[cold]
+#[inline(never)]
+unsafe fn prepare_done_raw_entry_frame_slow(
     token: &crate::JitCellToken,
+    fi_ptr: *const crate::JitFrameInfo,
     args: &[i64],
     first_slot: usize,
     num_slots: usize,
     facts: JitframeDescrFacts,
+    frame_bytes: usize,
 ) -> *mut JitFrame {
-    assert!(
-        num_slots >= first_slot.saturating_add(args.len()),
-        "execute_token: frame depth {num_slots} < input top {} for {} args",
-        first_slot + args.len(),
-        args.len()
-    );
-    let clt = unsafe { &*token.compiled_loop_token_ptr() };
-    let fi_ptr = clt.frame_info.data_ptr() as *const crate::JitFrameInfo;
-    let frame_bytes = JitFrame::alloc_size(num_slots);
     let kinds = token.inputarg_types();
-    // Bump first; `ShadowStackFrameworkGCTransformer.push_roots` only
-    // around the collecting fallback (`alloc_entry_jitframe`).
     let mut arg_roots = RawEntryArgRoots::inactive();
     let (jf_ptr, needs_wb) = if facts.is_gc_object {
-        if let Some(frame) = try_bump_nursery_jitframe(facts, frame_bytes) {
-            (frame, false)
-        } else {
-            arg_roots = RawEntryArgRoots::push_ref_words(args, kinds);
-            malloc_gc_jitframe_via_descr(facts.type_id(), frame_bytes)
-        }
+        arg_roots = RawEntryArgRoots::push_ref_words(args, kinds);
+        malloc_gc_jitframe_via_descr(facts.type_id(), frame_bytes)
     } else {
         (take_or_alloc_parked_entry_frame(token, frame_bytes), false)
     };
     unsafe {
         JitFrame::init(jf_ptr, fi_ptr, num_slots);
         if arg_roots.slot.is_none() {
-            // Fast path (`try_bump_nursery_jitframe` / off-GC frame): no
-            // collection ran, so `args` words are already live and need no
-            // per-slot `kinds` check (`llmodel.py make_execute_token`).
             for (i, &word) in args.iter().enumerate() {
                 set_int_value(jf_ptr, first_slot + i, word as isize);
             }
@@ -865,6 +850,74 @@ pub unsafe fn prepare_done_raw_entry_frame(
         majit_gc::gc_write_barrier(GcRef(jf_ptr as usize));
     }
     jf_ptr
+}
+
+/// Same as [`prepare_done_raw_entry_frame`], taking the already-loaded
+/// `fi_ptr` and `tl_base` so callers skip duplicate `compiled_loop_token_ptr`
+/// acquire loads and a second `threadlocalref_addr` lookup.
+///
+/// # Safety
+/// Same as [`prepare_done_raw_entry_frame`]; `fi_ptr` must belong to `token`,
+/// and `tl_base` must be the current thread's `threadlocalref_addr()`.
+#[inline(always)]
+pub unsafe fn prepare_done_raw_entry_frame_with_fi(
+    token: &crate::JitCellToken,
+    fi_ptr: *const crate::JitFrameInfo,
+    args: &[i64],
+    first_slot: usize,
+    num_slots: usize,
+    facts: JitframeDescrFacts,
+    tl_base: *const i64,
+) -> *mut JitFrame {
+    assert!(
+        num_slots >= first_slot.saturating_add(args.len()),
+        "execute_token: frame depth {num_slots} < input top {} for {} args",
+        first_slot + args.len(),
+        args.len()
+    );
+    let frame_bytes = JitFrame::alloc_size(num_slots);
+    if facts.is_gc_object
+        && let Some(jf_ptr) = unsafe {
+            crate::jitframe::try_bump_nursery_jitframe_from_tl(facts, frame_bytes, tl_base)
+        }
+    {
+        unsafe {
+            JitFrame::init(jf_ptr, fi_ptr, num_slots);
+            for (i, &word) in args.iter().enumerate() {
+                set_int_value(jf_ptr, first_slot + i, word as isize);
+            }
+        }
+        return jf_ptr;
+    }
+    unsafe {
+        prepare_done_raw_entry_frame_slow(
+            token,
+            fi_ptr,
+            args,
+            first_slot,
+            num_slots,
+            facts,
+            frame_bytes,
+        )
+    }
+}
+
+#[inline(always)]
+pub unsafe fn prepare_done_raw_entry_frame(
+    token: &crate::JitCellToken,
+    args: &[i64],
+    first_slot: usize,
+    num_slots: usize,
+    facts: JitframeDescrFacts,
+) -> *mut JitFrame {
+    let clt = unsafe { &*token.compiled_loop_token_ptr() };
+    let fi_ptr = clt.frame_info.data_ptr() as *const crate::JitFrameInfo;
+    let tl_base = majit_gc::threadlocal::threadlocalref_addr();
+    unsafe {
+        prepare_done_raw_entry_frame_with_fi(
+            token, fi_ptr, args, first_slot, num_slots, facts, tl_base,
+        )
+    }
 }
 
 #[cfg(test)]

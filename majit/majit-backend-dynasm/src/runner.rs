@@ -17,8 +17,9 @@ use majit_backend::jitframe::{
 };
 use majit_backend::libc_deadframe::LibcJitFrameDeadFrame;
 use majit_backend::llmodel::{
-    done_int_slot0, done_ref_slot0, park_or_free_done_entry_frame, prepare_done_raw_entry_frame,
-    raw_done_entry_use_general, take_or_alloc_parked_entry_frame,
+    done_int_slot0, done_ref_slot0, park_or_free_done_entry_frame,
+    prepare_done_raw_entry_frame_with_fi, raw_done_entry_use_general,
+    take_or_alloc_parked_entry_frame,
 };
 use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{AsmInfo, Backend, BackendError, DeadFrame, JitCellToken};
@@ -3329,14 +3330,11 @@ impl DynasmBackend {
     /// `handle_fail`. One [`ShadowRoot`] covers the jitframe until the
     /// [`DeadFrame`] drops.
     #[inline]
-    fn raw_entry_deadframe_from_root(
+    fn raw_entry_deadframe_from_root_with_descr(
         &self,
-        _token: &JitCellToken,
-        _head: *mut JitFrame,
         root: ShadowRoot,
+        jf_descr_raw: usize,
     ) -> DeadFrame {
-        let tip = root.get().0 as *mut JitFrame;
-        let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
         let descr = self.find_descr_by_ptr(jf_descr_raw);
         DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root, descr, None))
     }
@@ -3423,14 +3421,24 @@ impl DynasmBackend {
     fn run_done_raw_entry_unrooted(&self, token: &JitCellToken, args: &[i64]) -> DoneRawEntry {
         let entry = token.ll_function_addr() as *const u8;
         let clt = unsafe { &*token.compiled_loop_token_ptr() };
-        let num_slots = unsafe { (*clt.frame_info.data_ptr()).depth() as usize };
+        let fi_ptr = clt.frame_info.data_ptr() as *const majit_backend::JitFrameInfo;
+        let num_slots = unsafe { (*fi_ptr).depth() as usize };
         let facts = self.facts();
+        let tl_base = crate::jit_threadlocalref_base();
         let jf_ptr = unsafe {
-            prepare_done_raw_entry_frame(token, args, Self::input_slot(0), num_slots, facts)
+            prepare_done_raw_entry_frame_with_fi(
+                token,
+                fi_ptr,
+                args,
+                Self::input_slot(0),
+                num_slots,
+                facts,
+                tl_base,
+            )
         };
         let func: unsafe extern "C" fn(*mut JitFrame, *const i64) -> *mut JitFrame =
             unsafe { std::mem::transmute(entry) };
-        let returned = unsafe { func(jf_ptr, crate::jit_threadlocalref_base()) };
+        let returned = unsafe { func(jf_ptr, tl_base) };
         DoneRawEntry {
             head: jf_ptr,
             returned,
@@ -4157,7 +4165,7 @@ impl Backend for DynasmBackend {
         if raw.gc_object {
             let root = ShadowRoot::new(GcRef(raw.returned as usize));
             debug_assert_eq!(root.get().0, raw.returned as usize);
-            Err(self.raw_entry_deadframe_from_root(token, raw.head, root))
+            Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
         } else {
             let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
             Err(self.raw_entry_deadframe(token, ran))
@@ -4200,8 +4208,14 @@ impl Backend for DynasmBackend {
             park_or_free_done_entry_frame(token, raw.head, raw.returned, raw.gc_object);
             return Ok(value);
         }
-        let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
-        Err(self.raw_entry_deadframe(token, ran))
+        if raw.gc_object {
+            let root = ShadowRoot::new(GcRef(raw.returned as usize));
+            debug_assert_eq!(root.get().0, raw.returned as usize);
+            Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
+        } else {
+            let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
+            Err(self.raw_entry_deadframe(token, ran))
+        }
     }
 
     /// Override execute_token_ints_raw to return the FULL jitframe

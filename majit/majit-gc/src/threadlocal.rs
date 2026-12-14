@@ -141,34 +141,50 @@ fn fetch_thread_ident() -> i64 {
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn init_threadlocal_fields(base: *mut i64) {
+    // `rthread.py` fills `p_errno` when the thread starts; the container
+    // here is created on first use, so fill `p_errno` and `thread_ident`
+    // together on that one cold path.
+    let p_errno = unsafe { base.byte_add(TLFIELD_P_ERRNO_OFS) };
+    if unsafe { *p_errno } == 0 {
+        unsafe { *p_errno = fetch_addr_errno(base) as i64 };
+    }
+    let ident = unsafe { base.byte_add(TLFIELD_THREAD_IDENT_OFS) };
+    if unsafe { *ident } == 0 {
+        unsafe { *ident = fetch_thread_ident() };
+    }
+}
+
 /// `llop.threadlocalref_addr` — this thread's container.
 #[inline]
 pub fn threadlocalref_addr() -> *mut i64 {
     THREADLOCALS.with(|t| {
         let base = t.0.get().cast::<i64>();
-        // `rthread.py` fills `p_errno` when the thread starts; the container
-        // here is created on first use, so fill it then.
         let p_errno = unsafe { base.byte_add(TLFIELD_P_ERRNO_OFS) };
         if unsafe { *p_errno } == 0 {
-            unsafe { *p_errno = fetch_addr_errno(base) as i64 };
-        }
-        let ident = unsafe { base.byte_add(TLFIELD_THREAD_IDENT_OFS) };
-        if unsafe { *ident } == 0 {
-            unsafe { *ident = fetch_thread_ident() };
+            unsafe { init_threadlocal_fields(base) };
         }
         base
     })
+}
+
+/// Overlay `nursery_free` / `nursery_top` from an already-resolved
+/// [`threadlocalref_addr`] base pointer without re-entering TLS.
+///
+/// # Safety
+/// `tl_base` must be the current thread's [`threadlocalref_addr`] pointer.
+#[inline(always)]
+pub unsafe fn nursery_ptrs_from_tl_base(tl_base: *const i64) -> *mut NurseryPtrs {
+    unsafe { tl_base.cast_mut().byte_add(TLFIELD_NURSERY_FREE_OFS).cast() }
 }
 
 /// This thread's adjacent `nursery_free` / `nursery_top` words, overlaid as
 /// [`NurseryPtrs`].
 #[inline]
 pub fn threadlocal_nursery_ptrs() -> *mut NurseryPtrs {
-    unsafe {
-        threadlocalref_addr()
-            .byte_add(TLFIELD_NURSERY_FREE_OFS)
-            .cast()
-    }
+    unsafe { nursery_ptrs_from_tl_base(threadlocalref_addr()) }
 }
 
 /// [`threadlocal_nursery_ptrs`] when the container is still alive.
