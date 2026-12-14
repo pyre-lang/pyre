@@ -690,10 +690,17 @@ pub(crate) fn is_iterator_find_or_position_target(target: &CallTarget) -> Option
             let kind = iterator_find_kind(name)?;
             owner_root_is_core_iterator(root).then_some(kind)
         }
-        CallTarget::FunctionPath { segments, .. } => {
-            let leaf = segments.last().map(String::as_str)?;
-            let kind = iterator_find_kind(leaf)?;
-            is_core_iterator_method_segments(segments, leaf).then_some(kind)
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => {
+            let resolved = resolved_path.as_ref();
+            ["find", "position"].into_iter().find_map(|leaf| {
+                function_path_is_core_iterator_method(segments, resolved, leaf)
+                    .then_some(leaf)
+                    .and_then(iterator_find_kind)
+            })
         }
         _ => None,
     }
@@ -735,9 +742,25 @@ pub(crate) struct IteratorPositionSite {
 }
 
 /// `true` iff `path` names the `Map` adapter ADT
-/// (`core::iter::adapters::map::Map`).
+/// (`core::iter::adapters::map::Map`). Crate-stripped
+/// `iter::adapters::map::Map` is the same ADT.
 pub(crate) fn is_map_adapter_path(path: &str) -> bool {
-    path.ends_with("::iter::adapters::map::Map")
+    let stripped = majit_ir::descr::strip_generic_args(path);
+    let segs: Vec<&str> = stripped
+        .split("::")
+        .map(seg_ident)
+        .filter(|s| !s.is_empty())
+        .collect();
+    peel_core_std_crate(&segs) == MAP_ADAPTER_SEGS
+}
+
+fn is_map_adapter_ctor(owner_path: &[String], name: &str) -> bool {
+    let joined = if owner_path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}::{name}", owner_path.join("::"))
+    };
+    is_map_adapter_path(&joined)
 }
 
 /// Residual `Map::collect` / `Iterator::collect` / `FromIterator::from_iter`
@@ -751,7 +774,11 @@ pub(crate) fn is_map_collect_target(target: &CallTarget) -> bool {
             receiver_root: Some(root),
             ..
         } => matches!(name.as_str(), "collect" | "from_iter") && owner_root_is_core_collect(root),
-        CallTarget::FunctionPath { segments, .. } => is_core_collect_segments(segments),
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => is_core_collect_segments(segments, resolved_path.as_ref()),
         _ => false,
     }
 }
@@ -767,9 +794,11 @@ pub(crate) fn is_iterator_any_target(target: &CallTarget) -> bool {
             receiver_root: Some(root),
             ..
         } => name == "any" && owner_root_is_core_iterator(root),
-        CallTarget::FunctionPath { segments, .. } => {
-            is_core_iterator_method_segments(segments, "any")
-        }
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => function_path_is_core_iterator_method(segments, resolved_path.as_ref(), "any"),
         _ => false,
     }
 }
@@ -785,9 +814,11 @@ pub(crate) fn is_iterator_skip_target(target: &CallTarget) -> bool {
             receiver_root: Some(root),
             ..
         } => name == "skip" && owner_root_is_core_iterator(root),
-        CallTarget::FunctionPath { segments, .. } => {
-            is_core_iterator_method_segments(segments, "skip")
-        }
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => function_path_is_core_iterator_method(segments, resolved_path.as_ref(), "skip"),
         _ => false,
     }
 }
@@ -795,6 +826,12 @@ pub(crate) fn is_iterator_skip_target(target: &CallTarget) -> bool {
 /// `core::iter::traits::iterator::Iterator`, crate-stripped or with the
 /// `core`/`std` prefix `name_path` keeps.
 const ITERATOR_TRAIT_SEGS: &[&str] = &["iter", "traits", "iterator", "Iterator"];
+/// `core::iter::traits::collect::FromIterator`, crate-stripped or with
+/// the `core`/`std` prefix `name_path` keeps.
+const FROMITERATOR_TRAIT_SEGS: &[&str] = &["iter", "traits", "collect", "FromIterator"];
+/// `core::iter::adapters::map::Map`, crate-stripped or with the
+/// `core`/`std` prefix `name_path` keeps.
+const MAP_ADAPTER_SEGS: &[&str] = &["iter", "adapters", "map", "Map"];
 
 fn peel_core_std_crate<'a, 'b>(segs: &'a [&'b str]) -> &'a [&'b str] {
     match segs.first().copied() {
@@ -815,12 +852,21 @@ fn seg_ident(s: &str) -> &str {
     s.split('<').next().unwrap_or(s)
 }
 
-fn is_iterator_trait_owner_segs(owner: &[&str]) -> bool {
-    peel_core_std_crate(owner) == ITERATOR_TRAIT_SEGS
+fn is_core_trait_owner_segs(owner: &[&str], trait_segs: &[&str]) -> bool {
+    peel_core_std_crate(owner) == trait_segs
 }
 
-/// Trait-impl identity for `core::iter::traits::iterator::Iterator`.
-fn is_core_iterator_trait_impl_identity(segment: &str) -> bool {
+fn is_iterator_trait_owner_segs(owner: &[&str]) -> bool {
+    is_core_trait_owner_segs(owner, ITERATOR_TRAIT_SEGS)
+}
+
+fn is_from_iterator_trait_owner_segs(owner: &[&str]) -> bool {
+    is_core_trait_owner_segs(owner, FROMITERATOR_TRAIT_SEGS)
+}
+
+/// Trait-impl identity for a `core`/`std` trait path (`trait_segs`).
+/// Generic args on the trait are ignored.
+fn is_core_trait_impl_identity(segment: &str, trait_segs: &[&str]) -> bool {
     let Some(inner) = segment
         .strip_prefix("<impl ")
         .and_then(|s| s.strip_suffix('>'))
@@ -829,12 +875,17 @@ fn is_core_iterator_trait_impl_identity(segment: &str) -> bool {
     };
     let trait_name = inner.split_once('<').map(|(head, _)| head).unwrap_or(inner);
     let segs: Vec<&str> = trait_name.split("::").filter(|s| !s.is_empty()).collect();
-    is_iterator_trait_owner_segs(&segs)
+    is_core_trait_owner_segs(&segs, trait_segs)
+}
+
+/// Trait-impl identity for `core::iter::traits::iterator::Iterator`.
+fn is_core_iterator_trait_impl_identity(segment: &str) -> bool {
+    is_core_trait_impl_identity(segment, ITERATOR_TRAIT_SEGS)
 }
 
 /// Concrete `core::` Iterator impl owner (`slice::iter::Iter`,
-/// `iter::adapters::…`, exclusive Range, …), crate-stripped or with a
-/// `core`/`std` prefix.
+/// `iter::{adapters,sources,range}::…`, exclusive Range, …),
+/// crate-stripped or with a `core`/`std` prefix.
 fn is_core_iterator_impl_owner_segs(owner: &[&str]) -> bool {
     let idents: Vec<&str> = owner
         .iter()
@@ -845,7 +896,7 @@ fn is_core_iterator_impl_owner_segs(owner: &[&str]) -> bool {
     let rest = peel_core_std_crate(&idents);
     match rest {
         ["slice", "iter", last] if matches!(*last, "Iter" | "IterMut" | "Iterator") => true,
-        ["iter", _, ..] => true,
+        ["iter", "adapters" | "sources" | "range", ..] => true,
         ["option", "iter", ..] => true,
         ["ops", "range", ..] => true,
         ["array", "iter", ..] => true,
@@ -877,7 +928,7 @@ fn owner_root_is_core_collect(root: &str) -> bool {
     }
     let stripped = majit_ir::descr::strip_generic_args(root);
     let segs: Vec<&str> = stripped.split("::").filter(|s| !s.is_empty()).collect();
-    is_vec_from_iter_owner(&segs)
+    is_from_iterator_trait_owner_segs(&segs) || is_vec_from_iter_owner(&segs)
 }
 
 /// FunctionPath identity of `Iterator::{leaf}`: the trait method, a
@@ -902,24 +953,58 @@ fn is_core_iterator_method_segments(segments: &[String], leaf: &str) -> bool {
     is_iterator_trait_owner_segs(owner) || is_core_iterator_impl_owner_segs(owner)
 }
 
-fn is_core_collect_segments(segments: &[String]) -> bool {
-    let Some(leaf) = segments.last().map(String::as_str) else {
-        return false;
-    };
-    if !matches!(leaf, "collect" | "from_iter") {
+/// Harvest `segments` are `trait_default_call_segments` display spelling.
+/// `resolved_path` is the callable (`operation.py` `SimpleCall.eval`).
+fn function_path_callable_or_harvest(
+    segments: &[String],
+    resolved_path: Option<&crate::parse::CallPath>,
+    pred: impl Fn(&[String]) -> bool,
+) -> bool {
+    resolved_path.is_some_and(|path| pred(&path.segments)) || pred(segments)
+}
+
+/// `Iterator::{leaf}` identity on a FunctionPath. When `resolved_path` is
+/// present, its segments (crate prefix peeled, impl-identity stripped by
+/// `is_core_iterator_method_segments`) are the callable; a core trait
+/// default or core Iterator impl owner plus `leaf` matches. Charon
+/// `FUN_DECL_IDENT` may stamp a `<Impl>` template that this predicate
+/// rejects, so harvest is still consulted. `resolved_path == None` uses
+/// harvest only.
+fn function_path_is_core_iterator_method(
+    segments: &[String],
+    resolved_path: Option<&crate::parse::CallPath>,
+    leaf: &str,
+) -> bool {
+    function_path_callable_or_harvest(segments, resolved_path, |segs| {
+        is_core_iterator_method_segments(segs, leaf)
+    })
+}
+
+fn is_core_from_iter_segments(segments: &[String]) -> bool {
+    if segments.last().map(String::as_str) != Some("from_iter") {
         return false;
     }
-    if is_core_iterator_method_segments(segments, leaf) {
-        return true;
-    }
-    if leaf != "from_iter" {
+    if segments
+        .iter()
+        .filter(|s| crate::front::mir::is_trait_impl_identity_segment(s))
+        .any(|s| !is_core_trait_impl_identity(s, FROMITERATOR_TRAIT_SEGS))
+    {
         return false;
     }
     let segs = crate::front::mir::path_without_impl_identity(segments);
     let Some((_, owner)) = segs.split_last() else {
         return false;
     };
-    is_vec_from_iter_owner(owner)
+    is_from_iterator_trait_owner_segs(owner) || is_vec_from_iter_owner(owner)
+}
+
+fn is_core_collect_segments(
+    segments: &[String],
+    resolved_path: Option<&crate::parse::CallPath>,
+) -> bool {
+    function_path_is_core_iterator_method(segments, resolved_path, "collect")
+        || function_path_is_core_iterator_method(segments, resolved_path, "from_iter")
+        || function_path_callable_or_harvest(segments, resolved_path, is_core_from_iter_segments)
 }
 
 /// `Iterator::skip(it, n)` rewrites only when `it` originates from a
@@ -1205,15 +1290,25 @@ fn rewrite_one_iterator_skip(
     graph.set_control_flow_metadata(done, moved_switch, moved_exits);
 }
 
+/// Residual `Iterator::map` whose callee identity is the core trait
+/// method or a `core::` Iterator impl, or the `Map` adapter ADT
+/// constructor. A same-named user function stays a call
+/// (`operation.py` `SimpleCall.eval` / `SPECIAL_CASES`).
 pub(crate) fn is_map_ctor_target(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "map",
-        CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("map")
-        }
+        CallTarget::Method {
+            name,
+            receiver_root: Some(root),
+            ..
+        } => name == "map" && owner_root_is_core_iterator(root),
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } => function_path_is_core_iterator_method(segments, resolved_path.as_ref(), "map"),
         CallTarget::SyntheticTransparentCtor {
             name, owner_path, ..
-        } => name == "Map" || owner_path.last().map(String::as_str) == Some("Map"),
+        } => is_map_adapter_ctor(owner_path, name),
         _ => false,
     }
 }
@@ -1288,34 +1383,32 @@ struct MapCtor {
 }
 
 fn map_ctor_from_op(op: &SpaceOperation, op_idx: usize, block: usize) -> Option<MapCtor> {
-    match &op.kind {
-        OpKind::Call { target, args, .. } if is_map_ctor_target(target) && args.len() == 2 => {
-            Some(MapCtor {
-                block,
-                op_idx,
-                inner: args[0].clone().into_variable(),
-                env: args[1].clone().into_variable(),
-                mapped: op.result.clone()?,
-                aggregate: false,
-            })
-        }
-        OpKind::Call {
-            target:
-                CallTarget::SyntheticTransparentCtor {
-                    name, owner_path, ..
-                },
-            ..
-        } if name == "Map" || owner_path.last().map(String::as_str) == Some("Map") => {
-            Some(MapCtor {
-                block,
-                op_idx,
-                inner: Variable::new(),
-                env: Variable::new(),
-                mapped: op.result.clone()?,
-                aggregate: true,
-            })
-        }
-        _ => None,
+    let OpKind::Call { target, args, .. } = &op.kind else {
+        return None;
+    };
+    if !is_map_ctor_target(target) {
+        return None;
+    }
+    if args.len() == 2 {
+        Some(MapCtor {
+            block,
+            op_idx,
+            inner: args[0].clone().into_variable(),
+            env: args[1].clone().into_variable(),
+            mapped: op.result.clone()?,
+            aggregate: false,
+        })
+    } else if matches!(target, CallTarget::SyntheticTransparentCtor { .. }) {
+        Some(MapCtor {
+            block,
+            op_idx,
+            inner: Variable::new(),
+            env: Variable::new(),
+            mapped: op.result.clone()?,
+            aggregate: true,
+        })
+    } else {
+        None
     }
 }
 
@@ -3461,6 +3554,12 @@ mod tests {
         );
     }
 
+    fn iterator_map_call_path() -> crate::parse::CallPath {
+        crate::parse::CallPath::from_segments([
+            "core", "iter", "traits", "iterator", "Iterator", "map",
+        ])
+    }
+
     fn map_ctor_target() -> CallTarget {
         CallTarget::FunctionPath {
             segments: ["core", "iter", "traits", "iterator", "Iterator", "map"]
@@ -3471,6 +3570,11 @@ mod tests {
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
         }
+    }
+
+    fn vec_into_iter_map_ctor_target() -> CallTarget {
+        CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"])
+            .with_resolved_path(iterator_map_call_path())
     }
 
     fn map_collect_target() -> CallTarget {
@@ -3587,8 +3691,84 @@ mod tests {
             "Vec",
             "from_iter",
         ])));
+        assert!(is_map_collect_target(
+            &CallTarget::function_path(["vec", "into_iter", "IntoIter", "collect"])
+                .with_resolved_path(crate::parse::CallPath::from_segments([
+                    "core", "iter", "traits", "iterator", "Iterator", "collect",
+                ]))
+        ));
+        assert!(is_map_collect_target(
+            &CallTarget::function_path(["alloc", "vec", "Vec", "from_iter"]).with_resolved_path(
+                crate::parse::CallPath::from_segments([
+                    "core",
+                    "iter",
+                    "traits",
+                    "collect",
+                    "FromIterator",
+                    "from_iter",
+                ])
+            )
+        ));
         assert!(is_map_ctor_target(&map_ctor_target()));
+        assert!(is_map_ctor_target(&vec_into_iter_map_ctor_target()));
+        assert!(is_map_ctor_target(&CallTarget::method(
+            "map",
+            Some("core::iter::traits::iterator::Iterator".into()),
+        )));
+        assert!(is_map_ctor_target(
+            &CallTarget::synthetic_transparent_struct_ctor(
+                vec![
+                    "core".into(),
+                    "iter".into(),
+                    "adapters".into(),
+                    "map".into(),
+                ],
+                "Map",
+            )
+        ));
+        assert!(is_map_ctor_target(
+            &CallTarget::synthetic_transparent_struct_ctor(
+                vec!["iter".into(), "adapters".into(), "map".into()],
+                "Map<I, F>",
+            )
+        ));
         assert!(is_map_adapter_path("core::iter::adapters::map::Map"));
+        assert!(is_map_adapter_path("iter::adapters::map::Map"));
+        assert!(!is_map_ctor_target(&CallTarget::method("map", None)));
+        assert!(!is_map_ctor_target(&CallTarget::method(
+            "map",
+            Some("pyre_interpreter::foo::Bar".into()),
+        )));
+        assert!(!is_map_ctor_target(&CallTarget::function_path([
+            "mycrate", "util", "map",
+        ])));
+        assert!(!is_map_ctor_target(&CallTarget::function_path([
+            "vec",
+            "into_iter",
+            "IntoIter",
+            "map",
+        ])));
+        assert!(!is_map_ctor_target(
+            &CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]).with_resolved_path(
+                crate::parse::CallPath::from_segments(["mycrate", "Foo", "map"])
+            )
+        ));
+        assert!(!is_map_ctor_target(
+            &CallTarget::synthetic_transparent_struct_ctor(vec!["mycrate".into()], "Map",)
+        ));
+        assert!(!is_map_ctor_target(&CallTarget::function_path([
+            "iter", "Foo", "map",
+        ])));
+        assert!(!is_map_collect_target(&CallTarget::function_path([
+            "iter", "Foo", "collect",
+        ])));
+        assert!(!is_map_collect_target(&CallTarget::function_path([
+            "alloc",
+            "vec",
+            "Vec",
+            "<impl core::clone::Clone>",
+            "from_iter",
+        ])));
         assert!(!is_map_collect_target(&iter_target()));
         assert!(!is_map_collect_target(&CallTarget::method("collect", None)));
         assert!(!is_map_collect_target(&CallTarget::function_path([
@@ -3990,7 +4170,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]),
+                    target: vec_into_iter_map_ctor_target(),
                     args: crate::model::call_args(vec![it, env]),
                     result_ty: ValueType::Ref(Some("Map".into())),
                 },
@@ -4140,7 +4320,7 @@ mod tests {
             .push_op_var(
                 n,
                 OpKind::Call {
-                    target: CallTarget::function_path(["vec", "into_iter", "IntoIter", "map"]),
+                    target: vec_into_iter_map_ctor_target(),
                     args: crate::model::call_args(vec![it, env]),
                     result_ty: ValueType::Ref(Some("Map".into())),
                 },
