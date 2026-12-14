@@ -932,7 +932,7 @@ def reap(proc: "subprocess.Popen") -> None:
 
 
 def run_module(binary: Path, module: str, mode: str, timeout: int,
-               env: dict) -> tuple[str, str]:
+               env: dict, crash_log_dir: Path | None = None) -> tuple[str, str]:
     # Run in a throwaway cwd so a test writing into '.' never touches the
     # repo (the stdlib is resolved relative to the executable, not cwd).
     # `ignore_cleanup_errors` because a test that leaves a file open takes the
@@ -1037,7 +1037,20 @@ def run_module(binary: Path, module: str, mode: str, timeout: int,
             if relaunched or proc.returncode != STATUS_DLL_INIT_FAILED:
                 break
             relaunched = True
-    return classify(proc.returncode, out or "", err or "")
+    out, err = out or "", err or ""
+    result = classify(proc.returncode, out, err)
+    if result[0] == "CRASH" and crash_log_dir is not None:
+        # Keep the normal CI verdict and short log. Full subprocess streams
+        # belong in a separate artifact; they may contain multiple tracebacks.
+        try:
+            crash_log_dir.mkdir(parents=True, exist_ok=True)
+            for name, stream in (("stdout", out), ("stderr", err)):
+                (crash_log_dir / f"{module}.{name}.txt").write_text(
+                    stream, encoding="utf-8", newline=""
+                )
+        except OSError as error:
+            print(f"warning: cannot save crash output for {module}: {error}", file=sys.stderr)
+    return result
 
 
 # ── baseline ─────────────────────────────────────────────────────────
@@ -1208,6 +1221,8 @@ def parse_args() -> argparse.Namespace:
                     help="also fail on newly-passing modules not recorded as PASS")
     ap.add_argument("--full", action="store_true",
                     help="run every module and only report (never gate, never skip)")
+    ap.add_argument("--crash-log-dir", type=Path,
+                    help="save stdout and stderr for crashed modules in this directory")
     ap.add_argument("--report", type=Path,
                     help="write the per-module results as JSON to this path")
     return ap.parse_args()
@@ -1385,7 +1400,7 @@ def main() -> int:
         with io_lock:
             running[module] = time.monotonic()
         try:
-            return run_module(binary, module, args.mode, args.timeout, env)
+            return run_module(binary, module, args.mode, args.timeout, env, args.crash_log_dir)
         finally:
             with io_lock:
                 running.pop(module, None)
