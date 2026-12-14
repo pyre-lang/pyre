@@ -3303,7 +3303,7 @@
       "live": [
         "callable"
       ],
-      "line": 3078,
+      "line": 2732,
       "col": 8
     },
     {
@@ -3318,7 +3318,7 @@
       "live": [
         "callable"
       ],
-      "line": 3086,
+      "line": 2740,
       "col": 8
     },
     {
@@ -3333,7 +3333,7 @@
       "live": [
         "callable"
       ],
-      "line": 3111,
+      "line": 2765,
       "col": 18
     },
     {
@@ -3348,7 +3348,7 @@
       "live": [
         "callable"
       ],
-      "line": 3136,
+      "line": 2790,
       "col": 18
     },
     {
@@ -3363,7 +3363,7 @@
       "live": [
         "defaults"
       ],
-      "line": 3996,
+      "line": 3250,
       "col": 21
     },
     {
@@ -3379,7 +3379,7 @@
         "bases",
         "w_winner"
       ],
-      "line": 5711,
+      "line": 4965,
       "col": 35
     },
     {
@@ -3394,7 +3394,7 @@
       "live": [
         "w_type"
       ],
-      "line": 5876,
+      "line": 5130,
       "col": 4
     },
     {
@@ -3410,7 +3410,7 @@
         "w_bases",
         "w_type"
       ],
-      "line": 8187,
+      "line": 7525,
       "col": 32
     },
     {
@@ -3426,7 +3426,7 @@
         "w_bases",
         "w_bestbase"
       ],
-      "line": 8529,
+      "line": 7867,
       "col": 39
     },
     {
@@ -3441,7 +3441,7 @@
       "live": [
         "w_bases"
       ],
-      "line": 8584,
+      "line": 7922,
       "col": 31
     },
     {
@@ -3456,7 +3456,7 @@
       "live": [
         "w_bases"
       ],
-      "line": 8591,
+      "line": 7929,
       "col": 25
     },
     {
@@ -3472,7 +3472,7 @@
         "w_bases",
         "w_bestbase"
       ],
-      "line": 8612,
+      "line": 7950,
       "col": 38
     },
     {

@@ -3,7 +3,7 @@
 # rather than any generated code, and reads whatever the host's process
 # spawn cost happens to be that run. The jitstats baselines gate it.
 # A user metaclass whose __new__/__init__ takes **kw receives class keywords
-# through the by-name keyword binder (resolve_kwargs).  A lone-surrogate class
+# through the by-name keyword binder (Arguments._match_keywords).  A lone-surrogate class
 # keyword must survive as a byte-ish name instead of crashing the strict-UTF-8
 # accessor.
 

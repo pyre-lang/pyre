@@ -1441,35 +1441,6 @@ fn format_unknown_kwds_err(fname: &Wtf8, unmatched: &[Wtf8Buf]) -> Wtf8Buf {
     msg
 }
 
-/// A `resolve_kwargs` binding error, split back into positionals and
-/// keyword names for `builtins::applevel_binding_error`.
-#[cold]
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-fn resolve_kwargs_binding_error(
-    callable: PyObjectRef,
-    args: &[PyObjectRef],
-    kwarg_names: PyObjectRef,
-    err: PyError,
-) -> PyError {
-    let nkw = if !kwarg_names.is_null() && unsafe { pyre_object::is_tuple(kwarg_names) } {
-        unsafe { pyre_object::w_tuple_len(kwarg_names) }
-    } else {
-        0
-    };
-    let mut kw_names = Vec::with_capacity(nkw);
-    for ki in 0..nkw {
-        match unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) } {
-            Some(name) if unsafe { pyre_object::is_str(name) } => {
-                kw_names.push(unsafe { pyre_object::w_str_get_wtf8(name) }.to_owned());
-            }
-            _ => return err,
-        }
-    }
-    let n_pos = args.len().saturating_sub(nkw);
-    crate::builtins::applevel_binding_error(callable, &args[..n_pos], &kw_names, err)
-}
-
 #[cold]
 #[majit_macros::dont_look_inside]
 fn raise_if_posonly_kwds(posonly_kwds: &[String], fname: &Wtf8) -> Result<(), PyError> {
@@ -1677,8 +1648,7 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
 /// Call a user function whose scope is already bound.
 ///
 /// `pycode.py PyCode.funcrun` binds with `argument.py Arguments.parse_into_scope`
-/// and then runs the frame. `resolve_kwargs` fills the same scope shape for
-/// every other target. Skips defaults-fill and pack_varargs.
+/// and then runs the frame. Skips defaults-fill and pack_varargs.
 pub fn call_user_function_resolved(
     execution_context: *const crate::PyExecutionContext,
     mut callable: PyObjectRef,
@@ -2694,9 +2664,9 @@ pub fn call_kw(
     crate::baseobjspace::call_args(callable, &args)
 }
 
-/// CALL_KW helper — resolve keyword arguments against the callable and
-/// call.  Factored out of the interpreter's `call_kw` so the JIT residual
-/// (`bh_call_kw_fn`) shares one implementation.  `positional` holds the
+/// CALL_KW helper — pack the names-tuple layout into `Arguments` and
+/// `space.call_args`.  Factored out of the interpreter's `call_kw` so the
+/// JIT residual shares one implementation.  `positional` holds the
 /// `arg0..argN-1` values already in positional order (keyword tail
 /// included); `kwarg_names` is the constant kwnames tuple (its length is
 /// the number of trailing keyword args).  `self_or_null` is the
@@ -2735,322 +2705,6 @@ pub fn call_kw_in_ctx(
         pyre_object::gc_roots::shadow_stack_get(callable_slot),
         &args,
     )
-}
-
-/// [`call_kw_in_ctx`] with the caller frame `pyopcode.py CALL_FUNCTION_KW`
-/// and `callmethod.py CALL_METHOD_KW` carry, or null for the frameless
-/// `space.call_args`.  See [`c_profile_frame`] for what the frame decides.
-/// `pyopcode.py CALL_FUNCTION_KW` is `@jit.unroll_safe`.
-#[majit_macros::unroll_safe]
-
-fn call_kw_in_ctx_impl(
-    execution_context: *const crate::PyExecutionContext,
-    callable: PyObjectRef,
-    self_or_null: PyObjectRef,
-    positional: &[PyObjectRef],
-    kwarg_names: PyObjectRef,
-    profile_frame: *mut PyFrame,
-) -> PyResult {
-    // callmethod.py CALL_METHOD_KW: `Arguments(..., methodcall=w_self is not None)`.
-    // A later bound-method unwrap does not set this: `function.py Method.call_args`
-    // prepends through `argument.py Arguments.replace_arguments`, which leaves
-    // methodcall false.
-    let methodcall = self_or_null != pyre_object::PY_NULL;
-    let mut args: Vec<PyObjectRef> = positional.to_vec();
-
-    if self_or_null != pyre_object::PY_NULL {
-        // argument.py Arguments.prepend: `[w_firstarg] + self.arguments_w`.
-        args.insert(0, self_or_null);
-    }
-
-    // Unwrap bound methods: load_method pushes (method, PY_NULL) for
-    // bound methods. Extract the underlying function and prepend the
-    // receiver so resolve_kwargs sees the correct function signature.
-    let callable_unwrapped = callable;
-    let callable_unwrapped = if unsafe { pyre_object::is_method(callable_unwrapped) } {
-        let func = unsafe { pyre_object::w_method_get_func(callable_unwrapped) };
-        let receiver = unsafe { pyre_object::w_method_get_self(callable_unwrapped) };
-        if !receiver.is_null() {
-            // argument.py Arguments.prepend: `[w_firstarg] + self.arguments_w`.
-            args.insert(0, receiver);
-        }
-        func
-    } else {
-        callable_unwrapped
-    };
-
-    // function.py `StaticMethod.descr_call` receives the original
-    // Arguments object.  Preserve the positional/keyword split before the
-    // generic signature resolver (a staticmethod wrapper has no Python
-    // signature of its own) and forward both collections unchanged.
-    if unsafe { pyre_object::is_staticmethod(callable_unwrapped) } {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        let n_pos = args.len().saturating_sub(nkw);
-        let pos_args = args[..n_pos].to_vec();
-        let mut kw_entries = Vec::with_capacity(nkw);
-        for ki in 0..nkw {
-            if let Some(name_obj) = unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) }
-            {
-                let key = unsafe { pyre_object::w_str_get_wtf8(name_obj) }.to_owned();
-                kw_entries.push((key, args[n_pos + ki]));
-            }
-        }
-        return call_with_kwargs_in_ctx(
-            execution_context,
-            callable_unwrapped,
-            &pos_args,
-            &kw_entries,
-        );
-    }
-
-    // A base classmethod has no tp_call, but a user subtype may define
-    // `__call__`. Split the keyword tail before generic signature handling;
-    // call_with_kwargs performs the special-method descriptor binding.
-    if unsafe { pyre_object::is_classmethod(callable_unwrapped) } {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        let n_pos = args.len().saturating_sub(nkw);
-        let pos_args = args[..n_pos].to_vec();
-        let mut kw_entries = Vec::with_capacity(nkw);
-        for ki in 0..nkw {
-            if let Some(name_obj) = unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) }
-            {
-                let key = unsafe { pyre_object::w_str_get_wtf8(name_obj) }.to_owned();
-                kw_entries.push((key, args[n_pos + ki]));
-            }
-        }
-        return call_with_kwargs_in_ctx(
-            execution_context,
-            callable_unwrapped,
-            &pos_args,
-            &kw_entries,
-        );
-    }
-
-    // For type objects with kwargs: use call_with_kwargs which handles
-    // __new__/__init__ kwargs forwarding correctly.
-    if unsafe { pyre_object::is_type(callable_unwrapped) } {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        if nkw > 0 {
-            let n_pos = args.len() - nkw;
-            let pos_args = args[..n_pos].to_vec();
-            let mut kw_entries = Vec::with_capacity(nkw);
-            for ki in 0..nkw {
-                let name = unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) };
-                if let Some(name_obj) = name {
-                    let key = unsafe { pyre_object::w_str_get_wtf8(name_obj) }.to_owned();
-                    kw_entries.push((key, args[n_pos + ki]));
-                }
-            }
-            return call_with_kwargs_in_ctx(
-                execution_context,
-                callable_unwrapped,
-                &pos_args,
-                &kw_entries,
-            );
-        }
-    }
-
-    // A generic alias has no signature of its own; its __call__
-    // forwards to __origin__(*args, **kwargs).  Split the keyword tail
-    // and route through call_with_kwargs so the origin's own kwargs
-    // handling (e.g. dict.__init__) sees real keywords.
-    if unsafe { pyre_object::is_generic_alias(callable_unwrapped) } {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        let n_pos = args.len().saturating_sub(nkw);
-        let pos_args = args[..n_pos].to_vec();
-        let mut kw_entries = Vec::with_capacity(nkw);
-        for ki in 0..nkw {
-            let name = unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) };
-            if let Some(name_obj) = name {
-                let key = unsafe { pyre_object::w_str_get_wtf8(name_obj) }.to_owned();
-                kw_entries.push((key, args[n_pos + ki]));
-            }
-        }
-        return call_with_kwargs_in_ctx(
-            execution_context,
-            callable_unwrapped,
-            &pos_args,
-            &kw_entries,
-        );
-    }
-
-    // Live CALL_KW packing is `arguments_from_call_kw` then `call_args`.
-    // Remaining targets in this leftover helper keep `resolve_kwargs`.
-    let is_builtin = unsafe { crate::is_function(callable_unwrapped) }
-        && unsafe {
-            crate::is_builtin_code(crate::getcode(callable_unwrapped) as pyre_object::PyObjectRef)
-        };
-    if is_builtin {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        if nkw > 0 {
-            // `w_tuple_getitem` can mint a wrapped int or float. Park the
-            // profile frame before that loop and pass the reloaded pointer.
-            let profile_anchor = unsafe { crate::eval::FrameAnchor::from_raw(profile_frame) };
-            let n_pos = args.len() - nkw;
-            let pos_args = args[..n_pos].to_vec();
-            // The kwnames tuple already holds the name objects. Pass those
-            // objects and the values through so the profiled builtin path
-            // builds `Arguments::with_kw` (`keyword_names_w` / `keywords_w`).
-            // A missing tuple item is skipped on both lists so they stay parallel.
-            let mut keyword_names_w = Vec::with_capacity(nkw);
-            let mut keywords_w = Vec::with_capacity(nkw);
-            for ki in 0..nkw {
-                if let Some(name_obj) =
-                    unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) }
-                {
-                    keyword_names_w.push(name_obj);
-                    keywords_w.push(args[n_pos + ki]);
-                }
-            }
-            return call_with_kwargs_in_ctx_impl(
-                execution_context,
-                callable_unwrapped,
-                &pos_args,
-                &keyword_names_w,
-                &keywords_w,
-                true,
-                profile_anchor.live(),
-                methodcall,
-            );
-        }
-        return call_callable_with_mode(
-            execution_context,
-            callable_unwrapped,
-            &args,
-            CallMode::Jit,
-            profile_frame,
-        );
-    }
-
-    // `descroperation.py descr_call` binds an instance's `__call__` and
-    // forwards the original Arguments object with its keyword names intact.
-    // `resolve_kwargs` only understands Function signatures; running a
-    // callable instance through it turns the trailing keyword values into
-    // positional arguments before `call_callable` eventually finds
-    // `__call__`.  Preserve the Arguments shape by splitting the CALL_KW tail
-    // here and letting `call_with_kwargs` perform descriptor binding.
-    if !unsafe { crate::is_function(callable_unwrapped) } {
-        let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-            unsafe { pyre_object::w_tuple_len(kwarg_names) }
-        } else {
-            0
-        };
-        if nkw > 0 {
-            let n_pos = args.len().saturating_sub(nkw);
-            let pos_args = args[..n_pos].to_vec();
-            let mut kw_entries = Vec::with_capacity(nkw);
-            for ki in 0..nkw {
-                if let Some(name_obj) =
-                    unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) }
-                {
-                    let key = unsafe { pyre_object::w_str_get_wtf8(name_obj) }.to_owned();
-                    kw_entries.push((key, args[n_pos + ki]));
-                }
-            }
-            return call_with_kwargs_in_ctx(
-                execution_context,
-                callable_unwrapped,
-                &pos_args,
-                &kw_entries,
-            );
-        }
-    }
-
-    // `function.py Method.call_args` prepends the receiver
-    // (`argument.py Arguments.prepend`) and then calls `Function.call_args`.
-    // `Arguments.replace_arguments` leaves `methodcall` false; the flag
-    // above is only the `callmethod.py CALL_METHOD_KW` self slot.
-    let (target_func, mut prepended) = if unsafe { pyre_object::is_method(callable_unwrapped) } {
-        let func = unsafe { pyre_object::w_method_get_func(callable_unwrapped) };
-        let receiver = unsafe {
-            let w_self = pyre_object::w_method_get_self(callable_unwrapped);
-            if !w_self.is_null() {
-                w_self
-            } else {
-                pyre_object::w_method_get_class(callable_unwrapped)
-            }
-        };
-        if !receiver.is_null() {
-            let mut prepended = Vec::with_capacity(1 + args.len());
-            prepended.push(receiver);
-            prepended.extend_from_slice(&args);
-            (func, Some(prepended))
-        } else {
-            (func, None)
-        }
-    } else {
-        (callable_unwrapped, None)
-    };
-    let call_args: &[PyObjectRef] = prepended.as_deref().unwrap_or(&args);
-    // `resolve_kwargs` reaches `store_collected_keyword`, whose `__hash__`
-    // can collect. The kwnames tuple and the target are read again on the
-    // binding-error path, and `call_callable_with_mode` still needs the
-    // profiled frame afterwards. Publish the words first. The frame is not a
-    // `PyObjectRef`, so re-read it from `FrameAnchor::live` instead of
-    // keeping the raw pointer live across the call.
-    // `CALL_FUNCTION_KW` keeps `frame` across `argument_factory` /
-    // `call_args` (`pyopcode.py`). Park it before the first collecting bind.
-    let frame_anchor = unsafe { crate::eval::FrameAnchor::from_raw(profile_frame) };
-    let n_args = call_args.len();
-    let roots = pyre_object::gc_roots::push_roots();
-    let func_slot = roots.publish(&[target_func, kwarg_names]);
-    let args_base = roots.publish(call_args);
-    roots.normalize(func_slot, 2 + n_args);
-    let args_for_resolve: Vec<PyObjectRef> =
-        (0..n_args).map(|i| roots.get(args_base + i)).collect();
-    let resolved = match resolve_kwargs(
-        roots.get(func_slot),
-        &args_for_resolve,
-        roots.get(func_slot + 1),
-        methodcall,
-    ) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            let target_now = roots.get(func_slot);
-            let names_now = roots.get(func_slot + 1);
-            let args_now: Vec<PyObjectRef> =
-                (0..n_args).map(|i| roots.get(args_base + i)).collect();
-            return Err(resolve_kwargs_binding_error(
-                target_now, &args_now, names_now, err,
-            ));
-        }
-    };
-    // Drop the temporary prepended buffer once resolved is built.
-    prepended = None;
-    let _ = prepended;
-
-    let target_func = roots.get(func_slot);
-    if unsafe { crate::is_function(target_func) } {
-        call_user_function_resolved(execution_context, target_func, &resolved)
-    } else {
-        call_callable_with_mode(
-            execution_context,
-            target_func,
-            &resolved,
-            CallMode::Jit,
-            frame_anchor.live(),
-        )
-    }
 }
 
 /// `typeobject.c type_call` is the metaclass's `tp_call`; calling a class
@@ -3543,406 +3197,6 @@ pub fn call_callable_inline_residual(
 // PyPy equivalent: pyopcode.py BUILD_CLASS
 //   1. Execute class body function with fresh namespace (class_locals)
 //   2. Create W_TypeObject from the harvested namespace
-
-/// Initialize interpreter callbacks and type registry.
-///
-/// PyPy: setup_builtin_modules / make_builtins — called once at startup.
-/// Resolve keyword arguments into positional order.
-///
-/// PyPy: argument.py `_match_signature` + `_match_keywords`
-///
-/// Given:
-///   - callable: function with code.varnames defining parameter names
-///   - args: [positional_args..., kwarg_values...] (mixed)
-///   - kwarg_names: tuple of str names for the last N args
-///
-/// Returns args rearranged so that keyword values are in the correct
-/// parameter positions. This runs BEFORE frame creation so the JIT
-/// eval loop sees correctly-positioned locals.
-///
-/// Structural note: this is an inline reimplementation of the
-/// `_match_signature` / `_match_keywords` / `ArgErr*` steps against the
-/// callee's `CodeObject`, not a port of PyPy's `Arguments` class object.
-/// Every step cites its `argument.py` line and the observable behavior
-/// (fill order, positional-only handling, duplicate/unexpected/missing
-/// diagnostics, `*args` / `**kwargs` packing, error message text) matches
-/// CPython bit-for-bit.  Reifying an `Arguments` object with the same
-/// method surface is a separate, much larger refactor that would also
-/// re-thread `call_with_kwargs` / `parse_builtin_signature`; it is out of
-/// scope here and tracked as a follow-up.
-///
-/// `methodcall` is `Arguments.methodcall`. `Arguments._match_signature`
-/// raises `ArgErrTooManyMethod` when it is set.
-pub(crate) fn resolve_kwargs(
-    callable: PyObjectRef,
-    args: &[PyObjectRef],
-    kwarg_names: PyObjectRef,
-    methodcall: bool,
-) -> Result<Vec<PyObjectRef>, crate::PyError> {
-    if kwarg_names.is_null() {
-        return Ok(args.to_vec());
-    }
-    let nkw = if unsafe { pyre_object::is_tuple(kwarg_names) } {
-        unsafe { pyre_object::w_tuple_len(kwarg_names) }
-    } else {
-        return Ok(args.to_vec());
-    };
-    if nkw == 0 {
-        return Ok(args.to_vec());
-    }
-
-    // Resolve the target function's code object.
-    // For user functions: direct code_ptr.
-    // For type objects: look up __new__ in MRO (PyPy: Arguments used by descr_call).
-    //
-    // When callable is a type, type_descr_call will prepend `cls` as the first
-    // arg to __new__, so the stack args correspond to __new__'s params[1:]
-    // (skip_cls=1). For plain function calls skip_cls=0.
-    let (target_func, skip_cls) = if unsafe { crate::is_function(callable) } {
-        (callable, 0usize)
-    } else if unsafe { pyre_object::is_type(callable) } {
-        // For type objects, resolve kwargs against __init__ first (most
-        // common case: user classes accept kwargs in __init__), falling
-        // back to __new__ (e.g. immutable types, metaclasses).
-        // PyPy: typeobject.py descr_call → Arguments._match_signature
-        //   resolves against the winning __init__ or __new__.
-        let init_fn = unsafe { crate::baseobjspace::lookup_in_type(callable, "__init__") };
-        if let Some(init_fn) = init_fn {
-            if unsafe { crate::is_function(init_fn) } {
-                (init_fn, 1usize) // __init__(self, ...) → skip self
-            } else {
-                // __init__ is builtin → try __new__
-                let bases_arg = if args.len() >= nkw + 2 {
-                    args[1]
-                } else {
-                    pyre_object::PY_NULL
-                };
-                let w_winner = calculate_metaclass(callable, bases_arg).unwrap_or(callable);
-                if let Some(new_fn) =
-                    unsafe { crate::baseobjspace::lookup_in_type(w_winner, "__new__") }
-                {
-                    let new_fn = unsafe { unwrap_static_new(new_fn) };
-                    if unsafe { crate::is_function(new_fn) } {
-                        (new_fn, 1usize)
-                    } else {
-                        return Ok(args.to_vec());
-                    }
-                } else {
-                    return Ok(args.to_vec());
-                }
-            }
-        } else {
-            return Ok(args.to_vec());
-        }
-    } else {
-        return Ok(args.to_vec());
-    };
-
-    let code_ptr = unsafe { crate::get_pycode(target_func) };
-    let code = unsafe { &*(code_ptr as *const crate::CodeObject) };
-    // Total named params = positional + keyword-only
-    let total_params = (code.arg_count + code.kwonlyarg_count) as usize;
-    // Effective params = params visible to the caller (excludes implicit cls for types)
-    let nparams = total_params - skip_cls;
-    let n_pos_params = code.arg_count as usize - skip_cls;
-    let n_pos = args.len() - nkw; // number of positional args
-    let has_varkw = code.flags.contains(crate::CodeFlags::VARKEYWORDS);
-    let has_varargs = code.flags.contains(crate::CodeFlags::VARARGS);
-    let posonlyarg_count = code.posonlyarg_count as usize;
-    let fname = unsafe { crate::function_get_qualname(target_func) };
-
-    // `argument.py:235-236` — flag too-many positional args with no *vararg
-    // (kwargs are matched separately). The error is raised after keyword
-    // matching (`argument.py:289`) so a duplicate/positional-only/unknown-
-    // keyword error on the same call wins first.
-    let too_many_args = n_pos > n_pos_params && !has_varargs;
-
-    // Start with PY_NULL for all effective params
-    let mut result = vec![pyre_object::PY_NULL; nparams];
-
-    // Fill positional args (PyPy: _match_signature step 1 — argument.py:211-220).
-    // Bound at `n_pos_params` so excess positionals never spill into kwonly
-    // slots; overflow is packed into *args below if `has_varargs`, otherwise
-    // already rejected by the too-many check above.
-    for i in 0..n_pos.min(n_pos_params) {
-        result[i] = args[i];
-    }
-
-    // Match keywords to parameter names (PyPy: _match_keywords)
-    // varnames[skip_cls..total_params] are the effective param names
-    let mut extra_kwargs: Vec<(PyObjectRef, PyObjectRef)> = Vec::new();
-    let mut unmatched_kw_names: Vec<Wtf8Buf> = Vec::new();
-    // argument.py:469,481-484 — `wrong_posonly` accumulator: every
-    // posonly-as-keyword violation is collected across the whole loop and
-    // reported together, instead of raising on the first one found.
-    let mut posonly_kwds: Vec<String> = Vec::new();
-    for ki in 0..nkw {
-        let kw_name = unsafe { pyre_object::w_tuple_getitem(kwarg_names, ki as i64) };
-        let Some(kw_name_obj) = kw_name else { continue };
-        let kw_value = args[n_pos + ki];
-
-        // argument.py:630 — keywords must be strings (check before access).
-        // `_PyStack_UnpackDict` names neither the callable nor the key's type.
-        if !unsafe { pyre_object::is_str(kw_name_obj) } {
-            return Err(crate::PyError::type_error("keywords must be strings"));
-        }
-        // A lone-surrogate keyword name (not valid UTF-8) never equals a
-        // source-level parameter name, so it falls straight to **kwargs or
-        // the unexpected-keyword error below.
-        let kw_str = unsafe { pyre_object::w_str_get_value_opt(kw_name_obj) };
-        let mut matched = false;
-        for pi in 0..nparams {
-            let param_name = &*code.varnames[skip_cls + pi];
-            if kw_str == Some(param_name) {
-                // argument.py — positional-only parameter: if has_kwarg,
-                // treat as unmatched (absorb into **kwargs); otherwise error.
-                if skip_cls + pi < posonlyarg_count {
-                    if has_varkw {
-                        break; // fall through to !matched → extra_kwargs
-                    }
-                    // argument.py:481-484 — collect and keep scanning
-                    // remaining keywords instead of raising immediately.
-                    posonly_kwds.push(param_name.to_string());
-                    matched = true;
-                    break;
-                }
-                // argument.py:410 — duplicate keyword argument
-                if !result[pi].is_null() {
-                    let mut msg = Wtf8Buf::new();
-                    msg.push_wtf8(&fname);
-                    msg.push_str(&format!(
-                        "() got multiple values for argument '{param_name}'"
-                    ));
-                    return Err(crate::PyError::type_error(msg));
-                }
-                result[pi] = kw_value;
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            if has_varkw {
-                extra_kwargs.push((kw_name_obj, kw_value));
-            } else {
-                unmatched_kw_names
-                    .push(unsafe { pyre_object::w_str_get_wtf8(kw_name_obj).to_owned() });
-            }
-        }
-    }
-
-    // argument.py — ArgErrPosonlyAsKwds, raised after the full
-    // keyword scan (and before ArgErrUnknownKwds, since `_match_keywords`
-    // raises this before its caller ever checks unmatched kwds).
-    raise_if_posonly_kwds(&posonly_kwds, &fname)?;
-
-    // `argument.py:270-271` ArgErrUnknownKwds — unmatched kwargs and no
-    // **kwarg to absorb them.
-    if !unmatched_kw_names.is_empty() {
-        let msg = format_unknown_kwds_err(&fname, &unmatched_kw_names);
-        return Err(crate::PyError::type_error(msg));
-    }
-
-    // `argument.py:289` — too-many-positionals raised here, after the
-    // keyword-matching errors above.
-    if too_many_args {
-        let ndefaults = {
-            let defaults = unsafe { crate::function_get_defaults(target_func) };
-            if !defaults.is_null() {
-                if unsafe { pyre_object::is_tuple(defaults) } {
-                    unsafe { pyre_object::w_tuple_len(defaults) }
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        };
-        // argument.py Arguments._match_signature — `self.methodcall` selects `ArgErrTooManyMethod`.
-        // Keyword-only slots are `result[n_pos_params .. n_pos_params + kwonlyarg_count]`
-        // after `skip_cls` (`nparams = total_params - skip_cls`).
-        let mut kwonly_given: usize = 0;
-        for i in n_pos_params..(n_pos_params + code.kwonlyarg_count as usize) {
-            if !result[i].is_null() {
-                kwonly_given += 1;
-            }
-        }
-        let body = if methodcall {
-            crate::argument::format_too_many_method(
-                n_pos_params,
-                code.varnames.first().map(|n| n.as_str()),
-                ndefaults,
-                n_pos,
-                kwonly_given,
-            )
-        } else {
-            crate::argument::format_too_many(n_pos_params, ndefaults, n_pos, kwonly_given)
-        };
-        let mut msg = Wtf8Buf::new();
-        msg.push_wtf8(&fname);
-        msg.push_str("() ");
-        msg.push_str(&body);
-        return Err(crate::PyError::type_error(msg));
-    }
-
-    // `argument.py` `_match_signature` fills `scope_w` while that list is
-    // rooted.  `w_tuple_getitem` re-boxes a specialised default and the
-    // kwonly fill allocates `w_str_new_managed` per empty slot.  `result`
-    // and the original `args` are plain copies: publish every live word
-    // before the first of those allocations, then read the slots back.
-    // A signature with no star still takes this bracket — the kwonly key
-    // allocation is the collection, and the tail pack below is not.
-    let roots = pyre_object::gc_roots::push_roots();
-    let func_slot = roots.publish(&[target_func, kwarg_names]);
-    let args_base = roots.publish(args);
-    let result_slot = roots.publish(&result);
-    let mut extra_flat = Vec::with_capacity(extra_kwargs.len() * 2);
-    for &(key, value) in &extra_kwargs {
-        extra_flat.push(key);
-        extra_flat.push(value);
-    }
-    let extra_slot = roots.publish(&extra_flat);
-    roots.normalize(func_slot, 2 + args.len() + result.len() + extra_flat.len());
-    let live = |index| roots.get(result_slot + index);
-
-    // Fill positional defaults (PyPy: _match_signature defs_w)
-    // Defaults cover the LAST N of the positional params (arg_count), which
-    // `argument.py:278` spells as a *signed* `def_first = co_argcount -
-    // len(defaults_w)`: a `__defaults__` longer than the positional parameters
-    // drives it negative, and `defnum = i - def_first` (`argument.py:309`) then
-    // names the tuple's tail.  Clamping `def_first` at zero instead would bind
-    // the head, silently passing the wrong value.
-    let defaults = unsafe { crate::function_get_defaults(roots.get(func_slot)) };
-    let defaults_slot = roots.pin_roots(&[defaults]);
-    if !roots.get(defaults_slot).is_null()
-        && unsafe { pyre_object::is_tuple(roots.get(defaults_slot)) }
-    {
-        let ndefaults = unsafe { pyre_object::w_tuple_len(roots.get(defaults_slot)) };
-        let def_first = n_pos_params as isize - ndefaults as isize;
-        for pi in 0..n_pos_params {
-            if live(pi).is_null() {
-                let di = pi as isize - def_first;
-                if di < 0 {
-                    continue;
-                }
-                if let Some(v) =
-                    unsafe { pyre_object::w_tuple_getitem(roots.get(defaults_slot), di as i64) }
-                {
-                    roots.set(result_slot + pi, v);
-                }
-            }
-        }
-    }
-
-    // Fill keyword-only defaults from kwdefaults dict
-    // PyPy: _match_signature fills from w_kw_defs
-    let kwdefaults = unsafe { crate::function_get_kwdefaults(roots.get(func_slot)) };
-    let kwdefaults_slot = roots.pin_roots(&[kwdefaults]);
-    if !roots.get(kwdefaults_slot).is_null()
-        && unsafe { pyre_object::is_dict(roots.get(kwdefaults_slot)) }
-    {
-        let nkwonly = code.kwonlyarg_count as usize;
-        for ki in 0..nkwonly {
-            let pi = n_pos_params + ki; // position in result
-            if live(pi).is_null() {
-                let param_name = &code.varnames[skip_cls + pi];
-                let _key_roots = pyre_object::gc_roots::push_roots();
-                let key_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new_managed(param_name));
-                if let Some(val) = unsafe {
-                    pyre_object::w_dict_lookup(
-                        roots.get(kwdefaults_slot),
-                        pyre_object::gc_roots::shadow_stack_get(key_slot),
-                    )
-                } {
-                    roots.set(result_slot + pi, val);
-                }
-            }
-        }
-    }
-
-    // `argument.py:302-338` — missing-required positional / kwonly after
-    // defaults application.  Errors here mirror ArgErrMissing.
-    let mut missing_positional: Vec<&str> = Vec::new();
-    for pi in 0..n_pos_params {
-        if live(pi).is_null() {
-            missing_positional.push(code.varnames[skip_cls + pi].as_str());
-        }
-    }
-    if !missing_positional.is_empty() {
-        return Err(crate::PyError::type_error(format_missing_err(
-            &fname,
-            &missing_positional,
-            true,
-        )));
-    }
-    let nkwonly = code.kwonlyarg_count as usize;
-    let mut missing_kwonly: Vec<&str> = Vec::new();
-    for ki in 0..nkwonly {
-        let pi = n_pos_params + ki;
-        if live(pi).is_null() {
-            missing_kwonly.push(code.varnames[skip_cls + pi].as_str());
-        }
-    }
-    if !missing_kwonly.is_empty() {
-        return Err(crate::PyError::type_error(format_missing_err(
-            &fname,
-            &missing_kwonly,
-            false,
-        )));
-    }
-
-    // Pack *args and **kwargs into scope — PyPy _match_signature lines 207-259.
-    // This produces the final scope_w that maps directly to frame locals.
-    // `gct_fv_gc_malloc` bracket (`framework.py`).  The parameters and the
-    // unmatched keyword pairs are already in `roots` from the defaults fill.
-    // Each allocation below — the tail objects, `w_dict_store`'s strategy
-    // promotion — leaves RUNNING before taking `gc_mutex` (`gc_sync.rs`), so
-    // a collector on another thread relocates whatever the shadow stack does
-    // not name.
-    let mut result: Vec<PyObjectRef> = (0..result.len()).map(live).collect();
-    if !has_varargs && !has_varkw {
-        return Ok(result);
-    }
-    let varargs_slot = pyre_object::gc_roots::shadow_stack_len();
-    if has_varargs {
-        let extra_pos: Vec<PyObjectRef> = if n_pos > n_pos_params {
-            (n_pos_params..n_pos)
-                .map(|i| roots.get(args_base + i))
-                .collect()
-        } else {
-            vec![]
-        };
-        let _ = roots.pin_root(pyre_object::w_tuple_new(extra_pos));
-    }
-    let varkw_slot = varargs_slot + usize::from(has_varargs);
-    if has_varkw {
-        // `dictmultiobject.py:77-80` — `space.newdict(kwargs=True)` selects
-        // EmptyKwargsDictStrategy so the first unicode setitem promotes
-        // directly to KwargsDictStrategy (parallel `(keys_w, values_w)`
-        // shape) instead of stepping through UnicodeDictStrategy.
-        let _ = roots.pin_root(pyre_object::w_dict_new_kwargs());
-        for i in 0..extra_kwargs.len() {
-            unsafe {
-                store_collected_keyword(
-                    roots.get(varkw_slot),
-                    roots.get(extra_slot + i * 2),
-                    roots.get(extra_slot + i * 2 + 1),
-                )?;
-            }
-        }
-    }
-    let mut result: Vec<PyObjectRef> = (0..result.len())
-        .map(|i| roots.get(result_slot + i))
-        .collect();
-    if has_varargs {
-        result.push(roots.get(varargs_slot));
-    }
-    if has_varkw {
-        result.push(roots.get(varkw_slot));
-    }
-
-    Ok(result)
-}
 
 /// Text of a wrapped keyword name (`Arguments.unpack` applies `text_w` at
 /// the use). The buffer is a host copy; the name object stays the key.
@@ -6500,17 +5754,6 @@ fn call_user_function_with_args(mut func: PyObjectRef, args: &[PyObjectRef]) -> 
     }
 }
 
-/// `__new__` is stored as an implicit `staticmethod` (type_new_staticmethod).
-/// Return the wrapped function so `resolve_kwargs` can match keywords against
-/// its signature; a builtin `__new__` (not a staticmethod) is returned as is.
-unsafe fn unwrap_static_new(f: PyObjectRef) -> PyObjectRef {
-    if unsafe { pyre_object::function::is_staticmethod(f) } {
-        unsafe { pyre_object::function::w_staticmethod_get_func(f) }
-    } else {
-        f
-    }
-}
-
 /// compiling.py `build_class`: `w_class = space.call_args(w_meta, args)`
 /// with `args_w=[w_name, w_bases, w_namespace]` and the class-definition
 /// keywords. The metaclass is called the same way whether or not it is a
@@ -6626,7 +5869,7 @@ pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyO
 #[cfg(test)]
 mod pack_varargs_tests {
     use std::cell::Cell;
-    use std::sync::Once;
+    use std::sync::{Once, OnceLock};
 
     use super::pack_varargs;
     use majit_gc::GcAllocator;
@@ -6680,6 +5923,45 @@ mod pack_varargs_tests {
         // `compile_exec` already entered this thread. A second
         // `register_thread` panics; this acquire is idempotent.
         crate::module::thread::ensure_runtime_thread();
+    }
+
+    /// `argument.py` `_match_signature` stores into a rooted `scope_w`
+    /// GcArray (`pycode.py` `PyCode.funcrun` / `parse_into_scope`). The
+    /// process test heap pads `TypeInfo::simple` up to `W_DICT_GC_TYPE_ID`,
+    /// so `alloc_scope_array`'s tid 9 does not walk items. Register a
+    /// `GcArray(OBJECTPTR)` shape and allocate through MiniMark so a minor
+    /// collection forwards the slots.
+    fn traced_scope_array_type_id() -> u32 {
+        static TID: OnceLock<u32> = OnceLock::new();
+        *TID.get_or_init(|| {
+            let token = pyre_object::ITEMS_BLOCK_TOKEN;
+            majit_gc::gc_sync::gc_op(|gc| {
+                gc.register_type(TypeInfo::varsize(
+                    token.base_size,
+                    token.item_size,
+                    token.len_offset,
+                    true,
+                    Vec::new(),
+                ))
+            })
+        })
+    }
+
+    fn alloc_traced_scope_array(len: usize) -> *mut pyre_object::FixedObjectArray {
+        let tid = traced_scope_array_type_id();
+        let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
+            + len * std::mem::size_of::<pyre_object::PyObjectRef>();
+        let raw = majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type_no_collect(tid, payload));
+        assert_ne!(raw.0, 0, "traced scope array allocation failed");
+        let arr = raw.0 as *mut pyre_object::FixedObjectArray;
+        unsafe {
+            (*arr).len = len;
+            let items = (*arr).items_mut_ptr();
+            for i in 0..len {
+                items.add(i).write(pyre_object::PY_NULL);
+            }
+        }
+        arr
     }
 
     fn nursery_gap() -> usize {
@@ -6786,15 +6068,8 @@ mod pack_varargs_tests {
         unsafe { std::alloc::alloc_zeroed(layout) as majit_gc::GCREF }
     }
 
-    #[test]
-    fn resolve_kwargs_rereads_a_positional_across_the_kwonly_default_alloc() {
-        // Same installer lock as the nursery-hook test. The string type id
-        // and the stable hook stay invisible to every other thread.
-        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
-        let _signal_lock =
-            crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
-        let module = crate::compile_exec("def f(a, *, b=1, c=2):\n    pass\n")
-            .expect("kwonly function should compile");
+    fn boxed_nested_function(source: &str) -> (pyre_object::PyObjectRef, pyre_object::PyObjectRef) {
+        let module = crate::compile_exec(source).expect("function should compile");
         let code = module
             .constants
             .iter()
@@ -6803,52 +6078,105 @@ mod pack_varargs_tests {
                 _ => None,
             })
             .expect("nested function code");
-        assert!(code.kwonlyarg_count >= 2);
-        assert!(!code.flags.contains(crate::CodeFlags::VARKEYWORDS));
-        assert!(!code.flags.contains(crate::CodeFlags::VARARGS));
-        // Dict, function and the default string are born before the collecting
-        // heap exists, so they are off-heap and do not move with the probe.
         crate::test_hooks::install_hash_hook();
         let w_code = crate::pycode::box_code_object(code).unwrap();
         let func = crate::function::function_new_from_code(w_code, pyre_object::w_dict_new());
-        let kwdefaults = pyre_object::w_dict_new();
-        let default_value = pyre_object::w_str_new("v");
-        assert!(!default_value.is_null(), "kwonly default value");
-        unsafe {
-            pyre_object::w_dict_store(kwdefaults, pyre_object::w_str_new("b"), default_value);
-            crate::function::function_set_kwdefaults(func, kwdefaults);
-        }
-        let names = pyre_object::w_tuple_new(vec![pyre_object::w_str_new("c")]);
+        (func, w_code)
+    }
+
+    fn parse_into_scope_call_kw(
+        func: pyre_object::PyObjectRef,
+        w_code: pyre_object::PyObjectRef,
+        args: &crate::argument::Arguments,
+        scope: *mut pyre_object::FixedObjectArray,
+    ) -> Result<usize, crate::PyError> {
+        let signature = unsafe { &*crate::w_code_signature(w_code) };
+        let fnname = unsafe { crate::function_get_qualname(func) };
+        let w_kw_defs = unsafe { crate::function_get_kwdefaults(func) };
+        let w_kw_defs = if w_kw_defs.is_null() || unsafe { pyre_object::is_none(w_kw_defs) } {
+            pyre_object::PY_NULL
+        } else {
+            w_kw_defs
+        };
+        args.parse_into_scope(
+            pyre_object::PY_NULL,
+            scope,
+            &fnname,
+            signature,
+            &[],
+            w_kw_defs,
+        )
+    }
+
+    /// `argument.py` `_match_signature` copies positionals into rooted
+    /// `scope_w`, then `space.newdict(kwargs=True)` for `**kwargs`. Drive
+    /// `parse_into_scope` (`pycode.py PyCode.funcrun`) so that allocation
+    /// rereads the already-stored positional.
+    #[test]
+    fn parse_into_scope_rereads_a_positional_across_the_kwargs_dict_alloc() {
+        // Same installer lock as the nursery-hook test. The stable hook
+        // stays invisible to every other thread.
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        let _signal_lock =
+            crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+        let (func, w_code) = boxed_nested_function("def f(a, **kw):\n    pass\n");
+        let signature = unsafe { &*crate::w_code_signature(w_code) };
+        assert!(signature.has_kwarg());
+        assert_eq!(signature.num_argnames(), 1);
+        // Function and names are born before the collecting heap, so they
+        // stay off-heap. The scope array must be a real GC object so the
+        // collector traces the positional stored into it.
+        let name_c = pyre_object::w_str_new("c");
+        let value_c = pyre_object::w_str_new("v");
         install_collecting_heap();
-        // `w_str_new_managed` stays on the immortal path while this id is 0.
-        pyre_object::lowlevel_string::set_lowlevel_str_gc_type_id(1);
-        let (roots, slot) = young_probe_in_a_tight_nursery();
+        majit_gc::gc_sync::gc_op(|gc| {
+            while gc.types.len() <= pyre_object::dictmultiobject::W_DICT_GC_TYPE_ID as usize {
+                let _ = gc.register_type(TypeInfo::simple(
+                    pyre_object::dictmultiobject::W_DICT_OBJECT_SIZE.max(PROBE_PAYLOAD),
+                ));
+            }
+        });
+        pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(1);
+        let scope = alloc_traced_scope_array(signature.scope_length());
+        let scope_roots = pyre_object::gc_roots::push_roots();
+        let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = scope_roots.pin_root(scope as pyre_object::PyObjectRef);
+        let (roots, slot) = young_probe_leaving_room_for_kwargs_dict();
         let before = roots.get(slot);
+        // Freeze the twins before the collect-on-alloc hooks: a collecting
+        // `alloc_mro_block_gc` would copy host-vec words that the stable
+        // hook's malloc fallback never forwards.
+        let args = crate::argument::Arguments::with_kw(&[before], &[name_c], &[value_c])
+            .expect("arguments");
         struct ClearHook;
         impl Drop for ClearHook {
             fn drop(&mut self) {
                 COLLECT_ON_ALLOC.with(|flag| flag.set(false));
                 pyre_object::gc_hook::clear_gc_alloc_hook();
                 pyre_object::gc_hook::clear_gc_alloc_stable_hook();
-                pyre_object::lowlevel_string::clear_lowlevel_str_gc_type_id();
+                pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(0);
             }
         }
         COLLECT_ON_ALLOC.with(|flag| flag.set(true));
-        // `w_str_new_managed` births its key in the nursery; the stable hook
-        // covers the old-gen births on the same path.
         pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
         pyre_object::gc_hook::register_gc_alloc_stable_hook(collecting_stable_hook);
         let _clear = ClearHook;
-        let resolved = super::resolve_kwargs(func, &[before, default_value], names, false)
-            .expect("keyword binding should succeed");
+        parse_into_scope_call_kw(
+            func,
+            w_code,
+            &args,
+            scope_roots.get(scope_slot) as *mut pyre_object::FixedObjectArray,
+        )
+        .expect("keyword binding should succeed");
         drop(_clear);
         let after = roots.get(slot);
         assert_ne!(
             before, after,
-            "the kwonly default allocation did not collect, so the test did not run"
+            "the kwargs dict allocation did not collect, so the test did not run"
         );
+        let bound = crate::argument::scope_array_as_slice(scope_roots.get(scope_slot));
         assert_eq!(
-            resolved[0], after,
+            bound[0], after,
             "positional kept the pre-collection address {:p}, live address is {:p}",
             before, after
         );
@@ -6882,7 +6210,7 @@ mod pack_varargs_tests {
         });
         assert!(
             majit_gc::gc_is_nursery_object(roots.get(slot) as usize),
-            "probe left the nursery before resolve_kwargs"
+            "probe left the nursery before parse_into_scope"
         );
         let gap = nursery_gap();
         assert!(
@@ -6898,32 +6226,20 @@ mod pack_varargs_tests {
 
     /// `EmptyKwargsDictStrategy.switch_to_correct_strategy` for an exact str
     /// key allocates young `KwargsDictStrategy` storage. The kwargs dict that
-    /// `resolve_kwargs` just minted is still young, so that allocation must
-    /// move it; `store_collected_keyword` then stores into the forwarded dict.
+    /// `argument.py` `_match_signature` just minted (`space.newdict(kwargs=True)`)
+    /// is still young, so that allocation must move it; `_collect_keyword_args`
+    /// then `space.setitem`s into the forwarded dict.
     #[test]
-    fn resolve_kwargs_moves_the_young_kwargs_dict_across_empty_storage_alloc() {
+    fn parse_into_scope_moves_the_young_kwargs_dict_across_empty_storage_alloc() {
         let _hook_lock = pyre_object::gc_hook::hook_test_guard();
         let _signal_lock =
             crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
-        let module =
-            crate::compile_exec("def f(**kw):\n    pass\n").expect("varkw function should compile");
-        let code = module
-            .constants
-            .iter()
-            .find_map(|constant| match constant {
-                ConstantData::Code { code } => Some((**code).clone()),
-                _ => None,
-            })
-            .expect("nested function code");
-        assert!(code.flags.contains(crate::CodeFlags::VARKEYWORDS));
-        assert_eq!(code.arg_count, 0);
-        crate::test_hooks::install_hash_hook();
-        let w_code = crate::pycode::box_code_object(code).unwrap();
-        let func = crate::function::function_new_from_code(w_code, pyre_object::w_dict_new());
-        let names = pyre_object::w_tuple_new(vec![
-            pyre_object::w_str_new("a"),
-            pyre_object::w_str_new("b"),
-        ]);
+        let (func, w_code) = boxed_nested_function("def f(**kw):\n    pass\n");
+        let signature = unsafe { &*crate::w_code_signature(w_code) };
+        assert!(signature.has_kwarg());
+        assert_eq!(signature.num_argnames(), 0);
+        let name_a = pyre_object::w_str_new("a");
+        let name_b = pyre_object::w_str_new("b");
         let value_a = pyre_object::w_int_new(1);
         let value_b = pyre_object::w_int_new(2);
         install_collecting_heap();
@@ -6937,8 +6253,14 @@ mod pack_varargs_tests {
         // Non-zero tid so `get_empty_storage` takes `gc_alloc_young_storage_box`
         // instead of the `malloc_raw` fallback. Type 1 is already registered.
         pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(1);
+        let scope = alloc_traced_scope_array(signature.scope_length());
         let (roots, slot) = young_probe_leaving_room_for_kwargs_dict();
         let before = roots.get(slot);
+        let scope_slot = {
+            let n = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(scope as pyre_object::PyObjectRef);
+            n
+        };
         struct ClearHook;
         impl Drop for ClearHook {
             fn drop(&mut self) {
@@ -6948,20 +6270,28 @@ mod pack_varargs_tests {
                 pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(0);
             }
         }
+        let args = crate::argument::Arguments::with_kw(&[], &[name_a, name_b], &[value_a, value_b])
+            .expect("arguments");
         COLLECT_ON_ALLOC.with(|flag| flag.set(true));
         pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
         pyre_object::gc_hook::register_gc_alloc_stable_hook(collecting_stable_hook);
         let _clear = ClearHook;
-        let resolved = super::resolve_kwargs(func, &[value_a, value_b], names, false)
-            .expect("keyword binding should succeed");
+        parse_into_scope_call_kw(
+            func,
+            w_code,
+            &args,
+            roots.get(scope_slot) as *mut pyre_object::FixedObjectArray,
+        )
+        .expect("keyword binding should succeed");
         drop(_clear);
         let after = roots.get(slot);
         assert_ne!(
             before, after,
             "the kwargs empty-storage allocation did not collect, so the test did not run"
         );
-        assert_eq!(resolved.len(), 1, "def f(**kw) binds only the kwargs dict");
-        let w_kw = resolved[0];
+        let bound = crate::argument::scope_array_as_slice(roots.get(scope_slot));
+        assert_eq!(bound.len(), 1, "def f(**kw) binds only the kwargs dict");
+        let w_kw = bound[0];
         unsafe {
             assert_eq!(
                 pyre_object::dictmultiobject::w_dict_get_strategy(w_kw).strategy_kind(),
@@ -7200,10 +6530,11 @@ except TypeError as e:
         );
     }
 
-    /// `resolve_kwargs` itself appends the hint from `methodcall`, matching
-    /// `argument.py ArgErrTooManyMethod.getmsg`.
+    /// `call_kw_in_ctx` packs `methodcall` from the LOAD_METHOD self slot
+    /// (`callmethod.py CALL_METHOD_KW` / `argument.py Arguments.methodcall`).
+    /// `Arguments._match_signature` then raises `ArgErrTooManyMethod`.
     #[test]
-    fn resolve_kwargs_methodcall_appends_forgotten_self_hint() {
+    fn call_kw_in_ctx_methodcall_appends_forgotten_self_hint() {
         crate::test_hooks::install_hash_hook();
         let module =
             crate::compile_exec("def g(a, *, k):\n    pass\ndef gself(self, *, k):\n    pass\n")
@@ -7237,11 +6568,18 @@ except TypeError as e:
         let extra = pyre_object::w_int_new(1);
         let k_val = pyre_object::w_int_new(2);
         let names = pyre_object::w_tuple_new(vec![pyre_object::w_str_new("k")]);
-        let with_hint = super::resolve_kwargs(func_g, &[dummy, extra, k_val], names, true)
-            .expect_err("too many");
-        let no_hint = super::resolve_kwargs(func_g, &[dummy, extra, k_val], names, false)
-            .expect_err("too many");
-        let self_named = super::resolve_kwargs(func_gself, &[dummy, extra, k_val], names, true)
+        let ec = super::getexecutioncontext();
+        let with_hint =
+            super::call_kw_in_ctx(ec, func_g, dummy, &[extra, k_val], names).expect_err("too many");
+        let no_hint = super::call_kw_in_ctx(
+            ec,
+            func_g,
+            pyre_object::PY_NULL,
+            &[dummy, extra, k_val],
+            names,
+        )
+        .expect_err("too many");
+        let self_named = super::call_kw_in_ctx(ec, func_gself, dummy, &[extra, k_val], names)
             .expect_err("too many");
         assert!(
             with_hint

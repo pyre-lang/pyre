@@ -358,8 +358,8 @@ mod tests {
     /// `quiesce_mutators`): `eval::tests::clean_minor_forwards_declaration_slot_only_when_the_container_is_traced`,
     /// `eval::tests::minor_forwards_interp2app_code_and_skips_the_immortal_header`,
     /// `call::pack_varargs_tests::pack_varargs_rereads_a_young_positional_after_the_tuple_alloc`,
-    /// `call::pack_varargs_tests::resolve_kwargs_rereads_a_positional_across_the_kwonly_default_alloc`,
-    /// `call::pack_varargs_tests::resolve_kwargs_moves_the_young_kwargs_dict_across_empty_storage_alloc`.
+    /// `call::pack_varargs_tests::parse_into_scope_rereads_a_positional_across_the_kwargs_dict_alloc`,
+    /// `call::pack_varargs_tests::parse_into_scope_moves_the_young_kwargs_dict_across_empty_storage_alloc`.
     /// Those tests take [`test_support::signal_eval_breaker_test_guard`] with
     /// this one: if `EB_STW` is set when `action_dispatcher`'s still-check
     /// runs, it `reset_ticker(-1)` and the post-dispatch `get_ticker() >= 0`

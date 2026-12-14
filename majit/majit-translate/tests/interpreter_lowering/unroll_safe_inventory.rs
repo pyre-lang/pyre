@@ -92,9 +92,6 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
     // `pyopcode.py UNPACK_SEQUENCE` pushes through `pyframe.py
     // pushrevvalues`, `@jit.unroll_safe`.
     ("opcode_unpack_sequence", "pyframe.py pushrevvalues"),
-    // `pyopcode.py CALL_FUNCTION_KW` is `@jit.unroll_safe`; the keyword
-    // split and the kwnames walk live in this helper.
-    ("call_kw_in_ctx_impl", "pyopcode.py CALL_FUNCTION_KW"),
     // The frame builders `function.py _flat_pycall` fills: the argument copy
     // and cell setup of `pyframe.py initialize_frame_scopes`, both
     // `@jit.unroll_safe`, over a code object's constant counts.
