@@ -2052,26 +2052,9 @@ macro_rules! pa4 {
         publish_pa4($e, $m, $r, $f, $f);
     };
 }
-macro_rules! pa6 {
+macro_rules! pa5 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa6(
-            $e,
-            $m,
-            $r,
-            |a0, a1, a2, a3, a4, a5| $f(a0, a1, a2, a3, a4, a5),
-            $f,
-        );
-    };
-}
-macro_rules! pa8 {
-    ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa8(
-            $e,
-            $m,
-            $r,
-            |a0, a1, a2, a3, a4, a5, a6, a7| $f(a0, a1, a2, a3, a4, a5, a6, a7),
-            $f,
-        );
+        publish_pa5($e, $m, $r, |a0, a1, a2, a3, a4| $f(a0, a1, a2, a3, a4), $f);
     };
 }
 macro_rules! upa4 {
@@ -7310,13 +7293,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "argument::unknown_kwds_err",
         crate::argument::unknown_kwds_err_jit_abi,
     );
-    pa8!(
+    pa5!(
         &mut entries,
         "pyre_interpreter::argument::too_many_args_err",
         "argument::too_many_args_err",
         crate::argument::too_many_args_err_jit_abi,
     );
-    pa6!(
+    pa2!(
         &mut entries,
         "pyre_interpreter::argument::match_signature_missing_err",
         "argument::match_signature_missing_err",

@@ -1754,25 +1754,37 @@ impl Arguments {
                 def_first = co_argcount as isize - defaults_len as isize;
             }
 
-            // argument.py `_match_signature` — too-many-args ArgErr.
+            // argument.py `_match_signature`: count `kwonly_given` with
+            // `scope_w[i] is not None` then `raise ArgErrTooMany` /
+            // `ArgErrTooManyMethod`. The residual takes those integers so
+            // `scope_w` does not escape (`_match_keywords` "must not take a
+            // scope_w, to make the scope not escape").
             if too_many_args {
-                let arr =
-                    pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut FixedObjectArray;
+                let mut kwonly_given: usize = 0;
+                for i in co_argcount..(co_argcount + co_kwonlyargcount) {
+                    if !scope_load!(scope_slot, i).is_null() {
+                        kwonly_given += 1;
+                    }
+                }
                 break 'done too_many_args_err(
                     signature,
-                    unsafe { (*arr).items_ptr() },
-                    unsafe { (*arr).len() },
-                    co_argcount,
-                    co_kwonlyargcount,
                     defaults_len,
                     avail,
+                    kwonly_given,
                     methodcall,
                 );
             }
 
             // argument.py:302-338 — fill defaults + collect missing names.
+            // `ArgErrMissing.__init__(missing, positional)` takes the name
+            // list `_match_signature` appends here (`signature.argnames[i]`
+            // when `scope_w[i] is None`). `argname_at` is the one-word
+            // form of that name; the residual receives the collection so
+            // `scope_w` does not escape. A host `Vec` here is rvec raw
+            // malloc (`conditional_call`) and is unrewindable; the
+            // collection is a `newlist_clear` GcArray of the boxed names.
             if more_filling {
-                let mut missing_pos = false;
+                let mut missing_pos_n = 0usize;
                 // argument.py:306-315 — posonly defaults.
                 for i in input_argcount..co_argcount {
                     if !scope_load!(scope_slot, i).is_null() {
@@ -1785,7 +1797,7 @@ impl Arguments {
                         );
                         scope_store!(scope_slot, i, w_default);
                     } else {
-                        missing_pos = true;
+                        missing_pos_n += 1;
                     }
                 }
                 // [3.15-spec] `Python/ceval.c initialize_locals` raises
@@ -1806,14 +1818,14 @@ impl Arguments {
                 // from a colliding key's `__eq__` propagates.
                 // measured: python3.15t 3.15.2 prints 1 / TypeError for a dict subclass
                 // whose __getitem__ returns 999 / whose __missing__ returns 555; pypy3 prints 999 / 555
-                let mut missing_kw = false;
-                if !missing_pos {
+                let mut missing_kw_n = 0usize;
+                if missing_pos_n == 0 {
                     for i in co_argcount..(co_argcount + co_kwonlyargcount) {
                         if !scope_load!(scope_slot, i).is_null() {
                             continue;
                         }
                         if w_kw_defs.is_null() {
-                            missing_kw = true;
+                            missing_kw_n += 1;
                             continue;
                         }
                         // argument.py `_match_signature`:
@@ -1829,33 +1841,59 @@ impl Arguments {
                                 scope_store!(scope_slot, i, w_def);
                             }
                             Ok(None) => {
-                                missing_kw = true;
+                                missing_kw_n += 1;
                             }
                             Err(err) => break 'done MatchOutcome::Py(err),
                         }
                     }
                 }
-                if missing_pos {
-                    let arr = pyre_object::gc_roots::shadow_stack_get(scope_slot)
-                        as *mut FixedObjectArray;
+                if missing_pos_n > 0 {
+                    let names_w = match alloc_scope_array(missing_pos_n) {
+                        Ok(p) => p,
+                        Err(e) => break 'done MatchOutcome::Py(e),
+                    };
+                    let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
+                    let mut k = 0usize;
+                    for i in input_argcount..co_argcount {
+                        if !scope_load!(scope_slot, i).is_null() {
+                            continue;
+                        }
+                        let defnum = (i as isize) - def_first;
+                        if defnum >= 0 {
+                            continue;
+                        }
+                        let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray;
+                        unsafe { (*arr).set_ref(k, w_name) };
+                        k += 1;
+                    }
                     break 'done match_signature_missing_err(
-                        signature,
-                        unsafe { (*arr).items_ptr() },
-                        unsafe { (*arr).len() },
-                        input_argcount,
-                        co_argcount,
+                        pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray,
                         true,
                     );
                 }
-                if missing_kw {
-                    let arr = pyre_object::gc_roots::shadow_stack_get(scope_slot)
-                        as *mut FixedObjectArray;
+                if missing_kw_n > 0 {
+                    let names_w = match alloc_scope_array(missing_kw_n) {
+                        Ok(p) => p,
+                        Err(e) => break 'done MatchOutcome::Py(e),
+                    };
+                    let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
+                    let mut k = 0usize;
+                    for i in co_argcount..(co_argcount + co_kwonlyargcount) {
+                        if !scope_load!(scope_slot, i).is_null() {
+                            continue;
+                        }
+                        let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray;
+                        unsafe { (*arr).set_ref(k, w_name) };
+                        k += 1;
+                    }
                     break 'done match_signature_missing_err(
-                        signature,
-                        unsafe { (*arr).items_ptr() },
-                        unsafe { (*arr).len() },
-                        co_argcount,
-                        co_argcount + co_kwonlyargcount,
+                        pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray,
                         false,
                     );
                 }
@@ -2913,27 +2951,17 @@ fn unknown_kwds_err_vec(
     })
 }
 
-/// Residual `ArgErrTooMany` / `ArgErrTooManyMethod` builder. Signature
-/// field reads stay in rustc layout. `scope_w` is a thin pointer plus
-/// length so the residual ABI can describe every slot.
+/// Residual `ArgErrTooMany` / `ArgErrTooManyMethod` builder.
+/// `argument.py` `ArgErrTooMany.__init__(signature, num_defaults, given,
+/// kwonly_given)`: `_match_signature` already counted `kwonly_given`.
 #[majit_macros::dont_look_inside]
 fn too_many_args_err(
     signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    co_argcount: usize,
-    co_kwonlyargcount: usize,
     num_defaults: usize,
     given: usize,
+    kwonly_given: usize,
     methodcall: bool,
 ) -> MatchOutcome {
-    let scope_w = unsafe { std::slice::from_raw_parts(scope_ptr, scope_len) };
-    let mut kwonly_given: usize = 0;
-    for i in co_argcount..(co_argcount + co_kwonlyargcount) {
-        if !scope_w[i].is_null() {
-            kwonly_given += 1;
-        }
-    }
     if methodcall {
         MatchOutcome::Shape(ArgErr::TooManyMethod {
             signature: signature.clone(),
@@ -2951,23 +2979,29 @@ fn too_many_args_err(
     }
 }
 
-/// Residual `ArgErrMissing` builder. Collects still-null scope slots.
-/// Thin pointer plus length: `&[PyObjectRef]` is two words.
+/// Residual `ArgErrMissing` builder.
+/// `argument.py` `ArgErrMissing.__init__(missing, positional)`: the
+/// look-inside body already appended `signature.argnames[i]`
+/// (`argname_at` boxed as unicode) for every missing slot.
 #[majit_macros::dont_look_inside]
-fn match_signature_missing_err(
-    signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    start: usize,
-    end: usize,
-    positional: bool,
-) -> MatchOutcome {
-    let scope_w = unsafe { std::slice::from_raw_parts(scope_ptr, scope_len) };
+fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool) -> MatchOutcome {
+    let n = if names_w.is_null() {
+        0
+    } else {
+        unsafe { (*names_w).len() }
+    };
     let mut missing: Vec<String> = Vec::new();
-    for i in start..end {
-        if scope_w[i].is_null() {
-            missing.push(signature.argnames[i].as_ref().to_string());
-        }
+    for i in 0..n {
+        let w_name = unsafe { (*names_w).as_slice()[i] };
+        let name = if w_name.is_null() {
+            String::new()
+        } else {
+            match unsafe { pyre_object::w_str_get_value_opt(w_name) } {
+                Some(s) => s.to_string(),
+                None => unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_string(),
+            }
+        };
+        missing.push(name);
     }
     MatchOutcome::Shape(ArgErr::Missing {
         missing,
@@ -3005,38 +3039,26 @@ pub(crate) fn unknown_kwds_err_jit_abi(
 /// One-word residual ABI for [`too_many_args_err`].
 pub(crate) fn too_many_args_err_jit_abi(
     signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    co_argcount: usize,
-    co_kwonlyargcount: usize,
     num_defaults: usize,
     given: usize,
+    kwonly_given: usize,
     methodcall: bool,
 ) -> i64 {
     publish_match_outcome_as_residual(too_many_args_err(
         signature,
-        scope_ptr,
-        scope_len,
-        co_argcount,
-        co_kwonlyargcount,
         num_defaults,
         given,
+        kwonly_given,
         methodcall,
     ))
 }
 
 /// One-word residual ABI for [`match_signature_missing_err`].
 pub(crate) fn match_signature_missing_err_jit_abi(
-    signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    start: usize,
-    end: usize,
+    names_w: *mut FixedObjectArray,
     positional: bool,
 ) -> i64 {
-    publish_match_outcome_as_residual(match_signature_missing_err(
-        signature, scope_ptr, scope_len, start, end, positional,
-    ))
+    publish_match_outcome_as_residual(match_signature_missing_err(names_w, positional))
 }
 
 /// One-word residual ABI for [`match_keywords_multiple_values_err`].
@@ -3666,6 +3688,102 @@ mod tests {
             }) => {
                 assert_eq!(missing, vec!["b"]);
                 assert!(positional);
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    fn leaked_arg_names(prefix: &str, n: usize) -> Vec<&'static str> {
+        (0..n)
+            .map(|i| Box::leak(format!("{prefix}{i}").into_boxed_str()) as &'static str)
+            .collect()
+    }
+
+    /// `_match_signature` collects every missing name in the look-inside
+    /// body (`ArgErrMissing.__init__(missing, positional)`); a slot past
+    /// index 64 is still in the list.
+    #[test]
+    fn match_signature_missing_positional_past_64_lists_both_names() {
+        crate::test_hooks::install_hash_hook();
+        let names = leaked_arg_names("a", 70);
+        let sig = crate::gateway::Signature::new(names.clone(), None, None, 0, 0);
+        let mut kw_names = Vec::new();
+        let mut kw_values = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if i == 0 || i == 68 {
+                continue;
+            }
+            kw_names.push(pyre_object::w_str_new(name));
+            kw_values.push(pyre_object::w_int_new(1));
+        }
+        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
+        match arguments.match_signature(
+            pyre_object::PY_NULL,
+            scope,
+            &sig,
+            &[],
+            pyre_object::PY_NULL,
+            0,
+        ) {
+            MatchOutcome::Shape(ArgErr::Missing {
+                missing,
+                positional,
+            }) => {
+                assert_eq!(missing, vec!["a0".to_string(), "a68".to_string()]);
+                assert!(positional);
+                assert_eq!(
+                    ArgErr::Missing {
+                        missing: missing.clone(),
+                        positional,
+                    }
+                    .getmsg(),
+                    "missing 2 required positional arguments: 'a0' and 'a68'",
+                );
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    /// Same collection for keyword-only names past index 64.
+    #[test]
+    fn match_signature_missing_kwonly_past_64_lists_both_names() {
+        crate::test_hooks::install_hash_hook();
+        let names = leaked_arg_names("k", 70);
+        let sig = crate::gateway::Signature::new(names.clone(), None, None, 70, 0);
+        let mut kw_names = Vec::new();
+        let mut kw_values = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if i == 0 || i == 68 {
+                continue;
+            }
+            kw_names.push(pyre_object::w_str_new(name));
+            kw_values.push(pyre_object::w_int_new(1));
+        }
+        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
+        match arguments.match_signature(
+            pyre_object::PY_NULL,
+            scope,
+            &sig,
+            &[],
+            pyre_object::PY_NULL,
+            0,
+        ) {
+            MatchOutcome::Shape(ArgErr::Missing {
+                missing,
+                positional,
+            }) => {
+                assert_eq!(missing, vec!["k0".to_string(), "k68".to_string()]);
+                assert!(!positional);
+                assert_eq!(
+                    ArgErr::Missing {
+                        missing: missing.clone(),
+                        positional,
+                    }
+                    .getmsg(),
+                    "missing 2 required keyword-only arguments: 'k0' and 'k68'",
+                );
             }
             other => panic!("expected Missing, got {other:?}"),
         }
