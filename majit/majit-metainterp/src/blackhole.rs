@@ -13096,13 +13096,11 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
             majit_jitcode::insns::BC_NEW_WITH_VTABLE,
         ),
         // The header read `jtransform.rs rewrite_op_getfield` replaces,
-        // in the ref bank (`OpKind::GuardClass`: one ref register in, the
-        // class out) — emitted once a descended helper reads `ob_type`
-        // through a graph the codewriter looks inside.
-        ("guard_class/r>r", majit_jitcode::insns::BC_GUARD_CLASS_R),
-        // `jtransform.py Transformer.handle_getfield_typeptr`: the class as
-        // an int, `blackhole.py bhimpl_guard_class`.
+        // in the int (`guard_class/r>i`, RPython canonical `bhimpl_guard_class`)
+        // and ref (`guard_class/r>r`) banks — emitted once a descended helper
+        // reads `ob_type` through a graph the codewriter looks inside.
         ("guard_class/r>i", majit_jitcode::insns::BC_GUARD_CLASS),
+        ("guard_class/r>r", majit_jitcode::insns::BC_GUARD_CLASS_R),
         ("strlen/r>i", majit_jitcode::insns::BC_STRLEN),
         ("strgetitem/ri>i", majit_jitcode::insns::BC_STRGETITEM),
         ("strgetitem/rc>i", majit_jitcode::insns::BC_STRGETITEM_C),

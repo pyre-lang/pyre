@@ -2174,15 +2174,16 @@ impl<'a> majit_ir::BoxEnv for OptBoxEnv<'a> {
     }
 
     fn is_const(&self, box_: &Operand) -> bool {
-        // resume.py _number_boxes classifies the already resolved object
-        // (`isinstance(box, Const)`). A stack-resident red forwarded to
-        // ConstPtr must stay a TAGBOX; heap ConstPtrInfo stays Const.
+        // resume.py `_number_boxes` classifies the already resolved object
+        // (`isinstance(box, Const)`). An `Operand::Const` has no runtime
+        // register and can never enter `LiveboxMap` (`LiveboxMap::insert`
+        // asserts `b.const_value().is_none()`). A stack-resident red InputArg
+        // is refused from forwarding to Const in `make_equal_to` /
+        // `make_constant_box`; here only `PtrInfo::Constant` on a non-Const
+        // box checks stack residency so it stays a TAGBOX.
         debug_assert!(box_.same_box(&box_.get_box_replacement(false)));
-        if let Some(value) = box_.const_value() {
-            return match value {
-                majit_ir::Value::Ref(gcref) => !OptContext::ref_addr_is_stack_resident(gcref.0),
-                _ => true,
-            };
+        if box_.const_value().is_some() {
+            return true;
         }
         box_.with_ptr_info(|info| match info {
             Some(crate::optimizeopt::info::PtrInfo::Constant(gcref)) => {
@@ -5029,8 +5030,12 @@ impl OptContext {
 
     /// True when `addr` lives in this thread's stack window.
     ///
-    /// Native: 16 MiB around a stack probe. wasm32: `__stack_low` ..
-    /// `__stack_high`, because one linear memory also holds the nursery.
+    /// Native: exact thread stack `[low, high)` via
+    /// `majit_gc::threadlocal::current_thread_stack_bounds` (falling back to a
+    /// 16 MiB window around a stack probe on platforms without an OS query), so
+    /// a worker thread's `mmap`-allocated stack never aliases an adjacent GC
+    /// heap arena. wasm32: `__stack_low` .. `__stack_high`, because one linear
+    /// memory also holds the nursery.
     pub(crate) fn ref_addr_is_stack_resident(addr: usize) -> bool {
         if addr <= 0x1000 {
             return false;
@@ -5051,6 +5056,9 @@ impl OptContext {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some((low, high)) = majit_gc::threadlocal::current_thread_stack_bounds() {
+                return (low..high).contains(&addr);
+            }
             let probe = 0usize;
             (std::ptr::addr_of!(probe) as usize).abs_diff(addr) < 16 * 1024 * 1024
         }
@@ -9500,6 +9508,24 @@ mod boxref_forwarding_tests {
             b1.get_box_replacement(false).is_constant(),
             "heap InputArg stays foldable (PyPy GC identity)"
         );
+    }
+
+    #[test]
+    fn box_env_is_const_always_accepts_const_operand() {
+        use majit_ir::{BoxEnv, GcRef};
+        let ctx = OptContext::with_num_inputs_and_start_pos(0, 0, 0, 0);
+        let env = OptBoxEnv { ctx: &ctx };
+        let probe = 0usize;
+        let stack_addr = std::ptr::addr_of!(probe) as usize;
+        // Even if a Const(Ref) carried a stack-range address, BoxEnv::is_const
+        // must classify Operand::Const as const so resume `_number_one` never
+        // inserts a Const box into LiveboxMap.
+        let const_ref = Operand::const_from_value_in(Value::Ref(GcRef(stack_addr)), &ctx.arena);
+        assert!(env.is_const(&const_ref));
+        assert!(OptContext::ref_addr_is_stack_resident(stack_addr));
+        let heap = Box::new(123usize);
+        let heap_addr = (&*heap as *const usize) as usize;
+        assert!(!OptContext::ref_addr_is_stack_resident(heap_addr));
     }
 
     /// `make_constant` mirrors PyPy optimizer.py

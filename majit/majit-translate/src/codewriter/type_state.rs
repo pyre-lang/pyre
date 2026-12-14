@@ -1091,6 +1091,59 @@ fn raw_int_cell_ids(graph: &FunctionGraph) -> HashSet<u64> {
                         ids.insert(result.id());
                     }
                 }
+                // `assembler.rs` refuses `getfield_raw_r` (without `_pure`),
+                // `setfield_raw_r`, `getarrayitem_raw_r`, `setarrayitem_raw_r`,
+                // and `gc_load_indexed_r`. Keep their non-float payloads in the
+                // int bank so `coerce_cross_bank_links` casts on the link.
+                OpKind::FieldRead { base, pure, .. }
+                    if !*pure && FunctionGraph::concretetype_of(base) == ConcreteType::Signed =>
+                {
+                    if let Some(result) = &op.result
+                        && FunctionGraph::concretetype_of(result) != ConcreteType::Float
+                    {
+                        ids.insert(result.id());
+                    }
+                }
+                OpKind::FieldWrite { base, value, .. }
+                    if FunctionGraph::concretetype_of(base) == ConcreteType::Signed =>
+                {
+                    if let Some(val) = value.as_variable()
+                        && FunctionGraph::concretetype_of(val) != ConcreteType::Float
+                    {
+                        ids.insert(val.id());
+                    }
+                }
+                OpKind::ArrayRead { base, gckind, .. }
+                    if *gckind == crate::model::ArrayGcKind::Raw
+                        || FunctionGraph::concretetype_of(base) == ConcreteType::Signed =>
+                {
+                    if let Some(result) = &op.result
+                        && FunctionGraph::concretetype_of(result) != ConcreteType::Float
+                    {
+                        ids.insert(result.id());
+                    }
+                }
+                OpKind::ArrayWrite {
+                    base,
+                    value,
+                    gckind,
+                    ..
+                } if *gckind == crate::model::ArrayGcKind::Raw
+                    || FunctionGraph::concretetype_of(base) == ConcreteType::Signed =>
+                {
+                    if let Some(val) = value.as_variable()
+                        && FunctionGraph::concretetype_of(val) != ConcreteType::Float
+                    {
+                        ids.insert(val.id());
+                    }
+                }
+                OpKind::GcLoadIndexed { .. } => {
+                    if let Some(result) = &op.result
+                        && FunctionGraph::concretetype_of(result) != ConcreteType::Float
+                    {
+                        ids.insert(result.id());
+                    }
+                }
                 OpKind::BinOp {
                     op: binop,
                     lhs,
@@ -3025,5 +3078,34 @@ mod tests {
             .expect("cast");
         assert!(cast_at > produced_at);
         assert_eq!(cast_at, ops.len() - 1);
+    }
+
+    #[test]
+    fn align_gc_link_args_keeps_raw_field_read_result_in_int_bank() {
+        let mut graph = FunctionGraph::new("sockaddr_in6_get_addr_fixture");
+        let base = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.block_mut(graph.startblock).inputargs = vec![base.clone()];
+        let loaded = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.push_op_with_result_var(
+            graph.startblock,
+            OpKind::FieldRead {
+                base,
+                field: crate::model::FieldDescriptor::new("s6_addr", Some("unix::in6_addr".into())),
+                ty: crate::model::ValueType::Int,
+                pure: false,
+            },
+            loaded.clone(),
+        );
+        let ret = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.block_mut(graph.returnblock).inputargs = vec![ret];
+        graph.set_goto(graph.startblock, graph.returnblock, vec![loaded.clone()]);
+
+        align_gc_link_args(&mut graph);
+
+        assert_eq!(
+            FunctionGraph::concretetype_of(&loaded),
+            ConcreteType::Signed,
+            "non-pure raw FieldRead result must stay Signed so assembler does not emit illegal getfield_raw_r"
+        );
     }
 }

@@ -6283,7 +6283,7 @@ fn search_owner_root(base: &Variable) -> Option<String> {
 fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation) {
     match op.opname.as_str() {
         "getsubstruct" => {
-            let string_var = search_expect_var(&op.args[0]);
+            let string_var = search_materialize(out, block, &op.args[0]);
             let chars_var = search_expect_var(&op.result);
             out.push_op_with_result_var(
                 block,
@@ -6296,7 +6296,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
             );
         }
         "getarraysize" => {
-            let base = search_expect_var(&op.args[0]);
+            let base = search_materialize(out, block, &op.args[0]);
             let array = Some(search_array_of_base(&base));
             let array_type_id = search_array_type_id(&base);
             let result = search_expect_var(&op.result);
@@ -6313,7 +6313,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
             );
         }
         "getarrayitem" => {
-            let base = search_expect_var(&op.args[0]);
+            let base = search_materialize(out, block, &op.args[0]);
             let array = Some(search_array_of_base(&base));
             let array_type_id = search_array_type_id(&base);
             let index = search_materialize(out, block, &op.args[1]);
@@ -6334,7 +6334,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
             );
         }
         "setarrayitem" => {
-            let base = search_expect_var(&op.args[0]);
+            let base = search_materialize(out, block, &op.args[0]);
             let array = Some(search_array_of_base(&base));
             let array_type_id = search_array_type_id(&base);
             let index = search_materialize(out, block, &op.args[1]);
@@ -6480,7 +6480,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
             }
         }
         "getfield" => {
-            let base = search_expect_var(&op.args[0]);
+            let base = search_materialize(out, block, &op.args[0]);
             let field_name = search_field_name(&op.args[1]);
             let owner_root = search_owner_root(&base);
             let result = search_expect_var(&op.result);
@@ -6496,7 +6496,7 @@ fn search_transduce_op(out: &mut ModelGraph, block: BlockId, op: &SpaceOperation
             );
         }
         "setfield" => {
-            let base = search_expect_var(&op.args[0]);
+            let base = search_materialize(out, block, &op.args[0]);
             let field_name = search_field_name(&op.args[1]);
             let owner_root = search_owner_root(&base);
             let value = search_linkarg(&op.args[2]);

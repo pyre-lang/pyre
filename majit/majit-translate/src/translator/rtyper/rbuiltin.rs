@@ -1941,6 +1941,41 @@ pub(super) fn rtype_hint_no_access_directly(
     rtype_hint_with(hop, &[("access_directly", false)])
 }
 
+pub(super) fn rtype_hint_force_virtualizable(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    rtype_hint_with(hop, &[("force_virtualizable", true)])
+}
+
+pub(super) fn rtype_hint_promote(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    rtype_hint_with(hop, &[("promote", true)])
+}
+
+pub(super) fn rtype_hint_promote_string(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    rtype_hint_with(hop, &[("promote_string", true)])
+}
+
+pub(super) fn rtype_hint_promote_unicode(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    rtype_hint_with(hop, &[("promote_unicode", true)])
+}
+
+pub(super) fn rtype_hint_promote_or_string(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    rtype_hint_with(hop, &[("promote", true), ("promote_string", true)])
+}
+
 /// Rust source marker for RPython
 /// `VirtualizableInstanceRepr.hook_access_field`.
 ///

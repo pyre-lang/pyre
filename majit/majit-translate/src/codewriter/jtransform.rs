@@ -818,6 +818,11 @@ pub struct Transformer<'a> {
     /// `r_uint` / `intmask` identity aliases erase that annotation.
     /// `prefix_unsigned_binop` reads the pre-alias operands against this set.
     unsigned_vars: std::collections::HashSet<u64>,
+    /// True when the input graph came from Spine B (`jtransform_opname`),
+    /// where `rclass.rs InstanceRepr.hook_setfield` already emitted
+    /// `jit_force_quasi_immutable` on the rtyped graph. Suppresses Spine A's
+    /// synthetic `hook_setfield` so a `?` store is not forced twice.
+    rtyped_hooks_emitted: bool,
 }
 
 /// RPython: `jtransform.py` `vable_flags` values — the `flags` dict
@@ -3937,7 +3942,16 @@ impl<'a> Transformer<'a> {
             bound_access_directly: std::collections::HashSet::new(),
             bound_fresh_virtualizable: std::collections::HashSet::new(),
             unsigned_vars: std::collections::HashSet::new(),
+            rtyped_hooks_emitted: false,
         }
+    }
+
+    /// Mark that the input graph came from the rtyped opname spine (Spine B),
+    /// where `rclass.py InstanceRepr.hook_setfield` already emitted
+    /// `jit_force_quasi_immutable`.
+    pub fn with_rtyped_hooks_emitted(mut self, emitted: bool) -> Self {
+        self.rtyped_hooks_emitted = emitted;
+        self
     }
 
     /// RPython `Transformer.__init__(cpu=...)` — only
@@ -4885,6 +4899,9 @@ impl<'a> Transformer<'a> {
         graph: &mut crate::model::FunctionGraph,
     ) -> Vec<SpaceOperation> {
         let _ = graph;
+        if self.rtyped_hooks_emitted {
+            return Vec::new();
+        }
         let field = match &original_op.kind {
             OpKind::FieldWrite { field, .. } => field,
             _ => return Vec::new(),

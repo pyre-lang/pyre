@@ -3884,7 +3884,25 @@ impl BhDescr {
 
     pub fn get_vtable(&self) -> usize {
         match self {
-            BhDescr::Size { vtable, .. } => *vtable as usize,
+            BhDescr::Size {
+                vtable,
+                type_id,
+                size,
+                ..
+            } => {
+                if *vtable != 0 {
+                    return *vtable as usize;
+                }
+                if *type_id != 0 {
+                    if let Some(vt) = majit_ir::descr::gc_cache()
+                        .lock()
+                        .resolve_struct_vtable(*type_id, *size)
+                    {
+                        return vt;
+                    }
+                }
+                0
+            }
             _ => 0,
         }
     }

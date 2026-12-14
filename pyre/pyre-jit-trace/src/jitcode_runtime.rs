@@ -3322,6 +3322,12 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
         "getfield_raw_r/id>r",
         "record_quasiimmut_field/idd",
         "current_trace_length/>i",
+        "newstr/i>r",
+        "newstr/c>r",
+        "strsetitem/rii",
+        "strsetitem/rci",
+        "strsetitem/ric",
+        "strsetitem/rcc",
     ];
     let dynamic: Vec<(&str, u8)> = DYNAMIC_INSN_KEYS
         .iter()

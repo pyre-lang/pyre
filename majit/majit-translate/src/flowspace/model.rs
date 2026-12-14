@@ -2466,6 +2466,26 @@ impl HostEnv {
             "hint_no_access_directly",
             HostObject::new_builtin_callable("majit_metainterp.jit.hint_no_access_directly"),
         );
+        majit_metainterp_jit.module_set(
+            "hint_force_virtualizable",
+            HostObject::new_builtin_callable("majit_metainterp.jit.hint_force_virtualizable"),
+        );
+        majit_metainterp_jit.module_set(
+            "hint_promote",
+            HostObject::new_builtin_callable("majit_metainterp.jit.hint_promote"),
+        );
+        majit_metainterp_jit.module_set(
+            "hint_promote_string",
+            HostObject::new_builtin_callable("majit_metainterp.jit.hint_promote_string"),
+        );
+        majit_metainterp_jit.module_set(
+            "hint_promote_unicode",
+            HostObject::new_builtin_callable("majit_metainterp.jit.hint_promote_unicode"),
+        );
+        majit_metainterp_jit.module_set(
+            "hint_promote_or_string",
+            HostObject::new_builtin_callable("majit_metainterp.jit.hint_promote_or_string"),
+        );
         let majit_rlib_jit = HostObject::new_module("majit_rlib.jit");
         majit_rlib_jit.module_set(
             "we_are_jitted",
@@ -6185,6 +6205,12 @@ impl GraphKey {
 
     pub fn as_usize(&self) -> usize {
         self.0 as usize
+    }
+
+    /// Inverse of [`Self::as_usize`] (`rpbc.rs` `ConstValue::Graphs`).
+    /// Hash and Eq compare only the address bits; do not dereference.
+    pub fn from_usize(id: usize) -> Self {
+        GraphKey(id as *const RefCell<FunctionGraph>)
     }
 }
 

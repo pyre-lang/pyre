@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=5edb1082b2233dc1 platform=darwin
+# corpus=92f75c348dcbd528 platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -292,6 +292,7 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_loca
 two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_next
 two-phase-annotate-skipped	pyre_interpreter::builtins::__majit_wrap_builtin_pow
 two-phase-annotate-skipped	pyre_interpreter::builtins::_orig_build_iterators_from_args
+two-phase-annotate-skipped	pyre_interpreter::builtins::acquired_exporter_offset
 two-phase-annotate-skipped	pyre_interpreter::builtins::base_exception_str_method
 two-phase-annotate-skipped	pyre_interpreter::builtins::build_iterators_from_args
 two-phase-annotate-skipped	pyre_interpreter::builtins::builtin_float
@@ -312,12 +313,15 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::compute_range_length
 two-phase-annotate-skipped	pyre_interpreter::builtins::exc_os_error_new
 two-phase-annotate-skipped	pyre_interpreter::builtins::exception_group_match
 two-phase-annotate-skipped	pyre_interpreter::builtins::exception_str_method
+two-phase-annotate-skipped	pyre_interpreter::builtins::file_write_buffer_bytes
 two-phase-annotate-skipped	pyre_interpreter::builtins::getindex_w
 two-phase-annotate-skipped	pyre_interpreter::builtins::getindex_w_for_base
 two-phase-annotate-skipped	pyre_interpreter::builtins::is_native_exception_dunder
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_backing_buffer
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_call_python_release_unraisable
+two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_contiguity
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_python_release_descr
+two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_raw_bytes
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release_buffer_wrapper
 two-phase-annotate-skipped	pyre_interpreter::builtins::memoryview_release_native_python_slot
@@ -328,6 +332,8 @@ two-phase-annotate-skipped	pyre_interpreter::builtins::try_complex_special_metho
 two-phase-annotate-skipped	pyre_interpreter::builtins::unicode_error_index_w
 two-phase-annotate-skipped	pyre_interpreter::builtins::unicode_error_index_w::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::builtins::unpack_complex
+two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_cast_1d
+two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_new_restricted_snapshot
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_memoryview_new_simple_with_owner
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new
 two-phase-annotate-skipped	pyre_interpreter::builtins::w_range_new_start_stop
@@ -566,7 +572,6 @@ two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::ac
 two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::bufferable_impl::<Impl>::__buffer__
 two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::bufferable_impl::__fastfunc___buffer__
 two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::bufferable_impl::__majit_wrap___buffer__
-two-phase-annotate-skipped	pyre_interpreter::module::__pypy__::interp_buffer::forwarded_exporter
 two-phase-annotate-skipped	pyre_interpreter::module::_codecs::call_codec
 two-phase-annotate-skipped	pyre_interpreter::module::_codecs::decode_text_codec
 two-phase-annotate-skipped	pyre_interpreter::module::_codecs::encode_text_codec
@@ -1750,12 +1755,18 @@ two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::__majit
 two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::__majit_wrap_unidata_version
 two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::grapheme_iter_class::__majit_wrap___next__
 two-phase-annotate-skipped	pyre_module::module::unicodedata::interp_ucd::segment_class::__majit_wrap___str__
+two-phase-annotate-skipped	pyre_object::bufferview::<Impl>::clone
+two-phase-annotate-skipped	pyre_object::bufferview::<Impl>::native_strides
+two-phase-annotate-skipped	pyre_object::bufferview::<Impl>::native_suboffsets
+two-phase-annotate-skipped	pyre_object::bufferview::<Impl>::offset
+two-phase-annotate-skipped	pyre_object::bufferview::<Impl>::stride0
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_dict_lookup_checked
 two-phase-annotate-skipped	pyre_object::dictmultiobject::w_module_dict_lookup_inner_checked
 two-phase-annotate-skipped	pyre_object::lltype::malloc_typed
+two-phase-annotate-skipped	pyre_object::memoryview::w_memoryview_native_strides
+two-phase-annotate-skipped	pyre_object::memoryview::w_memoryview_native_suboffsets
 two-phase-annotate-skipped	pyre_object::module::w_module_new_managed
 two-phase-annotate-skipped	pyre_object::setobject::<Impl>::key_at
-two-phase-annotate-skipped	pyre_object::setobject::key_at_slot
 two-phase-annotate-skipped	pyre_object::setobject::unwrapped_key_object
 two-phase-annotate-skipped	rc::Rc::<impl core::ops::deref::Deref<alloc::rc::Rc<v0,v1>>>::deref__spec_Cell_Global_28150d94ec22e585
 two-phase-annotate-skipped	rustpython_sre_engine::string::<Impl>::adjust_cursor
@@ -1766,6 +1777,7 @@ two-phase-annotate-skipped	tuple_hash_portal_portal
 two-phase-annotate-skipped	unpack_into_w_portal_portal
 two-phase-divergence	pyre_interpreter::baseobjspace::finditem_str_named
 two-phase-divergence	pyre_interpreter::baseobjspace::generatorentry_portal
+two-phase-divergence	pyre_interpreter::builtins::w_memoryview_new_raw_window
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::next_slot
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::nth_key
 two-phase-divergence	pyre_interpreter::objspace::std::classdict::<Impl>::nth_value
@@ -1785,6 +1797,8 @@ two-phase-divergence	pyre_object::dictmultiobject::w_dict_prev_item
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_setitem_str_hashed
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_store
 two-phase-divergence	pyre_object::dictmultiobject::w_dict_store_checked_inner
+two-phase-divergence	pyre_object::memoryview::bufferview_alloc
+two-phase-divergence	pyre_object::memoryview::w_memoryview_drop_view
 two-phase-divergence	pyre_object::setobject::w_set_key_at
 two-phase-divergence	pyre_object::setobject::w_set_next_slot
 two-phase-never-a-subject	_ll_fixed_alloc_and_set_jit___i64_
@@ -1823,8 +1837,10 @@ two-phase-rtype-skipped	pyre_interpreter::pyframe::deref_name_and_kind
 two-phase-rtype-skipped	pyre_interpreter::type_methods::complex_component_spec
 two-phase-rtype-skipped	pyre_module::module::_queue::parse_timeout
 two-phase-rtype-skipped	pyre_module::module::_queue::simplequeue_get
+two-phase-rtype-skipped	pyre_object::buffer::<Impl>::clone
 two-phase-rtype-skipped	pyre_object::dictmultiobject::<Impl>::equivalent
 two-phase-rtype-skipped	pyre_object::float_array::<Impl>::from_vec
 two-phase-rtype-skipped	pyre_object::int_array::<Impl>::from_vec
 two-phase-rtype-skipped	pyre_object::listobject::alloc_range_state
+two-phase-rtype-skipped	pyre_object::memoryview::w_memoryview_set_view
 two-phase-rtype-skipped	rffi::convert::<Impl>::<impl majit_rlib::rffi::convert::CastFrom<*mut v0,*mut v1>>::cast_from__spec_c_void_winsize_e9d0e37bc29414fd

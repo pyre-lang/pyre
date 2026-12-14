@@ -337,6 +337,85 @@ pub fn gc_thread_run() {
     crate::gc_sync::claim_nursery_cursor_for_current_thread();
 }
 
+/// Exact `[low, high)` address range of the calling OS thread's native stack,
+/// cached in TLS (thread-specific OS state).
+///
+/// Used by `majit-metainterp`'s `OptContext::ref_addr_is_stack_resident` so a
+/// worker thread whose `mmap`-allocated stack sits adjacent to a GC arena does
+/// not misclassify heap `GcRef`s as stack-resident.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn current_thread_stack_bounds() -> Option<(usize, usize)> {
+    // Thread-specific OS stack range: each thread has its own stack bounds.
+    thread_local! {
+        static STACK_BOUNDS: Option<(usize, usize)> = query_current_thread_stack_bounds();
+    }
+    STACK_BOUNDS.with(|bounds| *bounds)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_current_thread_stack_bounds() -> Option<(usize, usize)> {
+    let probe = 0usize;
+    let probe_addr = std::ptr::addr_of!(probe) as usize;
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return None;
+        }
+        let mut base = std::ptr::null_mut();
+        let mut size = 0usize;
+        let rc = libc::pthread_attr_getstack(&attr, &mut base, &mut size);
+        libc::pthread_attr_destroy(&mut attr);
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let low = base as usize;
+        let high = low.checked_add(size)?;
+        (low..high).contains(&probe_addr).then_some((low, high))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn query_current_thread_stack_bounds() -> Option<(usize, usize)> {
+    let probe = 0usize;
+    let probe_addr = std::ptr::addr_of!(probe) as usize;
+    unsafe {
+        let self_tid = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(self_tid) as usize;
+        let size = libc::pthread_get_stacksize_np(self_tid);
+        if high == 0 || size == 0 {
+            return None;
+        }
+        let low = high.checked_sub(size)?;
+        (low..high).contains(&probe_addr).then_some((low, high))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_current_thread_stack_bounds() -> Option<(usize, usize)> {
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+    let probe = 0usize;
+    let probe_addr = std::ptr::addr_of!(probe) as usize;
+    let mut low = 0usize;
+    let mut high = 0usize;
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low < high && (low..high).contains(&probe_addr)).then_some((low, high))
+}
+
+#[cfg(not(any(
+    target_arch = "wasm32",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
+fn query_current_thread_stack_bounds() -> Option<(usize, usize)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +431,22 @@ mod tests {
             unsafe { std::ptr::addr_of!((*ptrs).top) as usize },
             unsafe { threadlocalref_addr().byte_add(TLFIELD_NURSERY_TOP_OFS) as usize }
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn current_thread_stack_bounds_covers_stack_and_excludes_heap() {
+        let check = || {
+            let (low, high) = current_thread_stack_bounds()
+                .expect("native target reports current thread stack bounds");
+            let local = 0usize;
+            let local_addr = std::ptr::addr_of!(local) as usize;
+            let heap = Box::new(42usize);
+            let heap_addr = (&*heap as *const usize) as usize;
+            assert!((low..high).contains(&local_addr));
+            assert!(!(low..high).contains(&heap_addr));
+        };
+        check();
+        std::thread::spawn(check).join().expect("worker thread");
     }
 }

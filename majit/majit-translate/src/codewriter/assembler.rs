@@ -742,8 +742,8 @@ pub(crate) fn resolve_const_i_value(value: &ConstValue, callcontrol: Option<&Cal
         }
         // assembler.py Assembler.emit_const, kind 'int':
         // `value = lltype.cast_primitive(lltype.Signed, value)` for
-        // every non-symbolic integer constant, including UniChar and
-        // rffi Number (`ConstValue::RInt`) instances.
+        // every non-symbolic integer constant, including Char (1-byte
+        // ByteStr), UniChar, and rffi Number (`ConstValue::RInt`) instances.
         ConstValue::UniChar(_) | ConstValue::RInt(_, _, _) => {
             match crate::translator::rtyper::lltypesystem::lltype::cast_primitive(
                 &crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
@@ -753,6 +753,7 @@ pub(crate) fn resolve_const_i_value(value: &ConstValue, callcontrol: Option<&Cal
                 other => panic!("emit_const → Signed: {other:?}"),
             }
         }
+        ConstValue::ByteStr(bytes) if bytes.len() == 1 => bytes[0] as i64,
         ConstValue::SingleFloat(bits) => super::longlong::singlefloat2int(f32::from_bits(*bits)),
         ConstValue::AddressAsInt(addr) => match addr {
             crate::translator::rtyper::lltypesystem::lltype::_address::Null => 0,
@@ -5801,6 +5802,80 @@ fn resolve_field_layout(
             }
         }
     }
+}
+
+/// True when `value` (typed by `ty`) is a non-Void constant that
+/// `emit_const_r` / `emit_const_i_from_const_allow_short` cannot relocate into
+/// a `JitCodeBody` constant pool yet.
+pub(crate) fn is_unsupported_const_for_emit(
+    value: &ConstValue,
+    ty: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+) -> bool {
+    use crate::model::ConcreteType;
+    use crate::translator::rtyper::lltypesystem::lltype::{_address, _ptr_obj, GcKind, PtrTarget};
+    let Some(ty) = ty else {
+        return false;
+    };
+    match crate::model::getkind(ty) {
+        ConcreteType::Void | ConcreteType::Float | ConcreteType::Unknown => false,
+        ConcreteType::GcRef => match value {
+            ConstValue::LLPtr(ptr) => {
+                if !ptr.nonzero() {
+                    return false;
+                }
+                if ptr._TYPE._gckind() != GcKind::Gc {
+                    return true;
+                }
+                !(crate::translator::rtyper::lltypesystem::rstr::prebuilt_str_bytes_and_hash(ptr)
+                    .is_some()
+                    || crate::translator::rtyper::lltypesystem::rstr::prebuilt_unicode_bytes_and_hash(
+                        ptr,
+                    )
+                    .is_some()
+                    || matches!(ptr._obj0_value(), Ok(Some(_ptr_obj::IntCast(_))))
+                    || prebuilt_ll_exception_instance(ptr).is_some())
+            }
+            _ => false,
+        },
+        ConcreteType::Signed => match value {
+            ConstValue::Int(_)
+            | ConstValue::UInt(_)
+            | ConstValue::Bool(_)
+            | ConstValue::SpecTag(_)
+            | ConstValue::InheritanceId { .. }
+            | ConstValue::AddressOffset(_)
+            | ConstValue::UniChar(_)
+            | ConstValue::RInt(_, _, _)
+            | ConstValue::SingleFloat(_)
+            | ConstValue::Vtable { .. }
+            | ConstValue::LLAddress(_address::Null | _address::IntCast(_))
+            | ConstValue::AddressAsInt(_address::Null | _address::IntCast(_)) => false,
+            ConstValue::ByteStr(bytes) if bytes.len() == 1 => false,
+            ConstValue::LLPtr(ptr) => {
+                if !ptr.nonzero() {
+                    return ptr._TYPE._gckind() != GcKind::Raw;
+                }
+                if matches!(ptr._TYPE.TO, PtrTarget::Func(_))
+                    || ptr_target_is_object_vtable(&ptr._TYPE.TO)
+                {
+                    return false;
+                }
+                true
+            }
+            _ => true,
+        },
+    }
+}
+
+/// True when `fielddescrof` can resolve `field` against `cc` without panicking.
+pub(crate) fn has_resolved_field_layout(
+    cc: &CallControl,
+    field: &crate::model::FieldDescriptor,
+) -> bool {
+    !matches!(
+        resolve_field_layout(cc, field),
+        FieldLayoutResolution::Unresolved
+    )
 }
 
 /// `cpu.fielddescrof(STRUCT, get_mutate_field_name(name))` raises at

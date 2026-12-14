@@ -281,6 +281,16 @@ pub enum ExtRegistryEntry {
     HintFreshVirtualizable,
     /// Same `hint` Entry, `access_directly=False` — the strip form.
     HintNoAccessDirectly,
+    /// Same `hint` Entry, `force_virtualizable=True`.
+    HintForceVirtualizable,
+    /// Same `hint` Entry, `promote=True`.
+    HintPromote,
+    /// Same `hint` Entry, `promote_string=True`.
+    HintPromoteString,
+    /// Same `hint` Entry, `promote_unicode=True`.
+    HintPromoteUnicode,
+    /// Same `hint` Entry, `promote=True, promote_string=True`.
+    HintPromoteOrString,
     /// Identity of `reload_top_root` / `reload_top_root_at`. Upstream
     /// `gctransform` inserts those after annotate and rtype; pyre
     /// spells them in source, so specialize_call is the
@@ -422,6 +432,11 @@ pub enum ExtRegistryEntryKey {
     HintAccessDirectly,
     HintFreshVirtualizable,
     HintNoAccessDirectly,
+    HintForceVirtualizable,
+    HintPromote,
+    HintPromoteString,
+    HintPromoteUnicode,
+    HintPromoteOrString,
     GcRootReload,
     /// Singleton key for `rgc.py` `AddMemoryPressureEntry`.
     AddMemoryPressure,
@@ -482,6 +497,11 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::HintAccessDirectly => ExtRegistryEntryKey::HintAccessDirectly,
             ExtRegistryEntry::HintFreshVirtualizable => ExtRegistryEntryKey::HintFreshVirtualizable,
             ExtRegistryEntry::HintNoAccessDirectly => ExtRegistryEntryKey::HintNoAccessDirectly,
+            ExtRegistryEntry::HintForceVirtualizable => ExtRegistryEntryKey::HintForceVirtualizable,
+            ExtRegistryEntry::HintPromote => ExtRegistryEntryKey::HintPromote,
+            ExtRegistryEntry::HintPromoteString => ExtRegistryEntryKey::HintPromoteString,
+            ExtRegistryEntry::HintPromoteUnicode => ExtRegistryEntryKey::HintPromoteUnicode,
+            ExtRegistryEntry::HintPromoteOrString => ExtRegistryEntryKey::HintPromoteOrString,
             ExtRegistryEntry::GcRootReload => ExtRegistryEntryKey::GcRootReload,
             ExtRegistryEntry::AddMemoryPressure => ExtRegistryEntryKey::AddMemoryPressure,
         }
@@ -695,6 +715,31 @@ impl ExtRegistryEntry {
                 "majit_metainterp.jit.hint_no_access_directly",
                 None,
                 Some("hint_no_access_directly".to_string()),
+            ))),
+            ExtRegistryEntry::HintForceVirtualizable => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_metainterp.jit.hint_force_virtualizable",
+                None,
+                Some("hint_force_virtualizable".to_string()),
+            ))),
+            ExtRegistryEntry::HintPromote => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_metainterp.jit.hint_promote",
+                None,
+                Some("hint_promote".to_string()),
+            ))),
+            ExtRegistryEntry::HintPromoteString => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_metainterp.jit.hint_promote_string",
+                None,
+                Some("hint_promote_string".to_string()),
+            ))),
+            ExtRegistryEntry::HintPromoteUnicode => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_metainterp.jit.hint_promote_unicode",
+                None,
+                Some("hint_promote_unicode".to_string()),
+            ))),
+            ExtRegistryEntry::HintPromoteOrString => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_metainterp.jit.hint_promote_or_string",
+                None,
+                Some("hint_promote_or_string".to_string()),
             ))),
             ExtRegistryEntry::GcRootReload => Ok(SomeValue::Builtin(SomeBuiltin::new(
                 "pyre_object.gc_roots.reload_top_root",
@@ -911,6 +956,21 @@ impl ExtRegistryEntry {
             }
             ExtRegistryEntry::HintNoAccessDirectly => {
                 Ok(super::rbuiltin::rtype_hint_no_access_directly as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::HintForceVirtualizable => {
+                Ok(super::rbuiltin::rtype_hint_force_virtualizable as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::HintPromote => {
+                Ok(super::rbuiltin::rtype_hint_promote as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::HintPromoteString => {
+                Ok(super::rbuiltin::rtype_hint_promote_string as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::HintPromoteUnicode => {
+                Ok(super::rbuiltin::rtype_hint_promote_unicode as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::HintPromoteOrString => {
+                Ok(super::rbuiltin::rtype_hint_promote_or_string as BuiltinTyperFn)
             }
             // gctransform insert after rtype: identity of the root.
             ExtRegistryEntry::GcRootReload => {
@@ -1261,6 +1321,21 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     }
     if host.qualname() == "majit_metainterp.jit.hint_no_access_directly" {
         return Some(ExtRegistryEntry::HintNoAccessDirectly);
+    }
+    if host.qualname() == "majit_metainterp.jit.hint_force_virtualizable" {
+        return Some(ExtRegistryEntry::HintForceVirtualizable);
+    }
+    if host.qualname() == "majit_metainterp.jit.hint_promote" {
+        return Some(ExtRegistryEntry::HintPromote);
+    }
+    if host.qualname() == "majit_metainterp.jit.hint_promote_string" {
+        return Some(ExtRegistryEntry::HintPromoteString);
+    }
+    if host.qualname() == "majit_metainterp.jit.hint_promote_unicode" {
+        return Some(ExtRegistryEntry::HintPromoteUnicode);
+    }
+    if host.qualname() == "majit_metainterp.jit.hint_promote_or_string" {
+        return Some(ExtRegistryEntry::HintPromoteOrString);
     }
     if matches!(
         host.qualname(),

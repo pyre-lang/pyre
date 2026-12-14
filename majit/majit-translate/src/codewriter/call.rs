@@ -10269,6 +10269,17 @@ impl CallControl {
         }
     }
 
+    /// Read-only mirror of [`Self::add_candidate_graph_if_look_inside`]:
+    /// whether the BFS policy would admit `graph` as a look-inside candidate.
+    pub(crate) fn policy_would_look_inside_graph(&self, graph: &FunctionGraph) -> bool {
+        let mut state = self.bfs_policy_state.clone();
+        let mut view = BfsPolicyView {
+            state: &mut state,
+            look_inside_function: self.bfs_look_inside_function.as_ref(),
+        };
+        JitPolicy::look_inside_graph(&mut view, graph)
+    }
+
     /// Register a free function graph together with its hints.
     /// `hints` mirror RPython `func._jit_*_` / `_elidable_function_`
     /// attributes. Policy tokens project onto `graph.func`, which
@@ -13229,7 +13240,7 @@ impl CallControl {
     /// still holds the FUNC.RESULT token; fall back the same way
     /// [`Self::declared_result_argclass`] does so a Void-stamped dest
     /// (`rpbc.py SingleFrozenPBCRepr`) still sees the native Ref RESULT.
-    fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
+    pub(crate) fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
         let declared = graph
             .return_type
             .as_ref()
@@ -14162,6 +14173,78 @@ impl CallControl {
         {
             *resolved_path = Some(resolved);
         }
+    }
+
+    /// `call.py CallControl.getcalldescr` expected non-void `FUNC.ARGS` for a
+    /// registered `FunctionGraph`, recovering inputs from startblock
+    /// `OpKind::Input` when `block.inputargs` is unpopulated.
+    /// Keep the declared Bool constraint alongside the register kind.
+    /// rbool.py BoolRepr.rtype_bool is identity, while Signed uses
+    /// IntegerRepr.rtype_bool even though both occupy an integer register.
+    pub(crate) fn expected_non_void_arg_types(
+        &self,
+        graph: &FunctionGraph,
+    ) -> impl Iterator<Item = (Type, bool)> + '_ {
+        graph_arg_types(graph).into_iter().filter_map(|ty| {
+            let kind = calldescr_type_of_value_type(&ty, &self.raw_alloc_flavor_structs)?;
+            Some((kind, ty == crate::model::ValueType::Bool))
+        })
+    }
+
+    /// `call.py CallControl.getcalldescr` direct-call signature predicate:
+    /// whether `actual_arg_types` and `actual_result_type` agree with the
+    /// target graph's `FUNC.ARGS` (voids dropped) and declared `FUNC.RESULT`.
+    /// Returns `true` when `target` does not resolve to a registered graph.
+    pub(crate) fn direct_call_signature_matches(
+        &self,
+        target: &CallTarget,
+        actual_arg_types: &[Type],
+        actual_result_type: Type,
+    ) -> bool {
+        let Some((_, graph)) = self.target_to_path_and_graph(target) else {
+            return true;
+        };
+        let expected_arg_types = graph_non_void_arg_types(&graph, &self.raw_alloc_flavor_structs);
+        if actual_arg_types != expected_arg_types {
+            return false;
+        }
+        if let Some(expected_result) = self.declared_graph_result_type(&graph)
+            && actual_result_type != expected_result
+        {
+            return false;
+        }
+        true
+    }
+
+    /// `call.py CallControl.getcalldescr` indirect-call family and signature
+    /// predicate: checks `check_indirect_call_family` and validates arg/result
+    /// kinds against the first resolvable witness graph.
+    pub(crate) fn indirect_call_signature_matches(
+        &self,
+        graphs: &[CallPath],
+        actual_arg_types: &[Type],
+        actual_result_type: Type,
+    ) -> bool {
+        if self.check_indirect_call_family(graphs).is_err() {
+            return false;
+        }
+        let Some(witness_graph) = graphs
+            .iter()
+            .find_map(|path| self.function_graphs.get(path))
+        else {
+            return true;
+        };
+        let expected_arg_types =
+            graph_non_void_arg_types(&witness_graph, &self.raw_alloc_flavor_structs);
+        if actual_arg_types != expected_arg_types {
+            return false;
+        }
+        if let Some(expected_result) = self.declared_graph_result_type(&witness_graph)
+            && actual_result_type != expected_result
+        {
+            return false;
+        }
+        true
     }
 
     /// Look up the registered graph alongside its `CallPath` in a single

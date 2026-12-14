@@ -732,6 +732,31 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "majit_metainterp.jit.hint_no_access_directly",
         jit_hint_no_access_directly,
     );
+    analyzer_for(
+        &mut reg,
+        "majit_metainterp.jit.hint_force_virtualizable",
+        jit_hint_identity,
+    );
+    analyzer_for(
+        &mut reg,
+        "majit_metainterp.jit.hint_promote",
+        jit_hint_identity,
+    );
+    analyzer_for(
+        &mut reg,
+        "majit_metainterp.jit.hint_promote_string",
+        jit_hint_identity,
+    );
+    analyzer_for(
+        &mut reg,
+        "majit_metainterp.jit.hint_promote_unicode",
+        jit_hint_identity,
+    );
+    analyzer_for(
+        &mut reg,
+        "majit_metainterp.jit.hint_promote_or_string",
+        jit_hint_identity,
+    );
     // `gctransform/shadowstack.py` / `framework.py push_roots/pop_roots`
     // insert these reloads after the annotator. Pyre spells them in
     // source; the analyzer is the identity the annotator would have seen
@@ -3160,6 +3185,19 @@ fn jit_hint_fresh_virtualizable(
         inst.can_be_none,
         flags,
     )))
+}
+
+/// `rlib/jit.py` `Entry(_about_=hint).compute_result_annotation` for
+/// promote / force_virtualizable spellings: `return annmodel.not_const(s_x)`.
+fn jit_hint_identity(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    _kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    let Some(Some(s_x)) = args_s.first() else {
+        return Ok(s_impossible_value());
+    };
+    Ok(super::model::not_const(s_x))
 }
 
 /// Identity of the reloaded root (`gctransform` insert after annotate).

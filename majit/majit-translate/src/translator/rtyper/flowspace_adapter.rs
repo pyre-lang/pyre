@@ -1628,11 +1628,60 @@ fn setattr_instance_field(
             FlowspaceOp::new("setattr", vec![narrowed, name, value_hl], result),
         ]);
     }
+    if let Some(owner) = header_owner_for_projected_header_field(field, call_registry) {
+        let callable_host = HOST_ENV
+            .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+            .ok_or_else(|| {
+                TyperError::message(
+                    "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+                )
+            })?;
+        let narrowed = Hlvalue::Variable(Variable::new());
+        return Ok(vec![
+            FlowspaceOp::new(
+                "simple_call",
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+                    base_hl,
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
+                ],
+                narrowed.clone(),
+            ),
+            FlowspaceOp::new("setattr", vec![narrowed, name, value_hl], result),
+        ]);
+    }
     Ok(vec![FlowspaceOp::new(
         "setattr",
         vec![base_hl, name, value_hl],
         result,
     )])
+}
+
+/// `model.rs nest_inline_leaf` / `fuse_boxing_alloc` keep the offset-0
+/// `PyObject` header owner on `ob_type` / `w_class` leaf stores and reads
+/// (`heaptracker.all_fielddescrs` / `Struct._first_struct`). Cast the
+/// subclass instance to that header owner before `getattr` / `setattr` so
+/// `rclass` emits `getfield` / `setfield` against `PyObject` rather than
+/// minting a bare `ob_type` / `w_class` field on the subclass STRUCT.
+fn header_owner_for_projected_header_field<'a>(
+    field: &'a crate::model::FieldDescriptor,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Option<&'a str> {
+    if !matches!(field.name.as_str(), "ob_type" | "w_class") {
+        return None;
+    }
+    let owner = field.owner_root.as_deref()?;
+    let leaf = owner.rsplit("::").next().unwrap_or(owner);
+    if leaf != "PyObject" {
+        return None;
+    }
+    let known = call_registry
+        .bookkeeper()
+        .struct_fields
+        .borrow()
+        .as_ref()
+        .is_some_and(|reg| reg.fields.contains_key(owner) || reg.fields.contains_key(leaf));
+    known.then_some(owner)
 }
 
 /// `true` iff `kind` is `front::mir`'s synthetic function-item constant
@@ -2601,9 +2650,10 @@ fn stored_fnptr_simple_call(
     Ok(vec![FlowspaceOp::new("simple_call", call_args, result)])
 }
 
-/// `rlib/jit.py` `hint` ExtRegistryEntry analyser name for a kwarg kind
-/// that mutates `SomeInstance.flags`. Promote kinds are annotation
-/// identities and return `None`.
+/// `rlib/jit.py` `hint` ExtRegistryEntry analyser name for every `HintKind`.
+/// Promote kinds are annotation identities (`jit_hint_identity`) and lower in
+/// `rbuiltin::rtype_hint_*` to `hint(v, {'promote': True})` so Spine B preserves
+/// `guard_value` / `promote_string` instead of dropping them to `same_as`.
 fn virtualizable_hint_analyser_name(kind: crate::hints::HintKind) -> Option<&'static str> {
     match kind {
         crate::hints::HintKind::AccessDirectly => Some("majit_metainterp.jit.hint_access_directly"),
@@ -2613,7 +2663,15 @@ fn virtualizable_hint_analyser_name(kind: crate::hints::HintKind) -> Option<&'st
         crate::hints::HintKind::NoAccessDirectly => {
             Some("majit_metainterp.jit.hint_no_access_directly")
         }
-        _ => None,
+        crate::hints::HintKind::ForceVirtualizable => {
+            Some("majit_metainterp.jit.hint_force_virtualizable")
+        }
+        crate::hints::HintKind::Promote => Some("majit_metainterp.jit.hint_promote"),
+        crate::hints::HintKind::PromoteString => Some("majit_metainterp.jit.hint_promote_string"),
+        crate::hints::HintKind::PromoteUnicode => Some("majit_metainterp.jit.hint_promote_unicode"),
+        crate::hints::HintKind::PromoteOrString => {
+            Some("majit_metainterp.jit.hint_promote_or_string")
+        }
     }
 }
 
@@ -4575,6 +4633,35 @@ pub fn translate_op(
                     ),
                 ]);
             }
+            if let Some(owner) = header_owner_for_projected_header_field(field, call_registry) {
+                let callable_host = HOST_ENV
+                    .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+                    .ok_or_else(|| {
+                        TyperError::message(
+                            "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+                        )
+                    })?;
+                let narrowed = Hlvalue::Variable(Variable::new());
+                return Ok(vec![
+                    FlowspaceOp::new(
+                        "simple_call",
+                        vec![
+                            Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+                            base_hl,
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
+                        ],
+                        narrowed.clone(),
+                    ),
+                    FlowspaceOp::new(
+                        "getattr",
+                        vec![
+                            narrowed,
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                        ],
+                        result,
+                    ),
+                ]);
+            }
             // `W_BytesObject.data` as `rstr.py` STR (`BytesKey` is
             // `SomeString`). The classdef field is `[u8]` (`Array(Char)`);
             // `cast_instance_intrinsic` of a string root recasts that list
@@ -4895,7 +4982,15 @@ pub fn translate_op(
                         call_args.extend(arg_hls);
                         return Ok(vec![FlowspaceOp::new("simple_call", call_args, result)]);
                     }
-                    if let Some(opname) = declared_llop(target, call_registry) {
+                    // `#[jit_llop("malloc")]` on native runtime allocators
+                    // (`gc_hook::try_gc_alloc_young_nonmoving*_raw(type_id, size)`)
+                    // is an effect/allocation tag for `model.rs`, not a call to
+                    // `lltype.malloc(TYPE, flags)`. Keep it an ordinary
+                    // residual `simple_call` so rtyping does not emit a
+                    // malformed `malloc(type_id, size)` llop.
+                    if let Some(opname) = declared_llop(target, call_registry)
+                        && opname != "malloc"
+                    {
                         return translate_catalogued_llop_call(
                             &opname,
                             target,
@@ -13326,7 +13421,7 @@ mod tests {
     }
 
     #[test]
-    fn translate_op_hint_promote_stays_same_as() {
+    fn translate_op_hint_promote_reifies_hint_promote_entry() {
         let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
         let mut graph = LegacyGraph::new("translate_hint_promote_fixture");
         let vars = mint_vars(&mut graph, 3);
@@ -13340,9 +13435,17 @@ mod tests {
             },
         };
         let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("promote hint is an annotation identity");
+            .expect("promote hint reifies to hint_promote simple_call");
         assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "same_as");
+        assert_eq!(translated[0].opname, "simple_call");
+        let Hlvalue::Constant(callable) = &translated[0].args[0] else {
+            panic!("hint callable must be constant");
+        };
+        let ConstValue::HostObject(host) = &callable.value else {
+            panic!("hint callable must be a HostObject");
+        };
+        assert_eq!(host.qualname(), "majit_metainterp.jit.hint_promote");
+        assert!(crate::annotator::builtin::is_registered(host.qualname()));
     }
 
     #[test]

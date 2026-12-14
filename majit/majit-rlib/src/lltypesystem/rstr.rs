@@ -248,6 +248,64 @@ pub fn ll_find_char_unicode(s: *const UNICODE, ch: i64, start: i64, end: i64) ->
     ll_find_char_loop(chars, ch, start, end)
 }
 
+/// Shared decimal rendering body for `ll_str.py ll_int2dec` (`rint.py
+/// IntegerRepr.ll_str` / `rtype_str`) over `Signed` and `Unsigned`.
+fn ll_dec_render(negative: bool, mut uval: u64) -> *mut STR {
+    let sign = usize::from(negative);
+    let is_zero = uval == 0;
+    let mut len = 0usize;
+    let mut i = uval;
+    while i != 0 {
+        len += 1;
+        i /= 10;
+    }
+    let total_len = sign + len + usize::from(is_zero);
+    let Ok(gcref) = mallocstr(total_len) else {
+        majit_gc::raise_memory_error();
+        return std::ptr::null_mut();
+    };
+    let out = gcref.0 as *mut u8;
+    unsafe {
+        let dst = out.add(STR_CHARS_OFFSET);
+        if negative {
+            *dst = b'-';
+        } else if is_zero {
+            *dst = b'0';
+        }
+        let mut j = 0usize;
+        while j < len {
+            *dst.add(total_len - j - 1) = b'0' + (uval % 10) as u8;
+            uval /= 10;
+            j += 1;
+        }
+    }
+    out.cast::<STR>()
+}
+
+/// `ll_str.py ll_int2dec` for `LowLevelType::Signed`.
+/// Not `@jit.elidable`: each call allocates a fresh `STR`, and Python-level
+/// `str(i) is str(i)` observes storage identity for multi-codepoint renders.
+/// Published on `HELPER_FNADDRS` via `dont_look_inside` for residual
+/// `ll_int2dec__Signed` calls.
+#[majit_macros::dont_look_inside]
+pub fn ll_int2dec(val: i64) -> *mut STR {
+    let negative = val < 0;
+    let uval = if negative {
+        (val as u64).wrapping_neg()
+    } else {
+        val as u64
+    };
+    ll_dec_render(negative, uval)
+}
+
+/// `ll_str.py ll_int2dec` for `LowLevelType::Unsigned`.
+/// Published on `HELPER_FNADDRS` via `dont_look_inside` for residual
+/// `ll_uint2dec__Unsigned` calls.
+#[majit_macros::dont_look_inside]
+pub fn ll_uint2dec(val: u64) -> *mut STR {
+    ll_dec_render(false, val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +413,48 @@ mod tests {
             str_addr, unicode_addr,
             "STR and UNICODE ll_find_char natives must be distinct"
         );
+    }
+
+    #[test]
+    fn ll_int2dec_and_ll_uint2dec_render_and_publish_on_helper_fnaddrs() {
+        for (val, expected) in [
+            (0i64, b"0".as_slice()),
+            (42, b"42"),
+            (-12345, b"-12345"),
+            (i64::MIN, b"-9223372036854775808"),
+            (i64::MAX, b"9223372036854775807"),
+        ] {
+            let p = ll_int2dec(val);
+            assert!(!p.is_null());
+            let bytes = unsafe { str_as_bytes(p) };
+            assert_eq!(bytes, expected);
+            unsafe { free_immortal_str(majit_ir::GcRef(p as usize), bytes.len()) };
+        }
+        for (val, expected) in [
+            (0u64, b"0".as_slice()),
+            (42, b"42"),
+            (u64::MAX, b"18446744073709551615"),
+        ] {
+            let p = ll_uint2dec(val);
+            assert!(!p.is_null());
+            let bytes = unsafe { str_as_bytes(p) };
+            assert_eq!(bytes, expected);
+            unsafe { free_immortal_str(majit_ir::GcRef(p as usize), bytes.len()) };
+        }
+        let mut found_signed = false;
+        let mut found_unsigned = false;
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|row| {
+            if row.path.ends_with("lltypesystem::rstr::ll_int2dec") {
+                found_signed = true;
+                assert_ne!(row.get(), 0);
+                assert_eq!(row.arity, 1);
+            } else if row.path.ends_with("lltypesystem::rstr::ll_uint2dec") {
+                found_unsigned = true;
+                assert_ne!(row.get(), 0);
+                assert_eq!(row.arity, 1);
+            }
+        });
+        assert!(found_signed, "HELPER_FNADDRS must publish ll_int2dec");
+        assert!(found_unsigned, "HELPER_FNADDRS must publish ll_uint2dec");
     }
 }

@@ -132,11 +132,13 @@ impl StrFamily {
 /// `crate::flowspace::model::Variable` type and carry their `concretetype`
 /// cell through unchanged, so no value-bridge round-trip is needed.
 pub fn lower_graph(graph: &FlowGraph) -> crate::model::FunctionGraph {
-    lower_graph_with_callees(graph, &|_| None, None)
+    lower_graph_with_callees(graph, &|_| None, &|_| None, true, None)
 }
 
 /// Lower `graph`, resolving each `direct_call` / `jit_conditional_call`
-/// callee by graph identity when `callee_path` returns a [`CallPath`].
+/// callee by graph identity when `callee_path` returns a [`CallPath`],
+/// and each `indirect_call` trailing `ConstValue::Graphs` candidate id
+/// through `graph_path` (`call.py CallControl.graphs_from`).
 ///
 /// `call.py graphs_from` looks up `funcobj.graph` in
 /// `CallControl.jitcodes = {graph: jitcode}`; a miss falls back to
@@ -149,6 +151,8 @@ pub fn lower_graph(graph: &FlowGraph) -> crate::model::FunctionGraph {
 pub fn lower_graph_with_callees(
     graph: &FlowGraph,
     callee_path: &dyn Fn(&GraphRef) -> Option<CallPath>,
+    graph_path: &dyn Fn(usize) -> Option<CallPath>,
+    translate_support_code: bool,
     carrier_class: Option<&HostObject>,
 ) -> crate::model::FunctionGraph {
     let mut out = crate::model::FunctionGraph::new(graph.name.clone());
@@ -224,9 +228,22 @@ pub fn lower_graph_with_callees(
                     &mut chars_alias,
                     &family,
                     callee_path,
+                    graph_path,
+                    &mut void_renamings,
+                    translate_support_code,
                 );
             } else {
-                transduce_op(&mut out, id, op, &mut chars_alias, &family, callee_path);
+                transduce_op(
+                    &mut out,
+                    id,
+                    op,
+                    &mut chars_alias,
+                    &family,
+                    callee_path,
+                    graph_path,
+                    &mut void_renamings,
+                    translate_support_code,
+                );
             }
         }
 
@@ -378,6 +395,10 @@ pub(crate) fn startblock_oopspec_argnames(graph: &FlowGraph) -> Vec<String> {
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The opname transducer threads block-local alias/renaming maps and callee resolvers matching jtransform.py Transformer state"
+)]
 fn transduce_op(
     out: &mut crate::model::FunctionGraph,
     block: BlockId,
@@ -385,16 +406,17 @@ fn transduce_op(
     chars_alias: &mut HashMap<FVar, FVar>,
     family: &StrFamily,
     callee_path: &dyn Fn(&GraphRef) -> Option<CallPath>,
+    graph_path: &dyn Fn(usize) -> Option<CallPath>,
+    void_renamings: &mut HashMap<FVar, Hlvalue>,
+    translate_support_code: bool,
 ) {
     match op.opname.as_str() {
-        // `getsubstruct(s, "chars")` — interior pointer with no runtime
-        // object; record the alias and emit nothing.  The string operand is
-        // always a Variable in the helper graphs.
-        "getsubstruct" => {
-            let string_var = expect_var(&op.args[0]);
-            let chars_var = expect_var(&op.result);
-            chars_alias.insert(chars_var, string_var);
-        }
+        // `getsubstruct(s, "chars")` on STR/UNICODE — interior pointer with no
+        // standalone runtime object; record the alias for string-op fusion.
+        // Any other `getsubstruct` follows `jtransform.py`
+        // `Transformer.rewrite_op_getsubstruct`: only `gckind == 'raw'` is
+        // supported, lowered to `int_add(ptr, offsetof(STRUCT, field))`.
+        "getsubstruct" => emit_getsubstruct(out, block, op, chars_alias),
         // `len(s.chars)` → `strlen(s)` / `unicodelen(s)`.  A standalone
         // `GcArray` is `arraylen_gc` (`rewrite_op_getarraysize`).
         "getarraysize" => {
@@ -415,10 +437,11 @@ fn transduce_op(
             } else {
                 let string_var = resolve_string(chars_alias, &op.args[0]);
                 let result = expect_var(&op.result);
+                let op_family = chars_family(&op.args[0], family);
                 out.push_op_with_result_var(
                     block,
                     OpKind::LoweredBlackholeOp {
-                        opname: family.len.to_string(),
+                        opname: op_family.len.to_string(),
                         args: vec![string_var.into()],
                     },
                     result,
@@ -597,6 +620,22 @@ fn transduce_op(
                     op: canonical.to_string(),
                     operand,
                     result_ty,
+                },
+                result,
+            );
+        }
+        // `jtransform.py rewrite_op_int_abs = _do_builtin_call`.
+        // `Transformer::rewrite_operation` matches `UnaryOp { op: "abs", .. }`
+        // on int-kind operands and calls `emit_int_abs` → `_ll_1_int_abs`.
+        "int_abs" => {
+            let operand = materialize(out, block, &op.args[0]);
+            let result = expect_var(&op.result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::UnaryOp {
+                    op: "abs".to_string(),
+                    operand,
+                    result_ty: value_type_of(&result),
                 },
                 result,
             );
@@ -901,21 +940,25 @@ fn transduce_op(
             );
         }
         // `ptr_ne(p, NULL)` / `ptr_eq(p, NULL)` — a pointer null test.
-        // RPython `PtrRepr.rtype_bool` lowers it to the unary
-        // `ptr_nonzero` / `ptr_iszero` (`assembler.rs` `"r" => "ptr_nonzero"`);
-        // when one operand is the null pointer constant, emit that unary form
-        // over the non-null operand.  This is the orthodox shape and avoids
-        // materialising a null `Ref` constant (`materialize` handles only
-        // int/bool constants).  A compare between two live pointers keeps the
-        // binary `eq` / `ne`, which the assembler maps to `ptr_eq` / `ptr_ne`
-        // on the `rr` operand shape.
+        // RPython `jtransform.py` `_rewrite_cmp_ptrs` lowers a GC pointer null
+        // test to `ptr_nonzero` / `ptr_iszero` (`assembler.rs` `"r" => "ptr_nonzero"`)
+        // and a raw pointer null test to `int_is_true` / `int_is_zero`.  A
+        // compare between two live pointers keeps `"ptr_eq"` / `"ptr_ne"` so
+        // `jtransform.rs` `rewrite_op_ptr_eq_or_ne` handles GC/raw/instance
+        // identity without misclassifying `Ptr(STR)` as `jit_ll_streq`.
         "ptr_ne" | "ptr_eq" => {
             let is_ne = op.opname == "ptr_ne";
             let result = expect_var(&op.result);
             let result_ty = value_type_of(&result);
             if let Some(null_i) = op.args.iter().position(is_null_const) {
                 let operand = materialize(out, block, &op.args[1 - null_i]);
-                let unop = if is_ne { "ptr_nonzero" } else { "ptr_iszero" };
+                let unop = if lltype_is_gc_ptr(&operand) {
+                    if is_ne { "ptr_nonzero" } else { "ptr_iszero" }
+                } else if is_ne {
+                    "int_is_true"
+                } else {
+                    "int_is_zero"
+                };
                 out.push_op_with_result_var(
                     block,
                     OpKind::UnaryOp {
@@ -928,11 +971,16 @@ fn transduce_op(
             } else {
                 let lhs = materialize(out, block, &op.args[0]);
                 let rhs = materialize(out, block, &op.args[1]);
-                let bare = if is_ne { "ne" } else { "eq" };
+                // Keep `"ptr_eq"` / `"ptr_ne"` intact rather than stripping to
+                // bare `"eq"` / `"ne"`: `jtransform.rs` handles `"ptr_eq"` /
+                // `"ptr_ne"` via `rewrite_op_ptr_eq_or_ne` (pointer identity),
+                // whereas bare `"eq"` / `"ne"` on two `Ptr(STR)` operands is
+                // rewritten to value equality (`jit_ll_streq`), breaking
+                // `W_UnicodeObject::is_w` (`std::ptr::eq(s1, s2)`).
                 out.push_op_with_result_var(
                     block,
                     OpKind::BinOp {
-                        op: bare.to_string(),
+                        op: op.opname.clone(),
                         lhs,
                         rhs,
                         result_ty,
@@ -1038,14 +1086,15 @@ fn transduce_op(
                 out.push_op_with_result_var(block, OpKind::New { owner, owner_id }, result);
             }
         }
-        // `jtransform.py rewrite_op_gc_identityhash = _do_builtin_call`.
+        // `jtransform.py rewrite_op_gc_identityhash = _do_builtin_call` /
+        // `rewrite_op_gc_id = _do_builtin_call`.
         // `Transformer._do_builtin_call` matches this `LoweredBlackholeOp`
-        // and emits `direct_call(_ll_1_gc_identityhash, x)` (`support.py`).
-        "gc_identityhash" => {
+        // and emits `direct_call(_ll_1_gc_identityhash / _ll_1_gc_id, x)` (`support.py`).
+        name @ ("gc_identityhash" | "gc_id") => {
             assert_eq!(
                 op.args.len(),
                 1,
-                "jtransform_opname::lower_graph: gc_identityhash takes one argument"
+                "jtransform_opname::lower_graph: {name} takes one argument"
             );
             let args =
                 crate::model::call_args(op.args.iter().map(|arg| materialize(out, block, arg)));
@@ -1053,7 +1102,7 @@ fn transduce_op(
             out.push_op_with_result_var(
                 block,
                 OpKind::LoweredBlackholeOp {
-                    opname: "gc_identityhash".to_string(),
+                    opname: name.to_string(),
                     args,
                 },
                 result,
@@ -1214,12 +1263,25 @@ fn transduce_op(
         // is bound as a result var.
         "direct_call" => {
             let func = callee_func_from_funcptr(&op.args[0]);
-            // `call.py graphs_from` resolves `funcobj.graph` by identity
-            // (`CallControl.jitcodes = {graph: jitcode}`), never by
-            // `_func._name`.
-            let target = match func.graph_ref().and_then(|g| callee_path(&g)) {
-                Some(path) => CallTarget::from_call_path(&path),
-                None => CallTarget::from_call_path(&callpath_from_func_name(&func._name)),
+            // `@specialize.call_location()` / `default_specialize` stamps a
+            // `__call_location_...` label onto `majit_rlib::jit::isconstant` /
+            // `isvirtual` / `we_are_jitted`. Upstream `call.py guess_call_kind`
+            // reads `targetgraph.func.oopspec` off the shared Python function
+            // object regardless of specialization; recover the canonical
+            // unspecialized `majit_rlib::jit::*` path here before falling back
+            // to `callee_path` / `_func._name`.
+            let target = if let Some(jit_path) =
+                crate::codewriter::strfind::host_env_jit_builtin_path(&func)
+            {
+                CallTarget::from_call_path(&jit_path)
+            } else {
+                // `call.py graphs_from` resolves `funcobj.graph` by identity
+                // (`CallControl.jitcodes = {graph: jitcode}`), never by
+                // `_func._name`.
+                match func.graph_ref().and_then(|g| callee_path(&g)) {
+                    Some(path) => CallTarget::from_call_path(&path),
+                    None => CallTarget::from_call_path(&callpath_from_func_name(&func._name)),
+                }
             };
             // `ll_get_raw_address_of_string` is a FunctionPath Call. This
             // transducer has no CallControl; `rewrite_op_direct_call`
@@ -1363,12 +1425,23 @@ fn transduce_op(
         }
         // `rewrite_op_cast_ptr_to_int` keeps a GC pointer as the llop
         // and returns None (identity) otherwise. `cast_int_to_ptr` has
-        // no rewrite (`bhimpl_cast_int_to_ptr` / `_add_default_ops`).
+        // no rewrite (`bhimpl_cast_int_to_ptr` / `_add_default_ops`),
+        // except `lltype.py cast_int_to_ptr` defines `oddint == 0` as
+        // `nullptr(PTRTYPE.TO)` — `bhimpl_cast_int_to_ptr` asserts odd,
+        // so a constant 0 cast to a GC pointer must residualize as
+        // `ConstRefNull`, matching Spine A `jtransform.rs`.
         // `rewrite_op_cast_ptr_to_adr` raises on GC and is identity on
         // raw; emit the UnaryOp the shared Transformer already accepts.
         name @ ("cast_ptr_to_int" | "cast_int_to_ptr" | "cast_ptr_to_adr") => {
-            let operand = materialize(out, block, &op.args[0]);
             let result = expect_var(&op.result);
+            if name == "cast_int_to_ptr"
+                && lltype_is_gc_ptr(&result)
+                && is_const_zero_int(&op.args[0])
+            {
+                out.push_op_with_result_var(block, OpKind::ConstRefNull, result);
+                return;
+            }
+            let operand = materialize(out, block, &op.args[0]);
             let opname = if name == "cast_ptr_to_int" && !lltype_is_gc_ptr(&operand) {
                 "same_as"
             } else {
@@ -1403,15 +1476,14 @@ fn transduce_op(
         // when `ARRAY.OF` is a container (`op_getarraysubstruct`).
         "getarraysubstruct" => emit_getarraysubstruct(out, block, op),
         // `jtransform.py Transformer.rewrite_op_indirect_call`: emit
-        // the same `OpKind::IndirectCall` the shared Transformer
-        // residualizes / `handle_regular_indirect_call`s. Trailing
-        // Void graphs stay `None` here (`transduce_op` has no
-        // CallControl to map `ConstValue::Graphs` ids to CallPath).
+        // `OpKind::IndirectCall` carrying candidate `CallPath`s resolved from
+        // the trailing Void `ConstValue::Graphs` constant (`call.py graphs_from`).
         "indirect_call" => {
             assert!(
                 !op.args.is_empty(),
                 "jtransform_opname::lower_graph: indirect_call needs a funcptr"
             );
+            let graphs = indirect_call_graphs(op, graph_path);
             let funcptr = materialize(out, block, &op.args[0]);
             let args: Vec<FVar> = non_void_args(&op.args[1..])
                 .map(|a| materialize(out, block, a))
@@ -1423,13 +1495,21 @@ fn transduce_op(
                 OpKind::IndirectCall {
                     funcptr,
                     args,
-                    graphs: None,
+                    graphs,
                     family_key: None,
                     result_ty,
                 },
                 result,
             );
         }
+        // `jtransform.py Transformer.rewrite_op_hint`.
+        "hint" => emit_hint(out, block, op, void_renamings),
+        // `jtransform.py Transformer.rewrite_op_raw_malloc_usage`.
+        "raw_malloc_usage" => {
+            emit_raw_malloc_usage(out, block, op, void_renamings, translate_support_code);
+        }
+        // `jtransform.py Transformer.rewrite_op_gc_load_indexed`.
+        "gc_load_indexed" => emit_gc_load_indexed(out, block, op),
         // `jtransform.py Transformer.rewrite_op_jit_force_virtualizable`:
         // emit the leftover Call the shared Transformer already
         // dispatches (`is_jit_force_virtualizable_target`). Filing
@@ -1881,10 +1961,11 @@ fn emit_getarrayitem(
         let string_var = resolve_string(chars_alias, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let result = expect_var(&op.result);
+        let op_family = chars_family(&op.args[0], family);
         out.push_op_with_result_var(
             block,
             OpKind::LoweredBlackholeOp {
-                opname: family.getitem.to_string(),
+                opname: op_family.getitem.to_string(),
                 args: vec![string_var.into(), index.into()],
             },
             result,
@@ -1953,10 +2034,11 @@ fn emit_setarrayitem(
         let string_var = resolve_string(chars_alias, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let value = materialize(out, block, &op.args[2]);
+        let op_family = chars_family(&op.args[0], family);
         out.push_op_var(
             block,
             OpKind::LoweredBlackholeOp {
-                opname: family.setitem.to_string(),
+                opname: op_family.setitem.to_string(),
                 args: vec![string_var.into(), index.into(), value.into()],
             },
             false,
@@ -2254,7 +2336,7 @@ pub(crate) fn callee_name_from_funcptr_value(value: &ConstValue) -> String {
 
 /// Decode a `getfield` / `setfield` field-name operand — the Void
 /// `ByteStr` constant `void_field_const` builds.
-fn field_name_of(hlv: &Hlvalue) -> String {
+pub(crate) fn field_name_of(hlv: &Hlvalue) -> String {
     match hlv {
         Hlvalue::Constant(c) => match &c.value {
             ConstValue::ByteStr(bytes) => String::from_utf8_lossy(bytes).into_owned(),
@@ -2358,7 +2440,7 @@ fn owner_typeptr_hint_of_hlvalue(base: &Hlvalue) -> bool {
 }
 
 /// `jtransform.py Transformer.is_typeptr_getset`
-fn is_typeptr_getset(op: &crate::flowspace::model::SpaceOperation) -> bool {
+pub(crate) fn is_typeptr_getset(op: &crate::flowspace::model::SpaceOperation) -> bool {
     field_name_of(&op.args[1]) == "typeptr" && owner_typeptr_hint_of_hlvalue(&op.args[0])
 }
 
@@ -2408,7 +2490,7 @@ fn field_name_for_struct(owner: &Struct, ll_name: &str) -> String {
     ll_name.to_string()
 }
 
-fn field_descriptor_of_hlvalue(
+pub(crate) fn field_descriptor_of_hlvalue(
     inst: &Hlvalue,
     ll_field_name: &str,
     opname: &str,
@@ -2938,6 +3020,415 @@ fn emit_direct_ptradd(
             lhs: ptr,
             rhs: shift,
             result_ty: ValueType::Int,
+        },
+        result,
+    );
+}
+
+/// `jtransform.py Transformer.rewrite_op_getsubstruct`.
+///
+/// STR/UNICODE `chars` substructs stay fused via `chars_alias` (S1 string
+/// helpers); every other `getsubstruct` requires `STRUCT._gckind == 'raw'`
+/// and lowers to `int_add(ptr, Constant(offsetof(STRUCT, field), Signed))`.
+fn emit_getsubstruct(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+    chars_alias: &mut HashMap<FVar, FVar>,
+) {
+    let field = field_name_of(&op.args[1]);
+    let base = expect_var(&op.args[0]);
+    if (var_is_lltype(&base, &STRPTR) || var_is_lltype(&base, &UNICODEPTR)) && field == "chars" {
+        chars_alias.insert(expect_var(&op.result), base);
+        return;
+    }
+    let st = owner_struct_of(&base).unwrap_or_else(|| {
+        panic!("jtransform_opname::lower_graph: getsubstruct base has no STRUCT: {base:?}")
+    });
+    assert!(
+        st._gckind == GcKind::Raw,
+        "{op:?}: only supported for gckind=raw"
+    );
+    let ofs = crate::translator::rtyper::lltypesystem::llmemory::offsetof(
+        &LowLevelType::Struct(Box::new(st)),
+        &field,
+    )
+    .unwrap_or_else(|err| panic!("jtransform_opname::lower_graph: offsetof: {err}"));
+    let c = Constant::with_concretetype(ConstValue::AddressOffset(ofs), LowLevelType::Signed);
+    let rhs = materialize(out, block, &Hlvalue::Constant(c));
+    let result = expect_var(&op.result);
+    out.push_op_with_result_var(
+        block,
+        OpKind::BinOp {
+            op: "int_add".to_string(),
+            lhs: base,
+            rhs,
+            result_ty: value_type_of(&result),
+        },
+        result,
+    );
+}
+
+/// `call.py CallControl.graphs_from` for `indirect_call`.
+///
+/// Resolves the trailing Void `ConstValue::Graphs(ids)` constant into
+/// candidate `CallPath`s via `graph_path`; non-candidate graphs are skipped
+/// (matching `call.py` `CallControl.graphs_from`: `if is_candidate(graph): result.append(graph)`).
+/// `ConstValue::None` returns `None` (unknown-family residual).
+fn indirect_call_graphs(
+    op: &crate::flowspace::model::SpaceOperation,
+    graph_path: &dyn Fn(usize) -> Option<CallPath>,
+) -> Option<Vec<CallPath>> {
+    let last = op
+        .args
+        .last()
+        .expect("jtransform_opname::lower_graph: indirect_call needs a graphs constant");
+    let Hlvalue::Constant(c) = last else {
+        return None;
+    };
+    if !matches!(c.concretetype, Some(LowLevelType::Void)) {
+        return None;
+    }
+    match &c.value {
+        ConstValue::None => None,
+        ConstValue::Graphs(ids) => {
+            let paths: Vec<CallPath> = ids.iter().filter_map(|id| graph_path(*id)).collect();
+            Some(paths)
+        }
+        other => panic!(
+            "jtransform_opname::lower_graph: indirect_call trailing Void constant is {other:?}"
+        ),
+    }
+}
+
+struct HintFlags {
+    promote: bool,
+    promote_string: bool,
+    promote_unicode: bool,
+    force_virtualizable: bool,
+    fresh_virtualizable: bool,
+    force_no_const: bool,
+    /// Absent key is `None`; `Some(false)` is `rtype_hint_no_access_directly`.
+    access_directly: Option<bool>,
+}
+
+fn hint_flag(map: &indexmap::IndexMap<ConstValue, ConstValue>, key: &str) -> bool {
+    match map.get(&ConstValue::byte_str(key)) {
+        None => false,
+        Some(ConstValue::Bool(b)) => *b,
+        Some(other) => {
+            panic!("jtransform_opname::lower_graph: hint flag {key} is not Bool: {other:?}")
+        }
+    }
+}
+
+fn hint_flags(c: &Constant) -> HintFlags {
+    let ConstValue::Dict(map) = &c.value else {
+        panic!(
+            "jtransform_opname::lower_graph: hint flags are not a Void dict: {:?}",
+            c.value
+        );
+    };
+    let access_directly = match map.get(&ConstValue::byte_str("access_directly")) {
+        None => None,
+        Some(ConstValue::Bool(b)) => Some(*b),
+        Some(other) => panic!(
+            "jtransform_opname::lower_graph: hint flag access_directly is not Bool: {other:?}"
+        ),
+    };
+    HintFlags {
+        promote: hint_flag(map, "promote"),
+        promote_string: hint_flag(map, "promote_string"),
+        promote_unicode: hint_flag(map, "promote_unicode"),
+        force_virtualizable: hint_flag(map, "force_virtualizable"),
+        fresh_virtualizable: hint_flag(map, "fresh_virtualizable"),
+        force_no_const: hint_flag(map, "force_no_const"),
+        access_directly,
+    }
+}
+
+fn hlvalue_is_lltype(hlv: &Hlvalue, ty: &LowLevelType) -> bool {
+    match hlv {
+        Hlvalue::Variable(v) => var_is_lltype(v, ty),
+        Hlvalue::Constant(c) => c.concretetype.as_ref() == Some(ty),
+    }
+}
+
+/// Realise `jtransform.py` `Transformer.optimize_block` `None` return
+/// (`do_rename(op.result, op.args[0])`). Void results populate
+/// `void_renamings`; non-Void results emit `same_as` (collapsed by the
+/// shared `Transformer` to `RewriteResult::Identity`).
+fn emit_rewrite_none(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+    void_renamings: &mut HashMap<FVar, Hlvalue>,
+) {
+    let Some(result) = hlvalue_as_var(&op.result) else {
+        return;
+    };
+    if hlvalue_is_void(&op.result) {
+        void_renamings.insert(result, void_none_hlvalue());
+        return;
+    }
+    let operand = materialize(out, block, &op.args[0]);
+    out.push_op_with_result_var(
+        block,
+        OpKind::UnaryOp {
+            op: "same_as".to_string(),
+            operand,
+            result_ty: value_type_of(&result),
+        },
+        result,
+    );
+}
+
+fn push_hint_op(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    value: FVar,
+    kind: crate::hints::HintKind,
+    result: Option<FVar>,
+) {
+    match result {
+        Some(res) => out.push_op_with_result_var(block, OpKind::Hint { value, kind }, res),
+        None => {
+            out.push_op_var(block, OpKind::Hint { value, kind }, false);
+        }
+    }
+}
+
+/// `jtransform.py Transformer.rewrite_op_hint`.
+fn emit_hint(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+    void_renamings: &mut HashMap<FVar, Hlvalue>,
+) {
+    assert!(
+        op.args.len() >= 2,
+        "jtransform_opname::lower_graph: hint needs value and flags"
+    );
+    let Hlvalue::Constant(c_hints) = &op.args[1] else {
+        panic!("jtransform_opname::lower_graph: hint flags operand is not a Constant");
+    };
+    let mut flags = hint_flags(c_hints);
+    // `jtransform.py` `Transformer.rewrite_op_hint`: if both `promote` and `promote_string` are set,
+    // drop `promote` for `Ptr(rstr.STR)` and drop `promote_string` otherwise.
+    if flags.promote && flags.promote_string {
+        if hlvalue_is_lltype(&op.args[0], &STRPTR) {
+            flags.promote = false;
+        } else {
+            flags.promote_string = false;
+        }
+    }
+    if hlvalue_is_void(&op.args[0]) {
+        emit_rewrite_none(out, block, op, void_renamings);
+        return;
+    }
+    let value = materialize(out, block, &op.args[0]);
+    let result = hlvalue_as_var(&op.result);
+    if flags.promote {
+        assert!(
+            !hlvalue_is_lltype(&op.args[0], &STRPTR),
+            "rewrite_op_hint: promote on Ptr(rstr.STR)"
+        );
+        push_hint_op(out, block, value, crate::hints::HintKind::Promote, result);
+        return;
+    }
+    if flags.promote_string {
+        assert!(
+            hlvalue_is_lltype(&op.args[0], &STRPTR),
+            "rewrite_op_hint: promote_string concretetype == Ptr(rstr.STR)"
+        );
+        push_hint_op(
+            out,
+            block,
+            value,
+            crate::hints::HintKind::PromoteString,
+            result,
+        );
+        return;
+    }
+    if flags.promote_unicode {
+        assert!(
+            hlvalue_is_lltype(&op.args[0], &UNICODEPTR),
+            "rewrite_op_hint: promote_unicode concretetype == Ptr(rstr.UNICODE)"
+        );
+        push_hint_op(
+            out,
+            block,
+            value,
+            crate::hints::HintKind::PromoteUnicode,
+            result,
+        );
+        return;
+    }
+    if flags.force_virtualizable {
+        push_hint_op(
+            out,
+            block,
+            value,
+            crate::hints::HintKind::ForceVirtualizable,
+            result,
+        );
+        return;
+    }
+    if flags.force_no_const {
+        assert_eq!(
+            hlvalue_getkind(&op.args[0]),
+            crate::model::ConcreteType::Signed,
+            "rewrite_op_hint: force_no_const getkind == 'int'"
+        );
+        let result = result.expect("force_no_const result");
+        out.push_op_with_result_var(
+            block,
+            OpKind::UnaryOp {
+                op: "int_same_as".to_string(),
+                operand: value,
+                result_ty: value_type_of(&result),
+            },
+            result,
+        );
+        return;
+    }
+    if flags.fresh_virtualizable || flags.access_directly == Some(true) {
+        let kind = if flags.fresh_virtualizable {
+            crate::hints::HintKind::FreshVirtualizable
+        } else {
+            crate::hints::HintKind::AccessDirectly
+        };
+        push_hint_op(out, block, value, kind, result);
+        return;
+    }
+    if flags.access_directly == Some(false) {
+        push_hint_op(
+            out,
+            block,
+            value,
+            crate::hints::HintKind::NoAccessDirectly,
+            result,
+        );
+        return;
+    }
+    emit_rewrite_none(out, block, op, void_renamings);
+}
+
+/// `jtransform.py Transformer.rewrite_op_raw_malloc_usage`.
+fn emit_raw_malloc_usage(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+    void_renamings: &mut HashMap<FVar, Hlvalue>,
+    translate_support_code: bool,
+) {
+    assert!(
+        !op.args.is_empty(),
+        "jtransform_opname::lower_graph: raw_malloc_usage needs size operand"
+    );
+    let arg = &op.args[0];
+    if translate_support_code || matches!(arg, Hlvalue::Variable(_)) {
+        emit_rewrite_none(out, block, op, void_renamings);
+        return;
+    }
+    let Hlvalue::Constant(c) = arg else {
+        unreachable!("Variable handled above");
+    };
+    let result = expect_var(&op.result);
+    result.set_concretetype(Some(LowLevelType::Signed));
+    match &c.value {
+        ConstValue::Int(n) => {
+            out.push_op_with_result_var(block, OpKind::ConstInt(*n), result);
+        }
+        ConstValue::AddressOffset(offset) => {
+            let sym = Constant::with_concretetype(
+                ConstValue::AddressOffset(offset.clone()),
+                LowLevelType::Signed,
+            );
+            let copy_op =
+                crate::codewriter::jtransform::materialize_const_result_copy(result, &sym);
+            out.block_mut(block).operations.push(copy_op);
+        }
+        other => match crate::codewriter::assembler::signed_int_from_number_const(
+            other,
+            c.concretetype.as_ref(),
+        ) {
+            Some((n, _)) => out.push_op_with_result_var(block, OpKind::ConstInt(n), result),
+            None => {
+                panic!("jtransform_opname::lower_graph: raw_malloc_usage constant is {other:?}")
+            }
+        },
+    }
+}
+
+fn const_i64(hlv: &Hlvalue) -> Option<i64> {
+    let Hlvalue::Constant(c) = hlv else {
+        return None;
+    };
+    match &c.value {
+        ConstValue::Int(n) => Some(*n),
+        _ => crate::codewriter::assembler::signed_int_from_number_const(
+            &c.value,
+            c.concretetype.as_ref(),
+        )
+        .map(|(n, _)| n),
+    }
+}
+
+fn is_const_zero_int(hlv: &Hlvalue) -> bool {
+    if const_i64(hlv) == Some(0) {
+        return true;
+    }
+    matches!(
+        hlv,
+        Hlvalue::Constant(c) if matches!(c.value, ConstValue::UInt(0))
+    )
+}
+
+fn chars_family(arr: &Hlvalue, fallback: &StrFamily) -> StrFamily {
+    if let Hlvalue::Variable(v) = arr
+        && let Some(LowLevelType::Ptr(ptr)) = v.concretetype()
+        && let PtrTarget::Array(arr_ty) = &ptr.TO
+    {
+        match arr_ty.OF {
+            LowLevelType::Char => return StrFamily::STR,
+            LowLevelType::UniChar => return StrFamily::UNICODE,
+            _ => {}
+        }
+    }
+    *fallback
+}
+
+/// `jtransform.py Transformer.rewrite_op_gc_load_indexed`.
+fn emit_gc_load_indexed(
+    out: &mut crate::model::FunctionGraph,
+    block: BlockId,
+    op: &crate::flowspace::model::SpaceOperation,
+) {
+    assert!(
+        op.args.len() >= 4,
+        "jtransform_opname::lower_graph: gc_load_indexed needs 4 args"
+    );
+    let (Some(scale), Some(base_ofs)) = (const_i64(&op.args[2]), const_i64(&op.args[3])) else {
+        panic!("NotImplementedError: gc_load_indexed: 'scale' and 'base_ofs' should be constants");
+    };
+    let base = materialize(out, block, &op.args[0]);
+    let index = materialize(out, block, &op.args[1]);
+    let result = expect_var(&op.result);
+    let ty = result
+        .concretetype()
+        .expect("gc_load_indexed result has concretetype");
+    let (item_ty, itemsize, is_item_signed) = raw_item_descr(&ty, "gc_load_indexed");
+    out.push_op_with_result_var(
+        block,
+        OpKind::GcLoadIndexed {
+            base,
+            index,
+            scale,
+            base_ofs,
+            item_ty,
+            itemsize,
+            is_item_signed,
         },
         result,
     );
@@ -4548,7 +5039,7 @@ mod tests {
         exc.extravars(None, None);
         start.closeblock(vec![normal, exc.into_ref()]);
 
-        let model = lower_graph_with_callees(&graph, &|_| None, Some(&carrier));
+        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, true, Some(&carrier));
         let start = model.block(model.startblock);
         let exc_exit = start
             .exits
@@ -4589,7 +5080,8 @@ mod tests {
         );
         exc_other.extravars(None, None);
         start_other.closeblock(vec![normal_other, exc_other.into_ref()]);
-        let model_other = lower_graph_with_callees(&graph_other, &|_| None, Some(&carrier));
+        let model_other =
+            lower_graph_with_callees(&graph_other, &|_| None, &|_| None, true, Some(&carrier));
         let other_exit = model_other
             .block(model_other.startblock)
             .exits
@@ -5259,6 +5751,8 @@ mod tests {
         let model = lower_graph_with_callees(
             &flow,
             &|g| (crate::flowspace::model::GraphKey::of(g) == key).then(|| resolved.clone()),
+            &|_| None,
+            true,
             None,
         );
         assert_eq!(
@@ -5281,6 +5775,8 @@ mod tests {
         let model = lower_graph_with_callees(
             &flow,
             &|g| (crate::flowspace::model::GraphKey::of(g) == key).then(|| resolved.clone()),
+            &|_| None,
+            true,
             None,
         );
         assert_eq!(
@@ -5295,7 +5791,7 @@ mod tests {
     fn lower_graph_direct_call_without_subject_graph_uses_func_name() {
         let (funcptr, _callee_graph) = funcptr_named_with_graph("a::<Impl>::m");
         let flow = flow_graph_direct_calling(funcptr);
-        let model = lower_graph_with_callees(&flow, &|_| None, None);
+        let model = lower_graph_with_callees(&flow, &|_| None, &|_| None, true, None);
         assert_eq!(
             lowered_direct_call_target(&model),
             crate::model::CallTarget::function_path(["a", "<Impl>", "m"])
@@ -8545,8 +9041,8 @@ mod tests {
         let ops = &model.block(model.startblock).operations;
         let bin = ops
             .iter()
-            .find(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
-            .unwrap_or_else(|| panic!("ptr_eq lowers to binary eq: {ops:?}"));
+            .find(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ptr_eq"))
+            .unwrap_or_else(|| panic!("ptr_eq lowers to binary ptr_eq: {ops:?}"));
         let OpKind::BinOp {
             lhs: got_lhs,
             rhs: got_rhs,
@@ -8778,6 +9274,390 @@ mod tests {
                         )
             )),
             "leftover GcStruct Constant becomes ref_copy of that Constant: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_hint_promote_and_fresh_virtualizable_preserve_result_var() {
+        let x = variable_with_lltype("x", LowLevelType::Signed);
+        let res = variable_with_lltype("res", LowLevelType::Signed);
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        let graph = FlowGraph::with_return_var(
+            "hint_promote",
+            start.clone(),
+            Hlvalue::Variable(res.clone()),
+        );
+        let mut dict = indexmap::IndexMap::new();
+        dict.insert(ConstValue::byte_str("promote"), ConstValue::Bool(true));
+        let hints = constant_with_lltype(
+            ConstValue::Dict(std::sync::Arc::new(dict)),
+            LowLevelType::Void,
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "hint",
+            vec![Hlvalue::Variable(x.clone()), hints],
+            Hlvalue::Variable(res.clone()),
+        ));
+        close_return(&start, &graph, res.clone());
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].result.as_ref(), Some(&res));
+        assert!(matches!(
+            &ops[0].kind,
+            OpKind::Hint {
+                kind: crate::hints::HintKind::Promote,
+                value,
+            } if *value == x
+        ));
+    }
+
+    #[test]
+    fn lower_graph_getsubstruct_raw_emits_int_add_offsetof() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget, Struct};
+
+        let raw_struct = Struct::new(
+            "raw_pair",
+            vec![
+                ("a".into(), LowLevelType::Signed),
+                ("b".into(), LowLevelType::Signed),
+            ],
+        );
+        let ptr_ty = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(raw_struct),
+        }));
+        let base = variable_with_lltype("p", ptr_ty.clone());
+        let out = variable_with_lltype("sub", ptr_ty);
+        let start = Block::shared(vec![Hlvalue::Variable(base.clone())]);
+        let graph = FlowGraph::with_return_var(
+            "raw_getsubstruct",
+            start.clone(),
+            Hlvalue::Variable(out.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "getsubstruct",
+            vec![
+                Hlvalue::Variable(base.clone()),
+                constant_with_lltype(ConstValue::byte_str("b"), LowLevelType::Void),
+            ],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out.clone());
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        let rhs_var = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::BinOp {
+                    op: name, lhs, rhs, ..
+                } if name == "int_add" && lhs == &base => Some(rhs.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("raw getsubstruct must lower to int_add(ptr, offsetof): {ops:?}")
+            });
+        assert!(
+            ops.iter().any(|op| {
+                op.result.as_ref() == Some(&rhs_var)
+                    && matches!(
+                        &op.kind,
+                        OpKind::LoweredBlackholeOp { args, .. }
+                            if args.iter().any(|a| matches!(
+                                a,
+                                LinkArg::Const(c)
+                                    if matches!(
+                                        &c.value,
+                                        ConstValue::AddressOffset(
+                                            crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::FieldOffset(fo)
+                                        ) if fo.fldname == "b"
+                                    )
+                            ))
+                    )
+            }),
+            "raw getsubstruct int_add rhs must carry FieldOffset for field 'b': {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_gc_load_indexed_u8_preserves_one_byte_unsigned_descr() {
+        let base = variable_with_lltype(
+            "base",
+            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+        );
+        let idx = variable_with_lltype("idx", LowLevelType::Signed);
+        let out = variable_with_lltype(
+            "b",
+            (*crate::translator::rtyper::lltypesystem::rffi::UCHAR).clone(),
+        );
+        let start = Block::shared(vec![
+            Hlvalue::Variable(base.clone()),
+            Hlvalue::Variable(idx.clone()),
+        ]);
+        let graph =
+            FlowGraph::with_return_var("gc_load_u8", start.clone(), Hlvalue::Variable(out.clone()));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "gc_load_indexed",
+            vec![
+                Hlvalue::Variable(base.clone()),
+                Hlvalue::Variable(idx.clone()),
+                constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::Int(24), LowLevelType::Signed),
+            ],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out);
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::GcLoadIndexed {
+                    scale: 1,
+                    base_ofs: 24,
+                    itemsize: 1,
+                    is_item_signed: false,
+                    ..
+                }
+            )),
+            "u8 gc_load_indexed must emit itemsize=1 unsigned: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_raw_malloc_usage_untranslated_address_offset() {
+        let sz =
+            crate::translator::rtyper::lltypesystem::llmemory::sizeof(&LowLevelType::Signed, None)
+                .expect("sizeof(Signed)");
+        let out = variable_with_lltype("u", LowLevelType::Signed);
+        let start = Block::shared(Vec::new());
+        let graph = FlowGraph::with_return_var(
+            "raw_malloc_usage_sym",
+            start.clone(),
+            Hlvalue::Variable(out.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "raw_malloc_usage",
+            vec![constant_with_lltype(sz, LowLevelType::Signed)],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out.clone());
+        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, false, None);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| {
+                op.result.as_ref() == Some(&out)
+                    && matches!(
+                        &op.kind,
+                        OpKind::LoweredBlackholeOp { args, .. }
+                            if args.iter().any(|a| matches!(
+                                a,
+                                LinkArg::Const(c) if matches!(c.value, ConstValue::AddressOffset(_))
+                            ))
+                    )
+            }),
+            "untranslated raw_malloc_usage(AddressOffset) must materialize symbolic constant: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_int_abs_and_gc_id_and_raw_malloc_usage() {
+        let x = variable_with_lltype("x", LowLevelType::Signed);
+        let abs_v = variable_with_lltype("a", LowLevelType::Signed);
+        let usage_v = variable_with_lltype("u", LowLevelType::Signed);
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        let graph = FlowGraph::with_return_var(
+            "abs_and_usage",
+            start.clone(),
+            Hlvalue::Variable(usage_v.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "int_abs",
+            vec![Hlvalue::Variable(x.clone())],
+            Hlvalue::Variable(abs_v.clone()),
+        ));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "raw_malloc_usage",
+            vec![Hlvalue::Variable(abs_v.clone())],
+            Hlvalue::Variable(usage_v.clone()),
+        ));
+        close_return(&start, &graph, usage_v.clone());
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, operand, .. } if name == "abs" && operand == &x
+            )),
+            "int_abs must lower to UnaryOp(abs): {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, operand, .. } if name == "same_as" && operand == &abs_v
+            )),
+            "raw_malloc_usage must lower to same_as when translate_support_code=true: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_direct_call_unspecializes_host_env_jit_builtin_call_location() {
+        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, functionptr};
+
+        let x = variable_with_lltype("x", LowLevelType::Signed);
+        let out = variable_with_lltype("b", LowLevelType::Bool);
+        let start = Block::shared(vec![Hlvalue::Variable(x.clone())]);
+        let graph = FlowGraph::with_return_var(
+            "isconstant_call_loc",
+            start.clone(),
+            Hlvalue::Variable(out.clone()),
+        );
+        let ft = FuncType {
+            args: vec![LowLevelType::Signed],
+            result: LowLevelType::Bool,
+        };
+        let fp = functionptr::<&str>(
+            ft,
+            "majit_rlib::jit::isconstant__call_location_g1234_b5678_i0",
+            None,
+            None,
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "direct_call",
+            vec![
+                constant_with_lltype(ConstValue::LLPtr(Box::new(fp)), LowLevelType::Void),
+                Hlvalue::Variable(x.clone()),
+            ],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out.clone());
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == ["majit_rlib", "jit", "isconstant"]
+            )),
+            "specialized majit_rlib::jit::isconstant__call_location_* must unspecialize to canonical oopspec path: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn ptr_eq_over_str_preserves_ptr_eq_not_streq() {
+        let s1 = variable_with_lltype("s1", STRPTR.clone());
+        let s2 = variable_with_lltype("s2", STRPTR.clone());
+        let out = variable_with_lltype("eq", LowLevelType::Bool);
+        let start = Block::shared(vec![
+            Hlvalue::Variable(s1.clone()),
+            Hlvalue::Variable(s2.clone()),
+        ]);
+        let graph = FlowGraph::with_return_var(
+            "str_ptr_identity",
+            start.clone(),
+            Hlvalue::Variable(out.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "ptr_eq",
+            vec![Hlvalue::Variable(s1), Hlvalue::Variable(s2)],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out);
+        let model = lower_graph(&graph);
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config).transform_owned(model);
+        let ops = &transformed
+            .graph
+            .block(transformed.graph.startblock)
+            .operations;
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BinOp { op: name, .. } if name == "ptr_eq"
+            )),
+            "ptr_eq over STR must stay ptr_eq through jtransform: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(&op.kind, OpKind::CallResidual { .. })),
+            "ptr_eq over STR must not be rewritten to jit_ll_streq: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn raw_ptr_null_compare_lowers_to_int_is_true_and_int_is_zero() {
+        use crate::translator::rtyper::lltypesystem::lltype::Ptr;
+
+        let container = LowLevelType::Struct(Box::new(Struct::new(
+            "RawNode",
+            vec![("x".into(), LowLevelType::Signed)],
+        )));
+        let raw_ptr_ty = LowLevelType::Ptr(Box::new(
+            Ptr::from_container_type(container).expect("Ptr(RawStruct)"),
+        ));
+        let null_const = constant_with_lltype(ConstValue::None, raw_ptr_ty.clone());
+        for (opname, expected) in [("ptr_ne", "int_is_true"), ("ptr_eq", "int_is_zero")] {
+            let p = variable_with_lltype("p", raw_ptr_ty.clone());
+            let out = variable_with_lltype("b", LowLevelType::Bool);
+            let start = Block::shared(vec![Hlvalue::Variable(p.clone())]);
+            let graph =
+                FlowGraph::with_return_var(opname, start.clone(), Hlvalue::Variable(out.clone()));
+            start.borrow_mut().operations.push(SpaceOperation::new(
+                opname,
+                vec![Hlvalue::Variable(p), null_const.clone()],
+                Hlvalue::Variable(out.clone()),
+            ));
+            close_return(&start, &graph, out);
+            let model = lower_graph(&graph);
+            let ops = &model.block(model.startblock).operations;
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::UnaryOp { op: name, .. } if name == expected
+                )),
+                "raw {opname}(p, NULL) must lower to {expected}: {ops:?}"
+            );
+        }
+    }
+
+    /// `lltype.py cast_int_to_ptr`: `oddint == 0` is `nullptr(PTRTYPE.TO)`.
+    /// A GC pointer dest must residualize `ConstRefNull`, never unary
+    /// `cast_int_to_ptr` of 0 (`blackhole.py bhimpl_cast_int_to_ptr` asserts
+    /// odd). A non-zero odd integer still emits `UnaryOp("cast_int_to_ptr")`.
+    #[test]
+    fn lower_graph_cast_int_to_ptr_zero_gc_becomes_const_ref_null() {
+        let start = Block::shared(vec![]);
+        let zero_ptr = variable_with_lltype("zero_ptr", STRPTR.clone());
+        let odd_ptr = variable_with_lltype("odd_ptr", STRPTR.clone());
+        let graph = FlowGraph::with_return_var(
+            "cast_int_to_ptr_zero_gc",
+            start.clone(),
+            Hlvalue::Variable(zero_ptr.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_int_to_ptr",
+            vec![signed_const(0)],
+            Hlvalue::Variable(zero_ptr.clone()),
+        ));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_int_to_ptr",
+            vec![signed_const(3)],
+            Hlvalue::Variable(odd_ptr.clone()),
+        ));
+        close_return(&start, &graph, zero_ptr.clone());
+
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| op.result.as_ref() == Some(&zero_ptr)
+                && matches!(op.kind, OpKind::ConstRefNull)),
+            "cast_int_to_ptr(0) to GC ptr must become ConstRefNull: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op.result.as_ref() == Some(&odd_ptr)
+                && matches!(&op.kind, OpKind::UnaryOp { op: name, .. } if name == "cast_int_to_ptr")),
+            "cast_int_to_ptr(3) to GC ptr must keep cast_int_to_ptr: {ops:?}"
         );
     }
 }

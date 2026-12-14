@@ -9,6 +9,16 @@
 # lost (NULL), the resume would run op(NULL, ...) and raise a spurious
 # TypeError (bumping `other`) instead of the real ZeroDivisionError / IndexError.
 # Output must stay byte-exact across backends and the oracle.
+# JitCounter.decay_all_counters runs every 32 minor collections. With
+# decay enabled, varying the nursery from 1 to 4 to 16 MiB gives 1206,
+# 1210 and 1208 guard failures for the same three loops and six bridges.
+# Keep the exception bridge warm-up independent of the collection schedule.
+try:
+    import pypyjit
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
+
 N = 1000000
 DATA = [3, 1, 4, 1, 5]
 

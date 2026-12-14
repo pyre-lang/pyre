@@ -145,25 +145,17 @@ fn lower_carrier_raises(
         {
             continue;
         }
-        let [LinkArg::Value(etype), LinkArg::Value(evalue)] = link.args.as_slice() else {
+        let [etype_arg, LinkArg::Value(evalue)] = link.args.as_slice() else {
             continue;
         };
-        let (etype, evalue) = (etype.clone(), evalue.clone());
+        let evalue = evalue.clone();
         // A raise builds its type as `etype = type(evalue)` in the raising
-        // block (`exc_from_raise`).  A goto forwarding a caught
-        // `(etype, evalue)` pair is a propagation and already carries the
-        // runtime exception value.
-        let Some(idx) = block.operations.iter().position(|op| {
-            op.result.as_ref() == Some(&etype)
-                && matches!(
-                    &op.kind,
-                    OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
-                        if segments.len() == 1
-                            && segments[0] == "type"
-                            && args.len() == 1
-                            && args[0].as_variable() == Some(&evalue)
-                )
-        }) else {
+        // block (`exc_from_raise`), or its rtyped Spine-B lowerings
+        // (`InstanceRepr.rtype_type`: `ll_inst_type(v)`, `getfield(v,
+        // "typeptr")`, or a constant `LLPtr` vtable). A goto forwarding a
+        // caught `(etype, evalue)` pair is a propagation and already carries
+        // the runtime exception value.
+        let Some(raise_type_op) = find_raise_type_op(block, etype_arg, &evalue) else {
             continue;
         };
         // A minted exception-class instance is already the runtime value.
@@ -194,8 +186,23 @@ fn lower_carrier_raises(
             continue;
         }
         // The raise below takes the type of the converted value instead.
-        if !variable_used_outside(graph, bi, idx, &etype) {
+        if let Some((idx, etype, type_operand)) = raise_type_op
+            && !variable_used_outside(graph, bi, idx, &etype)
+        {
             graph.blocks[bi].operations.remove(idx);
+            // Spine B `InstanceRepr.rtype_type` upcasts `evalue` to `OBJECTPTR`
+            // via `cast_pointer` (`same_as`) solely to feed `ll_inst_type` /
+            // `getfield(..., "typeptr")`. Drop that single-use alias too so
+            // `fuse_kind_ctor_raise` sees the exact single use of the ctor.
+            if type_operand != evalue
+                && let Some(cast_idx) = graph.blocks[bi].operations.iter().position(|op| {
+                    op.result.as_ref() == Some(&type_operand)
+                        && cast_pointer_operand(&op.kind).is_some()
+                })
+                && !variable_used_outside(graph, bi, cast_idx, &type_operand)
+            {
+                graph.blocks[bi].operations.remove(cast_idx);
+            }
         }
         let exc = push_call(graph, block_id, to_exc_object, evalue);
         crate::front::exc_from_raise::set_raise_from_instance(graph, block_id, exc);
@@ -260,6 +267,78 @@ fn comes_from_last_exception(graph: &FunctionGraph, raise_block: BlockId) -> boo
         }
     }
     false
+}
+
+/// Peel block-local identity casts (`same_as` / `cast_pointer` /
+/// `__cast_instance_intrinsic`) back to the underlying variable.
+fn peel_block_cast(block: &crate::model::Block, var: &Variable) -> Variable {
+    let mut cur = var.clone();
+    for op in block.operations.iter().rev() {
+        if op.result.as_ref() == Some(&cur)
+            && let Some(src) = cast_pointer_operand(&op.kind)
+        {
+            cur = src.clone();
+        }
+    }
+    cur
+}
+
+/// Match a fresh raise's `etype` derivation from `evalue` in `block`.
+///
+/// Returns:
+/// - `Some(Some((idx, etype, raw_operand)))` when `etype` is computed in `block`
+///   by `type(evalue)` (Spine A), `ll_inst_type(evalue)` (Spine B
+///   `InstanceRepr.rtype_type` `can_be_none`), or `getfield(evalue, "typeptr")`
+///   (Spine B `InstanceRepr.rtype_type` non-null).
+/// - `Some(None)` when `InstanceRepr.rtype_type` folded `type(evalue)` to a
+///   constant vtable `LLPtr` (a caught-exception propagation always forwards a
+///   `Variable` `last_exception`, never a constant vtable).
+/// - `None` otherwise (e.g. a re-raise / propagation forwarding `(etype, evalue)`).
+fn find_raise_type_op(
+    block: &crate::model::Block,
+    etype_arg: &LinkArg,
+    evalue: &Variable,
+) -> Option<Option<(usize, Variable, Variable)>> {
+    match etype_arg {
+        LinkArg::Const(c) if matches!(c.value, crate::flowspace::model::ConstValue::LLPtr(_)) => {
+            Some(None)
+        }
+        LinkArg::Value(etype) => {
+            let evalue_root = peel_block_cast(block, evalue);
+            block.operations.iter().enumerate().find_map(|(idx, op)| {
+                if op.result.as_ref() != Some(etype) {
+                    return None;
+                }
+                let raw_operand = match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        args,
+                        ..
+                    } if args.len() == 1
+                        && (segments.as_slice() == ["type"]
+                            || segments
+                                .last()
+                                .map(|s| crate::front::clause_spec::unspecialized_leaf(s))
+                                == Some("ll_inst_type")) =>
+                    {
+                        args[0].as_variable()?.clone()
+                    }
+                    OpKind::FieldRead { base, field, .. }
+                        if field.name == "typeptr" && field.owner_typeptr_hint =>
+                    {
+                        base.clone()
+                    }
+                    _ => return None,
+                };
+                if peel_block_cast(block, &raw_operand) == evalue_root {
+                    Some(Some((idx, etype.clone(), raw_operand)))
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Operand of an identity cast (`cast_pointer` / `same_as` /
@@ -1069,6 +1148,131 @@ mod tests {
                 .any(|leaf| leaf == "pyerror_to_exc_object"),
             "{}",
             stamped_graph.dump()
+        );
+    }
+
+    /// Spine B `InstanceRepr.rtype_type` lowers `op.type(v_err)` to
+    /// `cast_pointer` (`same_as`) + `ll_inst_type(v_inst)` when `can_be_none`.
+    /// `lower_carrier_raises` must still recognize that raise, drop both the
+    /// `ll_inst_type` and its single-use `same_as` upcast, and let
+    /// `fuse_kind_ctor_raise` fold `PyError::zero_division(ConstStr)` into
+    /// `pyerror_zero_division_to_exc_object`.
+    #[test]
+    fn spine_b_ll_inst_type_kind_ctor_raise_fuses_to_pyerror_zero_division_to_exc_object() {
+        let mut graph = FunctionGraph::new("truediv_spine_b");
+        let entry = graph.startblock;
+        let msg = graph
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let upcast = graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "same_as".into(),
+                    operand: err.clone(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let etype = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["ll_inst_type"]),
+                    args: crate::model::call_args(vec![upcast]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_goto(entry, graph.exceptblock, vec![etype, err]);
+
+        lower_error_carrier_edges(&mut graph, &carrier(), &|_| false);
+
+        let leafs = call_leafs(&graph);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "Spine-B ll_inst_type raise must fuse to pyerror_zero_division_to_exc_object; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == "zero_division" || leaf == "ll_inst_type"),
+            "raw zero_division and ll_inst_type must be removed; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+    }
+
+    /// Spine B `InstanceRepr.rtype_type` non-null arm lowers `op.type(v_err)`
+    /// to `FieldRead("typeptr")` with `owner_typeptr_hint = true`.
+    #[test]
+    fn spine_b_typeptr_kind_ctor_raise_fuses() {
+        // FieldRead("typeptr") with owner_typeptr_hint
+        let mut g_field = FunctionGraph::new("raise_typeptr_field");
+        let entry = g_field.startblock;
+        let msg = g_field
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = g_field
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let field = crate::model::FieldDescriptor::new("typeptr", Some("OBJECT".to_string()))
+            .with_owner_typeptr_hint(true);
+        let etype = g_field
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: err.clone(),
+                    field,
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .unwrap();
+        g_field.set_goto(entry, g_field.exceptblock, vec![etype, err]);
+
+        lower_error_carrier_edges(&mut g_field, &carrier(), &|_| false);
+        let leafs = call_leafs(&g_field);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "typeptr FieldRead raise must fuse; leafs={leafs:?}\n{}",
+            g_field.dump()
         );
     }
 }

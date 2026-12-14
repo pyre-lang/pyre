@@ -59,6 +59,10 @@ pub const LL_SEARCH: &str = "ll_search";
 pub const SEARCH_ELIDABLE: &str = "_search_elidable";
 /// `rstring._search_normal` (`rlib/rstring.py`).
 pub const SEARCH_NORMAL: &str = "_search_normal";
+/// `ll_str.py ll_int2dec` (`rint.py IntegerRepr.rtype_str` for Signed).
+pub const LL_INT2DEC: &str = "ll_int2dec";
+/// `ll_str.py ll_int2dec` (`rint.py IntegerRepr.rtype_str` for Unsigned).
+pub const LL_UINT2DEC: &str = "ll_uint2dec";
 /// `rlist.py _ll_list_resize_hint_really` original body.
 const LL_LIST_RESIZE_HINT_REALLY: &str = "_ll_list_resize_hint_really";
 const LL_LIST_RESIZE_HINT_REALLY_F: &str = "_ll_list_resize_hint_really_f";
@@ -334,7 +338,15 @@ fn specialize_direct_call_funcptr_names(
                     .and_then(|id| graph_ref_for_funcptr_id(rtyper, id))
             });
             if let Some(callee) = callee {
-                let name = callee.borrow().name.clone();
+                let callee_b = callee.borrow();
+                // `follow_regular_direct_call` treats oopspec callees as
+                // `'builtin'` (`call.py guess_call_kind`) and does not follow
+                // or register specialized graphs for them; keep `func._name`
+                // so the bound native fnaddr and `mark_oopspec` stay aligned.
+                if callee_b.func.as_ref().is_some_and(|f| f.oopspec.is_some()) {
+                    continue;
+                }
+                let name = callee_b.name.clone();
                 if unspecialized_helper_name(&name) != name {
                     func._name = name;
                     continue;
@@ -346,20 +358,33 @@ fn specialize_direct_call_funcptr_names(
 }
 
 /// HOST_ENV `majit_rlib.jit` / `jit` ExtRegistry identity
-/// (`host_env_callable`). `cachedgraph` alt_name is a label, not a
-/// new function object.
-fn host_env_jit_builtin_func(func: &_func) -> bool {
-    let segs: Vec<String> = func
+/// (`host_env_callable`). `cachedgraph` alt_name (`__call_location_...`,
+/// `__<argtypes>`) is a label, not a new function object; strip the
+/// specialization suffix on the leaf so `guess_call_kind` / `jtransform`
+/// always see the canonical `oopspec` path (`majit_rlib::jit::isconstant`,
+/// `isvirtual`, `we_are_jitted`, …).
+pub(crate) fn host_env_jit_builtin_path(func: &_func) -> Option<CallPath> {
+    let mut segs: Vec<String> = func
         ._name
         .split("::")
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    if let Some(last) = segs.last_mut() {
+        let base = unspecialized_helper_name(last);
+        if base.len() != last.len() {
+            *last = base.to_string();
+        }
+    }
     let jit_module = matches!(
         segs.as_slice(),
         [crate_name, module, ..] if crate_name == "majit_rlib" && module == "jit"
     ) || matches!(segs.as_slice(), [module, ..] if module == "jit");
-    jit_module && host_env_callable(&segs).is_some()
+    (jit_module && host_env_callable(&segs).is_some()).then(|| CallPath::from_segments(segs))
+}
+
+fn host_env_jit_builtin_func(func: &_func) -> bool {
+    host_env_jit_builtin_path(func).is_some()
 }
 
 /// The helper path for `ll_find`, minting and registering the graph on first use.
@@ -817,6 +842,27 @@ fn string_element_of_path(dest: &CallPath) -> Option<StringElement> {
 
 fn residual_native_fnaddr_row(dest: &CallPath, args: &[LowLevelType]) -> Option<CallPath> {
     let name = unspecialized_helper_name(dest.last_segment()?);
+    if name == crate::codewriter::get_raw_address::LL_GET_RAW_ADDRESS_OF_STRING {
+        return Some(CallPath::from_segments([
+            "lltypesystem",
+            "rffi",
+            "get_raw_address_of_string",
+        ]));
+    }
+    if name == LL_INT2DEC {
+        return Some(CallPath::from_segments([
+            "lltypesystem",
+            "rstr",
+            LL_INT2DEC,
+        ]));
+    }
+    if name == LL_UINT2DEC {
+        return Some(CallPath::from_segments([
+            "lltypesystem",
+            "rstr",
+            LL_UINT2DEC,
+        ]));
+    }
     if let Some(src) = copy_residual_native_fnaddr_row(name, args) {
         return Some(src);
     }
@@ -892,7 +938,64 @@ fn copy_residual_native_fnaddr_row(name: &str, args: &[LowLevelType]) -> Option<
     Some(CallPath::from_segments(["lltypesystem", "rvec", leaf]))
 }
 
+/// Classification of how [`register_callee_graph`] will register a lowlevel
+/// helper during Spine B drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LowlevelHelperRegistration {
+    /// Policy admits this helper as a look-inside candidate (assembled through Spine B).
+    LookInside,
+    /// Policy leaves this helper residual and a native `HELPER_FNADDRS` binding exists.
+    BoundResidual,
+    /// Policy leaves this helper residual and no native binding exists
+    /// (`bind_residual_native_fnaddr` would panic).
+    UnboundResidual,
+}
+
+/// Read-only mirror of [`register_callee_graph`] + [`bind_residual_native_fnaddr`].
+pub(crate) fn classify_lowlevel_helper_registration(
+    cc: &CallControl,
+    func: &crate::translator::rtyper::lltypesystem::lltype::_func,
+    callee: &crate::flowspace::model::FunctionGraph,
+) -> LowlevelHelperRegistration {
+    let path = callee_path(func, callee);
+    if cc.is_candidate(&path) {
+        return LowlevelHelperRegistration::LookInside;
+    }
+    let effect = effect_graph_from_search_helper(callee);
+    let mut probe = DefaultJitPolicy::new();
+    if probe.look_inside_graph(&effect) && cc.policy_would_look_inside_graph(&effect) {
+        return LowlevelHelperRegistration::LookInside;
+    }
+    let args = graph_arg_lltypes(callee);
+    if residual_native_fnaddr_row(&path, &args).is_some()
+        || cc.lookup_function_fnaddr(&path).is_some()
+        || path.last_segment().is_some_and(|leaf| {
+            is_ll_list_resize_hint_really_family_leaf(leaf)
+                && args.first().and_then(list_item_lltype_of_ptr).is_some()
+                && (cc
+                    .lookup_function_fnaddr(&ll_list_resize_hint_really_fnaddr_key())
+                    .is_some()
+                    || cc
+                        .lookup_function_fnaddr(&ll_list_resize_hint_really_f_fnaddr_key())
+                        .is_some())
+        })
+    {
+        LowlevelHelperRegistration::BoundResidual
+    } else {
+        LowlevelHelperRegistration::UnboundResidual
+    }
+}
+
 fn bind_residual_native_fnaddr(cc: &mut CallControl, dest: &CallPath, args: &[LowLevelType]) {
+    if dest.last_segment().is_some_and(|leaf| {
+        unspecialized_helper_name(leaf)
+            == crate::codewriter::get_raw_address::LL_GET_RAW_ADDRESS_OF_STRING
+    }) {
+        // Ensure `gc_move_out_of_nursery` / `gc_id` `canmallocgc` marks and the
+        // `_get_raw_address_buf_from_string` effect graph are registered for
+        // `getcalldescr` effect analysis (`codewriter::get_raw_address`).
+        let _ = crate::codewriter::get_raw_address::ll_get_raw_address_of_string_path(cc);
+    }
     match residual_native_fnaddr_row(dest, args) {
         Some(src) => {
             if cc.lookup_function_fnaddr(&src).is_some() {
@@ -975,7 +1078,7 @@ fn bind_ll_list_resize_hint_really_fnaddr(
     };
     // One native body per `typeOf(l).TO.items.TO` specialization.
     let src = match item {
-        LowLevelType::Signed => ll_list_resize_hint_really_fnaddr_key(),
+        LowLevelType::Signed | LowLevelType::Unsigned => ll_list_resize_hint_really_fnaddr_key(),
         LowLevelType::Float => ll_list_resize_hint_really_f_fnaddr_key(),
         other => panic!(
             "_ll_list_resize_hint_really has no native row for item lltype {}",
@@ -3571,6 +3674,125 @@ mod tests {
             cc.function_graphs().keys().is_empty(),
             "oopspec callee is builtin and must not be followed; registered {:?}",
             cc.function_graphs().keys()
+        );
+    }
+
+    #[test]
+    fn residual_native_fnaddr_row_covers_int2dec_uint2dec_and_get_raw_address() {
+        assert_eq!(
+            residual_native_fnaddr_row(
+                &CallPath::from_segments(["ll_int2dec__Signed"]),
+                &[LowLevelType::Signed],
+            ),
+            Some(CallPath::from_segments([
+                "lltypesystem",
+                "rstr",
+                LL_INT2DEC
+            ]))
+        );
+        assert_eq!(
+            residual_native_fnaddr_row(
+                &CallPath::from_segments(["ll_uint2dec__Unsigned"]),
+                &[LowLevelType::Unsigned],
+            ),
+            Some(CallPath::from_segments([
+                "lltypesystem",
+                "rstr",
+                LL_UINT2DEC,
+            ]))
+        );
+        assert_eq!(
+            residual_native_fnaddr_row(
+                &CallPath::from_segments(["ll_get_raw_address_of_string__rpy_stringPtr"]),
+                &[STRPTR.clone()],
+            ),
+            Some(CallPath::from_segments([
+                "lltypesystem",
+                "rffi",
+                "get_raw_address_of_string",
+            ]))
+        );
+    }
+
+    #[test]
+    fn host_env_jit_builtin_path_strips_call_location_suffix() {
+        let ft = FuncType {
+            args: vec![LowLevelType::Signed],
+            result: LowLevelType::Bool,
+        };
+        let isconst = _func::new::<&str>(
+            ft.clone(),
+            "majit_rlib::jit::isconstant__call_location_g4b24_b4b25_i0".to_string(),
+            None,
+            None,
+            Default::default(),
+        );
+        assert_eq!(
+            host_env_jit_builtin_path(&isconst),
+            Some(CallPath::from_segments(["majit_rlib", "jit", "isconstant"]))
+        );
+        let isvirt = _func::new::<&str>(
+            ft,
+            "majit_rlib::jit::isvirtual__call_location_g1_b2_i0".to_string(),
+            None,
+            None,
+            Default::default(),
+        );
+        assert_eq!(
+            host_env_jit_builtin_path(&isvirt),
+            Some(CallPath::from_segments(["majit_rlib", "jit", "isvirtual"]))
+        );
+    }
+
+    #[test]
+    fn specialize_direct_call_funcptr_names_keeps_oopspec_callee_name() {
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = RPythonTyper::new(&ann);
+        let arg = STRPTR.clone();
+        let mut callee = residual_named_helper("_ll_stringslice", arg.clone());
+        if let Some(func) = callee.func.as_mut() {
+            func.oopspec = Some("stroruni.slice(s1, start, stop)".to_string());
+            func._elidable_function_ = true;
+        }
+        let callee_graph = callee.into_ref();
+        ann.translator
+            .graphs
+            .borrow_mut()
+            .push(callee_graph.clone());
+        let ft = FuncType {
+            args: vec![arg.clone()],
+            result: arg.clone(),
+        };
+        let funcptr = functionptr_for_graph_with_type(&callee_graph, ft);
+        let parent = caller_direct_call_of(funcptr, arg);
+        specialize_direct_call_funcptr_names(&parent, &rtyper, &|_| true);
+        let funcs = direct_call_funcobjs(&parent);
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(
+            funcs[0]._name, "_ll_stringslice",
+            "oopspec callee must keep its unspecialized name so bound native fnaddr resolves"
+        );
+    }
+
+    #[test]
+    fn classify_lowlevel_helper_registration_flags_unbound_residual_ll_rfind_char() {
+        let arg = STRPTR.clone();
+        let callee = residual_named_helper("ll_rfind_char", arg.clone());
+        let ft = FuncType {
+            args: vec![arg],
+            result: LowLevelType::Signed,
+        };
+        let func = crate::translator::rtyper::lltypesystem::lltype::_func::new(
+            ft,
+            "ll_rfind_char".to_string(),
+            None,
+            None::<String>,
+            Default::default(),
+        );
+        let cc = CallControl::new();
+        assert_eq!(
+            classify_lowlevel_helper_registration(&cc, &func, &callee),
+            LowlevelHelperRegistration::UnboundResidual,
         );
     }
 }

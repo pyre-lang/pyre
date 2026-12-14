@@ -56,6 +56,7 @@ pub fn is_get_raw_address_path(segments: &[String]) -> bool {
         segments,
         [s] if s == shims::GET_RAW_ADDRESS_OF_STRING
             || s == LL_GET_RAW_ADDRESS_OF_STRING
+            || crate::codewriter::strfind::unspecialized_helper_name(s) == LL_GET_RAW_ADDRESS_OF_STRING
             || s == NATIVE_LEAF
             || s == BUF_LEAF
     )

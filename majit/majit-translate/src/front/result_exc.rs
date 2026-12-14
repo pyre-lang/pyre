@@ -3575,7 +3575,7 @@ fn unwrap_forwarded_carrier_returns(
                 let LinkArg::Value(var) = arg else {
                     continue;
                 };
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = Vec::new();
                 let Some(found) =
                     forwarded_shell_base(graph, bi, var, spec, ok_payloads, &mut seen)
                 else {
@@ -3646,63 +3646,77 @@ fn forwarded_shell_base(
     var: &Variable,
     spec: crate::ErrorCarrierSpec<'_>,
     ok_payloads: &std::collections::HashSet<Variable>,
-    seen: &mut std::collections::HashSet<(usize, Variable)>,
+    seen: &mut Vec<(usize, Variable, Option<String>)>,
 ) -> Option<String> {
-    if ok_payloads.contains(var) || !seen.insert((block, var.clone())) {
+    if ok_payloads.contains(var) {
         return None;
     }
-    if let Some(op) = graph.blocks[block]
-        .operations
-        .iter()
-        .rev()
-        .find(|op| op.result.as_ref() == Some(var))
-    {
-        return match &op.kind {
-            OpKind::FieldRead { field, .. } if field.name == "__pos_0" => field
-                .owner_root
-                .as_deref()
-                .and_then(|owner| container_payload_result_base(owner, spec)),
-            OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
-                forwarded_shell_base(graph, block, operand, spec, ok_payloads, seen)
-            }
-            OpKind::Call { target, .. } => result_ctor_carrier_spelling(target, spec),
-            _ => None,
-        };
+    // A join may reach the same definition along both arms of a diamond
+    // (ExecutionContext.leave forwards the pinned result past a conditional
+    // mark_as_escaped). Only a visit still in progress denotes a cycle.
+    // Reuse completed proofs so exceptiontransform.py transform_completely
+    // splits every return of the shell, including the path through the join.
+    if let Some((_, _, base)) = seen.iter().find(|(bi, v, _)| *bi == block && v == var) {
+        return base.clone();
     }
-    let slot = graph.blocks[block]
-        .inputargs
-        .iter()
-        .position(|arg| arg == var)?;
-    let preds = graph.predecessors(BlockId(block));
-    if preds.is_empty() {
-        return None;
-    }
-    let mut base: Option<String> = None;
-    for pred in preds {
-        let mut found_link = false;
-        for link in graph.blocks[pred.0]
-            .exits
+    let slot = seen.len();
+    seen.push((block, var.clone(), None));
+    let base = (|| {
+        if let Some(op) = graph.blocks[block]
+            .operations
             .iter()
-            .filter(|link| link.target == BlockId(block))
+            .rev()
+            .find(|op| op.result.as_ref() == Some(var))
         {
-            let LinkArg::Value(incoming) = link.args.get(slot)? else {
-                return None;
+            return match &op.kind {
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0" => field
+                    .owner_root
+                    .as_deref()
+                    .and_then(|owner| container_payload_result_base(owner, spec)),
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    forwarded_shell_base(graph, block, operand, spec, ok_payloads, seen)
+                }
+                OpKind::Call { target, .. } => result_ctor_carrier_spelling(target, spec),
+                _ => None,
             };
-            let incoming_base =
-                forwarded_shell_base(graph, pred.0, incoming, spec, ok_payloads, seen)?;
-            if let Some(prev) = &base
-                && prev != &incoming_base
-            {
-                return None;
-            }
-            base = Some(incoming_base);
-            found_link = true;
         }
-        if !found_link {
+        let slot = graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|arg| arg == var)?;
+        let preds = graph.predecessors(BlockId(block));
+        if preds.is_empty() {
             return None;
         }
-    }
-    base
+        let mut base: Option<String> = None;
+        for pred in preds {
+            let mut found_link = false;
+            for link in graph.blocks[pred.0]
+                .exits
+                .iter()
+                .filter(|link| link.target == BlockId(block))
+            {
+                let LinkArg::Value(incoming) = link.args.get(slot)? else {
+                    return None;
+                };
+                let incoming_base =
+                    forwarded_shell_base(graph, pred.0, incoming, spec, ok_payloads, seen)?;
+                if let Some(prev) = &base
+                    && prev != &incoming_base
+                {
+                    return None;
+                }
+                base = Some(incoming_base);
+                found_link = true;
+            }
+            if !found_link {
+                return None;
+            }
+        }
+        base
+    })()?;
+    seen[slot].2 = Some(base.clone());
+    Some(base)
 }
 
 /// `Option<Result<…, carrier>>::Some` → the bare `Result<…>` spelling.
@@ -18378,20 +18392,22 @@ fn fused_kind_ctor(op: &OpKind) -> Option<(&'static str, Variable)> {
     Some((helper, v_msg.clone()))
 }
 
-/// The operand of a transparent `__cast_instance_intrinsic`, when `op` is one.
+/// The operand of a transparent instance cast (`__cast_instance_intrinsic` on
+/// Spine A, or `same_as` / `cast_pointer` after rtyper upcast on Spine B).
 fn instance_cast_source(op: &OpKind) -> Option<Variable> {
-    let OpKind::Call {
-        target: CallTarget::FunctionPath { segments, .. },
-        args,
-        ..
-    } = op
-    else {
-        return None;
-    };
-    if segments.last().map(String::as_str) != Some("__cast_instance_intrinsic") {
-        return None;
+    match op {
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
+            Some(operand.clone())
+        }
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic") => {
+            args.first().and_then(LinkArg::as_variable).cloned()
+        }
+        _ => None,
     }
-    args.first().and_then(LinkArg::as_variable).cloned()
 }
 
 /// Fuse `PyError::<kind>(msg)` and the `pyerror_to_exc_object` that consumes
@@ -19618,6 +19634,46 @@ mod static_result_shell_tests {
                 .iter()
                 .any(|link| link.target == graph.exceptblock)
         }));
+    }
+
+    #[test]
+    fn memory_result_rejoining_after_conditional_cleanup_splits_both_returns() {
+        let mut graph = FunctionGraph::new("memory_result_diamond");
+        let entry = graph.startblock;
+        let payload = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
+        let shell = push_ok_ctor(&mut graph, entry, payload);
+        let (branch, forwarded) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, branch, vec![shell]);
+        let flag = graph
+            .push_op_var(branch, OpKind::ConstBool(true), true)
+            .unwrap();
+        let (cleanup, args) = graph.create_block_with_arg_vars(1);
+        let (direct, plain) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(branch, flag, cleanup, forwarded.clone(), direct, forwarded);
+        graph.set_return(direct, Some(plain[0].clone()));
+        let test = graph
+            .push_op_var(
+                cleanup,
+                OpKind::Call {
+                    target: CallTarget::function_path(["host", "pin"]),
+                    args: crate::model::call_args(args.clone()),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let (mark, marked) = graph.create_block_with_arg_vars(1);
+        let (join, joined) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(cleanup, test, mark, args.clone(), join, args);
+        graph.set_goto(mark, join, marked);
+        graph.set_return(join, Some(joined[0].clone()));
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None).unwrap(),
+            2
+        );
+        let returned = return_link_values(&graph);
+        assert!(!returned.contains(&joined[0]));
+        assert!(!returned.contains(&plain[0]));
     }
 
     /// Build `variant` of `Result<str,Utf8Error>` in `block` with its

@@ -3903,6 +3903,34 @@ impl GcCache {
             .map(|sd| (sd.type_id(), sd.size()))
     }
 
+    /// Read-only resolution of `LLType::Struct(cache_key)` to its class vtable
+    /// (`heaptracker.py` `get_vtable_for_gcstruct` / `descr.py` `SizeDescr.vtable`),
+    /// returning `None` when no object vtable is registered or when a cached
+    /// `SizeDescr` disagrees on `expected_size`.
+    ///
+    /// Companion to [`Self::resolve_struct_layout`]: `rewrite_op_malloc` emits
+    /// `BhDescr::Size` with `vtable == 0` when the typeptr comes from the
+    /// published class group rather than an explicit type-static sentinel.
+    pub fn resolve_struct_vtable(&self, cache_key: u64, expected_size: usize) -> Option<usize> {
+        if let Some(sd) = self
+            ._cache_size
+            .get(&LLType::Struct(cache_key))
+            .and_then(|d| d.as_size_descr())
+        {
+            if sd.size() != expected_size {
+                return None;
+            }
+            let vt = sd.vtable();
+            if vt != 0 {
+                return Some(vt);
+            }
+        }
+        self._cache_gcstruct2vtable
+            .get(&cache_key)
+            .map(|&(vt, _)| vt)
+            .filter(|&vt| vt != 0)
+    }
+
     /// Array counterpart of [`resolve_struct_tid`] keyed on
     /// `LLType::Array(cache_key)` (`descr.py:350`).
     pub fn resolve_array_tid(&self, cache_key: u64) -> Option<u32> {

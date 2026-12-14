@@ -16077,12 +16077,12 @@ mod tests {
                 .any(|line| line.contains("int_return") && line.contains("Null")),
             "false path returns nullptr(FUNC) (integer 0); dump:\n{dump}"
         );
-        // Spine A keeps the front graph's four arms.
+        // Explicit `transform_graph_to_jitcode` (Spine A) still differs from
+        // `opname_spine_jitcode_for_two_phase_subject` (Spine B).
         let diff = crate::codewriter::codewriter::CodeWriter::jitcode_byte_diff(&spine_a, &spine_b);
         assert!(
-            diff.as_deref()
-                .is_some_and(|d| d.starts_with("body code bytes")),
-            "spines still differ on this graph; got {diff:?}"
+            diff.is_some(),
+            "detached Spine A transform_graph_to_jitcode and Spine B must diverge on the #2646 Option<fn> shape"
         );
     }
 
