@@ -983,19 +983,70 @@ pub(crate) fn resolved_trait_impl_id(payload: &Value, llbc: &Llbc) -> Option<u64
     trait_impl_id(&resolved, llbc, 0)
 }
 
-/// The impl method a resolved trait call names, plus the `trait_refs`
-/// that instantiate that method. `None` when the ref is still a clause.
+/// The impl method a resolved trait call names, plus the generics that
+/// instantiate that FunDecl. `None` when the ref is still a clause.
+///
+/// An override is instantiated by `TraitImpl.generics` (the impl's own
+/// parameters). A provided default (`FunSrc::TraitDefault`) is generic
+/// over `Self` with clause 0 = TraitSelf (`TraitParam::identity_tref`):
+/// `ClassDesc.lookup` / `specialize_argtype` / `FunctionDesc.cachedgraph`
+/// specialize that body for the selected receiver, so the copy's
+/// `trait_refs[0]` is this TraitImpl and `types` are the predicate's
+/// Self (and the trait's type arguments). Extra method clauses are
+/// concatenated by `merge_impl_and_method_generics`.
 pub(crate) fn trait_impl_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Value)> {
     let arr = payload.as_array()?;
     let resolved = resolve_trait_ref(arr.first()?, llbc, 0)?;
     let impl_id = trait_impl_id(&resolved, llbc, 0)?;
     let method_idx = arr.get(1)?.as_u64()?;
     let fn_id = impl_method_fn_id(llbc, impl_id, method_idx)?;
-    let generics = resolved
+    let impl_generics = resolved
         .pointer("/kind/TraitImpl/generics")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let generics = match llbc.fn_by_id(fn_id) {
+        Some(fd) if fd.is_trait_default() => {
+            trait_default_instantiation_generics(&resolved, impl_id, llbc).unwrap_or(impl_generics)
+        }
+        _ => impl_generics,
+    };
     Some((fn_id, generics))
+}
+
+/// Instantiation of a provided trait method at a selected impl.
+///
+/// Clause 0 of the default FunDecl is TraitSelf; substituting it with
+/// this TraitImpl is how `substituted_unstructured` turns `self.method()`
+/// into the impl override.
+fn trait_default_instantiation_generics(
+    resolved: &Value,
+    impl_id: u64,
+    llbc: &Llbc,
+) -> Option<Value> {
+    let pred = trait_decl_pred(resolved);
+    let types = pred
+        .and_then(|p| p.pointer("/generics/types"))
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| {
+            llbc.trait_impls_raw()
+                .get(impl_id as usize)?
+                .pointer("/impl_trait/generics/types")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+    let const_generics = pred
+        .and_then(|p| p.pointer("/generics/const_generics"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut generics = serde_json::Map::new();
+    generics.insert("regions".into(), Value::Array(Vec::new()));
+    generics.insert("types".into(), Value::Array(types));
+    generics.insert("const_generics".into(), Value::Array(const_generics));
+    generics.insert("trait_refs".into(), Value::Array(vec![resolved.clone()]));
+    Some(Value::Object(generics))
 }
 
 /// The impl's own body for the trait's `method_idx`-th method. Each impl
@@ -3805,6 +3856,275 @@ mod tests {
         let err = remap_generics_to_llbc(&from, &to, &crates, &[], &[local_ty], &[])
             .expect_err("caller-local ADT");
         assert_eq!(err, "remap-adt-foreign-nominal");
+    }
+
+    /// Trait default `outer` calls `self.inner()` through TraitSelf
+    /// (`Clause Bound(0,0)`). One impl for struct `S` inherits `outer`
+    /// and overrides `inner`. `ClassDesc.lookup` / `specialize_argtype`.
+    fn trait_default_self_call_llbc() -> (Llbc, Value) {
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let empty_g = json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let adt_s = json!({"Adt": {"id": 0, "generics": empty_g, "builtin": null}});
+        let self_ty = json!({"TypeVar": {"Bound": [0, 0]}});
+        let impl_ref = json!({
+            "kind": {"TraitImpl": {"id": 0, "generics": empty_g}},
+            "trait_decl_ref": {"id": 0, "generics": {
+                "regions": [], "types": [adt_s.clone()], "const_generics": [], "trait_refs": []
+            }}
+        });
+        let clause_self = json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"id": 0, "generics": {
+                "regions": [], "types": [self_ty.clone()], "const_generics": [], "trait_refs": []
+            }}
+        });
+        let meta = |path: &[&str]| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": true
+            })
+        };
+        let local =
+            |index: u64, ty: &Value| json!({"index": index, "name": null, "span": span, "ty": ty});
+        let place = |id: u64, ty: &Value| json!({"kind": {"Local": id}, "ty": ty});
+        let call_block = |func: Value, arg_ty: &Value, target: u64| {
+            json!({
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": {"Call": {
+                    "call": {
+                        "func": {"Regular": {"kind": func, "generics": empty_g}},
+                        "args": [{"Move": place(1, arg_ty)}]
+                    },
+                    "dest": place(0, &json!({"Scalar": "Bool"})),
+                    "target": target,
+                    "on_unwind": target
+                }}}
+            })
+        };
+        let ret = json!({
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        });
+        let body = |arg_ty: &Value, blocks: Vec<Value>| {
+            json!({"Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [
+                        local(0, &json!({"Scalar": "Bool"})),
+                        local(1, arg_ty)
+                    ]
+                },
+                "body": blocks
+            }})
+        };
+        let bool_out =
+            json!({"is_unsafe": false, "inputs": [adt_s.clone()], "output": {"Scalar": "Bool"}});
+        let default_sig = json!({
+            "is_unsafe": false,
+            "inputs": [self_ty.clone()],
+            "output": {"Scalar": "Bool"}
+        });
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["fixture", "S"]),
+                    "kind": {"Struct": []}
+                }],
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["fixture", "T", "outer"]),
+                        "src": {"TraitDefault": {"trait_ref": {"id": 0}, "item_id": 0}},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "Self", "variance": "Unknown"}],
+                            "const_generics": [],
+                            "trait_clauses": [{
+                                "clause_id": 0,
+                                "span": span,
+                                "origin": "TraitSelf",
+                                "trait_": {
+                                    "regions": [],
+                                    "skip_binder": {
+                                        "id": 0,
+                                        "generics": {
+                                            "regions": [],
+                                            "types": [self_ty.clone()],
+                                            "const_generics": [],
+                                            "trait_refs": []
+                                        }
+                                    }
+                                }
+                            }]
+                        },
+                        "signature": default_sig,
+                        "body": body(&self_ty, vec![
+                            call_block(json!({"Trait": [clause_self, 1]}), &self_ty, 1),
+                            ret.clone()
+                        ])
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["fixture", "S", "inner"]),
+                        "src": {"TraitImpl": {
+                            "impl_ref": {"id": 0, "generics": empty_g},
+                            "trait_ref": {"id": 0, "generics": {
+                                "regions": [], "types": [adt_s.clone()],
+                                "const_generics": [], "trait_refs": []
+                            }},
+                            "item_id": 1,
+                            "reuses_default": false
+                        }},
+                        "signature": bool_out,
+                        "body": body(&adt_s, vec![ret.clone()])
+                    },
+                    {
+                        "def_id": 2,
+                        "item_meta": meta(&["fixture", "call_outer"]),
+                        "src": "Normal",
+                        "signature": bool_out,
+                        "body": body(&adt_s, vec![
+                            call_block(json!({"Trait": [impl_ref.clone(), 0]}), &adt_s, 1),
+                            ret
+                        ])
+                    }
+                ],
+                "trait_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["fixture", "T"]),
+                    "methods": [{}, {}]
+                }],
+                "trait_impls": [{
+                    "def_id": 0,
+                    "impl_trait": {
+                        "id": 0,
+                        "generics": {
+                            "regions": [], "types": [adt_s],
+                            "const_generics": [], "trait_refs": []
+                        }
+                    },
+                    "implied_trait_refs": [],
+                    "methods": [
+                        {
+                            "kind": {"TraitMethod": [0, 0]},
+                            "skip_binder": {"id": 0, "generics": empty_g}
+                        },
+                        {
+                            "kind": {"TraitMethod": [0, 1]},
+                            "skip_binder": {"id": 1, "generics": empty_g}
+                        }
+                    ]
+                }],
+                "files": []
+            }
+        });
+        (
+            Llbc::from_slice(file.to_string().as_bytes()).expect("trait-default fixture"),
+            impl_ref,
+        )
+    }
+
+    /// A provided default specialized for a concrete `Self` lowers
+    /// `self.inner()` to the impl method, not `__trait_method`.
+    #[test]
+    fn specialized_trait_default_self_call_names_the_impl_method() {
+        use crate::model::{CallTarget, OpKind};
+        use majit_charon_reader::ullbc::{CallFunc, CallKind, TermKind};
+
+        let (llbc, impl_ref) = trait_default_self_call_llbc();
+        let payload = json!([impl_ref, 0]);
+        let (fn_id, generics) = trait_impl_method(&payload, &llbc).expect("default FunDecl");
+        assert_eq!(fn_id, 0, "inherited default outer");
+        assert_eq!(
+            generics.pointer("/types/0/Adt/id").and_then(Value::as_u64),
+            Some(0),
+            "Self is S: {generics}"
+        );
+        assert_eq!(
+            generics
+                .pointer("/trait_refs/0/kind/TraitImpl/id")
+                .and_then(Value::as_u64),
+            Some(0),
+            "TraitSelf is the selected impl: {generics}"
+        );
+
+        let fd = llbc.fn_by_id(0).expect("outer");
+        let trait_refs = generics
+            .get("trait_refs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let types = generics
+            .get("types")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let copied = substituted_unstructured(fd, &llbc, &trait_refs, &types, &[])
+            .expect("substituted default body");
+        let TermKind::Call { call, .. } =
+            copied.body()[0].term(&llbc).expect("outer call terminator")
+        else {
+            panic!("expected Call after substitution");
+        };
+        let CallFunc::Regular(reg) = &call.func else {
+            panic!("expected Regular");
+        };
+        let CallKind::Trait(inner_payload) = &reg.kind else {
+            panic!("expected Trait call, got {:?}", reg.kind);
+        };
+        let (inner_id, _) = trait_impl_method(inner_payload, &llbc)
+            .expect("substituted self.inner() is the impl method");
+        assert_eq!(inner_id, 1, "impl override inner, payload={inner_payload}");
+
+        let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+            .expect("semantic program for trait-default spec");
+        let spec = program
+            .functions
+            .iter()
+            .find(|f| f.name.contains("outer__spec_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "specialized outer in {:?}",
+                    program
+                        .functions
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let call_leaves: Vec<String> = spec
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.join("::")),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            call_leaves.iter().any(|path| path.ends_with("inner")),
+            "spec body calls the impl method; calls={call_leaves:?}"
+        );
+        assert!(
+            call_leaves
+                .iter()
+                .all(|path| !path.contains("__trait_method")),
+            "spec body must not residualize __trait_method; calls={call_leaves:?}"
+        );
     }
 
     fn value_has_depth0_clause(v: &Value) -> bool {

@@ -1526,7 +1526,8 @@ fn intern_enqueue_regular_call(
             intern_enqueue_fun_spec(llbc, *id, &reg.generics, queue, seen);
         }
         // `specialized_trait_target`: rustc already selected the impl, and the
-        // lowering specializes that impl method with the impl's generics, so
+        // lowering specializes that method with `trait_impl_method`'s
+        // instantiation (Self + TraitSelf for a provided default), so
         // the harvest queues the same spec copy.
         CallKind::Trait(payload) => {
             if let Some((fn_id, generics)) =

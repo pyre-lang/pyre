@@ -11552,6 +11552,9 @@ impl<'a> Lowering<'a> {
     /// (`FunctionReprBase.call` / `getrresult`). Opaque import: the body
     /// is `unique_local_unstructured` on that crate's
     /// `FunctionDesc.cachedgraph`. Failed analysis is residual (`None`).
+    /// Remapping that result into the caller (`remap_return_binding_to_llbc`)
+    /// is part of the same decision: a remap error is `LowerError`
+    /// (`FunctionReprBase.call` / `RPythonAnnotator.processblock`).
     fn defining_crate_return_binding(
         &self,
         func: &CallFunc,
@@ -11675,7 +11678,7 @@ impl<'a> Lowering<'a> {
                 return_binding,
             ) {
                 Ok(binding) => Ok(Some(binding)),
-                Err(_) => Ok(None),
+                Err(e) => Err(LowerError::Unsupported(format!("{path}: {e}"))),
             };
         });
         result
@@ -11720,19 +11723,49 @@ impl<'a> Lowering<'a> {
         if self.callee_is_host_builtin(fd) {
             return None;
         }
-        let path = fd.item_meta.name_path_str();
-        if !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
-            return None;
-        }
-        // Impl methods go through `enqueue_spec` (`cachedgraph`). A free
-        // function is the residual whose address `jit_fnaddr` publishes
-        // per instantiation.
-        if impl_method_owner_for_fundecl(self.llbc, fd).is_some() {
-            return None;
+        // Opaque import: `JitPolicy.look_inside_graph` reads
+        // `_jit_look_inside_` off the defining funcobj. The caller's
+        // harvest does not carry that marker.
+        if !crate::front::clause_spec::decl_has_unstructured_body(fd)
+            && let Some(cross) = self.cross_crate
+        {
+            let path = fd.item_meta.name_path();
+            let mut residual_free = false;
+            cross.with_crates(&mut |crates| {
+                let Some((def_idx, def_fd)) =
+                    crate::front::clause_spec::unique_local_unstructured(crates, &path)
+                else {
+                    return;
+                };
+                residual_free = self.dont_look_inside_residual_on(
+                    crates[def_idx].llbc,
+                    def_fd,
+                    crates[def_idx].dont_look_inside,
+                ) && impl_method_owner_for_fundecl(crates[def_idx].llbc, def_fd)
+                    .is_none();
+            });
+            if !residual_free {
+                return None;
+            }
+        } else {
+            if !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
+                return None;
+            }
+            // Impl methods go through `enqueue_spec` (`cachedgraph`). A free
+            // function is the residual whose address `jit_fnaddr` publishes
+            // per instantiation.
+            if impl_method_owner_for_fundecl(self.llbc, fd).is_some() {
+                return None;
+            }
         }
         let names = crate::front::clause_spec::residual_inst_type_names(generics, self.llbc)?;
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let leaf = path.rsplit("::").next().unwrap_or("fn");
+        let leaf = fd
+            .item_meta
+            .name_path_str()
+            .rsplit("::")
+            .next()
+            .unwrap_or("fn");
         let leaf = format!(
             "{leaf}{}",
             majit_ir::helper_fnaddr::residual_inst_suffix(&name_refs)
@@ -11743,7 +11776,10 @@ impl<'a> Lowering<'a> {
 
     /// `FunctionDesc.cachedgraph` for a residual `leaf__inst_*` copy.
     /// `declare_spec` stamps `dont_look_inside_return_token` of the
-    /// substituted output. An opaque FunDecl has no body to copy.
+    /// substituted output. The gate reads the caller's substituted
+    /// signature. A local unstructured FunDecl enqueues on `self.spec`;
+    /// an Opaque import enqueues on the defining crate's `CrateView.spec`
+    /// (`bookkeeper.py` `getdesc` / `annlowlevel.specialize`).
     ///
     /// A copy whose substituted output is still unrooted `ref` (the
     /// generic `*mut T` token) is not a distinct residual type:
@@ -11752,14 +11788,9 @@ impl<'a> Lowering<'a> {
     /// GraphStore header stamped `ref` with a Void call result fails
     /// `getcalldescr` (`FUNC.RESULT != RESULT`). `llmemory.GCREF` is a
     /// distinct residual (`SomePtr`); `specialize_argtype` still mints
-    /// one copy per `T`.
+    /// one copy per `T`. The same stub is kept when remapping the
+    /// caller's generics into the defining crate fails.
     fn enqueue_residual_inst(&self, fd: &FunDecl, generics: &serde_json::Value, leaf: String) {
-        let Some(spec) = self.spec else {
-            return;
-        };
-        if !crate::front::clause_spec::decl_has_unstructured_body(fd) {
-            return;
-        }
         let Some((types, const_generics)) =
             crate::front::clause_spec::concrete_type_args(generics, self.llbc)
         else {
@@ -11807,15 +11838,61 @@ impl<'a> Lowering<'a> {
         let trait_refs =
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)
                 .unwrap_or_default();
-        spec.borrow_mut()
-            .enqueue(crate::front::clause_spec::SpecRequest {
-                fn_id: fd.def_id,
-                leaf,
-                trait_refs,
-                types,
-                const_generics,
-                bindings: crate::front::repr_binding::BindingKey::all_one(),
-            });
+        if crate::front::clause_spec::decl_has_unstructured_body(fd) {
+            let Some(spec) = self.spec else {
+                return;
+            };
+            spec.borrow_mut()
+                .enqueue(crate::front::clause_spec::SpecRequest {
+                    fn_id: fd.def_id,
+                    leaf,
+                    trait_refs,
+                    types,
+                    const_generics,
+                    bindings: crate::front::repr_binding::BindingKey::all_one(),
+                });
+            return;
+        }
+        let Some(cross) = self.cross_crate else {
+            return;
+        };
+        let path = fd.item_meta.name_path();
+        cross.with_crates(&mut |crates| {
+            let Some((def_idx, def_fd)) =
+                crate::front::clause_spec::unique_local_unstructured(crates, &path)
+            else {
+                return;
+            };
+            let remapped = crate::front::clause_spec::remap_generics_to_llbc(
+                self.llbc,
+                crates[def_idx].llbc,
+                crates,
+                &trait_refs,
+                &types,
+                &const_generics,
+            );
+            let (trait_refs, types, const_generics) = match remapped {
+                Ok(args) => args,
+                Err(_) => {
+                    // Remap failed: do not enqueue. The Call still names
+                    // `leaf__inst_*` (`annlowlevel.specialize` /
+                    // `FunctionReprBase.call`); `materialize_residual_inst`
+                    // keeps the template stub, as for an unrooted `ref`.
+                    return;
+                }
+            };
+            crates[def_idx]
+                .spec
+                .borrow_mut()
+                .enqueue(crate::front::clause_spec::SpecRequest {
+                    fn_id: def_fd.def_id,
+                    leaf: leaf.clone(),
+                    trait_refs,
+                    types,
+                    const_generics,
+                    bindings: crate::front::repr_binding::BindingKey::all_one(),
+                });
+        });
     }
 
     /// Impl method named by a `TraitImpl` trait ref, specialized when that
@@ -11825,7 +11902,11 @@ impl<'a> Lowering<'a> {
     ///
     /// `description.py` `ClassDesc.lookup` / `MethodDesc`: rustc has
     /// already selected the impl, so the call is that impl's graph.
-    /// Specialization identity is impl + method generics merged
+    /// A provided default is still that class's method
+    /// (`specialize_argtype`): `trait_impl_method` supplies Self and
+    /// the TraitSelf clause so `substituted_unstructured` rewrites
+    /// `self.method()` to the impl override. Specialization identity is
+    /// those args merged with the call's method generics
     /// (`FunctionDesc.cachedgraph` / `recursivecall`); the same
     /// `SpecRequest` / `spec_leaf` names the graph return inference
     /// analyzed and the emitted target (`rpbc.py` call family).
