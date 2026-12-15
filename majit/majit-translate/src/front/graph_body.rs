@@ -2065,6 +2065,69 @@ mod tests {
         );
     }
 
+    /// Opaque import of `alloc<T>() -> *mut T` instantiated at a nominal
+    /// type that exists only in the caller crate: `remap_generics_to_llbc`
+    /// is `remap-adt-foreign-nominal`, a lowering error
+    /// (`FunctionReprBase.call` / `MixLevelHelperAnnotator.finish_annotate`),
+    /// not a `leaf__inst_*` Call with the template signature.
+    #[test]
+    fn cross_crate_opaque_dont_look_inside_generic_remap_failure_is_a_lowering_error() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_alloc_dont_look_inside_llbc(), &["alloc"]);
+        let caller = provider.lower_named_for_test(caller_alloc_local_llbc(), &["use_local"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        assert!(
+            caller.functions[0].lazy_graph().get().is_none(),
+            "caller graph is unpublished after the remap lowering error"
+        );
+        let skipped: Vec<(String, String)> = provider.tables.skipped.borrow().clone();
+        assert!(
+            skipped.iter().any(|(name, reason)| {
+                reason.contains("remap-adt-foreign-nominal")
+                    && (reason.contains("alloc") || name.contains("alloc"))
+            }),
+            "decl failure carries remap-adt-foreign-nominal and the callee path; skipped={skipped:?}"
+        );
+        let call_leaves: Vec<String> = caller
+            .functions
+            .iter()
+            .filter_map(|function| function.lazy_graph().get())
+            .flat_map(|graph| {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.operations)
+                    .filter_map(|op| match &op.kind {
+                        OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            call_leaves.iter().all(|leaf| !leaf.contains("__inst_")),
+            "no caller Call naming leaf__inst_*; calls={call_leaves:?}"
+        );
+        let declared: Vec<String> = provider
+            .declared_funcobjs()
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert!(
+            declared.iter().all(|path| !path
+                .rsplit("::")
+                .next()
+                .is_some_and(|leaf| leaf.contains("__inst_"))),
+            "no residual-inst copy declared after remap failure; declared={declared:?}"
+        );
+    }
+
     /// Cross-crate non-generic BindingKey `id(&*p)`: the Call names the
     /// same `FunctionDesc.cachedgraph` entry
     /// `defining_crate_return_binding` analyzed (`FunctionReprBase.call`).
@@ -2207,6 +2270,10 @@ mod tests {
 
     fn caller_alloc_llbc() -> Llbc {
         Llbc::from_slice(alloc_caller_json().as_bytes()).expect("caller alloc llbc")
+    }
+
+    fn caller_alloc_local_llbc() -> Llbc {
+        Llbc::from_slice(alloc_caller_local_json().as_bytes()).expect("caller alloc local llbc")
     }
 
     fn defining_id_llbc() -> Llbc {
@@ -3046,6 +3113,90 @@ mod tests {
                 "type_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["defn", "Item"], false),
+                    "kind": "Opaque",
+                    "src": "Normal"
+                }],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn use_local() -> *mut Local { alloc::<Local>() }` calling an
+    /// Opaque import of `alloc`. `caller::Local` is absent from the
+    /// defining crate, so remapping the caller's generics is
+    /// `remap-adt-foreign-nominal`.
+    fn alloc_caller_local_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
+        let local_ty = json!({"Adt": {"id": 0, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
+        let star_mut_local = json!({"RawPtr": [local_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "alloc"], false),
+                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_t.clone()},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "T"}],
+                            "const_generics": [],
+                            "trait_clauses": []
+                        },
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["caller", "use_local"], true),
+                        "signature": {"is_unsafe": false, "inputs": [], "output": star_mut_local.clone()},
+                        "body": {"Unstructured": {
+                            "span": span,
+                            "locals": {
+                                "arg_count": 0,
+                                "locals": [local(0, None, &star_mut_local)]
+                            },
+                            "body": [
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                                    "call": {
+                                        "func": {"Regular": {
+                                            "kind": {"Fun": 0},
+                                            "generics": {"regions": [], "types": [local_ty], "const_generics": [], "trait_refs": []}
+                                        }},
+                                        "args": []
+                                    },
+                                    "dest": place(0, &star_mut_local),
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }}}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                            ]
+                        }}
+                    }
+                ],
+                "global_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["caller", "Local"], true),
                     "kind": "Opaque",
                     "src": "Normal"
                 }],

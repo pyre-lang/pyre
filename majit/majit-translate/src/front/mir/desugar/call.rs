@@ -11745,14 +11745,16 @@ impl<'a> Lowering<'a> {
     /// `leaf__inst_<types>` from the call site's type arguments, and
     /// enqueue the `SpecRequest` `declare_spec` stamps from
     /// `substituted_signature` (`dont_look_inside_return_token` of the
-    /// substituted output).
+    /// substituted output). A remap of those arguments into the defining
+    /// crate that cannot be established is `LowerError`
+    /// (`FunctionReprBase.call` / `MixLevelHelperAnnotator.finish_annotate`).
     pub(in crate::front::mir) fn residual_generic_fun_segments(
         &self,
         fd: &FunDecl,
         generics: &serde_json::Value,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, LowerError> {
         if !crate::front::clause_spec::decl_is_generic(fd) {
-            return None;
+            return Ok(None);
         }
         // A HOST_ENV ExtRegistry object is one builtin. Naming each
         // instantiation `leaf__inst_<types>` crate-strips to a prefix
@@ -11761,7 +11763,7 @@ impl<'a> Lowering<'a> {
         // template. Keep the unspecialized path (`enqueue_spec` already
         // refuses a host builtin).
         if self.callee_is_host_builtin(fd) {
-            return None;
+            return Ok(None);
         }
         // Opaque import: `JitPolicy.look_inside_graph` reads
         // `_jit_look_inside_` off the defining funcobj. The caller's
@@ -11785,20 +11787,23 @@ impl<'a> Lowering<'a> {
                     .is_none();
             });
             if !residual_free {
-                return None;
+                return Ok(None);
             }
         } else {
             if !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
-                return None;
+                return Ok(None);
             }
             // Impl methods go through `enqueue_spec` (`cachedgraph`). A free
             // function is the residual whose address `jit_fnaddr` publishes
             // per instantiation.
             if impl_method_owner_for_fundecl(self.llbc, fd).is_some() {
-                return None;
+                return Ok(None);
             }
         }
-        let names = crate::front::clause_spec::residual_inst_type_names(generics, self.llbc)?;
+        let Some(names) = crate::front::clause_spec::residual_inst_type_names(generics, self.llbc)
+        else {
+            return Ok(None);
+        };
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let leaf = fd
             .item_meta
@@ -11810,8 +11815,8 @@ impl<'a> Lowering<'a> {
             "{leaf}{}",
             majit_ir::helper_fnaddr::residual_inst_suffix(&name_refs)
         );
-        self.enqueue_residual_inst(fd, generics, leaf.clone());
-        Some(spec_segments(self.llbc, fd, &leaf))
+        self.enqueue_residual_inst(fd, generics, leaf.clone())?;
+        Ok(Some(spec_segments(self.llbc, fd, &leaf)))
     }
 
     /// `FunctionDesc.cachedgraph` for a residual `leaf__inst_*` copy.
@@ -11828,13 +11833,20 @@ impl<'a> Lowering<'a> {
     /// GraphStore header stamped `ref` with a Void call result fails
     /// `getcalldescr` (`FUNC.RESULT != RESULT`). `llmemory.GCREF` is a
     /// distinct residual (`SomePtr`); `specialize_argtype` still mints
-    /// one copy per `T`. The same stub is kept when remapping the
-    /// caller's generics into the defining crate fails.
-    fn enqueue_residual_inst(&self, fd: &FunDecl, generics: &serde_json::Value, leaf: String) {
+    /// one copy per `T`. Remapping the caller's generics into the
+    /// defining crate is the same decision as `FunctionReprBase.call`
+    /// / `MixLevelHelperAnnotator.finish_annotate`: a substitution that
+    /// cannot be established is a lowering error, not a template stub.
+    fn enqueue_residual_inst(
+        &self,
+        fd: &FunDecl,
+        generics: &serde_json::Value,
+        leaf: String,
+    ) -> Result<(), LowerError> {
         let Some((types, const_generics)) =
             crate::front::clause_spec::concrete_type_args(generics, self.llbc)
         else {
-            return;
+            return Ok(());
         };
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
@@ -11873,14 +11885,14 @@ impl<'a> Lowering<'a> {
                 t.starts_with("raw:") || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
             })
         {
-            return;
+            return Ok(());
         }
         let trait_refs =
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)
                 .unwrap_or_default();
         if crate::front::clause_spec::decl_has_unstructured_body(fd) {
             let Some(spec) = self.spec else {
-                return;
+                return Ok(());
             };
             spec.borrow_mut()
                 .enqueue(crate::front::clause_spec::SpecRequest {
@@ -11891,12 +11903,13 @@ impl<'a> Lowering<'a> {
                     const_generics,
                     bindings: crate::front::repr_binding::BindingKey::all_one(),
                 });
-            return;
+            return Ok(());
         }
         let Some(cross) = self.cross_crate else {
-            return;
+            return Ok(());
         };
         let path = fd.item_meta.name_path();
+        let mut result = Ok(());
         cross.with_crates(&mut |crates| {
             let Some((def_idx, def_fd)) =
                 crate::front::clause_spec::unique_local_unstructured(crates, &path)
@@ -11913,11 +11926,8 @@ impl<'a> Lowering<'a> {
             );
             let (trait_refs, types, const_generics) = match remapped {
                 Ok(args) => args,
-                Err(_) => {
-                    // Remap failed: do not enqueue. The Call still names
-                    // `leaf__inst_*` (`annlowlevel.specialize` /
-                    // `FunctionReprBase.call`); `materialize_residual_inst`
-                    // keeps the template stub, as for an unrooted `ref`.
+                Err(e) => {
+                    result = Err(LowerError::Unsupported(format!("{path}: {e}")));
                     return;
                 }
             };
@@ -11933,6 +11943,7 @@ impl<'a> Lowering<'a> {
                     bindings: crate::front::repr_binding::BindingKey::all_one(),
                 });
         });
+        result
     }
 
     /// Impl method named by a `TraitImpl` trait ref, specialized when that
@@ -12327,49 +12338,43 @@ impl<'a> Lowering<'a> {
         bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<(Vec<String>, Option<(String, String, Option<String>)>), LowerError> {
         match &reg.kind {
-            CallKind::Fun(FunId::Regular { id }) => self
-                .llbc
-                .fn_by_id(*id)
-                .map(|fd| {
-                    // A Charon-monomorphized callee is its own instance; its
-                    // generics were substituted before the call was emitted.
-                    if let Some(leaf) = instance_leaf(self.llbc, fd) {
-                        return (spec_segments(self.llbc, fd, &leaf), None);
-                    }
-                    // Blanket `impl<T, U: From<T>> Into<U> for T`
-                    // (core::convert) — `x.into()` is `U::from(x)`.
-                    // The callsite's resolved `U: From<T>` obligation
-                    // names the concrete From impl, so devirtualize to
-                    // that impl's `from` the way rustc's
-                    // monomorphization does.  The blanket body itself
-                    // is generic-trait shaped and never lifts: run this
-                    // before `enqueue_spec` copies it.  (The reflexive
-                    // `Identity` outcome is intercepted at `lower_call`
-                    // before reaching here.)
-                    // Blanket `TryInto::try_into` is the same forward
-                    // to `U::try_from(self)` (`ClassDesc.lookup`).
-                    if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg)
-                    {
-                        return (segments, None);
-                    }
-                    if let Some(segments) = self.specialized_fun_segments(fd, reg, bindings) {
-                        return (segments, None);
-                    }
-                    if let Some(segments) = self.residual_generic_fun_segments(fd, &reg.generics) {
-                        return (segments, None);
-                    }
-                    if let Some(segments) =
-                        trait_default_call_segments(self.llbc, fd, &reg.generics)
-                    {
-                        return (segments, None);
-                    }
-                    self.unspecialized_fun_segments(fd)
-                })
-                .ok_or_else(|| {
+            CallKind::Fun(FunId::Regular { id }) => {
+                let fd = self.llbc.fn_by_id(*id).ok_or_else(|| {
                     LowerError::Schema(format!(
                         "bb{mir_bb}: Call references unknown FunDecl id {id}"
                     ))
-                }),
+                })?;
+                // A Charon-monomorphized callee is its own instance; its
+                // generics were substituted before the call was emitted.
+                if let Some(leaf) = instance_leaf(self.llbc, fd) {
+                    return Ok((spec_segments(self.llbc, fd, &leaf), None));
+                }
+                // Blanket `impl<T, U: From<T>> Into<U> for T`
+                // (core::convert) — `x.into()` is `U::from(x)`.
+                // The callsite's resolved `U: From<T>` obligation
+                // names the concrete From impl, so devirtualize to
+                // that impl's `from` the way rustc's
+                // monomorphization does.  The blanket body itself
+                // is generic-trait shaped and never lifts: run this
+                // before `enqueue_spec` copies it.  (The reflexive
+                // `Identity` outcome is intercepted at `lower_call`
+                // before reaching here.)
+                // Blanket `TryInto::try_into` is the same forward
+                // to `U::try_from(self)` (`ClassDesc.lookup`).
+                if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg) {
+                    return Ok((segments, None));
+                }
+                if let Some(segments) = self.specialized_fun_segments(fd, reg, bindings) {
+                    return Ok((segments, None));
+                }
+                if let Some(segments) = self.residual_generic_fun_segments(fd, &reg.generics)? {
+                    return Ok((segments, None));
+                }
+                if let Some(segments) = trait_default_call_segments(self.llbc, fd, &reg.generics) {
+                    return Ok((segments, None));
+                }
+                Ok(self.unspecialized_fun_segments(fd))
+            }
             CallKind::Fun(FunId::Other(v)) => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: CallKind::Fun(Other) not yet supported: {v}"
             ))),
