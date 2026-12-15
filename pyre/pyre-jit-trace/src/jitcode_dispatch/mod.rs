@@ -5078,7 +5078,7 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
                     pin.reload(&mut live);
                     let hash = live.get_uhash();
                     pin.reload(&mut live);
-                    let _subwalk_jd = crate::state::note_inline_subwalk_start(
+                    let subwalk_jd = crate::state::note_inline_subwalk_start(
                         (hash, live.clone()),
                         Some(index),
                         &recursive_call_argboxes(
@@ -5098,7 +5098,11 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
                     // An unlowered op aborts; it does not residualize
                     // `recursive_call_*`.
                     inline_call::keep_residual_recordings_across_suspend::<Sym>();
-                    inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
+                    if subwalk_jd.is_some() {
+                        inline_call::resume_portal_call_caller_by_dest_write::<Sym>();
+                    } else {
+                        inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
+                    }
                     let walked = match inline_call::run_driver_portal_subwalk(
                         ctx,
                         op.pc,
@@ -5591,7 +5595,7 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     pin.reload(&mut live);
     let hash = live.get_uhash();
     pin.reload(&mut live);
-    let _subwalk_jd = crate::state::note_inline_subwalk_start(
+    let subwalk_jd = crate::state::note_inline_subwalk_start(
         (hash, live.clone()),
         Some(index),
         &recursive_call_argboxes(
@@ -5607,7 +5611,11 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
     );
     pin.reload(&mut live);
     inline_call::keep_residual_recordings_across_suspend::<Sym>();
-    inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
+    if subwalk_jd.is_some() {
+        inline_call::resume_portal_call_caller_by_dest_write::<Sym>();
+    } else {
+        inline_call::resume_perform_call_caller_by_dest_write::<Sym>();
+    }
     let walked = match inline_call::run_recursive_portal_subwalk(
         ctx,
         op.pc,
