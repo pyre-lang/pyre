@@ -1374,9 +1374,9 @@ impl BlackholeInterpreter {
     /// or Err(JitException) for JIT-level control flow exits.
     pub fn resume_mainloop(&mut self, current_exc: i64) -> Result<i64, JitException> {
         let explicit_roots = self.chain_needs_run_rooting();
-        let _jitted = crate::JittedGuard::enter();
+        let jitted = crate::JittedGuard::enter();
         let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
-        self.resume_mainloop_in_chain(current_exc, explicit_roots)
+        self.resume_mainloop_in_chain(current_exc, explicit_roots, &jitted)
     }
 
     #[cold]
@@ -1414,18 +1414,22 @@ impl BlackholeInterpreter {
 
     /// `blackhole.py` `_resume_mainloop` inside an active `JittedGuard` and
     /// `BhProbePhase("blackhole")` (entered once by [`run_forever_with_portal`]
-    /// or [`Self::resume_mainloop`]).
+    /// or [`Self::resume_mainloop`]). The flag is restored around this frame's
+    /// exception handling and return, so only bytecode dispatch sees
+    /// `we_are_jitted()` true — the scope `run_with_rooting` has.
     #[inline]
     pub(crate) fn resume_mainloop_in_chain(
         &mut self,
         current_exc: i64,
         explicit_roots: bool,
+        jitted: &crate::JittedGuard,
     ) -> Result<i64, JitException> {
         // `blackhole.py` `BlackholeInterpreter._resume_mainloop`:
         // If there is a current exception, raise it now
         // (it may be caught by a catch_operation in this frame).
-        if current_exc != 0 && !self.handle_exception_in_frame(current_exc) {
-            return self.propagate_frame_exception(current_exc);
+        if current_exc != 0 && !jitted.with_restored(|| self.handle_exception_in_frame(current_exc))
+        {
+            return jitted.with_restored(|| self.propagate_frame_exception(current_exc));
         }
 
         // `blackhole.py` `BlackholeInterpreter._resume_mainloop` — run the
@@ -1437,6 +1441,14 @@ impl BlackholeInterpreter {
         } else {
             self.run_with_explicit_roots()
         };
+        jitted.with_restored(|| self.finish_resume_mainloop(outcome))
+    }
+
+    /// `blackhole.py` `_resume_mainloop` after `self.run()`: the frame's
+    /// exception propagation and return-value hand-off, run with
+    /// `we_are_jitted()` restored.
+    #[inline]
+    fn finish_resume_mainloop(&mut self, outcome: BhRunOutcome) -> Result<i64, JitException> {
         if let BhRunOutcome::ContinueRunningNormally(args) = outcome {
             return Err(JitException::ContinueRunningNormally(args));
         }
@@ -4107,7 +4119,10 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // guard and one `BhProbePhase` for the loop and restore `we_are_jitted`
     // around external callbacks (`on_enter_level`, `on_leave_level`,
     // `handle_jitexception`), instead of resolving TLS and the `OnceLock` on
-    // every frame in the chain.
+    // every frame in the chain. The flag is also restored around each frame's
+    // exception handling and return (`resume_mainloop_in_chain`), so only
+    // bytecode dispatch sees `we_are_jitted()` true — the scope
+    // `run_with_rooting` has.
     let jitted = crate::JittedGuard::enter();
     let _bh_phase = majit_gc::BhProbePhase::enter("blackhole");
     loop {
@@ -4120,7 +4135,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
         }
         // `blackhole.py` `_run_forever`
         debug_assert!(explicit_roots || !bh.chain_needs_run_rooting());
-        match bh.resume_mainloop_in_chain(bh.pending_exc, explicit_roots) {
+        match bh.resume_mainloop_in_chain(bh.pending_exc, explicit_roots, &jitted) {
             Ok(exc) => {
                 bh.pending_exc = exc;
             }

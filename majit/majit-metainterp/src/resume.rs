@@ -9844,78 +9844,41 @@ where
     let empty_virtuals = rd_virtuals.is_none_or(|v| v.is_empty());
     let skip_prepare = !resuming_after_guard_not_forced && empty_virtuals && empty_pending;
 
-    // Fast path (`resume.py blackhole_from_resumedata`): when there are no
-    // virtuals, no pending fields, no virtualizable, and `vref_size == 0`,
-    // neither `consume_vref_and_vable` nor the frame-rebuild loop allocates
-    // on the GC heap, so `bind_deadframe_root` (TLS shadow-stack push/pop of
-    // `Reader.code`) can be skipped. Debug builds assert zero collections.
-    let mut needs_root_guard = !(skip_prepare && vinfo.is_none());
-    let mut deferred_vref_size = 0i32;
-    if !needs_root_guard {
-        let (ptr, len) = Reader::bound_payload(resumereader.resumecodereader.code_addr());
-        let mut cur_pos = resumereader.resumecodereader.cur_pos;
-        let mut items_read = resumereader.resumecodereader.items_read;
-        let _vable_size = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
-        if ginfo.is_some() {
-            let _ginfo_item = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
-        }
-        deferred_vref_size = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
-        resumereader.resumecodereader.cur_pos = cur_pos;
-        resumereader.resumecodereader.items_read = items_read;
-        if deferred_vref_size != 0 {
-            needs_root_guard = true;
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    let unrooted_gc_counts = if !needs_root_guard && majit_gc::gc_sync::is_initialized() {
-        Some(majit_gc::gc_sync::gc_query_reentrant(|gc| {
-            majit_gc::GcAllocator::collection_counts(gc)
-        }))
-    } else {
+    // `resume.py` traces `self.deadframe` and `Reader.code`. The jitframe
+    // is the `DeadFrame` owner slot; bind registers MiniMark numbering.
+    // The guard keeps the reader from moving. `numb_next_item` indexes
+    // `Reader.code` for the rest of this window (`ResumeGuardDescr.rd_numb`
+    // holds the numbering). Frame reconstruction calls `resolve_jitcode`
+    // and `handle_rvmprof_enter`, which may collect, so the root is held
+    // across the frame loop too.
+    let mut resumereader = resumereader.bind_deadframe_root();
+    let _resume_roots = if resuming_after_guard_not_forced {
+        Some(prepare_resume_heap_with_roots(
+            &mut *resumereader,
+            None,
+            None,
+        ))
+    } else if skip_prepare {
         None
-    };
-
-    if needs_root_guard {
-        return blackhole_from_resumedata_rooted(
-            resumereader,
-            builder,
-            resolve_jitcode,
+    } else {
+        Some(prepare_resume_heap_with_roots(
+            &mut *resumereader,
             rd_virtuals,
             rd_guard_pendingfields,
-            vrefinfo,
-            vinfo,
-            ginfo,
-            resuming_after_guard_not_forced,
-            skip_prepare,
-            deferred_vref_size,
-            numb_root,
-            _cc_guard,
-        );
-    }
+        ))
+    };
 
+    // resume.py blackhole_from_resumedata: consume_vref_and_vable
+    resumereader.consume_vref_and_vable(vrefinfo, vinfo, ginfo);
     drop(_cc_guard);
 
-    let result = rebuild_bh_frames(
-        &mut resumereader,
+    rebuild_bh_frames(
+        &mut *resumereader,
         builder,
         &resolve_jitcode,
         vinfo,
         numb_root,
-    );
-
-    #[cfg(debug_assertions)]
-    if let Some(before) = unrooted_gc_counts {
-        debug_assert_eq!(
-            majit_gc::gc_sync::gc_query_reentrant(|gc| {
-                majit_gc::GcAllocator::collection_counts(gc)
-            }),
-            before,
-            "blackhole_from_resumedata collected on unrooted fast path",
-        );
-    }
-
-    result
+    )
 }
 
 #[inline(always)]
@@ -9960,62 +9923,6 @@ where
     let virtualizable_ptr = reader.virtualizable_ptr;
     let curbh = curbh.expect("blackhole_from_resumedata: resume data contains no frame");
     (curbh, virtualizable_ptr)
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn blackhole_from_resumedata_rooted<'a, 'jc, F>(
-    mut resumereader: ResumeDataDirectReader<'a>,
-    builder: &mut crate::blackhole::BlackholeInterpBuilder,
-    resolve_jitcode: F,
-    rd_virtuals: Option<&'a [VirtualInfo]>,
-    rd_guard_pendingfields: Option<&[majit_ir::GuardPendingFieldEntry]>,
-    vrefinfo: Option<&dyn VRefInfo>,
-    vinfo: Option<&dyn VirtualizableInfo>,
-    ginfo: Option<&dyn GreenfieldInfo>,
-    resuming_after_guard_not_forced: bool,
-    skip_prepare: bool,
-    deferred_vref_size: i32,
-    numb_root: &'a majit_ir::NumberingRef,
-    _cc_guard: crate::CriticalCodeGuard,
-) -> (Box<BlackholeInterpreter>, i64)
-where
-    F: Fn(i32, i32) -> Option<ResolvedJitCode<'jc>>,
-{
-    let mut resumereader = resumereader.bind_deadframe_root();
-    let _resume_roots = if resuming_after_guard_not_forced {
-        Some(prepare_resume_heap_with_roots(
-            &mut *resumereader,
-            None,
-            None,
-        ))
-    } else if skip_prepare {
-        None
-    } else {
-        Some(prepare_resume_heap_with_roots(
-            &mut *resumereader,
-            rd_virtuals,
-            rd_guard_pendingfields,
-        ))
-    };
-
-    if skip_prepare && vinfo.is_none() {
-        if deferred_vref_size != 0 {
-            resumereader.consume_virtualref_pairs(vrefinfo, deferred_vref_size);
-        }
-    } else {
-        resumereader.consume_vref_and_vable(vrefinfo, vinfo, ginfo);
-    }
-    drop(_cc_guard);
-
-    rebuild_bh_frames(
-        &mut *resumereader,
-        builder,
-        &resolve_jitcode,
-        vinfo,
-        numb_root,
-    )
 }
 
 #[cold]
