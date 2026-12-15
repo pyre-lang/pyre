@@ -228,31 +228,12 @@ fn newrustvec_item_lltype(
 
 fn seed_variable(legacy_var: &Variable) -> Variable {
     let var = Variable::new();
-    // Copy the precise per-`Variable.annotation` `SomeValue` shell
-    // from the legacy Variable onto the freshly minted one,
-    // matching upstream `_setbinding(v, s_value)` semantics
-    // (`rpython/annotator/annrpython.py`).
-    //
-    // Source: tests that hand-seed annotations call
-    // `legacy_annotator::setbinding(&legacy_var, ty)` before
-    // reaching here;
-    // the production `addpendingblock` flowin path leaves
-    // `legacy_var.annotation` empty so the fresh Variable
-    // starts unannotated and flowin populates it via `setbinding`.
-    // The dual-gate baseline that calls `legacy_annotator::annotate`
-    // runs AFTER specialize completes (cutover.rs:dual_gate_check /
-    // dual_gate_check_with_registry baseline section), so the wider
-    // legacy lift never reaches this site.
-    //
-    // An empty `legacy_var.annotation` slot (unpopulated or
-    // `ValueType::Unknown`) leaves the fresh `Variable.annotation`
-    // empty — the rtyper then fails at `bindingrepr` with `KeyError:
-    // no binding for arg` on first touch, surfacing the producer-
-    // side gap rather than silently bridging to `GcRef` via a
-    // fabricated `SomeInstance(None)` shell.
-    if let Some(s) = legacy_var.annotation.borrow().as_ref() {
-        *var.annotation.borrow_mut() = Some(s.clone());
-    }
+    // `buildflowgraph` Variables start unbound;
+    // `annrpython.py` `bindinputargs` is the first `setbinding`.
+    // `MixLevelHelperAnnotator.getgraph` / `finish_annotate` bind
+    // helper graphs; `lltype.getfunctionptr` reads `concretetype`
+    // (`_getconcretetype`). Copying `legacy_var.annotation` onto the
+    // twin left a first-visit leftover for `bindinputargs`.
     // Live fn dests carry `Ptr(FuncType)` (`FunctionsPBCRepr.lowleveltype`);
     // copy that stamp onto the twin. A spelled `null_fn` dest is
     // `NoneRepr` Void (`fn_null_constant`) and is not a fn-ptr, so this
@@ -260,8 +241,7 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     crate::model::FunctionGraph::copy_fn_ptr_concretetype(legacy_var, &var);
     // The annotator holds `SomeInteriorPtr` (`llannotation.py`);
     // `InteriorPtrRepr.lowleveltype` is the carrier (`rptr.py`
-    // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype
-    // and keep the source annotation on the twin.
+    // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype.
     copy_interior_ptr_concretetype(legacy_var, &var);
     var
 }
@@ -269,8 +249,8 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
 /// Carry an already-lowered interior reference across the adapter boundary.
 /// `rptr.py InteriorPtrRepr.__init__` / `llannotation.py annotation_to_lltype`
 /// use Ptr(Interior {ptr: Ptr(PARENTTYPE), index: Signed}) for indexed
-/// references, or Ptr(PARENTTYPE) without an index. The twin keeps
-/// `SomeInteriorPtr`; only `concretetype` is the carrier.
+/// references, or Ptr(PARENTTYPE) without an index. Copy only
+/// `concretetype`; `bindinputargs` / `flowin` bind the twin.
 fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
@@ -8836,25 +8816,20 @@ mod tests {
     }
 
     #[test]
-    fn seed_variable_attaches_lifted_annotation_observable_via_clone() {
+    fn seed_variable_leaves_annotation_unbound_for_bindinputargs() {
+        // `buildflowgraph` Variables start unbound;
+        // `annrpython.py` `bindinputargs` is the first `setbinding`.
         let mut graph = LegacyGraph::new("seed_test");
         let vars = mint_vars(&mut graph, 8); // vars[0..8]
         let legacy_var = vars[7].clone();
         setbinding(&legacy_var, ValueType::Int);
         let var = seed_variable(&legacy_var);
-
-        // Reference semantics: the annotation Rc-shares across clones
-        // (flowspace/model.rs), so a clone observes the same
-        // shell instance.
-        let clone = var.clone();
-        let clone_ann = clone.annotation.borrow();
-        let shell = clone_ann
-            .as_ref()
-            .expect("seed_variable must populate annotation slot");
         assert!(
-            matches!(shell.as_ref(), SomeValue::Integer(_)),
-            "annotation must round-trip the lifted SomeInteger shell"
+            var.annotation.borrow().is_none(),
+            "lift twin must start unbound so bindinputargs is the first binding"
         );
+        let clone = var.clone();
+        assert!(clone.annotation.borrow().is_none());
     }
 
     #[test]
@@ -8895,14 +8870,10 @@ mod tests {
                 SomeInteriorPtr::new(interior),
             )));
             let allocated_twin = seed_variable(&allocated);
-            assert_eq!(
-                allocated_twin.annotation.borrow().as_deref(),
-                allocated.annotation.borrow().as_deref()
+            assert!(
+                allocated_twin.annotation.borrow().is_none(),
+                "lift twin starts unbound; InteriorPtr is a concretetype carrier"
             );
-            assert!(matches!(
-                allocated_twin.annotation.borrow().as_deref(),
-                Some(SomeValue::InteriorPtr(_))
-            ));
             assert_eq!(allocated_twin.concretetype(), Some(carrier.clone()));
             carriers.push(carrier);
         }
@@ -8977,11 +8948,8 @@ mod tests {
 
         let twin_index = seed_variable(&index);
         let twin_item = seed_variable(&item_var);
-        let twin_tuple = SomeTuple::new(vec![
-            twin_index.annotation.borrow().as_deref().unwrap().clone(),
-            twin_item.annotation.borrow().as_deref().unwrap().clone(),
-        ]);
-        assert_eq!(twin_tuple.items, source_tuple.items);
+        assert!(twin_index.annotation.borrow().is_none());
+        assert!(twin_item.annotation.borrow().is_none());
         assert_eq!(twin_item.concretetype(), Some(carrier));
     }
 
@@ -9045,26 +9013,12 @@ mod tests {
             "map must seed both the inputarg and the op result"
         );
         assert!(
-            matches!(
-                map[&vars[1]]
-                    .annotation
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.as_ref().clone()),
-                Some(SomeValue::Integer(_))
-            ),
-            "inputarg slot 1 (Int) must be seeded with SomeInteger"
+            map[&vars[1]].annotation.borrow().is_none(),
+            "inputarg twin starts unbound; bindinputargs is the first binding"
         );
         assert!(
-            matches!(
-                map[&vars[2]]
-                    .annotation
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.as_ref().clone()),
-                Some(SomeValue::Instance(_))
-            ),
-            "op-result slot 2 (Ref) must be seeded with SomeInstance(classdef=None)"
+            map[&vars[2]].annotation.borrow().is_none(),
+            "op-result twin starts unbound; flowin setbinding is the first binding"
         );
     }
 

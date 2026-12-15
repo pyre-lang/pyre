@@ -25780,6 +25780,11 @@ mod tests {
         let entry_key = FunctionPathKey::from_segments(["shared_int_value"]);
         registry.register_callee(entry_key.clone(), signature, lifted);
         let (annotator, _) = registry.ensure_session().expect("session must initialize");
+        let s_int = crate::annotator::model::SomeValue::Integer(
+            crate::annotator::model::SomeInteger::default(),
+        );
+        let start = stale.borrow().startblock.clone();
+        annotator.addpendingblock(&stale, &start, &[Some(s_int)]);
         let stale_blocks = stale.borrow().iterblocks();
         for block in &stale_blocks {
             let bkey = BlockKey::of(block);

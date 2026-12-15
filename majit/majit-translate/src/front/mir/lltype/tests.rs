@@ -2804,6 +2804,14 @@ fn std_cell_gc_owner_refcell_field_borrow_accessor_annotates() {
     let getter_sig = Signature::new(vec!["self".into()], None, None);
     let getter_py = lift_callee_to_pygraph(&getter_graph, getter_sig.clone(), &registry)
         .unwrap_or_else(|e| panic!("lift_callee active_cell: {e}; {getter_dump}"));
+    let py_start = getter_py.graph.borrow().startblock.clone();
+    let getter_cells_cached = derive_subject_inputcells(&getter_graph, Some(&ann.bookkeeper))
+        .unwrap_or_else(|e| panic!("active_cell cached inputcells: {e:?}; {getter_dump}"));
+    let getter_opt_cached: Vec<Option<SomeValue>> =
+        getter_cells_cached.into_iter().map(Some).collect();
+    ann.addpendingblock(&getter_py.graph, &py_start, &getter_opt_cached);
+    ann.complete_pending_blocks()
+        .unwrap_or_else(|e| panic!("cached active_cell annotate blocked: {e}; {getter_dump}"));
     let crate::flowspace::model::Hlvalue::Variable(cached_return) =
         getter_py.graph.borrow().getreturnvar()
     else {
@@ -27140,9 +27148,8 @@ fn option_remaining_pointer_mut_ref_question_mark_annotates_nullable_cell() {
         owner_classdef.borrow().attrs.contains_key("value"),
         "Owner.value FORCE attribute exists; owner_key={owner_key}"
     );
-    // `seed_variable` copies `Variable.annotation` onto the twin
-    // (`flowspace_adapter.rs`). `bindinputargs` (`annrpython.py`)
-    // assumes unbound args on first visit, so lift before the
+    // `seed_variable` leaves the twin unbound. `bindinputargs`
+    // (`annrpython.py`) is the first binding, so lift before the
     // legacy annotate that writes those cells.
     let registry = CallRegistry::new(ann.bookkeeper.clone());
     let spec_sig = Signature::new(vec!["residual".into()], None, None);
