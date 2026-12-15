@@ -107,6 +107,61 @@ fn cell_adapter_publishes_every_root_before_unpacking_handles() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// `PyError::pin` leaves its slot on the caller's bracket; an adapter bracket
+/// under it would truncate that slot on return.
+#[test]
+fn pyerror_pin_adapter_opens_no_root_bracket() {
+    let directory = std::env::temp_dir().join(format!(
+        "fnaddr-pin-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let pyerror = TyShape::Adt {
+        path: "pyre_interpreter::error::PyError".to_string(),
+        args: Vec::new(),
+    };
+    let target = SymbolicFnaddrTarget {
+        path: "error::PyError::pin".to_string(),
+        abi: Some("ww>w".to_string()),
+        exception_transformed: false,
+        decl: Some(SymbolicTargetDecl {
+            public: true,
+            is_local: true,
+            is_generic: false,
+            is_method: true,
+            is_unsafe: false,
+            inputs: vec![
+                TyShape::Ref {
+                    mutable: true,
+                    sized: true,
+                    pointee: Box::new(pyerror),
+                },
+                TyShape::BorrowedScalarAdt {
+                    mutable: false,
+                    path: "pyre_object::gc_roots::RootScope".to_string(),
+                },
+            ],
+            output: TyShape::Int {
+                signed: false,
+                bits: 64,
+            },
+        }),
+        decl_path: Some("pyre_interpreter::error::PyError::pin".to_string()),
+        cell_args: Vec::new(),
+    };
+    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), &[target]);
+    let generated =
+        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
+    assert!(generated.contains("PyError::pin("), "{generated}");
+    assert!(generated.contains("let mut a0_h"), "{generated}");
+    assert!(!generated.contains("push_roots()"), "{generated}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 fn word_ptr() -> TyShape {
     TyShape::RawPtr {
         mutable: true,
