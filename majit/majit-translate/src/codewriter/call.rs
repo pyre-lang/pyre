@@ -13676,6 +13676,37 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
         .collect()
 }
 
+/// One callee parameter: its `FUNC.ARGS` type and the annotations it
+/// carries (one per family member that annotated it).
+pub(crate) type CalleeParam = (
+    crate::model::ValueType,
+    Vec<Rc<crate::annotator::model::SomeValue>>,
+);
+
+/// Annotation of each parameter `graph_arg_types` lists, in the same order.
+fn graph_arg_annotations(
+    graph: &FunctionGraph,
+) -> Vec<Option<Rc<crate::annotator::model::SomeValue>>> {
+    let start = graph.block(graph.startblock);
+    if !start.inputargs.is_empty() {
+        return start
+            .inputargs
+            .iter()
+            .map(|arg| arg.annotation.borrow().clone())
+            .collect();
+    }
+    start
+        .operations
+        .iter()
+        .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
+        .map(|op| {
+            op.result
+                .as_ref()
+                .and_then(|var| var.annotation.borrow().clone())
+        })
+        .collect()
+}
+
 /// Map a calldescr argument/result class onto the word-ABI string
 /// `calldescr_abi_for_path` publishes (`"ww>w"`-style).
 fn calldescr_class_to_abi_char(c: char) -> Option<char> {
@@ -14281,28 +14312,42 @@ impl CallControl {
         Some((path, graph))
     }
 
-    /// Parameter types of `target`'s graph, the `FUNC.ARGS` that `rpbc.py`
-    /// call rtyping converts every argument into (`hop.inputargs`), together
+    /// Parameters of `target`'s graph, the `FUNC.ARGS` that `rpbc.py`
+    /// call rtyping converts every argument into (`hop.inputargs`): each
+    /// parameter's type and its annotation, which names the repr, together
     /// with that graph so a caller can inspect the same startblock formals.
     pub(crate) fn callee_arg_types(
         &self,
         target: &CallTarget,
-    ) -> Option<(Vec<crate::model::ValueType>, std::rc::Rc<FunctionGraph>)> {
+    ) -> Option<(Vec<CalleeParam>, std::rc::Rc<FunctionGraph>)> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
-        Some((graph_arg_types(&graph), graph))
+        let params = graph_arg_types(&graph)
+            .into_iter()
+            .zip(graph_arg_annotations(&graph))
+            .map(|(ty, s)| (ty, s.into_iter().collect()))
+            .collect();
+        Some((params, graph))
     }
 
-    /// Parameter types shared by an indirect-call family (`rpbc.py`
+    /// Parameters shared by an indirect-call family (`rpbc.py`
     /// `FunctionReprBase.call` converts through the family's `row_of_graphs`
-    /// signature): read off the first registered member.
-    pub(crate) fn family_arg_types(
-        &self,
-        graphs: &[CallPath],
-    ) -> Option<Vec<crate::model::ValueType>> {
-        graphs
+    /// signature): the types read off the first registered member, and
+    /// every registered member's annotation of each parameter.
+    pub(crate) fn family_arg_types(&self, graphs: &[CallPath]) -> Option<Vec<CalleeParam>> {
+        let members: Vec<_> = graphs
             .iter()
-            .find_map(|path| self.function_graphs.get(path))
-            .map(|graph| graph_arg_types(&graph))
+            .filter_map(|path| self.function_graphs.get(path))
+            .collect();
+        let mut params: Vec<CalleeParam> = graph_arg_types(members.first()?)
+            .into_iter()
+            .map(|ty| (ty, Vec::new()))
+            .collect();
+        for graph in &members {
+            for (param, s) in params.iter_mut().zip(graph_arg_annotations(graph)) {
+                param.1.extend(s);
+            }
+        }
+        Some(params)
     }
 
     /// Register kind of a value of type `ty` (`history.getkind`), `None`
