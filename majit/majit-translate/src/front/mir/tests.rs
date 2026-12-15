@@ -56565,6 +56565,58 @@ fn assert_split_once_diamond(graph: &crate::model::FunctionGraph, residual: &str
     );
 }
 
+/// A user module named `str` is not `core::str`; `split_once` stays a
+/// residual call (`specialcase.py` `register_flow_sc` keys special cases
+/// by callable identity).
+#[test]
+fn user_str_module_split_once_stays_a_call() {
+    let str_ty = str_ref_ty();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_split_once_str",
+            &["mycrate", "str", "split_once"],
+            &[str_ty.clone(), str_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_split_once_str",
+    )
+    .expect("lower mycrate::str::split_once(&str)");
+    let paths = oefmt_call_paths(&graph);
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some("split_once")),
+        "user str::split_once must remain residual: {paths:#?}"
+    );
+    let has_find = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == "find"
+        )
+    });
+    assert!(
+        !has_find,
+        "user str::split_once must not become Method find; paths={paths:#?} graph={}",
+        graph.dump()
+    );
+}
+
 /// Lowered `str::strip_prefix` annotates and rtypes: `startswith` →
 /// `ll_startswith`, `__getslice_rangefrom` → `ll_stringslice_startonly`.
 /// A `char` literal folds to a UTF-8 string constant
@@ -94572,6 +94624,49 @@ fn fmt_collapse_admits_a_str_ref_interpolant() {
             }
         }
     }
+}
+
+/// A field-read interpolant typed `Ref("Wtf8Buf")` is not admitted;
+/// `Ref("String")` is, matching the other typed producers.
+#[test]
+fn fmt_collapse_rejects_a_wtf8_field_read_interpolant() {
+    use super::fmt_value_renders_via_rstr;
+    use crate::flowspace::model::Variable;
+    use crate::model::{FieldDescriptor, FunctionGraph, OpKind, SpaceOperation, ValueType};
+
+    let mut graph = FunctionGraph::new("fmt_collapse_wtf8_field_read");
+    let b0 = graph.create_block();
+
+    let base = Variable::new();
+    graph.block_mut(b0).inputargs = vec![base.clone()];
+    let wtf8 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(wtf8.clone()),
+        kind: OpKind::FieldRead {
+            base: base.clone(),
+            field: FieldDescriptor::new("wtf8", Some("Owner".to_string())),
+            ty: ValueType::Ref(Some("Wtf8Buf".into())),
+            pure: false,
+        },
+    });
+    let string = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(string.clone()),
+        kind: OpKind::FieldRead {
+            base: base.clone(),
+            field: FieldDescriptor::new("s", Some("Owner".to_string())),
+            ty: ValueType::Ref(Some("String".into())),
+            pure: false,
+        },
+    });
+    assert!(
+        !fmt_value_renders_via_rstr(&graph, &wtf8),
+        "Ref(\"Wtf8Buf\") field read must not render via rstr"
+    );
+    assert!(
+        fmt_value_renders_via_rstr(&graph, &string),
+        "Ref(\"String\") field read must render via rstr"
+    );
 }
 
 fn result_unwrap_or_call_kind(target: CallTarget, n_args: usize) -> OpKind {

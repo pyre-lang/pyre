@@ -1913,7 +1913,8 @@ pub(in crate::front::mir) fn navigate_single_arg_fmt_chain(
 /// identity. Wtf8 spellings are not admitted: their `Display` replaces
 /// lone surrogates while `ll_str` copies the bytes. An untyped
 /// producer (synthetic tests, a phi with no defining op) keeps the
-/// historical collapse.
+/// historical collapse. A typed field read is checked like the other
+/// producers.
 pub(in crate::front::mir) fn fmt_value_renders_via_rstr(
     graph: &FunctionGraph,
     var: &crate::flowspace::model::Variable,
@@ -1933,6 +1934,12 @@ pub(in crate::front::mir) fn fmt_value_renders_via_rstr(
         OpKind::UnaryOp { result_ty, .. }
         | OpKind::BinOp { result_ty, .. }
         | OpKind::Call { result_ty, .. } => result_ty,
+        OpKind::FieldRead { ty, .. } => {
+            if matches!(ty, ValueType::Unknown | ValueType::Ref(None)) {
+                return true;
+            }
+            ty
+        }
         OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) => return true,
         OpKind::ConstInt(_) | OpKind::ConstUInt(_) | OpKind::ConstBool(_) => return true,
         _ => return true,

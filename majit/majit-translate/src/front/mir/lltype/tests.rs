@@ -10678,6 +10678,107 @@ fn impl_method_owner_declines_erased_frame_box_keeps_pyframe() {
     });
 }
 
+/// `impl_method_owner` declines Method for a `Drop::drop` trait-impl
+/// method. Drop glue is a direct `simple_call` of the selected
+/// FunctionDesc (`flowcontext.py` `direct_call`). An inherent method
+/// on the same owner stays Method.
+#[test]
+fn impl_method_owner_declines_a_drop_trait_impl_method() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let meta = |name: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "name": name,
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        })
+    };
+    let guard_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
+    });
+    let guard_value = serde_json::json!({"Value": [0, guard_adt.clone()]});
+    let inherent_impl = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": guard_value.clone(),
+        "kind": "InherentImplBlock"
+    }}});
+    let trait_impl_seg = serde_json::json!({"Impl": {
+        "Ty": {"skip_binder": guard_value.clone(), "kind": "TraitImpl"},
+        "Trait": 0
+    }});
+    let method_fd = |def_id: u64, impl_seg: serde_json::Value, leaf: &str| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": meta(vec![
+                ident("fixture"),
+                impl_seg,
+                ident(leaf),
+            ]),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [{"Ref": [null, guard_adt.clone(), "Mut"]}],
+                "output": {"Tuple": []}
+            },
+            "body": {"Unstructured": {
+                "span": span.clone(),
+                "locals": {"arg_count": 1, "locals": []},
+                "body": []
+            }}
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![ident("fixture"), ident("Guard")]),
+                "kind": {"Struct": []}
+            }],
+            "fun_decls": [
+                null,
+                method_fd(1, trait_impl_seg, "drop"),
+                method_fd(2, inherent_impl, "run"),
+            ],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(vec![
+                    ident("core"),
+                    ident("ops"),
+                    ident("drop"),
+                    ident("Drop"),
+                ]),
+                "methods": [{"skip_binder": {"name": "drop"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [guard_adt.clone()], "const_generics": []}
+                },
+                "methods": []
+            }]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    with_fixture_lowering(&llbc, |lowering| {
+        let drop_fd = llbc.fn_by_id(1).expect("Drop::drop");
+        let run_fd = llbc.fn_by_id(2).expect("Guard::run");
+        assert!(
+            lowering.impl_method_owner(drop_fd).is_none(),
+            "Drop::drop is a direct simple_call, not getattr(self, \"drop\")"
+        );
+        let (_owner, leaf, _) = lowering
+            .impl_method_owner(run_fd)
+            .expect("inherent Guard::run stays Method");
+        assert_eq!(leaf, "run");
+    });
+}
+
 /// `deref_mut` on a FrameBox lowers to an alias of the receiver.
 #[test]
 fn frame_box_deref_mut_aliases_the_receiver() {

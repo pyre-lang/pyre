@@ -605,23 +605,29 @@ pub fn ll_vec_delitem_nonneg_i(l: &mut Vec<usize>, index: usize) {
     ll_vec_resize_le_i(l, newlength);
 }
 
-/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, index)")]
 pub fn ll_vec_pop_nonneg_i(l: &mut Vec<usize>, index: usize) -> usize {
     let length = ll_vec_length_i(l);
     assert!(index < length, "list pop index out of bound");
     let res = ll_vec_getitem_fast_i(l, index);
-    ll_vec_delitem_nonneg_i(l, index);
+    let newlength = length - 1;
+    ll_vec_arraymove_i(ll_vec_items_i(l), index + 1, index, newlength - index);
+    vec_set_header_word(vec_header_i(l), VEC_LEN_WORD, newlength);
     res
 }
 
-/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+/// `rlist.py ll_pop_zero` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, 0)")]
 pub fn ll_vec_pop_zero_i(l: &mut Vec<usize>) -> usize {
     let length = ll_vec_length_i(l);
     assert!(length > 0, "pop(0) from empty list");
     let res = ll_vec_getitem_fast_i(l, 0);
     let newlength = length - 1;
     ll_vec_arraymove_i(ll_vec_items_i(l), 1, 0, newlength);
-    ll_vec_resize_le_i(l, newlength);
+    vec_set_header_word(vec_header_i(l), VEC_LEN_WORD, newlength);
     res
 }
 
@@ -1085,16 +1091,23 @@ pub fn ll_vec_delitem_nonneg_r(l: &mut Vec<GCREF>, index: usize) {
     ll_vec_resize_le_r(l, newlength);
 }
 
-/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, index)")]
 pub fn ll_vec_pop_nonneg_r(l: &mut Vec<GCREF>, index: usize) -> GCREF {
     let length = ll_vec_length_r(l);
     assert!(index < length, "list pop index out of bound");
     let res = ll_vec_getitem_fast_r(l, index);
-    ll_vec_delitem_nonneg_r(l, index);
+    let newlength = length - 1;
+    ll_vec_arraymove_r(ll_vec_items_r(l), index + 1, index, newlength - index);
+    ll_vec_setitem_fast_r(l, newlength, std::ptr::null_mut());
+    vec_set_header_word(vec_header_r(l), VEC_LEN_WORD, newlength);
     res
 }
 
-/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+/// `rlist.py ll_pop_zero` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, 0)")]
 pub fn ll_vec_pop_zero_r(l: &mut Vec<GCREF>) -> GCREF {
     let length = ll_vec_length_r(l);
     assert!(length > 0, "pop(0) from empty list");
@@ -1102,7 +1115,7 @@ pub fn ll_vec_pop_zero_r(l: &mut Vec<GCREF>) -> GCREF {
     let newlength = length - 1;
     ll_vec_arraymove_r(ll_vec_items_r(l), 1, 0, newlength);
     ll_vec_setitem_fast_r(l, newlength, std::ptr::null_mut());
-    ll_vec_resize_le_r(l, newlength);
+    vec_set_header_word(vec_header_r(l), VEC_LEN_WORD, newlength);
     res
 }
 
@@ -1652,23 +1665,29 @@ pub fn ll_vec_delitem_nonneg_f(l: &mut Vec<f64>, index: usize) {
     ll_vec_resize_le_f(l, newlength);
 }
 
-/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, index)")]
 pub fn ll_vec_pop_nonneg_f(l: &mut Vec<f64>, index: usize) -> f64 {
     let length = ll_vec_length_f(l);
     assert!(index < length, "list pop index out of bound");
     let res = ll_vec_getitem_fast_f(l, index);
-    ll_vec_delitem_nonneg_f(l, index);
+    let newlength = length - 1;
+    ll_vec_arraymove_f(ll_vec_items_f(l), index + 1, index, newlength - index);
+    vec_set_header_word(vec_header_f(l), VEC_LEN_WORD, newlength);
     res
 }
 
-/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+/// `rlist.py ll_pop_zero` (`dum_nocheck`). Rust `Vec::remove` keeps its
+/// allocation, so the `_ll_list_resize_le` shrink is a length store.
+#[majit_macros::oopspec("list.pop(l, 0)")]
 pub fn ll_vec_pop_zero_f(l: &mut Vec<f64>) -> f64 {
     let length = ll_vec_length_f(l);
     assert!(length > 0, "pop(0) from empty list");
     let res = ll_vec_getitem_fast_f(l, 0);
     let newlength = length - 1;
     ll_vec_arraymove_f(ll_vec_items_f(l), 1, 0, newlength);
-    ll_vec_resize_le_f(l, newlength);
+    vec_set_header_word(vec_header_f(l), VEC_LEN_WORD, newlength);
     res
 }
 
@@ -2113,6 +2132,19 @@ mod tests {
         assert_eq!(ll_vec_pop_nonneg_r(&mut r, 1), d);
         assert_eq!(r, vec![b]);
         assert_eq!(ll_vec_length_r(&mut r), 1);
+    }
+
+    #[test]
+    fn pop_keeps_the_vec_allocation() {
+        let mut v: Vec<usize> = Vec::with_capacity(40);
+        v.extend(0..10);
+        let cap = v.capacity();
+        let ptr = v.as_ptr();
+        assert_eq!(ll_vec_pop_nonneg_i(&mut v, 9), 9);
+        assert_eq!(ll_vec_pop_zero_i(&mut v), 0);
+        assert_eq!(v, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(v.capacity(), cap);
+        assert_eq!(v.as_ptr(), ptr);
     }
 
     #[test]

@@ -714,7 +714,7 @@ pub(in crate::front::mir) fn drop_method_id(llbc: &Llbc, adt_id: u64) -> Option<
     })
 }
 
-fn impl_is_drop_trait(fd: &FunDecl, llbc: &Llbc) -> bool {
+pub(in crate::front::mir) fn impl_is_drop_trait(fd: &FunDecl, llbc: &Llbc) -> bool {
     let Some(last_ident) = fd
         .item_meta
         .name

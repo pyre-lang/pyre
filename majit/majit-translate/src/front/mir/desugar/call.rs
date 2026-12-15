@@ -12584,6 +12584,16 @@ impl<'a> Lowering<'a> {
                 if !self.first_input_is_adt(fd, adt_def_id) {
                     return None;
                 }
+                // Drop glue names one statically selected `Drop::drop`
+                // implementation: a direct `simple_call` of its
+                // FunctionDesc (`flowcontext.py` `direct_call`), not
+                // `getattr(self, "drop")`. The receiver may be an erased
+                // scalar newtype with no classdict to look `drop` up on.
+                if leaf == "drop"
+                    && crate::front::mir::gc_root_registration::impl_is_drop_trait(fd, self.llbc)
+                {
+                    return None;
+                }
                 let td = self.llbc.type_by_id(adt_def_id)?;
                 // A compiler-generated closure env is a unique known
                 // function (`{closure#N}` → its `call` / `call_once` /

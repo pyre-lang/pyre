@@ -10204,11 +10204,10 @@ impl<'a> Lowering<'a> {
 
     /// `core::str::<Impl>::contains` / `core::str::contains`.
     /// Distinct from `Range::contains`, slice `contains`, and flag-set
-    /// `contains`: those owners have no `str` path segment.  The
-    /// haystack place type is not consulted — `FMTS.contains(spec)`
-    /// materialises a `Ref` of the static whose Dedup id can share a
-    /// number with a layout node, so `tyref_is_string_family` is not a
-    /// reliable gate here.
+    /// `contains`. The haystack place type is not consulted —
+    /// `FMTS.contains(spec)` materialises a `Ref` of the static whose
+    /// Dedup id can share a number with a layout node, so
+    /// `tyref_is_string_family` is not a reliable gate here.
     pub(in crate::front::mir) fn is_str_contains_call(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;
@@ -10217,16 +10216,12 @@ impl<'a> Lowering<'a> {
             return false;
         };
         let path = fd.item_meta.name_path_str();
-        let leaf = path
-            .rsplit("::")
-            .next()
-            .map(crate::front::clause_spec::unspecialized_leaf);
-        leaf == Some("contains") && path.split("::").any(|seg| seg == "str")
+        core_str_leaf(path) == Some("contains")
     }
 
-    /// `core::str::<Impl>::find` / `rfind` / `core::str::find` / `rfind`.
-    /// Distinct from iterator `find` and other owners with no `str` path
-    /// segment. Dedup-id caveat as [`Self::is_str_contains_call`].
+    /// `core::str::<Impl>::find` / `core::str::<Impl>::rfind` /
+    /// `core::str::find` / `core::str::rfind`. Dedup-id caveat as
+    /// [`Self::is_str_contains_call`].
     pub(in crate::front::mir) fn is_str_findlike_call(
         &self,
         reg: &RegularCall,
@@ -10238,24 +10233,16 @@ impl<'a> Lowering<'a> {
             return None;
         };
         let path = fd.item_meta.name_path_str();
-        let leaf = path
-            .rsplit("::")
-            .next()
-            .map(crate::front::clause_spec::unspecialized_leaf);
-        if !path.split("::").any(|seg| seg == "str") {
-            return None;
-        }
-        match leaf {
+        match core_str_leaf(path) {
             Some("find") => Some("find"),
             Some("rfind") => Some("rfind"),
             _ => None,
         }
     }
 
-    /// `core::str::<Impl>::split_once` / `rsplit_once` /
-    /// `core::str::split_once` / `rsplit_once`. Distinct from other
-    /// owners with no `str` path segment. Dedup-id caveat as
-    /// [`Self::is_str_contains_call`]. Returns the RPython find method
+    /// `core::str::<Impl>::split_once` / `core::str::<Impl>::rsplit_once` /
+    /// `core::str::split_once` / `core::str::rsplit_once`. Dedup-id caveat
+    /// as [`Self::is_str_contains_call`]. Returns the RPython find method
     /// (`rstr.py` `rtype_method_find`): `split_once` → `find`
     /// (`ll_find` / `ll_find_char`), `rsplit_once` → `rfind`
     /// (`ll_rfind` / `ll_rfind_char`). The Some payload is
@@ -10273,14 +10260,7 @@ impl<'a> Lowering<'a> {
             return None;
         };
         let path = fd.item_meta.name_path_str();
-        let leaf = path
-            .rsplit("::")
-            .next()
-            .map(crate::front::clause_spec::unspecialized_leaf);
-        if !path.split("::").any(|seg| seg == "str") {
-            return None;
-        }
-        match leaf {
+        match core_str_leaf(path) {
             Some("split_once") => Some("find"),
             Some("rsplit_once") => Some("rfind"),
             _ => None,
@@ -10400,9 +10380,8 @@ impl<'a> Lowering<'a> {
     }
 
     /// `core::str::<Impl>::strip_prefix` / `core::str::strip_prefix`.
-    /// Distinct from other `strip_*` owners that have no `str` path
-    /// segment. The haystack place type is not consulted — the same
-    /// Dedup-id caveat as [`Self::is_str_contains_call`].
+    /// The haystack place type is not consulted — the same Dedup-id
+    /// caveat as [`Self::is_str_contains_call`].
     pub(in crate::front::mir) fn is_str_strip_prefix(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;
@@ -10411,11 +10390,7 @@ impl<'a> Lowering<'a> {
             return false;
         };
         let path = fd.item_meta.name_path();
-        let leaf = path
-            .rsplit("::")
-            .next()
-            .map(crate::front::clause_spec::unspecialized_leaf);
-        leaf == Some("strip_prefix") && path.split("::").any(|seg| seg == "str")
+        core_str_leaf(&path) == Some("strip_prefix")
     }
 
     /// `str::strip_prefix(s, pat)` is `Some(s[len(pat):])` when
@@ -13495,6 +13470,20 @@ impl<'a> Lowering<'a> {
             return Some(arg.clone());
         }
         None
+    }
+}
+
+/// `core::str::<Impl>::<leaf>` (an inherent `str` method; the LLBC name is
+/// `core` / `str` / inherent impl block / leaf, rendered by `name_path_str`)
+/// or the free `core::str::<leaf>`. The owner is matched by the whole path,
+/// so a user module named `str` is not taken for the standard library.
+fn core_str_leaf(path: &str) -> Option<&str> {
+    let segs: Vec<&str> = path.split("::").collect();
+    match segs.as_slice() {
+        ["core", "str", "<Impl>", leaf] | ["core", "str", leaf] => {
+            Some(crate::front::clause_spec::unspecialized_leaf(leaf))
+        }
+        _ => None,
     }
 }
 
