@@ -4048,8 +4048,8 @@ impl GcCache {
     //
     // PyPy `gc_cache._cache_*` is populated *exclusively* via the
     // cache-or-mint `get_*_descr` API.  Pyre's lift currently has many
-    // mint sites that build descrs ad-hoc (`make_simple_descr_group`,
-    // `field_descr_from_bh_field`, the `jit_struct!` macro pre-wiring,
+    // mint sites that build descrs ad-hoc (`field_descr_from_bh_field`,
+    // the `jit_struct!` macro pre-wiring,
     // bare `Arc::new(SimpleFieldDescr::new(...))`).  The
     // `register_external_*` methods below let those sites publish the
     // freshly-minted descr into the cache's per-category insertion
@@ -4082,7 +4082,7 @@ impl GcCache {
     /// calls hit the cache instead of minting a duplicate descr.
     /// `descr.py get_size_descr` cache-miss branch writes both
     /// the keyed map and the order Vec; this method mirrors that for
-    /// mint sites that bypass `get_size_descr` (`make_simple_descr_group`,
+    /// mint sites that bypass `get_size_descr` (`publish_borrowed_struct_layout`,
     /// runtime macro `__majit_register_descrs`).
     pub fn register_keyed_size(&mut self, key: LLType, descr: DescrRef) {
         // descr.py `get_size_descr` returns the SizeDescr first, then
@@ -8471,16 +8471,16 @@ pub struct SimpleDescrGroup {
     pub field_descrs: Vec<Arc<SimpleFieldDescr>>,
 }
 
-/// Keyed sibling of [`make_simple_descr_group`] — accepts a u64
-/// `cache_key` (= `path_hash(module_path::Struct)`) so the freshly
-/// minted descrs land in the keyed `gc_cache._cache_size[key]` and
-/// `_cache_field[key][name]` maps in addition to the snapshot order
-/// Vecs.  Subsequent `gc_cache.get_size_descr(LLType::Struct(key), ...)`
-/// or `get_field_descr(...)` callers (analyzer-side `cc.fielddescrof`,
-/// other runtime mint paths) see the same `Arc<dyn Descr>` instead of
-/// minting duplicates — restoring PyPy's `cpu.fielddescrof` per-
-/// `(STRUCT, name)` identity (`descr.py`).  First-write wins;
-/// the keyed map preserves the original Arc across redundant register
+/// Mint a SizeDescr and its FieldDescrs through [`GcCache::get_size_descr_listed`].
+///
+/// `cache_key` is `path_hash(module_path::Struct)` so the descrs land in
+/// `gc_cache._cache_size[key]` and `_cache_field[key][name]` (`descr.py
+/// get_size_descr` / `get_field_descr`). Subsequent
+/// `gc_cache.get_size_descr(LLType::Struct(key), ...)` or `get_field_descr(...)`
+/// callers (analyzer-side `cc.fielddescrof`, other runtime mint paths) see
+/// the same `Arc<dyn Descr>` instead of minting duplicates — restoring
+/// PyPy's `cpu.fielddescrof` per-`(STRUCT, name)` identity. First-write
+/// wins; the keyed map preserves the original Arc across redundant register
 /// calls.
 pub fn make_simple_descr_group_keyed(
     index: u32,
@@ -9082,6 +9082,10 @@ fn publish_borrowed_struct_layout_inner(
     only_if_absent: bool,
     inlined_parent: &[Arc<SimpleFieldDescr>],
 ) -> Option<SimpleDescrGroup> {
+    assert!(
+        cache_key != 0,
+        "descr.py get_size_descr: STRUCT without identity"
+    );
     let struct_key = LLType::struct_key(cache_key);
     let mut gc = gc_cache().lock();
     // `descr.py get_field_descr` asks `get_vtable_for_gcstruct` before
@@ -9224,145 +9228,6 @@ fn publish_borrowed_struct_layout_inner(
         size_descr,
         field_descrs,
     })
-}
-
-/// Inner factory shared between [`make_simple_descr_group`] (no
-/// cache key) and [`make_simple_descr_group_keyed`] (registers into
-/// the keyed cache map after construction).  `cache_key == 0` is the
-/// no-identity sentinel for the non-keyed path.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The argument order is the stable JIT IR/descriptor or generated-interpreter ABI shape; grouping it into a Rust-only options object would obscure opcode-field correspondence and macro call-site parity"
-)]
-fn make_simple_descr_group_inner(
-    index: u32,
-    size: usize,
-    type_id: u32,
-    cache_key: u64,
-    vtable: usize,
-    is_gc_managed: bool,
-    headerless: bool,
-    field_specs: &[SimpleFieldDescrSpec],
-) -> SimpleDescrGroup {
-    census_spec_positions(field_specs);
-    let field_descrs: Vec<Arc<SimpleFieldDescr>> = field_specs
-        .iter()
-        .map(|spec| {
-            let field_key_start = field_key_start(&spec.name, &spec.field_key);
-            Arc::new(SimpleFieldDescr {
-                index: AtomicU32::new(intern_field_heapcache_index(spec.index)),
-                descr_index: AtomicI32::new(-1),
-                ei_index: AtomicU32::new(u32::MAX),
-                name: Cow::Owned(spec.name.clone()),
-                field_key_start,
-                offset: spec.offset,
-                field_size: spec.field_size,
-                field_type: spec.field_type,
-                is_immutable: spec.is_immutable,
-                is_quasi_immutable: spec.is_quasi_immutable,
-                flag: spec.flag,
-                virtualizable: spec.virtualizable,
-                class_word: AtomicU8::new(match spec.is_class_word {
-                    Some(is_class_word) => ClassWordDeclaration::declared(is_class_word),
-                    None => {
-                        ClassWordDeclaration::inferred(class_word_inferred_from_name(&spec.name))
-                    }
-                } as u8),
-                index_in_parent: spec.index_in_parent,
-                load_is_acquire: spec.load_is_acquire,
-                store_is_release: spec.store_is_release,
-                parent_descr: AtomicPtr::new(std::ptr::null_mut()),
-                vinfo: RwLock::new(None),
-            })
-        })
-        .collect();
-    // The size owns one fat `Arc` per field. The group keeps these
-    // concrete Arcs. `get_field_descr` does not clone the list again.
-    let all_fielddescrs: Vec<Arc<dyn FieldDescr>> = field_descrs
-        .iter()
-        .cloned()
-        .map(|field_descr| field_descr as Arc<dyn FieldDescr>)
-        .collect();
-    let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
-    // descr.py `get_size_descr` cache-miss path stamps the
-    // `LLType::Struct(cache_key)` slot onto the descr before Arc
-    // wrap; mint sites that bypass `get_size_descr` proper and call
-    // this factory must do the same so the inverse
-    // `bh_size_spec_from_descr` reader (`assembler.rs`) round-trips
-    // through `_cache_size[LLType::Struct(cache_key)]` instead of
-    // landing on a stale slot via `type_id` widening.
-    sd.set_cache_key(cache_key);
-    sd.set_gc_managed(is_gc_managed);
-    sd.set_headerless(headerless);
-    let size_descr = Arc::new(sd.with_all_fielddescrs(all_fielddescrs));
-    let parent: DescrRef = size_descr.clone();
-    for fd in &field_descrs {
-        fd.set_parent_descr(&parent);
-    }
-    SimpleDescrGroup {
-        size_descr,
-        field_descrs,
-    }
-}
-
-/// No-cache-key variant of [`make_simple_descr_group_keyed`].  Used
-/// by legacy mint sites that don't yet plumb the `path_hash` cache
-/// key surrogate.  Publishes into snapshot-order Vecs only; the
-/// keyed `_cache_*[key]` map stays empty for these descrs so
-/// `gc_cache.get_*_descr` lookups for the same struct will mint
-/// fresh duplicates.  Callers that have the cache key should prefer
-/// `make_simple_descr_group_keyed`.
-pub fn make_simple_descr_group(
-    index: u32,
-    size: usize,
-    type_id: u32,
-    vtable: usize,
-    field_specs: &[SimpleFieldDescrSpec],
-) -> SimpleDescrGroup {
-    // No-cache legacy mint sites are JIT-allocated structs, so they get the
-    // GC-managed, headered shape.  A caller that knows the STRUCT's actual
-    // shape passes it through `make_simple_descr_group_with_flags`.
-    make_simple_descr_group_with_flags(index, size, type_id, vtable, true, false, field_specs)
-}
-
-/// [`make_simple_descr_group`] with the GC-header shape supplied rather than
-/// defaulted.
-///
-/// `descr.py get_size_descr` reads both flags off the STRUCT itself,
-/// so they describe the parent, not the cache slot — a caller that mints
-/// without a cache key still knows them and must not lose them.  Minting a raw
-/// or header-less parent as GC-managed and headered would hand the consumer a
-/// `GUARD_GC_TYPE` and a header offset the object does not have.
-///
-/// The mint stays uncached exactly as in [`make_simple_descr_group`]:
-/// `cache_key` is 0, so the keyed `_cache_*[key]` maps are untouched and
-/// repeated calls yield distinct groups.
-pub fn make_simple_descr_group_with_flags(
-    index: u32,
-    size: usize,
-    type_id: u32,
-    vtable: usize,
-    is_gc_managed: bool,
-    headerless: bool,
-    field_specs: &[SimpleFieldDescrSpec],
-) -> SimpleDescrGroup {
-    let group = make_simple_descr_group_inner(
-        index,
-        size,
-        type_id,
-        0,
-        vtable,
-        is_gc_managed,
-        headerless,
-        field_specs,
-    );
-    // descr.py `get_size_descr` cache-miss branch — snapshot
-    // order only.
-    crate::descr_registry::register_size(group.size_descr.clone() as DescrRef);
-    for fd in &group.field_descrs {
-        crate::descr_registry::register_field(fd.clone() as DescrRef);
-    }
-    group
 }
 
 /// Simple concrete ArrayDescr.

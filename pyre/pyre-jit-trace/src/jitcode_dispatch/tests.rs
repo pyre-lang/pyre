@@ -36640,11 +36640,15 @@ fn getfield_gc_r_inline_subwalk_records_pointer_field_followed_by_padding() {
     // wasm32 alignment padding, not an inline aggregate
     // (`descr.py get_type_flag` of a Ptr). The walker keys on
     // `field_flag == FLAG_STRUCT`, not the parent span.
-    let group = majit_ir::descr::make_simple_descr_group(
+    let group = majit_ir::descr::make_simple_descr_group_keyed(
         1,
         24,
         1,
+        majit_ir::descr::path_hash(
+            "pyre_jit_trace::jitcode_dispatch::tests::getfield_gc_r_inline_subwalk_records_pointer_field_followed_by_padding::Struct",
+        ),
         0,
+        true,
         &[
             grouped_field_spec(
                 1,
@@ -36674,11 +36678,15 @@ fn getfield_gc_r_inline_subwalk_records_pointer_field_followed_by_padding() {
 #[test]
 fn getfield_gc_r_inline_subwalk_records_contiguous_pointer_field() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let group = majit_ir::descr::make_simple_descr_group(
+    let group = majit_ir::descr::make_simple_descr_group_keyed(
         1,
         16,
         1,
+        majit_ir::descr::path_hash(
+            "pyre_jit_trace::jitcode_dispatch::tests::getfield_gc_r_inline_subwalk_records_contiguous_pointer_field::Struct",
+        ),
         0,
+        true,
         &[
             grouped_field_spec(
                 1,
@@ -36707,11 +36715,15 @@ fn getfield_gc_r_inline_subwalk_records_contiguous_pointer_field() {
 #[test]
 fn getfield_gc_r_inline_subwalk_declines_struct_flag_field() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let group = majit_ir::descr::make_simple_descr_group(
+    let group = majit_ir::descr::make_simple_descr_group_keyed(
         1,
         32,
         1,
+        majit_ir::descr::path_hash(
+            "pyre_jit_trace::jitcode_dispatch::tests::getfield_gc_r_inline_subwalk_declines_struct_flag_field::Struct",
+        ),
         0,
+        true,
         &[
             grouped_field_spec(
                 1,

@@ -11351,7 +11351,7 @@ mod tests {
     /// jump tail) contains none of the three.
     #[test]
     fn peeled_loop_reuses_invariant_call_pure_immutable_getfield_and_ovf() {
-        use majit_ir::descr::{make_call_descr, make_simple_descr_group};
+        use majit_ir::descr::{make_call_descr, make_simple_descr_group_keyed};
         use majit_ir::{ArrayFlag, EffectInfo, ExtraEffect, OopSpecIndex, Type, Value};
 
         let mut unroll = UnrollOptimizer::new();
@@ -11366,11 +11366,15 @@ mod tests {
             Type::Ref,
             EffectInfo::new(ExtraEffect::ElidableCannotRaise, OopSpecIndex::None),
         ));
-        let group = make_simple_descr_group(
+        let group = make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::unroll::tests::peeled_loop_reuses_invariant_call_pure_immutable_getfield_and_ovf::INTOBJ",
+            ),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 1,
@@ -11518,7 +11522,7 @@ mod tests {
     /// `shortpreamble.py PureOp.produce_op`, `finalize_short_preamble`.
     #[test]
     fn peeled_loop_pure_getfield_of_a_constant_struct_carries_no_slot() {
-        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group};
+        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group_keyed};
         use majit_ir::{ArrayFlag, Type, Value};
 
         let mut unroll = UnrollOptimizer::new();
@@ -11531,11 +11535,15 @@ mod tests {
             Value::Ref(GcRef(struct_buf.as_ptr() as usize)),
             &unroll.compile_arena,
         );
-        let group = make_simple_descr_group(
+        let group = make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::unroll::tests::peeled_loop_pure_getfield_of_a_constant_struct_carries_no_slot::INTOBJ_IMMUT",
+            ),
             0,
+            true,
             &[SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 1,
@@ -11644,7 +11652,7 @@ mod tests {
     /// `inline_short_preamble`), not the LABEL's imported short box.
     #[test]
     fn peeled_setgetfield_counter_jump_extra_is_body_field() {
-        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group};
+        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group_keyed};
         use majit_ir::{ArrayFlag, ConstMap, InputArg, Type, Value};
 
         let mut unroll = UnrollOptimizer::new();
@@ -11655,11 +11663,15 @@ mod tests {
         let obj_arg = Operand::from_bound_inputarg(&obj);
         let index_arg = Operand::from_bound_inputarg(&index);
 
-        let group = make_simple_descr_group(
+        let group = make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::unroll::tests::peeled_setgetfield_counter_jump_extra_is_body_field::INTOBJ",
+            ),
             0x2000,
+            true,
             &[SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 1,
@@ -11819,7 +11831,7 @@ mod tests {
     /// `ShortPreambleBuilder.add_preamble_op`).
     #[test]
     fn peeled_swap_new_object_jump_extra_is_body_field() {
-        use majit_ir::descr::{DescrRef, SimpleFieldDescrSpec, make_simple_descr_group};
+        use majit_ir::descr::{DescrRef, SimpleFieldDescrSpec, make_simple_descr_group_keyed};
         use majit_ir::{ArrayFlag, ConstMap, InputArg, Type, Value};
 
         let p1 = InputArg::from_type_rc(Type::Ref, 0);
@@ -11829,11 +11841,15 @@ mod tests {
         let p1_arg = Operand::from_bound_inputarg(&p1);
         let p2_arg = Operand::from_bound_inputarg(&p2);
 
-        let group = make_simple_descr_group(
+        let group = make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::unroll::tests::peeled_swap_new_object_jump_extra_is_body_field::INTOBJ",
+            ),
             0x2000,
+            true,
             &[SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 1,

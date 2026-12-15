@@ -5853,11 +5853,15 @@ mod tests {
         // opref in the Int visitor slot and
         // `AbstractVirtualStructInfo.setfields` would `decode_int` the
         // TAGCONST. `store_virtual_field_or_emit` PassOn-s instead.
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::virtualize::tests::test_unlisted_setfield_does_not_alias_int_slot_with_ref::Node",
+            ),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 11,
@@ -5954,11 +5958,15 @@ mod tests {
     #[test]
     fn test_setfield_initializes_parent_backed_fielddescrs() {
         let _test_gil = crate::test_gil();
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             1,
             24,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::virtualize::tests::test_setfield_initializes_parent_backed_fielddescrs::Node",
+            ),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 10,
@@ -6115,11 +6123,15 @@ mod tests {
                 store_is_release: false,
             }
         }
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::virtualize::tests::force_box_emits_setfield_under_allocation_layout_slot::PyFrame",
+            ),
             0,
+            true,
             &[
                 spec("last_instr", 0, Type::Int, majit_ir::ArrayFlag::Signed, 0),
                 spec("pycode", 8, Type::Ref, majit_ir::ArrayFlag::Pointer, 1),
@@ -8005,11 +8017,15 @@ mod tests {
         // call_n(p1)
         // call_n(p0)
         // jump(p0)
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             1,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::virtualize::tests::test_call_forced_virtual_immutable_getfield::Node",
+            ),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 10,

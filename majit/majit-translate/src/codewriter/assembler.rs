@@ -15445,7 +15445,9 @@ mod tests {
         // subset of `all_fielddescrs`. The class word is that subset's
         // header row. `w_class_obj()` is absent because the minted
         // vtable carries no app-level class (`resolve_w_class_obj(0)`).
-        let gc_field_offsets = |spec: &crate::jitcode::BhSizeSpec| -> Vec<usize> {
+        let gc_field_offsets = |spec: &crate::jitcode::BhSizeSpec,
+                                struct_name: &str|
+         -> Vec<usize> {
             use majit_ir::descr::SizeDescr;
             let fields: Vec<_> = spec
                 .all_fielddescrs
@@ -15467,11 +15469,15 @@ mod tests {
                     store_is_release: row.store_is_release,
                 })
                 .collect();
-            let group = majit_ir::descr::make_simple_descr_group(
+            let group = majit_ir::descr::make_simple_descr_group_keyed(
                 0,
                 spec.size,
                 spec.type_id as u32,
+                majit_ir::descr::path_hash(&format!(
+                    "majit_translate::codewriter::assembler::tests::minted_class_layout_starts_at_host_header_and_traces_gc_pointers::{struct_name}"
+                )),
                 0,
+                true,
                 &fields,
             );
             let size_descr = group.size_descr.as_ref();
@@ -15486,11 +15492,11 @@ mod tests {
                 .map(|field| field.offset())
                 .collect()
         };
-        let parent_gc = gc_field_offsets(&parent_spec);
-        let child_gc = gc_field_offsets(&child_spec);
+        let parent_gc = gc_field_offsets(&parent_spec, "Parent");
+        let child_gc = gc_field_offsets(&child_spec, "Child");
         assert_eq!(parent_gc, vec![word, missing.offset, msg.offset]);
         assert_eq!(child_gc, parent_gc);
-        assert_eq!(gc_field_offsets(&base_spec), vec![word]);
+        assert_eq!(gc_field_offsets(&base_spec, "Mix"), vec![word]);
         for offsets in [&parent_gc, &child_gc] {
             assert!(!offsets.contains(&count.offset));
             assert!(!offsets.contains(&signature.offset));

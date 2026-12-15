@@ -27,19 +27,11 @@
 
 use crate::descr::{DescrRef, gc_cache};
 
-/// `descr.py get_size_descr` cache-miss publication — register
-/// a freshly-minted size descr.  TODO: prefer
-/// `gc_cache.get_size_descr(LLType::Struct(...), ...)`.
-pub fn register_size(descr: DescrRef) {
-    gc_cache().lock().register_external_size(descr);
-}
-
-/// Keyed sibling: publishes the descr to `gc_cache._cache_size[key]`
-/// and its insertion order, so subsequent
-/// `gc_cache.get_size_descr(key, ...)` calls return the same Arc.
-/// Mirrors `descr.py get_size_descr` cache-miss
-/// `cache[STRUCT] = sizedescr` (the keyed half) for mint sites that
-/// bypass `get_size_descr` proper.
+/// Publishes the descr to `gc_cache._cache_size[key]` and its insertion
+/// order, so subsequent `gc_cache.get_size_descr(key, ...)` calls return
+/// the same Arc. Mirrors `descr.py get_size_descr` cache-miss
+/// `cache[STRUCT] = sizedescr` for mint sites that bypass
+/// `get_size_descr` proper.
 pub fn register_keyed_size(key: crate::descr::LLType, descr: DescrRef) {
     gc_cache().lock().register_keyed_size(key, descr);
 }

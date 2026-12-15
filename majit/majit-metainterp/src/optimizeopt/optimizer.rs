@@ -6614,11 +6614,15 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_keeps_call_may_force_pairs_alive_when_results_are_used() {
-        let field_group = majit_ir::descr::make_simple_descr_group(
+        let field_group = majit_ir::descr::make_simple_descr_group_keyed(
             91,
             16,
             1,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::optimizer::tests::test_default_pipeline_keeps_call_may_force_pairs_alive_when_results_are_used::CallResult",
+            ),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index: 91,
@@ -6708,11 +6712,15 @@ mod tests {
 
     #[test]
     fn test_default_pipeline_keeps_call_may_force_when_guard_fail_args_reference_results() {
-        let field_group = majit_ir::descr::make_simple_descr_group(
+        let field_group = majit_ir::descr::make_simple_descr_group_keyed(
             101,
             24,
             2,
+            majit_ir::descr::path_hash(
+                "majit_metainterp::optimizeopt::optimizer::tests::test_default_pipeline_keeps_call_may_force_when_guard_fail_args_reference_results::CallResult",
+            ),
             0,
+            true,
             &[
                 majit_ir::descr::SimpleFieldDescrSpec {
                     is_class_word: Some(false),

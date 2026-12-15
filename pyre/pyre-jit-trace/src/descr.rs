@@ -4844,7 +4844,7 @@ use pyre_object::{COMPLEX_TYPE, FLOAT_TYPE, INT_TYPE};
 /// inlined header.
 ///
 /// The Arc is minted without `gc_cache`: a group factory's
-/// `make_simple_descr_group` already holds that lock, and taking it
+/// `make_simple_descr_group_keyed` already holds that lock, and taking it
 /// again here deadlocks `std::sync::Once` waiters of this LazyLock
 /// against that holder.
 fn shared_pyobject_w_class_descr() -> Arc<majit_ir::descr::SimpleFieldDescr> {
@@ -14035,11 +14035,15 @@ mod tests {
                 store_is_release: false,
             }
         };
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             u32::MAX,
             32,
             0,
+            majit_ir::descr::path_hash(
+                "pyre_jit_trace::descr::tests::a_class_word_declaration_survives_the_blackhole_round_trip::Synth",
+            ),
             0,
+            true,
             &[
                 spec("w_class", "Synth.w_class", 24, 0, false),
                 spec("header", "Synth.header", 8, 1, true),
@@ -21617,7 +21621,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             // see the full struct field list off the descr without a
             // round-trip through the codewriter.  When the producer
             // shipped a non-empty `all_fielddescrs`, build the parent
-            // `SimpleSizeDescr` via the cyclic `make_simple_descr_group`
+            // `SimpleSizeDescr` via the cyclic `make_simple_descr_group_keyed`
             // path so `Arc<SimpleFieldDescr>` parents back-reference
             // the same `SimpleSizeDescr` (`descr.py` parent slot).
             // A Size with `type_id == 0` has no STRUCT identity and
