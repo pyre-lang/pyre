@@ -1774,11 +1774,18 @@ pub fn builtin_code_call_positional(
                         });
                     }
                 };
-            // `scope_array_as_slice` is a `push_roots` query safepoint; read
-            // the BuiltinCode from its slot afterwards (`pop_roots`).
-            let bound_items = crate::argument::scope_array_as_slice(bound);
+            // `funcrun_obj` hands `activation._run` the `_parse` array.
+            // Pin it before the gateway residual; `builtin_code_call_scope`
+            // forms the host view only inside that helper.
+            let bound_slot = {
+                let n = pyre_object::gc_roots::shadow_stack_len();
+                let _ = roots.pin_root(bound);
+                n
+            };
             let code_now = unsafe { crate::getcode(roots.get(fn_slot)) } as PyObjectRef;
-            return unsafe { crate::builtin_code_call(code_now, &bound_items) };
+            return unsafe {
+                crate::gateway::builtin_code_call_scope(code_now, roots.get(bound_slot))
+            };
         }
     }
     unsafe { crate::builtin_code_call(current_code, current_args) }
@@ -1794,16 +1801,41 @@ fn call_builtin_code_many_from_roots(root_base: usize, nargs: usize) -> PyResult
 /// One-word residual-call ABI for [`call_builtin_code_positional`].
 ///
 /// A residual call carries `args` as one length-prefixed object array word
-/// (the `publish_roots_jit_abi` shape). The items are copied before
-/// `call_builtin_code_positional` pins them, and nothing between the copy and
-/// the pins can collect. An error is published and answered as null; the
-/// calldescr marks the call can-raise.
+/// (the `publish_roots_jit_abi` shape). The host `&[PyObjectRef]` view is
+/// formed only in [`call_builtin_code_positional_from_scope`] and is never
+/// returned. An error is published and answered as null; the calldescr marks
+/// the call can-raise.
 pub extern "C" fn call_builtin_code_positional_jit_abi(
     callable: PyObjectRef,
     args: *const pyre_object::object_array::GcTypedArray,
 ) -> i64 {
-    let items = pyre_object::gc_roots::gcarray_ref_items(args);
-    crate::jit_word_adapter::JitWordRet::into_reg(call_builtin_code_positional(callable, &items))
+    crate::jit_word_adapter::JitWordRet::into_reg(call_builtin_code_positional_from_scope(
+        callable,
+        args as PyObjectRef,
+    ))
+}
+
+/// Host entry for the residual array word. The view of `scope_w` is local
+/// and is never returned; [`builtin_code_call_positional`] publishes it
+/// before any collecting call, and a bind hands the `_parse` array to
+/// [`crate::gateway::builtin_code_call_scope`].
+#[majit_macros::not_rpython]
+fn call_builtin_code_positional_from_scope(
+    callable: PyObjectRef,
+    scope_w: PyObjectRef,
+) -> PyResult {
+    let roots = pyre_object::gc_roots::push_roots();
+    let fn_slot = roots.publish(&[callable]);
+    let arr_slot = roots.publish(&[scope_w]);
+    roots.normalize(fn_slot, 2);
+    let callable = roots.get(fn_slot);
+    let arr = roots.get(arr_slot);
+    let view: &[PyObjectRef] = if arr.is_null() {
+        &[]
+    } else {
+        unsafe { (*(arr as *const pyre_object::FixedObjectArray)).as_slice() }
+    };
+    builtin_code_call_positional(callable, view)
 }
 
 fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
@@ -4126,15 +4158,15 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                         }
                     };
                     // `c_return_trace` runs application code. Pin the bound
-                    // `_parse` array and take the slice ABI only at the call.
+                    // `_parse` array; `funcrun_obj` hands it to `_run`.
                     let bound_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(bound);
-                    let bound = crate::argument::scope_array_as_slice(
-                        pyre_object::gc_roots::shadow_stack_get(bound_slot),
-                    );
                     let called = unsafe {
                         let current_code = crate::getcode(current_callable());
-                        crate::builtin_code_call(current_code as pyre_object::PyObjectRef, &bound)
+                        crate::gateway::builtin_code_call_scope(
+                            current_code as pyre_object::PyObjectRef,
+                            pyre_object::gc_roots::shadow_stack_get(bound_slot),
+                        )
                     };
                     let w_res = match called {
                         Ok(w_res) => w_res,
@@ -4196,15 +4228,16 @@ pub(crate) fn call_with_kwargs_in_ctx_impl(
                     }
                 };
                 // `bound` is the `_parse` array (positional slots plus packed
-                // `*args` / `**kwargs` tail). Take the slice ABI only at the
-                // call — routing back through `call_callable` would re-enter
-                // `call_builtin_code_positional` and pack the tail a second
-                // time.
-                let bound_items = crate::argument::scope_array_as_slice(bound);
+                // `*args` / `**kwargs` tail). `funcrun_obj` hands that array
+                // to `_run` — routing back through `call_callable` would
+                // re-enter `call_builtin_code_positional` and pack the tail
+                // a second time.
+                let bound_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(bound);
                 return unsafe {
-                    crate::builtin_code_call(
+                    crate::gateway::builtin_code_call_scope(
                         crate::getcode(current_callable()) as pyre_object::PyObjectRef,
-                        &bound_items,
+                        pyre_object::gc_roots::shadow_stack_get(bound_slot),
                     )
                 };
             }
@@ -6079,9 +6112,11 @@ mod pack_varargs_tests {
             before, after,
             "the kwargs dict allocation did not collect, so the test did not run"
         );
-        let bound = crate::argument::scope_array_as_slice(scope_roots.get(scope_slot));
+        let bound0 = unsafe {
+            (*(scope_roots.get(scope_slot) as *const pyre_object::FixedObjectArray)).as_slice()[0]
+        };
         assert_eq!(
-            bound[0], after,
+            bound0, after,
             "positional kept the pre-collection address {:p}, live address is {:p}",
             before, after
         );
@@ -6185,9 +6220,10 @@ mod pack_varargs_tests {
             before, after,
             "the kwargs empty-storage allocation did not collect, so the test did not run"
         );
-        let bound = crate::argument::scope_array_as_slice(roots.get(scope_slot));
-        assert_eq!(bound.len(), 1, "def f(**kw) binds only the kwargs dict");
-        let w_kw = bound[0];
+        let bound_arr =
+            unsafe { &*(roots.get(scope_slot) as *const pyre_object::FixedObjectArray) };
+        assert_eq!(bound_arr.len(), 1, "def f(**kw) binds only the kwargs dict");
+        let w_kw = bound_arr.as_slice()[0];
         unsafe {
             assert_eq!(
                 pyre_object::dictmultiobject::w_dict_get_strategy(w_kw).strategy_kind(),

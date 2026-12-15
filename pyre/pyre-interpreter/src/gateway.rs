@@ -1668,6 +1668,40 @@ pub unsafe fn builtin_code_call(
     crate::host_seam::catch_sandbox_stub(|| (wrapper.call)(wrapper.slot, &live_args))
 }
 
+/// `gateway.py BuiltinCode.funcrun_obj`: `scope_w = args.parse_obj(...)`;
+/// `activation._run(space, scope_w)`.
+///
+/// Bind-path sibling of [`builtin_code_call`]. The `_parse` array is one
+/// GC word. The host `&[PyObjectRef]` view is formed only in this
+/// `not_rpython` helper and is never returned; [`builtin_code_call`] then
+/// copies the items into the rooted `live_args` buffer the `BuiltinCodeFn`
+/// reads. A moving collection cannot relocate that buffer, so the callee
+/// does not hold an interior view of the array across a collect.
+#[majit_macros::not_rpython]
+pub unsafe fn builtin_code_call_scope(
+    obj: PyObjectRef,
+    scope_w: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.publish(&[obj]);
+    let arr_slot = roots.publish(&[scope_w]);
+    roots.normalize(obj_slot, 2);
+    let obj = roots.get(obj_slot);
+    let arr = roots.get(arr_slot);
+    let args: &[PyObjectRef] = if arr.is_null() {
+        &[]
+    } else {
+        unsafe { (*(arr as *const pyre_object::FixedObjectArray)).as_slice() }
+    };
+    unsafe { builtin_code_call(obj, args) }
+}
+
+/// One-word residual ABI for [`builtin_code_call_scope`]. `PyResult` is a
+/// nullable object plus `ResidualError`.
+pub extern "C" fn builtin_code_call_scope_jit_abi(obj: PyObjectRef, scope_w: PyObjectRef) -> i64 {
+    crate::jit_word_adapter::JitWordRet::into_reg(unsafe { builtin_code_call_scope(obj, scope_w) })
+}
+
 /// The `BuiltinCodeFn` a builtin function object was registered with, when
 /// calling it *is* invoking that function and nothing else: no receiver
 /// `owner` to typecheck, no slot `wrapper` standing in for the body, and a

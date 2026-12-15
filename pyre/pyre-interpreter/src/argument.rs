@@ -35,39 +35,6 @@ pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray
     }
 }
 
-/// Item copy of a `_parse` / `parse_obj` `scope_w` array. Take the
-/// resulting host slice only at the call that consumes it; do not hold
-/// it across an allocation.
-///
-/// Returns a `Vec` (rtyper List) rather than a raw view of the GC
-/// array: a function that yields `from_raw_parts` of `FixedObjectArray`
-/// is rtype-skipped. `#[inline(never)]` plus the copy loop keep this
-/// off AccessDirect `call_with_kwargs_in_ctx_impl`.
-#[inline(never)]
-pub fn scope_array_as_slice(scope_w: PyObjectRef) -> Vec<PyObjectRef> {
-    let roots = pyre_object::gc_roots::push_roots();
-    let slot = roots.publish(&[scope_w]);
-    roots.normalize(slot, 1);
-    let n = {
-        let w = roots.get(slot);
-        if w.is_null() {
-            0
-        } else {
-            unsafe { (*(w as *const FixedObjectArray)).len() }
-        }
-    };
-    let mut out = Vec::with_capacity(n);
-    let w = roots.get(slot);
-    if w.is_null() {
-        return out;
-    }
-    let items = unsafe { (*(w as *const FixedObjectArray)).items_ptr() };
-    for i in 0..n {
-        out.push(unsafe { *items.add(i) });
-    }
-    out
-}
-
 /// The `%T` conversion `oefmt` applies, for the `*args` / `**kwargs` parity
 /// messages ("Value after * must be an iterable, not %T" /
 /// "Value after ** must be a mapping, not %T", no function-name prefix;

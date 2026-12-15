@@ -4563,6 +4563,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::call_builtin_code_positional",
         crate::call::call_builtin_code_positional_jit_abi,
     );
+    // Bind-path `funcrun_obj` sibling: two GCREFs, `PyResult` as one word.
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::gateway::builtin_code_call_scope",
+        "pyre_interpreter::builtin_code_call_scope",
+        crate::gateway::builtin_code_call_scope_jit_abi,
+    );
     // `dont_look_inside` type/descriptor dispatcher. Slice + `PyResult`
     // are the same word shape as `call_builtin_code_positional_jit_abi`.
     cpa5!(

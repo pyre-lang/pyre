@@ -204,8 +204,9 @@ mod tests {
             pyre_object::PY_NULL,
         )
         .expect("signature binding");
-        let bound = pyre_interpreter::argument::scope_array_as_slice(bound);
-        let result = _kwonly_bound_probe(&bound).expect("bound keyword-only scope");
+        let result =
+            _kwonly_bound_probe(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
+                .expect("bound keyword-only scope");
         assert_eq!(unsafe { w_int_get_value(result) }, 42);
     }
 
@@ -229,9 +230,9 @@ mod tests {
             pyre_object::PY_NULL,
         )
         .expect("unmatched keywords should pack into **kwargs");
-        let bound = pyre_interpreter::argument::scope_array_as_slice(bound);
-        assert_eq!(bound.len(), 2);
-        let w_kwargs = bound[1];
+        let bound_arr = unsafe { &*(bound as *const FixedObjectArray) };
+        assert_eq!(bound_arr.len(), 2);
+        let w_kwargs = bound_arr.as_slice()[1];
         let w_alpha = unsafe {
             pyre_object::dictmultiobject::w_dict_getitem_str(w_kwargs, "alpha")
                 .expect("alpha in **kwargs")
@@ -263,8 +264,9 @@ mod tests {
             pyre_object::PY_NULL,
         )
         .expect("signature binding");
-        let bound = pyre_interpreter::argument::scope_array_as_slice(bound);
-        let result = _posonly_bound_probe(&bound).expect("bound positional-only scope");
+        let result =
+            _posonly_bound_probe(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
+                .expect("bound positional-only scope");
         assert_eq!(unsafe { w_int_get_value(result) }, 42);
 
         // Passing the positional-only `base` as a keyword is a TypeError.
@@ -336,9 +338,10 @@ mod tests {
             pyre_object::PY_NULL,
         )
         .expect("signature binding");
-        let bound = pyre_interpreter::argument::scope_array_as_slice(bound);
         // 7 * 3 + 5 through the bound (marker-free, PY_NULL-padded) scope.
-        let via_keyword = __majit_wrap_combine(&bound).expect("keyword-bound combine");
+        let via_keyword =
+            __majit_wrap_combine(unsafe { (*(bound as *const FixedObjectArray)).as_slice() })
+                .expect("keyword-bound combine");
         assert_eq!(unsafe { w_int_get_value(via_keyword) }, 26);
 
         // The all-positional call omits `bias`, so its `#[default(0)]` applies.
