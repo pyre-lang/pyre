@@ -2444,8 +2444,31 @@ impl<S: JitState> JitDriver<S> {
     /// This thread's current attempt. Allocates the base attempt from the
     /// driver's shared handles when the thread word is 0.
     #[inline(always)]
-    pub fn attempt(&self) -> &mut TraceAttempt<S> {
+    pub fn attempt(&self) -> &TraceAttempt<S> {
+        unsafe { &*self.ensure_attempt() }
+    }
+
+    /// Mutable counterpart of [`Self::attempt`].
+    #[inline(always)]
+    pub fn attempt_mut(&mut self) -> &mut TraceAttempt<S> {
         unsafe { &mut *self.ensure_attempt() }
+    }
+
+    /// This thread's attempt and the driver's blackhole allocator at once. The
+    /// attempt lives behind the thread word, not in `self`, so the two never
+    /// overlap.
+    fn attempt_and_blackhole_allocator(
+        &mut self,
+    ) -> (
+        &mut TraceAttempt<S>,
+        Option<&dyn crate::resume::BlackholeAllocator>,
+    ) {
+        let ptr = self.ensure_attempt();
+        let allocator = self
+            .blackhole_allocator
+            .as_deref()
+            .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator);
+        (unsafe { &mut *ptr }, allocator)
     }
 
     fn live_head_ptr(&self) -> *mut *mut TraceAttempt<S> {
@@ -2615,7 +2638,7 @@ impl<S: JitState> JitDriver<S> {
     /// Nested `park_nested_trace` state is not touched.
     pub fn close_bound_reached_attempt(&mut self, cell: &BaseJitCell) {
         cell.flags.set(cell.flags.get() & !JcFlags::JC_TRACING);
-        let attempt = self.attempt();
+        let attempt = self.attempt_mut();
         attempt.meta.discard_unfinished_compile_and_run_once();
         attempt.sym = None;
     }
@@ -3043,8 +3066,9 @@ impl<S: JitState> JitDriver<S> {
     /// the first trace clones it), after macro-emitted prebuild has
     /// registered every per-marker liveness entry.
     pub fn sync_liveness_info_from_shared_asm(&mut self) {
-        let asm_guard = self.shared_asm.lock();
-        self.attempt()
+        let asm = self.shared_asm.clone();
+        let asm_guard = asm.lock();
+        self.attempt_mut()
             .meta
             .sync_liveness_info(asm_guard.all_liveness());
     }
@@ -3067,7 +3091,7 @@ impl<S: JitState> JitDriver<S> {
         &mut self,
         asm: &majit_jitcode::codewriter::assembler::Assembler,
     ) {
-        self.attempt().meta.install_canonical_liveness(asm);
+        self.attempt_mut().meta.install_canonical_liveness(asm);
     }
 
     /// Register the dispatch JitCode singleton. Called once at install time
@@ -3164,7 +3188,7 @@ impl<S: JitState> JitDriver<S> {
         // drained list is owned by the staticdata, which is what `resume.py:1051`
         // indexes. `Arc` identity carries over from the worklist above, so the
         // `Arc::ptr_eq` dedup and the `set_index` stamps stay valid.
-        self.attempt().meta.install_jitcodes(registry.clone());
+        self.attempt_mut().meta.install_jitcodes(registry.clone());
         // Publish the registry + packed liveness for the stateless global
         // `frame_value_count` decode. `install_canonical_liveness` ran just
         // before this call, so staticdata carries the final liveness buffer.
@@ -3307,11 +3331,8 @@ impl<S: JitState> JitDriver<S> {
         fail_types: &[majit_ir::Type],
         materialized: &[Option<std::sync::Arc<crate::jitcode::JitCode>>],
     ) -> bool {
-        let Some(allocator) = self
-            .blackhole_allocator
-            .as_deref()
-            .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator)
-        else {
+        let (attempt, allocator) = self.attempt_and_blackhole_allocator();
+        let Some(allocator) = allocator else {
             return false;
         };
         let virtual_count = resume_data
@@ -3320,41 +3341,31 @@ impl<S: JitState> JitDriver<S> {
             .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
         let mut reader =
             crate::BridgeVirtualCache::executing(virtual_count, allocator, fail_values, fail_types);
-        if !self.attempt().meta.apply_state_independent_bridge_resume(
-            descr_arc,
-            resume_data,
-            &mut reader,
-        ) {
+        if !attempt
+            .meta
+            .apply_state_independent_bridge_resume(descr_arc, resume_data, &mut reader)
+        {
             return false;
         }
         // resume.py `rebuild_from_resumedata`: `consume_vref_and_vable_boxes`
         // before the `newframe` loop.
-        let Some(virtualref_boxes) = self
-            .attempt()
+        let Some(virtualref_boxes) = attempt
             .meta
             .consume_bridge_virtualref_boxes(resume_data, &mut reader)
         else {
             return false;
         };
-        let liveness = self
-            .attempt()
-            .meta
-            .staticdata
-            .liveness_info()
-            .snapshot_arc();
-        let op_live = self.attempt().meta.staticdata.op_live() as u8;
-        let rebuilt = self
-            .attempt()
-            .meta
-            .rebuild_portal_framestack_from_resumedata(
-                &resume_data.frames,
-                fail_values,
-                fail_types,
-                materialized,
-                liveness.as_ref(),
-                op_live,
-                &mut reader,
-            );
+        let liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
+        let op_live = attempt.meta.staticdata.op_live() as u8;
+        let rebuilt = attempt.meta.rebuild_portal_framestack_from_resumedata(
+            &resume_data.frames,
+            fail_values,
+            fail_types,
+            materialized,
+            liveness.as_ref(),
+            op_live,
+            &mut reader,
+        );
         if !rebuilt {
             return false;
         }
@@ -3362,7 +3373,7 @@ impl<S: JitState> JitDriver<S> {
         // `rebuild_from_resumedata` returns the vref pairs.
         // Re-read through the still-live cache: `getref_base()` at
         // reconnection, not a usize copied before `newframe`.
-        self.attempt()
+        attempt
             .meta
             .reconnect_bridge_virtualrefs(virtualref_boxes, &reader);
         true
@@ -3624,7 +3635,7 @@ impl<S: JitState> JitDriver<S> {
                 staticdata,
                 backend,
                 ..
-            } = self.attempt().meta.as_mut();
+            } = self.attempt_mut().meta.as_mut();
             match preinstalled_index {
                 Some(index) => staticdata.preinstall_jitdriver_sd(jd, index, &**backend),
                 None => staticdata.register_jitdriver_sd(jd, &**backend),
@@ -3643,7 +3654,7 @@ impl<S: JitState> JitDriver<S> {
         self.descriptor_cache = None;
         // warmspot.py `make_enter_functions`: the driver's `warmstate`
         // exists from registration on.
-        self.attempt().meta.make_enter_function(idx);
+        self.attempt_mut().meta.make_enter_function(idx);
         // `make_entry_point` captures `confirm_enter_jit` off that state.
         if let Some(confirm) = self
             .attempt()
@@ -3796,7 +3807,7 @@ impl<S: JitState> JitDriver<S> {
     /// own walk; the Python portal's `trace_and_compile_from_bridge`
     /// raises it around `jit_merge_point_keyed`.
     pub fn set_bridge_entered_at_guard_resume(&mut self, entered: bool) {
-        self.attempt().bridge_entered_at_guard_resume = entered;
+        self.attempt_mut().bridge_entered_at_guard_resume = entered;
     }
 
     /// PyPy warmspot.py set_param_max_unroll_recursion().
@@ -3939,7 +3950,7 @@ impl<S: JitState> JitDriver<S> {
     /// merge-point or header registers (`TraceCtx::portal_resume_args`).
     fn publish_single_pass_outcome(&mut self, pc: usize) {
         let args = self
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .map(|ctx| ctx.portal_resume_args())
@@ -3947,7 +3958,7 @@ impl<S: JitState> JitDriver<S> {
                 "single-pass outcome needs ContinueRunningNormally banks \
                  (warmspot.py handle_jitexception getattr(e, attrname)[count])",
             );
-        self.attempt().meta.single_pass_outcome = Some((pc, Vec::new(), args));
+        self.attempt_mut().meta.single_pass_outcome = Some((pc, Vec::new(), args));
     }
 
     /// Return `ContinueRunningNormally` banks to `portal_resume_scratch`.
@@ -3963,7 +3974,7 @@ impl<S: JitState> JitDriver<S> {
             args.red_int.clear();
             args.red_ref.clear();
             args.red_float.clear();
-            std::mem::swap(args, &mut self.attempt().meta.portal_resume_scratch);
+            std::mem::swap(args, &mut self.attempt_mut().meta.portal_resume_scratch);
         }
     }
 
@@ -4018,7 +4029,7 @@ impl<S: JitState> JitDriver<S> {
     /// conversion seeds those from `extract_live` (the same prefix the
     /// compiled entry uses). `num_scalars` is the real int scalar count.
     pub fn take_interpret_bail_residual(&mut self) -> Option<String> {
-        self.attempt().meta.interpret_bail_residual.take()
+        self.attempt_mut().meta.interpret_bail_residual.take()
     }
 
     pub fn interpret_abort_reason_label(&self) -> Option<&'static str> {
@@ -4029,7 +4040,7 @@ impl<S: JitState> JitDriver<S> {
     }
 
     pub fn pending_abort_blackhole_mut(&mut self) -> Option<&mut crate::PendingAbortBlackhole> {
-        self.attempt().meta.pending_abort_blackhole.as_mut()
+        self.attempt_mut().meta.pending_abort_blackhole.as_mut()
     }
 
     /// Drop a staged abort that will not be converted.
@@ -4038,15 +4049,15 @@ impl<S: JitState> JitDriver<S> {
     /// A walk that already flushed or adopted its end state must not leave
     /// the framestack for a later `convert_and_run_from_pyjitpl`.
     pub fn discard_pending_abort_blackhole(&mut self) {
-        if let Some(pending) = self.attempt().meta.pending_abort_blackhole.take() {
+        if let Some(pending) = self.attempt_mut().meta.pending_abort_blackhole.take() {
             crate::pyjitpl::recycle_framestack(pending.framestack);
         }
         // `handle_guard_failure`'s `finally` for the dropped stash.
-        self.attempt().meta.finish_cancel_tracing();
+        self.attempt_mut().meta.finish_cancel_tracing();
     }
 
     pub fn take_pending_abort_blackhole(&mut self) -> Option<PendingAbortBlackhole> {
-        self.attempt().meta.pending_abort_blackhole.take()
+        self.attempt_mut().meta.pending_abort_blackhole.take()
     }
 
     pub fn run_pending_abort_blackhole(
@@ -4066,8 +4077,8 @@ impl<S: JitState> JitDriver<S> {
         on_enter_level: Option<&dyn Fn(i64)>,
         on_leave_level: Option<&dyn Fn(i64, crate::blackhole::LevelExit) -> Option<i64>>,
     ) -> Option<PortalResume> {
-        self.attempt().meta.interpret_bail_residual = None;
-        let pending = self.attempt().meta.pending_abort_blackhole.take()?;
+        self.attempt_mut().meta.interpret_bail_residual = None;
+        let pending = self.attempt_mut().meta.pending_abort_blackhole.take()?;
         let resume = self.drive_pending_abort_blackhole(
             pending,
             state,
@@ -4079,7 +4090,7 @@ impl<S: JitState> JitDriver<S> {
         );
         // `compile_and_run_once`'s `finally` after
         // `run_blackhole_interp_to_cancel_tracing`.
-        self.attempt().meta.finish_cancel_tracing();
+        self.attempt_mut().meta.finish_cancel_tracing();
         resume
     }
 
@@ -4119,7 +4130,7 @@ impl<S: JitState> JitDriver<S> {
                 .map(|v| crate::trace_ctx::value_to_raw_bits(*v))
                 .collect();
             state.writeback_virt_array_state_fields_from_values(&bits);
-            self.attempt().meta.single_pass_virt_array_values = None;
+            self.attempt_mut().meta.single_pass_virt_array_values = None;
         }
         // Guard-failure resume still uses `seed_deopt_vinfo_ptr` (null for a
         // heap virtualizable). This drive re-executes the aborted opcode,
@@ -4234,9 +4245,9 @@ impl<S: JitState> JitDriver<S> {
             _ => false,
         };
         if terminal.is_some() || crn_lists_cover {
-            self.attempt().meta.single_pass_scalar_values = None;
-            self.attempt().meta.single_pass_ref_scalar_values = None;
-            self.attempt().meta.single_pass_virt_array_values = None;
+            self.attempt_mut().meta.single_pass_scalar_values = None;
+            self.attempt_mut().meta.single_pass_ref_scalar_values = None;
+            self.attempt_mut().meta.single_pass_virt_array_values = None;
         } else if crate::majit_log_enabled() {
             eprintln!(
                 "[bh] abort-blackhole: no terminal image — state falls back to \
@@ -4286,7 +4297,7 @@ impl<S: JitState> JitDriver<S> {
                          replaying the aborted opcodes"
                     );
                     writeback(state, usize::MAX);
-                    self.attempt().meta.single_pass_finish = true;
+                    self.attempt_mut().meta.single_pass_finish = true;
                     return Some(PortalResume::ContinueRunningNormally(args));
                 };
                 // A negative green is not a guest pc. `as usize` wraps it
@@ -4301,7 +4312,7 @@ impl<S: JitState> JitDriver<S> {
                          is not a position — ending the dispatch loop"
                     );
                     writeback(state, usize::MAX);
-                    self.attempt().meta.single_pass_finish = true;
+                    self.attempt_mut().meta.single_pass_finish = true;
                     return Some(PortalResume::ContinueRunningNormally(args));
                 };
                 // `iirrr` portal registers pack greens in front of reds
@@ -4341,21 +4352,21 @@ impl<S: JitState> JitDriver<S> {
                 // Ref publishes `Value::Ref`, the same latch Int and Float use.
                 match &outcome {
                     crate::jitexc::JitException::DoneWithThisFrameInt(v) => {
-                        self.attempt().meta.single_pass_finish_values =
+                        self.attempt_mut().meta.single_pass_finish_values =
                             Some(core::iter::once(Value::Int(*v)).collect());
                     }
                     crate::jitexc::JitException::DoneWithThisFrameFloat(v) => {
-                        self.attempt().meta.single_pass_finish_values =
+                        self.attempt_mut().meta.single_pass_finish_values =
                             Some(core::iter::once(Value::Float(*v)).collect());
                     }
                     crate::jitexc::JitException::DoneWithThisFrameRef(v) => {
-                        self.attempt().meta.single_pass_finish_values =
+                        self.attempt_mut().meta.single_pass_finish_values =
                             Some(core::iter::once(Value::Ref(*v)).collect());
                     }
                     _ => {}
                 }
                 writeback(state, usize::MAX);
-                self.attempt().meta.single_pass_finish = true;
+                self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::DoneWithThisFrame(Some(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
@@ -4393,13 +4404,13 @@ impl<S: JitState> JitDriver<S> {
                 // Leave `state` as the heap left it.
                 // Upstream's blackhole never returns. The interpret
                 // portal panics with this residual instead of rewinding.
-                self.attempt().meta.interpret_bail_residual = Some(
+                self.attempt_mut().meta.interpret_bail_residual = Some(
                     terminal
                         .as_ref()
                         .and_then(|image| image.bail_residual.clone())
                         .unwrap_or_else(|| "BailToInterpreter".to_owned()),
                 );
-                self.attempt().meta.single_pass_finish = true;
+                self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::BailToInterpreter(Some(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
@@ -4423,7 +4434,7 @@ impl<S: JitState> JitDriver<S> {
                          dispatch loop rather than replaying the aborted opcodes"
                     );
                     writeback(state, usize::MAX);
-                    self.attempt().meta.single_pass_finish = true;
+                    self.attempt_mut().meta.single_pass_finish = true;
                     return Some(PortalResume::ExitFrameWithException {
                         pc: usize::MAX,
                         args,
@@ -4776,7 +4787,10 @@ impl<S: JitState> JitDriver<S> {
 
     /// The green key of the active trace, if any.
     pub fn current_trace_green_key(&mut self) -> Option<u64> {
-        self.attempt().meta.trace_ctx().map(|ctx| ctx.green_key())
+        self.attempt_mut()
+            .meta
+            .trace_ctx()
+            .map(|ctx| ctx.green_key())
     }
 
     /// pyjitpl.py compile_loop + raise_if_successful bookkeeping,
@@ -4786,7 +4800,7 @@ impl<S: JitState> JitDriver<S> {
     /// hook. The loop's merge-point pc is the cell's greens
     /// (`warmstate.py` `BaseJitCell`), not a field written here.
     fn compile_and_record_loop(&mut self, jump_args: &[Operand]) -> crate::CompileOutcome {
-        let (loop_header_pc, loop_green_key) = match self.attempt().meta.trace_ctx() {
+        let (loop_header_pc, loop_green_key) = match self.attempt_mut().meta.trace_ctx() {
             Some(ctx) => (Some(ctx.header_pc), Some(ctx.green_key())),
             None => (None, None),
         };
@@ -4798,7 +4812,7 @@ impl<S: JitState> JitDriver<S> {
                 jump_args.len()
             );
         }
-        let outcome = self.attempt().meta.compile_loop(jump_args);
+        let outcome = self.attempt_mut().meta.compile_loop(jump_args);
         // `warmstate.py bound_reached` `finally: cell.flags &= ~JC_TRACING`
         // runs when the consumed `TraceCtx` drops its `TracingCellMark`, or
         // in `JitDriver::close_bound_reached_attempt` when a NestedTraceGuard
@@ -4821,7 +4835,7 @@ impl<S: JitState> JitDriver<S> {
             // can arm the CRN/lazy back-edge label entry with the
             // walk-final state instead of replaying the walked peeled
             // preamble (cross-loop-cut: this is cut_inner_green_key).
-            self.attempt().meta.single_pass_compiled_key = Some(k);
+            self.attempt_mut().meta.single_pass_compiled_key = Some(k);
         }
         outcome
     }
@@ -4838,7 +4852,7 @@ impl<S: JitState> JitDriver<S> {
     /// origin at the caller.
     pub fn compile_trace_entry_data(&mut self) -> Option<u64> {
         let original_green_key = self
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .map(|ctx| ctx.root_green_key())?;
@@ -4853,27 +4867,30 @@ impl<S: JitState> JitDriver<S> {
     /// `ABORT_SEGMENTED_TRACE` included.
     fn stage_switch_to_blackhole(&mut self, abort_raising_exception: bool) {
         let mut aborted_walk = None;
-        let mut aborted = self.attempt().meta.tracing.as_mut().and_then(|ctx| {
+        let mut aborted = self.attempt_mut().meta.tracing.as_mut().and_then(|ctx| {
             ctx.aborted_framestack.take().map(|stack| {
                 aborted_walk = ctx.aborted_walk.take();
                 stack
             })
         });
-        if let Some(ctx) = self.attempt().meta.tracing.as_ref() {
-            if aborted_walk.is_none()
-                && let Some(ref mut fs) = aborted
-            {
-                for frame in fs.frames.iter_mut() {
-                    frame.freeze_values_into_const_boxes(ctx);
+        {
+            let meta = &mut self.attempt_mut().meta;
+            if let Some(ctx) = meta.tracing.as_ref() {
+                if aborted_walk.is_none()
+                    && let Some(ref mut fs) = aborted
+                {
+                    for frame in fs.frames.iter_mut() {
+                        frame.freeze_values_into_const_boxes(ctx);
+                    }
                 }
-            }
-            if self.attempt().meta.interpret_framestack_for_abort {
-                for frame in self.attempt().meta.framestack.frames.iter_mut() {
-                    frame.freeze_values_into_const_boxes(ctx);
+                if meta.interpret_framestack_for_abort {
+                    for frame in meta.framestack.frames.iter_mut() {
+                        frame.freeze_values_into_const_boxes(ctx);
+                    }
                 }
             }
         }
-        let virt_and_ptr = self.attempt().meta.trace_ctx().map(|ctx| {
+        let virt_and_ptr = self.attempt_mut().meta.trace_ctx().map(|ctx| {
             (
                 ctx.collect_virtualizable_element_values(),
                 ctx.virtualizable_heap_ptr().map_or(0, |p| p as i64),
@@ -4892,7 +4909,7 @@ impl<S: JitState> JitDriver<S> {
                         }))
                     .then(|| {
                         std::mem::replace(
-                            &mut self.attempt().meta.framestack,
+                            &mut self.attempt_mut().meta.framestack,
                             crate::pyjitpl::MIFrameStack::empty(),
                         )
                     })
@@ -4903,7 +4920,7 @@ impl<S: JitState> JitDriver<S> {
                     (framestack, virt_array_values, virtualizable_ptr)
                 });
         if let Some((framestack, virt_array_values, virtualizable_ptr)) = staged {
-            let (scalar_values, ref_scalar_values) = match self.attempt().meta.trace_ctx() {
+            let (scalar_values, ref_scalar_values) = match self.attempt_mut().meta.trace_ctx() {
                 Some(ctx) => (
                     ctx.close_scalar_values.take().unwrap_or_default(),
                     ctx.close_ref_scalar_values.take().unwrap_or_default(),
@@ -4935,7 +4952,7 @@ impl<S: JitState> JitDriver<S> {
                     None,
                 ),
             };
-            self.attempt().meta.pending_abort_blackhole = Some(PendingAbortBlackhole {
+            self.attempt_mut().meta.pending_abort_blackhole = Some(PendingAbortBlackhole {
                 framestack,
                 scalar_values,
                 ref_scalar_values,
@@ -4994,32 +5011,32 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
         let pc = self
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .and_then(|ctx| ctx.walk_final_pc);
         if let Some(pc) = pc {
             self.publish_single_pass_outcome(pc);
             if let Some(scalars) = self
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .and_then(|ctx| ctx.close_scalar_values.take())
             {
-                self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
             } else if let Some(sym) = self.attempt().sym.as_ref() {
                 let scalars = S::collect_scalar_state_field_values(sym);
                 if !scalars.is_empty() {
-                    self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                    self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                 }
             }
             let virt_elems = self
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .and_then(|ctx| ctx.collect_virtualizable_element_values());
             if let Some(elems) = virt_elems {
-                self.attempt().meta.single_pass_virt_array_values = Some(elems);
+                self.attempt_mut().meta.single_pass_virt_array_values = Some(elems);
             }
         }
         self.stage_switch_to_blackhole(abort_raising_exception);
@@ -5039,13 +5056,13 @@ impl<S: JitState> JitDriver<S> {
     /// the bridge else-arm (pyjitpl.py) beside it without the two
     /// compiles pushing the shared handoff and blackhole tail apart.
     fn compile_segmented_loop(&mut self) {
-        self.attempt().meta.compile_and_attach_segmented_loop();
+        self.attempt_mut().meta.compile_and_attach_segmented_loop();
     }
 
     /// RPython rlib.jit.current_trace_length().
     /// Returns the number of ops in the active trace, or -1 if not tracing.
     pub fn current_trace_length(&mut self) -> i64 {
-        match self.attempt().meta.trace_ctx() {
+        match self.attempt_mut().meta.trace_ctx() {
             Some(ctx) => ctx.num_ops() as i64,
             None => -1,
         }
@@ -5054,11 +5071,11 @@ impl<S: JitState> JitDriver<S> {
     /// Abort the active trace and clear driver-owned symbolic state.
     pub fn abort_current_trace(&mut self, permanent: bool) {
         if self.attempt().meta.is_tracing() {
-            self.attempt().meta.abort_trace(permanent);
-            self.attempt().sym = None;
-            self.attempt().meta.clear_trace_session();
-            self.attempt().compile_trace_success = false;
-            self.attempt().continue_running_normally_payload = None;
+            self.attempt_mut().meta.abort_trace(permanent);
+            self.attempt_mut().sym = None;
+            self.attempt_mut().meta.clear_trace_session();
+            self.attempt_mut().compile_trace_success = false;
+            self.attempt_mut().continue_running_normally_payload = None;
         }
     }
 
@@ -5075,8 +5092,8 @@ impl<S: JitState> JitDriver<S> {
     /// tracing immediately, switch into compiled code on next iteration.
     pub fn note_compile_trace_success(&mut self) {
         crate::debug::log_one("jit-summary", "compile-trace: note success");
-        self.attempt().compile_trace_success = true;
-        self.attempt().continue_running_normally_payload = None;
+        self.attempt_mut().compile_trace_success = true;
+        self.attempt_mut().continue_running_normally_payload = None;
     }
 
     fn note_continue_running_normally(
@@ -5084,8 +5101,8 @@ impl<S: JitState> JitDriver<S> {
         values: Option<Vec<Value>>,
         restart_pc: Option<usize>,
     ) {
-        self.attempt().compile_trace_success = true;
-        self.attempt().continue_running_normally_payload =
+        self.attempt_mut().compile_trace_success = true;
+        self.attempt_mut().continue_running_normally_payload =
             values.map(|values| (values, restart_pc));
     }
 
@@ -5094,11 +5111,11 @@ impl<S: JitState> JitDriver<S> {
     }
 
     fn take_compile_trace_success(&mut self) -> bool {
-        std::mem::take(&mut self.attempt().compile_trace_success)
+        std::mem::take(&mut self.attempt_mut().compile_trace_success)
     }
 
     fn take_continue_running_normally_payload(&mut self) -> Option<(Vec<Value>, Option<usize>)> {
-        self.attempt().continue_running_normally_payload.take()
+        self.attempt_mut().continue_running_normally_payload.take()
     }
 
     /// Tracing hook — call at the top of the dispatch loop.
@@ -5133,14 +5150,14 @@ impl<S: JitState> JitDriver<S> {
         // ran (a `jit_merge_point!` expansion without a `state` argument, or a
         // non-macro driver).  It names frames from a finished walk, so drop it
         // rather than let this merge point's handoff read it.
-        if let Some(pending) = self.attempt().meta.pending_abort_blackhole.take() {
+        if let Some(pending) = self.attempt_mut().meta.pending_abort_blackhole.take() {
             crate::pyjitpl::recycle_framestack(pending.framestack);
         }
         if self.attempt().sym.is_none() || self.attempt().meta.trace_meta().is_none() {
             crate::debug::log_one("jit-abort", "mp: abort:sym_none");
-            self.attempt().meta.abort_trace(false);
-            self.attempt().sym = None;
-            self.attempt().meta.clear_trace_session();
+            self.attempt_mut().meta.abort_trace(false);
+            self.attempt_mut().sym = None;
+            self.attempt_mut().meta.clear_trace_session();
             return;
         }
 
@@ -5174,7 +5191,7 @@ impl<S: JitState> JitDriver<S> {
         loop {
             // Phase 1: split-borrow the attempt into meta and sym, run closure.
             let action = {
-                let attempt = self.attempt();
+                let attempt = self.attempt_mut();
                 let Some(sym) = attempt.sym.as_mut() else {
                     crate::debug::log_one("jit-abort", "mp: abort:sym_none2");
                     attempt.meta.abort_trace(false);
@@ -5208,15 +5225,15 @@ impl<S: JitState> JitDriver<S> {
                     // successful live history teardown runs — `aborted_tracing`
                     // accounting is NOT reached on success (the loop/bridge counter
                     // was already bumped at backend-compile time).
-                    self.attempt().meta.finish_trace_live();
+                    self.attempt_mut().meta.finish_trace_live();
                     // No aborted_tracing follows on success, so drop the
                     // pending_abort_* payload finish_trace_live staged (else it
                     // attaches this key to a later, unrelated abort's hook).
-                    self.attempt().meta.clear_pending_abort();
-                    self.attempt().sym = None;
-                    self.attempt().meta.clear_trace_session();
-                    self.attempt().compile_trace_success = true;
-                    self.attempt().continue_running_normally_payload = None;
+                    self.attempt_mut().meta.clear_pending_abort();
+                    self.attempt_mut().sym = None;
+                    self.attempt_mut().meta.clear_trace_session();
+                    self.attempt_mut().compile_trace_success = true;
+                    self.attempt_mut().continue_running_normally_payload = None;
                     return;
                 }
                 TraceAction::CloseLoop => {
@@ -5245,7 +5262,7 @@ impl<S: JitState> JitDriver<S> {
                     // red operands would instead source reds here, but none that
                     // close exist today.
                     let pc = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.walk_final_pc);
@@ -5260,29 +5277,30 @@ impl<S: JitState> JitDriver<S> {
                     // the MetaInterp for the macro hook to apply after the close.
                     // Empty when the state has no scalar fields.
                     if let Some(scalars) = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.close_scalar_values.take())
                     {
-                        self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                        self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                     } else if let Some(sym) = self.attempt().sym.as_ref() {
                         let scalars = S::collect_scalar_state_field_values(sym);
                         if !scalars.is_empty() {
-                            self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                            self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                         }
                     }
                     if let Some(ref_scalars) = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.close_ref_scalar_values.take())
                     {
-                        self.attempt().meta.single_pass_ref_scalar_values = Some(ref_scalars);
+                        self.attempt_mut().meta.single_pass_ref_scalar_values = Some(ref_scalars);
                     } else if let Some(sym) = self.attempt().sym.as_ref() {
                         let ref_scalars = S::collect_ref_scalar_state_field_values(sym);
                         if !ref_scalars.is_empty() {
-                            self.attempt().meta.single_pass_ref_scalar_values = Some(ref_scalars);
+                            self.attempt_mut().meta.single_pass_ref_scalar_values =
+                                Some(ref_scalars);
                         }
                     }
                     // Capture the walk-final loop-carried virt-array element values
@@ -5293,12 +5311,12 @@ impl<S: JitState> JitDriver<S> {
                     // (pyjitpl.py live_arg_boxes += virtualizable_boxes).
                     // `None` when the state has no virtualizable array.
                     let virt_elems = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.collect_virtualizable_element_values());
                     if let Some(elems) = virt_elems {
-                        self.attempt().meta.single_pass_virt_array_values = Some(elems);
+                        self.attempt_mut().meta.single_pass_virt_array_values = Some(elems);
                     }
                     // pyjitpl.py reached_loop_header: `live_arg_boxes` is built ONCE, here at
                     // the top of `reached_loop_header`, and every consumer below
@@ -5332,7 +5350,7 @@ impl<S: JitState> JitDriver<S> {
                     // (`opimpl_jit_merge_point` and header-revisit
                     // `close_header_revisit`) stash it on `close_jump_boxes`.
                     let live_arg_boxes: Vec<OpRef> = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .expect("reached_loop_header: CloseLoop requires a live TraceCtx")
@@ -5350,7 +5368,7 @@ impl<S: JitState> JitDriver<S> {
                     // unpacks the recorder-namespace OpRef list.
                     let jump_boxes: Vec<Operand> = {
                         let rec = &mut self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .expect("reached_loop_header: live TraceCtx")
@@ -5377,7 +5395,7 @@ impl<S: JitState> JitDriver<S> {
                     // `reached_loop_header` calls `compile_trace` once per header visit.
                     let mut compile_trace_attempted = false;
                     if let Some(target_key) = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.take_close_jump_into_key())
@@ -5399,10 +5417,11 @@ impl<S: JitState> JitDriver<S> {
                             compile_trace_attempted = true;
                             attempted = true;
                             continue_running_normally_values = {
-                                let trace_meta = self.attempt().meta.trace_meta().cloned();
-                                match (trace_meta, self.attempt().sym.as_ref()) {
+                                let attempt = self.attempt_mut();
+                                let trace_meta = attempt.meta.trace_meta().cloned();
+                                match (trace_meta, attempt.sym.as_ref()) {
                                     (Some(meta), Some(sym)) => {
-                                        self.attempt().meta.trace_ctx().and_then(|ctx| {
+                                        attempt.meta.trace_ctx().and_then(|ctx| {
                                             S::close_loop_live_values(
                                                 ctx,
                                                 sym,
@@ -5420,14 +5439,16 @@ impl<S: JitState> JitDriver<S> {
                             // origin is a ResumeFromInterpDescr entry bridge
                             // (`compile_trace_from_interp`, compile.py:1002-1021).
                             result = if self.attempt().meta.bridge_info().is_some() {
-                                let compiled =
-                                    self.attempt().meta.close_bridge(target_key, &jump_boxes);
+                                let compiled = self
+                                    .attempt_mut()
+                                    .meta
+                                    .close_bridge(target_key, &jump_boxes);
                                 compiled
                             } else {
                                 match self.compile_trace_entry_data() {
                                     Some(original_green_key) => {
                                         let outcome =
-                                            self.attempt().meta.compile_trace_from_interp(
+                                            self.attempt_mut().meta.compile_trace_from_interp(
                                                 target_key,
                                                 &jump_boxes,
                                                 original_green_key,
@@ -5442,14 +5463,14 @@ impl<S: JitState> JitDriver<S> {
                             crate::pyjitpl::BridgeCompileResult::Compiled => {
                                 // pyjitpl.py raise_if_successful → raise_continue_running_normally:
                                 // the trace is over, the interpreter enters the loop it jumped into.
-                                self.attempt().sym = None;
-                                self.attempt().meta.clear_trace_session();
+                                self.attempt_mut().sym = None;
+                                self.attempt_mut().meta.clear_trace_session();
                                 self.note_continue_running_normally(
                                     continue_running_normally_values,
                                     None,
                                 );
-                                self.attempt().meta.finish_trace_live();
-                                self.attempt().meta.clear_pending_abort();
+                                self.attempt_mut().meta.finish_trace_live();
+                                self.attempt_mut().meta.clear_pending_abort();
                                 return;
                             }
                             crate::pyjitpl::BridgeCompileResult::RetraceNeeded => {
@@ -5458,7 +5479,7 @@ impl<S: JitState> JitDriver<S> {
                                 // `partial_trace`, so fall through to the
                                 // reached_loop_header path that routes
                                 // compile_loop -> compile_retrace in this call.
-                                self.attempt().bridge_attempt_declined = true;
+                                self.attempt_mut().bridge_attempt_declined = true;
                             }
                             crate::pyjitpl::BridgeCompileResult::Declined => {
                                 // pyjitpl.py `raise_if_successful` does not raise
@@ -5488,12 +5509,12 @@ impl<S: JitState> JitDriver<S> {
                                 {
                                     continue;
                                 }
-                                self.attempt().bridge_attempt_declined = true;
+                                self.attempt_mut().bridge_attempt_declined = true;
                             }
                             crate::pyjitpl::BridgeCompileResult::Failed => {
-                                self.attempt().meta.abort_trace(false);
-                                self.attempt().sym = None;
-                                self.attempt().meta.clear_trace_session();
+                                self.attempt_mut().meta.abort_trace(false);
+                                self.attempt_mut().sym = None;
+                                self.attempt_mut().meta.clear_trace_session();
                                 return;
                             }
                         }
@@ -5534,7 +5555,7 @@ impl<S: JitState> JitDriver<S> {
                         // compiled loop as a constant, so jumping into the origin
                         // loop instead would enter it carrying another pc's reds.
                         let close_greens = self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .and_then(|ctx| ctx.close_greens.clone());
@@ -5554,7 +5575,7 @@ impl<S: JitState> JitDriver<S> {
                         // retraces it to the same answer and no bridge is ever
                         // built. Resolve here so both doors read one cell.
                         let close_key = self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .and_then(|ctx| ctx.close_green_key());
@@ -5613,13 +5634,13 @@ impl<S: JitState> JitDriver<S> {
                         let target_key = resolved_key.unwrap_or(bridge_key);
                         if crate::closedbg_enabled() {
                             let hp = self
-                                .attempt()
+                                .attempt_mut()
                                 .meta
                                 .trace_ctx()
                                 .map(|c| c.header_pc as i64)
                                 .unwrap_or(-1);
                             let nops = self
-                                .attempt()
+                                .attempt_mut()
                                 .meta
                                 .trace_ctx()
                                 .map(|c| c.num_ops() as i64)
@@ -5651,10 +5672,11 @@ impl<S: JitState> JitDriver<S> {
                                 // built above — not a second, separately
                                 // normalized one.
                                 let continue_running_normally_values = {
-                                    let trace_meta = self.attempt().meta.trace_meta().cloned();
-                                    match (trace_meta, self.attempt().sym.as_ref()) {
+                                    let attempt = self.attempt_mut();
+                                    let trace_meta = attempt.meta.trace_meta().cloned();
+                                    match (trace_meta, attempt.sym.as_ref()) {
                                         (Some(meta), Some(sym)) => {
-                                            self.attempt().meta.trace_ctx().and_then(|ctx| {
+                                            attempt.meta.trace_ctx().and_then(|ctx| {
                                                 S::close_loop_live_values(
                                                     ctx,
                                                     sym,
@@ -5666,12 +5688,14 @@ impl<S: JitState> JitDriver<S> {
                                         _ => None,
                                     }
                                 };
-                                let result =
-                                    self.attempt().meta.close_bridge(target_key, &jump_boxes);
+                                let result = self
+                                    .attempt_mut()
+                                    .meta
+                                    .close_bridge(target_key, &jump_boxes);
                                 match result {
                                     crate::pyjitpl::BridgeCompileResult::Compiled => {
-                                        self.attempt().sym = None;
-                                        self.attempt().meta.clear_trace_session();
+                                        self.attempt_mut().sym = None;
+                                        self.attempt_mut().meta.clear_trace_session();
                                         // pyjitpl.py raise_if_successful():
                                         // successful bridge closure terminates tracing.
                                         self.note_continue_running_normally(
@@ -5681,8 +5705,8 @@ impl<S: JitState> JitDriver<S> {
                                         // Success edge: live teardown only, no
                                         // aborted_tracing accounting (see the
                                         // CompileTrace arm above).
-                                        self.attempt().meta.finish_trace_live();
-                                        self.attempt().meta.clear_pending_abort();
+                                        self.attempt_mut().meta.finish_trace_live();
+                                        self.attempt_mut().meta.clear_pending_abort();
                                         return;
                                     }
                                     // pyjitpl.py: after retrace_needed(),
@@ -5717,7 +5741,7 @@ impl<S: JitState> JitDriver<S> {
                                         // exported state (`pyjitpl.rs`), so
                                         // without the latch the gate would stay
                                         // open on the `exported == None` edge.
-                                        self.attempt().bridge_attempt_declined = true;
+                                        self.attempt_mut().bridge_attempt_declined = true;
                                         // Fall through — do NOT return.
                                     }
                                     // pyjitpl.py raise_if_successful() does not
@@ -5741,19 +5765,19 @@ impl<S: JitState> JitDriver<S> {
                                         // never clears it in this region
                                         // (pyjitpl.py:2979-3060); only the attempt
                                         // latch is set.
-                                        self.attempt().bridge_attempt_declined = true;
+                                        self.attempt_mut().bridge_attempt_declined = true;
                                     }
                                     crate::pyjitpl::BridgeCompileResult::Failed => {
-                                        self.attempt().meta.abort_trace(false);
-                                        self.attempt().sym = None;
-                                        self.attempt().meta.clear_trace_session();
+                                        self.attempt_mut().meta.abort_trace(false);
+                                        self.attempt_mut().sym = None;
+                                        self.attempt_mut().meta.clear_trace_session();
                                         return;
                                     }
                                 }
                             } else {
-                                self.attempt().meta.abort_trace(false);
-                                self.attempt().sym = None;
-                                self.attempt().meta.clear_trace_session();
+                                self.attempt_mut().meta.abort_trace(false);
+                                self.attempt_mut().sym = None;
+                                self.attempt_mut().meta.clear_trace_session();
                                 return;
                             }
                         } else {
@@ -5769,46 +5793,59 @@ impl<S: JitState> JitDriver<S> {
                             if self.keep_tracing_after_declined_jump(target_key, &live_arg_boxes) {
                                 continue;
                             }
-                            self.attempt().bridge_attempt_declined = true;
+                            self.attempt_mut().bridge_attempt_declined = true;
                         }
                     }
                     let Some(trace_meta) = self.attempt().meta.trace_meta().cloned() else {
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().sym = None;
-                        self.attempt().meta.clear_trace_session();
+                        self.attempt_mut().meta.abort_trace(false);
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().meta.clear_trace_session();
                         return;
                     };
-                    let Some(sym) = self.attempt().sym.as_ref() else {
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().meta.clear_trace_session();
-                        return;
-                    };
-                    if S::validate_close(sym, &trace_meta) {
-                        // `reached_loop_header`: the merge-point scan and
-                        // `current_merge_points.append` both read the one
-                        // `live_arg_boxes` built at the top of this arm.
-                        // Read via `trace_meta().cloned()` so the
-                        // `active_trace_session` envelope stays live for
-                        // `close_loop_live_values`. `compile_loop` owns
-                        // the post-exit invariant that session lifetime tracks
-                        // `self.tracing` (see `compile_loop` wrapper).
-                        let provisional_meta = self.attempt().meta.trace_meta().cloned().unwrap();
-                        // When cross-loop cut redirects to a different header_pc,
-                        // rebuild meta from merge point to get the inner header's
-                        // frame layout (vsd, slot_types).
-                        let meta = {
-                            if let Some((cut_pc, ref cut_boxes)) =
-                                self.attempt().meta.cross_loop_cut_info()
-                            {
-                                S::build_meta_from_merge_point(&provisional_meta, cut_pc, cut_boxes)
-                            } else {
-                                provisional_meta
-                            }
+                    let (validated, continue_running_normally_values) = {
+                        let attempt = self.attempt_mut();
+                        let Some(sym) = attempt.sym.as_ref() else {
+                            attempt.meta.abort_trace(false);
+                            attempt.meta.clear_trace_session();
+                            return;
                         };
-                        let continue_running_normally_values =
-                            self.attempt().meta.trace_ctx().and_then(|ctx| {
-                                S::close_loop_live_values(ctx, sym, &meta, &live_arg_boxes)
-                            });
+                        if S::validate_close(sym, &trace_meta) {
+                            // `reached_loop_header`: the merge-point scan and
+                            // `current_merge_points.append` both read the one
+                            // `live_arg_boxes` built at the top of this arm.
+                            // Read via `trace_meta().cloned()` so the
+                            // `active_trace_session` envelope stays live for
+                            // `close_loop_live_values`. `compile_loop` owns
+                            // the post-exit invariant that session lifetime tracks
+                            // `self.tracing` (see `compile_loop` wrapper).
+                            let provisional_meta = attempt.meta.trace_meta().cloned().unwrap();
+                            // When cross-loop cut redirects to a different header_pc,
+                            // rebuild meta from merge point to get the inner header's
+                            // frame layout (vsd, slot_types).
+                            let meta = {
+                                if let Some((cut_pc, ref cut_boxes)) =
+                                    attempt.meta.cross_loop_cut_info()
+                                {
+                                    S::build_meta_from_merge_point(
+                                        &provisional_meta,
+                                        cut_pc,
+                                        cut_boxes,
+                                    )
+                                } else {
+                                    provisional_meta
+                                }
+                            };
+                            (
+                                true,
+                                attempt.meta.trace_ctx().and_then(|ctx| {
+                                    S::close_loop_live_values(ctx, sym, &meta, &live_arg_boxes)
+                                }),
+                            )
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    if validated {
                         let outcome = self.compile_and_record_loop(&jump_boxes);
                         match outcome {
                             crate::CompileOutcome::Compiled { .. } => {
@@ -5826,7 +5863,7 @@ impl<S: JitState> JitDriver<S> {
                                 // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {
-                                self.attempt().meta.abort_trace(false);
+                                self.attempt_mut().meta.abort_trace(false);
                             }
                             crate::CompileOutcome::SwitchToBlackhole { reason } => {
                                 // `pyjitpl.py compile_loop` /
@@ -5835,14 +5872,14 @@ impl<S: JitState> JitDriver<S> {
                                 // The walker has no metainterp framestack here;
                                 // `abort_trace` is that catch's accounting and
                                 // hands the framestack to the portal blackhole.
-                                self.attempt().meta.stage_abort_reason(reason);
-                                self.attempt().meta.abort_trace(false);
+                                self.attempt_mut().meta.stage_abort_reason(reason);
+                                self.attempt_mut().meta.abort_trace(false);
                             }
                         }
                     } else {
                         crate::debug::log_one("jit-abort", "mp: abort:validate_close");
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().meta.clear_trace_session();
+                        self.attempt_mut().meta.abort_trace(false);
+                        self.attempt_mut().meta.clear_trace_session();
                     }
                     // pyjitpl.py: a `reached_loop_header` that only
                     // appended a merge point RETURNS — the trace is not over and
@@ -5852,17 +5889,17 @@ impl<S: JitState> JitDriver<S> {
                     // has to keep it — and it must re-enter the walk rather than
                     // let the native dispatch loop run the merge point's own
                     // instruction unrecorded (see the loop header above).
-                    if self.attempt().meta.take_keep_tracing_after_close() {
+                    if self.attempt_mut().meta.take_keep_tracing_after_close() {
                         // The walk-final handoff staged at the top of this arm
                         // describes a trace that ENDED. Discard it: publishing it
                         // would make the `jit_merge_point!` expansion write the
                         // walk state into native `state` and resume the guest at
                         // the merge-point pc, which is exactly the instruction the
                         // next walk segment still has to record.
-                        self.attempt().meta.single_pass_outcome = None;
-                        self.attempt().meta.single_pass_scalar_values = None;
-                        self.attempt().meta.single_pass_ref_scalar_values = None;
-                        self.attempt().meta.single_pass_virt_array_values = None;
+                        self.attempt_mut().meta.single_pass_outcome = None;
+                        self.attempt_mut().meta.single_pass_scalar_values = None;
+                        self.attempt_mut().meta.single_pass_ref_scalar_values = None;
+                        self.attempt_mut().meta.single_pass_virt_array_values = None;
                         // pyjitpl.py:1571/1574 `saved_pc` — the resumed walk
                         // re-enters at the merge point's own guest pc, so the
                         // merge-point op must fall through once instead of
@@ -5880,12 +5917,12 @@ impl<S: JitState> JitDriver<S> {
                         // the first non-zero is the first evidence this
                         // resumption is exercised at all.
                         crate::mc_diag_bump(78); // retrace_close_resumed
-                        if let Some(ctx) = self.attempt().meta.trace_ctx() {
+                        if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                             ctx.resume_walk_after_close();
                         }
                         continue;
                     }
-                    self.attempt().sym = None;
+                    self.attempt_mut().sym = None;
                 }
                 TraceAction::CloseLoopWithArgs {
                     jump_args,
@@ -5896,7 +5933,7 @@ impl<S: JitState> JitDriver<S> {
                     // unpacks the recorder-namespace OpRef list.
                     let jump_boxes: Vec<Operand> = {
                         let rec = &mut self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .expect("reached_loop_header: live TraceCtx")
@@ -5935,21 +5972,25 @@ impl<S: JitState> JitDriver<S> {
                         let has_targets = self.attempt().meta.has_compiled_targets(target_key);
                         if has_targets {
                             let continue_running_normally_values = {
-                                let trace_meta = self.attempt().meta.trace_meta().cloned();
-                                match (trace_meta, self.attempt().sym.as_ref()) {
+                                let attempt = self.attempt_mut();
+                                let trace_meta = attempt.meta.trace_meta().cloned();
+                                match (trace_meta, attempt.sym.as_ref()) {
                                     (Some(meta), Some(sym)) => {
-                                        self.attempt().meta.trace_ctx().and_then(|ctx| {
+                                        attempt.meta.trace_ctx().and_then(|ctx| {
                                             S::close_loop_live_values(ctx, sym, &meta, &jump_args)
                                         })
                                     }
                                     _ => None,
                                 }
                             };
-                            let result = self.attempt().meta.close_bridge(target_key, &jump_boxes);
+                            let result = self
+                                .attempt_mut()
+                                .meta
+                                .close_bridge(target_key, &jump_boxes);
                             match result {
                                 crate::pyjitpl::BridgeCompileResult::Compiled => {
-                                    self.attempt().sym = None;
-                                    self.attempt().meta.clear_trace_session();
+                                    self.attempt_mut().sym = None;
+                                    self.attempt_mut().meta.clear_trace_session();
                                     // pyjitpl.py raise_if_successful():
                                     // successful bridge closure terminates tracing.
                                     self.note_continue_running_normally(
@@ -5959,8 +6000,8 @@ impl<S: JitState> JitDriver<S> {
                                     // Success edge: live teardown only, no
                                     // aborted_tracing accounting (see the
                                     // CompileTrace arm above).
-                                    self.attempt().meta.finish_trace_live();
-                                    self.attempt().meta.clear_pending_abort();
+                                    self.attempt_mut().meta.finish_trace_live();
+                                    self.attempt_mut().meta.clear_pending_abort();
                                     return;
                                 }
                                 // pyjitpl.py: after retrace_needed(),
@@ -5978,7 +6019,7 @@ impl<S: JitState> JitDriver<S> {
                                     // set for the same reason as on that twin —
                                     // `partial_trace` only closes this gate when
                                     // `compile_bridge` exported a state.
-                                    self.attempt().bridge_attempt_declined = true;
+                                    self.attempt_mut().bridge_attempt_declined = true;
                                     // Fall through — do NOT return.
                                 }
                                 // pyjitpl.py raise_if_successful() does not
@@ -5999,12 +6040,12 @@ impl<S: JitState> JitDriver<S> {
                                     // clears it in this region
                                     // (pyjitpl.py:2979-3060); only the attempt
                                     // latch is set.
-                                    self.attempt().bridge_attempt_declined = true;
+                                    self.attempt_mut().bridge_attempt_declined = true;
                                 }
                                 crate::pyjitpl::BridgeCompileResult::Failed => {
-                                    self.attempt().meta.abort_trace(false);
-                                    self.attempt().sym = None;
-                                    self.attempt().meta.clear_trace_session();
+                                    self.attempt_mut().meta.abort_trace(false);
+                                    self.attempt_mut().sym = None;
+                                    self.attempt_mut().meta.clear_trace_session();
                                     return;
                                 }
                             }
@@ -6018,45 +6059,58 @@ impl<S: JitState> JitDriver<S> {
                             if self.keep_tracing_after_declined_jump(target_key, &jump_args) {
                                 continue;
                             }
-                            self.attempt().bridge_attempt_declined = true;
+                            self.attempt_mut().bridge_attempt_declined = true;
                         }
                     }
                     // pyjitpl.py: compile_trace already compiled a bridge
                     // to the existing loop. Don't call compile_loop again.
                     if self.compile_trace_success_pending() {
-                        self.attempt().sym = None;
-                        self.attempt().meta.clear_trace_session();
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().meta.clear_trace_session();
                         return;
                     }
                     let Some(trace_meta) = self.attempt().meta.trace_meta().cloned() else {
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().sym = None;
-                        self.attempt().meta.clear_trace_session();
+                        self.attempt_mut().meta.abort_trace(false);
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().meta.clear_trace_session();
                         return;
                     };
-                    let Some(sym) = self.attempt().sym.as_ref() else {
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().meta.clear_trace_session();
-                        return;
-                    };
-                    if S::validate_close_with_jump_args(sym, &trace_meta, &jump_args) {
-                        // Keep `active_trace_session` alive across compile_loop
-                        // — the session envelope mirrors RPython's
-                        // `self.history`. Clone for `close_loop_live_values`.
-                        let provisional_meta = self.attempt().meta.trace_meta().cloned().unwrap();
-                        let meta = {
-                            if let Some((cut_pc, ref cut_boxes)) =
-                                self.attempt().meta.cross_loop_cut_info()
-                            {
-                                S::build_meta_from_merge_point(&provisional_meta, cut_pc, cut_boxes)
-                            } else {
-                                provisional_meta
-                            }
+                    let (validated, continue_running_normally_values) = {
+                        let attempt = self.attempt_mut();
+                        let Some(sym) = attempt.sym.as_ref() else {
+                            attempt.meta.abort_trace(false);
+                            attempt.meta.clear_trace_session();
+                            return;
                         };
-                        let continue_running_normally_values =
-                            self.attempt().meta.trace_ctx().and_then(|ctx| {
-                                S::close_loop_live_values(ctx, sym, &meta, &jump_args)
-                            });
+                        if S::validate_close_with_jump_args(sym, &trace_meta, &jump_args) {
+                            // Keep `active_trace_session` alive across compile_loop
+                            // — the session envelope mirrors RPython's
+                            // `self.history`. Clone for `close_loop_live_values`.
+                            let provisional_meta = attempt.meta.trace_meta().cloned().unwrap();
+                            let meta = {
+                                if let Some((cut_pc, ref cut_boxes)) =
+                                    attempt.meta.cross_loop_cut_info()
+                                {
+                                    S::build_meta_from_merge_point(
+                                        &provisional_meta,
+                                        cut_pc,
+                                        cut_boxes,
+                                    )
+                                } else {
+                                    provisional_meta
+                                }
+                            };
+                            (
+                                true,
+                                attempt.meta.trace_ctx().and_then(|ctx| {
+                                    S::close_loop_live_values(ctx, sym, &meta, &jump_args)
+                                }),
+                            )
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    if validated {
                         let outcome = self.compile_and_record_loop(&jump_boxes);
                         match outcome {
                             crate::CompileOutcome::Compiled { .. } => {
@@ -6073,11 +6127,11 @@ impl<S: JitState> JitDriver<S> {
                                 // Early cancel keeps tracing.
                             }
                             crate::CompileOutcome::Aborted => {
-                                self.attempt().meta.abort_trace(false);
+                                self.attempt_mut().meta.abort_trace(false);
                             }
                             crate::CompileOutcome::SwitchToBlackhole { reason } => {
-                                self.attempt().meta.stage_abort_reason(reason);
-                                self.attempt().meta.abort_trace(false);
+                                self.attempt_mut().meta.stage_abort_reason(reason);
+                                self.attempt_mut().meta.abort_trace(false);
                             }
                         }
                     } else {
@@ -6087,25 +6141,25 @@ impl<S: JitState> JitDriver<S> {
                                 jump_args.len()
                             );
                         }
-                        self.attempt().meta.abort_trace(false);
-                        self.attempt().meta.clear_trace_session();
+                        self.attempt_mut().meta.abort_trace(false);
+                        self.attempt_mut().meta.clear_trace_session();
                     }
                     // `reached_loop_header` keeps tracing after a cancel no
                     // matter how the JUMP arguments were supplied. Same latch
                     // as the `CloseLoop` arm: `resume_walk_after_close` and
                     // leave `self.attempt().sym` in place.
-                    if self.attempt().meta.take_keep_tracing_after_close() {
-                        self.attempt().meta.single_pass_outcome = None;
-                        self.attempt().meta.single_pass_scalar_values = None;
-                        self.attempt().meta.single_pass_ref_scalar_values = None;
-                        self.attempt().meta.single_pass_virt_array_values = None;
+                    if self.attempt_mut().meta.take_keep_tracing_after_close() {
+                        self.attempt_mut().meta.single_pass_outcome = None;
+                        self.attempt_mut().meta.single_pass_scalar_values = None;
+                        self.attempt_mut().meta.single_pass_ref_scalar_values = None;
+                        self.attempt_mut().meta.single_pass_virt_array_values = None;
                         crate::mc_diag_bump(78); // retrace_close_resumed
-                        if let Some(ctx) = self.attempt().meta.trace_ctx() {
+                        if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                             ctx.resume_walk_after_close();
                         }
                         continue;
                     }
-                    self.attempt().sym = None;
+                    self.attempt_mut().sym = None;
                 }
                 TraceAction::Finish {
                     finish_args,
@@ -6113,8 +6167,8 @@ impl<S: JitState> JitDriver<S> {
                     exit_with_exception,
                     exc_value,
                 } => {
-                    self.attempt().meta.single_pass_finish_values = self
-                        .attempt()
+                    self.attempt_mut().meta.single_pass_finish_values = self
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .map(|ctx| ctx.walk_finish_values.iter().copied().collect());
@@ -6126,14 +6180,14 @@ impl<S: JitState> JitDriver<S> {
                     if let Some(values) = self.attempt().meta.single_pass_finish_values.as_ref() {
                         match values.first() {
                             Some(Value::Int(v)) => {
-                                self.attempt().meta.back_edge_finish_word = Some(*v);
+                                self.attempt_mut().meta.back_edge_finish_word = Some(*v);
                             }
                             Some(Value::Float(v)) => {
-                                self.attempt().meta.back_edge_finish_word =
+                                self.attempt_mut().meta.back_edge_finish_word =
                                     Some(v.to_bits() as i64);
                             }
                             Some(Value::Ref(v)) => {
-                                self.attempt().meta.back_edge_finish_word =
+                                self.attempt_mut().meta.back_edge_finish_word =
                                     Some(v.as_usize() as i64);
                             }
                             _ => {}
@@ -6166,51 +6220,52 @@ impl<S: JitState> JitDriver<S> {
                     // itself returns for a finish, so a consumer that ignores
                     // the flag fails loudly instead of resuming somewhere.
                     let pc = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.walk_final_pc)
                         .unwrap_or(usize::MAX);
                     self.publish_single_pass_outcome(pc);
-                    self.attempt().meta.single_pass_finish = true;
+                    self.attempt_mut().meta.single_pass_finish = true;
                     // `virtualizable.py write_from_resume_data_partial` writes
                     // every static field before the portal runner continues.
                     // A `void_return` Finish has no resultbox; the native
                     // suffix reads these reds (`compile_done_with_this_frame`
                     // then `DoneWithThisFrameVoid`).
                     if let Some(scalars) = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.close_scalar_values.take())
                     {
-                        self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                        self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                     } else if let Some(sym) = self.attempt().sym.as_ref() {
                         let scalars = S::collect_scalar_state_field_values(sym);
                         if !scalars.is_empty() {
-                            self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                            self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                         }
                     }
                     if let Some(ref_scalars) = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.close_ref_scalar_values.take())
                     {
-                        self.attempt().meta.single_pass_ref_scalar_values = Some(ref_scalars);
+                        self.attempt_mut().meta.single_pass_ref_scalar_values = Some(ref_scalars);
                     } else if let Some(sym) = self.attempt().sym.as_ref() {
                         let ref_scalars = S::collect_ref_scalar_state_field_values(sym);
                         if !ref_scalars.is_empty() {
-                            self.attempt().meta.single_pass_ref_scalar_values = Some(ref_scalars);
+                            self.attempt_mut().meta.single_pass_ref_scalar_values =
+                                Some(ref_scalars);
                         }
                     }
                     let virt_elems = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.collect_virtualizable_element_values());
                     if let Some(elems) = virt_elems {
-                        self.attempt().meta.single_pass_virt_array_values = Some(elems);
+                        self.attempt_mut().meta.single_pass_virt_array_values = Some(elems);
                     }
                     // `pyjitpl.py finishframe_exception` `excvalue =
                     // self.last_exc_value` across
@@ -6222,7 +6277,7 @@ impl<S: JitState> JitDriver<S> {
                     // re-raise) and do not read `GUARD_EXC_VALUE`
                     // (`GuardExcRoot`).
                     if exit_with_exception && self.attempt().meta.last_exc_value == 0 {
-                        self.attempt().meta.last_exc_value = exc_value;
+                        self.attempt_mut().meta.last_exc_value = exc_value;
                     }
                     // pyjitpl.py:3198-3220 + 3238-3245 parity — upstream's
                     // `compile_done_with_this_frame` and
@@ -6239,12 +6294,12 @@ impl<S: JitState> JitDriver<S> {
                     // helper, matching the
                     // `except SwitchToBlackhole as stb: self.aborted_tracing`
                     // shape at pyjitpl.py.
-                    if let Err(stb) = self.attempt().meta.compile_finish_from_active_session(
+                    if let Err(stb) = self.attempt_mut().meta.compile_finish_from_active_session(
                         &finish_args,
                         finish_arg_types,
                         exit_with_exception,
                     ) {
-                        self.attempt().meta.aborted_tracing(stb.reason);
+                        self.attempt_mut().meta.aborted_tracing(stb.reason);
                     } else if exit_with_exception {
                         // `#[jit_interp]` merge_point Finish: the native
                         // dispatch loop's next residual call reads
@@ -6257,17 +6312,17 @@ impl<S: JitState> JitDriver<S> {
                             crate::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(live));
                         }
                     }
-                    self.attempt().sym = None;
+                    self.attempt_mut().sym = None;
                 }
                 action @ (TraceAction::SegmentedLoop | TraceAction::SegmentedBridge { .. }) => {
                     // FBW `try_adopt_*_blackhole` already ran
                     // `aborted_tracing` then `convert_and_run_from_pyjitpl`
                     // (`pyjitpl.py run_blackhole_interp_to_cancel_tracing`).
                     // History is gone, so this arm cannot compile or abort again.
-                    if self.attempt().meta.live_history_mut().is_none() {
-                        self.attempt().sym = None;
-                        self.attempt().meta.leave_profiler_tracing();
-                        self.attempt().meta.clear_trace_session();
+                    if self.attempt_mut().meta.live_history_mut().is_none() {
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().meta.leave_profiler_tracing();
+                        self.attempt_mut().meta.clear_trace_session();
                         break;
                     }
                     // pyjitpl.py _create_segmented_trace_and_blackhole,
@@ -6295,32 +6350,32 @@ impl<S: JitState> JitDriver<S> {
                     // pc) and with the walk's scalar / virtualizable state.
                     // Read before `take_trace_meta` drains the session.
                     let pc = self
-                        .attempt()
+                        .attempt_mut()
                         .meta
                         .trace_ctx()
                         .and_then(|ctx| ctx.walk_final_pc);
                     if let Some(pc) = pc {
                         self.publish_single_pass_outcome(pc);
                         if let Some(scalars) = self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .and_then(|ctx| ctx.close_scalar_values.take())
                         {
-                            self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                            self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                         } else if let Some(sym) = self.attempt().sym.as_ref() {
                             let scalars = S::collect_scalar_state_field_values(sym);
                             if !scalars.is_empty() {
-                                self.attempt().meta.single_pass_scalar_values = Some(scalars);
+                                self.attempt_mut().meta.single_pass_scalar_values = Some(scalars);
                             }
                         }
                         let virt_elems = self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .and_then(|ctx| ctx.collect_virtualizable_element_values());
                         if let Some(elems) = virt_elems {
-                            self.attempt().meta.single_pass_virt_array_values = Some(elems);
+                            self.attempt_mut().meta.single_pass_virt_array_values = Some(elems);
                         }
                     }
                     // `_create_segmented_trace_and_blackhole` `raise
@@ -6358,24 +6413,25 @@ impl<S: JitState> JitDriver<S> {
                             // Read before the compile drains the tracer: the
                             // bridge's own key is what its abort hook reports.
                             let green_key =
-                                self.attempt().meta.trace_ctx().map(|ctx| ctx.green_key);
-                            let result = self.attempt().meta.compile_finish_from_active_session(
-                                &[exception_box],
-                                vec![majit_ir::Type::Int],
-                                /* exit_with_exception */ true,
-                            );
+                                self.attempt_mut().meta.trace_ctx().map(|ctx| ctx.green_key);
+                            let result =
+                                self.attempt_mut().meta.compile_finish_from_active_session(
+                                    &[exception_box],
+                                    vec![majit_ir::Type::Int],
+                                    /* exit_with_exception */ true,
+                                );
                             // On the giveup path `abort_trace_live` already
                             // staged this key; on the success path it was
                             // cleared again.  Stage it either way so the hook
                             // below does not report key 0.
-                            self.attempt().meta.pending_abort_green_key = green_key;
+                            self.attempt_mut().meta.pending_abort_green_key = green_key;
                             match result {
                                 Ok(()) => crate::counters::ABORT_SEGMENTED_TRACE,
                                 Err(stb) => stb.reason,
                             }
                         }
                         None => {
-                            self.attempt().meta.take_trace_meta().unwrap();
+                            self.attempt_mut().meta.take_trace_meta().unwrap();
                             self.compile_segmented_loop();
                             crate::counters::ABORT_SEGMENTED_TRACE
                         }
@@ -6390,9 +6446,9 @@ impl<S: JitState> JitDriver<S> {
                     // `clear_trace_session` is then a no-op for both effects
                     // (session already drained, profiler already left) and
                     // only cleans `bridge_info`.
-                    self.attempt().sym = None;
-                    self.attempt().meta.leave_profiler_tracing();
-                    self.attempt().meta.clear_trace_session();
+                    self.attempt_mut().sym = None;
+                    self.attempt_mut().meta.leave_profiler_tracing();
+                    self.attempt_mut().meta.clear_trace_session();
                     // pyjitpl.py:1673 `raise SwitchToBlackhole(
                     // Counters.ABORT_SEGMENTED_TRACE)` — upstream's handler
                     // (pyjitpl.py) runs `aborted_tracing(stb.reason)`, so a
@@ -6400,7 +6456,7 @@ impl<S: JitState> JitDriver<S> {
                     // A bridge arm that gave up carries `ABORT_BRIDGE` instead,
                     // for the same reason: `giveup` raises its own
                     // SwitchToBlackhole and that is the reason the handler sees.
-                    self.attempt().meta.aborted_tracing(abort_reason);
+                    self.attempt_mut().meta.aborted_tracing(abort_reason);
                 }
                 TraceAction::Decline => {
                     // This is a pre-trace coverage refusal, not
@@ -6409,10 +6465,10 @@ impl<S: JitState> JitDriver<S> {
                     // `finally` arm; charging `abort_trace_live` here would
                     // run `aborted_tracing` on a graph that never entered
                     // `_interpret`.
-                    self.attempt().meta.decline_trace_live();
-                    self.attempt().sym = None;
-                    self.attempt().bridge_attempt_declined = false;
-                    self.attempt().meta.clear_trace_session();
+                    self.attempt_mut().meta.decline_trace_live();
+                    self.attempt_mut().sym = None;
+                    self.attempt_mut().bridge_attempt_declined = false;
+                    self.attempt_mut().meta.clear_trace_session();
                 }
                 // Consumed inside the metainterp dispatch loop
                 // (PyreMetaInterp::step_inline_frame pops the inline frame and
@@ -6423,10 +6479,10 @@ impl<S: JitState> JitDriver<S> {
                 | TraceAction::SwitchToBlackhole(_)) => {
                     // FBW `try_adopt_*_blackhole` already ran
                     // `aborted_tracing` then `convert_and_run_from_pyjitpl`.
-                    if self.attempt().meta.live_history_mut().is_none() {
-                        self.attempt().sym = None;
-                        self.attempt().bridge_attempt_declined = false;
-                        self.attempt().meta.clear_trace_session();
+                    if self.attempt_mut().meta.live_history_mut().is_none() {
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().bridge_attempt_declined = false;
+                        self.attempt_mut().meta.clear_trace_session();
                         break;
                     }
                     if self.attempt().meta.bridge_info().is_some() {
@@ -6460,7 +6516,7 @@ impl<S: JitState> JitDriver<S> {
                     // has already disabled its callee and retired the log.
                     let reason_int = match pending_stb
                         .map(|stb| stb.reason)
-                        .or_else(|| self.attempt().meta.take_pending_abort_reason())
+                        .or_else(|| self.attempt_mut().meta.take_pending_abort_reason())
                     {
                         Some(r) => r,
                         // The standalone JitCodeMachine still returns plain
@@ -6468,7 +6524,7 @@ impl<S: JitState> JitDriver<S> {
                         // classification here until it owns the MetaInterp
                         // decision. A SwitchToBlackhole always takes the Some
                         // arm, as pyjitpl.py's exception catch does.
-                        None => match self.attempt().meta.blackhole_if_trace_too_long() {
+                        None => match self.attempt_mut().meta.blackhole_if_trace_too_long() {
                             Some(r) => r.as_int(),
                             None => {
                                 crate::mc_diag_bump(71);
@@ -6482,22 +6538,22 @@ impl<S: JitState> JitDriver<S> {
                     ) {
                         self.stage_cancel_tracing_handoff(abort_raising_exception);
                     }
-                    self.attempt().meta.abort_trace_live(false);
+                    self.attempt_mut().meta.abort_trace_live(false);
                     // `MetaInterp._interpret` counts every
                     // `SwitchToBlackhole` abort, including a bridge whose
                     // greenkey is None.
-                    self.attempt().meta.aborted_tracing(reason_int);
-                    self.attempt().sym = None;
-                    self.attempt().bridge_attempt_declined = false;
-                    self.attempt().meta.clear_trace_session();
+                    self.attempt_mut().meta.aborted_tracing(reason_int);
+                    self.attempt_mut().sym = None;
+                    self.attempt_mut().bridge_attempt_declined = false;
+                    self.attempt_mut().meta.clear_trace_session();
                 }
                 TraceAction::AbortPermanent => {
                     // FBW `try_adopt_*_blackhole` already ran
                     // `aborted_tracing` then `convert_and_run_from_pyjitpl`.
-                    if self.attempt().meta.live_history_mut().is_none() {
-                        self.attempt().sym = None;
-                        self.attempt().bridge_attempt_declined = false;
-                        self.attempt().meta.clear_trace_session();
+                    if self.attempt_mut().meta.live_history_mut().is_none() {
+                        self.attempt_mut().sym = None;
+                        self.attempt_mut().bridge_attempt_declined = false;
+                        self.attempt_mut().meta.clear_trace_session();
                         break;
                     }
                     // `pyjitpl.py aborted_tracing` does not set
@@ -6525,13 +6581,13 @@ impl<S: JitState> JitDriver<S> {
                     // (`abort_trace`'s `stage_interpret_abort_blackhole` already returns when
                     // `pending_abort_blackhole` is set.)
                     self.stage_cancel_tracing_handoff(false);
-                    self.attempt().meta.abort_trace(false);
-                    self.attempt().sym = None;
+                    self.attempt_mut().meta.abort_trace(false);
+                    self.attempt_mut().sym = None;
                     // The session ends here, so the latch must not outlive it.
                     // This arm does not share the Abort/Decline teardown, so it
                     // clears the latch itself.
-                    self.attempt().bridge_attempt_declined = false;
-                    self.attempt().meta.clear_trace_session();
+                    self.attempt_mut().bridge_attempt_declined = false;
+                    self.attempt_mut().meta.clear_trace_session();
                 }
             }
             break;
@@ -6554,7 +6610,7 @@ impl<S: JitState> JitDriver<S> {
         live_arg_boxes: &[OpRef],
     ) -> bool {
         let (header_pc, close, start) = {
-            let Some(ctx) = self.attempt().meta.trace_ctx() else {
+            let Some(ctx) = self.attempt_mut().meta.trace_ctx() else {
                 return false;
             };
             // pyjitpl.py same_greenkey: the green key is the identity.
@@ -6592,7 +6648,7 @@ impl<S: JitState> JitDriver<S> {
             .with_jitdriver_sd(jd_no, |jd| jd.green_args_spec())
             .expect("the driver this trace runs on");
         let key_typed = {
-            let warm = self.attempt().meta.warm_state_for_driver(jd_no);
+            let warm = self.attempt_mut().meta.warm_state_for_driver(jd_no);
             // `resolve_cell_key`, not a raw-hash compare. A miss still
             // returns the arriving hash, so a typed key whose raw hash
             // equals a minted id would otherwise match; the live key must
@@ -6637,7 +6693,7 @@ impl<S: JitState> JitDriver<S> {
             )
         };
         let already = {
-            let Some(ctx) = self.attempt().meta.trace_ctx() else {
+            let Some(ctx) = self.attempt_mut().meta.trace_ctx() else {
                 return false;
             };
             ctx.find_merge_point_same_greenkey(&key_typed).is_some()
@@ -6650,7 +6706,7 @@ impl<S: JitState> JitDriver<S> {
             .map(|&op| crate::trace_ctx::GreenBox::new(op, op.ty().unwrap_or(majit_ir::Type::Void)))
             .collect();
         {
-            let Some(ctx) = self.attempt().meta.trace_ctx() else {
+            let Some(ctx) = self.attempt_mut().meta.trace_ctx() else {
                 return false;
             };
             ctx.add_merge_point_with_key(target_key, key_typed, green_boxes, header_pc);
@@ -6663,10 +6719,10 @@ impl<S: JitState> JitDriver<S> {
         }
         // The handoff staged for a trace that ENDED must not publish: the
         // walk is still recording.
-        self.attempt().meta.single_pass_outcome = None;
-        self.attempt().meta.single_pass_scalar_values = None;
-        self.attempt().meta.single_pass_ref_scalar_values = None;
-        self.attempt().meta.single_pass_virt_array_values = None;
+        self.attempt_mut().meta.single_pass_outcome = None;
+        self.attempt_mut().meta.single_pass_scalar_values = None;
+        self.attempt_mut().meta.single_pass_ref_scalar_values = None;
+        self.attempt_mut().meta.single_pass_virt_array_values = None;
         true
     }
 
@@ -6680,11 +6736,11 @@ impl<S: JitState> JitDriver<S> {
     /// `true` when an abort fired so callers can act on it.
     #[inline]
     pub fn blackhole_if_trace_too_long(&mut self) -> bool {
-        let Some(reason) = self.attempt().meta.blackhole_if_trace_too_long() else {
+        let Some(reason) = self.attempt_mut().meta.blackhole_if_trace_too_long() else {
             return false;
         };
-        self.attempt().meta.abort_trace_live(false);
-        self.attempt().meta.aborted_tracing(reason.as_int());
+        self.attempt_mut().meta.abort_trace_live(false);
+        self.attempt_mut().meta.aborted_tracing(reason.as_int());
         self.clear_tracing_session_state();
         true
     }
@@ -6692,9 +6748,9 @@ impl<S: JitState> JitDriver<S> {
     #[cold]
     #[inline(never)]
     fn clear_tracing_session_state(&mut self) {
-        self.attempt().sym = None;
-        self.attempt().bridge_attempt_declined = false;
-        self.attempt().meta.clear_trace_session();
+        self.attempt_mut().sym = None;
+        self.attempt_mut().bridge_attempt_declined = false;
+        self.attempt_mut().meta.clear_trace_session();
     }
 
     /// Back-edge handler — call when a backward jump is detected.
@@ -7072,7 +7128,7 @@ impl<S: JitState> JitDriver<S> {
         // this merge-point from recording the callee onto this TraceCtx.
         if self.attempt().meta.is_tracing() && !self.attempt().meta.trace_continuation_suspended() {
             // pyjitpl.py: record frame.pc for capture_resumedata.
-            if let Some(ctx) = self.attempt().meta.trace_ctx() {
+            if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                 ctx.last_traced_pc = target_pc;
             }
             self.merge_point(trace_fn);
@@ -7084,10 +7140,10 @@ impl<S: JitState> JitDriver<S> {
                 // (compile_trace_success flag). Live teardown only — the
                 // accounting must not fire (it would double-count a single
                 // successful compile as two aborts).
-                self.attempt().meta.abort_trace_live(false);
-                self.attempt().meta.clear_pending_abort();
-                self.attempt().sym = None;
-                self.attempt().meta.clear_trace_session();
+                self.attempt_mut().meta.abort_trace_live(false);
+                self.attempt_mut().meta.clear_pending_abort();
+                self.attempt_mut().sym = None;
+                self.attempt_mut().meta.clear_trace_session();
                 return Some(DetailedDriverRunOutcome::Jump {
                     via_blackhole: false,
                     continue_running_normally_values,
@@ -7272,8 +7328,8 @@ impl<S: JitState> JitDriver<S> {
         type Seeded = Vec<crate::jit_state::GuardResumeFrame>;
         let seeded = (|| -> Result<Seeded, GuardResumeDecline> {
             use GuardResumeDecline as Decline;
-            let resume = self
-                .attempt()
+            let (attempt, allocator) = self.attempt_and_blackhole_allocator();
+            let resume = attempt
                 .resume_data_result
                 .as_ref()
                 .ok_or(Decline::NoResumeState)?;
@@ -7335,8 +7391,7 @@ impl<S: JitState> JitDriver<S> {
             //
             // Decline exactly there. The blackhole arm applies all of them,
             // which is where these guards were served before.
-            if self
-                .attempt()
+            if attempt
                 .meta
                 .tracing
                 .as_ref()
@@ -7358,14 +7413,9 @@ impl<S: JitState> JitDriver<S> {
             // jitcode absolutely and no walk of a parent's `descrs` is needed
             // to find it. Taken owned because the seeding below borrows
             // `self.attempt().meta.tracing` mutably to intern this bridge's constants.
-            let jitcodes = self.attempt().meta.jitcodes_snapshot();
-            let op_live = self.attempt().meta.staticdata.op_live() as u8;
-            let all_liveness = self
-                .attempt()
-                .meta
-                .staticdata
-                .liveness_info()
-                .snapshot_arc();
+            let jitcodes = attempt.meta.jitcodes_snapshot();
+            let op_live = attempt.meta.staticdata.op_live() as u8;
+            let all_liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
             // One entry per encoded resume section, in the stream's own order.
             // `opencoder.py SnapshotIterator.__init__` reverses on the WRITER
             // side, so the sections are already caller-first and
@@ -7420,9 +7470,7 @@ impl<S: JitState> JitDriver<S> {
                     },
                 )?));
             }
-            let allocator = self.blackhole_allocator.as_deref();
-            let ctx = self
-                .attempt()
+            let ctx = attempt
                 .meta
                 .tracing
                 .as_mut()
@@ -7687,13 +7735,13 @@ impl<S: JitState> JitDriver<S> {
                 // see which rung chose. Name the reason here so the
                 // `abort_trace` below tallies a bridge given up rather than
                 // falling into the unclassified default, which shares its id.
-                self.attempt()
+                self.attempt_mut()
                     .meta
                     .stage_abort_reason(crate::counters::ABORT_BRIDGE);
-                self.attempt().meta.abort_trace(false);
+                self.attempt_mut().meta.abort_trace(false);
                 self.clear_tracing_session_state();
-                self.attempt().resume_data_result = None;
-                self.attempt().last_bridge_is_exception_guard = false;
+                self.attempt_mut().resume_data_result = None;
+                self.attempt_mut().last_bridge_is_exception_guard = false;
                 return None;
             }
         };
@@ -7704,7 +7752,7 @@ impl<S: JitState> JitDriver<S> {
         // the concrete shadows before the walk residual-calls through them.
         state.rebind_bridge_reds_from_fail(&mut frames, raw_values);
 
-        self.attempt().bridge_entered_at_guard_resume = true;
+        self.attempt_mut().bridge_entered_at_guard_resume = true;
         let mut entered = false;
         self.merge_point(|meta, sym| {
             // `merge_point` re-enters its closure for the `saved_pc`
@@ -7738,7 +7786,7 @@ impl<S: JitState> JitDriver<S> {
             )
             .unwrap_or(TraceAction::Abort)
         });
-        self.attempt().bridge_entered_at_guard_resume = false;
+        self.attempt_mut().bridge_entered_at_guard_resume = false;
 
         // Where the interpreter goes next. This is the `jit_merge_point!`
         // hook's own single-pass handoff, in the same order and with the same
@@ -7808,7 +7856,7 @@ impl<S: JitState> JitDriver<S> {
         // `warmspot.py handle_jitexception` assigns.
         crate::mc_diag_bump(79); // guard_resume_bridge_no_handoff
         if let Some(args) = self
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .map(|ctx| ctx.portal_resume_args())
@@ -8155,12 +8203,12 @@ impl<S: JitState> JitDriver<S> {
                         f();
                     }
                     let polled = if self.attempt().meta.result_type == Type::Ref {
-                        self.attempt()
+                        self.attempt_mut()
                             .meta
                             .poll_raw_ref_finish_raw(&procedure_token, green_key, &scratch.raw)
                             .map(|addr| addr as i64)
                     } else {
-                        self.attempt().meta.poll_raw_int_finish_raw(
+                        self.attempt_mut().meta.poll_raw_int_finish_raw(
                             &procedure_token,
                             green_key,
                             &scratch.raw,
@@ -8169,9 +8217,9 @@ impl<S: JitState> JitDriver<S> {
                     self.entry_scratch_out(scratch);
                     return match polled {
                         Ok(value) => {
-                            self.attempt().meta.back_edge_finish = None;
-                            self.attempt().meta.back_edge_finish_word = Some(value);
-                            self.attempt().meta.single_pass_finish = true;
+                            self.attempt_mut().meta.back_edge_finish = None;
+                            self.attempt_mut().meta.back_edge_finish_word = Some(value);
+                            self.attempt_mut().meta.single_pass_finish = true;
                             Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
                         }
                         Err(frame) => {
@@ -8414,25 +8462,27 @@ impl<S: JitState> JitDriver<S> {
             // `get_result`. Host entry is dispatch key 0. Int (and every
             // non-ref kind) stays on `poll_raw_int_finish`.
             let polled = if self.attempt().meta.result_type == Type::Ref {
-                self.attempt()
+                self.attempt_mut()
                     .meta
                     .poll_raw_ref_finish(&procedure_token, green_key, live_values)
                     .map(|addr| addr as i64)
             } else {
-                self.attempt()
-                    .meta
-                    .poll_raw_int_finish(&procedure_token, green_key, live_values)
+                self.attempt_mut().meta.poll_raw_int_finish(
+                    &procedure_token,
+                    green_key,
+                    live_values,
+                )
             };
             match polled {
                 Ok(value) => {
                     self.entry_scratch_out(scratch);
-                    self.attempt().meta.back_edge_finish = None;
-                    self.attempt().meta.back_edge_finish_word = Some(value);
+                    self.attempt_mut().meta.back_edge_finish = None;
+                    self.attempt_mut().meta.back_edge_finish_word = Some(value);
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                     if vable.is_some() {
                         self.sync_after(state, compiled_meta, vable, saved_vable_ptr);
                     }
-                    self.attempt().meta.single_pass_finish = true;
+                    self.attempt_mut().meta.single_pass_finish = true;
                     // `warmstate.py execute_assembler` `DoneWithThisFrameDescr*`
                     // returns the word. `handle_jitexception` does not read
                     // green banks on that path.
@@ -8552,7 +8602,7 @@ impl<S: JitState> JitDriver<S> {
             } => {
                 let _roots = crate::blackhole::root_jitexception_payload(exception);
                 if *published
-                    && let Some(image) = self.attempt().meta.blackhole_terminal_scratch.as_mut()
+                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
                 {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
@@ -8637,7 +8687,10 @@ impl<S: JitState> JitDriver<S> {
                 );
             }
         }
-        let mut result = self.attempt().meta.consume_executed_frame(green_key, frame);
+        let mut result = self
+            .attempt_mut()
+            .meta
+            .consume_executed_frame(green_key, frame);
         self.consume_compiled_entry_result(
             green_key,
             target_pc,
@@ -8736,7 +8789,7 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         crate::io_buffer::io_buffer_commit();
         let fd: &dyn majit_ir::FailDescr = rgd;
-        self.attempt().meta.record_guard_failure_event(
+        self.attempt_mut().meta.record_guard_failure_event(
             green_key,
             fd,
             rgd.back_edge_poll
@@ -8761,7 +8814,7 @@ impl<S: JitState> JitDriver<S> {
         // `cpu.get_value_direct`. Pass the deadframe so that
         // arm can load the operand; a plain guard does no
         // `get_value_direct` / `descr_owning_clt` work.
-        let (must_compile, _) = self.attempt().meta.must_compile_resume_guard(
+        let (must_compile, _) = self.attempt_mut().meta.must_compile_resume_guard(
             rgd,
             &[],
             None,
@@ -8877,7 +8930,7 @@ impl<S: JitState> JitDriver<S> {
                     "[jit] exception escaped the compiled portal and this interpreter has \
                      no `deliver_blackhole_exception` — ending the dispatch loop"
                 );
-                self.attempt().meta.single_pass_finish = true;
+                self.attempt_mut().meta.single_pass_finish = true;
                 return Some(PortalResume::ExitFrameWithException {
                     pc: usize::MAX,
                     args: None,
@@ -8908,8 +8961,9 @@ impl<S: JitState> JitDriver<S> {
             // as the portal's own return value.
             // Taken, not copied: this arm returns below, so the exit values
             // in `result` have no reader past this point.
-            self.attempt().meta.back_edge_finish_word = None;
-            self.attempt().meta.back_edge_finish = Some(std::mem::take(&mut result.typed_values));
+            self.attempt_mut().meta.back_edge_finish_word = None;
+            self.attempt_mut().meta.back_edge_finish =
+                Some(std::mem::take(&mut result.typed_values));
             let run_meta = compiled_meta;
             // The FINISH arguments are NOT the loop-carried state, so they
             // are not written back into it. `warmstate.py:405-419
@@ -8937,7 +8991,7 @@ impl<S: JitState> JitDriver<S> {
             // `DoneWithThisFrame*` by returning from `ll_portal_runner`
             // and reads no green banks. `ResumeAt` is the JUMP / tick
             // path, whose header `guard_value` already passed.
-            self.attempt().meta.single_pass_finish = true;
+            self.attempt_mut().meta.single_pass_finish = true;
             return Some(PortalResume::DoneWithThisFrame(None));
         }
 
@@ -9022,7 +9076,7 @@ impl<S: JitState> JitDriver<S> {
         // assembler_call_helper` call `handle_fail(deadframe,
         // metainterp_sd, jitdriver_sd)` with this driver's `jitdriver_sd`.
         let jitdriver_sd = self.index().unwrap_or(0);
-        let (must_compile, _) = self.attempt().meta.must_compile_with_owning_key(
+        let (must_compile, _) = self.attempt_mut().meta.must_compile_with_owning_key(
             &descr_arc,
             &[],
             guard_value_operand,
@@ -9192,11 +9246,16 @@ impl<S: JitState> JitDriver<S> {
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
         let jitcodes = self.attempt().meta.jitcodes_snapshot();
+        if self.state_field_layout.total_live_values() == 0 {
+            self.state_field_layout = Self::seed_state_field_layout_slow(
+                &self.attempt().meta.staticdata.blackholeinterpbuilder,
+                state,
+            );
+        }
+        let (attempt, allocator_opt) = self.attempt_and_blackhole_allocator();
         let fallback_alloc = crate::resume::NullAllocator;
-        let allocator: &dyn crate::resume::BlackholeAllocator = self
-            .blackhole_allocator
-            .as_deref()
-            .unwrap_or(&fallback_alloc);
+        let allocator: &dyn crate::resume::BlackholeAllocator =
+            allocator_opt.unwrap_or(&fallback_alloc);
         let n_fail_args = fail_arg_types.len();
         let mut fallback_raw = Vec::new();
         let fail_args = match deadframe.and_then(|frame| {
@@ -9205,25 +9264,17 @@ impl<S: JitState> JitDriver<S> {
             Some(src) => src,
             None => {
                 if let Some(frame) = deadframe {
-                    fallback_raw = self.attempt().meta.raw_exit_slots_from_deadframe(frame, fd);
+                    fallback_raw = attempt.meta.raw_exit_slots_from_deadframe(frame, fd);
                 }
                 majit_backend::FailArgSource::Slice(&fallback_raw)
             }
         };
-        if self.state_field_layout.total_live_values() == 0 {
-            self.state_field_layout = Self::seed_state_field_layout_slow(
-                &self.attempt().meta.staticdata.blackholeinterpbuilder,
-                state,
-            );
-        }
-        let vinfo = self.attempt().meta.virtualizable_info();
+        let vinfo = attempt.meta.virtualizable_info();
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
-        let cpu = self.attempt().meta.blackhole_cpu();
-        let jitdrivers_sd = bh_jitdrivers_sd(&self.attempt().meta.staticdata);
-        let vrefinfo: *const crate::virtualref::VirtualRefInfo =
-            self.attempt().meta.staticdata.virtualref_info_ref();
+        let jitdrivers_sd = bh_jitdrivers_sd(&attempt.meta.staticdata);
+        let vrefinfo = attempt.meta.staticdata.virtualref_info_ref();
         let (mut bh, vable_ptr) = {
-            let attempt = self.attempt();
+            let cpu = attempt.meta.blackhole_cpu();
             let liveness_info = attempt.meta.staticdata.liveness_info();
             let all_liveness = attempt.liveness_cache.slice(&liveness_info);
             let mut bh_builder = attempt.meta.staticdata.blackholeinterpbuilder.borrow_mut();
@@ -9239,8 +9290,7 @@ impl<S: JitState> JitDriver<S> {
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
-                // SAFETY: `set_virtualref_info` runs only during setup.
-                Some(unsafe { &*vrefinfo } as &dyn crate::resume::VRefInfo),
+                Some(vrefinfo as &dyn crate::resume::VRefInfo),
                 vinfo
                     .as_ref()
                     .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
@@ -9255,7 +9305,7 @@ impl<S: JitState> JitDriver<S> {
         }
         let exception = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
-                &self.attempt().meta.staticdata.blackholeinterpbuilder,
+                &attempt.meta.staticdata.blackholeinterpbuilder,
             );
             crate::blackhole::resume_in_blackhole(
                 &mut pool,
@@ -9263,7 +9313,7 @@ impl<S: JitState> JitDriver<S> {
                 guard_exc,
                 None,
                 None,
-                Some(&mut self.attempt().meta.blackhole_terminal_scratch),
+                Some(&mut attempt.meta.blackhole_terminal_scratch),
             )
         };
         if crate::majit_log_enabled() {
@@ -9271,7 +9321,7 @@ impl<S: JitState> JitDriver<S> {
         }
         Some(PortalControl::JitException {
             exception,
-            terminal: self.attempt().meta.blackhole_terminal_scratch.is_some(),
+            terminal: attempt.meta.blackhole_terminal_scratch.is_some(),
         })
     }
 
@@ -9369,7 +9419,7 @@ impl<S: JitState> JitDriver<S> {
             }
             (terminal.jitcode_index, terminal.position, terminal.op_live)
         };
-        let attempt = self.attempt();
+        let attempt = self.attempt_mut();
         let jc = attempt
             .meta
             .jitcode(jitcode_index)
@@ -9502,7 +9552,7 @@ impl<S: JitState> JitDriver<S> {
         };
         if needs_roots
             && published
-            && let Some(image) = self.attempt().meta.blackhole_terminal_scratch.as_mut()
+            && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
         {
             unsafe {
                 majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
@@ -9572,7 +9622,7 @@ impl<S: JitState> JitDriver<S> {
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
                 if published
-                    && let Some(image) = self.attempt().meta.blackhole_terminal_scratch.as_mut()
+                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
                 {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
@@ -9605,9 +9655,9 @@ impl<S: JitState> JitDriver<S> {
                 }
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(finish_root_depth);
                 if let crate::jitexc::JitException::DoneWithThisFrameRef(_) = &outcome {
-                    self.attempt().meta.back_edge_finish_word = Some(finish_word[0]);
+                    self.attempt_mut().meta.back_edge_finish_word = Some(finish_word[0]);
                 } else if let Some(word) = finish {
-                    self.attempt().meta.back_edge_finish_word = Some(word);
+                    self.attempt_mut().meta.back_edge_finish_word = Some(word);
                 }
                 let resume = PortalResume::DoneWithThisFrame(Some(
                     self.banks_from_published_terminal(published),
@@ -9621,7 +9671,7 @@ impl<S: JitState> JitDriver<S> {
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
                 if published
-                    && let Some(image) = self.attempt().meta.blackhole_terminal_scratch.as_mut()
+                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
                 {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
@@ -9651,7 +9701,7 @@ impl<S: JitState> JitDriver<S> {
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
                 if published
-                    && let Some(image) = self.attempt().meta.blackhole_terminal_scratch.as_mut()
+                    && let Some(image) = self.attempt_mut().meta.blackhole_terminal_scratch.as_mut()
                 {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
@@ -9686,7 +9736,7 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 self.apply_portal_crn(state, compiled_meta, args.as_mut(), published, target_pc);
-                let mut dest = self.attempt().meta.take_portal_resume_scratch();
+                let mut dest = self.attempt_mut().meta.take_portal_resume_scratch();
                 std::mem::swap(&mut dest, args.as_mut());
                 self.recycle_merge_point_args(args);
                 Some(continue_with_args(dest))
@@ -9724,7 +9774,7 @@ impl<S: JitState> JitDriver<S> {
     /// still returns with empty green banks.
     fn banks_from_published_terminal(&mut self, published: bool) -> ContinueRunningNormallyArgs {
         if !published {
-            let mut args = self.attempt().meta.take_portal_resume_scratch();
+            let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
             args.copy_green_banks_from(&[], &[], &[]);
             return args;
         }
@@ -9748,13 +9798,13 @@ impl<S: JitState> JitDriver<S> {
                     jc_fallback.as_ref()
                 }
                 None => {
-                    let mut args = self.attempt().meta.take_portal_resume_scratch();
+                    let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
                     args.copy_green_banks_from(&[], &[], &[]);
                     return args;
                 }
             },
         };
-        let mut args = self.attempt().meta.take_portal_resume_scratch();
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
         match (
             jc.merge_point_green_regs(),
             self.attempt().meta.blackhole_terminal_scratch.as_ref(),
@@ -9832,7 +9882,7 @@ impl<S: JitState> JitDriver<S> {
     /// start, because a single MetaInterp cannot nest without NestedTraceGuard.
     fn preserve_nested_overflow(&mut self, hash: u64) {
         let jd_no = self.index().unwrap_or(0);
-        self.attempt()
+        self.attempt_mut()
             .meta
             .warm_state_for_driver(jd_no)
             .preserve_nested_overflow(hash);
@@ -9914,7 +9964,7 @@ impl<S: JitState> JitDriver<S> {
         let greenargs_live = owned_live
             .as_ref()
             .map(|live| (live.values.as_slice(), live.types.as_slice()));
-        let started = self.attempt().meta.force_start_tracing_cell(
+        let started = self.attempt_mut().meta.force_start_tracing_cell(
             green_key,
             pin.save(),
             target_pc,
@@ -9927,13 +9977,13 @@ impl<S: JitState> JitDriver<S> {
             if spdiag_enabled() {
                 eprintln!("@@@SPDIAG StartedTracing target_pc={target_pc} green_key={green_key}");
             }
-            if let Some(ctx) = self.attempt().meta.trace_ctx() {
+            if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                 ctx.header_pc = target_pc;
             }
             let mut sym = S::create_sym(&meta, target_pc);
             state.initialize_sym(&mut sym, &meta);
-            self.attempt().sym = Some(Box::new(sym));
-            self.attempt().meta.begin_trace_session(meta);
+            self.attempt_mut().sym = Some(Box::new(sym));
+            self.attempt_mut().meta.begin_trace_session(meta);
         } else {
             self.restore_trace_vable_ptr(saved_vable_ptr);
         }
@@ -9999,7 +10049,7 @@ impl<S: JitState> JitDriver<S> {
             return;
         }
 
-        if let BackEdgeAction::StartedTracing = self.attempt().meta.bound_reached_cell(
+        if let BackEdgeAction::StartedTracing = self.attempt_mut().meta.bound_reached_cell(
             green_key,
             pin.save(),
             target_pc,
@@ -10011,13 +10061,13 @@ impl<S: JitState> JitDriver<S> {
             if spdiag_enabled() {
                 eprintln!("@@@SPDIAG StartedTracing target_pc={target_pc} green_key={green_key}");
             }
-            if let Some(ctx) = self.attempt().meta.trace_ctx() {
+            if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                 ctx.header_pc = target_pc;
             }
             let mut sym = S::create_sym(&meta, target_pc);
             state.initialize_sym(&mut sym, &meta);
-            self.attempt().sym = Some(Box::new(sym));
-            self.attempt().meta.begin_trace_session(meta);
+            self.attempt_mut().sym = Some(Box::new(sym));
+            self.attempt_mut().meta.begin_trace_session(meta);
         } else {
             self.restore_trace_vable_ptr(saved_vable_ptr);
         }
@@ -10091,7 +10141,7 @@ impl<S: JitState> JitDriver<S> {
         };
         let matched = Some(resolved.clone());
         match self
-            .attempt()
+            .attempt_mut()
             .meta
             .maybe_compile_and_run_step_on_driver(
                 jd_no,
@@ -10164,7 +10214,7 @@ impl<S: JitState> JitDriver<S> {
             return BackEdgeWarmth::Interpret;
         }
         if self
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(jd_no)
             .tick_empty_chain(green_key_hash)
@@ -10334,7 +10384,7 @@ impl<S: JitState> JitDriver<S> {
                 }
             }
         };
-        let started = self.attempt().meta.start_back_edge_trace(
+        let started = self.attempt_mut().meta.start_back_edge_trace(
             green_key,
             commit_slot,
             target_pc,
@@ -10354,13 +10404,13 @@ impl<S: JitState> JitDriver<S> {
                         "@@@SPDIAG StartedTracing target_pc={target_pc} green_key={green_key}"
                     );
                 }
-                if let Some(ctx) = self.attempt().meta.trace_ctx() {
+                if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
                     ctx.header_pc = target_pc;
                 }
                 let mut sym = S::create_sym(&meta, target_pc);
                 state.initialize_sym(&mut sym, &meta);
-                self.attempt().sym = Some(Box::new(sym));
-                self.attempt().meta.begin_trace_session(meta);
+                self.attempt_mut().sym = Some(Box::new(sym));
+                self.attempt_mut().meta.begin_trace_session(meta);
                 true
             }
             BackEdgeAction::AlreadyTracing | BackEdgeAction::RunCompiled => {
@@ -10903,7 +10953,7 @@ impl<S: JitState> JitDriver<S> {
         &mut self,
         jump_args: &[Operand],
     ) -> crate::pyjitpl::CompileOutcome {
-        let outcome = self.attempt().meta.compile_loop(jump_args);
+        let outcome = self.attempt_mut().meta.compile_loop(jump_args);
         outcome
     }
 
@@ -10913,15 +10963,16 @@ impl<S: JitState> JitDriver<S> {
         green_key: u64,
         finish_args: &[Operand],
     ) -> crate::pyjitpl::BridgeCompileResult {
-        let result = self.attempt().meta.close_bridge(green_key, finish_args);
+        let result = self.attempt_mut().meta.close_bridge(green_key, finish_args);
         result
     }
 
     /// Set the trace eagerness (guard failure threshold for bridge tracing).
     pub fn set_trace_eagerness(&mut self, eagerness: u32) {
-        self.attempt()
+        let index = self.index().unwrap_or(0);
+        self.attempt_mut()
             .meta
-            .warm_state_for_driver(self.index().unwrap_or(0))
+            .warm_state_for_driver(index)
             .set_param_trace_eagerness(eagerness);
     }
 
@@ -10930,7 +10981,7 @@ impl<S: JitState> JitDriver<S> {
         &mut self,
         f: impl Fn(u64, usize, usize, &[majit_ir::OpCode]) + Send + 'static,
     ) {
-        self.attempt().meta.set_on_compile_loop(f);
+        self.attempt_mut().meta.set_on_compile_loop(f);
     }
 
     /// Set a callback for bridge compilation events.
@@ -10942,7 +10993,7 @@ impl<S: JitState> JitDriver<S> {
     /// Upstream `JitHookInterface.after_compile_bridge(debug_info)` receives
     /// the fail descr.
     pub fn set_on_compile_bridge(&mut self, f: impl Fn(u64, usize, usize) + Send + 'static) {
-        self.attempt().meta.set_on_compile_bridge(f);
+        self.attempt_mut().meta.set_on_compile_bridge(f);
     }
 
     /// Set a callback for guard failure events.
@@ -10961,7 +11012,7 @@ impl<S: JitState> JitDriver<S> {
     /// and is otherwise readable only through [`Self::get_stats`], which a
     /// process-global reader cannot window.
     pub fn set_on_internal_compile_panic(&mut self, f: impl Fn(u64) + Send + 'static) {
-        self.attempt().meta.set_on_internal_compile_panic(f);
+        self.attempt_mut().meta.set_on_internal_compile_panic(f);
     }
 
     /// Set a callback fired immediately before a call enters compiled code.
@@ -10973,13 +11024,13 @@ impl<S: JitState> JitDriver<S> {
     /// is evidence only for a consumer whose entries all go through the back
     /// edge.
     pub fn set_on_compiled_entry(&mut self, f: impl Fn(u64, usize) + Send + 'static) {
-        self.attempt().meta.set_on_compiled_entry(f);
+        self.attempt_mut().meta.set_on_compiled_entry(f);
     }
 
     /// Set a callback for trace abort events. `f` receives `(green_key, permanent)`
     /// where `permanent` is true when the abort disables the key permanently.
     pub fn set_on_trace_abort(&mut self, f: impl Fn(u64, bool) + Send + 'static) {
-        self.attempt().meta.set_on_trace_abort(f);
+        self.attempt_mut().meta.set_on_trace_abort(f);
     }
 
     /// Set a JIT parameter by name at runtime.
@@ -10994,9 +11045,10 @@ impl<S: JitState> JitDriver<S> {
         // rlib/jit.py `set_param(driver, name, value)` writes
         // `jitdriver.warmstate`. `set_param(None, ...)` is
         // `MetaInterp::set_param_all_drivers`.
-        self.attempt()
+        let index = self.index().unwrap_or(0);
+        self.attempt_mut()
             .meta
-            .warm_state_for_driver(self.index().unwrap_or(0))
+            .warm_state_for_driver(index)
             .set_param(name, value);
     }
 
@@ -11039,15 +11091,11 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// Mutable counterpart of [`Self::meta_current_or_shared`].
-    ///
-    /// Interior mutability like [`Self::attempt`]: the template box is
-    /// uniquely owned and this scope must not run Python, release the GIL,
-    /// or re-enter the JIT.
     #[inline]
-    fn meta_current_or_shared_mut(&self) -> &mut MetaInterp<S::Meta> {
+    fn meta_current_or_shared_mut(&mut self) -> &mut MetaInterp<S::Meta> {
         let ptr = self.current_attempt_ptr_or_null();
         if ptr.is_null() {
-            unsafe { &mut *Box::as_ptr(&self.meta_shared).cast_mut() }
+            &mut *self.meta_shared
         } else {
             unsafe { &mut (*ptr).meta }
         }
@@ -11061,7 +11109,7 @@ impl<S: JitState> JitDriver<S> {
 
     /// Get mutable access to the underlying MetaInterp.
     pub fn meta_interp_mut(&mut self) -> &mut MetaInterp<S::Meta> {
-        &mut self.attempt().meta
+        &mut self.attempt_mut().meta
     }
 
     /// `warmstate.py execute_assembler` on the shared template. Compiled
@@ -11142,12 +11190,17 @@ impl<S: JitState> JitDriver<S> {
     /// through `NullAllocator`, or its `forced` writeback remains null.
     pub fn force_virtualizable_token(&mut self, token: u64) {
         let fallback_alloc = crate::resume::NullAllocator;
+        let ptr = self.current_attempt_ptr_or_null();
         let allocator: &dyn crate::resume::BlackholeAllocator = self
             .blackhole_allocator
             .as_deref()
             .unwrap_or(&fallback_alloc);
-        self.meta_current_or_shared_mut()
-            .force_virtualizable_token_with_allocator(token, allocator);
+        let meta = if ptr.is_null() {
+            &mut *self.meta_shared
+        } else {
+            unsafe { &mut (*ptr).meta }
+        };
+        meta.force_virtualizable_token_with_allocator(token, allocator);
     }
 
     /// framework.py `root_walker.walk_roots` parity: visit every Ref-typed
@@ -12063,7 +12116,7 @@ impl<S: JitState> JitDriver<S> {
             caller_pin_save,
         ) {
             FunctionEntryRunner::Finished(value) => {
-                self.attempt().meta.back_edge_finish_word = Some(value);
+                self.attempt_mut().meta.back_edge_finish_word = Some(value);
                 Some(target_pc)
             }
             FunctionEntryRunner::Resume(pc) => Some(pc),
@@ -12439,20 +12492,20 @@ impl<S: JitState> JitDriver<S> {
             .meta
             .fire_on_compiled_entry(cell_key, target_pc);
         let polled = if self.attempt().meta.result_type == Type::Ref {
-            self.attempt()
+            self.attempt_mut()
                 .meta
                 .poll_raw_ref_finish(&token, cell_key, &scratch.live_values)
                 .map(|addr| addr as i64)
         } else {
-            self.attempt()
+            self.attempt_mut()
                 .meta
                 .poll_raw_int_finish(&token, cell_key, &scratch.live_values)
         };
         match polled {
             Ok(value) => {
                 self.entry_scratch_out(scratch);
-                self.attempt().meta.back_edge_finish = None;
-                self.attempt().meta.back_edge_finish_word = Some(value);
+                self.attempt_mut().meta.back_edge_finish = None;
+                self.attempt_mut().meta.back_edge_finish_word = Some(value);
                 SteadyCompiledEntry::Done(Some(target_pc))
             }
             Err(frame) => {
@@ -12660,10 +12713,11 @@ impl<S: JitState> JitDriver<S> {
                 Some(ResolvedJitCell::matched(cell, green_key_hash)),
             ));
         }
+        let index = self.index().unwrap_or(0);
         if self
-            .attempt()
+            .attempt_mut()
             .meta
-            .warm_state_for_driver(self.index().unwrap_or(0))
+            .warm_state_for_driver(index)
             .tick_function_entry_empty_chain(green_key_hash)
         {
             return Some(self.function_entry_internal(
@@ -12728,8 +12782,9 @@ impl<S: JitState> JitDriver<S> {
         } else {
             let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
             pin.reload(&mut live);
-            self.attempt().meta.function_entry_step_on_driver(
-                self.index().unwrap_or(0),
+            let index = self.index().unwrap_or(0);
+            self.attempt_mut().meta.function_entry_step_on_driver(
+                index,
                 resolved,
                 pin.save(),
                 target_pc,
@@ -12879,7 +12934,7 @@ impl<S: JitState> JitDriver<S> {
     }
 
     pub fn clear_last_compiled_artifact_token(&mut self) {
-        self.attempt().meta.clear_last_compiled_artifact_token();
+        self.attempt_mut().meta.clear_last_compiled_artifact_token();
     }
 
     /// warmstate.py:437-444 starting cell's green_key (the cell on which
@@ -12897,7 +12952,7 @@ impl<S: JitState> JitDriver<S> {
     /// Move the marked cell out of the live `TraceCtx`.
     /// `warmstate.py bound_reached` `finally` then owns `cell.flags &= ~JC_TRACING`.
     pub fn take_starting_jitcell(&mut self) -> Option<std::rc::Rc<BaseJitCell>> {
-        self.attempt().meta.take_starting_jitcell()
+        self.attempt_mut().meta.take_starting_jitcell()
     }
 
     /// interp_jit.py releaseall → memmgr.py release_all_loops.
@@ -12924,7 +12979,7 @@ impl<S: JitState> JitDriver<S> {
         // calls `memory_manager.alive_loops.clear()`.
         // `alive_loops` is a strong owner of every running loop, so
         // releasing here is the only path that drops those Arcs.
-        self.attempt().meta.release_all_driver_loops();
+        self.attempt_mut().meta.release_all_driver_loops();
     }
 
     /// warmspot.py:449 — set the per-driver result_type.
@@ -12974,12 +13029,9 @@ impl<S: JitState> JitDriver<S> {
         greenboxes: &[Value],
         red_arg_types: &[Type],
     ) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
-        self.attempt().meta.get_or_make_portal_assembler_token_arc(
-            pin,
-            live,
-            greenboxes,
-            red_arg_types,
-        )
+        self.attempt_mut()
+            .meta
+            .get_or_make_portal_assembler_token_arc(pin, live, greenboxes, red_arg_types)
     }
 
     /// Decide how to handle a function call during tracing.
@@ -12988,7 +13040,9 @@ impl<S: JitState> JitDriver<S> {
     /// `CallAssembler` if it already has compiled code, or
     /// `ResidualCall` if it should be left as an opaque call.
     pub fn should_inline(&mut self, callee_key: u64, callee_raw: (usize, usize)) -> InlineDecision {
-        self.attempt().meta.should_inline(callee_key, callee_raw)
+        self.attempt_mut()
+            .meta
+            .should_inline(callee_key, callee_raw)
     }
 
     /// Inline decision with externally-held ctx (merge_point callback).
@@ -12998,7 +13052,7 @@ impl<S: JitState> JitDriver<S> {
         callee_raw: (usize, usize),
         ctx: &crate::trace_ctx::TraceCtx,
     ) -> InlineDecision {
-        self.attempt()
+        self.attempt_mut()
             .meta
             .should_inline_with_ctx(callee_key, callee_raw, ctx)
     }
@@ -13012,7 +13066,7 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// Returns `true` if inlining started successfully.
     pub fn enter_inline_frame(&mut self, callee_raw: (usize, usize)) -> bool {
-        self.attempt().meta.enter_inline_frame(callee_raw)
+        self.attempt_mut().meta.enter_inline_frame(callee_raw)
     }
 
     /// End an inlined function call during tracing.
@@ -13020,7 +13074,7 @@ impl<S: JitState> JitDriver<S> {
     /// Pops the inline frame. No LEAVE_PORTAL_FRAME, for the reason its
     /// [`Self::enter_inline_frame`] counterpart gives.
     pub fn leave_inline_frame(&mut self) {
-        self.attempt().meta.leave_inline_frame()
+        self.attempt_mut().meta.leave_inline_frame()
     }
 
     /// Get the current inlining depth.
@@ -13034,7 +13088,7 @@ impl<S: JitState> JitDriver<S> {
     /// `hint_force_virtualizable`. Emits IR to flush virtualizable
     /// boxes back to the heap.
     pub fn opimpl_hint_force_virtualizable(&mut self, vable_opref: OpRef) {
-        self.attempt()
+        self.attempt_mut()
             .meta
             .opimpl_hint_force_virtualizable(vable_opref);
     }
@@ -13046,9 +13100,12 @@ impl<S: JitState> JitDriver<S> {
         vable_struct_ptr: i64,
         fielddescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt()
-            .meta
-            .opimpl_getfield_vable_int(pc, vable_opref, vable_struct_ptr, fielddescr)
+        self.attempt_mut().meta.opimpl_getfield_vable_int(
+            pc,
+            vable_opref,
+            vable_struct_ptr,
+            fielddescr,
+        )
     }
 
     pub fn opimpl_getfield_vable_ref(
@@ -13058,9 +13115,12 @@ impl<S: JitState> JitDriver<S> {
         vable_struct_ptr: i64,
         fielddescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt()
-            .meta
-            .opimpl_getfield_vable_ref(pc, vable_opref, vable_struct_ptr, fielddescr)
+        self.attempt_mut().meta.opimpl_getfield_vable_ref(
+            pc,
+            vable_opref,
+            vable_struct_ptr,
+            fielddescr,
+        )
     }
 
     pub fn opimpl_getfield_vable_float(
@@ -13070,7 +13130,7 @@ impl<S: JitState> JitDriver<S> {
         vable_struct_ptr: i64,
         fielddescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt().meta.opimpl_getfield_vable_float(
+        self.attempt_mut().meta.opimpl_getfield_vable_float(
             pc,
             vable_opref,
             vable_struct_ptr,
@@ -13086,9 +13146,13 @@ impl<S: JitState> JitDriver<S> {
         value: OpRef,
         concrete: Value,
     ) {
-        self.attempt()
-            .meta
-            .opimpl_setfield_vable_int(pc, vable_opref, fielddescr, value, concrete);
+        self.attempt_mut().meta.opimpl_setfield_vable_int(
+            pc,
+            vable_opref,
+            fielddescr,
+            value,
+            concrete,
+        );
     }
 
     pub fn opimpl_setfield_vable_ref(
@@ -13099,9 +13163,13 @@ impl<S: JitState> JitDriver<S> {
         value: OpRef,
         concrete: Value,
     ) {
-        self.attempt()
-            .meta
-            .opimpl_setfield_vable_ref(pc, vable_opref, fielddescr, value, concrete);
+        self.attempt_mut().meta.opimpl_setfield_vable_ref(
+            pc,
+            vable_opref,
+            fielddescr,
+            value,
+            concrete,
+        );
     }
 
     pub fn opimpl_setfield_vable_float(
@@ -13112,7 +13180,7 @@ impl<S: JitState> JitDriver<S> {
         value: OpRef,
         concrete: Value,
     ) {
-        self.attempt().meta.opimpl_setfield_vable_float(
+        self.attempt_mut().meta.opimpl_setfield_vable_float(
             pc,
             vable_opref,
             fielddescr,
@@ -13130,7 +13198,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt().meta.opimpl_getarrayitem_vable_int(
+        self.attempt_mut().meta.opimpl_getarrayitem_vable_int(
             pc,
             vable_opref,
             index,
@@ -13149,7 +13217,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt().meta.opimpl_getarrayitem_vable_ref(
+        self.attempt_mut().meta.opimpl_getarrayitem_vable_ref(
             pc,
             vable_opref,
             index,
@@ -13168,7 +13236,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> (OpRef, Option<Value>) {
-        self.attempt().meta.opimpl_getarrayitem_vable_float(
+        self.attempt_mut().meta.opimpl_getarrayitem_vable_float(
             pc,
             vable_opref,
             index,
@@ -13193,7 +13261,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) {
-        self.attempt().meta.opimpl_setarrayitem_vable_int(
+        self.attempt_mut().meta.opimpl_setarrayitem_vable_int(
             pc,
             vable_opref,
             index,
@@ -13220,7 +13288,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) {
-        self.attempt().meta.opimpl_setarrayitem_vable_ref(
+        self.attempt_mut().meta.opimpl_setarrayitem_vable_ref(
             pc,
             vable_opref,
             index,
@@ -13247,7 +13315,7 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) {
-        self.attempt().meta.opimpl_setarrayitem_vable_float(
+        self.attempt_mut().meta.opimpl_setarrayitem_vable_float(
             pc,
             vable_opref,
             index,
@@ -13267,9 +13335,13 @@ impl<S: JitState> JitDriver<S> {
         fdescr: DescrRef,
         adescr: DescrRef,
     ) -> OpRef {
-        self.attempt()
-            .meta
-            .opimpl_arraylen_vable(pc, vable_opref, vable_struct_ptr, fdescr, adescr)
+        self.attempt_mut().meta.opimpl_arraylen_vable(
+            pc,
+            vable_opref,
+            vable_struct_ptr,
+            fdescr,
+            adescr,
+        )
     }
 
     /// Start bridge tracing from a guard failure point.
@@ -13337,7 +13409,7 @@ impl<S: JitState> JitDriver<S> {
         // Same reason as the primary trace entry: the bridge compile decodes
         // frame value counts through the per-thread store, so aim it here.
         self.republish_state_field_fvc();
-        self.attempt().bridge_attempt_declined = false;
+        self.attempt_mut().bridge_attempt_declined = false;
         // compile.py `_trace_and_compile_from_bridge` raises
         // `compile.giveup()` when the descr's owning JitCellToken weakref
         // is dead (memmgr-evicted).  Pyre signals the same outcome by
@@ -13390,7 +13462,7 @@ impl<S: JitState> JitDriver<S> {
         // `cpu.grab_exc_value(deadframe)` itself. The bridge entry parked
         // that word in `GUARD_EXC_VALUE` (`GuardExcRoot`); this call does
         // not take a copied `i64`.
-        let retrace = match self.attempt().meta.handle_guard_failure(
+        let retrace = match self.attempt_mut().meta.handle_guard_failure(
             descr_arc.clone(),
             descr_fd,
             std::sync::Arc::clone(&jct),
@@ -13454,13 +13526,13 @@ impl<S: JitState> JitDriver<S> {
             if crate::bridge_debug_enabled() {
                 eprintln!("[bridgeB] resume data could not be rebuilt — giving up on the bridge",);
             }
-            self.attempt()
+            self.attempt_mut()
                 .meta
                 .stage_abort_reason(AbortReason::Bridge.as_int());
-            self.attempt().meta.abort_trace(false);
+            self.attempt_mut().meta.abort_trace(false);
             self.clear_tracing_session_state();
-            self.attempt().resume_data_result = None;
-            self.attempt().last_bridge_is_exception_guard = false;
+            self.attempt_mut().resume_data_result = None;
+            self.attempt_mut().last_bridge_is_exception_guard = false;
             return false;
         }
         // resume.py `ResumeDataBoxReader.__init__` parks storage, then
@@ -13474,7 +13546,7 @@ impl<S: JitState> JitDriver<S> {
         // frontend after those frames exist.
         if let Some(bfm) = resume_data_result.as_ref() {
             let ctx = self
-                .attempt()
+                .attempt_mut()
                 .meta
                 .tracing
                 .as_mut()
@@ -13534,7 +13606,7 @@ impl<S: JitState> JitDriver<S> {
                  rather than missing"
             );
         }
-        self.attempt().sym = Some(Box::new(sym));
+        self.attempt_mut().sym = Some(Box::new(sym));
         // pyjitpl.py:2890 parity: bridge traces start at resume_pc, not at
         // function entry (pc=0). Set header_pc so init_symbolic correctly
         // detects this is NOT a function-entry trace.
@@ -13578,7 +13650,7 @@ impl<S: JitState> JitDriver<S> {
         // header_pc / is_bridge_trace / has_compiled_targets_fn wiring
         // silently.
         let ctx = self
-            .attempt()
+            .attempt_mut()
             .meta
             .tracing
             .as_mut()
@@ -13685,245 +13757,240 @@ impl<S: JitState> JitDriver<S> {
             // `rebuild_state_after_failure` fill — so `virtuals_cache` and
             // the deadframe values are one object's fields. Built inside the
             // caller's deadframe root window, so the roots it registers nest.
-            let replay_allocator: Option<&dyn crate::resume::BlackholeAllocator> = if execute_replay
+            let dispatch_jc = self.dispatch_jitcode();
+            let mut abort_bridge = false;
             {
-                self.blackhole_allocator
+                let (attempt, allocator) = self.attempt_and_blackhole_allocator();
+                let replay_allocator = if execute_replay { allocator } else { None };
+                let virtual_count = retrace
+                    .storage
                     .as_deref()
-                    .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator)
-            } else {
-                None
-            };
-            let virtual_count = retrace
-                .storage
-                .as_deref()
-                .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
-            let boxes: crate::VrefVableBoxes;
-            let mut reader = match replay_allocator {
-                Some(allocator) => crate::BridgeVirtualCache::executing(
-                    virtual_count,
-                    allocator,
-                    frontend_fail_values,
-                    &retrace.fail_types,
-                ),
-                None => {
-                    let all_virtuals: Vec<Option<majit_ir::GcRef>> = seed_present
-                        .iter()
-                        .zip(seed_roots.iter())
-                        .map(|(&present, &addr)| present.then_some(majit_ir::GcRef(addr as usize)))
-                        .collect();
-                    crate::BridgeVirtualCache::recording(
+                    .map_or(0, |storage| storage.rd_virtuals().map_or(0, <[_]>::len));
+                let mut reader = match replay_allocator {
+                    Some(allocator) => crate::BridgeVirtualCache::executing(
                         virtual_count,
-                        &all_virtuals,
+                        allocator,
                         frontend_fail_values,
                         &retrace.fail_types,
-                    )
-                }
-            };
-            {
-                let ctx = self
-                    .attempt()
-                    .meta
-                    .tracing
-                    .as_mut()
-                    .expect("bridge: tracing context must be live");
-                if let Some(idx) = bridge_reg_indices {
-                    ctx.set_bridge_reg_indices(idx);
-                }
-                // An entry that asked to apply and has no allocator to apply
-                // through cannot fall back to recording only: nothing else will
-                // write this guard's deferred stores.
-                if execute_replay
-                    && replay_allocator.is_none()
-                    && retrace.storage.as_deref().is_some_and(|storage| {
-                        !storage.rd_pendingfields().is_none_or(<[_]>::is_empty)
-                            || !storage.rd_virtuals().is_none_or(<[_]>::is_empty)
-                    })
+                    ),
+                    None => {
+                        let all_virtuals: Vec<Option<majit_ir::GcRef>> = seed_present
+                            .iter()
+                            .zip(seed_roots.iter())
+                            .map(|(&present, &addr)| {
+                                present.then_some(majit_ir::GcRef(addr as usize))
+                            })
+                            .collect();
+                        crate::BridgeVirtualCache::recording(
+                            virtual_count,
+                            &all_virtuals,
+                            frontend_fail_values,
+                            &retrace.fail_types,
+                        )
+                    }
+                };
                 {
-                    ctx.mark_bridge_replay_incomplete();
-                }
-            }
-            // Recording-only: the frontend records pendingfields
-            // (`PyreJitState::prepare_bridge_resume` /
-            // jit_interp `replay_pending_fields`). The executing
-            // reader applies them in `apply_state_independent_bridge_resume`
-            // (`resume.py AbstractResumeDataReader._prepare`).
-            if reader.allocator().is_none() {
-                let attempt = self.attempt();
-                let ctx = attempt
-                    .meta
-                    .tracing
-                    .as_mut()
-                    .expect("bridge: tracing context must be live");
-                let sym = attempt
-                    .sym
-                    .as_mut()
-                    .expect("bridge: sym must be live after S::create_sym");
-                S::prepare_bridge_resume(
-                    sym,
-                    ctx,
-                    bfm,
-                    retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
-                    frontend_fail_values,
-                    &retrace.fail_types,
-                    &mut reader,
-                );
-            }
-            if !self.attempt().meta.apply_state_independent_bridge_resume(
-                descr_arc,
-                bfm,
-                &mut reader,
-            ) {
-                drop(reader);
-                self.attempt()
-                    .meta
-                    .stage_abort_reason(AbortReason::Bridge.as_int());
-                self.attempt().meta.abort_trace(false);
-                self.clear_tracing_session_state();
-                self.attempt().resume_data_result = None;
-                self.attempt().last_bridge_is_exception_guard = false;
-                return false;
-            }
-            {
-                let attempt = self.attempt();
-                let ctx = attempt
-                    .meta
-                    .tracing
-                    .as_mut()
-                    .expect("bridge: tracing context must be live");
-                let sym = attempt
-                    .sym
-                    .as_mut()
-                    .expect("bridge: sym must be live after S::create_sym");
-                // `seed_bridge_virtualizable_boxes` (jit_interp consume)
-                // compares `ctx.virtualizable_heap_ptr()` to
-                // `resume.py consume_vable_info` `next_ref()`. Publish that
-                // identity from the resume stream. `VrefVableBoxes` does not
-                // exist until this call returns.
-                if let Some(ptr) = resume_stream_vable_ptr(bfm, frontend_fail_values) {
-                    ctx.set_virtualizable_heap_ptr(ptr);
-                }
-                // resume.py `rebuild_from_resumedata`:
-                // `consume_vref_and_vable_boxes` before the frame loop.
-                boxes = S::consume_vref_and_vable_boxes(
-                    sym,
-                    ctx,
-                    bfm,
-                    retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
-                    frontend_fail_values,
-                    &retrace.fail_types,
-                    &mut reader,
-                );
-            }
-            // resume.py `rebuild_from_resumedata`: `newframe(jitcode)` per
-            // encoded section then `consume_boxes`. `setup_bridge_sym` is
-            // `rebuild_state_after_failure`'s vable / pending / register
-            // fill and runs after those frames exist, matching
-            // `synchronize_virtualizable` after the newframe loop.
-            if self.dispatch_jitcode().is_some() {
-                let materialized: Vec<Option<std::sync::Arc<crate::jitcode::JitCode>>> = bfm
-                    .frames
-                    .iter()
-                    .map(|section| {
-                        usize::try_from(section.jitcode_index).ok().and_then(|pos| {
-                            S::resolve_resume_jitcode(pos)
-                                .or_else(|| self.attempt().meta.staticdata.jitcode(pos))
+                    let ctx = attempt
+                        .meta
+                        .tracing
+                        .as_mut()
+                        .expect("bridge: tracing context must be live");
+                    if let Some(idx) = bridge_reg_indices {
+                        ctx.set_bridge_reg_indices(idx);
+                    }
+                    // An entry that asked to apply and has no allocator to apply
+                    // through cannot fall back to recording only: nothing else will
+                    // write this guard's deferred stores.
+                    if execute_replay
+                        && replay_allocator.is_none()
+                        && retrace.storage.as_deref().is_some_and(|storage| {
+                            !storage.rd_pendingfields().is_none_or(<[_]>::is_empty)
+                                || !storage.rd_virtuals().is_none_or(<[_]>::is_empty)
                         })
-                    })
-                    .collect();
-                let liveness = self
-                    .attempt()
-                    .meta
-                    .staticdata
-                    .liveness_info()
-                    .snapshot_arc();
-                let op_live = self.attempt().meta.staticdata.op_live() as u8;
-                // `self.attempt().meta` directly: `reader` borrows this driver's
-                // allocator for the whole rebuild.
-                let rebuilt = self
-                    .attempt()
-                    .meta
-                    .rebuild_portal_framestack_from_resumedata(
-                        &bfm.frames,
+                    {
+                        ctx.mark_bridge_replay_incomplete();
+                    }
+                }
+                // Recording-only: the frontend records pendingfields
+                // (`PyreJitState::prepare_bridge_resume` /
+                // jit_interp `replay_pending_fields`). The executing
+                // reader applies them in `apply_state_independent_bridge_resume`
+                // (`resume.py AbstractResumeDataReader._prepare`).
+                if reader.allocator().is_none() {
+                    let ctx = attempt
+                        .meta
+                        .tracing
+                        .as_mut()
+                        .expect("bridge: tracing context must be live");
+                    let sym = attempt
+                        .sym
+                        .as_mut()
+                        .expect("bridge: sym must be live after S::create_sym");
+                    S::prepare_bridge_resume(
+                        sym,
+                        ctx,
+                        bfm,
+                        retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
                         frontend_fail_values,
                         &retrace.fail_types,
-                        &materialized,
-                        liveness.as_ref(),
-                        op_live,
                         &mut reader,
                     );
-                if !rebuilt {
+                }
+                if !attempt
+                    .meta
+                    .apply_state_independent_bridge_resume(descr_arc, bfm, &mut reader)
+                {
                     drop(reader);
-                    self.attempt()
+                    attempt
                         .meta
                         .stage_abort_reason(AbortReason::Bridge.as_int());
-                    self.attempt().meta.abort_trace(false);
-                    self.clear_tracing_session_state();
-                    self.attempt().resume_data_result = None;
-                    self.attempt().last_bridge_is_exception_guard = false;
-                    return false;
-                }
-            }
-            {
-                let attempt = self.attempt();
-                let sym = attempt
-                    .sym
-                    .as_mut()
-                    .expect("bridge: sym must be live after S::create_sym");
-                let ctx = attempt
-                    .meta
-                    .tracing
-                    .as_mut()
-                    .expect("bridge: tracing context must be live");
-                // Consume may have allocated; re-read the pinned identity
-                // (`boxes.live_vable(0)`) onto the heap pointer before
-                // `setup_bridge_sym`. pyre's `setup_bridge_sym` publishes
-                // the same word; jit_interp's seed already used the stream
-                // identity above.
-                if let Some(addr) = consume_vable_identity_addr(&boxes) {
-                    ctx.set_virtualizable_heap_ptr(addr as *const u8);
-                }
-                // pyjitpl.py `MetaInterp.rebuild_state_after_failure`:
-                // `self.virtualref_boxes = virtualref_boxes` then
-                // `vrefinfo.continue_tracing(vref, virtual)` per pair,
-                // before the virtualizable fill (`setup_bridge_sym`).
-                let virtualref_boxes: Vec<(OpRef, usize)> = boxes
-                    .virtualref_boxes
-                    .iter()
-                    .map(|&(op, val)| (op, value_to_usize(&val)))
-                    .collect();
-                crate::resume_box_reader::reconnect_virtualrefs(ctx, virtualref_boxes, &reader);
-                // pyjitpl.py `MetaInterp.rebuild_state_after_failure`.
-                // Assembler (virtualizable.py case 4) into tracing (case 2):
-                // `virtualizable = unwrap_virtualizable_box(virtualizable_boxes[-1])`
-                // then `reset_token_gcref`. `consume_vable_identity_addr` is
-                // that last box; `standard_virtualizable_ptr` is not seeded
-                // until `setup_bridge_sym`.
-                if let Some(info) = &vable_info
-                    && info.has_vable_token()
-                    && let Some(ptr) = consume_vable_identity_addr(&boxes)
-                {
-                    unsafe {
-                        if info.is_token_nonnull_gcref(ptr as *const u8) {
-                            info.reset_token_gcref(ptr as *mut u8);
+                    attempt.meta.abort_trace(false);
+                    abort_bridge = true;
+                } else {
+                    let boxes = {
+                        let ctx = attempt
+                            .meta
+                            .tracing
+                            .as_mut()
+                            .expect("bridge: tracing context must be live");
+                        let sym = attempt
+                            .sym
+                            .as_mut()
+                            .expect("bridge: sym must be live after S::create_sym");
+                        // `seed_bridge_virtualizable_boxes` (jit_interp consume)
+                        // compares `ctx.virtualizable_heap_ptr()` to
+                        // `resume.py consume_vable_info` `next_ref()`. Publish that
+                        // identity from the resume stream. `VrefVableBoxes` does not
+                        // exist until this call returns.
+                        if let Some(ptr) = resume_stream_vable_ptr(bfm, frontend_fail_values) {
+                            ctx.set_virtualizable_heap_ptr(ptr);
+                        }
+                        // resume.py `rebuild_from_resumedata`:
+                        // `consume_vref_and_vable_boxes` before the frame loop.
+                        S::consume_vref_and_vable_boxes(
+                            sym,
+                            ctx,
+                            bfm,
+                            retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
+                            frontend_fail_values,
+                            &retrace.fail_types,
+                            &mut reader,
+                        )
+                    };
+                    // resume.py `rebuild_from_resumedata`: `newframe(jitcode)` per
+                    // encoded section then `consume_boxes`. `setup_bridge_sym` is
+                    // `rebuild_state_after_failure`'s vable / pending / register
+                    // fill and runs after those frames exist, matching
+                    // `synchronize_virtualizable` after the newframe loop.
+                    'setup: {
+                        if dispatch_jc.is_some() {
+                            let materialized: Vec<Option<std::sync::Arc<crate::jitcode::JitCode>>> =
+                                bfm.frames
+                                    .iter()
+                                    .map(|section| {
+                                        usize::try_from(section.jitcode_index).ok().and_then(
+                                            |pos| {
+                                                S::resolve_resume_jitcode(pos).or_else(|| {
+                                                    attempt.meta.staticdata.jitcode(pos)
+                                                })
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                            let liveness = attempt.meta.staticdata.liveness_info().snapshot_arc();
+                            let op_live = attempt.meta.staticdata.op_live() as u8;
+                            // `attempt.meta` directly: `reader` borrows this driver's
+                            // allocator for the whole rebuild.
+                            let rebuilt = attempt.meta.rebuild_portal_framestack_from_resumedata(
+                                &bfm.frames,
+                                frontend_fail_values,
+                                &retrace.fail_types,
+                                &materialized,
+                                liveness.as_ref(),
+                                op_live,
+                                &mut reader,
+                            );
+                            if !rebuilt {
+                                drop(reader);
+                                attempt
+                                    .meta
+                                    .stage_abort_reason(AbortReason::Bridge.as_int());
+                                attempt.meta.abort_trace(false);
+                                abort_bridge = true;
+                                break 'setup;
+                            }
+                        }
+                        let sym = attempt
+                            .sym
+                            .as_mut()
+                            .expect("bridge: sym must be live after S::create_sym");
+                        let ctx = attempt
+                            .meta
+                            .tracing
+                            .as_mut()
+                            .expect("bridge: tracing context must be live");
+                        // Consume may have allocated; re-read the pinned identity
+                        // (`boxes.live_vable(0)`) onto the heap pointer before
+                        // `setup_bridge_sym`. pyre's `setup_bridge_sym` publishes
+                        // the same word; jit_interp's seed already used the stream
+                        // identity above.
+                        if let Some(addr) = consume_vable_identity_addr(&boxes) {
+                            ctx.set_virtualizable_heap_ptr(addr as *const u8);
+                        }
+                        // pyjitpl.py `MetaInterp.rebuild_state_after_failure`:
+                        // `self.virtualref_boxes = virtualref_boxes` then
+                        // `vrefinfo.continue_tracing(vref, virtual)` per pair,
+                        // before the virtualizable fill (`setup_bridge_sym`).
+                        let virtualref_boxes: Vec<(OpRef, usize)> = boxes
+                            .virtualref_boxes
+                            .iter()
+                            .map(|&(op, val)| (op, value_to_usize(&val)))
+                            .collect();
+                        crate::resume_box_reader::reconnect_virtualrefs(
+                            ctx,
+                            virtualref_boxes,
+                            &reader,
+                        );
+                        // pyjitpl.py `MetaInterp.rebuild_state_after_failure`.
+                        // Assembler (virtualizable.py case 4) into tracing (case 2):
+                        // `virtualizable = unwrap_virtualizable_box(virtualizable_boxes[-1])`
+                        // then `reset_token_gcref`. `consume_vable_identity_addr` is
+                        // that last box; `standard_virtualizable_ptr` is not seeded
+                        // until `setup_bridge_sym`.
+                        if let Some(info) = &vable_info
+                            && info.has_vable_token()
+                            && let Some(ptr) = consume_vable_identity_addr(&boxes)
+                        {
+                            unsafe {
+                                if info.is_token_nonnull_gcref(ptr as *const u8) {
+                                    info.reset_token_gcref(ptr as *mut u8);
+                                }
+                            }
+                        }
+                        S::setup_bridge_sym(
+                            sym,
+                            ctx,
+                            bfm,
+                            retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
+                            frontend_fail_values,
+                            &retrace.fail_types,
+                            &mut reader,
+                            &boxes,
+                        );
+                        if execute_replay && !S::SYNCHRONIZES_VIRTUALIZABLE_AFTER_GUARD_FAILURE {
+                            ctx.synchronize_virtualizable_after_guard_failure();
                         }
                     }
                 }
-                S::setup_bridge_sym(
-                    sym,
-                    ctx,
-                    bfm,
-                    retrace.storage.as_deref().and_then(|s| s.rd_virtuals()),
-                    frontend_fail_values,
-                    &retrace.fail_types,
-                    &mut reader,
-                    &boxes,
-                );
-                if execute_replay && !S::SYNCHRONIZES_VIRTUALIZABLE_AFTER_GUARD_FAILURE {
-                    ctx.synchronize_virtualizable_after_guard_failure();
-                }
+            }
+            if abort_bridge {
+                self.clear_tracing_session_state();
+                self.attempt_mut().resume_data_result = None;
+                self.attempt_mut().last_bridge_is_exception_guard = false;
+                return false;
             }
         }
-        self.attempt().meta.begin_trace_session(trace_meta);
+        self.attempt_mut().meta.begin_trace_session(trace_meta);
         // resume.py:1047-1055 parity:
         //   ResumeDataBoxReader.consume_boxes() rebuilds the frame state,
         //   and bridge tracing continues from that restored interpreter
@@ -13947,9 +14014,9 @@ impl<S: JitState> JitDriver<S> {
         // constant via `ctx.const_int/const_ref/const_float` inside
         // `setup_bridge_sym`'s resolve closure and inside
         // `materialize_bridge_virtual`'s `decode_fieldnum`.
-        self.attempt().resume_data_result = resume_data_result;
+        self.attempt_mut().resume_data_result = resume_data_result;
         let code_ptr = state.code_ptr();
-        self.attempt()
+        self.attempt_mut()
             .meta
             .set_bridge_trace_info(crate::pyjitpl::BridgeTraceInfo {
                 green_key,
@@ -13965,7 +14032,7 @@ impl<S: JitState> JitDriver<S> {
         // RPython pyjitpl.py:2908 — bridge traces start with empty
         // current_merge_points (no loop header to match against).
         let ctx = self
-            .attempt()
+            .attempt_mut()
             .meta
             .tracing
             .as_mut()
@@ -13976,7 +14043,7 @@ impl<S: JitState> JitDriver<S> {
         // For exception guard bridges, the caller should emit
         // SAVE_EXC_CLASS + SAVE_EXCEPTION at the trace start.
         // Store the flag so it's accessible to the pyre-jit caller.
-        self.attempt().last_bridge_is_exception_guard = retrace.is_exception_guard;
+        self.attempt_mut().last_bridge_is_exception_guard = retrace.is_exception_guard;
 
         true
     }
@@ -14601,36 +14668,36 @@ mod tests {
         let _test_gil = crate::test_gil();
         let mut a = JitDriver::<CountingDoorState>::new(1);
         let mut b = JitDriver::<CountingDoorState>::new(1);
-        a.attempt().meta.portal_call_depth = 5;
+        a.attempt_mut().meta.portal_call_depth = 5;
         let a_meta = std::ptr::from_ref(a.attempt().meta.as_ref());
         assert_eq!(
             std::ptr::from_ref(b.meta_interp()),
             std::ptr::from_ref(b.meta_shared.as_ref()),
             "no attempt of b yet: b reads its template, not a's attempt"
         );
-        b.attempt().meta.portal_call_depth = 7;
-        let b_ptr = std::ptr::from_mut(b.attempt());
+        b.attempt_mut().meta.portal_call_depth = 7;
+        let b_ptr = std::ptr::from_mut(b.attempt_mut());
         assert_eq!(
             b.attempt().header.outer,
-            std::ptr::from_mut(a.attempt()) as *mut AttemptHeader,
+            std::ptr::from_mut(a.attempt_mut()) as *mut AttemptHeader,
             "b's attempt encloses a's"
         );
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
         assert_eq!(a.attempt().meta.portal_call_depth, 5);
         assert_eq!(a.meta_interp().portal_call_depth, 5);
-        assert_eq!(std::ptr::from_mut(b.attempt()), b_ptr);
+        assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
 
         a.park_nested_trace();
         assert_eq!(a.attempt().meta.portal_call_depth, 0);
         assert_eq!(b.attempt().meta.portal_call_depth, 7);
         a.restore_nested_trace();
         assert_eq!(std::ptr::from_ref(a.attempt().meta.as_ref()), a_meta);
-        assert_eq!(std::ptr::from_mut(b.attempt()), b_ptr);
+        assert_eq!(std::ptr::from_mut(b.attempt_mut()), b_ptr);
 
         b.drop_idle_base_attempt();
         assert_eq!(
             majit_gc::threadlocal::current_trace_attempt(),
-            std::ptr::from_mut(a.attempt()) as usize
+            std::ptr::from_mut(a.attempt_mut()) as usize
         );
         drop(b);
         a.release_thread_attempts();
@@ -14644,11 +14711,11 @@ mod tests {
         let _test_gil = crate::test_gil();
         let mut a = JitDriver::<CountingDoorState>::new(1);
         let mut b = JitDriver::<CountingDoorState>::new(1);
-        let a_ptr = std::ptr::from_mut(a.attempt());
-        let b_ptr = std::ptr::from_mut(b.attempt());
+        let a_ptr = std::ptr::from_mut(a.attempt_mut());
+        let b_ptr = std::ptr::from_mut(b.attempt_mut());
         std::mem::swap(&mut a, &mut b);
-        assert_eq!(std::ptr::from_mut(a.attempt()), b_ptr);
-        assert_eq!(std::ptr::from_mut(b.attempt()), a_ptr);
+        assert_eq!(std::ptr::from_mut(a.attempt_mut()), b_ptr);
+        assert_eq!(std::ptr::from_mut(b.attempt_mut()), a_ptr);
         drop(a);
         drop(b);
         assert_eq!(majit_gc::threadlocal::current_trace_attempt(), 0);
@@ -14682,7 +14749,7 @@ mod tests {
                     let _gil = majit_gc::rgil::GilGuard::acquire();
                     let o = unsafe { &mut *(outer.0 as *mut JitDriver<CountingDoorState>) };
                     let i = unsafe { &mut *(inner.0 as *mut JitDriver<CountingDoorState>) };
-                    let outer_attempt = std::ptr::from_mut(o.attempt()) as usize;
+                    let outer_attempt = std::ptr::from_mut(o.attempt_mut()) as usize;
                     let _ = i.attempt();
                     linked_tx.send(outer_attempt).unwrap();
                 }
@@ -14692,7 +14759,7 @@ mod tests {
                     let o = unsafe { &mut *(outer.0 as *mut JitDriver<CountingDoorState>) };
                     assert_eq!(
                         majit_gc::threadlocal::current_trace_attempt(),
-                        std::ptr::from_mut(o.attempt()) as usize,
+                        std::ptr::from_mut(o.attempt_mut()) as usize,
                         "the chain head falls back to the outer driver's attempt"
                     );
                 }
@@ -14724,7 +14791,10 @@ mod tests {
         let outer_metainterp = std::ptr::from_ref(driver.attempt().meta.as_ref());
         let shared_staticdata = std::sync::Arc::as_ptr(&driver.attempt().meta.staticdata);
         let shared_backend = std::sync::Arc::as_ptr(&driver.attempt().meta.backend);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -14740,9 +14810,9 @@ mod tests {
         };
         assert!(driver.is_tracing());
         driver.note_compile_trace_success();
-        driver.attempt().last_bridge_is_exception_guard = true;
-        driver.attempt().meta.last_exc_value = 0xA000;
-        driver.attempt().meta.portal_call_depth = 3;
+        driver.attempt_mut().last_bridge_is_exception_guard = true;
+        driver.attempt_mut().meta.last_exc_value = 0xA000;
+        driver.attempt_mut().meta.portal_call_depth = 3;
 
         driver.park_nested_trace();
         assert_ne!(
@@ -14775,9 +14845,9 @@ mod tests {
         assert_eq!(driver.attempt().meta.portal_call_depth, 0);
 
         driver.note_compile_trace_success();
-        driver.attempt().last_bridge_is_exception_guard = true;
-        driver.attempt().meta.last_exc_value = 0xDEAD;
-        driver.attempt().meta.portal_call_depth = 9;
+        driver.attempt_mut().last_bridge_is_exception_guard = true;
+        driver.attempt_mut().meta.last_exc_value = 0xDEAD;
+        driver.attempt_mut().meta.portal_call_depth = 9;
 
         driver.restore_nested_trace();
         assert_eq!(
@@ -14876,7 +14946,10 @@ mod tests {
     fn park_nested_trace_covers_a_recorder_in_compile_tracing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -14890,15 +14963,15 @@ mod tests {
                 &(),
             )
         };
-        driver.attempt().meta.compile_tracing = driver.attempt().meta.tracing.take();
+        driver.attempt_mut().meta.compile_tracing = driver.attempt_mut().meta.tracing.take();
         assert!(!driver.is_tracing());
         assert!(driver.trace_attempt_in_progress());
-        driver.attempt().meta.pending_vable_ptr = 0x5eed as *const u8;
+        driver.attempt_mut().meta.pending_vable_ptr = 0x5eed as *const u8;
 
         driver.park_nested_trace();
         assert!(!driver.trace_attempt_in_progress());
         assert!(driver.attempt().meta.pending_vable_ptr.is_null());
-        driver.attempt().meta.pending_vable_ptr = 0xbeef as *const u8;
+        driver.attempt_mut().meta.pending_vable_ptr = 0xbeef as *const u8;
 
         driver.restore_nested_trace();
         assert!(driver.attempt().meta.compile_tracing.is_some());
@@ -14959,8 +15032,8 @@ mod tests {
                 && majit_gc::gc_sync::gc_query_reentrant(|gc| gc.is_managed_heap_object(addr))
         }));
 
-        let driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.set_vable_array_lengths(vec![3]);
+        let mut driver = JitDriver::<CountingDoorState>::new(1);
+        driver.attempt_mut().meta.set_vable_array_lengths(vec![3]);
         JitDriver::<CountingDoorState>::restore_trace_vable_ptr_at(
             driver.ensure_attempt(),
             &SavedVablePtr::absent(),
@@ -14971,7 +15044,7 @@ mod tests {
             "absent capture clears array lengths"
         );
 
-        driver.attempt().meta.set_vable_array_lengths(vec![4]);
+        driver.attempt_mut().meta.set_vable_array_lengths(vec![4]);
         JitDriver::<CountingDoorState>::restore_trace_vable_ptr_at(
             driver.ensure_attempt(),
             &SavedVablePtr::from_optional(Some(std::ptr::null())),
@@ -15061,7 +15134,10 @@ mod tests {
     fn pending_abort_blackhole_uses_latched_exc_even_when_zero() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -15110,7 +15186,10 @@ mod tests {
     fn pending_abort_blackhole_uses_meta_exc_when_no_latch() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -15152,7 +15231,10 @@ mod tests {
     fn pending_abort_blackhole_skips_guard_rebuild_when_fbw_latch_missing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -15185,7 +15267,10 @@ mod tests {
     fn pending_abort_blackhole_skips_when_abort_after_panic() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -15219,7 +15304,10 @@ mod tests {
     fn park_nested_trace_resolves_an_outer_area_against_the_outer_recorder() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let outer = gk(2166);
         let inner = gk(2167);
@@ -15238,7 +15326,7 @@ mod tests {
 
         let ref_a = GcRef(0xA000);
         let outer_opref = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .tracing
             .as_mut()
@@ -15262,7 +15350,7 @@ mod tests {
 
         let ref_b = GcRef(0xB000);
         let inner_opref = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .tracing
             .as_mut()
@@ -15283,7 +15371,7 @@ mod tests {
         inner_owner.forward(inner_opref, &mut |r| seen_inner.push(*r));
         assert_eq!(seen_inner, vec![ref_b]);
 
-        driver.attempt().meta.abort_trace_live(false);
+        driver.attempt_mut().meta.abort_trace_live(false);
         assert!(!driver.is_tracing());
         driver.restore_nested_trace();
         let mut seen_restored = Vec::new();
@@ -15297,11 +15385,11 @@ mod tests {
     fn suspended_metainterp_compile_and_exception_roots_are_forwarded() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.last_exc_value = 0xA000;
-        driver.attempt().meta.forced_virtualizable = 0xA000;
+        driver.attempt_mut().meta.last_exc_value = 0xA000;
+        driver.attempt_mut().meta.forced_virtualizable = 0xA000;
         let mut snapshot = OpRef::const_ptr(GcRef(0xB000));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .compile_snapshot_refs
             .push((&raw mut snapshot) as usize);
@@ -15333,7 +15421,10 @@ mod tests {
     fn park_nested_trace_parks_compile_tracing_walk_window() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let outer = gk(2166);
         {
@@ -15349,7 +15440,7 @@ mod tests {
         };
         assert!(driver.is_tracing());
         assert!(driver.attempt().meta.profiler_tracing_active);
-        driver.attempt().meta.compile_tracing = driver.attempt().meta.tracing.take();
+        driver.attempt_mut().meta.compile_tracing = driver.attempt_mut().meta.tracing.take();
         assert!(!driver.is_tracing());
         assert!(driver.has_live_metainterp_attempt());
 
@@ -15388,7 +15479,10 @@ mod tests {
     fn close_bound_reached_attempt_discards_unfinished_tracing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let key = gk(2166);
         {
@@ -15403,13 +15497,13 @@ mod tests {
             )
         };
         assert!(driver.is_tracing());
-        driver.attempt().meta.single_pass_ref_scalar_values = Some(vec![0xBEEF, 0xF00D]);
-        driver.attempt().meta.set_vable_ptr(0xBEEF as *const u8);
+        driver.attempt_mut().meta.single_pass_ref_scalar_values = Some(vec![0xBEEF, 0xF00D]);
+        driver.attempt_mut().meta.set_vable_ptr(0xBEEF as *const u8);
         let mut b = crate::jitcode::JitCodeBuilder::default();
         b.ref_return(0);
         let mut frame = crate::pyjitpl::MIFrame::new(Arc::new(b.finish()), 0);
         frame.ref_regs[0] = Some(OpRef::const_ptr(GcRef(0xAAAA)));
-        driver.attempt().meta.framestack = crate::pyjitpl::MIFrameStack::new(frame);
+        driver.attempt_mut().meta.framestack = crate::pyjitpl::MIFrameStack::new(frame);
         let mut before = 0usize;
         driver.walk_active_trace_refs(|_| before += 1);
         assert!(
@@ -15442,7 +15536,10 @@ mod tests {
     fn close_bound_reached_attempt_leaves_parked_outer_tracing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let outer = gk(2166);
         let inner = gk(2167);
@@ -15488,7 +15585,10 @@ mod tests {
     fn park_nested_trace_bridge_abort_leaves_outer_history() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = CountingDoorState::default();
         let outer = gk(2166);
         let inner = gk(2167);
@@ -15504,9 +15604,15 @@ mod tests {
             )
         };
         assert!(driver.is_tracing());
-        let box_i = driver.attempt().meta.tracing.as_mut().unwrap().const_int(7);
+        let box_i = driver
+            .attempt_mut()
+            .meta
+            .tracing
+            .as_mut()
+            .unwrap()
+            .const_int(7);
         let _ = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .tracing
             .as_mut()
@@ -15532,7 +15638,7 @@ mod tests {
             )
         };
         assert!(driver.is_tracing());
-        driver.attempt().meta.abort_trace_live(false);
+        driver.attempt_mut().meta.abort_trace_live(false);
         assert!(!driver.is_tracing());
         driver.restore_nested_trace();
         assert!(driver.is_tracing());
@@ -15549,7 +15655,10 @@ mod tests {
     fn pending_vable_ptr_null_after_portal_entry_without_tracing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<PortalVableState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = PortalVableState {
             vable: 0xBEEF as *mut u8,
         };
@@ -15733,12 +15842,15 @@ mod tests {
         driver
             .meta_interp_mut()
             .install_jitcodes(vec![Arc::new(resume_jitcode)]);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let live = [Value::Int(1)];
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((code) as usize);
-                driver.attempt().meta.on_back_edge_typed(
+                driver.attempt_mut().meta.on_back_edge_typed(
                     hash,
                     _zbh_pin.save(),
                     pc,
@@ -15751,7 +15863,7 @@ mod tests {
         ));
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("trace starts at threshold 1");
@@ -15761,8 +15873,8 @@ mod tests {
             ctx.set_fail_args(guard, &[i0]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(hash));
         let state = TypedRestoreState {
             live_values: vec![1],
@@ -15791,7 +15903,7 @@ mod tests {
             counted_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(refuse));
@@ -15837,7 +15949,7 @@ mod tests {
             counted_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(allow));
@@ -15891,12 +16003,15 @@ mod tests {
         driver
             .meta_interp_mut()
             .install_jitcodes(vec![Arc::new(resume_jitcode)]);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let live = [Value::Int(2)];
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
-                driver.attempt().meta.on_back_edge_typed(
+                driver.attempt_mut().meta.on_back_edge_typed(
                     hash,
                     _zbh_pin.save(),
                     0,
@@ -15909,7 +16024,7 @@ mod tests {
         ));
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("trace starts at threshold 1");
@@ -15919,8 +16034,8 @@ mod tests {
             ctx.set_fail_args(guard, &[i0]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(hash));
         (driver, hash, key)
     }
@@ -15941,7 +16056,7 @@ mod tests {
         let x = 10i64;
         let (mut driver, hash, key) = confirm_enter_jit_hook_compiled_loop(x);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(refuse_odd_red));
@@ -16066,7 +16181,7 @@ mod tests {
         let x = 10i64;
         let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(x);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(refuse_odd_red));
@@ -16153,7 +16268,7 @@ mod tests {
         let x = 10i64;
         let (mut driver, hash, key) = confirm_enter_jit_hook_compiled_loop(x);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(allow));
@@ -16198,33 +16313,36 @@ mod tests {
 
         CONFIRMS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(1);
-        driver.attempt().meta.set_trace_eagerness(2);
+        driver.attempt_mut().meta.set_trace_eagerness(2);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param_decay(1000);
         let guard_hash = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .fetch_next_hash();
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .tick_guard_failure(guard_hash)
         );
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(refuse));
@@ -16256,7 +16374,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .tick_guard_failure(guard_hash),
@@ -16278,33 +16396,36 @@ mod tests {
 
         CONFIRMS.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(1);
-        driver.attempt().meta.set_trace_eagerness(2);
+        driver.attempt_mut().meta.set_trace_eagerness(2);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param_decay(1000);
         let guard_hash = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .fetch_next_hash();
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .tick_guard_failure(guard_hash)
         );
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(allow));
@@ -16336,7 +16457,7 @@ mod tests {
         );
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .tick_guard_failure(guard_hash),
@@ -16348,7 +16469,10 @@ mod tests {
     fn jit_merge_point_only_drives_active_trace() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(123);
         let mut state = TypedRestoreState {
             live_values: vec![1],
@@ -16397,7 +16521,10 @@ mod tests {
         // this door, so only the overflow that starts tracing is counted.
         let before = crate::mc_diag(61);
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(4242);
         let mut state = TypedRestoreState {
             live_values: vec![1],
@@ -16438,9 +16565,12 @@ mod tests {
         }
 
         let mut driver = JitDriver::<TypedRestoreState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(rewrite_ref));
@@ -16461,7 +16591,7 @@ mod tests {
             "bound_reached commit must start tracing"
         );
         let stored = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .and_then(|ctx| ctx.green_key_values().cloned())
@@ -16477,7 +16607,10 @@ mod tests {
     fn cold_back_edges_do_not_build_frontend_state() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(10);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(4299);
         let mut state = CountingDoorState::default();
 
@@ -16500,7 +16633,10 @@ mod tests {
     fn starting_a_trace_does_not_rebuild_portal_metadata() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(4299);
         let mut state = CountingDoorState::default();
         let resume = driver.back_edge_internal(
@@ -16529,7 +16665,10 @@ mod tests {
     fn disable_noninlinable_on_a_typed_key_flags_its_one_cell() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let target_pc = 7usize;
         let code_ptr = 0x1234usize;
         let key = GreenKey::with_types(
@@ -16539,14 +16678,14 @@ mod tests {
         let green_key = key.get_uhash();
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .disable_noninlinable_function_for_key(__p, __l)
         });
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_stats()
@@ -16556,7 +16695,7 @@ mod tests {
         );
         let typed = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .lookup_chain_with_key(__p, __l)
@@ -16591,7 +16730,10 @@ mod tests {
         // Two keys whose hashes share `_get_index` share a table slot and
         // differ everywhere the cell's own bucket is compared.
         let mut driver = JitDriver::<CountingDoorState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let pair = keys_sharing_index(
             |h| driver.attempt().meta.staticdata.jitcounter._get_index(h),
             2,
@@ -16617,20 +16759,20 @@ mod tests {
         );
         let _ = crate::warmstate::GreenRefPin::with(&occupant_key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&occupant_key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .disable_noninlinable_function_for_key(__p, __l)
         });
         let cell = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .lookup_chain(colliding)
@@ -16648,14 +16790,14 @@ mod tests {
         );
 
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
             .compute_threshold(2);
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -16667,7 +16809,7 @@ mod tests {
         assert!(!driver.is_tracing());
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -16691,17 +16833,20 @@ mod tests {
         // edge only counted.
         let mut driver = JitDriver::<CountingDoorState>::new(100);
         driver.register_descriptor(JitDriverStaticData::new(vec![("g0", Type::Int)], vec![]));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(0xD017);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .disable_noninlinable_function_for_key(__p, __l)
         });
         let cell = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .lookup_chain(key.get_uhash())
@@ -16733,9 +16878,12 @@ mod tests {
         // warmspot.py ll_portal_runner: maybe_compile_and_run uses
         // increment_function_threshold, not the back-edge increment.
         let mut driver = JitDriver::<CountingDoorState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(2);
@@ -16790,9 +16938,12 @@ mod tests {
     fn function_entry_structured_preserves_overflow_when_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<CountingDoorState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(1);
@@ -16815,7 +16966,7 @@ mod tests {
         let b_key = gk(0xB002);
         let b_hash = b_key.get_uhash();
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
@@ -16840,7 +16991,7 @@ mod tests {
         assert!(driver.cell_is_tracing(a_key.get_uhash()));
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -16849,7 +17000,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -16857,9 +17008,9 @@ mod tests {
             "overflow stays at JitCell.trace_next_iteration's 0.98"
         );
 
-        let _ = driver.attempt().meta.tracing.take();
-        let _ = driver.attempt().sym.take();
-        driver.attempt().meta.clear_trace_session();
+        let _ = driver.attempt_mut().meta.tracing.take();
+        let _ = driver.attempt_mut().sym.take();
+        driver.attempt_mut().meta.clear_trace_session();
         assert!(!driver.trace_attempt_in_progress());
         assert!(
             driver
@@ -16888,9 +17039,12 @@ mod tests {
         // CountingDoorState::code_ptr is 0, so `with_typed_decision_key`
         // declines; the portal greens are stored on the cell at construction.
         let mut driver = JitDriver::<CountingDoorState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(2);
@@ -16934,7 +17088,7 @@ mod tests {
         );
         {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .lookup_chain(hash)
@@ -16949,19 +17103,19 @@ mod tests {
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(101));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .memory_manager
             .keep_loop_alive(&token);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .attach_procedure_to_interp(hash, std::sync::Arc::clone(&token));
         {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .lookup_chain(hash)
@@ -16977,7 +17131,7 @@ mod tests {
                 .set(cell.flags.get() & !crate::warmstate::JcFlags::JC_TRACING);
         }
         let (_cell_key, found) = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .resolved_cell_procedure_token(hash, Some((&values, &types)));
@@ -17000,21 +17154,24 @@ mod tests {
         let mut sd = JitDriverStaticData::new(vec![], vec![]);
         sd.portal_runner_adr = portal_runner_helper as *const () as i64;
         let idx = driver.register_descriptor(sd);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0x7e15]);
         let hash = key.get_uhash();
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(75));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .memory_manager
             .keep_loop_alive(&token);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17027,7 +17184,7 @@ mod tests {
         );
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .set_function_threshold(0);
@@ -17057,21 +17214,24 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0x7e14]);
         let hash = key.get_uhash();
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(74));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17086,7 +17246,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_compiled(hash)
@@ -17126,14 +17286,14 @@ mod tests {
         let foreign_token = std::sync::Arc::new(majit_backend::JitCellToken::new(75));
         foreign_token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx0)
             .memory_manager
             .keep_loop_alive(&foreign_token);
         crate::warmstate::GreenRefPin::with(&foreign, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx0)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&foreign_token))
@@ -17184,7 +17344,10 @@ mod tests {
         let mut jd = JitDriverStaticData::new(vec![], vec![]);
         jd.portal_runner_adr = portal_runner_helper as *const () as i64;
         let idx = driver.register_descriptor(jd);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         fn refuse(_args: &[Value]) -> bool {
             false
@@ -17195,14 +17358,14 @@ mod tests {
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(76));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .memory_manager
             .keep_loop_alive(&token);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17216,7 +17379,7 @@ mod tests {
         );
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .set_confirm_enter_jit(Some(refuse));
@@ -17229,7 +17392,7 @@ mod tests {
         );
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .set_confirm_enter_jit(None);
@@ -17254,7 +17417,10 @@ mod tests {
         let mut jd = JitDriverStaticData::new(vec![], vec![]);
         jd.portal_runner_adr = portal_runner_helper as *const () as i64;
         let idx = driver.register_descriptor(jd);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key_a = GreenKey::new(vec![1, 0]);
         let key_b = GreenKey::new(vec![2, 13080698639]);
@@ -17276,27 +17442,27 @@ mod tests {
         let token_b = std::sync::Arc::new(majit_backend::JitCellToken::new(202));
         token_b.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .memory_manager
             .keep_loop_alive(&token_a);
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx)
             .memory_manager
             .keep_loop_alive(&token_b);
         crate::warmstate::GreenRefPin::with(&key_a, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token_a))
         });
         crate::warmstate::GreenRefPin::with(&key_b, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token_b))
@@ -17350,10 +17516,13 @@ mod tests {
     }
 
     fn function_entry_cold_tick_driver() -> JitDriver<CountingDoorState> {
-        let driver = JitDriver::<CountingDoorState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<CountingDoorState>::new(2);
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_function_threshold(2);
@@ -17440,14 +17609,14 @@ mod tests {
             let token = std::sync::Arc::new(majit_backend::JitCellToken::new(301));
             token.set_compiled(Box::new(()));
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .memory_manager
                 .keep_loop_alive(&token);
             crate::warmstate::GreenRefPin::with(occupant, |__p, __l| {
                 driver
-                    .attempt()
+                    .attempt_mut()
                     .meta
                     .warm_state_for_driver(0)
                     .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17456,13 +17625,13 @@ mod tests {
         assert_miss_ticks(|driver, occupant| {
             let token = std::sync::Arc::new(majit_backend::JitCellToken::new(302));
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .memory_manager
                 .keep_loop_alive(&token);
             crate::warmstate::GreenRefPin::with(occupant, |__p, __l| {
-                let mut ws = driver.attempt().meta.warm_state_for_driver(0);
+                let mut ws = driver.attempt_mut().meta.warm_state_for_driver(0);
                 ws.ensure_cell_for_key(__p, __l);
                 let cell = ws.get_cell_for_key(__p, __l).expect("occupant");
                 cell.set_procedure_token(std::sync::Arc::clone(&token), true);
@@ -17471,7 +17640,7 @@ mod tests {
         assert_miss_ticks(|driver, occupant| {
             crate::warmstate::GreenRefPin::with(occupant, |__p, __l| {
                 driver
-                    .attempt()
+                    .attempt_mut()
                     .meta
                     .warm_state_for_driver(0)
                     .disable_noninlinable_function_for_key(__p, __l)
@@ -17532,27 +17701,30 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = gk(0x7e19);
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(79));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17599,20 +17771,23 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0x7e1a]);
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(80));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17646,7 +17821,10 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::with_types(vec![0x7e16], vec![GreenType::Int]);
         let hash = key.get_uhash();
@@ -17655,14 +17833,14 @@ mod tests {
         // proves the shipped resolve walked jd1.
         crate::warmstate::GreenRefPin::with(&gk_with_uhash(hash, 1), |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .disable_noninlinable_function_for_key(__p, __l)
         });
         let cell_key = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_key(__p, __l)
@@ -17700,27 +17878,30 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = gk(0x7e17);
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(77));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17733,7 +17914,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_procedure_token(key.get_uhash())
@@ -17742,7 +17923,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key(key.get_uhash())
@@ -17769,27 +17950,30 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = gk(0x7e18);
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(78));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17815,7 +17999,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_procedure_token(key.get_uhash())
@@ -17824,7 +18008,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key(key.get_uhash())
@@ -17851,7 +18035,10 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = gk(0x7e15);
         let mut token = majit_backend::JitCellToken::new(76);
@@ -17859,21 +18046,21 @@ mod tests {
         let token = std::sync::Arc::new(token);
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -17899,21 +18086,21 @@ mod tests {
         let token_no_row = std::sync::Arc::new(token_no_row);
         token_no_row.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token_no_row);
         let _ = crate::warmstate::GreenRefPin::with(&key_no_row, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key_no_row, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token_no_row))
@@ -18044,9 +18231,12 @@ mod tests {
         let idx1 = driver.register_descriptor(second);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(idx1)
             .set_threshold(1);
@@ -18058,14 +18248,14 @@ mod tests {
             "empty-chain tick on jd1 fires that driver's threshold"
         );
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
             .compute_threshold(100);
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -18091,20 +18281,23 @@ mod tests {
         let idx1 = driver.register_descriptor(second);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0xAB07]);
         let hash = key.get_uhash();
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .mark_as_being_traced_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .mark_as_being_traced_for_key(__p, __l)
@@ -18133,7 +18326,7 @@ mod tests {
             "finally does not set JC_DONT_TRACE_HERE"
         );
         let primary_cell = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .cell_by_key(hash)
@@ -18165,13 +18358,16 @@ mod tests {
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(1));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0xAB08]);
         let hash = key.get_uhash();
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .mark_as_being_traced_for_key(__p, __l)
@@ -18182,7 +18378,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key(hash)
@@ -18208,17 +18404,20 @@ mod tests {
         let idx0 = driver.register_descriptor(first);
         let mut second = JitDriverStaticData::new(vec![], vec![]);
         second.portal_runner_adr = portal_runner_helper as *const () as i64;
-        let idx1 = driver.attempt().meta.register_jitdriver_sd(second);
+        let idx1 = driver.attempt_mut().meta.register_jitdriver_sd(second);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(0));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0xAB0A]);
         let hash = key.get_uhash();
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .mark_as_being_traced_for_key(__p, __l)
@@ -18251,17 +18450,20 @@ mod tests {
         let idx0 = driver.register_descriptor(first);
         let mut second = JitDriverStaticData::new(vec![], vec![]);
         second.portal_runner_adr = portal_runner_helper as *const () as i64;
-        let idx1 = driver.attempt().meta.register_jitdriver_sd(second);
+        let idx1 = driver.attempt_mut().meta.register_jitdriver_sd(second);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
         assert_eq!(driver.index(), Some(0));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key = GreenKey::new(vec![0xAB09]);
         let hash = key.get_uhash();
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx0)
                 .mark_as_being_traced_for_key(__p, __l)
@@ -18271,7 +18473,7 @@ mod tests {
         descriptor.index = Some(idx1);
         let action = {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-            driver.attempt().meta.force_start_tracing(
+            driver.attempt_mut().meta.force_start_tracing(
                 hash,
                 _zbh_pin.save(),
                 0,
@@ -18314,14 +18516,21 @@ mod tests {
         let idx1 = driver.register_descriptor(second);
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
-        let primary_before = driver.attempt().meta.warm_state_for_driver(0).threshold();
+        let primary_before = driver
+            .attempt_mut()
+            .meta
+            .warm_state_for_driver(0)
+            .threshold();
         driver.set_param("threshold", 7);
         driver.set_param_enable_opts("intbounds");
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .threshold(),
@@ -18329,7 +18538,11 @@ mod tests {
             "set_param on jd1 writes that driver's threshold"
         );
         assert_eq!(
-            driver.attempt().meta.warm_state_for_driver(0).threshold(),
+            driver
+                .attempt_mut()
+                .meta
+                .warm_state_for_driver(0)
+                .threshold(),
             primary_before,
             "portal slot 0 keeps its own threshold"
         );
@@ -18345,7 +18558,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_enable_opts()
@@ -18356,7 +18569,7 @@ mod tests {
         driver.set_max_unroll_recursion(3);
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .max_unroll_recursion(),
@@ -18365,7 +18578,7 @@ mod tests {
         );
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .max_unroll_recursion(),
@@ -18376,7 +18589,7 @@ mod tests {
         driver.set_trace_eagerness(4);
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .threshold(),
@@ -18385,7 +18598,7 @@ mod tests {
         );
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(idx1)
                 .trace_eagerness(),
@@ -18398,7 +18611,10 @@ mod tests {
     fn run_compiled_detailed_keyed_uses_typed_live_inputs() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedInputState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(11);
         // Input 0 is Int (used as GuardFalse condition); inputs 1/2 are
         // Ref/Float so the typed restore path still exercises mixed types.
@@ -18408,7 +18624,7 @@ mod tests {
 
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
@@ -18416,7 +18632,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -18432,7 +18648,7 @@ mod tests {
         // Optimizer cannot constant-fold an input arg.
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("trace ctx should exist");
@@ -18444,14 +18660,14 @@ mod tests {
             ctx.set_fail_args(g, &[i0, r1, f2]);
         };
         let jump_boxes = jump_boxes_from_recorder(
-            &mut driver.attempt().meta,
+            &mut driver.attempt_mut().meta,
             &[
                 OpRef::input_arg_int(0),
                 OpRef::input_arg_ref(1),
                 OpRef::input_arg_float(2),
             ],
         );
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         let mut state = TypedInputState {
@@ -18482,13 +18698,16 @@ mod tests {
         // warmstate.py maybe_compile_and_run / execute_assembler
         // run the cell on jitdriver_sd.warmstate (`JitDriver::index()`),
         // not leftover active_jitdriver_sd / portal 0.
-        let driver = JitDriver::<TypedInputState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedInputState>::new(2);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(12);
         let typed_live_values = vec![Value::Int(1), Value::Ref(GcRef(0x1234)), Value::Float(3.5)];
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
@@ -18496,7 +18715,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -18509,7 +18728,7 @@ mod tests {
         ));
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("trace ctx should exist");
@@ -18521,50 +18740,50 @@ mod tests {
             ctx.set_fail_args(g, &[i0, r1, f2]);
         }
         let jump_boxes = jump_boxes_from_recorder(
-            &mut driver.attempt().meta,
+            &mut driver.attempt_mut().meta,
             &[
                 OpRef::input_arg_int(0),
                 OpRef::input_arg_ref(1),
                 OpRef::input_arg_float(2),
             ],
         );
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let token = driver
             .attempt()
             .meta
             .get_procedure_token_on_driver(0, key.get_uhash())
             .expect("compiled token on the tracing driver");
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(1)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(1)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(1)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
         });
-        driver.attempt().meta.active_jitdriver_sd = Some(0);
+        driver.attempt_mut().meta.active_jitdriver_sd = Some(0);
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .run_compiled_detailed_with_values(key.get_uhash(), &typed_live_values)
                 .is_some(),
             "portal 0 wrapper enters on driver 0's procedure token without a compiled_loops row"
         );
         let result = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed_with_values_on_driver(1, key.get_uhash(), &typed_live_values, 0)
             .expect("execute_assembler reads jitdriver_sd.warmstate for jd1");
@@ -18576,11 +18795,14 @@ mod tests {
         let _test_gil = crate::test_gil();
         // counter.py: compute_threshold(1) = 1.0/(1-0.001) ≈ 1.001
         // First tick adds ≈1.001 to 0.0, reaching ≥1.0 immediately.
-        let driver = JitDriver::<TypedRestoreState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedRestoreState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(500);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[]),
             BackEdgeAction::StartedTracing
         ));
     }
@@ -18636,7 +18858,7 @@ mod tests {
             majit_ir::descr::make_array_descr(8, 8, Type::Int),
         );
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .set_virtualizable_info(info.finalize_arc(majit_ir::descr::make_size_descr(16)));
         driver
@@ -18686,15 +18908,18 @@ mod tests {
     fn test_set_param_threshold() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(10);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         // Initially threshold is 10 — not hot after 2 ticks.
         let key = gk(100);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[]),
             BackEdgeAction::Interpret
         ));
 
@@ -18703,11 +18928,11 @@ mod tests {
         driver.set_param("threshold", 2);
         let key2 = gk(200);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key2, &[]),
+            driver.attempt_mut().meta.on_back_edge(&key2, &[]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key2, &[]),
+            driver.attempt_mut().meta.on_back_edge(&key2, &[]),
             BackEdgeAction::StartedTracing
         ));
     }
@@ -18715,8 +18940,11 @@ mod tests {
     #[test]
     fn test_get_stats_after_compile() {
         let _test_gil = crate::test_gil();
-        let driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedRestoreState>::new(2);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(300);
 
         // Stats should be zero initially.
@@ -18732,18 +18960,18 @@ mod tests {
         // correctly rejects a TAGBOX reference to an unseeded cache
         // slot (`_get(i)` asserts `res is not None`).
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0i64]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0i64]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0i64]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0i64]),
             BackEdgeAction::StartedTracing
         ));
 
         // Record minimal trace and compile.
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -18754,8 +18982,8 @@ mod tests {
             ctx.set_fail_args(g, &[i0]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         let stats = driver.get_stats();
@@ -18899,9 +19127,12 @@ mod tests {
     fn close_loop_with_args_retrace_cancel_keeps_walk() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<AcceptCloseState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param("max_unroll_loops", 1);
@@ -18920,7 +19151,7 @@ mod tests {
         };
         assert!(driver.is_tracing());
         let start = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .unwrap()
@@ -18930,28 +19161,28 @@ mod tests {
         token.set_compiled(Box::new(()));
         token.record_target_token(crate::history::TargetToken::new_loop(1).as_jump_target_descr());
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
         });
-        driver.attempt().meta.partial_trace =
+        driver.attempt_mut().meta.partial_trace =
             Some(crate::pyjitpl::PartialTrace::new(Vec::new(), Vec::new()));
-        driver.attempt().meta.retracing_from = Some(start);
+        driver.attempt_mut().meta.retracing_from = Some(start);
         let calls = std::cell::Cell::new(0u32);
         driver.merge_point(|_meta, _sym| {
             let n = calls.get();
@@ -18971,12 +19202,12 @@ mod tests {
         );
         assert!(driver.is_tracing());
         assert!(
-            !driver.attempt().meta.take_keep_tracing_after_close(),
+            !driver.attempt_mut().meta.take_keep_tracing_after_close(),
             "CloseLoopWithArgs must consume the latch"
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .unwrap()
@@ -18993,11 +19224,14 @@ mod tests {
     fn close_loop_cancel_after_take_clears_tracing() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<AcceptCloseState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         // Force the simple-loop retry so `normalize_root_loop_entry_contract`
         // sees LABEL(inputargs) against a longer JUMP.
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param_enable_opts("intbounds:heap");
@@ -19020,7 +19254,7 @@ mod tests {
             "force_start_tracing marks JC_TRACING"
         );
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("tracing");
+            let ctx = driver.attempt_mut().meta.trace_ctx().expect("tracing");
             let i0 = OpRef::input_arg_int(0);
             let c1 = ctx.const_int(1);
             let sum = ctx.record_op(OpCode::IntAdd, &[i0, c1]);
@@ -19048,7 +19282,7 @@ mod tests {
         );
         {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key(key.get_uhash())
@@ -19058,7 +19292,7 @@ mod tests {
                 "bound_reached finally does not set JC_DONT_TRACE_HERE"
             );
         }
-        assert!(!driver.attempt().meta.take_keep_tracing_after_close());
+        assert!(!driver.attempt_mut().meta.take_keep_tracing_after_close());
         {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
             driver.force_start_tracing(
@@ -19085,9 +19319,12 @@ mod tests {
     fn close_loop_cancel_after_take_clears_start_key_after_retarget() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<AcceptCloseState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param_enable_opts("intbounds:heap");
@@ -19112,7 +19349,7 @@ mod tests {
             "force_start_tracing marks JC_TRACING on A"
         );
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("tracing");
+            let ctx = driver.attempt_mut().meta.trace_ctx().expect("tracing");
             let i0 = OpRef::input_arg_int(0);
             let c1 = ctx.const_int(1);
             let sum = ctx.record_op(OpCode::IntAdd, &[i0, c1]);
@@ -19128,7 +19365,7 @@ mod tests {
         );
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("tracing")
@@ -19156,7 +19393,7 @@ mod tests {
             !driver.cell_is_tracing(key_b.get_uhash()),
             "retargeted B was never marked tracing"
         );
-        assert!(!driver.attempt().meta.take_keep_tracing_after_close());
+        assert!(!driver.attempt_mut().meta.take_keep_tracing_after_close());
         let key = key_a.clone();
         {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
@@ -19185,9 +19422,12 @@ mod tests {
     fn close_loop_cancel_after_take_clears_tracing_with_ref_green() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<AcceptCloseState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
         driver
-            .attempt()
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .set_param_enable_opts("intbounds:heap");
@@ -19211,7 +19451,7 @@ mod tests {
             "force_start_tracing marks JC_TRACING"
         );
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("tracing");
+            let ctx = driver.attempt_mut().meta.trace_ctx().expect("tracing");
             let typed = ctx
                 .green_key_values()
                 .expect("non-zero code_ptr seeds a typed green key");
@@ -19242,7 +19482,7 @@ mod tests {
             !driver.cell_is_tracing(key),
             "compile_loop / bound_reached finally clears JC_TRACING on a Ref-green cell"
         );
-        assert!(!driver.attempt().meta.take_keep_tracing_after_close());
+        assert!(!driver.attempt_mut().meta.take_keep_tracing_after_close());
         {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(code_ptr);
             driver.force_start_tracing(key, None, _zbh_pin.save(), target_pc, &mut state, &())
@@ -19267,7 +19507,10 @@ mod tests {
     fn single_pass_close_writes_back_walk_final_scalar() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         // Trace-start native state: selected == 3.
         let mut state = ScalarWalkState {
@@ -19353,7 +19596,10 @@ mod tests {
         const ESCAPING_EXC: i64 = 0xc0ff_ee00;
 
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let mut state = ScalarWalkState {
             selected: 3,
@@ -19407,7 +19653,10 @@ mod tests {
         let key_a = gk(11);
         let key_b = gk(22);
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = ScalarWalkState::default();
         {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key_a.values, &key_a.types);
@@ -19431,7 +19680,10 @@ mod tests {
         let root = gk(7);
         let callee = gk(0xa11);
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = ScalarWalkState::default();
         {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&root.values, &root.types);
@@ -19445,11 +19697,12 @@ mod tests {
             )
         };
         assert!(driver.is_tracing());
+        let index = driver.index().unwrap_or(0);
         let _ = crate::warmstate::GreenRefPin::with(&callee, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
-                .warm_state_for_driver(driver.index().unwrap_or(0))
+                .warm_state_for_driver(index)
                 .ensure_cell_for_key(__p, __l)
         });
 
@@ -19476,7 +19729,7 @@ mod tests {
 
         assert!(!driver.is_tracing());
         {
-            let warmstate = driver.attempt().meta.warm_state_for_driver(0);
+            let warmstate = driver.attempt_mut().meta.warm_state_for_driver(0);
             assert!(!warmstate.can_inline_callable(callee.get_uhash()));
             assert!(warmstate.can_inline_callable(root.get_uhash()));
             assert!(!warmstate.should_force_finish_tracing(root.get_uhash()));
@@ -19520,7 +19773,10 @@ mod tests {
         impl majit_ir::Descr for BridgeOriginDescr {}
 
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = ScalarWalkState {
             selected: 3,
             writeback_applied: None,
@@ -19544,7 +19800,7 @@ mod tests {
         driver.merge_point(|_meta, _sym| TraceAction::AbortPermanent);
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .can_inline_callable(primary_key.get_uhash()),
@@ -19567,7 +19823,7 @@ mod tests {
         };
         assert!(driver.is_tracing(), "fixture: the bridge trace started");
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .set_bridge_trace_info(crate::pyjitpl::BridgeTraceInfo {
                 green_key: bridge_key.get_uhash(),
@@ -19578,7 +19834,7 @@ mod tests {
         driver.merge_point(|_meta, _sym| TraceAction::AbortPermanent);
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .can_inline_callable(bridge_key.get_uhash()),
@@ -19601,7 +19857,10 @@ mod tests {
     fn an_abort_permanent_on_a_primary_trace_clears_tracing_without_dont_trace_here() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<ScalarWalkState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = ScalarWalkState {
             selected: 3,
             writeback_applied: None,
@@ -19624,7 +19883,7 @@ mod tests {
         assert!(driver.is_tracing(), "fixture: the primary trace started");
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key(primary_key.get_uhash())
@@ -19634,7 +19893,7 @@ mod tests {
         driver.merge_point(|_meta, _sym| TraceAction::AbortPermanent);
         assert!(!driver.is_tracing(), "AbortPermanent ended the session");
         let cell = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .cell_by_key(primary_key.get_uhash())
@@ -19659,7 +19918,10 @@ mod tests {
     fn test_set_param_unknown_ignored() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(5);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         // Unknown params should not panic or cause any side effects.
         driver.set_param("nonexistent_param", 999);
         driver.set_param("", 0);
@@ -19736,7 +19998,10 @@ mod tests {
         use std::sync::Arc;
 
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let compile_events: Arc<Mutex<Vec<(u64, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
         let events = compile_events.clone();
         driver.set_on_compile_loop(move |green_key, ops_before, ops_after, _opcodes| {
@@ -19747,18 +20012,18 @@ mod tests {
 
         // Pass one live value so input_arg_int(0) = i0 is available.
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0]),
             BackEdgeAction::StartedTracing
         ));
 
         // Record a real trace: IntAdd + GuardTrue(input) + JUMP(sum)
         let sum = {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -19772,8 +20037,8 @@ mod tests {
         };
 
         // Close: JUMP args must match body inputargs after preamble peeling.
-        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt().meta, &[sum]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[sum]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         let events = compile_events.lock();
@@ -19788,7 +20053,7 @@ mod tests {
     /// `n_adds` must be at least 1 — an op-less trace compiles to `Cancelled`.
     fn record_trace_of(driver: &mut JitDriver<TypedRestoreState>, n_adds: usize) -> OpRef {
         let ctx = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("should be tracing");
@@ -19811,10 +20076,10 @@ mod tests {
         key: &majit_ir::GreenKey,
         n_adds: usize,
     ) {
-        start_hash_trace(&mut driver.attempt().meta, key, &[0]);
+        start_hash_trace(&mut driver.attempt_mut().meta, key, &[0]);
         let sum = record_trace_of(driver, n_adds);
-        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt().meta, &[sum]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[sum]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
     }
 
     /// Compile twice at one green key and hand back both MetaInterp high-waters.
@@ -19833,14 +20098,17 @@ mod tests {
         second_adds: usize,
     ) -> (u32, u32) {
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = gk(raw);
 
         compile_once_at(&mut driver, &key, first_adds);
         let first_opref = driver.attempt().meta.next_global_opref();
 
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .invalidate_all();
@@ -19864,7 +20132,10 @@ mod tests {
         // lower than the first compile's. Measure the short trace's
         // standalone high-water on this tree rather than pinning a constant.
         let mut probe = JitDriver::<TypedRestoreState>::new(2);
-        probe.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        probe
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let probe_key = gk(91);
         compile_once_at(&mut probe, &probe_key, 1);
         let short_alone = probe.attempt().meta.next_global_opref();
@@ -19892,7 +20163,10 @@ mod tests {
     fn a_bridge_inputarg_base_is_at_least_every_prior_trace_high_water() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let key_a = gk(80);
         compile_once_at(&mut driver, &key_a, 8);
@@ -19911,13 +20185,13 @@ mod tests {
         let descr_arc = compiled_guard_descr(&driver.attempt().meta, key_b.get_uhash(), fail_index);
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .start_retrace(descr_arc, key_b.get_uhash(), &[0])
         );
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing bridge");
@@ -19938,10 +20212,10 @@ mod tests {
         );
 
         let finish_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .close_bridge(key_b.get_uhash(), &finish_boxes),
             crate::pyjitpl::BridgeCompileResult::Compiled,
@@ -19955,8 +20229,11 @@ mod tests {
     #[test]
     fn test_hook_get_stats_matches_real_compile_count() {
         let _test_gil = crate::test_gil();
-        let driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedRestoreState>::new(2);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         // Initially zero.
         let stats = driver.get_stats();
@@ -19966,10 +20243,10 @@ mod tests {
         // Compile two distinct loops.
         for raw in [100i64, 200i64] {
             let key = gk(raw);
-            start_hash_trace(&mut driver.attempt().meta, &key, &[0]);
+            start_hash_trace(&mut driver.attempt_mut().meta, &key, &[0]);
             {
                 let ctx = driver
-                    .attempt()
+                    .attempt_mut()
                     .meta
                     .trace_ctx()
                     .expect("should be tracing");
@@ -19980,9 +20257,11 @@ mod tests {
                 ctx.capture_snapshot_for_last_guard(&[sum], 0, 0);
                 ctx.set_fail_args(g, &[sum]);
             }
-            let jump_boxes =
-                jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-            driver.attempt().meta.compile_loop(&jump_boxes);
+            let jump_boxes = jump_boxes_from_recorder(
+                &mut driver.attempt_mut().meta,
+                &[OpRef::input_arg_int(0)],
+            );
+            driver.attempt_mut().meta.compile_loop(&jump_boxes);
             assert!(driver.has_compiled_loop(key.get_uhash()));
         }
 
@@ -19997,12 +20276,15 @@ mod tests {
         use parking_lot::Mutex;
         use std::sync::Arc;
 
-        let driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedRestoreState>::new(2);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let bridge_events: Arc<Mutex<Vec<(u64, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
         let ev = bridge_events.clone();
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .set_on_compile_bridge(move |gk, descr_id, nops| {
                 ev.lock().push((gk, descr_id, nops));
@@ -20013,16 +20295,16 @@ mod tests {
         // Step 1: Compile a loop with a guard on a non-constant condition.
         // The guard must survive optimization, so use an input arg as condition.
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[1]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[1]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[1]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[1]),
             BackEdgeAction::StartedTracing
         ));
         let sum = {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -20034,8 +20316,8 @@ mod tests {
             ctx.set_fail_args(g, &[sum]);
             sum
         };
-        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt().meta, &[sum]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[sum]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         // First guard on the compiled token (`compiled_token_guard_descr`
@@ -20046,7 +20328,7 @@ mod tests {
         // Step 2: Start bridge tracing via start_retrace (simulates guard failure path).
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .start_retrace(descr_arc, key.get_uhash(), &[0])
         );
@@ -20054,7 +20336,7 @@ mod tests {
         // Step 3: Record a bridge trace and compile it via close_bridge.
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing bridge");
@@ -20063,9 +20345,9 @@ mod tests {
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
         }
         let finish_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
         let result = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .close_bridge(key.get_uhash(), &finish_boxes);
         assert_eq!(
@@ -20114,7 +20396,10 @@ mod tests {
         use crate::embed::Census;
 
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         Census::install(&mut driver);
 
         let census = Census::begin();
@@ -20126,16 +20411,16 @@ mod tests {
 
         let key = gk(51);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[1]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[1]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[1]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[1]),
             BackEdgeAction::StartedTracing
         ));
         let sum = {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -20147,21 +20432,21 @@ mod tests {
             ctx.set_fail_args(g, &[sum]);
             sum
         };
-        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt().meta, &[sum]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[sum]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         let fail_index = 0u32;
         let descr_arc = compiled_guard_descr(&driver.attempt().meta, key.get_uhash(), fail_index);
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .start_retrace(descr_arc, key.get_uhash(), &[0])
         );
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing bridge");
@@ -20170,10 +20455,10 @@ mod tests {
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
         }
         let finish_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .close_bridge(key.get_uhash(), &finish_boxes),
             crate::pyjitpl::BridgeCompileResult::Compiled,
@@ -20195,21 +20480,24 @@ mod tests {
     fn test_start_bridge_tracing_skips_non_traceable_state() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<NonTraceableState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let green_key = gk(404);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&green_key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&green_key, &[0]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&green_key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&green_key, &[0]),
             BackEdgeAction::StartedTracing
         ));
         {
             // Use input arg so optimizer cannot fold. Input is 0 (falsy)
             // at runtime → GuardTrue fails.
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -20219,11 +20507,11 @@ mod tests {
             ctx.set_fail_args(g, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(green_key.get_uhash()));
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed(green_key.get_uhash(), &[0])
             .expect("guard should fail");
@@ -20289,11 +20577,14 @@ mod tests {
             }
         }
         let mut driver = JitDriver::<BridgeState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let host_driver = driver
             .register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
         let source_driver = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .register_jitdriver_sd(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
         assert_ne!(host_driver, source_driver);
@@ -20308,7 +20599,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     green_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -20320,18 +20611,18 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         // warmstate.py maybe_compile_and_run reads the compiling
         // jitdriver_sd.warmstate cell, not leftover portal 0.
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed_with_values_on_driver(
                 source_driver,
@@ -20350,7 +20641,7 @@ mod tests {
         );
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .and_then(|ctx| ctx.driver_descriptor())
@@ -20399,13 +20690,16 @@ mod tests {
             }
         }
         let mut driver = JitDriver::<BridgeState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let greens = vec![("g0", Type::Int), ("g1", Type::Int)];
         let reds = vec![("value", Type::Int)];
         let host_driver =
             driver.register_descriptor(JitDriverStaticData::new(greens.clone(), reds.clone()));
         let source_driver = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .register_jitdriver_sd(JitDriverStaticData::new(greens, reds));
         assert_ne!(host_driver, source_driver);
@@ -20416,21 +20710,21 @@ mod tests {
         assert_ne!(squatter, parked);
         crate::warmstate::GreenRefPin::with(&squatter, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(source_driver)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&parked, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(source_driver)
                 .ensure_cell_for_key(__p, __l)
         });
         let minted = crate::warmstate::GreenRefPin::with(&parked, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(source_driver)
                 .cell_key_for(__p, __l)
@@ -20452,7 +20746,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     green_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -20464,16 +20758,16 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed_with_values_on_driver(
                 source_driver,
@@ -20491,7 +20785,11 @@ mod tests {
             Some(source_driver)
         );
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("bridge tracing");
+            let ctx = driver
+                .attempt_mut()
+                .meta
+                .trace_ctx()
+                .expect("bridge tracing");
             ctx.set_green_key_values(start_a);
         }
         assert!(
@@ -20499,7 +20797,7 @@ mod tests {
             "first visit of the target appends and keeps tracing"
         );
         let mp = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("tracing")
@@ -20554,7 +20852,10 @@ mod tests {
             }
         }
         let mut driver = JitDriver::<BridgeState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let source_driver = driver
             .register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
         let descriptor = driver
@@ -20568,7 +20869,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     green_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -20580,16 +20881,16 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed_with_values_on_driver(
                 source_driver,
@@ -20652,7 +20953,10 @@ mod tests {
             }
         }
         let mut driver = JitDriver::<BridgeState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let schema = || {
             JitDriverStaticData::new(
                 vec![("code", Type::Ref), ("pc", Type::Int)],
@@ -20675,7 +20979,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -20687,24 +20991,24 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let cell_key = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(source_driver)
                 .cell_key_for(__p, __l)
         })
         .expect("force_start_tracing installed the source cell");
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed_with_values_on_driver(
                 source_driver,
@@ -20715,14 +21019,14 @@ mod tests {
             .unwrap();
         let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
         let descr = failure.descr_arc.clone().unwrap();
-        driver.attempt().meta.active_jitdriver_sd = Some(leftover_driver);
+        driver.attempt_mut().meta.active_jitdriver_sd = Some(leftover_driver);
         let mut state = BridgeState;
         assert!(
             driver.start_bridge_tracing(&descr, &mut state, &(), &fail_values, 0, false, &[]),
             "live loop_token_wref starts a bridge"
         );
         let parent_pc = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("bridge tracing")
@@ -20849,7 +21153,10 @@ mod tests {
         FRAMESTACK_LEN_AT_PREPARE.with(|c| c.set(None));
         FRAMESTACK_LEN_AT_SETUP.with(|c| c.set(None));
         let mut driver = JitDriver::<BridgePendingOrderState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
 
         let jc = crate::jitcode::JitCode::new("bridge-pending-order");
@@ -20880,7 +21187,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     green_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -20892,16 +21199,16 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed(green_key.get_uhash(), &[0])
             .expect("guard should fail");
@@ -21020,7 +21327,10 @@ mod tests {
         }
 
         let mut driver = JitDriver::<BridgeVrefOrderState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
 
         let jc = crate::jitcode::JitCode::new("bridge-vref-order");
@@ -21051,7 +21361,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     green_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -21063,16 +21373,16 @@ mod tests {
             BackEdgeAction::StartedTracing
         ));
         {
-            let ctx = driver.attempt().meta.trace_ctx().unwrap();
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
             let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
             ctx.capture_snapshot_for_last_guard(&[], 0, 0);
             ctx.set_fail_args(guard, &[]);
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         let failure = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .run_compiled_detailed(green_key.get_uhash(), &[0])
             .expect("guard should fail");
@@ -21092,7 +21402,10 @@ mod tests {
     fn test_multi_entry_point_registration() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         // Initially no entry points.
         assert!(driver.entry_points().is_empty());
@@ -21130,7 +21443,10 @@ mod tests {
         // cell's procedure token (`warmstate.py` `JitCell.get_procedure_token`),
         // keyed by green_key, not by entry point name.
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver.register_entry_point("func_a", &[Type::Int]);
         driver.register_entry_point("func_b", &[Type::Int]);
 
@@ -21140,17 +21456,17 @@ mod tests {
         // Compile a loop from "func_a"'s perspective using green_key=10.
         let key = gk(10);
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0]),
             BackEdgeAction::Interpret
         ));
         assert!(matches!(
-            driver.attempt().meta.on_back_edge(&key, &[0]),
+            driver.attempt_mut().meta.on_back_edge(&key, &[0]),
             BackEdgeAction::StartedTracing
         ));
 
         let sum = {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -21162,8 +21478,8 @@ mod tests {
             ctx.set_fail_args(g, &[sum]);
             sum
         };
-        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt().meta, &[sum]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        let jump_boxes = jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[sum]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key.get_uhash()));
 
         // "func_b" can see the compiled loop via the same green_key.
@@ -21227,7 +21543,10 @@ mod tests {
         let expected = asm.all_liveness().to_vec();
 
         let mut driver = JitDriver::<TypedRestoreState>::new(0);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver.install_canonical_liveness(&asm);
 
         assert_eq!(driver.attempt().meta.staticdata.liveness_info(), expected);
@@ -21392,7 +21711,7 @@ mod tests {
         let token = alive_tmp_token(driver);
         crate::warmstate::GreenRefPin::with(key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_assembler_token_with_key::<(), _>(__p, __l, |_| Ok(token))
@@ -21412,7 +21731,7 @@ mod tests {
         // cell keeps only a weak handle (`warmstate.py`), so without this
         // the token dies here and the cell reads back as "never compiled".
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .memory_manager
@@ -21427,7 +21746,10 @@ mod tests {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
         driver.register_descriptor(JitDriverStaticData::new(vec![("g0", Type::Int)], vec![]));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = GreenKey::new(vec![4413]);
         let hash = key.get_uhash();
         attach_tmp_callback_cell_for_key(&mut driver, &key);
@@ -21475,7 +21797,10 @@ mod tests {
         // portal greens after that, or the key will not match the one
         // `with_typed_decision_key` rebuilds.
         let mut driver = JitDriver::<CountingDoorState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let target_pc = 7usize;
         let code_ptr = 0x1234usize;
         let key = GreenKey::with_types(
@@ -21488,7 +21813,7 @@ mod tests {
 
         let token_number = {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .lookup_chain(green_key)
@@ -21511,7 +21836,7 @@ mod tests {
         };
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_stats()
@@ -21538,7 +21863,7 @@ mod tests {
         assert!(driver.attempt().meta.is_tracing());
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_stats()
@@ -21548,7 +21873,7 @@ mod tests {
         );
 
         let cell = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .lookup_chain(green_key)
@@ -21577,8 +21902,11 @@ mod tests {
     #[test]
     fn the_typed_entry_predicate_reads_the_keys_own_cell_not_the_bucket_head() {
         let _test_gil = crate::test_gil();
-        let driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        let mut driver = JitDriver::<TypedRestoreState>::new(2);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = GreenKey::new(vec![1500, 1600]);
         let hash = key.get_uhash();
 
@@ -21591,14 +21919,14 @@ mod tests {
         // See `attach_tmp_callback_cell_for_key`: `alive_loops` is the token's only
         // strong owner (`memmgr.py`).
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .memory_manager
             .keep_loop_alive(&token);
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .get_assembler_token_with_key::<(), _>(__p, __l, |_| Ok(token))
@@ -21606,7 +21934,7 @@ mod tests {
         .expect("tmp callback token");
         crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .disable_noninlinable_function_for_key(__p, __l)
@@ -21631,7 +21959,10 @@ mod tests {
     fn a_tmp_callback_only_cell_is_not_dispatched_by_back_edge_or_run_compiled() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = GreenKey::new(vec![5161]);
         let hash = key.get_uhash();
         attach_tmp_callback_cell_for_key(&mut driver, &key);
@@ -21654,7 +21985,7 @@ mod tests {
         let (mut driver, hash, key, mut state) = compiled_structured_back_edge_fixture();
         {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key_mut(hash)
@@ -21709,7 +22040,7 @@ mod tests {
             .expect("fixture installed a compiled procedure token");
         {
             let cell = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_by_key_mut(hash)
@@ -21814,7 +22145,10 @@ mod tests {
     fn back_edge_or_run_compiled_ticks_a_sibling_while_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = GreenKey::new(vec![0x51C2]);
         let sibling = key.get_uhash();
         attach_tmp_callback_cell_for_key(&mut driver, &key);
@@ -21838,14 +22172,14 @@ mod tests {
         assert!(!driver.cell_is_tracing(sibling));
 
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
             .compute_threshold(2);
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21859,7 +22193,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21879,7 +22213,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21888,7 +22222,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21904,7 +22238,10 @@ mod tests {
     fn commit_start_tracing_preserves_overflow_when_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let mut state = TypedRestoreState::default();
         let other_key = gk(0x9E39);
         let other = other_key.get_uhash();
@@ -21925,7 +22262,7 @@ mod tests {
         let sibling_key = GreenKey::new(vec![0x51C4]);
         let sibling = sibling_key.get_uhash();
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
@@ -21942,7 +22279,7 @@ mod tests {
         assert!(driver.cell_is_tracing(other));
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21951,7 +22288,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -21966,7 +22303,10 @@ mod tests {
     fn back_edge_keyed_ticks_a_sibling_while_another_cell_traces() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<TypedRestoreState>::new(2);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         let key = GreenKey::new(vec![0x51C3]);
         let sibling = key.get_uhash();
         attach_tmp_callback_cell_for_key(&mut driver, &key);
@@ -21989,14 +22329,14 @@ mod tests {
         assert!(!driver.cell_is_tracing(sibling));
 
         let increment = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .counter
             .compute_threshold(2);
         assert!(
             !driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -22009,7 +22349,7 @@ mod tests {
         );
         assert!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .counter
@@ -22029,27 +22369,30 @@ mod tests {
     fn back_edge_internal_restores_outer_trace_vable_ptr_after_sync_before() {
         let _test_gil = crate::test_gil();
         let mut driver = JitDriver::<PortalVableState>::new(1);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let compiled_key = gk(0xBACE);
         let token = std::sync::Arc::new(majit_backend::JitCellToken::new(91));
         token.set_compiled(Box::new(()));
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .memory_manager
             .keep_loop_alive(&token);
         let _ = crate::warmstate::GreenRefPin::with(&compiled_key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&compiled_key, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
@@ -22060,7 +22403,7 @@ mod tests {
             {
                 let _zbh_pin =
                     crate::warmstate::GreenRefPin::pin_slices(&outer_key.values, &outer_key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     outer_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -22074,7 +22417,7 @@ mod tests {
         let p_outer = 0xAAAAu64 as *const u8;
         let p_callee = 0xBBBBu64 as *mut u8;
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("outer trace")
@@ -22142,7 +22485,10 @@ mod tests {
         driver
             .meta_interp_mut()
             .install_jitcodes(vec![Arc::new(resume_jitcode)]);
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
 
         let compiled_key = gk(0xBACE);
         let p_callee = 0xBBBBu64 as *mut u8;
@@ -22150,7 +22496,7 @@ mod tests {
         assert!(matches!(
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
-                driver.attempt().meta.on_back_edge_typed(
+                driver.attempt_mut().meta.on_back_edge_typed(
                     compiled_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -22163,7 +22509,7 @@ mod tests {
         ));
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("trace starts at threshold 1");
@@ -22173,10 +22519,10 @@ mod tests {
             ctx.set_fail_args(guard, &[i0]);
         }
         let jump_boxes = jump_boxes_from_recorder(
-            &mut driver.attempt().meta,
+            &mut driver.attempt_mut().meta,
             &[OpRef::input_arg_ref(0), OpRef::input_arg_int(0)],
         );
-        driver.attempt().meta.compile_loop(&jump_boxes);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(compiled_key.get_uhash()));
         let token = driver
             .runnable_procedure_token(compiled_key.get_uhash())
@@ -22187,7 +22533,7 @@ mod tests {
             {
                 let _zbh_pin =
                     crate::warmstate::GreenRefPin::pin_slices(&outer_key.values, &outer_key.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     outer_key.get_uhash(),
                     _zbh_pin.save(),
                     0,
@@ -22200,7 +22546,7 @@ mod tests {
         ));
         let p_outer = 0xAAAAu64 as *const u8;
         driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("outer trace")
@@ -22291,7 +22637,10 @@ mod cross_loop_cut_close_tests {
             vec![("g0", Type::Int), ("g1", Type::Int)],
             vec![("r0", Type::Int)],
         ));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver
     }
 
@@ -22303,7 +22652,10 @@ mod cross_loop_cut_close_tests {
             vec![("g0", Type::Float)],
             vec![("r0", Type::Int)],
         ));
-        driver.attempt().meta.finish_setup_descrs_for_jitdrivers();
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
         driver
     }
 
@@ -22342,7 +22694,7 @@ mod cross_loop_cut_close_tests {
         let typed = gk_with_uhash(key, 1);
         let _ = crate::warmstate::GreenRefPin::with(&typed, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
@@ -22351,7 +22703,7 @@ mod cross_loop_cut_close_tests {
             {
                 let _zbh_pin =
                     crate::warmstate::GreenRefPin::pin_slices(&typed.values, &typed.types);
-                driver.attempt().meta.force_start_tracing(
+                driver.attempt_mut().meta.force_start_tracing(
                     key,
                     _zbh_pin.save(),
                     0,
@@ -22364,7 +22716,7 @@ mod cross_loop_cut_close_tests {
         ));
         {
             let ctx = driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .trace_ctx()
                 .expect("should be tracing");
@@ -22380,8 +22732,8 @@ mod cross_loop_cut_close_tests {
             }
         }
         let jump_boxes =
-            jump_boxes_from_recorder(&mut driver.attempt().meta, &[OpRef::input_arg_int(0)]);
-        driver.attempt().meta.compile_loop(&jump_boxes);
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
         assert!(driver.has_compiled_loop(key), "inner loop must compile");
     }
 
@@ -22407,7 +22759,7 @@ mod cross_loop_cut_close_tests {
             "force_start_tracing is the interp origin",
         );
         let ctx = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("tracing ⇒ trace ctx");
@@ -22618,21 +22970,21 @@ mod cross_loop_cut_close_tests {
         assert_ne!(squatter, parked);
         crate::warmstate::GreenRefPin::with(&squatter, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         crate::warmstate::GreenRefPin::with(&parked, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         let minted = crate::warmstate::GreenRefPin::with(&parked, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_key_for(__p, __l)
@@ -22645,7 +22997,7 @@ mod cross_loop_cut_close_tests {
 
         start_outer_trace(&mut driver, 8110);
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("tracing");
+            let ctx = driver.attempt_mut().meta.trace_ctx().expect("tracing");
             ctx.set_green_key_values(start_a);
         }
         assert!(
@@ -22653,7 +23005,7 @@ mod cross_loop_cut_close_tests {
             "first visit of the target appends and keeps tracing"
         );
         let mp = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("tracing")
@@ -22692,14 +23044,14 @@ mod cross_loop_cut_close_tests {
         assert!(!pos.same_constant(&neg));
         crate::warmstate::GreenRefPin::with(&pos, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .ensure_cell_for_key(__p, __l)
         });
         let cell_key = crate::warmstate::GreenRefPin::with(&pos, |__p, __l| {
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .cell_key_for(__p, __l)
@@ -22707,7 +23059,7 @@ mod cross_loop_cut_close_tests {
         .expect("installed +0.0 cell");
         assert_eq!(
             driver
-                .attempt()
+                .attempt_mut()
                 .meta
                 .warm_state_for_driver(0)
                 .resolve_cell_key(neg.get_uhash(), || neg.clone()),
@@ -22715,7 +23067,7 @@ mod cross_loop_cut_close_tests {
             "live -0.0 resolves to the +0.0 cell"
         );
         let installed = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .warm_state_for_driver(0)
             .installed_greenkey(cell_key, &[GreenType::Float])
@@ -22725,7 +23077,7 @@ mod cross_loop_cut_close_tests {
 
         start_outer_trace(&mut driver, 8120);
         {
-            let ctx = driver.attempt().meta.trace_ctx().expect("tracing");
+            let ctx = driver.attempt_mut().meta.trace_ctx().expect("tracing");
             ctx.set_close_typed_key(neg.clone());
         }
         assert!(
@@ -22733,7 +23085,7 @@ mod cross_loop_cut_close_tests {
             "first visit of the target appends and keeps tracing"
         );
         let mp = driver
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .expect("tracing")
