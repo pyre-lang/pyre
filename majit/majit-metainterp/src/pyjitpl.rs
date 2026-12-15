@@ -13875,14 +13875,13 @@ impl<M: Clone> MetaInterp<M> {
         // complete before it.
         let (hook, step) = {
             let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
-            let hook = warm_state.confirm_enter_jit_hook();
+            let Some(hook) = warm_state.confirm_enter_jit_hook() else {
+                return warm_state.back_edge_step(resolved, None, reds);
+            };
             (
                 hook,
                 warm_state.back_edge_step_unconfirmed(resolved.clone(), reds),
             )
-        };
-        let Some(hook) = hook else {
-            return step;
         };
         if !matches!(step.0, crate::warmstate::HotResult::RunCompiled) {
             return step;
@@ -13960,12 +13959,11 @@ impl<M: Clone> MetaInterp<M> {
         // ends; see `maybe_compile_and_run_step_on_driver`.
         let (hook, step) = {
             let mut warm_state = Self::jd_warmstate(&self.staticdata, jd_no);
-            let hook = warm_state.confirm_enter_jit_hook();
+            let Some(hook) = warm_state.confirm_enter_jit_hook() else {
+                return warm_state.function_entry_step(resolved, None, reds);
+            };
             let step = warm_state.function_entry_step_unconfirmed(resolved.clone(), reds);
             (hook, step)
-        };
-        let Some(hook) = hook else {
-            return step;
         };
         if !matches!(step, crate::warmstate::FunctionEntryStep::RunCompiled(_)) {
             return step;
