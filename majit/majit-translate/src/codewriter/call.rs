@@ -14275,6 +14275,19 @@ impl CallControl {
         Some((path, graph))
     }
 
+    /// Register kind of each parameter of `target`'s graph (`None` for a
+    /// Void parameter), the `FUNC.ARGS` that `rpbc.py` call rtyping
+    /// converts every argument into (`hop.inputargs`).
+    pub(crate) fn callee_arg_kinds(&self, target: &CallTarget) -> Option<Vec<Option<Type>>> {
+        let (_, graph) = self.target_to_path_and_graph(target)?;
+        Some(
+            graph_arg_types(&graph)
+                .iter()
+                .map(|ty| calldescr_type_of_value_type(ty, &self.raw_alloc_flavor_structs))
+                .collect(),
+        )
+    }
+
     /// Graph path `analyze_direct_call` walks for a call: the registered
     /// graph when one exists, otherwise `target_to_path` so a
     /// `__majit_call_target_<fn>` entry still unwraps onto `<fn>`.
