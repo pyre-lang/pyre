@@ -1442,6 +1442,14 @@ pub struct JitDriverStaticData {
     /// the flag directly on the static data so MetaInterp can decide
     /// without touching the runtime `JitDriver` object.
     pub is_recursive: bool,
+    /// Set by a driver whose red arguments live on the thread stack and
+    /// change address per evaluation (Grain's `Vm`, frame, `Scope`); a
+    /// Ref red at such an address must not fold to `ConstPtr`, because
+    /// resume would number it TAGCONST and the next evaluation has no
+    /// live box to rebind. Upstream drivers have heap reds with stable
+    /// GC identity; leaving this `false` keeps `optimizer.py
+    /// make_constant` / `resume.py _number_boxes` unchanged.
+    pub stack_resident_reds: bool,
     /// warmspot.py:921 `jd.mainjitcode = pyjitpl_class(jd, mainjitcode)`.
     ///
     /// The portal jitcode for this driver — the entry point of the
@@ -1678,6 +1686,7 @@ impl JitDriverStaticData {
             flat_entry: None,
             result_type: Type::Ref,
             is_recursive: false,
+            stack_resident_reds: false,
             mainjitcode: None,
             mainjitcode_loader: None,
             mainjitcode_loaded: std::sync::OnceLock::new(),
@@ -2185,6 +2194,9 @@ pub struct JitDriver<S: JitState> {
     /// PyPy JitDriver(is_recursive=True): enables max_unroll_recursion
     /// for recursive portal calls (pyjitpl.py _opimpl_recursive_call).
     is_recursive: bool,
+    /// Opt-in for reds that live on the thread stack. Copied onto the
+    /// registered [`JitDriverStaticData`] at `register_descriptor`.
+    stack_resident_reds: bool,
     /// Driver-shared `Assembler`: holds the
     /// `all_liveness` payload (`assembler.py:30`) populated incrementally
     /// by `__JitMeta::install_canonical_liveness` (canonical entry) and
@@ -2974,6 +2986,7 @@ impl<S: JitState> JitDriver<S> {
             merge_point_identity_reds: (0, 0, 0),
             entry_points: Vec::new(),
             is_recursive: false,
+            stack_resident_reds: false,
             // resume.py `allocate_with_vtable` must return an object.
             // `NullAllocator` leaves a virtual ref as 0, so a vable slot
             // that held one is not a live box after the guard.
@@ -3590,9 +3603,10 @@ impl<S: JitState> JitDriver<S> {
 
     fn register_descriptor_with_index(
         &mut self,
-        jd: JitDriverStaticData,
+        mut jd: JitDriverStaticData,
         preinstalled_index: Option<usize>,
     ) -> usize {
+        jd.stack_resident_reds |= self.stack_resident_reds;
         let idx = {
             let crate::pyjitpl::MetaInterp {
                 staticdata,
@@ -3731,6 +3745,32 @@ impl<S: JitState> JitDriver<S> {
     /// Enables max_unroll_recursion for recursive portal calls.
     pub fn set_is_recursive(&mut self, value: bool) {
         self.is_recursive = value;
+    }
+
+    /// Opt in to stack-resident reds. A driver whose red arguments live
+    /// on the thread stack and change address per evaluation (Grain's
+    /// `Vm`, frame, `Scope`) must set this so a Ref red is not folded to
+    /// `ConstPtr`. Heap-red drivers leave it false, matching
+    /// `optimizer.py make_constant` / `resume.py _number_boxes`.
+    pub fn set_stack_resident_reds(&mut self, value: bool) {
+        self.stack_resident_reds = value;
+        if let Some(d) = self.descriptor.as_mut() {
+            d.stack_resident_reds = value;
+        }
+        self.descriptor_cache = None;
+        if let Some(idx) = self.index() {
+            self.meta_shared
+                .jitdriver_sd_mut(idx, |d| d.stack_resident_reds = value);
+        }
+    }
+
+    /// Whether this driver opted in to stack-resident reds.
+    pub fn stack_resident_reds(&self) -> bool {
+        self.stack_resident_reds
+            || self
+                .descriptor
+                .as_ref()
+                .is_some_and(|d| d.stack_resident_reds)
     }
 
     /// Mark that the live bridge walk started at the failing guard

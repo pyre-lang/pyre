@@ -369,6 +369,10 @@ pub struct Optimizer {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Copied from [`crate::jitdriver::JitDriverStaticData::stack_resident_reds`]
+    /// for this compile. False keeps `optimizer.py make_constant` /
+    /// `resume.py _number_boxes` unchanged.
+    pub stack_resident_reds: bool,
     /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
     /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
     /// hold clones).
@@ -1391,6 +1395,7 @@ impl Optimizer {
         Optimizer {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            stack_resident_reds: false,
             arena: CompileArena::new(),
             passes: Vec::new(),
             pureop_historylength: crate::jit::PARAMETERS.pureop_historylength as usize,
@@ -3049,6 +3054,7 @@ impl Optimizer {
         ctx.cpu = self.cpu.clone();
         ctx.supports_efficient_uint_mul_high = self.supports_efficient_uint_mul_high;
         ctx.jitdriver_sd = self.jitdriver_sd;
+        ctx.stack_resident_reds = self.stack_resident_reds;
         // RPython resume.py parity: Phase 2 optimizer needs imported_label_args
         // to resolve NONE positions in fail_args inherited from Phase 1.
         ctx.imported_virtuals = self.imported_virtuals.clone();

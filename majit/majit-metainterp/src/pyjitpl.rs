@@ -6392,6 +6392,10 @@ impl<M: Clone> MetaInterp<M> {
         let jd = self.active_jitdriver_sd.unwrap_or(0);
         opt.supports_efficient_uint_mul_high = self.backend.supports_efficient_uint_mul_high();
         opt.jitdriver_sd = jd;
+        opt.stack_resident_reds = self
+            .staticdata
+            .with_jitdriver_sd(jd, |d| d.stack_resident_reds)
+            .unwrap_or(false);
         opt.cpu = self.cpu.clone();
         let historylength = self
             .warm_state_ref_for_driver(jd)
@@ -9849,6 +9853,10 @@ impl<M: Clone> MetaInterp<M> {
         unroll_opt.supports_efficient_uint_mul_high =
             self.backend.supports_efficient_uint_mul_high();
         unroll_opt.jitdriver_sd = compiling_jd;
+        unroll_opt.stack_resident_reds = self
+            .staticdata
+            .with_jitdriver_sd(compiling_jd, |d| d.stack_resident_reds)
+            .unwrap_or(false);
         unroll_opt.compile_snapshot_root_slots =
             Some((&mut self.compile_snapshot_refs as *mut Vec<usize>) as usize);
         unroll_opt.compile_live_op_roots_slot = Some(
@@ -11780,6 +11788,10 @@ impl<M: Clone> MetaInterp<M> {
         unroll_opt.supports_efficient_uint_mul_high =
             self.backend.supports_efficient_uint_mul_high();
         unroll_opt.jitdriver_sd = compiling_jd;
+        unroll_opt.stack_resident_reds = self
+            .staticdata
+            .with_jitdriver_sd(compiling_jd, |d| d.stack_resident_reds)
+            .unwrap_or(false);
         unroll_opt.compile_snapshot_root_slots =
             Some((&mut self.compile_snapshot_refs as *mut Vec<usize>) as usize);
         unroll_opt.compile_live_op_roots_slot = Some(
@@ -26153,6 +26165,7 @@ mod metainterp_static_data_tests {
             flat_entry: None,
             result_type: majit_ir::Type::Ref,
             is_recursive: false,
+            stack_resident_reds: false,
             mainjitcode: None,
             mainjitcode_loader: None,
             mainjitcode_loaded: std::sync::OnceLock::new(),

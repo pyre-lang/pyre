@@ -4639,7 +4639,16 @@ fn report_post_residual_shadow<Sym: WalkSym>(
 /// from the residual's own arguments hides it from the compiled call too.
 fn proxy_viewed_frame(obj: pyre_object::PyObjectRef) -> Option<pyre_object::PyObjectRef> {
     use pyre_interpreter::pyframe::frame_locals_proxy::viewed_frame;
-    if obj.is_null() || unsafe { (*obj).ob_type.is_null() } {
+    if obj.is_null() {
+        return None;
+    }
+    // `llmodel.py check_is_object` / `gctypelayout.py T_IS_RPYTHON_INSTANCE`:
+    // offset 0 is a class pointer only for an OBJECT-layout instance.
+    // An rstr `STR` word is still a GC object (`Utf8Str.hash` at 0).
+    if !majit_gc::check_is_object(majit_ir::GcRef(obj as usize)) {
+        return None;
+    }
+    if unsafe { (*obj).ob_type.is_null() } {
         return None;
     }
     if let Some(frame) = viewed_frame(obj) {
@@ -4648,6 +4657,9 @@ fn proxy_viewed_frame(obj: pyre_object::PyObjectRef) -> Option<pyre_object::PyOb
     let receiver = unsafe { pyre_object::is_method(obj) }
         .then(|| unsafe { pyre_object::w_method_get_self(obj) })
         .filter(|recv| !recv.is_null())?;
+    if !majit_gc::check_is_object(majit_ir::GcRef(receiver as usize)) {
+        return None;
+    }
     viewed_frame(receiver)
 }
 
@@ -4667,6 +4679,11 @@ fn proxy_viewed_frame(obj: pyre_object::PyObjectRef) -> Option<pyre_object::PyOb
 ///
 /// [`try_execute_residual_call_via_executor_inner`] declines both on the same test,
 /// but it runs after this write-back, so the scan cannot wait for its answer.
+/// A one-word `'r'` operand that is a GC object still need not be an
+/// OBJECT-layout instance; [`proxy_viewed_frame`] consults
+/// [`majit_gc::check_is_object`] (`llmodel.py check_is_object`) before a
+/// type load. `BIGINT_FNADDRS` stays here because a `*mut BigInt` is not a
+/// GC object and has no header to consult.
 fn residual_operands_are_not_all_objects<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     allboxes: &[OpRef],
