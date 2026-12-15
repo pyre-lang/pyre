@@ -19188,6 +19188,671 @@ fn closure_args_call_once_installs_gc_mut_ref_cell_and_writeback() {
     );
 }
 
+#[test]
+fn closure_args_call_once_preserves_captured_cell_after_source_rebind() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let cell_only_tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let mixed_tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone(), mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let call_once_func = || {
+        serde_json::json!({
+            "Regular": {
+                "kind": {"Trait": [
+                    {
+                        "kind": "Unknown",
+                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                    },
+                    0
+                ]},
+                "generics": generics.clone()
+            }
+        })
+    };
+
+    // Case 1: cell-only tuple `args = (move p,); p = move q; call_once(env, args)`.
+    let cell_only_fn = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "cell_only_rebind"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mut_ref.clone(), mut_ref.clone(), env_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 3,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("p"), &mut_ref),
+                        local(2, Some("q"), &mut_ref),
+                        local(3, Some("env"), &env_ty),
+                        local(4, Some("args"), &cell_only_tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 4}), &cell_only_tuple_ty),
+                                    {"Aggregate": ["Tuple", [{"Move": place(serde_json::json!({"Local": 1}), &mut_ref)}]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 1}), &mut_ref),
+                                    {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &mut_ref)}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": call_once_func(),
+                                        "args": [
+                                            {"Read": place(serde_json::json!({"Local": 3}), &env_ty)},
+                                            {"Read": place(serde_json::json!({"Local": 4}), &cell_only_tuple_ty)}
+                                        ]
+                                    },
+                                    "dest": place(serde_json::json!({"Local": 0}), &unit),
+                                    "target": 1,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+
+    // Case 2: mixed cell + WholeLocal tuple:
+    // `r_ref = &mut r; args = (move p, move r_ref); p = move q; call_once(env, args); return r`.
+    let mixed_fn = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "mixed_cell_and_local_rebind"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mut_ref.clone(), mut_ref.clone(), pyerror_ty.clone(), env_ty.clone()],
+            "output": pyerror_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 4,
+                    "locals": [
+                        local(0, None, &pyerror_ty),
+                        local(1, Some("p"), &mut_ref),
+                        local(2, Some("q"), &mut_ref),
+                        local(3, Some("r"), &pyerror_ty),
+                        local(4, Some("env"), &env_ty),
+                        local(5, Some("r_ref"), &mut_ref),
+                        local(6, Some("args"), &mixed_tuple_ty),
+                        local(7, Some("after"), &unit)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 5}), &mut_ref),
+                                    {"Ref": {
+                                        "place": place(serde_json::json!({"Local": 3}), &pyerror_ty),
+                                        "kind": "Mut",
+                                        "ptr_metadata": null
+                                    }}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 6}), &mixed_tuple_ty),
+                                    {"Aggregate": ["Tuple", [
+                                        {"Move": place(serde_json::json!({"Local": 1}), &mut_ref)},
+                                        {"Move": place(serde_json::json!({"Local": 5}), &mut_ref)}
+                                    ]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(serde_json::json!({"Local": 1}), &mut_ref),
+                                    {"Use": [{"Move": place(serde_json::json!({"Local": 2}), &mut_ref)}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": call_once_func(),
+                                        "args": [
+                                            {"Read": place(serde_json::json!({"Local": 4}), &env_ty)},
+                                            {"Read": place(serde_json::json!({"Local": 6}), &mixed_tuple_ty)}
+                                        ]
+                                    },
+                                    "dest": place(serde_json::json!({"Local": 7}), &unit),
+                                    "target": 1,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [{
+                            "span": span,
+                            "kind": {"Assign": [
+                                place(serde_json::json!({"Local": 0}), &pyerror_ty),
+                                {"Use": [{"Read": place(serde_json::json!({"Local": 3}), &pyerror_ty)}, "No"]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), pyerror, payload, env],
+            "fun_decls": [cell_only_fn, mixed_fn],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty.clone(), cell_only_tuple_ty]}
+                    }
+                },
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, mixed_tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("rebind fixture Llbc parses");
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let mut_ref_ty: TyRef = serde_json::from_value(mut_ref).unwrap();
+    let pyerror_ref_ty: TyRef = serde_json::from_value(pyerror_ty).unwrap();
+    let cell_root = super::tyref_gc_mut_ref_cell_root(
+        &mut_ref_ty,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        None,
+    )
+    .expect("PyError MutRef cell root");
+    let pyerror_root = super::tyref_to_ast_string(&pyerror_ref_ty, &llbc);
+
+    // Case 1 assertions: cell-only tuple keeps `Tuple<MutRef<PyError>>` directly,
+    // without allocating any new MutRef cell or reading `q`.
+    let g1 = crate::test_support::lower_function(&llbc, "cell_only_rebind")
+        .expect("lower cell_only_rebind");
+    let ops1 = graph_ops(&g1);
+    assert!(
+        !ops1.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if is_mut_ref_pyerror_ctor(name)
+        )),
+        "cell-only tuple must reuse its already-captured MutRef cell; ops={ops1:?}"
+    );
+    let p_input = g1.block(g1.startblock).inputargs[0].id();
+    let cell_only_owner = format!("Tuple<{cell_root}>");
+    let tuple_write_p = ops1.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(cell_only_owner.as_str())
+                    && value.as_variable().map(Variable::id) == Some(p_input)
+        )
+    });
+    assert!(
+        tuple_write_p,
+        "cell-only Args tuple must keep p's incoming cell even after p = q; ops={ops1:?}"
+    );
+
+    // Case 2 assertions: mixed tuple reads `p`'s captured cell from `tuple_value`
+    // via FieldRead on `Tuple<MutRef<PyError>,PyError>`, writes it into
+    // `Tuple<MutRef<PyError>,MutRef<PyError>>`, and allocates one new
+    // MutRef cell with writeback for `r`.
+    let g2 = crate::test_support::lower_function(&llbc, "mixed_cell_and_local_rebind")
+        .expect("lower mixed_cell_and_local_rebind");
+    let ops2 = graph_ops(&g2);
+    let src_owner = format!("Tuple<{cell_root},{pyerror_root}>");
+    let dst_owner = format!("Tuple<{cell_root},{cell_root}>");
+    let captured_p = ops2.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { field, ty, .. }
+            if field.name == "__pos_0"
+                && field.owner_root.as_deref() == Some(src_owner.as_str())
+                && *ty == ValueType::Ref(Some(cell_root.clone())) =>
+        {
+            op.result.as_ref().map(Variable::id)
+        }
+        _ => None,
+    });
+    let captured_p = captured_p.expect(&format!(
+        "reconstructed mixed Args tuple must read p's captured cell via FieldRead on {src_owner}; ops={ops2:?}"
+    ));
+    let dst_write_p = ops2.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, value, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(dst_owner.as_str())
+                    && value.as_variable().map(Variable::id) == Some(captured_p)
+        )
+    });
+    assert!(
+        dst_write_p,
+        "reconstructed mixed Args tuple __pos_0 must receive the captured cell from FieldRead (not q); ops={ops2:?}"
+    );
+    let mut_ref_ctors = ops2
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if is_mut_ref_pyerror_ctor(name)
+            )
+        })
+        .count();
+    assert_eq!(
+        mut_ref_ctors, 1,
+        "only WholeLocal `r` gets a fresh MutRef cell; ops={ops2:?}"
+    );
+}
+
+#[test]
+fn fn_family_args_tuple_operands_invalidates_projected_write_and_call_dest() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let err_place = place(serde_json::json!({"Local": 1}), &pyerror_ty);
+    let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
+    let r1_place = place(serde_json::json!({"Local": 3}), &mut_ref);
+    let r2_place = place(serde_json::json!({"Local": 4}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 5}), &tuple_ty);
+    let args_field0 = place(
+        serde_json::json!({"Projection": [args_place.clone(), {"Field": [null, 0]}]}),
+        &mut_ref,
+    );
+    let call_once_term = |dest: serde_json::Value, target: u64| {
+        serde_json::json!({
+            "span": span,
+            "kind": {
+                "Call": {
+                    "call": {
+                        "func": {
+                            "Regular": {
+                                "kind": {"Trait": [
+                                    {
+                                        "kind": "Unknown",
+                                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                    },
+                                    0
+                                ]},
+                                "generics": generics.clone()
+                            }
+                        },
+                        "args": [
+                            {"Read": env_place},
+                            {"Read": args_place}
+                        ]
+                    },
+                    "dest": dest,
+                    "target": target,
+                    "on_unwind": target
+                }
+            }
+        })
+    };
+    let helper_decl = serde_json::json!({
+        "def_id": 2,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "make_ref"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": mut_ref.clone()
+        },
+        "body": null
+    });
+    let proj_write_fn = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "proj_write_invalidates"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pyerror_ty.clone(), env_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("err"), &pyerror_ty),
+                        local(2, Some("env"), &env_ty),
+                        local(3, Some("r1"), &mut_ref),
+                        local(4, Some("r2"), &mut_ref),
+                        local(5, Some("args"), &tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r1_place.clone(),
+                                    {"Ref": {"place": err_place.clone(), "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r2_place.clone(),
+                                    {"Ref": {"place": err_place.clone(), "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place.clone(),
+                                    {"Aggregate": ["Tuple", [{"Read": r1_place}]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_field0.clone(),
+                                    {"Use": [{"Read": r2_place}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": call_once_term(place(serde_json::json!({"Local": 0}), &unit), 1)
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let call_dest_fn = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "call_dest_invalidates"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [pyerror_ty.clone(), env_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("err"), &pyerror_ty),
+                        local(2, Some("env"), &env_ty),
+                        local(3, Some("r1"), &mut_ref),
+                        local(4, Some("r2"), &mut_ref),
+                        local(5, Some("args"), &tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r1_place,
+                                    {"Ref": {"place": err_place, "kind": "Mut", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    args_place.clone(),
+                                    {"Aggregate": ["Tuple", [{"Read": r2_place}]]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Fun": 2},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": []
+                                    },
+                                    "dest": args_field0,
+                                    "target": 1,
+                                    "on_unwind": 2
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": call_once_term(place(serde_json::json!({"Local": 0}), &unit), 2)
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), pyerror, payload, env],
+            "fun_decls": [proj_write_fn, call_dest_fn, helper_decl],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc =
+        Llbc::from_slice(file.to_string().as_bytes()).expect("invalidation fixture Llbc parses");
+    for fn_id in [0u64, 1u64] {
+        let body = llbc.fn_by_id(fn_id).unwrap().unstructured().unwrap();
+        let discovered = super::fn_family_args_tuple_operands(&body, &llbc);
+        assert!(
+            discovered.get(5).and_then(Option::as_ref).is_none(),
+            "fn_id={fn_id}: projected overwrite of args tuple local 5 must invalidate operands; got {discovered:?}"
+        );
+    }
+
+    let err = crate::test_support::lower_function(&llbc, "proj_write_invalidates").expect_err(
+        "lowering call_once with invalidated Args tuple requiring MutRef must fail closed",
+    );
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("construction operands are unavailable"),
+                "expected construction operands unavailable error, got {msg}"
+            );
+        }
+        other => panic!("expected LowerError::Unsupported, got {other:?}"),
+    }
+}
+
 fn data_tuple_error_carrier_fixture() -> (Llbc, super::Unstructured) {
     use majit_charon_reader::ullbc::Unstructured;
 

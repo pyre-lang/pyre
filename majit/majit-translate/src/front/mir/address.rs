@@ -2244,16 +2244,6 @@ impl<'a> Lowering<'a> {
         if !regular_call_is_fn_family(reg, self.llbc) || arg_operands.len() != 2 {
             return Ok(Vec::new());
         }
-        let Some(tuple_local) = operand_local(arg_operands.get(1)) else {
-            return Ok(Vec::new());
-        };
-        let Some(tuple_operands) = fn_family_args_tuple_operands(self.body, self.llbc)
-            .get(tuple_local)
-            .cloned()
-            .flatten()
-        else {
-            return Ok(Vec::new());
-        };
         let OpKind::Call { args, .. } = op_kind else {
             return Ok(Vec::new());
         };
@@ -2269,10 +2259,29 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: Fn-family Args operand has no tuple type"
             ))
         })?;
+        let tuple_local = operand_local(arg_operands.get(1));
+        let src_cell_mask = tuple_local
+            .and_then(|local| self.gc_mut_ref_tuple_fields.get(local).copied())
+            .unwrap_or(0);
+        let src_suffix = if src_cell_mask != 0 {
+            tyref_tuple_suffix_with_cell_mask(tuple_ty, self.llbc, src_cell_mask)
+        } else {
+            tyref_tuple_suffix(tuple_ty, self.llbc)
+        };
         let suffix = tyref_closure_args_tuple_suffix(tuple_ty, self.llbc);
-        if suffix == tyref_tuple_suffix(tuple_ty, self.llbc) {
+        if suffix == src_suffix {
             return Ok(Vec::new());
         }
+        let Some(tuple_operands) = tuple_local.and_then(|local| {
+            fn_family_args_tuple_operands(self.body, self.llbc)
+                .get(local)
+                .cloned()
+                .flatten()
+        }) else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: Fn-family Args tuple requires Tuple{suffix} but its construction operands are unavailable (source Tuple{src_suffix})"
+            )));
+        };
         let owner = format!("Tuple{suffix}");
         let args_tuple = self.graph.alloc_value_var();
         let bb_id = self.emit_bb(mir_bb);
@@ -2321,7 +2330,7 @@ impl<'a> Lowering<'a> {
                         base: tuple_value.clone(),
                         field: FieldDescriptor::new(
                             format!("__pos_{index}"),
-                            Some(format!("Tuple{}", tyref_tuple_suffix(tuple_ty, self.llbc))),
+                            Some(format!("Tuple{src_suffix}")),
                         ),
                         ty: ty.clone(),
                         pure: false,
@@ -2338,41 +2347,57 @@ impl<'a> Lowering<'a> {
                 });
                 continue;
             };
-            let arg_local = operand_local(Some(operand));
-            let cell = match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
-                GcMutRefArg::WholeLocal(local) => {
-                    let current = self
-                        .local_var
-                        .get(local)
-                        .and_then(Clone::clone)
-                        .ok_or_else(gc_mut_ref_not_whole_local)?;
-                    let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
-                    copies.push(GcMutRefCopy::Local {
-                        cell: cell.clone(),
-                        root: root.clone(),
-                        local,
-                    });
-                    cell
-                }
-                GcMutRefArg::CellParam(local) => self
-                    .local_var
-                    .get(local)
-                    .and_then(Clone::clone)
-                    .ok_or_else(|| {
-                        LowerError::Unsupported(format!(
-                            "bb{mir_bb}: GC reference cell {local} before its definition"
-                        ))
-                    })?
-                    .one()?,
-                GcMutRefArg::Place(place) => {
-                    let current = self.resolve_place(mir_bb, clone_place(&place))?;
-                    let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
-                    copies.push(GcMutRefCopy::Place {
-                        cell: cell.clone(),
-                        root: root.clone(),
-                        place,
-                    });
-                    cell
+            let cell = if index < 64 && (src_cell_mask & (1u64 << index)) != 0 {
+                // Already stored as a MutRef cell in `tuple_value` — read the
+                // captured cell from the tuple instead of rereading the
+                // source MIR local (`rtuple.py` `TupleRepr.getitem_internal`).
+                let captured = self.graph.alloc_value_var();
+                let bb_id = self.emit_bb(mir_bb);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(captured.clone()),
+                    kind: OpKind::FieldRead {
+                        base: tuple_value.clone(),
+                        field: FieldDescriptor::new(
+                            format!("__pos_{index}"),
+                            Some(format!("Tuple{src_suffix}")),
+                        ),
+                        ty: ValueType::Ref(Some(root.clone())),
+                        pure: false,
+                    },
+                });
+                captured
+            } else {
+                let arg_local = operand_local(Some(operand));
+                match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
+                    GcMutRefArg::WholeLocal(local) => {
+                        let current = self
+                            .local_var
+                            .get(local)
+                            .and_then(Clone::clone)
+                            .ok_or_else(gc_mut_ref_not_whole_local)?;
+                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current.one()?);
+                        copies.push(GcMutRefCopy::Local {
+                            cell: cell.clone(),
+                            root: root.clone(),
+                            local,
+                        });
+                        cell
+                    }
+                    GcMutRefArg::CellParam(local) => {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: Fn-family Args tuple field {index} did not capture GC reference cell {local}"
+                        )));
+                    }
+                    GcMutRefArg::Place(place) => {
+                        let current = self.resolve_place(mir_bb, clone_place(&place))?;
+                        let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
+                        copies.push(GcMutRefCopy::Place {
+                            cell: cell.clone(),
+                            root: root.clone(),
+                            place,
+                        });
+                        cell
+                    }
                 }
             };
             self.graph

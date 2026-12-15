@@ -16084,9 +16084,21 @@ pub(in crate::front::mir) fn fun_decl_is_residual(
         || !fun_decl_has_body_in_loaded_crate(fd, struct_fields, llbc)
 }
 
+fn place_root_local(place: &Place) -> Option<usize> {
+    let mut cur = place;
+    loop {
+        match &cur.kind {
+            PlaceKind::Local(local) => return Some(*local as usize),
+            PlaceKind::Projection(inner, _) => cur = inner,
+            _ => return None,
+        }
+    }
+}
+
 /// Dense, per-local copy of the operands used to build a tuple that is passed
 /// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
-/// A non-Args local is `None`. Multiple assignments fail closed to `None`.
+/// A non-Args local is `None`. Multiple assignments, projected field writes,
+/// or call destinations writing the local fail closed to `None`.
 pub(in crate::front::mir) fn fn_family_args_tuple_operands(
     body: &Unstructured,
     llbc: &Llbc,
@@ -16114,11 +16126,15 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
-            let PlaceKind::Local(local) = place.kind else {
+            let Some(local) = place_root_local(&place) else {
                 continue;
             };
-            let local = local as usize;
             if !args_locals.contains(&local) {
+                continue;
+            }
+            if !matches!(place.kind, PlaceKind::Local(_)) {
+                conflicted[local] = true;
+                found[local] = None;
                 continue;
             }
             if found[local].is_some() {
@@ -16138,6 +16154,13 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             } else {
                 conflicted[local] = true;
             }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let Some(local) = place_root_local(&call.dest)
+            && args_locals.contains(&local)
+        {
+            conflicted[local] = true;
+            found[local] = None;
         }
     }
     found
@@ -20105,12 +20128,17 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
         .unwrap_or_default()
 }
 
-/// Representation of a tuple in the Args slot of a Fn-family call.
-/// TupleRepr.items_r (rpython/rtyper/rtuple.py) is shared by stores and reads.
-/// Ordinary data tuples continue to use tyref_tuple_suffix.
-pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> String {
+/// Representation of a tuple whose fields with set bits in `cell_mask`
+/// store a `MutRef` cell (`rpython/rtyper/rtuple.py` `TupleRepr.items_r`).
+/// Unmasked fields keep the plain element representation of
+/// [`tyref_tuple_suffix`].
+pub(in crate::front::mir) fn tyref_tuple_suffix_with_cell_mask(
+    ty: &TyRef,
+    llbc: &Llbc,
+    cell_mask: u64,
+) -> String {
     let plain = tyref_tuple_suffix(ty, llbc);
-    if plain.is_empty() {
+    if cell_mask == 0 || plain.is_empty() {
         return plain;
     }
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
@@ -20132,6 +20160,9 @@ pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &
     // A cold OnceLock must not silently change the tuple's representation.
     let inputs = value_type_inputs(llbc);
     for (index, arg) in args.iter_mut().enumerate() {
+        if index >= 64 || (cell_mask & (1u64 << index)) == 0 {
+            continue;
+        }
         let Some(element) = tyref_tuple_element(&tuple_ty, index, llbc) else {
             return plain;
         };
@@ -20147,6 +20178,13 @@ pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &
         }
     }
     format!("<{}>", args.join(","))
+}
+
+/// Representation of a tuple in the Args slot of a Fn-family call.
+/// TupleRepr.items_r (rpython/rtyper/rtuple.py) is shared by stores and reads.
+/// Ordinary data tuples continue to use tyref_tuple_suffix.
+pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> String {
+    tyref_tuple_suffix_with_cell_mask(ty, llbc, u64::MAX)
 }
 
 /// Number of type arguments on a Charon `Tuple` Adt, including `()` as 0.

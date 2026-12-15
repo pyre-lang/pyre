@@ -10883,8 +10883,29 @@ impl<'a> Lowering<'a> {
             )?
         {
             site.gc_mut_ref_root = first_arg_ty.as_ref().and_then(|ty| {
-                let payload = crate::front::result_exc::tyref_option_payload(ty, self.llbc)
-                    .or_else(|| crate::front::result_exc::tyref_result_ok(ty, self.llbc))?;
+                // `rtuple.py` `TupleRepr.newtuple`: each combinator invokes
+                // its callback with the payload of the arm that owns it —
+                // `ResultUnwrapOrElse` / `ResultOrElse` pass `Err(E)`, not
+                // `Ok(T)`.
+                let payload = match kind {
+                    DiscCombinator::OptionFilter
+                    | DiscCombinator::OptionMap
+                    | DiscCombinator::OptionAndThen => {
+                        crate::front::result_exc::tyref_option_payload(ty, self.llbc)?
+                    }
+                    DiscCombinator::ResultMap | DiscCombinator::ResultAndThen => {
+                        crate::front::result_exc::tyref_result_ok(ty, self.llbc)?
+                    }
+                    DiscCombinator::ResultUnwrapOrElse | DiscCombinator::ResultOrElse => {
+                        crate::front::result_exc::tyref_result_err(ty, self.llbc)?
+                    }
+                    DiscCombinator::OptionOkOr
+                    | DiscCombinator::OptionOkOrElse
+                    | DiscCombinator::ResultOk
+                    | DiscCombinator::ResultErr
+                    | DiscCombinator::ResultIsOk
+                    | DiscCombinator::ResultIsErr => return None,
+                };
                 tyref_gc_mut_ref_cell_root(
                     &payload,
                     self.llbc,

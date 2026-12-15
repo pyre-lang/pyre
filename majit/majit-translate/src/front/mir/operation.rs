@@ -5279,6 +5279,9 @@ impl<'a> Lowering<'a> {
 
     fn data_tuple_borrowed_error_payload(&self, operand: &Operand) -> Option<(usize, Place)> {
         let local = operand_local(Some(operand))?;
+        if self.gc_mut_ref_params.contains(&local) {
+            return None;
+        }
         let borrowed = self.atomic_ref_place.get(&local)?.clone();
         let operand_ty = operand_tyref(operand)?;
         if !tyref_is_error_carrier(&borrowed.ty, self.llbc)
@@ -7296,6 +7299,42 @@ impl<'a> Lowering<'a> {
                         for op in &operands {
                             operand_is_cell_addr.push(self.operand_is_cell_address_repr(op)?);
                         }
+                        let dest_is_tuple = tyref_is_tuple(dest_ty, self.llbc);
+                        let mut tuple_cell_mask = 0u64;
+                        if dest_is_tuple {
+                            for (i, op) in operands.iter().enumerate() {
+                                if i >= 64 {
+                                    break;
+                                }
+                                let Some(src_local) = operand_local(Some(op)) else {
+                                    continue;
+                                };
+                                if !self.gc_mut_ref_params.contains(&src_local) {
+                                    continue;
+                                }
+                                if operand_tyref(op).is_some_and(|ty| {
+                                    tyref_gc_mut_ref_cell_root(
+                                        ty,
+                                        self.llbc,
+                                        self.tombstoned_leaves,
+                                        self.gc_struct_ids,
+                                        &self.raw_alloc_flavor_structs,
+                                        self.struct_fields,
+                                    )
+                                    .is_some()
+                                }) {
+                                    tuple_cell_mask |= 1u64 << i;
+                                }
+                            }
+                        }
+                        if tuple_cell_mask != 0
+                            && let Some(local) = dest_local
+                            && self.multi_assigned_locals.contains(&local)
+                        {
+                            return Err(LowerError::Unsupported(format!(
+                                "bb{mir_bb}: multi-assigned tuple local {local} stores a GC MutRef cell"
+                            )));
+                        }
                         let mut arg_vars: Vec<Variable> = Vec::with_capacity(operands.len());
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
@@ -7427,43 +7466,7 @@ impl<'a> Lowering<'a> {
                                 continue;
                             }
                             let op_ty = operand_tyref(&op).map(clone_tyref);
-                            let is_fn_args_source = tyref_is_tuple(dest_ty, self.llbc)
-                                && dest_local
-                                    .and_then(|local| {
-                                        fn_family_args_tuple_operands(self.body, self.llbc)
-                                            .get(local)
-                                            .cloned()
-                                            .flatten()
-                                    })
-                                    .is_some();
-                            let cell_root = if is_fn_args_source {
-                                op_ty.as_ref().and_then(|ty| {
-                                    tyref_gc_mut_ref_cell_root(
-                                        ty,
-                                        self.llbc,
-                                        self.tombstoned_leaves,
-                                        self.gc_struct_ids,
-                                        &self.raw_alloc_flavor_structs,
-                                        self.struct_fields,
-                                    )
-                                })
-                            } else {
-                                None
-                            };
-                            let unwrap_source_cell = if let Some(root) = cell_root {
-                                match self
-                                    .classify_gc_mut_ref_arg(operand_local(Some(&op)), Some(&op))?
-                                {
-                                    GcMutRefArg::CellParam(_) => Some(root),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
                             let mut var = self.resolve_operand(mir_bb, op)?;
-                            if let Some(root) = unwrap_source_cell {
-                                var = self.emit_gc_mut_ref_field_read(mir_bb, var, &root);
-                            }
                             // Field of an aggregate. Same `UnionError`
                             // adaptation as [`Self::emit_projection_write`].
                             if let Some(ty) = op_ty.as_ref()
@@ -7555,6 +7558,47 @@ impl<'a> Lowering<'a> {
                             );
                             if let Some(value) = coerced.as_variable() {
                                 *arg = value.clone();
+                            }
+                        }
+                        if tuple_cell_mask != 0 {
+                            let suffix = tyref_tuple_suffix_with_cell_mask(
+                                dest_ty,
+                                self.llbc,
+                                tuple_cell_mask,
+                            );
+                            if !suffix.is_empty() {
+                                let new_owner = format!("Tuple{suffix}");
+                                ctor.result_owner = new_owner.clone();
+                                ctor.ctor_name = new_owner.clone();
+                                if matches!(
+                                    ctor.target,
+                                    CallTarget::SyntheticTransparentCtor { .. }
+                                ) {
+                                    ctor.target = CallTarget::synthetic_transparent_ctor(new_owner);
+                                }
+                                for i in 0..ctor.fields.len().min(64) {
+                                    if (tuple_cell_mask & (1u64 << i)) == 0 {
+                                        continue;
+                                    }
+                                    let Some(item_ty) = tyref_tuple_element(dest_ty, i, self.llbc)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Some(root) = tyref_gc_mut_ref_cell_root(
+                                        &item_ty,
+                                        self.llbc,
+                                        self.tombstoned_leaves,
+                                        self.gc_struct_ids,
+                                        &self.raw_alloc_flavor_structs,
+                                        self.struct_fields,
+                                    ) {
+                                        ctor.fields[i].narrow_root = None;
+                                        ctor.fields[i].harvested_llptr = None;
+                                        ctor.fields[i].owner_root = None;
+                                        ctor.fields[i].declared_value_type =
+                                            Some(ValueType::Ref(Some(root)));
+                                    }
+                                }
                             }
                         }
                         let res = emit_aggregate_ctor_with_pairs(
@@ -15609,17 +15653,21 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn place_is_closure_args_param(&self, place: &Place) -> bool {
-        matches!(
-            place.kind,
-            PlaceKind::Local(local)
-                if Some(local as usize) == self.closure_args_tuple_param
-        )
+    fn tuple_place_cell_mask(&self, place: &Place) -> u64 {
+        match place.kind {
+            PlaceKind::Local(local) => self
+                .gc_mut_ref_tuple_fields
+                .get(local as usize)
+                .copied()
+                .unwrap_or(0),
+            _ => 0,
+        }
     }
 
     fn tuple_suffix_for_place(&self, place: &Place) -> String {
-        if self.place_is_closure_args_param(place) {
-            tyref_closure_args_tuple_suffix(&place.ty, self.llbc)
+        let mask = self.tuple_place_cell_mask(place);
+        if mask != 0 {
+            tyref_tuple_suffix_with_cell_mask(&place.ty, self.llbc, mask)
         } else {
             tyref_tuple_suffix(&place.ty, self.llbc)
         }
@@ -15632,7 +15680,9 @@ impl<'a> Lowering<'a> {
         place_ty: &TyRef,
     ) -> ValueType {
         let element_ty = tyref_tuple_element(&tuple.ty, index, self.llbc);
-        if self.place_is_closure_args_param(tuple)
+        let mask = self.tuple_place_cell_mask(tuple);
+        if index < 64
+            && (mask & (1u64 << index)) != 0
             && let Some(root) = element_ty
                 .as_ref()
                 .and_then(|ty| {

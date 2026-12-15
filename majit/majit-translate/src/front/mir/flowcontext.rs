@@ -501,6 +501,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
     pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
+    /// Per-local bitmask of tuple fields (`__pos_i` for `i < 64`) that store
+    /// an existing `MutRef` cell rather than a peeled payload word.
+    pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<u64>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -1951,6 +1954,33 @@ impl<'a> Lowering<'a> {
         let closure_args_tuple_param =
             closure_args_tuple_param_local(&body.locals, llbc, trait_impl_id);
         let n_locals = body.locals.locals.len();
+        let mut gc_mut_ref_tuple_fields = vec![0u64; n_locals];
+        if !self_dont_look_inside
+            && let Some(args_local) = closure_args_tuple_param
+            && let Some(local) = body.locals.locals.get(args_local)
+        {
+            let args_ty = resolve_fn_family_args_ty(&local.ty, llbc, trait_impl_id)
+                .unwrap_or_else(|| local.ty.clone());
+            let mut mask = 0u64;
+            for i in 0..tyref_tuple_arity(&args_ty, llbc).min(64) {
+                if let Some(elem_ty) = tyref_tuple_element(&args_ty, i, llbc)
+                    && tyref_gc_mut_ref_cell_root(
+                        &elem_ty,
+                        llbc,
+                        tombstoned_leaves,
+                        gc_struct_ids,
+                        raw_alloc_flavor_structs,
+                        struct_fields,
+                    )
+                    .is_some()
+                {
+                    mask |= 1u64 << i;
+                }
+            }
+            if args_local < gc_mut_ref_tuple_fields.len() {
+                gc_mut_ref_tuple_fields[args_local] = mask;
+            }
+        }
         let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
             pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
@@ -2813,6 +2843,7 @@ impl<'a> Lowering<'a> {
             gc_mut_ref_params,
             gc_mut_ref_option_params,
             closure_args_tuple_param,
+            gc_mut_ref_tuple_fields,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -4479,6 +4510,13 @@ impl<'a> Lowering<'a> {
                     if self.gc_mut_ref_option_params.contains(&src_local) {
                         self.gc_mut_ref_option_params.insert(dest_local);
                     }
+                    if dest_local < self.gc_mut_ref_tuple_fields.len() {
+                        self.gc_mut_ref_tuple_fields[dest_local] = self
+                            .gc_mut_ref_tuple_fields
+                            .get(src_local)
+                            .copied()
+                            .unwrap_or(0);
+                    }
                 }
                 if let Some(opt_base) = option_some_payload_base(src, self.llbc) {
                     let opt_is_cell = match &opt_base.kind {
@@ -4506,21 +4544,36 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 // `rtuple.py` `TupleRepr.items_r` / `getitem_internal`:
-                // each item keeps its own repr through any tuple
-                // projection. A bare `&mut GC` item is a cell only on
-                // the closure Args tuple (`closure_args_tuple_param`);
-                // an `Option<&mut GC>` item is already the nullable
-                // cell and stays one on a data tuple too.
-                if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
+                // each item keeps its stored repr through any tuple
+                // projection, whether the tuple came from `closure_args_tuple_param`,
+                // a move of one, or a data tuple carrying an incoming
+                // `CellParam`. `Option<&mut GC>` items stay nullable cells.
+                if let PlaceKind::Projection(inner, elem @ ProjectionElem::Tagged(field)) =
+                    &src.kind
                     && field.get("Field").is_some()
                     && tyref_is_tuple(&inner.ty, self.llbc)
                 {
-                    let closure_args_item = matches!(
+                    let field_idx = elem
+                        .field_payload()
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(1))
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|n| n as usize);
+                    let tuple_item_is_cell = matches!(
                         inner.kind,
                         PlaceKind::Local(local)
-                            if Some(local as usize) == self.closure_args_tuple_param
+                            if field_idx.is_some_and(|i| {
+                                i < 64
+                                    && (self
+                                        .gc_mut_ref_tuple_fields
+                                        .get(local as usize)
+                                        .copied()
+                                        .unwrap_or(0)
+                                        & (1u64 << i))
+                                        != 0
+                            })
                     );
-                    if closure_args_item
+                    if tuple_item_is_cell
                         && tyref_gc_mut_ref_cell_root(
                             &src.ty,
                             self.llbc,
@@ -4546,7 +4599,33 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
-            Rvalue::Aggregate(_, operands)
+            Rvalue::Aggregate(kind, operands) => {
+                if aggregate_kind_is_tuple(kind) && dest_local < self.gc_mut_ref_tuple_fields.len()
+                {
+                    let mut mask = 0u64;
+                    for (index, operand) in operands.iter().enumerate() {
+                        if index >= 64 {
+                            break;
+                        }
+                        if operand_local(Some(operand))
+                            .is_some_and(|src_local| self.gc_mut_ref_params.contains(&src_local))
+                            && operand_tyref(operand).is_some_and(|ty| {
+                                tyref_gc_mut_ref_cell_root(
+                                    ty,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                    self.gc_struct_ids,
+                                    &self.raw_alloc_flavor_structs,
+                                    self.struct_fields,
+                                )
+                                .is_some()
+                            })
+                        {
+                            mask |= 1u64 << index;
+                        }
+                    }
+                    self.gc_mut_ref_tuple_fields[dest_local] = mask;
+                }
                 if dest_is_gc_mut_ref_option
                     && (operands.is_empty()
                         || operands.iter().any(|operand| {
@@ -4554,9 +4633,10 @@ impl<'a> Lowering<'a> {
                                 self.gc_mut_ref_params.contains(&src_local)
                                     || self.gc_mut_ref_option_params.contains(&src_local)
                             })
-                        })) =>
-            {
-                self.gc_mut_ref_option_params.insert(dest_local);
+                        }))
+                {
+                    self.gc_mut_ref_option_params.insert(dest_local);
+                }
             }
             Rvalue::Ref { place, .. } => {
                 if self.reborrow_cell_param(place).is_some() {
@@ -5462,7 +5542,7 @@ impl<'a> Lowering<'a> {
                 // consumes the rvalue, so `.N` reads of the local can
                 // later emit a symmetric `FieldRead __pos_<N>` carrying
                 // the same owner (see `resolve_place`).
-                let positional_owner = self.positional_aggregate_owner(&rvalue, &dest_ty)?;
+                let mut positional_owner = self.positional_aggregate_owner(&rvalue, &dest_ty)?;
                 // `as_bytes()` marks its dest; a later `Copy` / `&*view`
                 // assign must keep the mark so `slice::len` / `Rvalue::Len`
                 // still emit `__strlen` rather than `arraylen_gc`.
@@ -5541,6 +5621,19 @@ impl<'a> Lowering<'a> {
                 // cell (`&mut *p`) inherit the same set; `_trace` unwraps
                 // `operr` that way (`executioncontext.py` `_trace`).
                 self.inherit_gc_mut_ref_provenance(dest_local, &rvalue);
+                if positional_owner.is_some() && tyref_is_tuple(&dest_ty, self.llbc) {
+                    let mask = self
+                        .gc_mut_ref_tuple_fields
+                        .get(dest_local)
+                        .copied()
+                        .unwrap_or(0);
+                    if mask != 0 {
+                        let suffix = tyref_tuple_suffix_with_cell_mask(&dest_ty, self.llbc, mask);
+                        if !suffix.is_empty() {
+                            positional_owner = Some(format!("Tuple{suffix}"));
+                        }
+                    }
+                }
                 // `_j = move _i` of a whole always-`Ok` local is the same
                 // payload, so `_j` keeps the constant tag its `expect` /
                 // `Discriminant` readers fold against (`with_roots!` returns
