@@ -1806,6 +1806,34 @@ fn handle_exception_with_context_does_not_setattr_pyerror_pos0() {
     assert_no_pyerror_pos0_write(&graph, name);
 }
 
+/// `Option<PyError>` is the handle word with a null niche, so `Some.0` of it
+/// is that word (`resolve_place` reads it as identity). Writing `*err` back
+/// after `err.reload` through `match &mut operr { Some(err) => .. }` must
+/// rebind the word, not store into `__pos_0` of the tagged `Option` shell:
+/// on the handle word that offset is `PyErrorObject.ob_header.w_class`.
+#[test]
+fn eval_frame_plain_with_resume_does_not_setattr_niche_option_pos0() {
+    let name = "pyre_interpreter::eval::eval_frame_plain_with_resume";
+    let graph = lower_function(interp(), name).expect("lower eval_frame_plain_with_resume");
+    let mut pos0_writes = Vec::new();
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        if let OpKind::FieldWrite { field, .. } = &op.kind
+            && field.name == "__pos_0"
+            && field
+                .owner_root
+                .as_deref()
+                .is_some_and(|root| root.starts_with("option::Option<PyError>"))
+        {
+            pos0_writes.push(field.owner_root.clone());
+        }
+    }
+    assert!(
+        pos0_writes.is_empty(),
+        "{name}: a niche Option<PyError> payload store is an SSA rebind, \
+         not setattr of __pos_0: {pos0_writes:?}"
+    );
+}
+
 #[test]
 fn pyerror_attribute_error_delegates_without_handle_ctor() {
     let name = "pyre_interpreter::error::<Impl>::attribute_error";
