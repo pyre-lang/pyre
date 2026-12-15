@@ -3133,19 +3133,12 @@ pub unsafe fn w_module_dict_getitem_str(
     key: *mut Utf8Str,
 ) -> Option<PyObjectRef> {
     // `ModuleDictStrategy.getitem_str` is `getdictvalue_no_unwrapping` plus
-    // `unwrap_cell`. Neither collects. The guard stays on the object-strategy
-    // arm, whose probe can run a str subclass `__eq__`.
-    if w_module_dict_is_object_strategy(obj) {
-        lock_dict_refs!(_module_guard, obj);
-        if let Some(entries) = w_module_dict_object_storage(obj) {
-            // Post-switch ObjectStrategy: route through `dict_keys_equal`
-            // (`ObjectDictStrategy.get_empty_storage` r_dict(eq_w, hash_w)) instead of
-            // raw String content equality so str-subclass keys with
-            // overridden `__eq__`/`__hash__` are reachable from the
-            // str-fast-path lookup.  The rstr `STR` key (one word) probe avoids
-            // the per-lookup throwaway `W_UnicodeObject` (`getitem_str` parity).
-            return dict_entries_get_str(entries, key, 0);
-        }
+    // `unwrap_cell`. Neither collects. Post-switch ObjectStrategy uses the
+    // same callback-free / `scan_dict_key_reentrant` split as
+    // `w_dict_getitem_str_object_strategy_hashed` (`ll_dict_lookup`): a
+    // colliding non-str key can run user `__eq__` mid-probe.
+    if w_module_dict_is_object_strategy(obj) && w_module_dict_object_storage(obj).is_some() {
+        return w_dict_getitem_str_object_strategy_hashed(obj, key, 0);
     }
     let strategy = &*w_module_dict_get_strategy(obj);
     // `celldict.py getitem_str` probes the unwrapped `_utf8`, surrogates
@@ -4894,6 +4887,12 @@ pub unsafe fn w_dict_getitem_str_object_strategy(
 /// [`w_dict_getitem_str_object_strategy`] for a caller that already holds
 /// `key`'s digest (`rstr.py ll_strhash`).
 ///
+/// Probe the rstr `STR` key through `dict_entries_get_str` under
+/// `callback_free_dict_op!`. A comparison that needs user `__eq__` discards
+/// that answer and redoes the lookup through `scan_dict_key_reentrant`
+/// (`ll_dict_lookup` paranoia restart). `AbstractTypedStrategy.getitem_str`
+/// is `self.getitem(w_dict, self.space.newtext(key))`.
+///
 /// # Safety
 /// Same as [`w_dict_getitem_str_object_strategy`].
 pub unsafe fn w_dict_getitem_str_object_strategy_hashed(
@@ -4901,13 +4900,35 @@ pub unsafe fn w_dict_getitem_str_object_strategy_hashed(
     key: *mut Utf8Str,
     hash: i64,
 ) -> Option<PyObjectRef> {
-    let dict = &*(obj as *const W_DictObject);
-    let entries = &*(dict.dstorage as *const ObjectDictStorage);
-    // Under the `dict_keys_equal` hash/eq pair, str-keyed lookups hash on the
-    // str hash and compare on WTF-8 byte equality.  The rstr `STR` key (one
-    // word) probe avoids the per-lookup throwaway `W_UnicodeObject`
-    // (`getitem_str` parity).
-    dict_entries_get_str(entries, key, hash)
+    lock_dict_refs!(_dict_guard, obj);
+    if let Some(result) = callback_free_dict_op!({
+        let dict = &*(obj as *const W_DictObject);
+        let entries = &*(dict.dstorage as *const ObjectDictStorage);
+        dict_entries_get_str(entries, key, hash)
+    }) {
+        return result.unwrap_or(None);
+    }
+    let _key_roots = crate::gc_roots::push_roots();
+    let key_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(key as PyObjectRef);
+    let (object_key, hash) = object_key_for_new_str(
+        crate::gc_roots::shadow_stack_get(key_slot) as *mut Utf8Str,
+        hash,
+    );
+    let boxed_key = crate::gc_roots::pin_root(object_key.0);
+    let obj = _dict_guard.root(0);
+    let index = scan_dict_key_reentrant(obj, hash, boxed_key);
+    if take_dict_key_error() {
+        return None;
+    }
+    let obj = _dict_guard.root(0);
+    if index < 0 {
+        None
+    } else {
+        let dict = &*(obj as *const W_DictObject);
+        let entries = &*(dict.dstorage as *const ObjectDictStorage);
+        Some(dict_entries_value_at(entries, index as usize))
+    }
 }
 
 /// Internal helper for `UnicodeDictStrategy::getitem_str`. Kept as a free
