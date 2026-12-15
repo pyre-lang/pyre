@@ -698,8 +698,9 @@ pub fn module_dict_entries_insert_storage(
     module_dict_entries_insert_block(entries, key_block, w_value)
 }
 
-/// Pin `w_value` and `key_block`, then insert. Insert can reindex
-/// (`alloc_typed_items_block` collects).
+/// Pin `w_value` and `key_block` as one livevar set, then insert. Insert can
+/// reindex (`alloc_typed_items_block` collects). Both are published before
+/// either is normalized: a fresh `key_block` has no other owner.
 fn module_dict_entries_insert_block(
     entries: &mut ModuleDictEntries,
     key_block: *mut crate::unicodeobject::Utf8Str,
@@ -709,8 +710,8 @@ fn module_dict_entries_insert_block(
         return None;
     }
     let roots = crate::gc_roots::push_roots();
-    let value_slot = roots.pin_roots(&[w_value]);
-    let block_slot = roots.pin_roots(&[key_block as PyObjectRef]);
+    let value_slot = roots.pin_roots(&[w_value, key_block as PyObjectRef]);
+    let block_slot = value_slot + 1;
     entries.insert(
         StrKey(roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str),
         roots.get(value_slot),
