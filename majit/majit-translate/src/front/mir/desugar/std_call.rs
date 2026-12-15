@@ -8054,6 +8054,75 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Every `CallClone` in `ty` names a concrete graph
+    /// (`FunctionDesc.cachedgraph` / `specialize`). An open generic
+    /// declines the shim before any op is emitted.
+    fn tuple_clone_targets_ready(&self, ty: &TyRef, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let parent_is_copy = tyref_is_compiler_copy(ty, self.llbc);
+        let mut idx = 0;
+        loop {
+            let Some(elem_ty) = tyref_tuple_element(ty, idx, self.llbc) else {
+                return idx > 0;
+            };
+            match tuple_field_clone_plan(&elem_ty, parent_is_copy, self.llbc) {
+                None => return false,
+                Some(TupleFieldClone::NestedTuple) => {
+                    if !self.tuple_clone_targets_ready(&elem_ty, depth + 1) {
+                        return false;
+                    }
+                }
+                Some(TupleFieldClone::CallClone {
+                    fun_decl_id,
+                    segments,
+                    generics,
+                }) => {
+                    if self
+                        .tuple_field_clone_segments(fun_decl_id, &segments, &generics)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                Some(TupleFieldClone::ListCopy | TupleFieldClone::ReuseWord) => {}
+            }
+            idx += 1;
+        }
+    }
+
+    /// Segments of one field `Clone`. Impl generics merged with the
+    /// method's empty generics, then `enqueue_spec` (`specialize` /
+    /// `FunctionDesc.cachedgraph`). A monomorphic body keeps its
+    /// registered path (`FunctionDesc.pycall`). A generic with no
+    /// concrete graph declines.
+    fn tuple_field_clone_segments(
+        &self,
+        fun_decl_id: u64,
+        segments: &[String],
+        generics: &serde_json::Value,
+    ) -> Option<Vec<String>> {
+        let fd = self.llbc.fn_by_id(fun_decl_id)?;
+        let method_generics = serde_json::json!({
+            "types": [],
+            "const_generics": [],
+            "trait_refs": []
+        });
+        let merged = merge_impl_and_method_generics(generics, &method_generics);
+        if let Some(specialized) = self.enqueue_spec(
+            fd,
+            &merged,
+            crate::front::repr_binding::BindingKey::all_one(),
+        ) {
+            return Some(specialized);
+        }
+        if !crate::front::clause_spec::decl_is_generic(fd) {
+            return Some(segments.to_vec());
+        }
+        None
+    }
+
     /// Shape gate for [`Self::emit_tuple_clone`]: every nested tuple has a
     /// positional root and a ctor (`space.newtuple`) before any op is emitted.
     fn tuple_clone_is_ready(&self, ty: &TyRef, depth: u8) -> bool {
@@ -8182,7 +8251,7 @@ impl<'a> Lowering<'a> {
         recv: Variable,
         tuple_ty: &TyRef,
     ) -> Result<Option<Variable>, LowerError> {
-        if !self.tuple_clone_is_ready(tuple_ty, 0) {
+        if !self.tuple_clone_is_ready(tuple_ty, 0) || !self.tuple_clone_targets_ready(tuple_ty, 0) {
             return Ok(None);
         }
         let mut elem_tys = Vec::new();
@@ -8219,7 +8288,15 @@ impl<'a> Lowering<'a> {
                 Some(TupleFieldClone::CallClone {
                     fun_decl_id,
                     segments,
+                    generics,
                 }) => {
+                    let Some(segments) =
+                        self.tuple_field_clone_segments(fun_decl_id, &segments, &generics)
+                    else {
+                        return Err(LowerError::Unsupported(
+                            "tuple clone field did not lower after the shape gate".to_string(),
+                        ));
+                    };
                     let bb_id = self.emit_bb(mir_bb);
                     self.emit_fun_decl_call(
                         bb_id,

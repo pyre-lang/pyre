@@ -16732,6 +16732,127 @@ fn trait_clone_of_hand_written_copy_wrapper_in_noncopy_tuple_calls_the_impl() {
     assert_tuple_ctor(&ops, "(HandClone, Vec<i64>)");
 }
 
+fn holder_type_var() -> serde_json::Value {
+    serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
+}
+
+fn generic_holder_clone_impl(self_ty: serde_json::Value, fn_id: u64) -> serde_json::Value {
+    let mut row = clone_impl_json(self_ty, fn_id);
+    row["generics"] = serde_json::json!({
+        "types": [holder_type_var()],
+        "const_generics": [],
+        "trait_refs": [{
+            "kind": {"BuiltinOrAuto": {"builtin_data": "Clone"}},
+            "trait_decl_ref": {
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [holder_type_var()],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        }]
+    });
+    row
+}
+
+fn generic_holder_clone_fun_decl(self_ty: serde_json::Value) -> serde_json::Value {
+    let mut decl = unstructured_clone_fun_decl(1, &["fixture", "Holder"], self_ty, 0);
+    decl["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": [{
+            "trait_": {
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "types": [holder_type_var()]
+                    }
+                }
+            }
+        }]
+    });
+    decl
+}
+
+/// `(Holder<i64>, Vec<i64>)` where `impl<T: Clone> Clone for Holder<T>`
+/// has a body. The field call is that instantiation's graph
+/// (`FunctionDesc.cachedgraph` / `specialize`), and the spec request
+/// binds `T = i64`.
+#[test]
+fn trait_clone_of_generic_holder_in_noncopy_tuple_specializes_the_impl() {
+    let holder_t = named_adt(1, vec![holder_type_var()]);
+    let holder_i64 = named_adt(1, vec![i64_ty()]);
+    let tuple = tuple_ty(vec![holder_i64, vec_of(i64_ty())]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Holder"],
+            vec![struct_field_json("value", holder_type_var())],
+        ),
+    ];
+    let clone_fd = generic_holder_clone_fun_decl(holder_t.clone());
+    let impls = vec![generic_holder_clone_impl(holder_t, 1)];
+    let llbc = trait_clone_call_fixture_full(
+        "clone_holder_tuple",
+        tuple,
+        decls,
+        Vec::new(),
+        impls,
+        vec![clone_fd],
+    );
+    with_crate_lowering(&llbc, |lowering| {
+        let caller = llbc.fn_by_id(0).expect("caller");
+        let function = lowering
+            .lower_decl(caller, None, None)
+            .expect("lower (Holder<i64>, Vec<i64>) Clone");
+        let ops = graph_ops(function.graph());
+        let mut req = None;
+        while let Some(next) = lowering.pop_spec() {
+            if next.fn_id == 1 {
+                req = Some(next);
+                break;
+            }
+        }
+        let req = req.expect("Holder<i64> clone spec");
+        let clone_fd = llbc.fn_by_id(1).expect("holder clone");
+        let spec_path = super::spec_segments(&llbc, clone_fd, &req.leaf);
+        let (_fn_id, template) =
+            super::impl_method_call_segments(&llbc, 0, 0).expect("unspecialized clone impl");
+        assert_eq!(req.fn_id, 1);
+        assert_eq!(req.types, vec![i64_ty()], "T = i64; types={:?}", req.types);
+        assert_eq!(
+            req.trait_refs.first().and_then(|tref| {
+                tref.pointer("/trait_decl_ref/skip_binder/generics/types/0")
+                    .cloned()
+            }),
+            Some(i64_ty()),
+            "Clone obligation is T = i64; trait_refs={:?}",
+            req.trait_refs
+        );
+        assert_ne!(
+            spec_path, template,
+            "specialized segments must not be the generic template"
+        );
+        let paths = call_paths(&ops);
+        assert!(
+            paths.iter().any(|path| path == &spec_path),
+            "call must name the T = i64 graph {spec_path:?}; paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == &template),
+            "call must not name the generic template {template:?}; paths={paths:?}"
+        );
+        assert_list_copies(&ops, 1, "(Holder<i64>, Vec<i64>)");
+        assert_tuple_ctor(&ops, "(Holder<i64>, Vec<i64>)");
+    });
+}
+
 fn transparent_word_decl(id: u64) -> serde_json::Value {
     let mut decl = type_decl_struct(
         id,
@@ -16776,6 +16897,33 @@ fn trait_clone_of_vec_of_transparent_copy_word_is_list() {
     );
     assert_list_copies(&ops, 1, "Vec<Word>");
     assert_no_clone_leaf(&ops, "Vec<Word>");
+}
+
+/// `Vec<&Named>` where `Named` is a sized struct with a field. The
+/// element word is the reference (`ll_copy` / `externalvsinternal`),
+/// so `Clone::clone` is `list`.
+#[test]
+fn trait_clone_of_vec_of_shared_named_is_list() {
+    let named = named_adt(1, vec![]);
+    let shared = serde_json::json!({"Ref": ["_", named, "Shared"]});
+    let vec_ty = vec_of(shared);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Named"],
+            vec![struct_field_json("value", i64_ty())],
+        ),
+    ];
+    let (llbc, graph) = lower_trait_clone_ext("clone_vec_named_ref", vec_ty.clone(), decls, None);
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_some(),
+        "Vec<&Named> must retarget to list"
+    );
+    assert_list_copies(&ops, 1, "Vec<&Named>");
+    assert_no_clone_leaf(&ops, "Vec<&Named>");
 }
 
 #[test]

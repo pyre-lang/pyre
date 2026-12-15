@@ -15383,7 +15383,8 @@ fn transparent_scalar_registered(path: &str, llbc: &Llbc) -> bool {
 
 /// `T: Copy` element of `<[T]>::to_vec` (`copy_nonoverlapping`).
 /// The list item word is the value: a scalar, a thin raw pointer, a
-/// shared reference whose pointee word is, a fieldless `Copy` enum
+/// shared reference to a sized pointee (the reference is copied, not
+/// its referent), a fieldless `Copy` enum
 /// (`IntegerRepr`), a registered or local `repr(transparent)` scalar
 /// (`discover_transparent_scalar_kinds`), or a compiler-`Copy` ZST that
 /// is not an empty class instance. A `GcStruct` pointer is not
@@ -15425,8 +15426,9 @@ fn json_ty_copy_element_bitwise_to_vec(
             if json_ref_kind_is_mut(kind) {
                 return false;
             }
-            return inner
-                .is_some_and(|inner| json_ty_copy_element_bitwise_to_vec(inner, llbc, depth + 1));
+            // The element is the reference: copying it keeps the same
+            // referent (`rlist.py` `ll_copy`, `externalvsinternal`).
+            return inner.is_some_and(|inner| json_ty_is_statically_sized(inner, llbc));
         }
         if obj.contains_key("Array") || obj.contains_key("Slice") || obj.contains_key("FnPtr") {
             return false;
@@ -15613,16 +15615,42 @@ fn clone_trait_method_index(llbc: &Llbc, trait_id: u64) -> Option<u64> {
     None
 }
 
-/// Selected `impl Clone::clone` whose FunDecl has an unstructured body.
-/// `ClassDesc.lookup` / `FunctionDesc.pycall`. `None` when the impl is
-/// missing or the body is not in this artefact.
-fn clone_impl_call_target(ty: &TyRef, llbc: &Llbc) -> Option<(u64, Vec<String>)> {
-    let node = json_ty_peeled(tyref_node(ty, llbc)?, llbc)?;
-    let adt_id = adt_node_def_id(node)?;
+/// `&T` for a field of type `T`. `Clone::clone` takes `&self`
+/// (`ClassDesc.lookup`); the field value itself is owned.
+fn shared_borrow_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let inner = tyref_node(ty, llbc)?.clone();
+    Some(TyRef::Other(
+        serde_json::json!({"Ref": ["_", inner, "Shared"]}).into(),
+    ))
+}
+
+/// Selected `impl Clone::clone`, plus the impl generics
+/// [`trait_method_on_known_receiver`] reconstructs from `&Self`
+/// (`ClassDesc.lookup` / `FunctionDesc.specialize`). Type variables in
+/// the copied trait refs are replaced from those args
+/// (`FunctionDesc.cachedgraph`). `None` when the impl is missing, the
+/// body is not in this artefact, or the instantiation is not concrete.
+fn clone_impl_call_target(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<(u64, Vec<String>, serde_json::Value)> {
     let trait_id = unique_trait_decl_id(llbc, "core::clone::Clone")?;
     let method_idx = clone_trait_method_index(llbc, trait_id)?;
-    let impl_row = unique_trait_impl_for_adt(llbc, trait_id, adt_id)?;
-    impl_method_call_segments(llbc, impl_row, method_idx)
+    let recv = shared_borrow_tyref(ty, llbc)?;
+    let payload = serde_json::json!([
+        {
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"skip_binder": {"id": trait_id}}
+        },
+        method_idx
+    ]);
+    let (fn_id, segments, mut generics) =
+        trait_method_on_known_receiver(Some(&recv), &payload, llbc)?;
+    let (types, const_generics) = crate::front::clause_spec::generic_args_lists(&generics);
+    crate::front::clause_spec::substitute_type_vars(&mut generics, llbc, &types, &const_generics);
+    crate::front::clause_spec::concrete_trait_refs_or_empty(&generics, llbc)?;
+    crate::front::clause_spec::concrete_type_args(&generics, llbc)?;
+    Some((fn_id, segments, generics))
 }
 
 /// How one field of a tuple `Clone` lowers.
@@ -15639,7 +15667,12 @@ pub(in crate::front::mir) enum TupleFieldClone {
     ReuseWord,
     CallClone {
         fun_decl_id: u64,
+        /// Monomorphic path (`FunctionDesc.pycall`). A generic names
+        /// `FunctionDesc.cachedgraph` instead.
         segments: Vec<String>,
+        /// Impl generics reconstructed from the field type
+        /// (`FunctionDesc.specialize`).
+        generics: serde_json::Value,
     },
 }
 
@@ -15665,11 +15698,13 @@ pub(in crate::front::mir) fn tuple_field_clone_plan(
     if parent_is_copy && json_ty_copy_shim_reuses_word(node, llbc) {
         return Some(TupleFieldClone::ReuseWord);
     }
-    if !parent_is_copy && let Some((fun_decl_id, segments)) = clone_impl_call_target(field_ty, llbc)
+    if !parent_is_copy
+        && let Some((fun_decl_id, segments, generics)) = clone_impl_call_target(field_ty, llbc)
     {
         return Some(TupleFieldClone::CallClone {
             fun_decl_id,
             segments,
+            generics,
         });
     }
     None
