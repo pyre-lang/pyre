@@ -3929,6 +3929,60 @@ mod tests {
     }
 
     #[test]
+    fn finish_annotate_returnblock_in_annotated_merges_narrower_cell() {
+        // `MixLevelHelperAnnotator.finish_annotate`:
+        // `ann.annotated[graph.returnblock] = graph`. A later
+        // `addpendingblock` of that block is `mergeinputargs`
+        // (`annrpython.py` `addpendingblock`).
+        use super::super::model::SomeInstance;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let classdef = bk
+            .getuniqueclassdef(&bk.intern_class_by_qualname("Cls"))
+            .expect("Cls");
+        let graph = mk_graph("mixlevel_return", 0);
+        let returnblock = graph.borrow().returnblock.clone();
+        let nullable = SomeValue::Instance(SomeInstance::new(
+            Some(classdef.clone()),
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let non_null = SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        {
+            let Hlvalue::Variable(mut ret) = graph.borrow().getreturnvar() else {
+                panic!("expected return Variable");
+            };
+            ann.setbinding(&mut ret, nullable);
+        }
+        let bkey = BlockKey::of(&returnblock);
+        ann.annotated
+            .borrow_mut()
+            .insert(bkey.clone(), Some(Rc::clone(&graph)));
+        ann.all_blocks
+            .borrow_mut()
+            .insert(bkey, returnblock.clone());
+        ann.addpendingblock(&graph, &returnblock, &[Some(non_null)]);
+        let bound = {
+            let blk = returnblock.borrow();
+            match &blk.inputargs[0] {
+                Hlvalue::Variable(v) => v.annotation.borrow().as_ref().map(|rc| (**rc).clone()),
+                _ => None,
+            }
+        };
+        match bound {
+            Some(SomeValue::Instance(inst)) => assert!(
+                inst.can_be_none,
+                "mergeinputargs must keep the MixLevel nullable cell"
+            ),
+            other => panic!("expected instance, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn uncommitted_scope_unfixes_graph_so_bindinputargs_can_reseed() {
         // Dual-gate: `rtyper.py` `specialize_block` may insert the
         // graph into `fixed_graphs` during the scope.

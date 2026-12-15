@@ -4578,6 +4578,7 @@ fn bind_rust_vec_return_annotation(
     };
     if let Some(annotator) = bookkeeper.try_annotator() {
         annotator.setbinding(&mut ret, s_vec);
+        mark_returnblock_annotated(&annotator, graph);
     } else if ret.annotation.borrow().is_none() {
         *ret.annotation.borrow_mut() = Some(Rc::new(s_vec));
     }
@@ -4622,6 +4623,7 @@ fn bind_unit_return_annotation(
     };
     if let Some(annotator) = bookkeeper.try_annotator() {
         annotator.setbinding(&mut ret, s_none);
+        mark_returnblock_annotated(&annotator, graph);
     } else if ret.annotation.borrow().is_none() {
         *ret.annotation.borrow_mut() = Some(Rc::new(s_none));
     }
@@ -4690,24 +4692,53 @@ fn bind_classed_ref_return_annotation(
             legacy.return_can_be_none,
             std::collections::BTreeMap::new(),
         )),
+        bookkeeper.as_ref(),
     );
+}
+
+/// `MixLevelHelperAnnotator.finish_annotate`:
+/// `ann.annotated[graph.returnblock] = graph`. A bound return var
+/// belongs on a block in `annotated`, so later `addpendingblock` of
+/// that block is `mergeinputargs` (`annrpython.py` `addpendingblock`).
+fn mark_returnblock_annotated(
+    annotator: &crate::annotator::annrpython::RPythonAnnotator,
+    graph: &crate::flowspace::model::GraphRef,
+) {
+    let returnblock = graph.borrow().returnblock.clone();
+    let bkey = crate::flowspace::model::BlockKey::of(&returnblock);
+    annotator
+        .annotated
+        .borrow_mut()
+        .insert(bkey.clone(), Some(graph.clone()));
+    annotator.all_blocks.borrow_mut().insert(bkey, returnblock);
 }
 
 fn stamp_return_var_if_classdef_less(
     graph: &crate::flowspace::model::GraphRef,
     s_val: crate::annotator::model::SomeValue,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
 ) {
-    let Hlvalue::Variable(ret) = graph.borrow().getreturnvar() else {
+    let Hlvalue::Variable(mut ret) = graph.borrow().getreturnvar() else {
         return;
     };
-    let mut slot = ret.annotation.borrow_mut();
-    let stamp = match slot.as_deref() {
+    let stamp = match ret.annotation.borrow().as_deref() {
         None => true,
         Some(crate::annotator::model::SomeValue::Instance(inst)) if inst.classdef.is_none() => true,
         _ => false,
     };
-    if stamp {
-        *slot = Some(Rc::new(s_val));
+    if let Some(annotator) = bookkeeper.try_annotator() {
+        if stamp {
+            // A classdef-less Ref shell is not MixLevel `getgraph`'s
+            // declared `s_result`. Drop it so `setbinding` is the first
+            // bind, then `finish_annotate` marks `returnblock`.
+            if ret.annotation.borrow().is_some() {
+                *ret.annotation.borrow_mut() = None;
+            }
+            annotator.setbinding(&mut ret, s_val);
+        }
+        mark_returnblock_annotated(&annotator, graph);
+    } else if stamp {
+        *ret.annotation.borrow_mut() = Some(Rc::new(s_val));
     }
 }
 
@@ -7888,12 +7919,6 @@ fn drive_lifted_subject(
     // blocks into the shared annotator; subsequent
     // `specialize_more_blocks` rtype only the newly-added blocks.
     let (annotator, rtyper) = call_registry.ensure_session()?;
-    // Same `getreturnvar` binding as the lifted callee. The subject does
-    // not pass through `FunctionDesc.pycall`; `setconcretetype` still
-    // reads this variable.
-    bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
-    bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
-    bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
     // Dual-gate subject isolation: `enter_subject_scope` is the
     // one-helper `complete_helpers` (`annrpython.py`) batch plus
     // `MixLevelHelperAnnotator.finish_annotate` (`annlowlevel.py`)
@@ -7902,6 +7927,14 @@ fn drive_lifted_subject(
     // completes only its own pending frontier. Foreign work is not
     // drained under this subject's name and is not inherited on Skip.
     let _subject_block_scope = annotator.enter_subject_scope();
+    // Same `getreturnvar` binding as the lifted callee, inside the
+    // subject scope so uncommitted Drop clears it with the rest of
+    // this subject's `annotated` rows. `MixLevelHelperAnnotator.getgraph`
+    // `setbinding`s the return var; `finish_annotate` then puts
+    // `returnblock` in `annotated`.
+    bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
+    bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
+    bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
     // Queue `graph.startblock` onto the orthodox `addpendingblock`
     // queue, mirroring how callees enter through
     // `pycall -> recursivecall -> addpendingblock`
@@ -7940,19 +7973,13 @@ fn drive_lifted_subject(
     // without reading `Variable.annotation`, so the block needs no
     // `flowin`; it only needs to appear in `annotator.annotated`.
     //
-    // Additionally, seed each inputarg with a `setbinding`-level
-    // annotation (`Impossible` when none is already present) so that
+    // Additionally, seed each unbound inputarg with `Impossible` so
     // a raising subject's `follow_raise_link` — which reaches the
     // same exceptblock via `addpendingblock` with `seen_before=true`
     // and routes to `mergeinputargs` — does not panic on the unbound
-    // `seed_variable(legacy_v)` inputargs from
-    // `flowspace_adapter.rs:1839`.  `setbinding` widens via the
-    // lattice's `contains` check, so an `Integer`-already-annotated
-    // slot stays `Integer`; a `None`-annotated slot becomes
-    // `Impossible`, which any later `mergeinputargs` widens to the
-    // real cell.  The `annotated[block] = Some(graph)` bare insert
-    // (the next block) keeps the pre-fix `specialize_block` walk
-    // semantic intact — the block is treated as already annotated
+    // `seed_variable` inputargs. A later `mergeinputargs` unions the
+    // real cell. The `annotated[block] = Some(graph)` insert keeps
+    // the `specialize_block` walk: the block is already annotated
     // and never enters `complete_pending_blocks`.
     {
         let blk = exceptblock.borrow();
@@ -26284,6 +26311,15 @@ mod tests {
         assert!(
             matches!(result, SomeValue::None_(_)),
             "recursivecall must return s_None once the unit return var is bound, got {result:?}"
+        );
+        let returnblock = graph.borrow().returnblock.clone();
+        let bkey = crate::flowspace::model::BlockKey::of(&returnblock);
+        assert!(
+            matches!(
+                ann.annotated.borrow().get(&bkey),
+                Some(Some(g)) if std::rc::Rc::ptr_eq(g, &graph)
+            ),
+            "MixLevelHelperAnnotator.finish_annotate marks returnblock"
         );
     }
 
