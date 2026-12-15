@@ -4996,7 +4996,7 @@ fn trace_and_compile_from_bridge_body(
     };
     if last_bridge_is_exception_guard {
         let (driver, _) = crate::eval::driver_pair();
-        driver.attempt().last_bridge_is_exception_guard = false;
+        driver.attempt_mut().last_bridge_is_exception_guard = false;
     }
 
     // `pyjitpl.py _prepare_exception_resumption`: `exception` is
