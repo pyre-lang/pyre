@@ -11445,13 +11445,19 @@ impl<S: JitState> JitDriver<S> {
         // portal fills two reds on every call (`interp_jit.py` `frame`, `ec`).
         let mut scratch = self.take_entry_scratch();
         let filled_without_meta = state.fill_entry_reds_without_meta(&mut scratch.live_values);
-        // `warmstate.py execute_assembler` keeps no stored meta.
-        let live_meta = state.build_meta(target_pc, env);
-        let meta: &S::Meta = &live_meta;
+        // `warmstate.py execute_assembler` keeps no stored meta. Build it
+        // lazily only when a cold descriptor lookup, fallback red extraction,
+        // or active recording needs it.
+        let mut live_meta: Option<S::Meta> = None;
         // The cached descriptor's `Arc` stays on the driver, as on the
         // back-edge entry: cloning it here bumped and dropped the count on
         // every call.
-        let descriptor_ptr = self.driver_descriptor_ptr(state, meta);
+        let descriptor_ptr = if let Some(cached) = self.descriptor_cache.as_ref() {
+            cached.as_ref().map(std::sync::Arc::as_ptr)
+        } else {
+            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+            self.init_driver_descriptor_ptr(state, meta)
+        };
         let descriptor = unsafe { descriptor_ptr.map(|ptr| &*ptr) };
         // Resolved here with the descriptor and carried to both ends of
         // the run; see `sync_before` for why it is not asked for twice.
@@ -11459,23 +11465,51 @@ impl<S: JitState> JitDriver<S> {
         // warmstate.py maybe_compile_and_run enters execute_token when the
         // procedure token exists. `is_compatible` runs only for a frontend
         // whose fill declined, so `is_compatible` can still run.
-        if !filled_without_meta && !state.is_compatible(meta) {
-            if crate::majit_log_enabled() {
-                eprintln!(
-                    "[jit][run-compiled-skip] key={} reason=incompatible-state target_pc={}",
-                    green_key, target_pc
-                );
+        if !filled_without_meta {
+            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+            if !state.is_compatible(meta) {
+                if crate::majit_log_enabled() {
+                    eprintln!(
+                        "[jit][run-compiled-skip] key={} reason=incompatible-state target_pc={}",
+                        green_key, target_pc
+                    );
+                }
+                self.entry_scratch_out(scratch);
+                return DetailedDriverRunOutcome::Abort {
+                    restored: false,
+                    via_blackhole: false,
+                };
             }
-            self.entry_scratch_out(scratch);
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
         }
         let recording = self.recording_attempt_ptr();
         let saved_vable_root = Self::save_trace_vable_ptr_at(recording);
         let saved_vable_ptr = &saved_vable_root;
-        if !self.sync_before(state, meta, vable, recording) {
+        let synced = if recording.is_null() {
+            match vable {
+                None => true,
+                Some(v) => {
+                    if let Some(info) = self.this_driver_virtualizable_info() {
+                        if let Some(ok) =
+                            state.sync_virtualizable_before_jit_without_meta(&v.name, info)
+                        {
+                            ok
+                        } else {
+                            let meta =
+                                live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+                            self.sync_before(state, meta, vable, recording)
+                        }
+                    } else {
+                        let meta =
+                            live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+                        self.sync_before(state, meta, vable, recording)
+                    }
+                }
+            }
+        } else {
+            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+            self.sync_before(state, meta, vable, recording)
+        };
+        if !synced {
             if crate::majit_log_enabled() {
                 eprintln!(
                     "[jit][run-compiled-abort] key={} reason=sync-before target_pc={}",
@@ -11489,6 +11523,7 @@ impl<S: JitState> JitDriver<S> {
             };
         }
         if !filled_without_meta {
+            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
             scratch.live_values.clear();
             state.extract_live_values_into(
                 meta,
@@ -11520,30 +11555,33 @@ impl<S: JitState> JitDriver<S> {
                 via_blackhole: false,
             };
         }
-        if !self.extend_compiled_live_values_into(
-            procedure_token,
-            state,
-            meta,
-            vable,
-            &mut scratch.live_values,
-            &mut scratch.vable_boxes,
-            &mut scratch.vable_lengths,
-        ) {
-            if crate::majit_log_enabled() {
-                eprintln!(
-                    "[jit][run-compiled-abort] key={} reason=extend-live-values target_pc={}",
-                    green_key, target_pc
-                );
+        if procedure_token.inputarg_types().len() > scratch.live_values.len() {
+            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+            if !self.extend_compiled_live_values_into(
+                procedure_token,
+                state,
+                meta,
+                vable,
+                &mut scratch.live_values,
+                &mut scratch.vable_boxes,
+                &mut scratch.vable_lengths,
+            ) {
+                if crate::majit_log_enabled() {
+                    eprintln!(
+                        "[jit][run-compiled-abort] key={} reason=extend-live-values target_pc={}",
+                        green_key, target_pc
+                    );
+                }
+                Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
+                self.entry_scratch_out(scratch);
+                return DetailedDriverRunOutcome::Abort {
+                    restored: false,
+                    via_blackhole: false,
+                };
             }
-            Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
-            self.entry_scratch_out(scratch);
-            return DetailedDriverRunOutcome::Abort {
-                restored: false,
-                via_blackhole: false,
-            };
         }
         pre_run();
-        let mut result = self.meta_shared.run_compiled_detailed_with_token_on_driver(
+        let mut result = self.meta_shared.run_compiled_with_token_on_driver(
             green_key,
             procedure_token,
             &scratch.live_values,
@@ -11582,30 +11620,27 @@ impl<S: JitState> JitDriver<S> {
         }
 
         let descr_arc = descr_arc.expect("a guard exit carries its descr");
+        drop(result);
 
         // compile.py handle_fail / must_compile: single tick+check.
-        // Guard-failure: decode from the deadframe after the split, for
-        // callers that still take `GuardFailure.raw_values` (eval.rs).
+        // Leave exit slots in `deadframe` (`compile.py ResumeGuardDescr.handle_fail`)
+        // unless bridging, guard logging, or a dense-vector backend needs them.
         let fd: &dyn majit_ir::FailDescr = descr_arc
             .as_fail_descr()
             .expect("a guard exit carries a FailDescr");
-        let raw_values = deadframe
-            .as_ref()
-            .map(|frame| self.meta_shared.raw_exit_slots_from_deadframe(frame, fd))
-            .unwrap_or_default();
-        drop(result);
         let fallback_green_key = majit_backend::descr_owning_green_key(fd).unwrap_or(green_key);
         // Carried off the result — see the sibling run loop.
         let owning_key = descr_owning_key.unwrap_or(fallback_green_key);
         // `warmstate.py execute_assembler` passes this driver's
         // `jitdriver_sd` into `handle_fail`.
         let jitdriver_sd = self.index().unwrap_or(0);
-        let (must_compile, owning_key) = self.meta_shared.must_compile_with_owning_key(
+        let (must_compile, owning_key) = self.meta_shared.must_compile_with_owning_key_on_frame(
             &descr_arc,
-            &raw_values,
+            &[],
             guard_value_operand,
             owning_key,
             jitdriver_sd,
+            deadframe.as_ref(),
         );
         // compile.py AbstractResumeGuardDescr.handle_fail:
         // `must_compile and not stack_almost_full`. `no_bridge_enabled()`
@@ -11618,6 +11653,23 @@ impl<S: JitState> JitDriver<S> {
             && !majit_metainterp::MetaInterp::<S::Meta>::stack_almost_full()
             && !no_bridge_enabled()
             && bridge_fuel_take();
+
+        let needs_raw_values = should_bridge
+            || guardlog_enabled()
+            || deadframe
+                .as_ref()
+                .and_then(|frame| {
+                    majit_backend::fail_arg_source_from_frame(frame, fd, fd.fail_arg_types().len())
+                })
+                .is_none();
+        let raw_values = if needs_raw_values {
+            deadframe
+                .as_ref()
+                .map(|frame| self.meta_shared.raw_exit_slots_from_deadframe(frame, fd))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Same `@@@GUARD` line the sibling loops emit. Without it this loop —
         // the one pyre reaches — had no per-guard-failure trace at all, so
@@ -18025,6 +18077,117 @@ mod tests {
             0,
             "raw red path must not call extract_live_values_into"
         );
+    }
+
+    #[test]
+    fn run_compiled_detailed_with_bridge_token_skips_build_meta_once_descriptor_cached() {
+        let _test_gil = crate::test_gil();
+        let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
+        let token = driver
+            .runnable_procedure_token(hash)
+            .expect("the cell still holds a this-driver token");
+
+        let mut warm = TypedRestoreState {
+            live_values: vec![4],
+            ..Default::default()
+        };
+        // First entry populates `driver.descriptor_cache`.
+        let _ =
+            driver.run_compiled_detailed_with_bridge_token(hash, &token, 0, &mut warm, &(), || {});
+
+        let mut hot = TypedRestoreState {
+            live_values: vec![4],
+            ..Default::default()
+        };
+        let outcome =
+            driver.run_compiled_detailed_with_bridge_token(hash, &token, 0, &mut hot, &(), || {});
+        assert!(matches!(
+            outcome,
+            DetailedDriverRunOutcome::GuardFailure { .. }
+        ));
+        assert_eq!(
+            hot.build_meta_calls.get(),
+            0,
+            "warmed descriptor cache + fill_entry_reds_without_meta must skip build_meta"
+        );
+    }
+
+    #[test]
+    fn run_compiled_detailed_with_bridge_token_leaves_raw_values_empty_unless_bridging() {
+        let _test_gil = crate::test_gil();
+        let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
+        driver.attempt().meta.set_trace_eagerness(10);
+        let token = driver
+            .runnable_procedure_token(hash)
+            .expect("the cell still holds a this-driver token");
+
+        // GuardFalse fails on `1`. With `trace_eagerness(10)` the first exit
+        // must not bridge, so `dynasm`/`cranelift` keep `raw_values` empty and
+        // read directly off `deadframe` in `resume_in_blackhole`.
+        let mut no_bridge_state = TypedRestoreState {
+            live_values: vec![1],
+            ..Default::default()
+        };
+        let no_bridge_outcome = driver.run_compiled_detailed_with_bridge_token(
+            hash,
+            &token,
+            0,
+            &mut no_bridge_state,
+            &(),
+            || {},
+        );
+        match no_bridge_outcome {
+            DetailedDriverRunOutcome::GuardFailure {
+                descr_arc,
+                should_bridge,
+                raw_values,
+                deadframe,
+                ..
+            } => {
+                assert!(!should_bridge);
+                let fd = descr_arc.as_fail_descr().expect("fail descr");
+                let has_direct_source = deadframe.as_ref().is_some_and(|frame| {
+                    majit_backend::fail_arg_source_from_frame(frame, fd, fd.fail_arg_types().len())
+                        .is_some()
+                });
+                if has_direct_source {
+                    assert!(
+                        raw_values.is_empty(),
+                        "non-bridging guard exit with live deadframe source must not materialize raw_values"
+                    );
+                } else {
+                    assert_eq!(raw_values, vec![1]);
+                }
+            }
+            _ => panic!("expected GuardFailure on failing GuardFalse"),
+        }
+
+        // Now force `should_bridge == true` by setting `trace_eagerness(1)` and
+        // failing again: `raw_values` must be materialized for bridge tracing.
+        driver.attempt().meta.set_trace_eagerness(1);
+        let mut bridge_state = TypedRestoreState {
+            live_values: vec![1],
+            ..Default::default()
+        };
+        let bridge_outcome = driver.run_compiled_detailed_with_bridge_token(
+            hash,
+            &token,
+            0,
+            &mut bridge_state,
+            &(),
+            || {},
+        );
+        match bridge_outcome {
+            DetailedDriverRunOutcome::GuardFailure {
+                should_bridge,
+                raw_values,
+                ..
+            } => {
+                assert!(should_bridge);
+                assert_eq!(raw_values, vec![1]);
+            }
+            _ => panic!("expected GuardFailure on failing GuardFalse"),
+        }
     }
 
     #[test]
