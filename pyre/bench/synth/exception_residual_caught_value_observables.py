@@ -16,6 +16,7 @@
 # the observables themselves; the last iteration's are printed.  `mixed`
 # changes its source after SWITCH iterations, so the guards on the exception
 # class fail once the loop is compiled.
+import gc
 import sys
 
 N = 2400
@@ -204,6 +205,12 @@ def drive(fn, n):
 
 def main():
     for fn in SCENARIOS:
+        # `must_compile` keys a failing ref GUARD_VALUE by the object's
+        # address (compile.py `lltype.cast_ptr_to_int`). Promote the code
+        # objects the scenario guards on, so a minor collection does not move
+        # one mid-burst and restart its counter at a point set by the nursery
+        # size.
+        gc.collect()
         acc, last = drive(fn, N)
         print(fn.__name__, acc, last)
     print('exc', sys.exc_info())
