@@ -6112,7 +6112,7 @@ pub struct ResumeDataDirectReader<'a> {
     /// GC jitframe. When `deadframe_owner` is set, that owner slot is
     /// the only root for the jitframe; bind does not push a copy.
     deadframe_on_heap: bool,
-    deadframe_root_base_depth: Option<usize>,
+    deadframe_roots: Option<majit_gc::shadow_stack::ResumeRefRootsDepthGuard>,
     // resume.py:1358 resume_after_guard_not_forced
     //   0: not a GUARD_NOT_FORCED
     //   1: in handle_async_forcing
@@ -6163,9 +6163,7 @@ pub struct DeadframeRootGuard<'r, 'a> {
 
 impl Drop for DeadframeRootGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(depth) = self.reader.deadframe_root_base_depth.take() {
-            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
-        }
+        self.reader.deadframe_roots.take();
     }
 }
 
@@ -7380,7 +7378,7 @@ impl<'a> ResumeDataDirectReader<'a> {
             deadframe_rd_locs,
             deadframe_slice,
             deadframe_on_heap,
-            deadframe_root_base_depth: None,
+            deadframe_roots: None,
             resume_after_guard_not_forced,
             rd_virtuals: None,
             virtuals_cache,
@@ -7404,25 +7402,25 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// numbering is still pushed. Host blocks are not GCREFs.
     #[must_use]
     pub fn bind_deadframe_root(&mut self) -> DeadframeRootGuard<'_, 'a> {
-        if self.deadframe_root_base_depth.is_none() {
+        if self.deadframe_roots.is_none() {
             let root_deadframe =
                 self.deadframe_owner.is_none() && self.deadframe_on_heap && self.deadframe != 0;
             let root_numbering = self.resumecodereader.has_gc_code();
             if root_deadframe || root_numbering {
-                self.deadframe_root_base_depth =
-                    Some(majit_gc::shadow_stack::resume_ref_roots_depth());
+                // SAFETY: the reader is a stack value; the guard drops before
+                // this thread's TLS destructors (`ResumeRefRootsDepthGuard::enter`).
+                let g = unsafe { majit_gc::shadow_stack::ResumeRefRootsDepthGuard::enter() };
                 if root_deadframe {
                     unsafe {
-                        majit_gc::shadow_stack::push_resume_ref_roots(std::slice::from_mut(
-                            &mut self.deadframe,
-                        ));
+                        g.push_roots(std::slice::from_mut(&mut self.deadframe));
                     }
                 }
                 if let Some(code) = self.resumecodereader.gc_code_mut() {
                     unsafe {
-                        majit_gc::shadow_stack::push_resume_ref_root(code);
+                        g.push_root(code);
                     }
                 }
+                self.deadframe_roots = Some(g);
             }
         }
         DeadframeRootGuard { reader: self }
@@ -8602,9 +8600,7 @@ impl Drop for ResumeDataDirectReader<'_> {
         if let Some(depth) = self.virtualizable_root_base_depth {
             majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
         }
-        if let Some(depth) = self.deadframe_root_base_depth {
-            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
-        }
+        self.deadframe_roots.take();
     }
 }
 

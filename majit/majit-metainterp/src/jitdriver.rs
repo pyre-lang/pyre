@@ -2372,14 +2372,26 @@ struct SavedVablePtr {
 }
 
 impl SavedVablePtr {
+    /// No recording context (`present == false`).
+    #[inline(always)]
+    fn absent() -> Self {
+        Self {
+            present: false,
+            raw: std::ptr::null(),
+            root: None,
+        }
+    }
+
+    #[inline(always)]
     fn from_optional(ptr: Option<*const u8>) -> Self {
-        let Some(ptr) = ptr else {
-            return Self {
-                present: false,
-                raw: std::ptr::null(),
-                root: None,
-            };
-        };
+        match ptr {
+            None => Self::absent(),
+            Some(ptr) => Self::from_present(ptr),
+        }
+    }
+
+    #[inline(never)]
+    fn from_present(ptr: *const u8) -> Self {
         if ptr.is_null() {
             return Self {
                 present: true,
@@ -8174,7 +8186,7 @@ impl<S: JitState> JitDriver<S> {
                                 None,
                                 0,
                                 portal_rca_enabled(),
-                                &SavedVablePtr::from_optional(None),
+                                &SavedVablePtr::absent(),
                             );
                             if let Some(slot) = compiled_meta_out.as_mut() {
                                 **slot = Some(live_meta);
@@ -8560,7 +8572,7 @@ impl<S: JitState> JitDriver<S> {
     /// `warmstate.py execute_assembler` after `func_execute_token` returns a
     /// deadframe: `fail_descr.handle_fail(deadframe, ...)`.
     ///
-    /// One class dispatch (`FailDescr::handle_fail_is_plain_resume_guard`),
+    /// One class dispatch (`FailDescr::plain_resume_guard_storage`),
     /// matching the virtual `handle_fail`. Plain `ResumeGuardDescr` /
     /// `ResumeAtPositionDescr` with no heap virtualizable (none, or one
     /// without a `vable_token`) take the straight-line function; Forced /
@@ -8584,7 +8596,7 @@ impl<S: JitState> JitDriver<S> {
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
         // the non-plain path that still needs a shared hold.
         let fd = self.attempt().meta.backend().get_latest_descr(&frame);
-        if fd.handle_fail_is_plain_resume_guard() {
+        if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
             // `compile.py ResumeGuardDescr.handle_fail` has one body. A
             // driver whose virtualizable carries no `vable_token` (a
             // state-field machine) has no heap virtualizable to force, so it
@@ -8613,8 +8625,6 @@ impl<S: JitState> JitDriver<S> {
                 if restore {
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                 }
-                let rgd = crate::compile::resume_guard_from_fail(fd)
-                    .expect("plain handle_fail is ResumeGuardDescr");
                 return self.handle_fail(
                     &frame,
                     green_key,
@@ -9210,7 +9220,8 @@ impl<S: JitState> JitDriver<S> {
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
         let cpu = self.attempt().meta.blackhole_cpu();
         let jitdrivers_sd = bh_jitdrivers_sd(&self.attempt().meta.staticdata);
-        let vrefinfo = self.attempt().meta.staticdata.virtualref_info();
+        let vrefinfo: *const crate::virtualref::VirtualRefInfo =
+            self.attempt().meta.staticdata.virtualref_info_ref();
         let (mut bh, vable_ptr) = {
             let attempt = self.attempt();
             let liveness_info = attempt.meta.staticdata.liveness_info();
@@ -9228,7 +9239,8 @@ impl<S: JitState> JitDriver<S> {
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
-                Some(&vrefinfo as &dyn crate::resume::VRefInfo),
+                // SAFETY: `set_virtualref_info` runs only during setup.
+                Some(unsafe { &*vrefinfo } as &dyn crate::resume::VRefInfo),
                 vinfo
                     .as_ref()
                     .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
@@ -10750,7 +10762,7 @@ impl<S: JitState> JitDriver<S> {
     #[inline(always)]
     fn save_trace_vable_ptr_at(recording: *mut TraceAttempt<S>) -> SavedVablePtr {
         if recording.is_null() {
-            return SavedVablePtr::from_optional(None);
+            return SavedVablePtr::absent();
         }
         Self::save_trace_vable_ptr_at_recording(recording)
     }
@@ -12496,7 +12508,7 @@ impl<S: JitState> JitDriver<S> {
         // compiled call already returned, and the caller had no saved
         // local. Absent, not a present null — restore clears lengths
         // only in that case.
-        let saved_vable = SavedVablePtr::from_optional(None);
+        let saved_vable = SavedVablePtr::absent();
         SteadyCompiledEntry::Done(
             self.dispatch_handle_fail(
                 cell_key,
@@ -14951,7 +14963,7 @@ mod tests {
         driver.attempt().meta.set_vable_array_lengths(vec![3]);
         JitDriver::<CountingDoorState>::restore_trace_vable_ptr_at(
             driver.ensure_attempt(),
-            &SavedVablePtr::from_optional(None),
+            &SavedVablePtr::absent(),
         );
         assert!(driver.attempt().meta.pending_vable_ptr.is_null());
         assert!(

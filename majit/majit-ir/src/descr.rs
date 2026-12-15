@@ -5899,11 +5899,16 @@ pub trait FailDescr: Descr {
         HandleFailClass::Other
     }
 
+    /// `compile.py` `ResumeGuardDescr.handle_fail` runs on `self`. The
+    /// address of the `ResumeGuardDescr` storage when this descr takes that
+    /// plain path, `None` otherwise. `majit-ir` cannot name the type, so the
+    /// caller that can casts it back.
+    ///
     /// `ResumeGuardDescr.handle_fail` / `ResumeAtPositionDescr` (inherits).
-    /// Default `false`. `ResumeGuardExcDescr::as_any` returns the inner
+    /// Default `None`. `ResumeGuardExcDescr::as_any` returns the inner
     /// `ResumeGuardDescr`, so a TypeId downcast cannot be the selector.
-    fn handle_fail_is_plain_resume_guard(&self) -> bool {
-        false
+    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
+        None
     }
 
     /// `compile.py` `ExitFrameWithExceptionDescrRef` parity:

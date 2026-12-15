@@ -15705,6 +15705,7 @@ impl<M: Clone> MetaInterp<M> {
     /// clear). `deadframe` is the live frame for that arm;
     /// `guard_value_operand` is the already-decoded word for tests and
     /// the dense-vector backends.
+    #[inline(never)]
     pub fn must_compile_resume_guard(
         &mut self,
         rgd: &crate::compile::ResumeGuardDescr,
@@ -15742,7 +15743,15 @@ impl<M: Clone> MetaInterp<M> {
         // warmrunnerdesc.jitcounter.tick. jitdriver_sd is the
         // handle_fail argument, not rd_loop_token.outermost_jitdriver_sd.
         // warmspot.py make_enter_function(jd) already installed the slot.
-        let fired = Self::jd_warmstate(&self.staticdata, jitdriver_sd).tick_guard_failure(hash);
+        let fired = self
+            .staticdata
+            .with_jitdriver_sd(jitdriver_sd, |jd| {
+                jd.warmstate
+                    .as_ref()
+                    .map(|ws| ws.borrow_mut().tick_guard_failure(hash))
+            })
+            .flatten()
+            .expect("make_enter_function has not run for this jitdriver_sd");
         if fired {
             crate::mc_diag_bump(4);
         }
@@ -23087,6 +23096,11 @@ impl MetaInterpStaticData {
     pub fn virtualref_info(&self) -> crate::virtualref::VirtualRefInfo {
         let info = unsafe { &*self.virtualref_info.get() };
         info.clone()
+    }
+    /// `metainterp_sd.virtualref_info` read in place. `set_virtualref_info`
+    /// runs only during setup, never while a resume holds this borrow.
+    pub fn virtualref_info_ref(&self) -> &crate::virtualref::VirtualRefInfo {
+        unsafe { &*self.virtualref_info.get() }
     }
     /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn set_virtualref_info(&self, info: crate::virtualref::VirtualRefInfo) {

@@ -342,8 +342,8 @@ impl FailDescr for ResumeGuardDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::ResumeGuard
     }
-    fn handle_fail_is_plain_resume_guard(&self) -> bool {
-        true
+    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
+        Some(std::ptr::NonNull::from(self).cast())
     }
     fn bridge_declined_terminally(&self) -> bool {
         self.bridge_declined_terminally.load(Ordering::Acquire)

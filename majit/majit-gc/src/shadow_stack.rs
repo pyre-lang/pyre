@@ -2314,7 +2314,9 @@ pub unsafe fn register_bh_interp_with_live(
 pub fn unregister_bh_interp(regs: *const Vec<i64>) {
     let _ = BH_INTERP_ROOTS.try_with(|roots| {
         let mut roots = roots.borrow_mut();
-        if let Some(pos) = roots.iter().position(|e| std::ptr::eq(e.regs, regs)) {
+        if roots.last().is_some_and(|e| std::ptr::eq(e.regs, regs)) {
+            roots.pop();
+        } else if let Some(pos) = roots.iter().rposition(|e| std::ptr::eq(e.regs, regs)) {
             roots.swap_remove(pos);
         }
     });
@@ -2483,6 +2485,17 @@ impl ResumeRefRoots {
 /// The slot must remain alive and stationary until `pop_resume_ref_roots_to`.
 #[inline]
 pub unsafe fn push_resume_ref_root(slot: &mut GcRef) {
+    RESUME_REF_ROOTS_STACK.with(|ss| {
+        // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
+        unsafe { push_root_into(ss.entries.get(), slot) };
+    });
+}
+
+/// # Safety
+/// `entries` must be this thread's resume-root Vec. The slot must remain
+/// alive and stationary until `pop_resume_ref_roots_to`.
+#[inline]
+unsafe fn push_root_into(entries: *mut Vec<ResumeRefRoots>, slot: &mut GcRef) {
     debug_assert!(
         !crate::gc_is_nursery_object(slot as *mut GcRef as usize),
         "GC BUG: resume root field points inside the movable nursery",
@@ -2494,16 +2507,14 @@ pub unsafe fn push_resume_ref_root(slot: &mut GcRef) {
             "GC BUG: poisoned resume root field"
         );
     }
-    RESUME_REF_ROOTS_STACK.with(|ss| {
-        // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
-        unsafe {
-            (*ss.entries.get()).push(ResumeRefRoots {
-                ptr: (slot as *mut GcRef).cast(),
-                len: 1,
-                stride: std::mem::size_of::<GcRef>(),
-            });
-        }
-    });
+    // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
+    unsafe {
+        (*entries).push(ResumeRefRoots {
+            ptr: (slot as *mut GcRef).cast(),
+            len: 1,
+            stride: std::mem::size_of::<GcRef>(),
+        });
+    }
 }
 
 /// Register a ref slice as a GC root for the blackhole resume
@@ -2521,6 +2532,22 @@ pub unsafe fn push_resume_ref_root(slot: &mut GcRef) {
 #[inline]
 #[track_caller]
 pub unsafe fn push_resume_ref_roots(slice: &mut [i64]) {
+    if slice.is_empty() {
+        return;
+    }
+    RESUME_REF_ROOTS_STACK.with(|ss| {
+        // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
+        unsafe { push_roots_into(ss.entries.get(), slice) };
+    });
+}
+
+/// # Safety
+/// `entries` must be this thread's resume-root Vec. `slice` must remain
+/// alive and at a fixed address until the matching `pop_resume_ref_roots_to`
+/// runs.
+#[inline]
+#[track_caller]
+unsafe fn push_roots_into(entries: *mut Vec<ResumeRefRoots>, slice: &mut [i64]) {
     // The entry captures `len` now; an empty slice has no slot to trace,
     // and `pop_resume_ref_roots_to` truncates to a depth, so skipping the
     // push leaves every enclosing scope balanced.
@@ -2545,16 +2572,14 @@ pub unsafe fn push_resume_ref_roots(slice: &mut [i64]) {
             );
         }
     }
-    RESUME_REF_ROOTS_STACK.with(|ss| {
-        // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
-        unsafe {
-            (*ss.entries.get()).push(ResumeRefRoots {
-                ptr: slice.as_mut_ptr().cast(),
-                len: slice.len(),
-                stride: std::mem::size_of::<i64>(),
-            });
-        }
-    });
+    // SAFETY: the stack is only touched by its own thread; other threads read it only with that mutator stopped.
+    unsafe {
+        (*entries).push(ResumeRefRoots {
+            ptr: slice.as_mut_ptr().cast(),
+            len: slice.len(),
+            stride: std::mem::size_of::<i64>(),
+        });
+    }
 }
 
 /// Register two ref slices in one TLS trip.
@@ -2642,6 +2667,32 @@ impl ResumeRefRootsDepthGuard {
                 base_depth: unsafe { (*stack).len() },
             }
         })
+    }
+
+    /// Register a pointer-width field through the cached stack pointer.
+    ///
+    /// # Safety
+    /// The slot must remain alive and stationary until `pop_resume_ref_roots_to`.
+    #[inline]
+    pub unsafe fn push_root(&self, slot: &mut GcRef) {
+        unsafe { push_root_into(self.stack, slot) }
+    }
+
+    /// Register a ref slice through the cached stack pointer.
+    ///
+    /// # Safety
+    /// `slice` must remain alive and at a fixed address until the matching
+    /// `pop_resume_ref_roots_to` runs.  Both the `virtuals_cache` and a
+    /// blackhole frame's `registers_r` are stable after allocation
+    /// (`prepare_virtuals` / `setposition` size them once; later fills only
+    /// index), so the captured pointer stays valid for the whole window.
+    /// A pooled interpreter's `registers_r` is not this case: `setposition`
+    /// may grow the Vec, so `register_bh_interp_with_live` walks the live
+    /// `*mut Vec` instead of a frozen data pointer.
+    #[inline]
+    #[track_caller]
+    pub unsafe fn push_roots(&self, slice: &mut [i64]) {
+        unsafe { push_roots_into(self.stack, slice) }
     }
 }
 

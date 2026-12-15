@@ -1230,7 +1230,7 @@ impl BlackholeInterpreter {
     /// by [`Self::get_tmpreg_r`] after the read (`blackhole.py
     /// BlackholeInterpreter.get_tmpreg_r`).
     #[inline]
-    pub fn cleanup_registers(&mut self) {
+    pub fn cleanup_registers(&mut self) -> usize {
         // blackhole.py: `for i in range(self.jitcode.num_regs_r()):
         // self.registers_r[i] = NULL`. The `min` keeps the old per-index
         // guard's no-panic behaviour for a bank shorter than the count.
@@ -1242,6 +1242,7 @@ impl BlackholeInterpreter {
         Self::null_live_ref_prefix(&mut self.registers_r[..n_r]);
         self.exception_last_value = 0;
         self.pending_exc = 0;
+        n_r
     }
 
     /// blackhole.py `get_current_position_info`.
@@ -3442,7 +3443,7 @@ impl BlackholeInterpBuilder {
     /// `blackhole.py` `BlackholeInterpBuilder.release_interp`
     #[inline(always)]
     pub fn release_interp(&mut self, mut interp: Box<BlackholeInterpreter>) {
-        interp.cleanup_registers();
+        let n_r = interp.cleanup_registers();
         // The walker visits `virtualizable_ptr` while this acquisition is
         // active; leave it null so a finished frame is not carried into the
         // next acquisition (`blackhole.py BlackholeInterpBuilder.release_interp`).
@@ -3466,7 +3467,8 @@ impl BlackholeInterpBuilder {
         // moving the constants it copied, and a later acquisition re-registers
         // whatever the bank still holds. Clear the whole ref bank:
         // `setposition_ref` copies the constants again before any run.
-        interp.registers_r.fill(0);
+        // `cleanup_registers` already nulled the first `n_r` slots.
+        interp.registers_r[n_r..].fill(0);
         // Upstream returns the interpreter object to the shared builder, but
         // its active shadow-stack roots belonged to this acquisition. Pyre's
         // manual registration is thread-owned, so retire it before the Box can

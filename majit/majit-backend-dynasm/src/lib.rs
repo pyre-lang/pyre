@@ -199,9 +199,26 @@ pub fn jit_threadlocalref_set(offset: i64, value: i64) {
 /// and `CALL_ASSEMBLER` reloads it for the callee.
 #[inline]
 pub(crate) fn jit_threadlocalref_base() -> *const i64 {
-    // Initialize this invocation's backing stack before its compiled header.
+    let tl = majit_rlib::rthread::threadlocalref_addr();
+    // `shadowstack.py` allocates a thread's root stack before that thread
+    // runs compiled code; here the first compiled entry allocates it. The
+    // top word lives in this container, so testing it needs no second TLS
+    // resolve.
+    let top = unsafe {
+        *(tl as *const u8)
+            .add(majit_gc::threadlocal::TLFIELD_JF_ROOT_STACK_TOP_OFS)
+            .cast::<usize>()
+    };
+    if top == 0 {
+        init_root_stack_cold();
+    }
+    tl as *const i64
+}
+
+#[cold]
+#[inline(never)]
+fn init_root_stack_cold() {
     majit_gc::shadow_stack::get_root_stack_top_addr();
-    majit_rlib::rthread::threadlocalref_addr()
 }
 
 // ── CALL_ASSEMBLER helper infrastructure ──

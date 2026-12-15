@@ -1981,6 +1981,17 @@ pub fn resume_guard_from_fail(fd: &dyn FailDescr) -> Option<&ResumeGuardDescr> {
     resume_guard_from_any(fd.as_any()?)
 }
 
+/// `compile.py` `handle_fail` on a plain `ResumeGuardDescr`: the storage
+/// `FailDescr::plain_resume_guard_storage` hands out.
+#[inline]
+pub fn plain_resume_guard(fd: &dyn FailDescr) -> Option<&ResumeGuardDescr> {
+    // SAFETY: only `ResumeGuardDescr` and `ResumeAtPositionDescr`
+    // implement `plain_resume_guard_storage`, and both point it at a
+    // `ResumeGuardDescr` that lives as long as `fd`.
+    fd.plain_resume_guard_storage()
+        .map(|p| unsafe { &*p.cast::<ResumeGuardDescr>().as_ptr() })
+}
+
 /// The `ResumeGuardDescr` inside a descr that either is one or is one of its
 /// tag-only newtypes.
 fn resume_guard_from_any(any: &dyn std::any::Any) -> Option<&ResumeGuardDescr> {
@@ -2051,8 +2062,8 @@ impl FailDescr for ResumeAtPositionDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::ResumeGuard
     }
-    fn handle_fail_is_plain_resume_guard(&self) -> bool {
-        true
+    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
+        Some(std::ptr::NonNull::from(&self.inner).cast())
     }
     fn bridge_declined_terminally(&self) -> bool {
         self.inner
@@ -4593,7 +4604,8 @@ mod fail_descr_tests {
             plain
                 .as_fail_descr()
                 .unwrap()
-                .handle_fail_is_plain_resume_guard()
+                .plain_resume_guard_storage()
+                .is_some()
         );
         assert_eq!(
             plain.as_fail_descr().unwrap().handle_fail_class(),
@@ -4615,7 +4627,8 @@ mod fail_descr_tests {
             !forced
                 .as_fail_descr()
                 .unwrap()
-                .handle_fail_is_plain_resume_guard()
+                .plain_resume_guard_storage()
+                .is_some()
         );
         assert_eq!(
             forced.as_fail_descr().unwrap().handle_fail_class(),
@@ -4644,7 +4657,8 @@ mod fail_descr_tests {
         assert!(
             !exc.as_fail_descr()
                 .unwrap()
-                .handle_fail_is_plain_resume_guard()
+                .plain_resume_guard_storage()
+                .is_some()
         );
         assert_eq!(
             exc.as_fail_descr().unwrap().handle_fail_class(),
