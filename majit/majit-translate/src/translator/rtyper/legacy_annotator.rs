@@ -864,12 +864,14 @@ fn is_bind(
 /// `binaryop.py is__default` computes `s_obj1.const is s_obj2.const`
 /// for any two constants. `ConstValue` does not record object identity
 /// for ints or strings, so the fold is skipped for those; both `None`,
-/// exactly one `None` against a non-None constant, and both
+/// exactly one `None` against a non-None constant, two bools, and both
 /// `HostObject` constants remain decidable.
 fn identity_is_fold(c1: &ConstValue, c2: &ConstValue) -> Option<bool> {
     match (c1, c2) {
         (ConstValue::None, ConstValue::None) => Some(true),
         (ConstValue::None, _) | (_, ConstValue::None) => Some(false),
+        // `True` and `False` are singletons.
+        (ConstValue::Bool(a), ConstValue::Bool(b)) => Some(a == b),
         (ConstValue::HostObject(a), ConstValue::HostObject(b)) => Some(a == b),
         _ => None,
     }
@@ -1005,21 +1007,25 @@ fn exitswitch_knowntypedata(exitswitch: &Option<ExitSwitch>) -> (KnownTypeData, 
 }
 
 /// `knowntypedata.get(link.exitcase, {})`: the dict key is the exitcase
-/// value, so `True`, `1` and `r_uint(1)` collide. A bool switch keys by
-/// truth, an integer discriminant by the case constant.
+/// value under Python equality, so `True`, `1` and `r_uint(1)` collide
+/// while `2` matches neither `True` nor `False`. A bool switch's table is
+/// keyed by truth, an integer discriminant's by the case constant.
 fn exitcase_key(link: &Link, int_keyed: bool) -> Option<ExitCaseKey> {
-    let value = match link.exitcase.as_ref()? {
-        ExitCase::Bool(b) => ConstValue::Bool(*b),
-        ExitCase::Const(c) => c.clone(),
+    let n: i128 = match link.exitcase.as_ref()? {
+        ExitCase::Bool(b) => i128::from(*b),
+        ExitCase::Const(ConstValue::Bool(b)) => i128::from(*b),
+        ExitCase::Const(ConstValue::Int(i)) => i128::from(*i),
+        ExitCase::Const(ConstValue::UInt(i)) => i128::from(*i),
+        ExitCase::Const(ConstValue::Int128(i)) => *i,
+        ExitCase::Const(ConstValue::UInt128(i)) => i128::try_from(*i).ok()?,
         _ => return None,
     };
-    match value {
-        ConstValue::Bool(b) if int_keyed => Some(ExitCaseKey::Int(i128::from(b))),
-        ConstValue::Int(i) if int_keyed => Some(ExitCaseKey::Int(i128::from(i))),
-        ConstValue::UInt(i) if int_keyed => Some(ExitCaseKey::Int(i128::from(i))),
-        ConstValue::Bool(b) => Some(ExitCaseKey::Bool(b)),
-        ConstValue::Int(i) => Some(ExitCaseKey::Bool(i != 0)),
-        ConstValue::UInt(i) => Some(ExitCaseKey::Bool(i != 0)),
+    if int_keyed {
+        return Some(ExitCaseKey::Int(n));
+    }
+    match n {
+        0 => Some(ExitCaseKey::Bool(false)),
+        1 => Some(ExitCaseKey::Bool(true)),
         _ => None,
     }
 }
@@ -5981,6 +5987,35 @@ mod tests {
         assert_eq!(
             read_binding_some(&falsity).and_then(|s| s.const_().cloned()),
             Some(ConstValue::Bool(false)),
+        );
+    }
+
+    #[test]
+    fn exitcase_key_follows_python_dict_equality() {
+        // `knowntypedata.get(link.exitcase, {})`: `1 == True`, `2` matches
+        // neither truth key.
+        let mut graph = FunctionGraph::new("exitcase_key");
+        let target = graph.create_block();
+        let link = |case| Link::from_variables(&graph, vec![], target, Some(case));
+        assert_eq!(
+            exitcase_key(&link(ExitCase::Const(ConstValue::Int(1))), false),
+            Some(ExitCaseKey::Bool(true))
+        );
+        assert_eq!(
+            exitcase_key(&link(ExitCase::Const(ConstValue::UInt(0))), false),
+            Some(ExitCaseKey::Bool(false))
+        );
+        assert_eq!(
+            exitcase_key(&link(ExitCase::Const(ConstValue::Int(2))), false),
+            None
+        );
+        assert_eq!(
+            exitcase_key(&link(ExitCase::Const(ConstValue::Int(2))), true),
+            Some(ExitCaseKey::Int(2))
+        );
+        assert_eq!(
+            exitcase_key(&link(ExitCase::Bool(true)), true),
+            Some(ExitCaseKey::Int(1))
         );
     }
 

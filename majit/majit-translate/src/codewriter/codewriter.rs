@@ -284,86 +284,190 @@ fn skip_arm_tdc_then_resolve(
 /// `rnone.py` `pairtype(NoneRepr, Repr).convert_from_to` is
 /// `inputconst(r_to, None)`. A value the annotator narrowed to `s_None`
 /// (`follow_link` improving by an `is_` / `bool` `knowntypedata`) has
-/// `NoneRepr`, lowleveltype Void; a direct call converts it into the
-/// callee parameter repr (`rpbc.py` call rtyping, `hop.inputargs`) and
-/// `rtyper.py insert_link_conversions` into the link target's repr. Both
-/// become the typed null of that repr, placed at the block start where
-/// it cannot come after the block's `raising_op`.
+/// `NoneRepr`, lowleveltype Void. Every consumer converts it into its own
+/// repr: a call argument into the callee parameter (`rpbc.py`
+/// `FunctionReprBase.call`, `hop.inputargs`, for a direct call and an
+/// indirect-call family alike), a stored value into the field / item repr
+/// (`rclass.py InstanceRepr.rtype_setattr`, `rlist.py rtype_setitem`), a
+/// link arg into the target inputarg's repr (`rtyper.py
+/// insert_link_conversions`). The converted constant sits at the block
+/// start, where it cannot follow the block's `raising_op`.
 fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
     use crate::flowspace::model::Variable;
-    use crate::model::{ConcreteType, LinkArg, OpKind, SpaceOperation};
+    use crate::model::{ConcreteType, LinkArg, OpKind, SpaceOperation, ValueType};
     use majit_ir::value::Type;
 
-    fn is_none_repr(arg: &LinkArg) -> bool {
-        let LinkArg::Value(v) = arg else {
-            return false;
-        };
+    fn is_none_repr(v: &Variable) -> bool {
         FunctionGraph::concretetype_of(v) == ConcreteType::Void
             && matches!(
                 v.annotation.borrow().as_deref(),
                 Some(crate::annotator::model::SomeValue::None_(_))
             )
     }
-    fn typed_null(graph: &mut FunctionGraph, kind: ConcreteType) -> Option<(Variable, OpKind)> {
-        let op = match kind {
-            ConcreteType::GcRef => OpKind::ConstRefNull,
-            ConcreteType::Signed => OpKind::ConstInt(0),
+    fn is_none_arg(arg: &LinkArg) -> bool {
+        matches!(arg, LinkArg::Value(v) if is_none_repr(v))
+    }
+
+    /// `inputconst(r_to, None)` for a destination of type `ty`. A pointer
+    /// repr (GC instance, string, raw struct pointer) converts `None` to its
+    /// null; a number repr refuses it (`rint.py IntegerRepr.convert_const`,
+    /// `rfloat.py FloatRepr.convert_const`). A Void destination needs no
+    /// conversion, and `Unknown` / `State` name no repr to convert into.
+    fn none_constant(
+        graph: &mut FunctionGraph,
+        callcontrol: &CallControl,
+        ty: &ValueType,
+        nulls: &mut Vec<SpaceOperation>,
+    ) -> Option<Variable> {
+        match ty {
+            ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => {}
+            ValueType::Int
+            | ValueType::Unsigned
+            | ValueType::SingleFloat
+            | ValueType::Int128
+            | ValueType::UInt128
+            | ValueType::Bool
+            | ValueType::Float => {
+                panic!(
+                    "TyperError: convert_const(None) into a {ty:?} repr ({})",
+                    graph.name
+                )
+            }
+            _ => return None,
+        }
+        let (kind, op) = match callcontrol.value_type_kind(ty)? {
+            Type::Ref => (ConcreteType::GcRef, OpKind::ConstRefNull),
+            // A raw pointer word (`history.getkind` of a raw `Ptr` is int).
+            Type::Int => (ConcreteType::Signed, OpKind::ConstInt(0)),
             _ => return None,
         };
-        Some((graph.alloc_value_var_with_type(kind), op))
+        let var = graph.alloc_value_var_with_type(kind);
+        nulls.push(SpaceOperation {
+            result: Some(var.clone()),
+            kind: op,
+        });
+        Some(var)
     }
 
     for idx in 0..graph.blocks.len() {
         let mut nulls: Vec<SpaceOperation> = Vec::new();
-        let n_ops = graph.blocks[idx].operations.len();
-        for i in 0..n_ops {
-            let OpKind::Call { target, args, .. } = &graph.blocks[idx].operations[i].kind else {
-                continue;
-            };
-            if !args.iter().any(is_none_repr) {
-                continue;
-            }
-            let Some(kinds) = callcontrol.callee_arg_kinds(target) else {
-                continue;
-            };
-            let positions: Vec<(usize, ConcreteType)> = args
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| is_none_repr(a))
-                .filter_map(|(j, _)| match kinds.get(j).copied().flatten()? {
-                    Type::Ref => Some((j, ConcreteType::GcRef)),
-                    Type::Int => Some((j, ConcreteType::Signed)),
-                    _ => None,
-                })
-                .collect();
-            for (j, kind) in positions {
-                let Some((var, op)) = typed_null(graph, kind) else {
-                    continue;
-                };
-                nulls.push(SpaceOperation {
-                    result: Some(var.clone()),
-                    kind: op,
-                });
-                if let OpKind::Call { args, .. } = &mut graph.blocks[idx].operations[i].kind {
-                    args[j] = LinkArg::Value(var);
+        for i in 0..graph.blocks[idx].operations.len() {
+            match &graph.blocks[idx].operations[i].kind {
+                OpKind::Call { target, args, .. } => {
+                    if !args.iter().any(is_none_arg) {
+                        continue;
+                    }
+                    let Some(params) = callcontrol.callee_arg_types(target) else {
+                        continue;
+                    };
+                    let positions: Vec<usize> =
+                        (0..args.len()).filter(|&j| is_none_arg(&args[j])).collect();
+                    for j in positions {
+                        let Some(ty) = params.get(j) else {
+                            continue;
+                        };
+                        let Some(var) = none_constant(graph, callcontrol, ty, &mut nulls) else {
+                            continue;
+                        };
+                        if let OpKind::Call { args, .. } = &mut graph.blocks[idx].operations[i].kind
+                        {
+                            args[j] = LinkArg::Value(var);
+                        }
+                    }
                 }
+                OpKind::IndirectCall { args, graphs, .. } => {
+                    if !args.iter().any(is_none_repr) {
+                        continue;
+                    }
+                    let Some(params) = graphs
+                        .as_deref()
+                        .and_then(|graphs| callcontrol.family_arg_types(graphs))
+                    else {
+                        continue;
+                    };
+                    let positions: Vec<usize> = (0..args.len())
+                        .filter(|&j| is_none_repr(&args[j]))
+                        .collect();
+                    for j in positions {
+                        let Some(ty) = params.get(j) else {
+                            continue;
+                        };
+                        let Some(var) = none_constant(graph, callcontrol, ty, &mut nulls) else {
+                            continue;
+                        };
+                        if let OpKind::IndirectCall { args, .. } =
+                            &mut graph.blocks[idx].operations[i].kind
+                        {
+                            args[j] = var;
+                        }
+                    }
+                }
+                OpKind::FieldWrite { value, ty, .. }
+                | OpKind::VableFieldWrite { value, ty, .. }
+                | OpKind::ArrayWrite {
+                    value, item_ty: ty, ..
+                }
+                | OpKind::InteriorFieldWrite {
+                    value, item_ty: ty, ..
+                }
+                | OpKind::VableArrayWrite {
+                    value, item_ty: ty, ..
+                } => {
+                    if !is_none_arg(value) {
+                        continue;
+                    }
+                    let ty = ty.clone();
+                    let Some(var) = none_constant(graph, callcontrol, &ty, &mut nulls) else {
+                        continue;
+                    };
+                    match &mut graph.blocks[idx].operations[i].kind {
+                        OpKind::FieldWrite { value, .. }
+                        | OpKind::VableFieldWrite { value, .. }
+                        | OpKind::ArrayWrite { value, .. }
+                        | OpKind::InteriorFieldWrite { value, .. }
+                        | OpKind::VableArrayWrite { value, .. } => *value = LinkArg::Value(var),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => {}
             }
         }
+        // `insert_link_conversions`: the target inputarg's repr is the one
+        // its committed concretetype names; a number repr refuses `None`.
         for ei in 0..graph.blocks[idx].exits.len() {
             let link = &graph.blocks[idx].exits[ei];
-            let target = link.target;
-            let positions: Vec<(usize, ConcreteType)> = link
+            let positions: Vec<(usize, ConcreteType, bool)> = link
                 .args
                 .iter()
-                .zip(graph.block(target).inputargs.iter())
+                .zip(graph.block(link.target).inputargs.iter())
                 .enumerate()
-                .filter(|(_, (src, _))| is_none_repr(src))
-                .map(|(j, (_, dst))| (j, FunctionGraph::concretetype_of(dst)))
+                .filter(|(_, (src, _))| is_none_arg(src))
+                .map(|(j, (_, dst))| {
+                    let number = matches!(
+                        dst.annotation.borrow().as_deref(),
+                        Some(
+                            crate::annotator::model::SomeValue::Integer(_)
+                                | crate::annotator::model::SomeValue::Bool(_)
+                                | crate::annotator::model::SomeValue::Float(_)
+                                | crate::annotator::model::SomeValue::SingleFloat(_)
+                        )
+                    );
+                    (j, FunctionGraph::concretetype_of(dst), number)
+                })
                 .collect();
-            for (j, kind) in positions {
-                let Some((var, op)) = typed_null(graph, kind) else {
-                    continue;
+            for (j, kind, number) in positions {
+                if number {
+                    panic!(
+                        "TyperError: convert_const(None) into a {kind:?} number repr ({})",
+                        graph.name
+                    );
+                }
+                let op = match kind {
+                    ConcreteType::GcRef => OpKind::ConstRefNull,
+                    ConcreteType::Signed => OpKind::ConstInt(0),
+                    _ => continue,
                 };
+                let var = graph.alloc_value_var_with_type(kind);
                 nulls.push(SpaceOperation {
                     result: Some(var.clone()),
                     kind: op,
@@ -3300,6 +3404,69 @@ mod skip_arm_tdc_order_tests {
     use crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper;
     use std::collections::HashSet;
     use std::rc::Rc;
+
+    fn none_repr_var(graph: &mut FunctionGraph) -> crate::flowspace::model::Variable {
+        let v = graph.alloc_value_var_with_type(crate::model::ConcreteType::Void);
+        *v.annotation.borrow_mut() = Some(Rc::new(crate::annotator::model::s_none()));
+        v
+    }
+
+    #[test]
+    fn none_repr_store_becomes_the_typed_null_of_the_field() {
+        // `rclass.py InstanceRepr.rtype_setattr`: `hop.inputargs(self, Void,
+        // r_value)` converts a `NoneRepr` value through `rnone.py
+        // pairtype(NoneRepr, Repr).convert_from_to`, `inputconst(r_to, None)`.
+        let mut graph = FunctionGraph::new("none_store");
+        let entry = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph.push_inputarg_var(entry, base.clone());
+        let x = none_repr_var(&mut graph);
+        graph.push_inputarg_var(entry, x.clone());
+        let _ = graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("f", Some("Owner".to_string())),
+                value: crate::model::LinkArg::Value(x),
+                ty: crate::model::ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
+        let ops = &graph.block(entry).operations;
+        let Some(OpKind::FieldWrite {
+            value: crate::model::LinkArg::Value(stored),
+            ..
+        }) = ops
+            .iter()
+            .map(|op| &op.kind)
+            .find(|k| matches!(k, OpKind::FieldWrite { .. }))
+        else {
+            panic!("FieldWrite survives");
+        };
+        assert!(ops.iter().any(|op| {
+            matches!(op.kind, OpKind::ConstRefNull) && op.result.as_ref() == Some(stored)
+        }));
+    }
+
+    #[test]
+    #[should_panic(expected = "TyperError: convert_const(None)")]
+    fn none_repr_into_an_integer_repr_is_refused() {
+        // `rint.py IntegerRepr.convert_const` raises for `None`.
+        let mut graph = FunctionGraph::new("none_into_int");
+        let entry = graph.startblock;
+        let x = none_repr_var(&mut graph);
+        graph.push_inputarg_var(entry, x.clone());
+        let (target, args) = graph.create_block_with_arg_vars(1);
+        *args[0].annotation.borrow_mut() =
+            Some(Rc::new(crate::annotator::model::SomeValue::Integer(
+                crate::annotator::model::SomeInteger::new(false, false),
+            )));
+        graph.set_goto(entry, target, vec![x]);
+        graph.set_return(target, None);
+        super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
+    }
 
     #[test]
     fn skip_arm_tdc_then_resolve_cuts_dead_switch_arm_before_resolve() {

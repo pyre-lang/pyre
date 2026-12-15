@@ -3523,11 +3523,12 @@ impl RPythonAnnotator {
                         super::super::flowspace::model::ConstValue::Bool(b) => {
                             Some(ExitCaseKey::Bool(*b))
                         }
-                        super::super::flowspace::model::ConstValue::Int(i) => {
-                            Some(ExitCaseKey::Bool(*i != 0))
+                        // `2` equals neither `True` nor `False`.
+                        super::super::flowspace::model::ConstValue::Int(i @ (0 | 1)) => {
+                            Some(ExitCaseKey::Bool(*i == 1))
                         }
-                        super::super::flowspace::model::ConstValue::UInt(i) => {
-                            Some(ExitCaseKey::Bool(*i != 0))
+                        super::super::flowspace::model::ConstValue::UInt(i @ (0 | 1)) => {
+                            Some(ExitCaseKey::Bool(*i == 1))
                         }
                         _ => None,
                     },

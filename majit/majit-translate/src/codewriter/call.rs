@@ -14275,17 +14275,33 @@ impl CallControl {
         Some((path, graph))
     }
 
-    /// Register kind of each parameter of `target`'s graph (`None` for a
-    /// Void parameter), the `FUNC.ARGS` that `rpbc.py` call rtyping
-    /// converts every argument into (`hop.inputargs`).
-    pub(crate) fn callee_arg_kinds(&self, target: &CallTarget) -> Option<Vec<Option<Type>>> {
+    /// Parameter types of `target`'s graph, the `FUNC.ARGS` that `rpbc.py`
+    /// call rtyping converts every argument into (`hop.inputargs`).
+    pub(crate) fn callee_arg_types(
+        &self,
+        target: &CallTarget,
+    ) -> Option<Vec<crate::model::ValueType>> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
-        Some(
-            graph_arg_types(&graph)
-                .iter()
-                .map(|ty| calldescr_type_of_value_type(ty, &self.raw_alloc_flavor_structs))
-                .collect(),
-        )
+        Some(graph_arg_types(&graph))
+    }
+
+    /// Parameter types shared by an indirect-call family (`rpbc.py`
+    /// `FunctionReprBase.call` converts through the family's `row_of_graphs`
+    /// signature): read off the first registered member.
+    pub(crate) fn family_arg_types(
+        &self,
+        graphs: &[CallPath],
+    ) -> Option<Vec<crate::model::ValueType>> {
+        graphs
+            .iter()
+            .find_map(|path| self.function_graphs.get(path))
+            .map(|graph| graph_arg_types(&graph))
+    }
+
+    /// Register kind of a value of type `ty` (`history.getkind`), `None`
+    /// for Void.
+    pub(crate) fn value_type_kind(&self, ty: &crate::model::ValueType) -> Option<Type> {
+        calldescr_type_of_value_type(ty, &self.raw_alloc_flavor_structs)
     }
 
     /// Graph path `analyze_direct_call` walks for a call: the registered
