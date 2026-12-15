@@ -281,6 +281,102 @@ fn skip_arm_tdc_then_resolve(
     crate::translator::rtyper::legacy_resolve::resolve_types(graph, raw_alloc_flavor_structs);
 }
 
+/// `rnone.py` `pairtype(NoneRepr, Repr).convert_from_to` is
+/// `inputconst(r_to, None)`. A value the annotator narrowed to `s_None`
+/// (`follow_link` improving by an `is_` / `bool` `knowntypedata`) has
+/// `NoneRepr`, lowleveltype Void; a direct call converts it into the
+/// callee parameter repr (`rpbc.py` call rtyping, `hop.inputargs`) and
+/// `rtyper.py insert_link_conversions` into the link target's repr. Both
+/// become the typed null of that repr, placed at the block start where
+/// it cannot come after the block's `raising_op`.
+fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
+    use crate::flowspace::model::Variable;
+    use crate::model::{ConcreteType, LinkArg, OpKind, SpaceOperation};
+    use majit_ir::value::Type;
+
+    fn is_none_repr(arg: &LinkArg) -> bool {
+        let LinkArg::Value(v) = arg else {
+            return false;
+        };
+        FunctionGraph::concretetype_of(v) == ConcreteType::Void
+            && matches!(
+                v.annotation.borrow().as_deref(),
+                Some(crate::annotator::model::SomeValue::None_(_))
+            )
+    }
+    fn typed_null(graph: &mut FunctionGraph, kind: ConcreteType) -> Option<(Variable, OpKind)> {
+        let op = match kind {
+            ConcreteType::GcRef => OpKind::ConstRefNull,
+            ConcreteType::Signed => OpKind::ConstInt(0),
+            _ => return None,
+        };
+        Some((graph.alloc_value_var_with_type(kind), op))
+    }
+
+    for idx in 0..graph.blocks.len() {
+        let mut nulls: Vec<SpaceOperation> = Vec::new();
+        let n_ops = graph.blocks[idx].operations.len();
+        for i in 0..n_ops {
+            let OpKind::Call { target, args, .. } = &graph.blocks[idx].operations[i].kind else {
+                continue;
+            };
+            if !args.iter().any(is_none_repr) {
+                continue;
+            }
+            let Some(kinds) = callcontrol.callee_arg_kinds(target) else {
+                continue;
+            };
+            let positions: Vec<(usize, ConcreteType)> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| is_none_repr(a))
+                .filter_map(|(j, _)| match kinds.get(j).copied().flatten()? {
+                    Type::Ref => Some((j, ConcreteType::GcRef)),
+                    Type::Int => Some((j, ConcreteType::Signed)),
+                    _ => None,
+                })
+                .collect();
+            for (j, kind) in positions {
+                let Some((var, op)) = typed_null(graph, kind) else {
+                    continue;
+                };
+                nulls.push(SpaceOperation {
+                    result: Some(var.clone()),
+                    kind: op,
+                });
+                if let OpKind::Call { args, .. } = &mut graph.blocks[idx].operations[i].kind {
+                    args[j] = LinkArg::Value(var);
+                }
+            }
+        }
+        for ei in 0..graph.blocks[idx].exits.len() {
+            let link = &graph.blocks[idx].exits[ei];
+            let target = link.target;
+            let positions: Vec<(usize, ConcreteType)> = link
+                .args
+                .iter()
+                .zip(graph.block(target).inputargs.iter())
+                .enumerate()
+                .filter(|(_, (src, _))| is_none_repr(src))
+                .map(|(j, (_, dst))| (j, FunctionGraph::concretetype_of(dst)))
+                .collect();
+            for (j, kind) in positions {
+                let Some((var, op)) = typed_null(graph, kind) else {
+                    continue;
+                };
+                nulls.push(SpaceOperation {
+                    result: Some(var.clone()),
+                    kind: op,
+                });
+                graph.blocks[idx].exits[ei].args[j] = LinkArg::Value(var);
+            }
+        }
+        if !nulls.is_empty() {
+            graph.blocks[idx].operations.splice(0..0, nulls);
+        }
+    }
+}
+
 impl CodeWriter {
     /// Pair this codewriter with the `CallControl` it drove, for
     /// `MetaInterpStaticData.finish_setup(codewriter)`.
@@ -913,6 +1009,7 @@ impl CodeWriter {
                 &bookkeeper,
                 &callcontrol.raw_alloc_flavor_structs,
             );
+            convert_none_operands(&mut graph_owned, callcontrol);
             if let Ok((_, rtyper)) = self.dual_gate_registry(callcontrol).ensure_session() {
                 crate::translator::rtyper::cutover::stamp_named_ref_call_dests(
                     &graph_owned,

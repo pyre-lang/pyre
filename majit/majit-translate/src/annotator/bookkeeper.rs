@@ -2167,6 +2167,14 @@ pub(crate) fn peel_ref_instance_root(spelling: &str) -> (String, bool) {
     (peeled, can_be_none)
 }
 
+/// A `&T` / `&mut T` / `Box<T>` / `NonNull<T>` spelling: a pointer word
+/// the Rust type rules out as null. A bare class root carries no such
+/// fact, because the front end peels `*mut T` / `*const T` to `T`.
+pub(crate) fn spelling_is_nonnull_pointer(spelling: &str) -> bool {
+    let t = spelling.trim();
+    t.starts_with('&') || angle_wrapper_inner(t, &["Box", "NonNull"]).is_some()
+}
+
 /// Payload of `Option<P>` that is itself one pointer word (`&T` /
 /// `*mut T` / `Box<T>` / `NonNull<T>`). `peel_one_pointer` of a nested
 /// `Option<&T>` is also a pointer word as a *type*; as a payload of
@@ -8170,6 +8178,15 @@ impl Bookkeeper {
                 ));
             }
             return Self::nullable_raw_ptr_annotation(s_pointee);
+        }
+        // `&*mut T` (a by-reference capture of a raw pointer) reads the
+        // raw pointer word, which can be NULL: project it as `*mut T`.
+        if let Some(rest) = t.strip_prefix('&') {
+            let rest = rest.trim_start();
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+            if rest.starts_with("*mut ") || rest.starts_with("*const ") {
+                return self.project_struct_field_type(rest);
+            }
         }
         let stripped = t
             .trim_start_matches('&')

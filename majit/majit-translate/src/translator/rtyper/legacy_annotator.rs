@@ -28,8 +28,8 @@ use crate::annotator::bookkeeper::{Bookkeeper, peel_one_pointer, peel_ref_instan
 use crate::annotator::classdesc::ClassDef;
 use crate::annotator::description::DescEntry;
 use crate::annotator::model::{
-    SomeBool, SomeInstance, SomeInteger, SomeNone, SomeObjectTrait, SomePtr, SomeString,
-    SomeTypeOf, SomeValue, s_none, s_uint, r#typeof,
+    ExitCaseKey, KnownTypeData, SomeBool, SomeInstance, SomeInteger, SomeNone, SomeObjectTrait,
+    SomePtr, SomeString, SomeTypeOf, SomeValue, add_knowntypedata, s_none, s_uint, r#typeof,
 };
 use crate::codewriter::annotation_state::{somevalue_to_valuetype, valuetype_to_someshell};
 use crate::codewriter::type_state::valuetype_to_concrete;
@@ -259,15 +259,28 @@ fn complete_pending_blocks(
         // only when the switch is constant, so a marker `s_None` /
         // `SomeNone.bool_behavior` False never annotates the Some arm.
         let follow = constant_matching_exit_indices(&block.exitswitch, &block.exits);
-        links_followed.record_followed(idx, &follow, block.exits.len());
+        // `getattr(block.exitswitch.annotation, "knowntypedata", {})`.
+        let (knowntypedata, int_keyed) = exitswitch_knowntypedata(&block.exitswitch);
+        let n_exits = block.exits.len();
         for ei in follow {
             let link = &graph.blocks[idx].exits[ei];
             let target = link.target.0;
             let link_changed = if link_is_raise_like(link) {
                 follow_raise_link(graph, link, bookkeeper, &mut owned_bk)?
             } else {
-                follow_link(graph, link, bookkeeper, &mut owned_bk)?
+                // `constraints = knowntypedata.get(link.exitcase, {})`.
+                let constraints = exitcase_key(link, int_keyed)
+                    .and_then(|k| knowntypedata.get(&k))
+                    .cloned()
+                    .unwrap_or_default();
+                // `follow_link` returns before `links_followed[link] = True`
+                // when a constrained value is impossible.
+                match follow_link(graph, link, &constraints, bookkeeper, &mut owned_bk)? {
+                    Some(changed) => changed,
+                    None => continue,
+                }
             };
+            links_followed.record_followed(idx, &[ei], n_exits);
             enqueue_pending(
                 &mut pending,
                 &mut in_pending,
@@ -535,7 +548,8 @@ pub(crate) fn setbinding(var: &Variable, ty: ValueType) {
 }
 
 /// `SomeValue` shell `setbinding` would write for `ty`. A classed
-/// `Ref(Some(root))` is `SomeInstance(classdef, can_be_None=False)`;
+/// `Ref(Some(root))` is `SomeInstance(classdef)`, `can_be_None=False`
+/// only for a non-null pointer spelling;
 /// a str-family root is `SomeString` with `no_nul=False`
 /// (`annotator/model.py` `SomeString.__init__` default); `Ref(None)` is
 /// the classdef-less `ref_fallback_instance`.
@@ -573,7 +587,14 @@ fn shell_for(ty: &ValueType, bookkeeper: Option<&Rc<Bookkeeper>>) -> Option<Some
             // `Box<T>` / `Option<Box<T>>` are `Ptr` to T
             // (`llannotation.py` `lltype_to_annotation`). `Option`
             // is `can_be_None` (`model.py` `SomeObject.noneify`).
-            let (peeled, can_be_none) = peel_ref_instance_root(root);
+            // A declared type is not a flowed annotation: a call result
+            // or input typed `*mut T` reaches here as the bare root `T`
+            // and can hold NULL, so only a non-null pointer spelling is
+            // `can_be_None=False`. `unaryop.py SomeInstance.bool_behavior`
+            // and `binaryop.py is__default` fold on that flag.
+            let (peeled, option_niche) = peel_ref_instance_root(root);
+            let can_be_none =
+                option_niche || !crate::annotator::bookkeeper::spelling_is_nonnull_pointer(root);
             bookkeeper
                 .and_then(|bk| {
                     bk.classdef_for_known_struct_root(&peeled)
@@ -586,8 +607,22 @@ fn shell_for(ty: &ValueType, bookkeeper: Option<&Rc<Bookkeeper>>) -> Option<Some
                         Default::default(),
                     ))
                 })
-                .or_else(|| valuetype_to_someshell(ty))
+                .or_else(|| match valuetype_to_someshell(ty)? {
+                    // No ClassDef for the root: the classdef-less
+                    // fallback keeps the same nullability.
+                    SomeValue::Instance(inst) if inst.classdef.is_none() => Some(
+                        SomeValue::Instance(SomeInstance::new(None, can_be_none, inst.flags)),
+                    ),
+                    shell => Some(shell),
+                })
         }
+        // The classdef-less `Ref` names no producer either, so it is
+        // `can_be_None` for the same reason as a bare class root.
+        ValueType::Ref(None) => Some(SomeValue::Instance(SomeInstance::new(
+            None,
+            true,
+            Default::default(),
+        ))),
         _ => valuetype_to_someshell(ty),
     }
 }
@@ -688,9 +723,11 @@ fn constant_bool_incoming(value: bool) -> Incoming {
 
 /// `unaryop.py SomeNone.bool_behavior` / `rnone.py NoneRepr.rtype_bool`
 /// is `Constant(False)`; `rtype_is_None` of `none_repr` is
-/// `Constant(True)`. `binaryop.py is__default` is constant only when
-/// both operand annotations are constants, then
-/// `r.const = obj1.const is obj2.const`. `rbool.py BoolRepr.rtype_bool`
+/// `Constant(True)`. `binaryop.py is__default` sets
+/// `r.const = obj1.const is obj2.const` when both operands are constants,
+/// and `False` when one is the `None` constant and the other cannot be
+/// None. `SomeInstance.bool_behavior` / `SomePBC.bool_behavior` set
+/// `True` when the operand cannot be None. `rbool.py BoolRepr.rtype_bool`
 /// is identity on a `SomeBool`.
 fn bool_and_none_compare_incoming(kind: &OpKind) -> Option<Incoming> {
     match kind {
@@ -711,19 +748,47 @@ fn bool_and_none_compare_incoming(kind: &OpKind) -> Option<Incoming> {
             {
                 return Some(constant_bool_incoming(truthy));
             }
-            matches!(sv.as_ref(), SomeValue::Bool(_)).then_some(Incoming::Annotation(sv))
+            match sv.as_ref() {
+                SomeValue::Bool(_) => Some(Incoming::Annotation(sv)),
+                SomeValue::Instance(_) | SomeValue::PBC(_) => Some(Incoming::Annotation(Rc::new(
+                    bool_someobject(operand, sv.as_ref()),
+                ))),
+                _ => None,
+            }
         }
         OpKind::BinOp { op, lhs, rhs, .. } if op == "is_" => {
             let s1 = read_binding_some(lhs)?;
             let s2 = read_binding_some(rhs)?;
-            if s1.is_constant() && s2.is_constant() {
-                let c1 = s1.const_()?;
-                let c2 = s2.const_()?;
-                if let Some(same) = identity_is_fold(c1, c2) {
-                    return Some(constant_bool_incoming(same));
+            let is_none = |s: &SomeValue| matches!(s.const_(), Some(ConstValue::None));
+            let mut r = SomeBool::new();
+            if s2.is_constant() {
+                if s1.is_constant()
+                    && let (Some(c1), Some(c2)) = (s1.const_(), s2.const_())
+                    && let Some(same) = identity_is_fold(c1, c2)
+                {
+                    r.base.const_box = Some(Constant::new(ConstValue::Bool(same)));
                 }
+                if is_none(&s2) && none_identity_is_decided(&s1) && !s1.can_be_none() {
+                    r.base.const_box = Some(Constant::new(ConstValue::Bool(false)));
+                }
+            } else if s1.is_constant()
+                && is_none(&s1)
+                && none_identity_is_decided(&s2)
+                && !s2.can_be_none()
+            {
+                r.base.const_box = Some(Constant::new(ConstValue::Bool(false)));
             }
-            None
+            let decided =
+                |s: &SomeValue| none_identity_is_decided(s) || matches!(s, SomeValue::None_(_));
+            if decided(&s1) && decided(&s2) {
+                let mut knowntypedata = KnownTypeData::new();
+                is_bind(&mut knowntypedata, &s2, lhs, &s1);
+                is_bind(&mut knowntypedata, &s1, rhs, &s2);
+                r.set_knowntypedata(knowntypedata);
+            } else if r.base.const_box.is_none() {
+                return None;
+            }
+            Some(Incoming::Annotation(Rc::new(SomeValue::Bool(r))))
         }
         OpKind::FieldRead { field, base, .. }
             if field.name == "__discriminant" && operand_is_s_none(base) =>
@@ -732,6 +797,68 @@ fn bool_and_none_compare_incoming(kind: &OpKind) -> Option<Incoming> {
         }
         _ => None,
     }
+}
+
+/// Operand whose `can_be_none()` decides `is__default`'s None fold here.
+/// `SomeInstance` / `SomePBC` carry the flag from the producer (an
+/// `Option` niche, a raw pointer spelling, `noneify`). A `SomeString`
+/// shell comes from a declared `ValueType::Str`, which cannot say
+/// whether the storage pointer behind it is NULL, and a `SomePtr` operand
+/// is the front end's spelling of `p.is_null()`: `rnone.py
+/// rtype_is_None` lowers it to `ptr_iszero`, a NULL test, while
+/// `SomePtr.can_be_none()` (`llannotation.py`) only says the value is
+/// never the Python `None`. `annrpython.py consider_op` blocks before an
+/// op sees a `SomeImpossibleValue` argument.
+fn none_identity_is_decided(s: &SomeValue) -> bool {
+    matches!(s, SomeValue::Instance(_) | SomeValue::PBC(_))
+}
+
+/// `unaryop.py bool_SomeObject` on a `SomeInstance` / `SomePBC`:
+/// `bool_behavior` sets `True` when the operand cannot be None, and the
+/// true branch knows the operand is `nonnoneify()`d.
+fn bool_someobject(obj: &Variable, s_obj: &SomeValue) -> SomeValue {
+    let mut r = SomeBool::new();
+    if !s_obj.can_be_none() {
+        r.base.const_box = Some(Constant::new(ConstValue::Bool(true)));
+    }
+    let s_nonnone_obj = if s_obj.can_be_none() {
+        s_obj.nonnoneify()
+    } else {
+        s_obj.clone()
+    };
+    let mut knowntypedata = KnownTypeData::new();
+    add_knowntypedata(
+        &mut knowntypedata,
+        ExitCaseKey::Bool(true),
+        &[Rc::new(obj.clone())],
+        s_nonnone_obj,
+    );
+    r.set_knowntypedata(knowntypedata);
+    SomeValue::Bool(r)
+}
+
+/// `binaryop.py is__default` `bind(src_obj, tgt_obj)`: on the true branch
+/// `tgt_obj` is `s_src`; on the false branch it is `s_tgt`, `nonnoneify()`d
+/// when `src_obj` is the `None` constant. The `is_type_of` clause, the only
+/// reader of `src_obj` itself, needs a `SomeTypeOf` target, which
+/// `none_identity_is_decided` operands are not.
+fn is_bind(
+    knowntypedata: &mut KnownTypeData,
+    s_src: &SomeValue,
+    tgt_obj: &Variable,
+    s_tgt: &SomeValue,
+) {
+    let tgt = [Rc::new(tgt_obj.clone())];
+    add_knowntypedata(knowntypedata, ExitCaseKey::Bool(true), &tgt, s_src.clone());
+    let s_nonnone = if s_src.is_constant()
+        && matches!(s_src.const_(), Some(ConstValue::None))
+        && s_tgt.can_be_none()
+    {
+        s_tgt.nonnoneify()
+    } else {
+        s_tgt.clone()
+    };
+    add_knowntypedata(knowntypedata, ExitCaseKey::Bool(false), &tgt, s_nonnone);
 }
 
 /// `binaryop.py is__default` computes `s_obj1.const is s_obj2.const`
@@ -863,24 +990,99 @@ fn link_arg_renaming_source(src: &LinkArg) -> Option<SomeValue> {
     }
 }
 
+/// `annrpython.py flowin`: `knowntypedata` of the exitswitch binding,
+/// plus whether it keys by case constant (an integer discriminant) rather
+/// than by truth value.
+fn exitswitch_knowntypedata(exitswitch: &Option<ExitSwitch>) -> (KnownTypeData, bool) {
+    let Some(ExitSwitch::Value(v)) = exitswitch else {
+        return (KnownTypeData::new(), false);
+    };
+    let Some(ann) = read_binding_some(v) else {
+        return (KnownTypeData::new(), false);
+    };
+    let int_keyed = matches!(ann.as_ref(), SomeValue::Integer(_));
+    (ann.knowntypedata().cloned().unwrap_or_default(), int_keyed)
+}
+
+/// `knowntypedata.get(link.exitcase, {})`: the dict key is the exitcase
+/// value, so `True`, `1` and `r_uint(1)` collide. A bool switch keys by
+/// truth, an integer discriminant by the case constant.
+fn exitcase_key(link: &Link, int_keyed: bool) -> Option<ExitCaseKey> {
+    let value = match link.exitcase.as_ref()? {
+        ExitCase::Bool(b) => ConstValue::Bool(*b),
+        ExitCase::Const(c) => c.clone(),
+        _ => return None,
+    };
+    match value {
+        ConstValue::Bool(b) if int_keyed => Some(ExitCaseKey::Int(i128::from(b))),
+        ConstValue::Int(i) if int_keyed => Some(ExitCaseKey::Int(i128::from(i))),
+        ConstValue::UInt(i) if int_keyed => Some(ExitCaseKey::Int(i128::from(i))),
+        ConstValue::Bool(b) => Some(ExitCaseKey::Bool(b)),
+        ConstValue::Int(i) => Some(ExitCaseKey::Bool(i != 0)),
+        ConstValue::UInt(i) => Some(ExitCaseKey::Bool(i != 0)),
+        _ => None,
+    }
+}
+
+/// `annrpython.py follow_link`: a link arg named in `constraints` passes
+/// `pair(s_out, s_constraint).improve()`; a link that would pass
+/// `s_ImpossibleValue` is ignored (`None`), so it is never recorded in
+/// `links_followed` and its target is not scheduled from here.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
 fn follow_link(
     graph: &FunctionGraph,
     link: &Link,
+    constraints: &HashMap<Rc<Variable>, SomeValue>,
     bookkeeper: Option<&Rc<Bookkeeper>>,
     owned_bk: &mut Option<Rc<Bookkeeper>>,
-) -> Result<bool, TyperError> {
-    let mut changed = false;
+) -> Result<Option<bool>, TyperError> {
     let renaming = link_renaming(graph, link);
     let target_block = graph.block(link.target);
-    for (dst, src) in target_block.inputargs.iter().zip(link.args.iter()) {
-        if let Some(s_out) = link_arg_renaming_source(src) {
+    // `s_out = pair(s_out, s_constraint).improve()` for every arg first:
+    // `ignore_link` drops the whole link before any input is merged.
+    let mut improved: Vec<Option<SomeValue>> = Vec::with_capacity(link.args.len());
+    for src in &link.args {
+        let constrained = match src {
+            LinkArg::Value(v) => constraints
+                .get(&Rc::new(v.clone()))
+                .and_then(|s_constraint| {
+                    read_binding_some(v)
+                        .map(|s_out| crate::annotator::binaryop::improve(&s_out, s_constraint))
+                }),
+            LinkArg::Const(_) => None,
+        };
+        if matches!(constrained, Some(SomeValue::Impossible)) {
+            return Ok(None);
+        }
+        improved.push(constrained);
+    }
+    let mut changed = false;
+    for ((dst, src), constrained) in target_block
+        .inputargs
+        .iter()
+        .zip(link.args.iter())
+        .zip(improved)
+    {
+        if let Some(s_out) = constrained {
+            let s_out = apply_renaming(s_out, &renaming);
+            changed |= if matches!(s_out, SomeValue::PBC(_))
+                || matches!(read_binding_some(dst).as_deref(), Some(SomeValue::PBC(_)))
+            {
+                merge_some_pbc(dst, &s_out)?
+            } else {
+                merge_binding(dst, Incoming::Annotation(Rc::new(s_out)), bookkeeper)?
+            };
+        } else if let Some(s_out) = link_arg_renaming_source(src) {
             let s_out = apply_renaming(s_out, &renaming);
             changed |= merge_binding(dst, Incoming::Annotation(Rc::new(s_out)), bookkeeper)?;
         } else {
             changed |= bind_link_arg(dst, src, bookkeeper, owned_bk)?;
         }
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 /// `annrpython.py follow_raise_link`: `typeof([v_last_exc_value])`
@@ -1345,7 +1547,8 @@ fn classed_input_incoming(
     {
         return None;
     }
-    let can_be_none = peel_one_pointer(root).is_some() || peel_ref_instance_root(root).1;
+    let can_be_none = peel_ref_instance_root(root).1
+        || !crate::annotator::bookkeeper::spelling_is_nonnull_pointer(root);
     let cd = bk.getuniqueclassdef_for_struct_root(root).ok()?;
     let s = SomeValue::Instance(SomeInstance::new(Some(cd), can_be_none, Default::default()));
     getattr_matches_legacy_kind(&s, kind).then(|| Incoming::Annotation(Rc::new(s)))
@@ -5600,6 +5803,233 @@ mod tests {
             assert_eq!(si.unsigned, unsigned, "{value:?} unsigned");
             assert_eq!(s.const_(), Some(&value), "{value:?} keeps its constant");
         }
+    }
+
+    fn bound_var(graph: &mut FunctionGraph, sv: SomeValue) -> Variable {
+        let entry = graph.startblock;
+        let v = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        *v.annotation.borrow_mut() = Some(Rc::new(sv));
+        v
+    }
+
+    fn folded_bool(incoming: Option<Incoming>) -> Option<bool> {
+        match incoming? {
+            Incoming::Annotation(sv) => match sv.const_() {
+                Some(ConstValue::Bool(b)) => Some(*b),
+                _ => None,
+            },
+            Incoming::Flat(_) => None,
+        }
+    }
+
+    #[test]
+    fn instance_bool_and_is_none_follow_can_be_none() {
+        // `SomeInstance.bool_behavior`: const True unless can_be_None.
+        // `binaryop.py is__default`: `is_(x, None)` is const False when x
+        // cannot be None; `consider_op` blocks a SomeImpossibleValue arg.
+        let mut graph = FunctionGraph::new("instance_bool_is_none");
+        let entry = graph.startblock;
+        let inst = |can_be_none| {
+            SomeValue::Instance(SomeInstance::new(None, can_be_none, Default::default()))
+        };
+        let sure = bound_var(&mut graph, inst(false));
+        let maybe = bound_var(&mut graph, inst(true));
+        let impossible = bound_var(&mut graph, SomeValue::Impossible);
+        let none = graph.push_const_none(entry);
+        *none.annotation.borrow_mut() = Some(Rc::new(s_none()));
+        let bool_of = |operand: &Variable| OpKind::UnaryOp {
+            op: "bool".into(),
+            operand: operand.clone(),
+            result_ty: ValueType::Int,
+        };
+        let is_ = |lhs: &Variable, rhs: &Variable| OpKind::BinOp {
+            op: "is_".into(),
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+            result_ty: ValueType::Int,
+        };
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&bool_of(&sure))),
+            Some(true)
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&bool_of(&maybe))),
+            None
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&sure, &none))),
+            Some(false)
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&none, &sure))),
+            Some(false)
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&maybe, &none))),
+            None
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&impossible, &none))),
+            None
+        );
+        // A `ValueType::Str` shell and a `SomePtr` say nothing about NULL:
+        // `p.is_null()` on either stays a runtime test.
+        let string = bound_var(
+            &mut graph,
+            SomeValue::String(crate::annotator::model::SomeString::new(false, false)),
+        );
+        let ptr = bound_var(
+            &mut graph,
+            crate::annotator::bookkeeper::gcref_ptr_annotation(),
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&string, &none))),
+            None
+        );
+        assert_eq!(
+            folded_bool(bool_and_none_compare_incoming(&is_(&ptr, &none))),
+            None
+        );
+    }
+
+    #[test]
+    fn is_none_switch_narrows_the_operand_on_each_link() {
+        // `binaryop.py is__default` `bind`: the false branch knows `x` is
+        // `nonnoneify()`d, the true branch that it is `s_None`.
+        // `annrpython.py follow_link` passes `pair(s_out, s_constraint)
+        // .improve()`, so `bool(x)` after the false link is const True.
+        let mut graph = FunctionGraph::new("is_none_narrows");
+        let entry = graph.startblock;
+        let x = graph.alloc_value_var();
+        *x.annotation.borrow_mut() = Some(Rc::new(SomeValue::Instance(SomeInstance::new(
+            None,
+            true,
+            Default::default(),
+        ))));
+        graph.push_inputarg_var(entry, x.clone());
+        let none = graph.push_const_none(entry);
+        let is_none = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "is_".into(),
+                    lhs: x.clone(),
+                    rhs: none,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let (none_arm, none_args) = graph.create_block_with_arg_vars(1);
+        let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(
+            entry,
+            is_none,
+            none_arm,
+            vec![x.clone()],
+            some_arm,
+            vec![x.clone()],
+        );
+        let truth = graph
+            .push_op_var(
+                some_arm,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: some_args[0].clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(some_arm, Some(truth.clone()));
+        let falsity = graph
+            .push_op_var(
+                none_arm,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: none_args[0].clone(),
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(none_arm, Some(falsity.clone()));
+
+        annotate_inner(&graph, None).expect("is_ switch annotates");
+        assert!(
+            matches!(
+                read_binding_some(&some_args[0]).as_deref(),
+                Some(SomeValue::Instance(inst)) if !inst.can_be_none
+            ),
+            "false link passes x.nonnoneify(), got {:?}",
+            read_binding_some(&some_args[0])
+        );
+        assert!(
+            matches!(
+                read_binding_some(&none_args[0]).as_deref(),
+                Some(SomeValue::None_(_))
+            ),
+            "true link passes s_None, got {:?}",
+            read_binding_some(&none_args[0])
+        );
+        assert_eq!(
+            read_binding_some(&truth).and_then(|s| s.const_().cloned()),
+            Some(ConstValue::Bool(true)),
+        );
+        assert_eq!(
+            read_binding_some(&falsity).and_then(|s| s.const_().cloned()),
+            Some(ConstValue::Bool(false)),
+        );
+    }
+
+    #[test]
+    fn impossible_constraint_ignores_the_link() {
+        // `annrpython.py follow_link`: `if s_out == s_ImpossibleValue:
+        // ignore_link = True`, so the link is not in `links_followed` and
+        // its target gets no binding. `s_None.nonnoneify()` is impossible.
+        let mut graph = FunctionGraph::new("impossible_constraint");
+        let entry = graph.startblock;
+        let x = graph.alloc_value_var();
+        *x.annotation.borrow_mut() = Some(Rc::new(s_none()));
+        graph.push_inputarg_var(entry, x.clone());
+        let (target, args) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, target, vec![x.clone()]);
+        graph.set_return(target, None);
+        let link = graph.block(entry).exits[0].clone();
+        let mut constraints = HashMap::new();
+        constraints.insert(Rc::new(x.clone()), s_none().nonnoneify());
+        let mut owned = None;
+        assert_eq!(
+            follow_link(&graph, &link, &constraints, None, &mut owned).unwrap(),
+            None
+        );
+        assert!(read_binding_some(&args[0]).is_none());
+    }
+
+    #[test]
+    fn declared_ref_shell_is_can_be_none_unless_the_spelling_is_non_null() {
+        // A declared type names no producer: the front end peels
+        // `*mut PyObject` to the bare root, so only `&T` / `Box<T>` /
+        // `NonNull<T>` rule NULL out (`SomeInstance.bool_behavior`).
+        let can_be_none = |ty: ValueType| match shell_for(&ty, None) {
+            Some(SomeValue::Instance(inst)) => inst.can_be_none,
+            other => panic!("{ty:?} must shell as SomeInstance, got {other:?}"),
+        };
+        assert!(can_be_none(ValueType::Ref(None)));
+        assert!(can_be_none(ValueType::Ref(Some(
+            "pyobject::PyObject".to_string()
+        ))));
+        assert!(can_be_none(ValueType::Ref(Some(
+            "*mut pyobject::PyObject".to_string()
+        ))));
+        assert!(!can_be_none(ValueType::Ref(Some(
+            "&pyobject::PyObject".to_string()
+        ))));
+        assert!(!can_be_none(ValueType::Ref(Some(
+            "Box<pyobject::PyObject>".to_string()
+        ))));
     }
 
     #[test]
