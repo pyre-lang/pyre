@@ -2883,45 +2883,7 @@ impl RPythonAnnotator {
         &self,
         hlop: &super::super::flowspace::operation::HLOperation,
     ) -> SomeValue {
-        use super::super::flowspace::model::HOST_ENV;
-        use super::model::{SomeException, SomeInstance};
-        let can_only_throw = hlop.get_can_only_throw(self);
-        match can_only_throw {
-            // upstream `None` → `SomeInstance(getuniqueclassdef(Exception))`.
-            None => {
-                let exc_class = HOST_ENV
-                    .lookup_exception_class("Exception")
-                    .expect("HOST_ENV missing builtin Exception");
-                let cdef = self
-                    .bookkeeper
-                    .getuniqueclassdef(&exc_class)
-                    .expect("getuniqueclassdef(Exception) failed");
-                SomeValue::Instance(SomeInstance::new(
-                    Some(cdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                ))
-            }
-            // upstream `self.bookkeeper.new_exception(xs)`.
-            Some(xs) => {
-                let classes: Vec<_> = xs
-                    .iter()
-                    .map(|b| {
-                        HOST_ENV
-                            .lookup_exception_class(b.host_name())
-                            .unwrap_or_else(|| panic!("HOST_ENV missing builtin {}", b.host_name()))
-                    })
-                    .collect();
-                let s_exc = self
-                    .bookkeeper
-                    .new_exception(&classes)
-                    .expect("new_exception failed");
-                // `SomeException` path — no coercion to SomeInstance;
-                // flowin drives intersection/difference on this type.
-                let _ = SomeException::new(vec![]); // keep import alive
-                SomeValue::Exception(s_exc)
-            }
-        }
+        exception_annotation(&self.bookkeeper, hlop.get_can_only_throw(self))
     }
 
     /// Outcome of the flowin operations-side loop — determines which
@@ -3659,6 +3621,48 @@ fn ann_malloc_from_type_arg(ann: &RPythonAnnotator, type_arg: &Hlvalue) -> SomeV
             crate::translator::rtyper::llannotation::ann_malloc_result_annotation((**ll).clone())
         }
         other => panic!("ann_malloc: s_T must be a constant TYPE, got {other:?}"),
+    }
+}
+
+/// The body of `get_exception(self, operation)` (annrpython.py) once
+/// `can_only_throw = operation.get_can_only_throw(self)` is read:
+/// `SomeInstance(getuniqueclassdef(Exception))` when it is `None`, else
+/// `bookkeeper.new_exception(can_only_throw)`.
+pub(crate) fn exception_annotation(
+    bookkeeper: &Rc<Bookkeeper>,
+    can_only_throw: Option<Vec<super::super::flowspace::operation::BuiltinException>>,
+) -> SomeValue {
+    use super::super::flowspace::model::HOST_ENV;
+    use super::model::SomeInstance;
+    match can_only_throw {
+        None => {
+            let exc_class = HOST_ENV
+                .lookup_exception_class("Exception")
+                .expect("HOST_ENV missing builtin Exception");
+            let cdef = bookkeeper
+                .getuniqueclassdef(&exc_class)
+                .expect("getuniqueclassdef(Exception) failed");
+            SomeValue::Instance(SomeInstance::new(
+                Some(cdef),
+                false,
+                std::collections::BTreeMap::new(),
+            ))
+        }
+        Some(xs) => {
+            let classes: Vec<_> = xs
+                .iter()
+                .map(|b| {
+                    HOST_ENV
+                        .lookup_exception_class(b.host_name())
+                        .unwrap_or_else(|| panic!("HOST_ENV missing builtin {}", b.host_name()))
+                })
+                .collect();
+            SomeValue::Exception(
+                bookkeeper
+                    .new_exception(&classes)
+                    .expect("new_exception failed"),
+            )
+        }
     }
 }
 
