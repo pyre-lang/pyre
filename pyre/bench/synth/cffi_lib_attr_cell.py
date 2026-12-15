@@ -1,7 +1,7 @@
 # pyre-check: skip-cpython
 # pyre-check: requires-modules=_cffi_backend
 # pyre-check: skip-platforms=win32
-# pyre-check: trace-shape=hot_lib_call:max=CallMayForceR:2
+# pyre-check: trace-shape=hot_lib_call:absent=CallMayForceR,hot_global_var:absent=CallMayForceR,absent=CallMayForceN
 # `optind` is a libc `int` on unix. Windows has no such export, so pypy
 # exits 1 during dlopen and the oracle never starts.
 # `_cffi_backend` is built into pypy but is not a CPython builtin, and this
@@ -16,8 +16,12 @@
 # unported, so `OS_LIBFFI_CALL` never reaches a dynamic calldescr -- and a
 # ceiling here would therefore gate that hole rather than this arm. The
 # `load_attr_cffi_lib` cell fold fired 0 times on the synthetic corpus and
-# was retired; this file stays staged until a descent of
-# `W_LibObject.descr_getattribute` records the same cell read.
+# was retired. The in-loop `lib.abs` lookup now records through
+# `W_LibObject.descr_getattribute` / `_get_attr_elidable` (`elidable_promote`
+# on the attr string), so `hot_lib_call` has no `CallMayForceR`. setattr
+# and getattr of a `W_GlobSupport` descend to `write_global_var` /
+# `read_global_var` raw stores and loads, so `hot_global_var` has no
+# `CallMayForceR` or `CallMayForceN`.
 #
 # What the arm does: `lib.<name>` on a `_cffi_backend.Lib` is a dict-first
 # lookup (`lib_obj.py _get_attr` / `W_LibObject.descr_getattribute`), and the

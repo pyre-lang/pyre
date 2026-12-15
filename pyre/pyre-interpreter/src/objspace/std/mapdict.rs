@@ -2322,6 +2322,43 @@ pub unsafe fn own_getattribute_fast_path(
     Some((w_type, version_tag, w_getattribute, cell))
 }
 
+/// Builtin-type twin of [`own_getattribute_fast_path`] for a receiver whose
+/// class carries a custom `__setattr__`.
+///
+/// `W_LibObject.descr_setattr` is an interp2app slot on a non-mapdict type.
+/// `setattr_if_not_from_object` (`typeobject.py`) names that slot; STORE_ATTR
+/// otherwise residualizes `store_attr_fn` because `property_set_fast_path`
+/// declines whenever the type has a custom `__setattr__`.
+///
+/// # Safety
+/// `w_obj` must be a live object.
+pub unsafe fn own_setattr_fast_path(
+    w_obj: PyObjectRef,
+) -> Option<(PyObjectRef, u64, PyObjectRef, PyObjectRef)> {
+    if w_obj.is_null()
+        || unsafe { pyre_object::is_type(w_obj) }
+        || unsafe { pyre_object::is_module(w_obj) }
+    {
+        return None;
+    }
+    let w_type = unsafe { instance_getclass(w_obj) };
+    if w_type.is_null() {
+        return None;
+    }
+    let version_tag = unsafe { crate::baseobjspace::w_type_version_tag(w_type) };
+    if version_tag == 0 {
+        return None;
+    }
+    let w_setattr = unsafe { crate::baseobjspace::setattr_if_not_from_object(w_type) }?;
+    let cell = unsafe {
+        crate::baseobjspace::type_attr_object_cell(
+            w_type,
+            rustpython_wtf8::Wtf8::new("__setattr__"),
+        )
+    };
+    Some((w_type, version_tag, w_setattr, cell))
+}
+
 /// Type-receiver twin of [`getattribute_hook_fast_path`].
 ///
 /// `W_TypeObject` has no mapdict storage, so the instance oracle returns

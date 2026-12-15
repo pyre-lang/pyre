@@ -330,6 +330,11 @@ pub unsafe fn convert_from_object(
 
 /// `W_CTypeStructOrUnion.convert_struct_from_object`.
 ///
+/// Upstream is `@jit.look_inside_iff(isvirtual(w_ob))`. The descent scan
+/// prunes this arm when the promoted `kind` is not STRUCT/UNION, so an
+/// unconditional residual is not needed to keep an int/float write clean.
+/// `_copy_from_same` remains in `convert_from_object`.
+///
 /// With `optvarsize` at -1 this writes the struct at `cdata`; otherwise it
 /// writes nothing and only reports how large a var-sized struct would be.
 ///
@@ -411,7 +416,11 @@ pub unsafe fn convert_struct_from_object(
         &"list or tuple or dict"
     };
     Err(unsafe {
-        PyError::from_exc_object(ctypeobj::convert_error(ct, expected, roots.get(ob_slot)))
+        PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+            ct,
+            expected,
+            roots.get(ob_slot),
+        ))
     })
 }
 

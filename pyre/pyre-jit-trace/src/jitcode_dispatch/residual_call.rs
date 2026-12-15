@@ -13129,9 +13129,12 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
             }
         }
     }
-    // STORE_ATTR property setter: the plain-slot store fold above declines a
-    // `property` data descriptor; inline its Python setter instead of the
-    // opaque `setattr` residual.  `store_attr_fn` r_args = [obj, value, code].
+    // STORE_ATTR: `descroperation.py setattr` selects a custom
+    // `__setattr__` before the ordinary descriptor protocol.  Builtin
+    // interp2app (`W_LibObject.descr_setattr`) descends the same way
+    // LOAD_ATTR's `__getattribute__` hook does; `property_set_fast_path`
+    // declines whenever `setattr_if_not_from_object` is Some.
+    // `store_attr_fn` r_args = [obj, value, code].
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::StoreAttr
     {
@@ -13145,6 +13148,19 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 ctx.trace_ctx.box_value(code_opref),
                 ctx.trace_ctx.box_value(namei_opref),
             ) {
+                if let Some(inlined) = try_walker_inline_setattr_hook(
+                    ctx,
+                    op,
+                    code,
+                    obj_opref,
+                    value_opref,
+                    w_code_ptr,
+                    namei as usize,
+                    dst,
+                    dst_bank,
+                )? {
+                    return Ok(inlined);
+                }
                 if let Some(inlined) = try_walker_inline_property_set(
                     ctx,
                     op,

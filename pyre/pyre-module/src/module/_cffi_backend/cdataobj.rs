@@ -211,13 +211,15 @@ pub fn is_function_pointer_cdata(obj: PyObjectRef) -> bool {
 pub fn cdata_arg(w_cdata: PyObjectRef) -> Result<&'static mut W_CData, PyError> {
     match W_CData::from_obj(w_cdata) {
         Some(cdata) => Ok(cdata),
-        None => Err(unsafe { PyError::from_exc_object(expected_cdata_object(w_cdata)) }),
+        None => {
+            Err(unsafe { PyError::from_exc_object(pyerror_expected_cdata_to_exc_object(w_cdata)) })
+        }
     }
 }
 
 /// `@unwrap_spec(w_cdata=cdataobj.W_CData)` miss — `oefmt`.
 #[majit_macros::dont_look_inside]
-pub(crate) fn expected_cdata_object(w_got: PyObjectRef) -> PyObjectRef {
+pub(crate) fn pyerror_expected_cdata_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
     PyError::type_error(format!(
         "expected a cdata object, got '{}'",
         pyre_interpreter::type_methods::arg_type_name(w_got)
@@ -440,6 +442,21 @@ fn new_cdata_full(
     datasize: i64,
     w_keepalive: PyObjectRef,
 ) -> PyObjectRef {
+    // `W_CData.__init__(space, ptr, ctype)`: ctypes are `allocate_stable`
+    // (they do not relocate) and a view owns no keepalive. Pinning and the
+    // post-write barrier are only for a live keepalive that `allocate_stable`
+    // could move; otherwise they are a residual after the allocation and
+    // mark `pointer_convert_to_object` `blocker_after_effect`.
+    if w_keepalive.is_null() {
+        return W_CData::allocate_stable(W_CData {
+            ctype: w_ctype,
+            ptr,
+            flavor,
+            length,
+            datasize,
+            ..Default::default()
+        });
+    }
     let roots = pyre_object::gc_roots::push_roots();
     let ctype_slot = roots.base();
     let _ = roots.pin_root(w_ctype);
@@ -1054,7 +1071,7 @@ pub fn __majit_wrap_cdata_call(args: &[PyObjectRef]) -> Result<PyObjectRef, PyEr
 }
 
 /// `W_CType.call` — `oefmt("cdata '%s' is not callable", self.name)`,
-/// shaped as [`ctypeobj::cannot_return_cdata`].
+/// shaped as [`ctypeobj::pyerror_cannot_return_cdata_to_exc_object`].
 #[majit_macros::dont_look_inside]
 pub(crate) fn cdata_not_callable(ct: &W_CType) -> PyObjectRef {
     PyError::type_error(format!("cdata '{}' is not callable", ct.name())).to_exc_object()

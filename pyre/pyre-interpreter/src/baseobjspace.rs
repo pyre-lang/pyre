@@ -11251,6 +11251,16 @@ pub fn int_w(obj: PyObjectRef) -> Result<i64, PyError> {
     int_w_allow_conversion(obj, true)
 }
 
+/// `W_Root._int_w` → `_typed_unwrap_error(space, "integer")`.
+#[majit_macros::dont_look_inside]
+fn pyerror_expected_integer_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
+    PyError::type_error(format!(
+        "expected integer, got {} object",
+        object_functionstr_type_name(w_got)
+    ))
+    .to_exc_object()
+}
+
 /// baseobjspace.py `ObjSpace.int_w(w_obj, allow_conversion)`; see
 /// [`int_w`].  With `allow_conversion=False` an object that is neither an
 /// `int` nor a `long` takes `W_Root._int_w`, `_typed_unwrap_error(space,
@@ -11288,10 +11298,9 @@ pub fn int_w_allow_conversion(obj: PyObjectRef, allow_conversion: bool) -> Resul
     if !allow_conversion {
         // baseobjspace.py `W_Root._int_w` → `_typed_unwrap_error(space,
         // "integer")`, `"expected %s, got %T object"`.
-        return Err(PyError::type_error(format!(
-            "expected integer, got {} object",
-            object_functionstr_type_name(obj)
-        )));
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_expected_integer_to_exc_object(obj))
+        });
     }
     // baseobjspace.py `w_obj = space.int(self)` — __int__ or __index__.
     let w_obj = space_int(obj)?;
@@ -11540,12 +11549,21 @@ pub fn c_int_w(obj: PyObjectRef) -> Result<i32, PyError> {
 
 /// The `str` check the `text_w` family shares —
 /// `_typed_unwrap_error(space, "str")`, `"expected %s, got %T object"`.
+///
+/// The miss is `oefmt`: formatting stays out of `text_w`'s hot JitCode so a
+/// traced `space.text_w` (`_get_attr`) is not a `blocker_after_effect`.
+#[majit_macros::dont_look_inside]
+fn pyerror_expected_str_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
+    PyError::type_error(format!(
+        "expected str, got {} object",
+        object_functionstr_type_name(w_got)
+    ))
+    .to_exc_object()
+}
+
 fn expect_str(obj: PyObjectRef) -> Result<(), PyError> {
     if unsafe { !isinstance_str_w(obj) } {
-        return Err(PyError::type_error(format!(
-            "expected str, got {} object",
-            object_functionstr_type_name(obj)
-        )));
+        return Err(unsafe { PyError::from_exc_object(pyerror_expected_str_to_exc_object(obj)) });
     }
     Ok(())
 }
@@ -11568,6 +11586,34 @@ pub fn text_wtf8_w(obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
     Ok(unsafe { pyre_object::w_str_get_wtf8(obj) })
 }
 
+/// The type miss `str_utf8_w` reports — `oefmt`, same residual-then-
+/// `from_exc_object` shape as `pyerror_expected_str_to_exc_object`.
+#[majit_macros::dont_look_inside]
+fn pyerror_expected_str_utf8_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
+    PyError::type_error(format!(
+        "expected str, not {}",
+        crate::type_methods::arg_type_name(w_got)
+    ))
+    .to_exc_object()
+}
+
+/// `unicodehelper.py` "surrogates not allowed" — `oefmt` of the encode miss.
+#[majit_macros::dont_look_inside]
+fn pyerror_str_utf8_surrogate_to_exc_object(obj: PyObjectRef) -> PyObjectRef {
+    // `w_str_first_surrogate` already located the offending code
+    // point while deciding there was no `&str` view; re-reading it
+    // costs a second scan only on the raising path.
+    let pos = unsafe { pyre_object::w_str_first_surrogate(obj) }.max(0) as usize;
+    crate::typedef::unicode_encode_error(
+        "utf-8",
+        obj,
+        pos as i64,
+        (pos + 1) as i64,
+        "surrogates not allowed",
+    )
+    .to_exc_object()
+}
+
 /// The `&str` view of a value already known to be a `str`, for a native
 /// parameter that has to reach Rust as `&str`.
 ///
@@ -11577,26 +11623,15 @@ pub fn text_wtf8_w(obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
 /// view the backing `Wtf8Buf` cannot give.
 pub fn str_utf8_w(obj: PyObjectRef) -> Result<&'static str, PyError> {
     if !unsafe { pyre_object::is_str(obj) } {
-        return Err(PyError::type_error(format!(
-            "expected str, not {}",
-            crate::type_methods::arg_type_name(obj)
-        )));
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_expected_str_utf8_to_exc_object(obj))
+        });
     }
     // The buffer read below is only valid for a `str`.
     match unsafe { pyre_object::w_str_get_value_opt(obj) } {
         Some(s) => Ok(s),
         None => {
-            // `w_str_first_surrogate` already located the offending code
-            // point while deciding there was no `&str` view; re-reading it
-            // costs a second scan only on the raising path.
-            let pos = unsafe { pyre_object::w_str_first_surrogate(obj) }.max(0) as usize;
-            Err(crate::typedef::unicode_encode_error(
-                "utf-8",
-                obj,
-                pos as i64,
-                (pos + 1) as i64,
-                "surrogates not allowed",
-            ))
+            Err(unsafe { PyError::from_exc_object(pyerror_str_utf8_surrogate_to_exc_object(obj)) })
         }
     }
 }

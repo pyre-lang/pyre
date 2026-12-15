@@ -26,16 +26,26 @@ pub struct W_LibObject {
 
 fn lib_arg(w_lib: PyObjectRef) -> Result<&'static mut W_LibObject, PyError> {
     // `@unwrap_spec(w_lib=lib_obj.W_LibObject)`: typed hit, miss residual
-    // (`cdataobj.rs` `cdata_arg` / `expected_cdata_object`).
+    // (`cdataobj.rs` `cdata_arg` / `pyerror_expected_cdata_to_exc_object`).
     match W_LibObject::from_obj(w_lib) {
         Some(lib) => Ok(lib),
-        None => Err(unsafe { PyError::from_exc_object(expected_lib_object(w_lib)) }),
+        None => Err(unsafe { PyError::from_exc_object(pyerror_expected_lib_to_exc_object(w_lib)) }),
     }
+}
+
+/// `space.text_w` type miss on `_get_attr` — `oefmt`.
+#[majit_macros::dont_look_inside]
+fn pyerror_expected_str_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
+    PyError::type_error(format!(
+        "expected str, got {} object",
+        pyre_interpreter::type_methods::arg_type_name(w_got)
+    ))
+    .to_exc_object()
 }
 
 /// `@unwrap_spec(w_lib=lib_obj.W_LibObject)` miss — `oefmt`.
 #[majit_macros::dont_look_inside]
-fn expected_lib_object(w_got: PyObjectRef) -> PyObjectRef {
+fn pyerror_expected_lib_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
     PyError::type_error(format!(
         "expected a Lib object, got '{}'",
         pyre_interpreter::type_methods::arg_type_name(w_got)
@@ -189,15 +199,17 @@ fn build_cpython_func(
 /// The miss raises rather than answering `None`: `_build_attr` fills
 /// `dict_w` right after it, and an elidable call that raised is never folded
 /// to its result. `w_attr` is the attribute's string object, the one word
-/// `elidable_promote` guards on.
+/// `elidable_promote` guards on (`_get_attr` already did `space.text_w`).
 ///
 /// `dict_w` is the interned-str `{}` `lib_obj.py` stores. The read uses the
 /// same exact-str probe as `_pure_getdictvalue_no_unwrapping` so the
 /// elidable graph cannot reach `eq_w_hooked`.
 #[majit_macros::elidable_promote]
 fn get_attr_elidable(lib: &W_LibObject, w_attr: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let mut w_attr = w_attr;
-    let attr = pyre_object::with_roots!(w_attr => pyre_interpreter::baseobjspace::text_w(w_attr))?;
+    // `_get_attr` / `_build_attr` already unwrapped `w_attr` (`space.text_w`).
+    // A second `text_w` here would reach `oefmt` and mark this elidable
+    // `RandomEffects` (`getcalldescr`).
+    let attr = unsafe { pyre_object::as_str_unchecked(pyre_object::w_str_get_wtf8(w_attr)) };
     match unsafe {
         pyre_object::dictmultiobject::w_type_dict_getitem_bytes(lib.dict_w, attr.as_bytes())
     } {
@@ -369,20 +381,30 @@ fn get_attr(
     let _ = roots.pin_root(w_lib);
     let attr_slot = lib_slot + 1;
     let _ = roots.pin_root(w_attr);
-    let attr = pyre_interpreter::baseobjspace::text_w(roots.get(attr_slot))?.to_string();
-    // `_get_attr`: `_get_attr_elidable` first, `_build_attr` on KeyError.
-    let value = match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
-        Ok(value) => Some(value),
+    // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
+    // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
+    // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this
+    // hit — interned attr names are already `str`.
+    if !unsafe { pyre_object::is_str(roots.get(attr_slot)) } {
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_expected_str_to_exc_object(roots.get(attr_slot)))
+        });
+    }
+    // `_get_attr`: `return self._get_attr_elidable(attr)` on the try hit;
+    // `_build_attr` only on KeyError (`lib_obj.py`).
+    match get_attr_elidable(lib_arg(roots.get(lib_slot))?, roots.get(attr_slot)) {
+        Ok(value) => return Ok(value),
         Err(e) if e.kind == PyErrorKind::KeyError => {
-            build_attr(roots.get(lib_slot), roots.get(attr_slot))?
+            if let Some(value) = build_attr(roots.get(lib_slot), roots.get(attr_slot))? {
+                return Ok(value);
+            }
         }
         Err(e) => return Err(e),
-    };
-    if let Some(value) = value {
-        return Ok(value);
     }
+    let attr =
+        unsafe { pyre_object::as_str_unchecked(pyre_object::w_str_get_wtf8(roots.get(attr_slot))) };
     if is_getattr {
-        match attr.as_str() {
+        match attr {
             "__all__" => return dir1(roots.get(lib_slot), true),
             "__dict__" => return full_dict_copy(roots.get(lib_slot)),
             "__class__" => {
@@ -436,7 +458,13 @@ pyre_interpreter::builtin_wrapper_descriptor!(
     __majit_wrap_lib_getattribute
 );
 
-fn lib_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+/// `W_LibObject.descr_setattr`.
+///
+/// Named `__majit_wrap_*` and published below for the same reason as
+/// [`__majit_wrap_lib_getattribute`]: `builtin_wrapper_indirect_graphs`
+/// seeds only `WRAP_PREFIX` leaves, and a traced `lib.name = x` STORE_ATTR
+/// reaches this body through `bytecode_for_address`.
+pub fn __majit_wrap_lib_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.base();
     for &arg in args {
@@ -453,6 +481,11 @@ fn lib_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
         )))
     }
 }
+
+pyre_interpreter::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_lib_setattr,
+    __majit_wrap_lib_setattr
+);
 
 fn lib_delattr(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let _ = get_attr(args[0], args[1], false)?;
@@ -667,7 +700,7 @@ fn init_lib_type(ns: PyObjectRef) {
             1u16,
         ),
         ("__getattribute__", __majit_wrap_lib_getattribute, 2),
-        ("__setattr__", lib_setattr, 3),
+        ("__setattr__", __majit_wrap_lib_setattr, 3),
         ("__delattr__", lib_delattr, 2),
         ("__dir__", lib_dir, 1),
     ] {

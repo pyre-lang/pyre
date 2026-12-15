@@ -1838,6 +1838,120 @@ fn a_blocker_behind_an_effect_free_call_is_not_a_decline() {
     assert_eq!(conservative.blocker_after_effect, Some(symbolic));
 }
 
+/// An elidable residual that raises into this frame seeds the handler with
+/// the incoming effect, so a symbolic residual in the handler stays
+/// rewindable. `_get_attr_elidable` (`@jit.elidable_promote()`) raising
+/// KeyError then `_build_attr` is this shape.
+#[test]
+fn an_elidable_residual_catch_keeps_the_handler_rewindable() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+
+    let mut code = residual_call_with_funcbox(1);
+    let handler = code.len() + 4 + 1;
+    code.extend(catch_exception(handler));
+    code.extend(void_return());
+    assert_eq!(code.len(), handler, "the handler follows the fallthrough");
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let summary = super::inline_call::summarize_body_blockers_with(
+        &code,
+        1,
+        &[real, symbolic],
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| true,
+        &mut |_| None,
+        &[],
+        &[],
+    );
+    assert_eq!(summary.blocker_effect_free, Some(symbolic));
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(!summary.may_execute_effect);
+}
+
+/// An elidable residual's KeyError arm may run `_build_attr`
+/// (`dont_look_inside`) and then join the hit continuation. That miss-path
+/// effect must not make a later symbolic residual `blocker_after_effect`;
+/// `analyze_direct_call` still looks inside `_get_attr`.
+#[test]
+fn an_elidable_miss_effect_does_not_taint_the_hit_join() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let setfield = *insns_opname_to_byte()
+        .get("setfield_gc_i/rid")
+        .expect("`setfield_gc_i/rid` must be in insns table");
+
+    // residual(elidable); catch Lhandler; goto join;
+    // handler: setfield_gc r0; goto join;
+    // join: residual(symbolic); return
+    let mut code = residual_call_with_funcbox(1);
+    let handler = code.len() + 4 + 4;
+    code.extend(catch_exception(handler));
+    let join = handler + 5 + 4;
+    code.extend(goto_l(join));
+    assert_eq!(code.len(), handler, "the handler follows the hit goto");
+    code.extend([setfield, 0, 0, 0, 0]);
+    code.extend(goto_l(join));
+    assert_eq!(code.len(), join, "the join follows the miss goto");
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let summary = super::inline_call::summarize_body_blockers_with(
+        &code,
+        1,
+        &[real, symbolic],
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| true,
+        &mut |_| None,
+        &[],
+        &[],
+    );
+    assert_eq!(summary.blocker_effect_free, Some(symbolic));
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(
+        !summary.may_execute_effect,
+        "miss-path `_build_attr` must not mark the hit continuation effectful"
+    );
+}
+
+/// `__majit_wrap_lib_getattribute` / `__majit_wrap_lib_setattr` must be
+/// descendable: only `blocker_after_effect` is a decline
+/// (`analyze_direct_call`).
+#[cfg(feature = "pyre-module")]
+#[test]
+fn lib_getattribute_wrapper_has_no_after_effect_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    for name in ["__majit_wrap_lib_getattribute", "__majit_wrap_lib_setattr"] {
+        let wrap = named_jitcode(name).unwrap_or_else(|| panic!("{name} jitcode"));
+        let summary = super::inline_call::descent_blocker_summary(wrap.index());
+        assert_eq!(
+            summary.blocker_after_effect,
+            None,
+            "{name} after={:?} ({}) free={:?} ({}) effect={} not_walked={} first_pc={:?}",
+            summary.blocker_after_effect,
+            summary
+                .blocker_after_effect
+                .and_then(crate::runtime_fnaddr_patch::symbolic_fnaddr_path)
+                .unwrap_or("-"),
+            summary.blocker_effect_free,
+            summary
+                .blocker_effect_free
+                .and_then(crate::runtime_fnaddr_patch::symbolic_fnaddr_path)
+                .unwrap_or("-"),
+            summary.may_execute_effect,
+            summary.body_not_walked,
+            summary.first_effect_pc,
+        );
+    }
+}
+
 /// A field write into an object this body allocated is no effect: a rewind
 /// drops the allocation.  The same write into a register the body did not
 /// fill from a `new*` keeps the conservative reading.
@@ -2295,6 +2409,51 @@ fn a_red_switch_disc_scans_every_legal_arm() {
     assert_eq!(encoded.blocker_effect_free, None);
     assert_eq!(encoded.blocker_after_effect, None);
     assert!(!encoded.body_not_walked);
+}
+
+/// `int_guard_value` then `switch` on that register: PyPy records only the
+/// promoted path (`pyjitpl.py` `opimpl_int_guard_value` /
+/// `implement_guard_value`). A sibling arm's residual must not OR-join
+/// into the summary the way a red disc does.
+#[test]
+fn a_promoted_switch_disc_does_not_join_sibling_arms() {
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let real = 0x1234_5678i64;
+    let table = insns_opname_to_byte();
+    let guard = *table
+        .get("int_guard_value/i")
+        .expect("`int_guard_value/i` must be in insns table");
+    let switch = *table
+        .get("switch/id")
+        .expect("`switch/id` must be in insns table");
+    // 0: int_guard_value i0  2: switch i0 d0  6: unreachable
+    // then case 0 return, case 1 residual.
+    let mut code = vec![guard, 0, switch, 0, 0, 0];
+    code.extend(unreachable_op());
+    let case0 = code.len();
+    code.extend(void_return());
+    let case1 = code.len();
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let descr_refs = switch_descr_pool(&[(0, case0), (1, case1)]);
+    let summary = super::inline_call::summarize_body_blockers_with(
+        &code,
+        1,
+        &[real, symbolic],
+        |_, _, _| None,
+        &mut |_, _| true,
+        &mut |_| false,
+        &mut |_| Some(vec![case0, case1]),
+        &[],
+        &descr_refs,
+    );
+    assert_eq!(
+        summary.blocker_effect_free, None,
+        "promoted disc must not OR-join the blocked sibling arm"
+    );
+    assert_eq!(summary.blocker_after_effect, None);
+    assert!(!summary.body_not_walked);
 }
 
 /// An `abort` only in a handler that protects an earlier call is not a
@@ -26334,6 +26493,18 @@ fn rewindable_exc_materialize_paths_match_the_published_leaves() {
     assert!(is_rewindable_exc_materialize_path(
         "pyre_interpreter::error::pyerror_index_error_to_exc_object"
     ));
+    assert!(is_rewindable_exc_materialize_path(
+        "pyre_interpreter::baseobjspace::pyerror_expected_str_to_exc_object"
+    ));
+    assert!(is_rewindable_exc_materialize_path(
+        "__majit_call_target_pyerror_cannot_return_cdata_to_exc_object"
+    ));
+    assert!(is_rewindable_exc_materialize_path(
+        "module::_cffi_backend::ctypeprim::pyerror_bool_out_of_range_to_exc_object"
+    ));
+    assert!(is_rewindable_exc_materialize_path(
+        "pyre_interpreter::baseobjspace::pyerror_expected_integer_to_exc_object"
+    ));
     assert!(!is_rewindable_exc_materialize_path(
         "pyre_interpreter::error::make_pyerror"
     ));
@@ -31665,6 +31836,7 @@ fn helper_no_driver_builtin_wrapper_checks_after_dest_write() {
         &[wrapper_item],
         &[ConcreteValue::Null],
         0,
+        'r',
         pyre_object::w_none(),
         pre_fold_pos,
         site,
@@ -31830,6 +32002,7 @@ fn gateway_args_block(name: &str, item_concrete: ConcreteValue) -> Option<usize>
         &[item],
         &[item_concrete],
         0,
+        'r',
         pyre_object::w_none(),
         pre_fold_pos,
         site,
@@ -43426,6 +43599,7 @@ fn builtin_wrapper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         &[],
         &[],
         0,
+        'r',
         std::ptr::null_mut(),
         pre_fold_pos,
         site,

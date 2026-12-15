@@ -2808,8 +2808,9 @@ pub(super) fn descent_summary_for_payload(
 /// One reachable point of [`walk_descent_body`]'s dataflow.
 ///
 /// The carried facts only lose information when two paths meet — `effect` goes
-/// false to true, disagreeing known-value slots go to `None`, freshness goes
-/// true to false, and `may_symbolic_i` goes false to true — so the worklist
+/// false to true, `elidable_miss` goes true to false, disagreeing known-value
+/// slots go to `None`, freshness goes true to false, `may_symbolic_i` goes
+/// false to true, and `promoted_i` goes true to false — so the worklist
 /// converges.
 #[derive(Clone)]
 struct DescentPoint {
@@ -2818,6 +2819,12 @@ struct DescentPoint {
     resumed: bool,
     /// Whether some path from the body entry to here executed an effect.
     effect: bool,
+    /// Catch of an elidable residual (`rlib/jit.py elidable`). Effects
+    /// applied only on this path do not arm `effect`, so they cannot taint a
+    /// join with a hit path. `_get_attr_elidable` (`@jit.elidable_promote()`)
+    /// raising KeyError then `_build_attr` is this shape; `analyze_direct_call`
+    /// still looks inside. AND at joins.
+    elidable_miss: bool,
     /// What each Int-bank slot is known to hold, in the same encoding
     /// `allocate_callee_register_banks` uses: the slots at and above
     /// `num_regs_i` are pre-filled from `constants_i`.
@@ -2837,6 +2844,10 @@ struct DescentPoint {
     /// by a non-symbolic value or op result. A runtime-only unknown is
     /// false: `ResumeDataDirectReader.consume_one_section` restores it.
     may_symbolic_i: std::rc::Rc<Vec<bool>>,
+    /// Slots that have seen `int_guard_value` on every path to here
+    /// (`pyjitpl.py` `opimpl_int_guard_value` / `implement_guard_value`).
+    /// AND at joins: a path that did not promote the slot is red.
+    promoted_i: std::rc::Rc<Vec<bool>>,
 }
 
 /// `FrameState.copy` / `FrameState.union` keep branch images independent.
@@ -3396,6 +3407,43 @@ fn known_goto_if_taken(
         _ => return None,
     };
     Some(!predicate)
+}
+
+/// Flattened `match` arm on a `jit.promote`d Int: `goto_if_not_int_{eq,ne}`
+/// of a promoted-but-unknown register against a known constant.
+///
+/// PyPy has no such pre-scan; tracing records only the promoted path
+/// (`pyjitpl.py` `opimpl_int_guard_value` / `implement_guard_value`). An
+/// arm that value excludes is not co-executed, so joining both successors
+/// would OR-join sibling graphs into one summary.
+fn goto_if_promoted_eq_unknown(
+    code: &[u8],
+    op: &crate::jitcode_runtime::DecodedOp,
+    known_i: &[Option<i64>],
+    promoted_i: &[bool],
+) -> bool {
+    let slot = |offset: usize| code.get(op.pc + 1 + offset).map(|&s| s as usize);
+    let promoted_unknown = |offset: usize| {
+        let s = slot(offset)?;
+        Some(
+            promoted_i.get(s).copied().unwrap_or(false)
+                && known_i.get(s).copied().flatten().is_none(),
+        )
+    };
+    let known = |offset: usize| {
+        let s = slot(offset)?;
+        known_i.get(s).copied().flatten()
+    };
+    match op.key {
+        "goto_if_not_int_eq/iiL" | "goto_if_not_int_ne/iiL" => {
+            (promoted_unknown(0) == Some(true) && known(1).is_some())
+                || (promoted_unknown(1) == Some(true) && known(0).is_some())
+        }
+        "goto_if_not/iL" | "goto_if_not_int_is_true/iL" | "goto_if_not_int_is_zero/iL" => {
+            promoted_unknown(0) == Some(true)
+        }
+        _ => false,
+    }
 }
 
 /// `graphanalyze.py` `DependencyTracker`, local to one top-level analysis.
@@ -4127,6 +4175,7 @@ fn summarize_body_blockers_from(
     // constant still occupies the slot.
     let handler_known = std::rc::Rc::new(entry_known.clone());
     let handler_may_symbolic = std::rc::Rc::new(entry_may_symbolic.clone());
+    let handler_promoted = std::rc::Rc::new(vec![false; entry_known.len()]);
     let mut entry_array_len_r = vec![None; FRESH_SLOTS];
     for &(slot, len) in entry_array_lengths {
         if let Some(value) = entry_array_len_r.get_mut(slot) {
@@ -4143,10 +4192,12 @@ fn summarize_body_blockers_from(
         DescentPoint {
             resumed: resume_pc.is_none(),
             effect: false,
+            elidable_miss: false,
             known_i: std::rc::Rc::new(entry_known),
             known_array_len_r: std::rc::Rc::new(entry_array_len_r),
             fresh_r: std::rc::Rc::new(vec![false; FRESH_SLOTS]),
             may_symbolic_i: std::rc::Rc::new(entry_may_symbolic),
+            promoted_i: std::rc::Rc::new(vec![false; num_regs_i + constants_i.len()]),
         },
     );
     let mut work = std::collections::VecDeque::from([0usize]);
@@ -4171,6 +4222,10 @@ fn summarize_body_blockers_from(
                         }
                         if state.effect && !existing.effect {
                             existing.effect = true;
+                            widened = true;
+                        }
+                        if existing.elidable_miss && !state.elidable_miss {
+                            existing.elidable_miss = false;
                             widened = true;
                         }
                         for i in 0..existing.known_i.len().min(state.known_i.len()) {
@@ -4209,6 +4264,12 @@ fn summarize_body_blockers_from(
                                 widened = true;
                             }
                         }
+                        for i in 0..existing.promoted_i.len().min(state.promoted_i.len()) {
+                            if existing.promoted_i[i] && !state.promoted_i[i] {
+                                set_descent_fact(&mut existing.promoted_i, i, false);
+                                widened = true;
+                            }
+                        }
                         if widened {
                             $work.push_back(target);
                         }
@@ -4231,10 +4292,24 @@ fn summarize_body_blockers_from(
         };
         let resumed = point.resumed || resume_pc == Some(pc);
         let mut effect = point.effect;
+        let elidable_miss = point.elidable_miss;
         let mut known_i = point.known_i;
         let mut known_array_len_r = point.known_array_len_r;
         let mut fresh_r = point.fresh_r;
         let mut may_symbolic_i = point.may_symbolic_i;
+        let mut promoted_i = point.promoted_i;
+        let mut inline_callee_effect_free = false;
+
+        // `pyjitpl.py` `opimpl_int_guard_value` / `implement_guard_value`:
+        // the box becomes a constant of the runtime value. The scan has
+        // no that value unless `known_i` already holds it; the slot is
+        // still marked promoted so a later `switch` / `goto_if_not_int_eq`
+        // does not OR-join sibling arms.
+        if d.key == "int_guard_value/i"
+            && let Some(&slot) = code.get(d.pc + 1)
+        {
+            set_descent_fact(&mut promoted_i, slot as usize, true);
+        }
 
         if let Some(funcbox) = residual_or_conditional_funcbox(code, &d) {
             // `reject_unresolved_call` bails at a symbolic placeholder or
@@ -4247,7 +4322,10 @@ fn summarize_body_blockers_from(
                 let may_symbolic = may_symbolic_i.get(funcbox).copied().unwrap_or(false);
                 let blocker = funcbox_call_blocker(fnaddr, may_symbolic);
                 if let Some(blocker) = blocker {
-                    let slot = if effect {
+                    // An elidable-miss path (`_build_attr` after
+                    // `_get_attr_elidable` KeyError) must not turn a
+                    // later residual into `blocker_after_effect`.
+                    let slot = if effect && !elidable_miss {
                         &mut summary.blocker_after_effect
                     } else {
                         &mut summary.blocker_effect_free
@@ -4276,11 +4354,13 @@ fn summarize_body_blockers_from(
                 // of its blockers. Preserve the callee's actual effect fact.
                 if callee_summary(descr_index, effect, trampoline_entry)
                     .is_some_and(|callee| callee.may_execute_effect)
+                    && !elidable_miss
                 {
                     effect = true;
                     summary.first_effect_pc.get_or_insert(d.pc);
                 }
             } else if let Some(callee) = callee_summary(descr_index, effect, trampoline_entry) {
+                inline_callee_effect_free = !callee.may_execute_effect && !callee.body_not_walked;
                 let fnaddr = callee_fnaddr(descr_index)
                     .or_else(|| jitcode_fnaddr_for_descr(descr_index))
                     .unwrap_or(0);
@@ -4294,7 +4374,7 @@ fn summarize_body_blockers_from(
                 if interpret_callee {
                     // Entering with an effect behind us turns every blocker the
                     // callee holds into one that cannot be rewound.
-                    let after = if effect {
+                    let after = if effect && !elidable_miss {
                         callee.blocker_after_effect.or(callee.blocker_effect_free)
                     } else {
                         callee.blocker_after_effect
@@ -4326,7 +4406,7 @@ fn summarize_body_blockers_from(
                         slot.get_or_insert(0);
                     }
                 }
-                if callee.may_execute_effect {
+                if callee.may_execute_effect && !elidable_miss {
                     effect = true;
                     summary.first_effect_pc.get_or_insert(d.pc);
                 }
@@ -4339,8 +4419,10 @@ fn summarize_body_blockers_from(
                 // condition `body_not_walked` already names one level down: a
                 // region of this descent the scan did not walk.
                 summary.body_not_walked = true;
-                effect = true;
-                summary.first_effect_pc.get_or_insert(d.pc);
+                if !elidable_miss {
+                    effect = true;
+                    summary.first_effect_pc.get_or_insert(d.pc);
+                }
             }
         }
         // A store into an object this body allocated is not an effect: the
@@ -4365,7 +4447,7 @@ fn summarize_body_blockers_from(
         // repair.  Name each op that arms it — with the helper a residual's
         // funcbox resolves to, and the field a store writes — so the first one
         // on the entry path is readable.
-        if !effect && applies_effect && fbw_inline_diag_enabled() {
+        if !effect && applies_effect && !elidable_miss && fbw_inline_diag_enabled() {
             let funcbox = residual_or_conditional_funcbox(code, &d)
                 .and_then(|slot| known_i.get(slot).copied())
                 .flatten();
@@ -4391,7 +4473,7 @@ fn summarize_body_blockers_from(
                 helper.as_deref().unwrap_or("-"),
             );
         }
-        if applies_effect {
+        if applies_effect && !elidable_miss {
             effect = true;
             summary.first_effect_pc.get_or_insert(d.pc);
         }
@@ -4418,6 +4500,19 @@ fn summarize_body_blockers_from(
             };
             set_descent_fact(&mut known_i, dst as usize, carried);
             set_descent_fact(&mut may_symbolic_i, dst as usize, may_symbolic);
+            let src_promoted = |offset: usize| {
+                code.get(d.pc + 1 + offset)
+                    .and_then(|&src| promoted_i.get(src as usize).copied())
+                    .unwrap_or(false)
+            };
+            let promoted = match d.key {
+                "int_copy/i>i" => src_promoted(0),
+                // `kind == CONST` after `int_guard_value(kind)`: the bool
+                // still names a promoted-path arm test.
+                "int_eq/ii>i" | "int_ne/ii>i" => src_promoted(0) || src_promoted(1),
+                _ => false,
+            };
+            set_descent_fact(&mut promoted_i, dst as usize, promoted);
         }
         // The Ref-bank destination color, if this op writes one: the dst byte
         // is the last operand.  Both facts below are keyed on it.
@@ -4449,10 +4544,12 @@ fn summarize_body_blockers_from(
         let state = DescentPoint {
             resumed,
             effect,
+            elidable_miss,
             known_i: known_i.clone(),
             known_array_len_r: known_array_len_r.clone(),
             fresh_r: fresh_r.clone(),
             may_symbolic_i: may_symbolic_i.clone(),
+            promoted_i: promoted_i.clone(),
         };
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
         // `handle_exception_in_frame` (`blackhole.py`) jumps to the
@@ -4466,17 +4563,40 @@ fn summarize_body_blockers_from(
         if seed_exception
             && let Some(target) = crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
         {
+            // `handle_exception_in_frame` (`blackhole.py`) jumps here after a
+            // raising instruction. A `raise` / a residual that applied an
+            // undoable effect seeds `effect: true` so a blocker in the
+            // handler is `blocker_after_effect`. An elidable residual
+            // (`rlib/jit.py elidable`) or an `inline_call` of an
+            // effect-free callee applied nothing a rewind would undo, so
+            // the handler inherits the incoming `effect`. The elidable
+            // miss is also flagged so `_build_attr` (`dont_look_inside`)
+            // on the KeyError arm of `_get_attr_elidable`
+            // (`@jit.elidable_promote()`) cannot taint the hit
+            // continuation; `analyze_direct_call` still looks inside.
+            // `_get_attr_elidable` (`@jit.elidable_promote()`) is an
+            // `inline_call`, not a residual: its KeyError catch is still
+            // the miss `_build_attr` (`dont_look_inside`) sits on.
+            let catch_elidable_miss = residual_odometer_exempt
+                || (d.opname.starts_with("inline_call") && inline_callee_effect_free);
+            let catch_effect = if residual_odometer_exempt || d.opname.starts_with("inline_call") {
+                effect
+            } else {
+                true
+            };
             push!(
                 points,
                 work,
                 target,
                 DescentPoint {
                     resumed,
-                    effect: true,
+                    effect: catch_effect,
+                    elidable_miss: catch_elidable_miss,
                     known_i: handler_known.clone(),
                     known_array_len_r: std::rc::Rc::new(vec![None; FRESH_SLOTS]),
                     fresh_r: std::rc::Rc::new(vec![false; FRESH_SLOTS]),
                     may_symbolic_i: handler_may_symbolic.clone(),
+                    promoted_i: handler_promoted.clone(),
                 }
             );
         }
@@ -4520,6 +4640,11 @@ fn summarize_body_blockers_from(
                             }
                         }
                         Some(false) => push!(points, work, d.next_pc, state),
+                        None if goto_if_promoted_eq_unknown(code, &d, &known_i, &promoted_i) => {
+                            // Promoted-unknown eq/ne: do not OR-join both
+                            // successors. Tracing records one arm after
+                            // `implement_guard_value`.
+                        }
                         None => {
                             if let Some(target) = label {
                                 push!(points, work, target, state.clone());
@@ -4542,10 +4667,23 @@ fn summarize_body_blockers_from(
                 // no-default miss (`flatten.py` `unreachable`) is not a
                 // legal successor. Recording-time red observations are
                 // not constants.
-                let disc = code
-                    .get(d.pc + 1)
-                    .and_then(|&slot| known_i.get(slot as usize).copied())
+                //
+                // PyPy has no such pre-scan; tracing records only the
+                // promoted path (`pyjitpl.py` `opimpl_int_guard_value` /
+                // `implement_guard_value`). A discriminant that
+                // `int_guard_value` has already promoted is one value at
+                // record time, so sibling arms are not co-executed and
+                // must not OR-join blockers or effect into this summary.
+                // The cached per-callee summary stays unkeyed: the
+                // promote lives in the body, so every call site sees the
+                // same skip.
+                let disc_slot = code.get(d.pc + 1).map(|&slot| slot as usize);
+                let disc = disc_slot
+                    .and_then(|slot| known_i.get(slot).copied())
                     .flatten();
+                let disc_promoted = disc_slot
+                    .and_then(|slot| promoted_i.get(slot).copied())
+                    .unwrap_or(false);
                 let descr_index = descr_operand_index(code, &d);
                 let fallthrough_unreachable = op_is_unreachable(code, d.next_pc);
                 if let (Some(value), Some(index)) = (disc, descr_index)
@@ -4557,6 +4695,10 @@ fn summarize_body_blockers_from(
                             push!(points, work, d.next_pc, state)
                         }
                         None => {}
+                    }
+                } else if disc_promoted {
+                    if !fallthrough_unreachable {
+                        push!(points, work, d.next_pc, state);
                     }
                 } else {
                     match descr_index.and_then(|index| switch_targets(index)) {
@@ -10965,6 +11107,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
         &wrapper_items,
         &wrapper_item_concretes,
         dst,
+        'r',
         live_callable(),
         pre_fold_pos,
         site,
@@ -11500,6 +11643,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     wrapper_items: &[OpRef],
     wrapper_item_concretes: &[ConcreteValue],
     dst: usize,
+    dest_bank: char,
     callable: pyre_object::PyObjectRef,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     site: BuiltinWrapperCallSite,
@@ -11838,12 +11982,22 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                     }
                     return Ok(inlined);
                 }
-                write_ref_reg(ctx, op.pc, dst, value, concrete)?;
+                if dest_bank == 'r' {
+                    write_ref_reg(ctx, op.pc, dst, value, concrete)?;
+                }
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, op.next_pc, op.pc,
                 )?))
             }
-            None => Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc }),
+            None => {
+                if dest_bank == 'v' {
+                    Ok(Some(super::continue_after_no_driver_finishframe(
+                        ctx, op.next_pc, op.pc,
+                    )?))
+                } else {
+                    Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })
+                }
+            }
         },
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
@@ -19354,6 +19508,7 @@ fn try_walker_descend_builtin_getattribute<Sym: WalkSym>(
         wrapper_items,
         wrapper_item_concretes,
         dst,
+        'r',
         pre_fold_pos,
         "builtin-getattribute",
     )
@@ -19371,6 +19526,7 @@ fn try_walker_descend_function_carrier_wrapper<Sym: WalkSym>(
     wrapper_items: &[OpRef],
     wrapper_item_concretes: &[ConcreteValue],
     dst: usize,
+    dest_bank: char,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     diag: &str,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
@@ -19436,6 +19592,8 @@ fn try_walker_descend_function_carrier_wrapper<Sym: WalkSym>(
         callable,
         fnaddr,
         // Wrapper return is the CALL / LOAD_ATTR dest (`write_ref_reg`).
+        // STORE_ATTR's dest is void (`dest_bank == 'v'`); the walk skips
+        // that write.
         HelperReturn::CallResult,
     ) else {
         return Ok(None);
@@ -19457,6 +19615,7 @@ fn try_walker_descend_function_carrier_wrapper<Sym: WalkSym>(
         wrapper_items,
         wrapper_item_concretes,
         dst,
+        dest_bank,
         callable,
         pre_fold_pos,
         site,
@@ -20156,6 +20315,108 @@ fn finish_getattr_hook_through_get_after_inline<Sym: WalkSym>(
         cut_declined_subwalk(ctx, pre_fold_pos);
     }
     Ok(called)
+}
+
+/// Inline a custom builtin `__setattr__` selected by STORE_ATTR.
+///
+/// `descroperation.py setattr` traces `get_and_call_function` of the slot
+/// `setattr_if_not_from_object` selected. For `W_LibObject` that slot is
+/// `interp2app(descr_setattr)`. pyre's fused `store_attr_fn` residual
+/// otherwise hides the wrapper, so `_get_attr_elidable` never sees the
+/// promoted Lib and name. Builtin interp2app only; a Python `__setattr__`
+/// stays the residual.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_walker_inline_setattr_hook<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    code: &[u8],
+    obj: OpRef,
+    value: OpRef,
+    w_code_ptr: usize,
+    name_idx: usize,
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'v' || ctx.fbw_mode.inline_subwalk {
+        return Ok(None);
+    }
+    let Some(mut concrete_obj) = walker_concrete_ref_object(ctx, obj) else {
+        return Ok(None);
+    };
+    let Some(concrete_value) = walker_concrete_ref_object(ctx, value) else {
+        return Ok(None);
+    };
+    let Some(name) = walker_load_name_from_code(w_code_ptr, name_idx) else {
+        return Ok(None);
+    };
+    let Some((w_type, _, w_setattr, attr_cell)) =
+        (unsafe { pyre_interpreter::objspace::std::mapdict::own_setattr_fast_path(concrete_obj) })
+    else {
+        return Ok(None);
+    };
+    let Some((w_func, leading, wrapper_field)) = (unsafe { resolve_attribute_hook(w_setattr) })
+    else {
+        return Ok(None);
+    };
+    if unsafe { resolve_inlinable_callee(w_func) }.is_some()
+        || !matches!(leading, HookLeading::Receiver)
+    {
+        return Ok(None);
+    }
+    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
+    let obj_pin = residual_call::owner_root_if_gc(concrete_obj as usize);
+    let func_pin = residual_call::owner_root_if_gc(w_func as usize);
+    let type_pin = residual_call::owner_root_if_gc(w_type as usize);
+    let setattr_pin = residual_call::owner_root_if_gc(w_setattr as usize);
+    let attr_cell_pin = residual_call::owner_root_if_gc(attr_cell as usize);
+    let value_pin = residual_call::owner_root_if_gc(concrete_value as usize);
+    walker_guard_exception_attr_slot(
+        ctx,
+        op.pc,
+        obj,
+        pinned_obj(&obj_pin, concrete_obj),
+        pinned_obj(&type_pin, w_type),
+    )?;
+    concrete_obj = pinned_obj(&obj_pin, concrete_obj);
+    let w_setattr = pinned_obj(&setattr_pin, w_setattr);
+    if !attr_cell.is_null() {
+        super::walker_promote_object_mutable_cell(
+            ctx,
+            op.pc,
+            pinned_obj(&attr_cell_pin, attr_cell),
+            w_setattr,
+        )?;
+    }
+    if let Some(field) = wrapper_field {
+        walker_pin_descriptor_slot(ctx, op.pc, w_setattr, field.quasi_descr())?;
+    }
+    let name_obj =
+        pyre_object::unicodeobject::box_str_constant(rustpython_wtf8::Wtf8::new(name.as_str()))
+            as pyre_object::PyObjectRef;
+    let name_pin = residual_call::owner_root_if_gc(name_obj as usize);
+    let name_const = ctx
+        .trace_ctx
+        .const_ref(pinned_obj(&name_pin, name_obj) as i64);
+    let inlined = try_walker_descend_function_carrier_wrapper(
+        ctx,
+        op,
+        code,
+        pinned_obj(&func_pin, w_func),
+        &[obj, name_const, value],
+        &[
+            ConcreteValue::Ref(pinned_obj(&obj_pin, concrete_obj)),
+            ConcreteValue::Ref(pinned_obj(&name_pin, name_obj)),
+            ConcreteValue::Ref(pinned_obj(&value_pin, concrete_value)),
+        ],
+        dst,
+        dst_bank,
+        pre_fold_pos,
+        "builtin-setattr",
+    )?;
+    if inlined.is_none() {
+        cut_declined_subwalk(ctx, pre_fold_pos);
+    }
+    Ok(inlined)
 }
 
 /// Inline a `property` setter store (`obj.value = x`) after the plain-attribute
@@ -26024,6 +26285,7 @@ fn try_walker_descend_type_instancecheck<Sym: WalkSym>(
             ConcreteValue::Ref(pinned_obj(&obj_pin, concrete_obj)),
         ],
         dst,
+        'r',
         pinned_obj(&method_pin, method),
         rewind.pre_fold_pos,
         site,

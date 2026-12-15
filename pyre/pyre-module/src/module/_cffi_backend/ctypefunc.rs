@@ -101,7 +101,9 @@ pub fn call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyO
     // `self = jit.promote(self)`.
     let ct: &W_CType = unsafe { &*majit_metainterp::jit::promote(ct as *const W_CType) };
     if funcaddr == 0 {
-        return Err(unsafe { PyError::from_exc_object(cannot_call_null(ct)) });
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_cannot_call_null_to_exc_object(ct))
+        });
     }
     let nargs = fargs_len(ct.fargs);
     let got = args_w.len();
@@ -117,7 +119,7 @@ pub fn call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyO
 
 /// `W_CTypeFunc.call` — `oefmt("cannot call null function pointer from cdata '%s'")`.
 #[majit_macros::dont_look_inside]
-pub(crate) fn cannot_call_null(ct: &W_CType) -> PyObjectRef {
+pub(crate) fn pyerror_cannot_call_null_to_exc_object(ct: &W_CType) -> PyObjectRef {
     PyError::runtime_error(format!(
         "cannot call null function pointer from cdata '{}'",
         ct.name()

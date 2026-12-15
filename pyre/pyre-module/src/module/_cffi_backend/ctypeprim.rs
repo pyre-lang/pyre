@@ -35,7 +35,10 @@ pub fn copy_longdouble(cdatasrc: usize, cdatadst: usize) {
 /// `cdata` must be readable for `ct.size` bytes.
 pub unsafe fn convert_to_object(ct: &W_CType, cdata: usize) -> Result<PyObjectRef, PyError> {
     unsafe {
-        match ct.kind {
+        // `self = jit.promote(self)` then a subclass method, same as
+        // `W_CTypePrimitive.convert_from_object`.
+        let kind = majit_metainterp::jit::promote(ct.kind);
+        match kind {
             // `W_CTypePrimitiveChar.convert_to_object` — `newbytes(cdata[0])`.
             ctypeobj::KIND_PRIM_CHAR => Ok(pyre_object::bytesobject::jit_w_bytes_from_u8(
                 misc::raw_read_u8(cdata) as u8,
@@ -91,7 +94,9 @@ pub unsafe fn convert_to_object(ct: &W_CType, cdata: usize) -> Result<PyObjectRe
                 let imag = misc::read_raw_float_data(cdata + half as usize, half)?;
                 Ok(pyre_object::complexobject::w_complex_new(real, imag))
             }
-            _ => Err(PyError::from_exc_object(ctypeobj::cannot_return_cdata(ct))),
+            _ => Err(PyError::from_exc_object(
+                ctypeobj::pyerror_cannot_return_cdata_to_exc_object(ct),
+            )),
         }
     }
 }
@@ -213,9 +218,9 @@ pub unsafe fn convert_from_object(
             ctypeobj::KIND_PRIM_LONGDOUBLE => convert_from_object_longdouble(ct, cdata, w_ob),
             // `W_CTypePrimitiveComplex.convert_from_object`.
             ctypeobj::KIND_PRIM_COMPLEX => convert_from_object_complex(ct, cdata, w_ob),
-            _ => Err(PyError::from_exc_object(ctypeobj::cannot_initialize_cdata(
-                ct,
-            ))),
+            _ => Err(PyError::from_exc_object(
+                ctypeobj::pyerror_cannot_initialize_cdata_to_exc_object(ct),
+            )),
         }
     }
 }
@@ -624,11 +629,18 @@ fn vrange_max(ct: &W_CType) -> u64 {
 unsafe fn read_bool_0_or_1(cdata: *const u8) -> Result<u8, PyError> {
     let value = misc::raw_read_u8(cdata as usize) as u8;
     if value >= 2 {
-        return Err(PyError::value_error(format!(
-            "got a _Bool of value {value}, expected 0 or 1"
-        )));
+        return Err(unsafe {
+            PyError::from_exc_object(pyerror_bool_out_of_range_to_exc_object(value))
+        });
     }
     Ok(value)
+}
+
+/// `_read_bool_0_or_1` — `oefmt(space.w_ValueError, "got a _Bool of value
+/// %d, expected 0 or 1", value)`.
+#[majit_macros::dont_look_inside]
+fn pyerror_bool_out_of_range_to_exc_object(value: u8) -> PyObjectRef {
+    PyError::value_error(format!("got a _Bool of value {value}, expected 0 or 1")).to_exc_object()
 }
 
 /// `W_CTypePrimitiveUniChar.convert_to_object`'s code-point check.
@@ -673,24 +685,33 @@ fn convert_to_char(ct: &W_CType, w_ob: PyObjectRef) -> Result<u8, PyError> {
         return Ok(misc::raw_read_u8(source.ptr) as u8);
     }
     Err(unsafe {
-        PyError::from_exc_object(ctypeobj::convert_error(ct, &"string of length 1", w_ob))
+        PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+            ct,
+            &"string of length 1",
+            w_ob,
+        ))
     })
 }
 
 /// `W_CTypePrimitiveUniChar._convert_to_charN_t`.
 fn convert_to_char_n_t(ct: &W_CType, w_ob: PyObjectRef) -> Result<u32, PyError> {
     if unsafe { pyre_object::unicodeobject::is_str(w_ob) } {
-        let value = unsafe { pyre_object::w_str_get_wtf8(w_ob) };
-        let mut points = value.code_points();
-        let (Some(point), None) = (points.next(), points.next()) else {
+        // `W_UnicodeObject._len` then `rutf8.codepoint_at_pos` (`_utf8`, 0).
+        if unsafe { pyre_object::unicodeobject::w_str_len(w_ob) } != 1 {
             return Err(unsafe {
-                PyError::from_exc_object(ctypeobj::convert_error(ct, &"single character", w_ob))
+                PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+                    ct,
+                    &"single character",
+                    w_ob,
+                ))
             });
-        };
-        let ordinal = point.to_u32();
+        }
+        let ordinal =
+            unsafe { pyre_object::unicodeobject::w_str_codepoint_at_pos_dont_look_inside(w_ob, 0) }
+                as u32;
         if ct.size == 2 && ordinal > 0xFFFF {
             return Err(unsafe {
-                PyError::from_exc_object(ctypeobj::convert_error(
+                PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
                     ct,
                     &"single character <= 0xFFFF",
                     w_ob,
@@ -707,7 +728,7 @@ fn convert_to_char_n_t(ct: &W_CType, w_ob: PyObjectRef) -> Result<u32, PyError> 
         return Ok(unsafe { misc::read_raw_unsigned_data(source.ptr, ct.size)? } as u32);
     }
     Err(unsafe {
-        PyError::from_exc_object(ctypeobj::convert_error(
+        PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
             ct,
             &"unicode string of length 1",
             w_ob,
@@ -723,6 +744,9 @@ fn unpack_complex(w_ob: PyObjectRef) -> Result<(f64, f64), PyError> {
 }
 
 /// `W_CTypePrimitiveFloat.convert_from_object`.
+///
+/// After `jit.promote(self)` this is its own graph. The descent scan
+/// prunes sibling `kind` arms (`int_guard_value` / `implement_guard_value`).
 unsafe fn convert_from_object_float(
     ct: &W_CType,
     cdata: usize,
@@ -733,6 +757,8 @@ unsafe fn convert_from_object_float(
 }
 
 /// `W_CTypePrimitiveLongDouble.convert_from_object`.
+///
+/// Same `jit.promote(self)` split as [`convert_from_object_float`].
 unsafe fn convert_from_object_longdouble(
     ct: &W_CType,
     cdata: usize,
@@ -756,6 +782,8 @@ unsafe fn convert_from_object_longdouble(
 }
 
 /// `W_CTypePrimitiveComplex.convert_from_object`.
+///
+/// Same `jit.promote(self)` split as [`convert_from_object_float`].
 unsafe fn convert_from_object_complex(
     ct: &W_CType,
     cdata: usize,
@@ -771,7 +799,10 @@ unsafe fn convert_from_object_complex(
 
 /// `W_CTypePrimitive._overflow` — `space.str(w_ob)`, then the `oefmt`.
 ///
-/// What `space.str` raises propagates unchanged.
+/// What `space.str` raises propagates unchanged. The whole miss stays
+/// opaque: `space.str` is a Python call (`builtin_str`) whose
+/// `blocker_after_effect` would OR-join into `convert_from_object`.
+#[majit_macros::dont_look_inside]
 pub(crate) fn overflow(ct: &W_CType, w_ob: PyObjectRef) -> PyError {
     match pyre_interpreter::builtins::builtin_str(&[w_ob]) {
         Ok(w_s) => unsafe { PyError::from_exc_object(overflow_does_not_fit(ct, w_s)) },
