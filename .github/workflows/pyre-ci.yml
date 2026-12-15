@@ -813,42 +813,33 @@ jobs:
           cargo test --all --no-run -j 2 --no-default-features \
             --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
-          # Record the exact Phase 2 test binary paths for the two Linux-only
-          # `#[ignore]` gates below so they execute directly with zero Cargo
-          # feature re-unification / rebuilds.
-          eval "$(
-            cargo test --all --no-run --message-format=json --no-default-features \
-              --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
-              --exclude majit-backend-wasm "${extra_excludes[@]}" |
-              python3 -c '
-        import json, shlex, sys
-        found = {}
-        for line in sys.stdin:
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
-                name = msg["target"]["name"]
-                if name in ("llbc_fingerprint_format_test", "vable_projection_census"):
-                    found[name] = msg["executable"]
-        for key, var in (
-            ("llbc_fingerprint_format_test", "llbc_bin"),
-            ("vable_projection_census", "vable_bin"),
-        ):
-            if key not in found:
-                sys.exit(f"missing test executable in cargo JSON output: {key}")
-            print(f"{var}={shlex.quote(found[key])}")
-        '
-          )"
-          test -x "$llbc_bin"
-          test -x "$vable_bin"
-          echo "llbc-fingerprint-test-bin=${llbc_bin}" >> "$GITHUB_OUTPUT"
-          echo "vable-census-test-bin=${vable_bin}" >> "$GITHUB_OUTPUT"
         else
           cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
         fi
+        # Record exact Phase 2 test executable paths (`jq` works across Linux,
+        # macOS, and Windows without Python) so downstream serial and Linux-only
+        # `#[ignore]` gates execute them directly with zero feature
+        # re-unification or recompiles.
+        artifacts_json="$(mktemp)"
+        cargo test --all --no-run --message-format=json --no-default-features \
+          --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+          --exclude majit-backend-wasm "${extra_excludes[@]}" > "$artifacts_json"
+        majit_gc_bin="$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true and (.target.kind | index("lib")) and (.target.name == "majit_gc" or .target.name == "majit-gc")) | .executable' "$artifacts_json" | head -n 1 | tr -d '\r')"
+        majit_dynasm_bin="$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true and (.target.kind | index("lib")) and (.target.name == "majit_backend_dynasm" or .target.name == "majit-backend-dynasm")) | .executable' "$artifacts_json" | head -n 1 | tr -d '\r')"
+        test -n "$majit_gc_bin" && test -x "$majit_gc_bin"
+        test -n "$majit_dynasm_bin" && test -x "$majit_dynasm_bin"
+        echo "majit-gc-test-bin=${majit_gc_bin}" >> "$GITHUB_OUTPUT"
+        echo "majit-backend-dynasm-test-bin=${majit_dynasm_bin}" >> "$GITHUB_OUTPUT"
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          llbc_bin="$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true and .target.name == "llbc_fingerprint_format_test") | .executable' "$artifacts_json" | head -n 1 | tr -d '\r')"
+          vable_bin="$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true and .target.name == "vable_projection_census") | .executable' "$artifacts_json" | head -n 1 | tr -d '\r')"
+          test -n "$llbc_bin" && test -x "$llbc_bin"
+          test -n "$vable_bin" && test -x "$vable_bin"
+          echo "llbc-fingerprint-test-bin=${llbc_bin}" >> "$GITHUB_OUTPUT"
+          echo "vable-census-test-bin=${vable_bin}" >> "$GITHUB_OUTPUT"
+        fi
+        rm -f "$artifacts_json"
         echo "prepass-feature=${prepass_feature}" >> "$GITHUB_OUTPUT"
 
     - name: Run cargo tests (dynasm)
@@ -897,15 +888,12 @@ jobs:
       # with the parallel run above. Not skipped for being slow or broken: they
       # all pass, and executing them takes under a second. `--test-threads=1`
       # is what makes them safe, and it is why they get their own step rather
-      # than a filter on the run above. majit-gc carries no backend feature of
-      # its own, so naming one here is rejected outright; selecting it alone
-      # recompiles its harness, about fifteen seconds. The cranelift backend's
-      # two equivalents run at the end of the cranelift pass below, where the
-      # artefacts they need already exist.
+      # than a filter on the run above. Run the pre-built `Build test binaries
+      # (dynasm)` harnesses directly with 0 recompiles (matching the workspace
+      # feature set rather than triggering a second single-crate build).
       run: |
-        cargo test -p majit-gc --lib -- --ignored --test-threads=1
-        cargo test --no-default-features --features dynasm \
-          -p majit-backend-dynasm --lib -- --ignored --test-threads=1
+        "${{ steps.build-dynasm.outputs.majit-gc-test-bin }}" --ignored --test-threads=1
+        "${{ steps.build-dynasm.outputs.majit-backend-dynasm-test-bin }}" --ignored --test-threads=1
 
     - name: Check the LLBC fingerprint format against its producer
       if: runner.os == 'Linux'
@@ -965,14 +953,15 @@ jobs:
       shell: bash
       # Keep this package list identical to the cranelift test step below.
       # Two invocations: `--tests` is cargo-wide and would drop
-      # majit-backend-cranelift's `--lib` compiler tests if combined.
+      # majit-backend-cranelift's `--lib` unit tests if combined.
+      # Name both packages together for `--tests` so `majit-backend-cranelift`'s
+      # `[dev-dependencies]` (`majit-ir/test-support`, `majit-gc/gc_box`) stay
+      # unified across both invocations and Cargo compiles `majit-backend-cranelift`
+      # and its `majit-*` deps once instead of twice.
       run: |
-        # `--features cranelift` belongs on metainterp (it selects the
-        # backend). majit-backend-cranelift has no such feature, so naming
-        # it beside `-p majit-backend-cranelift` is a cargo error.
-        cargo test --no-run -p majit-backend-cranelift
         cargo test --no-run --no-default-features --features cranelift \
-          -p majit-metainterp --tests
+          -p majit-backend-cranelift -p majit-metainterp --tests
+        cargo test --no-run -p majit-backend-cranelift --lib
 
     - name: Run cargo tests (cranelift)
       shell: bash
@@ -989,9 +978,9 @@ jobs:
       # that fails, and the job's remaining runner time is not spent on a run
       # that is already red.
       run: |
-        cargo test -p majit-backend-cranelift
+        cargo test -p majit-backend-cranelift --lib
         cargo test --no-default-features --features cranelift \
-          -p majit-metainterp --tests
+          -p majit-backend-cranelift -p majit-metainterp --tests
         # The two label-selector tests set PYRE_CL_NO_CLOSING_JUMP, a
         # process-global env var read while compiling, so they are `#[ignore]`d
         # out of the parallel run above and need a serial process of their own.
