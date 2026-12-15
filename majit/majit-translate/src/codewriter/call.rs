@@ -2644,20 +2644,26 @@ pub fn install_vtype_layout(
     )>,
 ) {
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, Struct};
-    let sid = majit_ir::descr::StructId::from_canonical(owner);
-    cc.set_struct_layout(
-        sid,
-        StructLayout {
-            size: 16,
-            align: 8,
-            gckind: GcKind::Gc,
-            repr_transparent: false,
-            fields: vec![],
-            host: None,
-            ll_struct: std::cell::RefCell::new(Some(Struct::gc(owner, fields))),
-            ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
-        },
-    );
+    // Same resolver `struct_layout_for` uses: a harvest that interned this
+    // spelling (`STRUCT_ID_BY_NAME`) must see the VTYPE row under that id.
+    // `from_canonical(owner)` alone hashes the spelling, so a later intern
+    // of the same leaf to its qualified path makes the row invisible.
+    let hashed = majit_ir::descr::StructId::from_canonical(owner);
+    let sid = majit_ir::descr::struct_id_for_name(owner).unwrap_or(hashed);
+    let layout = StructLayout {
+        size: 16,
+        align: 8,
+        gckind: GcKind::Gc,
+        repr_transparent: false,
+        fields: vec![],
+        host: None,
+        ll_struct: std::cell::RefCell::new(Some(Struct::gc(owner, fields))),
+        ll_struct_by_args: std::cell::RefCell::new(HashMap::new()),
+    };
+    cc.set_struct_layout(sid, layout.clone());
+    if sid != hashed {
+        cc.set_struct_layout(hashed, layout);
+    }
 }
 
 /// [`install_vtype_layout`] with each field a `Ptr(Array)` ARRAYPTR.
@@ -2685,7 +2691,7 @@ pub fn install_vtype_array_layout(
 mod vable_arrayptr_tests {
     use super::{
         CallControl, StructLayout, array_from_vable_arrayptr, array_from_vtype_field,
-        field_lltype_is_fixed_object_array,
+        field_lltype_is_fixed_object_array, install_vtype_array_layout,
     };
     use crate::translator::rtyper::lltypesystem::lltype::{
         Array, ForwardReference, GcKind, LowLevelType, Ptr, PtrTarget, Struct,
@@ -2771,6 +2777,23 @@ mod vable_arrayptr_tests {
         let cc = CallControl::new();
         let recorded = Array::gc(LowLevelType::Signed);
         let _ = array_from_vtype_field(&cc, "VableUnresolvedVtypeHolder", "stack", Some(&recorded));
+    }
+
+    #[test]
+    fn array_from_vtype_field_sees_a_spelling_keyed_layout_when_the_leaf_is_interned_elsewhere() {
+        let owner = "VableSpellingKeyedHolder";
+        let interned = majit_ir::descr::StructId::from_canonical("mod::VableSpellingKeyedHolder");
+        let hashed = majit_ir::descr::StructId::from_canonical(owner);
+        assert_ne!(interned, hashed);
+        let _registry = crate::test_support::register_struct_ids_serialized(HashMap::from([
+            (owner.to_string(), Some(interned)),
+            ("mod::VableSpellingKeyedHolder".to_string(), Some(interned)),
+        ]));
+        let array = Array::gc(LowLevelType::Signed);
+        let mut cc = CallControl::new();
+        install_vtype_array_layout(&mut cc, owner, &[("stack", array.clone())]);
+        let got = array_from_vtype_field(&cc, owner, "stack", None);
+        assert_eq!(got, array);
     }
 
     #[test]
@@ -7993,13 +8016,24 @@ impl CallControl {
     /// A name missing from that table still looks up
     /// `StructId::from_canonical`, so a layout installed that way
     /// (`set_struct_layout` / `StructLayout.ll_struct`, the table the
-    /// prepass fills) is visible without a name-table row. `None` when
-    /// that identity has no layout — the channel is keyed by object
-    /// identity.
+    /// prepass fills) is visible without a name-table row. An interned
+    /// id with no row on this `CallControl` falls back to the spelling
+    /// hash: `register_struct_ids` can intern the leaf after the row
+    /// was keyed by spelling, and the two ids are not the same object.
+    /// `None` when neither identity has a layout.
     pub fn struct_layout_for(&self, name: &str) -> Option<std::rc::Rc<StructLayout>> {
-        let sid = majit_ir::descr::struct_id_for_name(name)
-            .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(name));
-        self.layout_of(sid, name)
+        let hashed = majit_ir::descr::StructId::from_canonical(name);
+        if let Some(sid) = majit_ir::descr::struct_id_for_name(name) {
+            if let Some(layout) = self.layout_of(sid, name) {
+                return Some(layout);
+            }
+            if sid != hashed {
+                return self.layout_of(hashed, name);
+            }
+            None
+        } else {
+            self.layout_of(hashed, name)
+        }
     }
 
     /// The layout stored under `sid`. No template fallback and no
@@ -8152,11 +8186,12 @@ impl CallControl {
                     .map(|row| (row.name.clone(), row.ty.clone()))
                     .collect()
             };
-            // `rtuple.py TupleRepr`: a non-empty tuple is `malloc(GcStruct)`,
-            // so `_gckind` is gc by construction. A shaped `Array<T;N>` is the
-            // same on-demand positional identity (`positional_shape_rows`).
-            // None of these has a TypeDecl; the fact lives on this layout for
-            // SizeDescr to read.
+            // `rtuple.py TupleRepr`: a non-empty tuple of GCREF items is
+            // `malloc(GcStruct)`. A host `(Vec, Vec)` is two inline
+            // three-word headers (`rewrite_op_getsubstruct`), Raw, the
+            // same layout `from_type_strings` already classified.
+            // None of these has a TypeDecl; the fact lives on this layout
+            // for SizeDescr to read.
             let mut layout = StructLayout::from_type_strings(
                 &pairs,
                 &self.known_struct_names,
@@ -8166,7 +8201,9 @@ impl CallControl {
                 &self.raw_alloc_flavor_structs,
                 &HashMap::new(),
             );
-            layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+            if layout.holds_gc_pointer() {
+                layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+            }
             std::rc::Rc::new(layout)
         };
         self.struct_layouts.borrow_mut().insert(sid, layout.clone());
@@ -13494,6 +13531,13 @@ impl CallControl {
             if !is_symbolic_fnaddr(jitcode.fnaddr) {
                 continue;
             }
+            // genc `getfunctionptr(graph)` compiles the graph, so FUNCTYPE
+            // matches. A rustc residual shim of a FrameAnchor formal still
+            // takes `{depth: usize}`; blackhole `inline_call` would pass the
+            // erased frame `Ref`. Leave the shell symbolic.
+            if self.graph_erased_frame_anchor_abi(path) {
+                continue;
+            }
             // AccessDirect copies share the origin funcobj; the reloc key
             // `get_jitcode` stored is the origin's `canonical_key`.
             let origin = access_directly_origin_path(path).unwrap_or_else(|| path.clone());
@@ -13580,13 +13624,25 @@ impl CallControl {
         // symbolic the C backend's linker resolves by name. Record the
         // same `{ path, symbolic }` pair `fnaddr_binding_for_target`
         // writes onto a `constants_i` FnAddr descriptor.
-        let (resolved_path, fnaddr, symbolic) = match self.concrete_fnaddr_binding(&fnaddr_path) {
-            Some((resolved, addr)) => (resolved, addr, false),
-            None => (
+        // The address comes from the Regular origin (one rustc function).
+        // The FunDecl stamp can sit on this graph instead: AccessDirect
+        // and Regular are distinct GraphKeys, and CodeWriter writes the
+        // AccessDirect copy first.
+        let (resolved_path, fnaddr, symbolic) = if self.graph_erased_frame_anchor_abi(&path) {
+            (
                 fnaddr_path.clone(),
                 symbolic_fnaddr_for_path(&fnaddr_path),
                 true,
-            ),
+            )
+        } else {
+            match self.concrete_fnaddr_binding(&fnaddr_path) {
+                Some((resolved, addr)) => (resolved, addr, false),
+                None => (
+                    fnaddr_path.clone(),
+                    symbolic_fnaddr_for_path(&fnaddr_path),
+                    true,
+                ),
+            }
         };
         let reloc_path = self
             .fnaddr_registry_keys
@@ -15337,11 +15393,33 @@ impl CallControl {
     /// disagree. pyre compiles the trampoline separately, so the binding
     /// checks it. Exceptions are not part of `FUNCTYPE` (`exc_data`
     /// channel / `cpu.grab_exc_value`), so the ABI string is arguments
-    /// and result class only.
+    /// and result class only. A graph whose formals were `FrameAnchor`
+    /// (erased to the frame `Ref`) is the same mismatch with identical
+    /// ABI strings: refuse so blackhole interprets the jitcode.
     fn concrete_fnaddr_binding(&self, path: &CallPath) -> Option<(CallPath, i64)> {
+        if self.graph_erased_frame_anchor_abi(path) {
+            return None;
+        }
         let (resolved, bound) = self.resolved_bound_fnaddr(path)?;
         let addr = self.concrete_fnaddr_if_abi_ok(&resolved, bound.addr, bound.abi)?;
         Some((resolved, addr))
+    }
+
+    fn graph_erased_frame_anchor_abi(&self, path: &CallPath) -> bool {
+        // Regular and AccessDirect are distinct GraphKeys
+        // (`specialize.py default_specialize` / `FunctionDesc.cachedgraph`).
+        // `get_jitcode` of the AccessDirect copy binds the rustc address
+        // from the Regular origin, so a FunDecl stamp that landed on only
+        // one copy must still refuse both. Read funcobj attributes without
+        // building (`call.py` getattr on `graph.func`): `GraphStore::get`
+        // would mint a Regular stub that lacks the stamp.
+        let origin = access_directly_origin_path(path);
+        let primary = origin.as_ref().unwrap_or(path);
+        let access_direct = access_directly_path(primary);
+        [primary, path, &access_direct].iter().any(|p| {
+            self.func_effects(p)
+                .is_some_and(|func| func.erased_frame_anchor_abi)
+        })
     }
 
     fn concrete_fnaddr_if_abi_ok(
@@ -35729,6 +35807,116 @@ mod tests {
                 path: path.canonical_key(),
                 symbolic: false,
             })
+        );
+    }
+
+    /// A look-inside graph whose host formal is `FrameAnchor` must not
+    /// publish the rustc address: blackhole `inline_call` would pass a
+    /// GCREF as `{depth: usize}`.
+    #[test]
+    fn get_jitcode_erased_frame_anchor_abi_stays_symbolic() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["eval", "push_anchored"]);
+        let mut graph = FunctionGraph::new("push_anchored");
+        graph.func.erased_frame_anchor_abi = true;
+        cc.register_function_graph(path.clone(), graph);
+        cc.register_function_fnaddr(path.clone(), 0xfeed_beef);
+
+        let jitcode = cc.get_jitcode(&path);
+
+        assert_eq!(jitcode.fnaddr, symbolic_fnaddr_for_path(&path));
+        assert_eq!(
+            jitcode.fnaddr_reloc,
+            Some(crate::jitcode::ConstIRelocKind::FnAddr {
+                path: path.canonical_key(),
+                symbolic: true,
+            })
+        );
+        let residual = cc.fnaddr_binding_for_path(&path);
+        assert!(residual.symbolic);
+        assert_eq!(residual.addr, symbolic_fnaddr_for_path(&path));
+    }
+
+    /// `get_jitcode` of `{name}__AccessDirect_None` binds the rustc address
+    /// from the Regular origin. The FunDecl stamp can sit only on the
+    /// AccessDirect copy (CodeWriter writes that graph first). The origin
+    /// may already have a residual-shim row.
+    #[test]
+    fn get_jitcode_access_direct_erased_anchor_abi_stays_symbolic() {
+        let mut cc = CallControl::new();
+        let origin = CallPath::from_segments(["eval", "push_anchored"]);
+        let access = access_directly_path(&origin);
+        cc.register_function_graph(origin.clone(), FunctionGraph::new("push_anchored"));
+        cc.register_function_fnaddr(origin.clone(), 0xfeed_beef);
+
+        let mut ad_graph = FunctionGraph::new("push_anchored");
+        ad_graph.specialization = GraphSpecialization::AccessDirect;
+        ad_graph.func.erased_frame_anchor_abi = true;
+        cc.register_function_graph(access.clone(), ad_graph);
+
+        let jitcode = cc.get_jitcode(&access);
+
+        assert_eq!(jitcode.fnaddr, symbolic_fnaddr_for_path(&origin));
+        assert_eq!(
+            jitcode.fnaddr_reloc,
+            Some(crate::jitcode::ConstIRelocKind::FnAddr {
+                path: origin.canonical_key(),
+                symbolic: true,
+            })
+        );
+        let residual = cc.fnaddr_binding_for_path(&origin);
+        assert!(residual.symbolic);
+        assert_eq!(residual.addr, symbolic_fnaddr_for_path(&origin));
+    }
+
+    /// A symbolic look-inside shell is a residual-shim candidate
+    /// (`getfunctionptr` analogue). A FrameAnchor formal must not emit one:
+    /// the rustc shim takes `{depth: usize}` and runtime rebinding would
+    /// undo the symbolic refuse.
+    #[test]
+    fn residual_shim_targets_skips_erased_frame_anchor_abi() {
+        let mut cc = CallControl::new();
+        let origin = CallPath::from_segments(["eval", "push_anchored"]);
+        let access = access_directly_path(&origin);
+        cc.register_function_graph(origin.clone(), FunctionGraph::new("push_anchored"));
+        let mut ad_graph = FunctionGraph::new("push_anchored");
+        ad_graph.specialization = GraphSpecialization::AccessDirect;
+        ad_graph.func.erased_frame_anchor_abi = true;
+        cc.register_function_graph(access.clone(), ad_graph);
+
+        let jitcode = cc.get_jitcode(&access);
+        assert!(is_symbolic_fnaddr(jitcode.fnaddr));
+        jitcode.set_calldescr(crate::jitcode::BhCallDescr::from_arg_classes(
+            "rr".into(),
+            'v',
+            EffectInfo::default(),
+        ));
+
+        let key = origin.canonical_key();
+        let catalog = vec![crate::residual_shim::LlbcFnCatalogEntry {
+            path: key.clone(),
+            lookup_path: key.clone(),
+            callable_path: key.clone(),
+            crate_name: "pyre_interpreter".into(),
+            public: true,
+            is_generic: false,
+            is_method: true,
+            is_unsafe: false,
+            arg_rust_types: Some(vec![
+                "&pyre_interpreter::eval::FrameAnchor".into(),
+                "pyre_object::pyobject::PyObjectRef".into(),
+            ]),
+            ret_rust_type: Some(crate::residual_shim::ShimReturn {
+                rust_type: "()".into(),
+                is_exc: false,
+            }),
+            impl_callable: true,
+            nullable_str_enum_args: Vec::new(),
+        }];
+        let targets = cc.residual_shim_targets(&catalog);
+        assert!(
+            targets.iter().all(|t| t.path != key),
+            "FrameAnchor formal must not emit a residual shim, got {targets:?}"
         );
     }
 

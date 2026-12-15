@@ -1300,6 +1300,18 @@ pub mod word_publish {
             self.0 as usize as i64
         }
     }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
     impl WordAbi for pyre_object::dictmultiobject::BytesKey {
         type Reg = i64;
         const IS_WORD: bool = false;
@@ -8338,7 +8350,10 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::IntKeyHash,
     >(&mut entries);
-    // The graph passes a one-word key by value; the shim borrows it (see ll_dict_hash_of_word).
+    // `rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)` take the
+    // lltype value. One-word keys (i64, and GCREF wrappers interned as
+    // Ptr(STR) / OBJECTPTR) publish the `_word` trampoline; IdentitySetKey
+    // is two words and stays on `register_rdict_key_by_address_inst`.
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -8354,7 +8369,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::dictmultiobject::ObjectKey,
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
@@ -8364,7 +8379,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::dictmultiobject::BytesKey,
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -8379,7 +8394,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         std::collections::hash_map::RandomState,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::identitydict::IdentityKey,
         pyre_object::PyObjectRef,
         std::collections::hash_map::RandomState,
@@ -8394,7 +8409,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::celldict::StrKey,
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::StrKeyBuildHasher,
@@ -8409,7 +8424,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::dictmultiobject::ObjectKey,
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
@@ -8423,7 +8438,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -8433,7 +8448,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_key_word_inst::<
         pyre_object::celldict::StrKey,
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
@@ -8761,8 +8776,11 @@ fn merge_macro_helper_fnaddrs(
                 let short = format!("{crate_seg}::{leaf}");
                 if unique_short_aliases.contains(&short) {
                     paths.push(intern_fnaddr_path(short));
-                } else if unique_remainders.contains(rest) && addr_row_counts.get(&addr) == Some(&1)
-                {
+                }
+                // Crate-stripped `module::name` is the FunctionPath a residual
+                // in another crate records (`eval::leaf`). Unique short
+                // `{crate}::{leaf}` does not replace that spelling.
+                if unique_remainders.contains(rest) && addr_row_counts.get(&addr) == Some(&1) {
                     paths.push(rest);
                 }
             }
@@ -8867,6 +8885,22 @@ fn helper_adapter_by_path() -> &'static std::collections::HashMap<String, i64> {
             .filter(|(_, owners)| owners.len() == 1)
             .map(|(alias, _)| alias)
             .collect();
+        let mut remainder_owners: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut addr_row_counts: HashMap<i64, usize> = HashMap::new();
+        for (path, addr) in &free_rows {
+            *addr_row_counts.entry(*addr).or_insert(0) += 1;
+            if let Some((_, rest)) = path.split_once("::") {
+                let leaf = rest.rsplit("::").next().unwrap_or(rest);
+                if rest != leaf {
+                    remainder_owners.entry(rest).or_default().insert(*path);
+                }
+            }
+        }
+        let unique_remainders: HashSet<&str> = remainder_owners
+            .into_iter()
+            .filter(|(_, owners)| owners.len() == 1)
+            .map(|(rest, _)| rest)
+            .collect();
         for (full_path, addr) in &free_rows {
             map.insert((*full_path).to_string(), *addr);
             if let Some((crate_seg, rest)) = full_path.split_once("::") {
@@ -8875,6 +8909,9 @@ fn helper_adapter_by_path() -> &'static std::collections::HashMap<String, i64> {
                     let short = format!("{crate_seg}::{leaf}");
                     if unique_short_aliases.contains(&short) {
                         map.insert(short, *addr);
+                    }
+                    if unique_remainders.contains(rest) && addr_row_counts.get(addr) == Some(&1) {
+                        map.insert(rest.to_string(), *addr);
                     }
                 }
             }
@@ -10608,6 +10645,50 @@ mod tests {
     }
 
     #[test]
+    fn merge_macro_helper_fnaddrs_publishes_unique_crate_stripped_remainder() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let mut remainder_owners: HashMap<&str, usize> = HashMap::new();
+        let mut addr_row_counts: HashMap<i64, usize> = HashMap::new();
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            let addr = desc.get() as i64;
+            if addr == 0 || desc.is_impl_method() {
+                return;
+            }
+            *addr_row_counts.entry(addr).or_insert(0) += 1;
+            if let Some((_, rest)) = desc.path.split_once("::") {
+                let leaf = rest.rsplit("::").next().unwrap_or(rest);
+                if rest != leaf {
+                    *remainder_owners.entry(rest).or_insert(0) += 1;
+                }
+            }
+        });
+        let mut missing = Vec::new();
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            let addr = desc.get() as i64;
+            if addr == 0 || desc.is_impl_method() {
+                return;
+            }
+            if addr_row_counts.get(&addr) != Some(&1) {
+                return;
+            }
+            let Some((_, rest)) = desc.path.split_once("::") else {
+                return;
+            };
+            let leaf = rest.rsplit("::").next().unwrap_or(rest);
+            if rest == leaf || remainder_owners.get(rest) != Some(&1) {
+                return;
+            }
+            if bindings.get(rest) != Some(&addr) {
+                missing.push(rest);
+            }
+        });
+        assert!(
+            missing.is_empty(),
+            "unique nested HELPER_FNADDRS remainder must be published: {missing:?}"
+        );
+    }
+
+    #[test]
     fn merge_macro_helper_fnaddrs_omits_ambiguous_crate_leaf_alias() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
         // `rmmap::ccall_c_dup` and `rposix::ccall_c_dup` share the leaf
@@ -11180,6 +11261,62 @@ mod tests {
             &d,
             super::ll_dict_hash_of_word(&d, 8),
             8
+        ));
+    }
+
+    #[test]
+    fn rdict_bytes_key_residuals_take_the_key_word() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        type K = pyre_object::dictmultiobject::BytesKey;
+        type V = pyre_object::PyObjectRef;
+        type S = pyre_object::dictmultiobject::BytesKeyHash;
+        let kvsk = [
+            std::any::type_name::<K>(),
+            std::any::type_name::<V>(),
+            std::any::type_name::<S>(),
+            std::any::type_name::<K>(),
+        ];
+        for (template, expected) in [
+            (
+                "pyre_object::rordereddict::ll_dict_hash_of",
+                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+            ),
+            (
+                "pyre_object::rordereddict::ll_dict_lookup_trampoline",
+                super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
+            ),
+            (
+                "pyre_object::rordereddict::ll_dict_contains_trampoline",
+                super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
+            ),
+        ] {
+            let path = super::interned_residual_inst_path(template, &kvsk);
+            assert_eq!(
+                bindings.get(path).copied(),
+                Some(expected as usize as i64),
+                "{path}"
+            );
+        }
+
+        let mut d = pyre_object::dictmultiobject::BytesDictStorage::new();
+        let present = pyre_object::dictmultiobject::BytesKey(
+            pyre_object::bytesobject::alloc_bytes_block(b"A"),
+        );
+        let missing = pyre_object::dictmultiobject::BytesKey(
+            pyre_object::bytesobject::alloc_bytes_block(b"B"),
+        );
+        d.insert(present, 1 as usize as pyre_object::PyObjectRef);
+        assert!(
+            super::ll_dict_lookup_trampoline_word(
+                &d,
+                super::ll_dict_hash_of_word(&d, present),
+                present
+            ) >= 0
+        );
+        assert!(!super::ll_dict_contains_trampoline_word(
+            &d,
+            super::ll_dict_hash_of_word(&d, missing),
+            missing
         ));
     }
 

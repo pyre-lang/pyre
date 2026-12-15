@@ -4123,10 +4123,11 @@ unsafe fn try_compare_override_inner(
             (Some(at), Some(bt)) => at != bt && issubtype_cached(bt.as_ptr(), at.as_ptr()),
             _ => false,
         };
-    // Methods and `w_type`s are live across the first `invoke_comparison`
-    // and used by the second; a function born in a class body is
+    // The first side's method and `w_type` are live across
+    // `invoke_comparison`; a function born in a class body is
     // nursery-allocated and moves too.  Absent overrides pin `PY_NULL` so
-    // the slot layout stays fixed.
+    // the slot layout stays fixed.  The second side is looked up after that
+    // call, from the then-current type.
     let (a_method, a_w_type) = a_ov.unwrap_or((pyre_object::PY_NULL, pyre_object::PY_NULL));
     let (b_method, b_w_type) = b_ov.unwrap_or((pyre_object::PY_NULL, pyre_object::PY_NULL));
     let ov_base = pyre_object::gc_roots::pin_roots(&[a_method, a_w_type, b_method, b_w_type]);
@@ -4142,15 +4143,34 @@ unsafe fn try_compare_override_inner(
     } else {
         &[(0, 1), (1, 0)]
     };
+    let mut invoked = false;
     for &(recv_i, other_i) in pairs {
-        let method = ov_get(recv_i * 2);
-        if method.is_null() {
-            continue;
-        }
-        let w_type = ov_get(recv_i * 2 + 1);
-        if let Some(result) =
-            unsafe { invoke_comparison(method, operand(recv_i), w_type, operand(other_i)) }?
-        {
+        let call_base = if !invoked {
+            let method = ov_get(recv_i * 2);
+            if method.is_null() {
+                continue;
+            }
+            ov_base + recv_i * 2
+        } else {
+            // [3.15-spec] second comparison implementation is looked up after
+            // the first call (do_richcompare / slot_tp_richcompare) <->
+            // _make_comparison_impl retrieves both before either call;
+            // observable when the first method mutates the other type.
+            let name = if recv_i == 0 { dunder } else { rdunder };
+            let Some((method, w_type)) = comparison_method(operand(recv_i), name) else {
+                continue;
+            };
+            pyre_object::gc_roots::pin_roots(&[method, w_type])
+        };
+        invoked = true;
+        if let Some(result) = unsafe {
+            invoke_comparison(
+                pyre_object::gc_roots::shadow_stack_get(call_base),
+                operand(recv_i),
+                pyre_object::gc_roots::shadow_stack_get(call_base + 1),
+                operand(other_i),
+            )
+        }? {
             return Ok(Some(result));
         }
     }

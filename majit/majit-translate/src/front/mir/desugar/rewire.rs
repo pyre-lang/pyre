@@ -538,8 +538,9 @@ pub(crate) struct AggregateCtor {
     /// One row per operand.
     pub(in crate::front::mir) fields: Vec<AggregateField>,
     /// The destination is a by-value raw struct
-    /// (`tyref_is_raw_struct_value`). The annotator result is `SomePtr`
-    /// (`lltype.malloc(T, flavor='raw')`); `history.py` `getkind` `'int'`
+    /// (`lltype.malloc(T, flavor='raw')`), not an interned GC instance
+    /// (`tyref_interned_as_gc_instance` / `InstanceRepr.lowleveltype`).
+    /// The annotator result is `SomePtr`; `history.py` `getkind` `'int'`
     /// is the JIT kind (`get_type_flag`). `raw` selects that malloc
     /// flavor so `rewrite_op_malloc` does not emit `new(GcStruct)`.
     pub(in crate::front::mir) raw: bool,

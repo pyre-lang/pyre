@@ -10333,9 +10333,9 @@ impl<'a> Lowering<'a> {
             self.gc_struct_ids,
             &self.raw_alloc_flavor_structs,
         ) {
-            // Looked-inside by-value raw overlay (`DictOperationGuard::new1`):
+            // Looked-inside by-value raw overlay (`lltype.malloc` flavor raw):
             // `flatten.py` `make_return` reads getkind of the returnblock.
-            // A payload-enum owner (`Fmt`) stays the interned instance.
+            // An interned GC instance (`InstanceRepr.lowleveltype`) stays Ref.
             raw_value_getkind(
                 declared_ty,
                 &[&local0.ty],
@@ -17836,7 +17836,12 @@ impl<'a> Lowering<'a> {
             owner_path,
             ctor_name,
             fields,
-            raw: tyref_is_raw_struct_value(dest_ty, self.llbc, self.gc_struct_ids),
+            raw: !tyref_interned_as_gc_instance(
+                dest_ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+            ) && tyref_is_raw_struct_value(dest_ty, self.llbc, self.gc_struct_ids),
         }))
     }
 

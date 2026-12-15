@@ -3401,6 +3401,23 @@ pub(in crate::front::mir) fn lower_object_fn(name_path: &str) -> crate::model::F
     })
 }
 
+fn lower_object_impl_new(owner_leaf: &str) -> crate::model::FunctionGraph {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    crate::test_support::with_shared_lowering(llbc, |context| {
+        let fd = llbc
+            .iter_local_fns()
+            .find(|fd| {
+                fd.item_meta.name_path_str().ends_with("::new")
+                    && super::impl_method_owner_for_fundecl(llbc, fd)
+                        .is_some_and(|(owner, _)| owner.rsplit("::").next() == Some(owner_leaf))
+            })
+            .unwrap_or_else(|| panic!("{owner_leaf}::new in pyre-object LLBC"));
+        let name = fd.item_meta.name_path_str().to_string();
+        super::lower_fun_decl(context, fd).unwrap_or_else(|err| panic!("lower {name}: {err:?}"))
+    })
+}
+
 /// Lower one interpreter function by its full declaration path.
 fn lower_interpreter_fn(name_path: &str) -> crate::model::FunctionGraph {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
@@ -3415,15 +3432,27 @@ fn lower_interpreter_fn(name_path: &str) -> crate::model::FunctionGraph {
     })
 }
 
-/// `history.py getkind` of the raw Ptr returned by the guard constructor
-/// must agree with its FUNC.RESULT on the returnblock's SSI input.
+/// Guard constructors intern as `InstanceRepr`. Stamp must not paint
+/// the returnblock Signed (`history.py` `getkind` of that instance is ref).
 #[test]
 fn raw_guard_constructor_return_uses_the_declared_int_kind() {
     let graph = lower_object_fn("pyre_object::dictmultiobject::<Impl>::new1");
     let returnvar = &graph.block(graph.returnblock).inputargs[0];
-    assert_eq!(
+    assert_ne!(
         FunctionGraph::concretetype_of(returnvar),
-        crate::model::ConcreteType::Signed
+        crate::model::ConcreteType::Signed,
+        "DictOperationGuard intern's as a class instance: {}",
+        graph.dump()
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. }
+                if owner.contains("DictOperationGuard"))),
+        "construction intern's as New: {}",
+        graph.dump()
     );
     assert!(
         !graph.blocks.iter().flat_map(|block| &block.operations).any(
@@ -3453,6 +3482,47 @@ fn raw_guard_constructor_return_uses_the_declared_int_kind() {
         "save_point is usize"
     );
 }
+
+/// Stamp FUNC.RESULT and intern of `RootedItems::new` share the instance kind.
+#[test]
+fn rooted_items_new_returnblock_is_the_interned_instance() {
+    let graph = lower_object_impl_new("RootedItems");
+    let returnvar = &graph.block(graph.returnblock).inputargs[0];
+    assert_ne!(
+        FunctionGraph::concretetype_of(returnvar),
+        crate::model::ConcreteType::Signed,
+        "RootedItems intern's as a class instance: {}",
+        graph.dump()
+    );
+}
+
+/// Stamp FUNC.RESULT and intern of `PyreDecodeContext::new` share the instance kind.
+#[test]
+fn decode_context_new_returnblock_is_the_interned_instance() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::with_shared_lowering(llbc, |context| {
+        let fd = llbc
+            .iter_local_fns()
+            .find(|fd| {
+                fd.item_meta.name_path_str().ends_with("::new")
+                    && super::impl_method_owner_for_fundecl(llbc, fd).is_some_and(|(owner, _)| {
+                        owner.rsplit("::").next() == Some("PyreDecodeContext")
+                    })
+            })
+            .unwrap_or_else(|| panic!("PyreDecodeContext::new in interpreter LLBC"));
+        let name = fd.item_meta.name_path_str().to_string();
+        super::lower_fun_decl(context, fd).unwrap_or_else(|err| panic!("lower {name}: {err:?}"))
+    });
+    let returnvar = &graph.block(graph.returnblock).inputargs[0];
+    assert_ne!(
+        FunctionGraph::concretetype_of(returnvar),
+        crate::model::ConcreteType::Signed,
+        "PyreDecodeContext intern's as a class instance: {}",
+        graph.dump()
+    );
+}
+
 pub(in crate::front::mir) fn calls_leaf(graph: &crate::model::FunctionGraph, leaf: &str) -> bool {
     use crate::model::{CallTarget, OpKind};
     graph

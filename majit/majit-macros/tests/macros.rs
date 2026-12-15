@@ -1173,6 +1173,21 @@ mod helper_fnaddr_registry {
     }
 
     #[dont_look_inside]
+    fn maybe_error(flag: i64) -> Option<PyError> {
+        if flag == 0 { None } else { Some(PyError(flag)) }
+    }
+
+    #[dont_look_inside]
+    fn peek_error(err: &mut PyError) -> i64 {
+        err.0
+    }
+
+    #[dont_look_inside]
+    fn peek_error_shared(err: &PyError) -> i64 {
+        err.0
+    }
+
+    #[dont_look_inside]
     fn maybe_div(a: i64, b: i64) -> Result<i64, PyError> {
         if b == 0 { Err(PyError(7)) } else { Ok(a / b) }
     }
@@ -1274,6 +1289,65 @@ mod helper_fnaddr_registry {
             found,
             "by-value error-carrier trampoline was not registered"
         );
+    }
+
+    #[test]
+    fn option_of_error_return_is_nullable_ref_word() {
+        let mut found = false;
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            if desc.path.ends_with("::maybe_error") {
+                assert_eq!(desc.arity, 1);
+                assert_eq!(desc.abi, "w>w");
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(desc.get()) };
+                PUBLISHED.with(|cell| cell.set(0));
+                assert_eq!(f(0), 0, "None is the null word");
+                assert_eq!(PUBLISHED.with(|cell| cell.get()), 0);
+                assert_eq!(f(9), 9, "Some(handle) is the handle word");
+                assert_eq!(
+                    PUBLISHED.with(|cell| cell.get()),
+                    0,
+                    "value return does not publish BH_LAST_EXC"
+                );
+                found = true;
+            }
+        });
+        assert!(
+            found,
+            "Option<PyError> trampoline was not registered (None = null)"
+        );
+    }
+
+    #[test]
+    fn mut_error_arg_is_the_instance_word() {
+        let mut found_mut = false;
+        let mut found_shared = false;
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            if desc.path.ends_with("::peek_error") {
+                assert_eq!(desc.arity, 1);
+                assert_eq!(desc.abi, "w>w");
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(desc.get()) };
+                assert_eq!(f(9), 9, "word is the handle, not a pointer to a slot");
+                #[repr(C)]
+                struct Fake {
+                    first: i64,
+                }
+                let fake = Fake { first: 0x1111 };
+                let word = &fake as *const Fake as usize as i64;
+                assert_eq!(
+                    f(word),
+                    word,
+                    "extra-indirection would have returned Fake.first"
+                );
+                found_mut = true;
+            }
+            if desc.path.ends_with("::peek_error_shared") {
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(desc.get()) };
+                assert_eq!(f(11), 11);
+                found_shared = true;
+            }
+        });
+        assert!(found_mut, "&mut PyError trampoline was not registered");
+        assert!(found_shared, "&PyError trampoline was not registered");
     }
 
     #[test]

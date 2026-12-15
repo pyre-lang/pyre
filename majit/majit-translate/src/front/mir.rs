@@ -10715,6 +10715,16 @@ pub(crate) fn harvest_declared_gc_facts(llbc: &Llbc) -> DeclaredGcFacts {
             facts.seeds.push(struct_id_for_type_decl(td));
         }
     }
+    // A user `Drop` is a destructor (`rclass.py getgcflavor` default
+    // `'gc'`; `rpython/memory/gctransform` finalizers). Transparent
+    // wrappers and `_alloc_flavor_ = raw` structs stay raw.
+    let flavor_raw =
+        crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc));
+    for td in llbc.iter_type_decls() {
+        if type_decl_is_drop_gc_instance(td, llbc, &flavor_raw) {
+            facts.seeds.push(struct_id_for_type_decl(td));
+        }
+    }
     for td in llbc.iter_type_decls() {
         if type_decl_is_builtin_adt(td) {
             continue;
@@ -11900,6 +11910,9 @@ fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc
         graph = graph.with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
     }
     stamp_vable_root_drop_receiver_fresh(&mut graph, fd, llbc);
+    if frame_anchor::fun_decl_erased_anchor_abi(fd, llbc) {
+        graph.func.erased_frame_anchor_abi = true;
+    }
     graph
 }
 

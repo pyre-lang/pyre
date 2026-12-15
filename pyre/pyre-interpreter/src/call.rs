@@ -306,6 +306,38 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
     guard
 }
 
+/// Heap budget [`enter_recursive_frame`] will charge: the execution
+/// context, `py_recursion_depth`, and `accounted_activation`.
+///
+/// `pyframe.py` `execute_frame` keeps the values `finally` needs as
+/// ordinary locals (`ExecutionContext.leave`). The RAII guard still
+/// roots the displaced claim for host `?` edges.
+#[inline]
+pub fn recursion_charge_snapshot() -> (*mut crate::PyExecutionContext, usize, *mut PyFrame) {
+    let home = recursion_home();
+    let (saved_depth, accounted) = recursion_state_get(home);
+    (home, saved_depth, accounted)
+}
+
+/// Give back the unit [`enter_recursive_frame`] spent.
+///
+/// `pyframe.py` `execute_frame` restores the frame chain from a `finally`
+/// (`ExecutionContext.leave`, `FinallyBlock.handle`). This is the matching
+/// restore of the heap budget as ordinary stores so the translator records
+/// them on those same modelled exits. It does not consume
+/// [`RecursionDepthGuard`]: that guard is a raw owned-root leftover whose
+/// Drop is the paired `pop_to` (`shadowstack.py` `pop_roots`), and a call
+/// that takes the guard is that Drop. [`RecursionDepthGuard`]'s `Drop` is
+/// the host twin for `?` edges this call does not reach.
+#[inline]
+pub fn leave_recursive_frame(
+    home: *mut crate::PyExecutionContext,
+    saved_depth: usize,
+    accounted: *mut PyFrame,
+) {
+    recursion_state_set(home, saved_depth, accounted);
+}
+
 /// Spend one unit of the recursion budget on a dispatch level that pushes no
 /// Python frame, returning the same guard [`enter_recursive_frame`] returns.
 ///

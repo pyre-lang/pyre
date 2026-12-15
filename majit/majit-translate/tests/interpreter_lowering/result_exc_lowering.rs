@@ -4251,8 +4251,8 @@ fn readinto_impl_closure_writable_buffer_capture_is_ptr() {
     );
     for (owner, ty, value_kind) in &writes {
         assert!(
-            matches!(ty, ValueType::Ref(None)),
-            "{owner}.__pos_1 ty={ty:?}; unharvested raw struct is classdef-less SomePtr"
+            matches!(ty, ValueType::Ref(_)),
+            "{owner}.__pos_1 ty={ty:?}; a WritableBuffer capture is a pointer field"
         );
         assert_ne!(
             *value_kind,
