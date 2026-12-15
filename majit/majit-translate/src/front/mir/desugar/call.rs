@@ -2783,11 +2783,11 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // Trait `Clone::clone` of `Vec<T>` whose T-clone is
-                // identity (`rlist.py` `ll_copy` / `ll_arraycopy`), or a
-                // tuple of those fields (a nested tuple included),
-                // specialized on the receiver before the call becomes
-                // residual `["Clone","clone"]`.
+                // Trait `Clone::clone` of `Vec<T>` whose element word
+                // `copy_nonoverlapping` may copy (`rlist.py` `ll_copy` /
+                // `ll_arraycopy`), or a tuple `build_clone_shim` lowers
+                // field-wise, specialized on the receiver before the call
+                // becomes residual `["Clone","clone"]`.
                 if args.len() == 1
                     && self.try_lower_trait_clone(
                         mir_bb,
@@ -12393,9 +12393,9 @@ impl<'a> Lowering<'a> {
                     return Ok(target);
                 }
                 // `Vec<T>` as `Clone::clone` is `rlist.py` `ll_copy` when
-                // T's clone is identity (`ll_arraycopy` never calls
-                // `T::clone`). Bind it here so the call never becomes
-                // `["Clone","clone"]`.
+                // `copy_nonoverlapping` copies the element word
+                // (`ll_arraycopy` never calls `T::clone`). Bind it here so
+                // the call never becomes `["Clone","clone"]`.
                 if let Some(target) = specialized_trait_clone_list_target(v, self.llbc) {
                     return Ok(target);
                 }

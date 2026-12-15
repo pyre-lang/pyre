@@ -7915,12 +7915,11 @@ impl<'a> Lowering<'a> {
     }
 
     /// `core::clone::impls::<Impl>::clone` on a Copy scalar or thin-pointer
-    /// pointee is the value itself.  A trait `Clone::clone` on the same
-    /// kinds, or on a zero-sized Copy type (`BuildHasherDefault<_>`,
-    /// `PhantomData<_>`), is that same identity: `ll_dict_copy`
-    /// (`rordereddict.py`) has no hasher object, so a Copy/ZST clone is
-    /// the value.  A non-Copy clone (Vec, a named struct) keeps its
-    /// ordinary residual call: the path is not enough.
+    /// pointee is the value itself (`FunctionDesc.pycall` of the compiler
+    /// builtin). A named ADT with a field, including a `Copy` wrapper, is
+    /// not: `ClassDesc.lookup` follows the selected `impl Clone`. A
+    /// zero-sized type lowers to `Void` and its clone is that value:
+    /// `ll_dict_copy` (`rordereddict.py`) has no hasher object to copy.
     pub(in crate::front::mir) fn is_copy_scalar_or_thin_ptr_clone(
         &self,
         reg: &RegularCall,
@@ -7930,7 +7929,10 @@ impl<'a> Lowering<'a> {
             return false;
         }
         self.clone_identity_pointee_node(reg, first_arg_ty)
-            .is_some_and(|pointee| json_ty_is_copy_or_zst_clone_identity(pointee, self.llbc))
+            .is_some_and(|pointee| {
+                json_ty_is_builtin_copy_clone(pointee, self.llbc)
+                    || tyref_is_void_zst(&TyRef::Other(pointee.clone().into()), self.llbc)
+            })
     }
 
     pub(in crate::front::mir) fn is_copy_or_trait_clone_call(&self, reg: &RegularCall) -> bool {
@@ -7969,13 +7971,14 @@ impl<'a> Lowering<'a> {
     }
 
     /// Trait `Clone::clone` of `Vec<T>` is `rlist.py` `ll_copy` (the `list`
-    /// builtin `<[T]>::to_vec` retargets to) when T's clone is the identity
-    /// copy — `ll_arraycopy` never calls `T::clone`.  A tuple whose fields
-    /// lower the same way — Copy/ZST identity, such a `Vec`, or a nested
-    /// tuple — is field-wise clone plus the tuple Aggregate ctor.
-    /// `KwargsDictStrategy.copy` builds that with
+    /// builtin `<[T]>::to_vec` retargets to) when `T: Copy` and the item
+    /// word is the value — `copy_nonoverlapping` / `ll_arraycopy` never
+    /// calls `T::clone`. A tuple is `build_clone_shim`
+    /// (`CloneShimBuilder`): bitwise when the tuple type is `Copy`,
+    /// otherwise `tuple_like_shim` calls `Clone::clone` on every field.
+    /// `KwargsDictStrategy.copy` builds the list case with
     /// `self.erase((keys_w[:], values_w[:]))` (`kwargsdict.py`), `space.newtuple`
-    /// of the copied lists.  Anything else stays residual.
+    /// of the copied lists. Anything else stays residual.
     pub(in crate::front::mir) fn try_lower_trait_clone(
         &mut self,
         mir_bb: usize,
@@ -8022,38 +8025,33 @@ impl<'a> Lowering<'a> {
         Ok(false)
     }
 
-    /// Every field of `ty` clones by the same rules as [`Self::try_lower_trait_clone`]:
-    /// `ll_copy` for a `Vec` whose element clone is identity, `space.newtuple`
-    /// for a nested tuple, the value itself for a Copy scalar or scalar wrapper.
+    /// Every field of `ty` has a [`tuple_field_clone_plan`]. A nested tuple
+    /// uses its own `Copy`-ness (`build_clone_shim`).
     fn tuple_fields_clone(&self, ty: &TyRef, depth: u8) -> bool {
         if depth > 8 {
             return false;
         }
+        let parent_is_copy = tyref_is_compiler_copy(ty, self.llbc);
         let mut idx = 0;
         loop {
             let Some(elem_ty) = tyref_tuple_element(ty, idx, self.llbc) else {
                 return idx > 0;
             };
-            if !self.ty_clone_is_lowerable(&elem_ty, depth + 1) {
-                return false;
+            match tuple_field_clone_plan(&elem_ty, parent_is_copy, self.llbc) {
+                None => return false,
+                Some(TupleFieldClone::NestedTuple) => {
+                    if !self.tuple_fields_clone(&elem_ty, depth + 1) {
+                        return false;
+                    }
+                }
+                Some(
+                    TupleFieldClone::ListCopy
+                    | TupleFieldClone::ReuseWord
+                    | TupleFieldClone::CallClone { .. },
+                ) => {}
             }
             idx += 1;
         }
-    }
-
-    fn ty_clone_is_lowerable(&self, ty: &TyRef, depth: u8) -> bool {
-        if depth > 8 {
-            return false;
-        }
-        if tyref_vec_clone_is_ll_copy(ty, self.llbc) {
-            return true;
-        }
-        if tyref_is_tuple(ty, self.llbc) {
-            return self.tuple_fields_clone(ty, depth);
-        }
-        tyref_node(ty, self.llbc)
-            .and_then(|node| strip_ty_indirections(node, self.llbc))
-            .is_some_and(|node| json_ty_is_copy_or_zst_clone_identity(node, self.llbc))
     }
 
     /// Shape gate for [`Self::emit_tuple_clone`]: every nested tuple has a
@@ -8173,9 +8171,11 @@ impl<'a> Lowering<'a> {
         Ok(true)
     }
 
-    /// `space.newtuple` of one clone per field. A `Vec` field is `ll_copy`.
-    /// A tuple field is this same ctor. A Copy scalar or scalar wrapper is
-    /// the field value. The shape gate runs before any op is emitted.
+    /// `space.newtuple` of one clone per field (`tuple_like_shim` /
+    /// `build_clone_shim`). A `Vec` field is `ll_copy` or the tuple
+    /// declines. A nested tuple is this same ctor. A builtin copy or a
+    /// `Copy` tuple's word is the field value. Any other named field is
+    /// that field's `impl Clone`. The shape gate runs before any op is emitted.
     fn emit_tuple_clone_value(
         &mut self,
         mir_bb: usize,
@@ -8201,20 +8201,39 @@ impl<'a> Lowering<'a> {
         let AggregateShape::Ctor(ctor) = shape else {
             return Ok(None);
         };
+        let parent_is_copy = tyref_is_compiler_copy(tuple_ty, self.llbc);
         let mut cloned = Vec::with_capacity(elem_tys.len());
         for (idx, elem_ty) in elem_tys.iter().enumerate() {
             let field = self.emit_tuple_field_read(mir_bb, recv.clone(), tuple_ty, idx, elem_ty);
-            let value = if tyref_vec_clone_is_ll_copy(elem_ty, self.llbc) {
-                self.emit_list_copy(mir_bb, field, elem_ty)
-            } else if tyref_is_tuple(elem_ty, self.llbc) {
-                let Some(inner) = self.emit_tuple_clone_value(mir_bb, field, elem_ty)? else {
+            let value = match tuple_field_clone_plan(elem_ty, parent_is_copy, self.llbc) {
+                Some(TupleFieldClone::ListCopy) => self.emit_list_copy(mir_bb, field, elem_ty),
+                Some(TupleFieldClone::NestedTuple) => {
+                    let Some(inner) = self.emit_tuple_clone_value(mir_bb, field, elem_ty)? else {
+                        return Err(LowerError::Unsupported(
+                            "tuple clone field did not lower after the shape gate".to_string(),
+                        ));
+                    };
+                    inner
+                }
+                Some(TupleFieldClone::ReuseWord) => field,
+                Some(TupleFieldClone::CallClone {
+                    fun_decl_id,
+                    segments,
+                }) => {
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.emit_fun_decl_call(
+                        bb_id,
+                        fun_decl_id,
+                        segments,
+                        vec![field],
+                        self.value_type_of(elem_ty),
+                    )
+                }
+                None => {
                     return Err(LowerError::Unsupported(
                         "tuple clone field did not lower after the shape gate".to_string(),
                     ));
-                };
-                inner
-            } else {
-                field
+                }
             };
             cloned.push(value);
         }

@@ -6299,11 +6299,11 @@ pub(in crate::front::mir) fn tyref_is_vec_value(ty: &TyRef, llbc: &Llbc) -> bool
 }
 
 /// `Vec<T>` whose `Clone` is `rlist.py` `ll_copy` (`ll_arraycopy`).
-/// `ll_copy` copies element words and never calls `T::clone`, so this
-/// matches `Vec<T>::clone` only when T's clone is the identity copy: T
-/// is a Copy scalar, a Copy scalar wrapper, or a GC reference whose
-/// Clone is identity (`json_ty_is_copy_or_zst_clone_identity`). Nested
-/// `Vec` and `String` stay residual.
+/// `<[T]>::to_vec` specialises `T: Copy` to `copy_nonoverlapping` and
+/// never calls `T::clone`. That is this lowering only when the list
+/// item word is the value ([`json_ty_is_copy_element_bitwise_to_vec`]).
+/// A pointer to a `GcStruct` instance is not (`externalvsinternal`,
+/// `InstanceRepr.new_instance`). Nested `Vec` and `String` stay residual.
 pub(in crate::front::mir) fn tyref_vec_clone_is_ll_copy(ty: &TyRef, llbc: &Llbc) -> bool {
     if !tyref_is_vec_value(ty, llbc) {
         return false;
@@ -6318,7 +6318,7 @@ pub(in crate::front::mir) fn tyref_vec_clone_is_ll_copy(ty: &TyRef, llbc: &Llbc)
     else {
         return false;
     };
-    json_ty_is_copy_or_zst_clone_identity(elem, llbc)
+    json_ty_is_copy_element_bitwise_to_vec(elem, llbc)
 }
 
 /// One `&` / `&mut` / `*const` / `*mut` whose pointee is `alloc::vec::Vec`.
