@@ -12185,12 +12185,80 @@ mod tests {
         assert!(!glob.contains(&"argument"));
     }
 
+    /// True when `a` and `b` are the `{crate}::{leaf}` short alias and the
+    /// crate-stripped `{rest}` emitted for one `HELPER_FNADDR` row
+    /// `full_path = "{crate}::{rest}"` by `merge_macro_helper_fnaddrs`.
+    fn are_macro_helper_short_and_remainder_of(a: &str, b: &str, full_path: &str) -> bool {
+        let Some((crate_seg, rest)) = full_path.split_once("::") else {
+            return false;
+        };
+        let leaf = rest.rsplit("::").next().unwrap_or(rest);
+        if rest == leaf {
+            return false;
+        }
+        let matches_pair = |short: &str, rem: &str| {
+            short
+                .strip_prefix(crate_seg)
+                .and_then(|s| s.strip_prefix("::"))
+                == Some(leaf)
+                && rem == rest
+        };
+        matches_pair(a, b) || matches_pair(b, a)
+    }
+
+    #[test]
+    fn macro_helper_short_and_remainder_requires_anchoring_full_path() {
+        assert!(are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::w_type",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(are_macro_helper_short_and_remainder_of(
+            "lltypesystem::rvec::vec_buf_free",
+            "majit_rlib::vec_buf_free",
+            "majit_rlib::lltypesystem::rvec::vec_buf_free",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "other::w_type",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::other",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::w_type",
+            "other::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+    }
+
     #[test]
     fn registered_paths_sharing_an_address_are_alias_spellings() {
         let mut by_addr: HashMap<i64, Vec<&'static str>> = HashMap::new();
         for (path, addr) in jit_trace_fnaddrs() {
             by_addr.entry(addr).or_default().push(path);
         }
+        // `merge_macro_helper_fnaddrs` publishes both `{crate}::{leaf}` and
+        // crate-stripped `{rest}` for a unique-address free `HELPER_FNADDR`
+        // row `{crate}::{rest}`. Keep that exception anchored on the
+        // row's full path instead of relaxing `are_alias_spellings`.
+        let mut macro_row_counts: HashMap<i64, usize> = HashMap::new();
+        let mut macro_rows: Vec<(i64, &'static str)> = Vec::new();
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            let addr = desc.get() as i64;
+            if addr == 0 || desc.is_impl_method() {
+                return;
+            }
+            *macro_row_counts.entry(addr).or_insert(0) += 1;
+            macro_rows.push((addr, desc.path));
+        });
+        let unique_macro_full_path_by_addr: HashMap<i64, &'static str> = macro_rows
+            .into_iter()
+            .filter(|(addr, _)| macro_row_counts.get(addr) == Some(&1))
+            .collect();
         // Collect every colliding address before failing. Asserting inside
         // the loop reports whichever collision the hash order reached first
         // and hides the rest, so each repair looks complete and the next run
@@ -12208,10 +12276,14 @@ mod tests {
             if n < 2 {
                 continue;
             }
+            let unique_macro_full = unique_macro_full_path_by_addr.get(addr).copied();
             let mut unrelated: Vec<(&str, &str)> = Vec::new();
             for i in 0..n {
                 for j in (i + 1)..n {
-                    if !are_alias_spellings(paths[i], paths[j]) {
+                    let is_macro_pair = unique_macro_full.is_some_and(|full| {
+                        are_macro_helper_short_and_remainder_of(paths[i], paths[j], full)
+                    });
+                    if !is_macro_pair && !are_alias_spellings(paths[i], paths[j]) {
                         let mut pair = [paths[i], paths[j]];
                         pair.sort_unstable();
                         unrelated.push((pair[0], pair[1]));

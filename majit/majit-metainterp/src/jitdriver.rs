@@ -4050,7 +4050,7 @@ impl<S: JitState> JitDriver<S> {
     /// that never hit a depth-0 merge: do not CRN an inner `walk_final_pc`.
     fn portal_crn_pc_from_live_ctx(&mut self) -> Option<usize> {
         let (last_mp, walk_final, is_bridge) = self
-            .attempt()
+            .attempt_mut()
             .meta
             .trace_ctx()
             .map(|ctx| (ctx.last_mp_green_pc, ctx.walk_final_pc, ctx.is_bridge_trace))?;
@@ -4642,8 +4642,8 @@ impl<S: JitState> JitDriver<S> {
     /// did not finish with a Ref result.
     pub fn take_done_with_this_frame_ref(&mut self) -> Option<majit_ir::GcRef> {
         let result = self.done_with_this_frame_ref();
-        self.attempt().meta.single_pass_finish = false;
-        self.attempt().meta.single_pass_finish_values = None;
+        self.attempt_mut().meta.single_pass_finish = false;
+        self.attempt_mut().meta.single_pass_finish_values = None;
         result
     }
 
@@ -6159,7 +6159,7 @@ impl<S: JitState> JitDriver<S> {
                         // bridged (`bridge_no_targets_close`). Host fixtures that
                         // never set a typed close key keep the code-ptr fallback.
                         let close_key = self
-                            .attempt()
+                            .attempt_mut()
                             .meta
                             .trace_ctx()
                             .and_then(|ctx| ctx.close_green_key());

@@ -8435,8 +8435,8 @@ fn bh_call_fn_impl(callable: PyObjectRef, null_or_self: PyObjectRef, args: &[PyO
         // when the callee is *statically* the portal graph.
         //
         // Re-entrant TRACING stays blocked where upstream blocks it, on the
-        // green key (`warmstate.py` JC_TRACING, mirrored by
-        // `maybe_compile_and_run`'s `driver.is_tracing()`).
+        // green key (`warmstate.py` `maybe_compile_and_run` `JC_TRACING` on
+        // the matched cell).
         //
         // Letting the callee re-enter the JIT also lets a nested compiled /
         // blackhole execution run inside this helper, and that nesting writes

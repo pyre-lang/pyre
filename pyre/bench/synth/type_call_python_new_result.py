@@ -1,5 +1,5 @@
 # pyre-check: requires-modules=math,gc
-# pyre-check: jitstats-band=guard_failures=6
+# pyre-check: jitstats-band=guard_failures=6,fbw_blackhole_adopted_single_frame=1,fbw_blackhole_adopted_multi_frame=1
 # type.__call__ inlined for a class whose __new__ is a Python function and
 # whose __init__ is object.__init__.
 #

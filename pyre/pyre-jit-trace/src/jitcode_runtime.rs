@@ -5120,29 +5120,50 @@ mod tests {
         );
     }
 
-    /// A `new_with_vtable` size descr is loaded from `descrs.bin` with a
-    /// type-static sentinel. After the descr-pool load the vtable word is
-    /// the runtime `&INT_TYPE`, the address tracing and `bh_new_with_vtable`
-    /// write into `ob_type`.
+    /// A `new_with_vtable` size descr resolves its runtime type word in
+    /// one of two ways:
+    /// - Spine B (`jtransform.py` `rewrite_op_malloc` -> `heaptracker.py`
+    ///   `get_vtable_for_gcstruct` / `descr.py` `get_size_descr`) stores
+    ///   `vtable == 0` in `descrs.bin` and resolves `BhDescr::get_vtable()`
+    ///   through `GcCache::resolve_struct_vtable` once
+    ///   `materialize_gccache_owned_descrs()` has published the declared groups.
+    /// - Remaining sentinel-bearing `Size` descrs carry a type-static sentinel
+    ///   in `descrs.bin`, which `rebind_type_static_size_vtable` rewrites to
+    ///   the live runtime type address during descr-pool load.
     #[test]
     fn loaded_new_with_vtable_size_descr_carries_runtime_int_type() {
+        use majit_jitcode::codewriter::assembler::is_type_static_const_sentinel;
         use majit_jitcode::jitcode::BhDescr;
-        let live = &pyre_object::INT_TYPE as *const _ as u64;
-        let mut found = false;
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        materialize_gccache_owned_descrs();
+        let live_int = &pyre_object::INT_TYPE as *const _ as usize;
+        let mut found_int = false;
+        let mut found_rebound_vtable = false;
         for index in 0..descr_count() {
             let Some(descr) = get_descr_by_index(index) else {
                 continue;
             };
-            if let BhDescr::Size { vtable, .. } = descr
-                && *vtable == live
-            {
-                found = true;
-                break;
+            if let BhDescr::Size { vtable, .. } = descr {
+                assert!(
+                    !is_type_static_const_sentinel(*vtable),
+                    "loaded Size descr {index} retained unrebound type-static sentinel {vtable:#x}",
+                );
+                if *vtable != 0 {
+                    found_rebound_vtable = true;
+                }
+                if descr.get_vtable() == live_int {
+                    found_int = true;
+                }
             }
         }
         assert!(
-            found,
-            "a runtime-loaded new_with_vtable Size descr must carry &INT_TYPE"
+            found_int,
+            "a runtime-loaded new_with_vtable Size descr must resolve &INT_TYPE via get_vtable()"
+        );
+        assert!(
+            found_rebound_vtable,
+            "sentinel-bearing Size descrs must be rebound to runtime type addresses on load"
         );
     }
 

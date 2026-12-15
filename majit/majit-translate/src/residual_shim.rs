@@ -1178,7 +1178,7 @@ fn target_types_nameable(target: &ResidualShimTarget, nameability: &Nameability)
 }
 
 fn rust_ty_written_in_shim(ty: &str) -> bool {
-    rust_ty_abi_words(ty) == 2 || is_object_gcarray_slice(ty)
+    rust_ty_abi_words(ty) == 2 || is_object_gcarray_slice(ty) || error_handle_ref_ty(ty).is_some()
 }
 
 fn rust_type_nameable(ty: &str, nameability: &Nameability) -> bool {
@@ -1453,6 +1453,7 @@ fn shim_body(target: &ResidualShimTarget) -> String {
             word_i += 1;
             let conv = pair_slice_from_words(rust_ty, &ptr_word, &len_word);
             lines.push_str(&format!("    let __p{i}: {rust_ty} = {conv};\n"));
+            args.push(format!("__p{i}"));
         } else if let Some(item) = object_gcarray_item(rust_ty) {
             let word = format!("__a{word_i}");
             word_i += 1;
@@ -1460,6 +1461,22 @@ fn shim_body(target: &ResidualShimTarget) -> String {
                 "unsafe {{ ::majit_ir::helper_fnaddr::object_gcarray_slice::<{item}>({word}) }}"
             );
             lines.push_str(&format!("    let __p{i}: {rust_ty} = {conv};\n"));
+            args.push(format!("__p{i}"));
+        } else if let Some((mutable, elem)) = error_handle_ref_ty(rust_ty) {
+            // Residual word is the instance GCREF (`error.py OperationError`
+            // `self`). Rebuild a stack handle the same way
+            // `emit_helper_call_target_fn` does, then pass a reference to it.
+            let word = format!("__a{word_i}");
+            word_i += 1;
+            let bind = if mutable { "let mut" } else { "let" };
+            lines.push_str(&format!(
+                "    {bind} __p{i} = unsafe {{ ::majit_ir::helper_fnaddr::residual_word_to_value::<{elem}>({word}) }};\n"
+            ));
+            args.push(if mutable {
+                format!("&mut __p{i}")
+            } else {
+                format!("&__p{i}")
+            });
         } else {
             let class = classes.get(word_i).copied().unwrap_or('i');
             let word = format!("__a{word_i}");
@@ -1474,8 +1491,8 @@ fn shim_body(target: &ResidualShimTarget) -> String {
             } else {
                 lines.push_str(&format!("    let __p{i} = {conv};\n"));
             }
+            args.push(format!("__p{i}"));
         }
-        args.push(format!("__p{i}"));
     }
     let call_args = args.join(", ");
     let invoke = if target.is_unsafe {
@@ -1565,6 +1582,9 @@ fn from_word_expr(
         _ if is_residual_int_word_ty(rust_ty) => format!(
             "unsafe {{ <{rust_ty} as ::majit_ir::helper_fnaddr::ResidualFromI64>::from_residual_i64({word}) }}"
         ),
+        // `&PyError` / `&mut PyError` rebuilds a stack handle in `shim_body`
+        // (`error.py OperationError` `self` is the instance GCREF). This arm
+        // would copy that word as the Rust reference.
         _ => format!("unsafe {{ ::majit_ir::helper_fnaddr::residual_word_to_value({word}) }}"),
     }
 }
@@ -2013,6 +2033,24 @@ fn object_gcarray_item(ty: &str) -> Option<&str> {
     is_object_pointer_item(item).then_some(item)
 }
 
+/// `&PyError` / `&mut PyError`: the residual word is the instance GCREF
+/// (`error.py OperationError` `self`), not a pointer to a handle slot.
+/// Returns `(mutable, elem_type)`.
+fn error_handle_ref_ty(ty: &str) -> Option<(bool, &str)> {
+    let ty = ty.trim();
+    let (mutable, elem) = if let Some(elem) = ty.strip_prefix("&mut ") {
+        (true, elem.trim())
+    } else if let Some(elem) = ty.strip_prefix('&') {
+        if elem.starts_with('[') || elem.starts_with("mut ") {
+            return None;
+        }
+        (false, elem.trim())
+    } else {
+        return None;
+    };
+    (elem.rsplit("::").next() == Some("PyError")).then_some((mutable, elem))
+}
+
 fn is_object_gcarray_slice(ty: &str) -> bool {
     object_gcarray_item(ty).is_some()
 }
@@ -2304,6 +2342,71 @@ mod tests {
         assert!(
             src.contains("PyError::r#async("),
             "shim calls the raw ident: {src}"
+        );
+        assert!(
+            src.contains(
+                "let mut __p0 = unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value::<pyre_interpreter::error::PyError>(__a0) };"
+            ),
+            "rebuilds a stack handle from the instance word: {src}"
+        );
+        assert!(
+            src.contains("PyError::r#async(&mut __p0,"),
+            "passes a reference to the stack handle: {src}"
+        );
+        let p0_line = src
+            .lines()
+            .find(|line| line.contains("let mut __p0"))
+            .expect("emits __p0");
+        assert!(
+            !p0_line.contains("residual_word_to_value(__a0)"),
+            "must not copy the instance word as &mut PyError: {p0_line}"
+        );
+    }
+
+    #[test]
+    fn generate_rebuilds_error_handle_refs_from_the_instance_word() {
+        let mut target = sample_target();
+        target.path = "owner::peek_error".into();
+        target.rust_path = "owner::peek_error".into();
+        target.arg_classes = "r".into();
+        target.arg_rust_types = vec!["&mut pyre_interpreter::error::PyError".into()];
+        target.ret_rust_type = "i64".into();
+        target.result_type = 'i';
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(
+            src.contains(
+                "let mut __p0 = unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value::<pyre_interpreter::error::PyError>(__a0) };"
+            ),
+            "&mut PyError rebuilds a stack handle: {src}"
+        );
+        assert!(
+            src.contains("owner::peek_error(&mut __p0)"),
+            "&mut PyError is passed as &mut local: {src}"
+        );
+        assert!(
+            !src.contains(
+                "let __p0 = unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value(__a0) }"
+            ),
+            "must not residual_word_to_value the reference type: {src}"
+        );
+
+        target.path = "owner::peek_error_shared".into();
+        target.rust_path = "owner::peek_error_shared".into();
+        target.arg_rust_types = vec!["&pyre_interpreter::error::PyError".into()];
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(
+            src.contains(
+                "let __p0 = unsafe { ::majit_ir::helper_fnaddr::residual_word_to_value::<pyre_interpreter::error::PyError>(__a0) };"
+            ),
+            "&PyError rebuilds a stack handle: {src}"
+        );
+        assert!(
+            src.contains("owner::peek_error_shared(&__p0)"),
+            "&PyError is passed as &local: {src}"
+        );
+        assert!(
+            !src.contains("let mut __p0"),
+            "shared handle local is not mut: {src}"
         );
     }
 

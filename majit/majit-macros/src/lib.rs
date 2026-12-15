@@ -6104,6 +6104,52 @@ mod tests {
     }
 
     #[test]
+    fn error_handle_ref_arg_rebuilds_a_stack_handle_from_the_instance_word() {
+        let mut_fn = parse_fn("fn peek_error(err: &mut PyError) -> i64 { err.0 }");
+        assert_eq!(
+            trampoline_skip_reason(&mut_fn, "dont_look_inside", &[]),
+            None
+        );
+        assert_eq!(trampoline_abi_string(&mut_fn, &[]), "w>w");
+        let (_, _, tokens) =
+            emit_helper_call_target_fn(&mut_fn, true, None, "dont_look_inside", &[], false)
+                .expect("emit")
+                .expect("trampoline");
+        let text = tokens.to_string();
+        assert!(
+            text.contains("residual_word_to_value :: < PyError >"),
+            "rebuilds PyError from the instance word: {text}"
+        );
+        assert!(
+            text.contains("& mut __majit_err_0"),
+            "passes &mut the stack handle: {text}"
+        );
+        assert!(
+            !text.contains("as * mut PyError"),
+            "must not treat the word as a pointer to a handle slot: {text}"
+        );
+
+        let shared = parse_fn("fn peek_error_shared(err: &PyError) -> i64 { err.0 }");
+        let (_, _, shared_tokens) =
+            emit_helper_call_target_fn(&shared, true, None, "dont_look_inside", &[], false)
+                .expect("emit shared")
+                .expect("trampoline");
+        let shared_text = shared_tokens.to_string();
+        assert!(
+            shared_text.contains("residual_word_to_value :: < PyError >"),
+            "shared rebuilds PyError from the instance word: {shared_text}"
+        );
+        assert!(
+            shared_text.contains("& __majit_err_0"),
+            "passes & the stack handle: {shared_text}"
+        );
+        assert!(
+            !shared_text.contains("let mut __majit_err_0"),
+            "shared handle local is not mut: {shared_text}"
+        );
+    }
+
+    #[test]
     fn look_inside_iff_trampoline_emits_its_own_word_abi_adapter() {
         let func = parse_fn(
             "fn store(obj: PyObjectRef, key: PyObjectRef, value: PyObjectRef) -> bool { true }",
