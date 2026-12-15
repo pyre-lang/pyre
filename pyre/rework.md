@@ -359,9 +359,9 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     is also `#[dont_look_inside]`.
 - **P5 — GC write-barrier, `try_rawmalloc_block`, and interpreter-alloc overhead. [v]**
   *Closed:* `MiniMarkGC::do_write_barrier_card` (`collector.rs`) now checks
-  `is_in_nursery` and a clear `GCFLAG_TRACK_YOUNG_PTRS` bit before paying
-  `is_managed_heap_object` (`incminimark.py write_barrier_from_array`,
-  matching `do_write_barrier`). `majit-gc` publishes the singleton's frozen
+  null and `is_in_nursery` before paying `is_managed_heap_object`, and checks
+  `GCFLAG_TRACK_YOUNG_PTRS` after ownership validation
+  (`incminimark.py write_barrier_from_array`, matching `do_write_barrier`). `majit-gc` publishes the singleton's frozen
   `type_info_group` (`gctypelayout.py`) on `PUBLISHED_BUMP`, so
   `try_alloc_nursery_fast_inline` / `alloc_*nursery_typed*` /
   `alloc_nursery_collecting_typed` and `pyre-object` (`try_gc_alloc`,

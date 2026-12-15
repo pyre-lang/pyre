@@ -3152,6 +3152,9 @@ fn published_type_is_fast(type_id: u32) -> bool {
 /// finalizer.
 #[inline(always)]
 unsafe fn try_malloc_fast_bump_only(type_id: u32, payload_size: usize) -> Option<GcRef> {
+    if gc_stress_enabled() {
+        return None;
+    }
     let Some(raw) = header::GcHeader::SIZE.checked_add(payload_size) else {
         return Some(GcRef(0));
     };
@@ -3294,6 +3297,7 @@ unsafe fn malloc_fast_slow(
     // must not answer it first.
     if free_addr == PUBLISHED_BUMP_GIL_DISABLED
         && !gc_sync::stw_requested()
+        && !gc_stress_enabled()
         && !gc_stress_trace_alloc_enabled()
         && let Some(obj) = unsafe { malloc_fast_bump_threadlocal(type_id, payload_size) }
     {
@@ -4901,9 +4905,6 @@ pub fn republish_singleton_bump(gc: &dyn GcAllocator) {
         .load(std::sync::atomic::Ordering::Acquire)
     {
         return;
-    }
-    if let Some((base, len)) = gc.frozen_type_info_table() {
-        publish_singleton_type_info(base, len);
     }
     if PUBLISHED_BUMP
         .free_addr
@@ -6599,6 +6600,120 @@ mod fast_bump_type_filter_tests {
             assert!(!type_entry_is_fast(base, len, dtor_tid));
             assert!(!type_entry_is_fast(base, len, old_fin_tid));
             assert!(!type_entry_is_fast(base, len, len as u32));
+        }
+    }
+
+    #[test]
+    fn non_singleton_cursor_handoff_and_freeze_do_not_publish_bump() {
+        let _lock = GUARD_HOOKS_TEST_LOCK.lock();
+        if !gc_sync::is_initialized() {
+            gc_sync::store_singleton(Box::new(collector::MiniMarkGC::new()));
+        }
+        struct RestoreSingletonBump {
+            free_addr: usize,
+            top_addr: usize,
+            large: usize,
+            type_info_base: usize,
+            type_info_len: usize,
+        }
+        impl Drop for RestoreSingletonBump {
+            fn drop(&mut self) {
+                PUBLISHED_BUMP
+                    .free_addr
+                    .store(self.free_addr, std::sync::atomic::Ordering::Release);
+                PUBLISHED_BUMP
+                    .top_addr
+                    .store(self.top_addr, std::sync::atomic::Ordering::Release);
+                PUBLISHED_BUMP
+                    .large
+                    .store(self.large, std::sync::atomic::Ordering::Release);
+                PUBLISHED_BUMP
+                    .type_info_len
+                    .store(self.type_info_len, std::sync::atomic::Ordering::Release);
+                PUBLISHED_BUMP
+                    .type_info_base
+                    .store(self.type_info_base, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let before_all = RestoreSingletonBump {
+            free_addr: PUBLISHED_BUMP
+                .free_addr
+                .load(std::sync::atomic::Ordering::Acquire),
+            top_addr: PUBLISHED_BUMP
+                .top_addr
+                .load(std::sync::atomic::Ordering::Acquire),
+            large: PUBLISHED_BUMP
+                .large
+                .load(std::sync::atomic::Ordering::Acquire),
+            type_info_base: PUBLISHED_BUMP
+                .type_info_base
+                .load(std::sync::atomic::Ordering::Acquire),
+            type_info_len: PUBLISHED_BUMP
+                .type_info_len
+                .load(std::sync::atomic::Ordering::Acquire),
+        };
+        let before = (
+            before_all.free_addr,
+            before_all.top_addr,
+            before_all.type_info_base,
+            before_all.type_info_len,
+        );
+        let _restore = before_all;
+
+        let mut local = collector::MiniMarkGC::new();
+        let _ = local.register_type(TypeInfo::simple(16));
+        local.freeze_types();
+
+        local.claim_this_thread_cursor();
+        local.release_cursor_to_fallback();
+        let after_cursor = (
+            PUBLISHED_BUMP
+                .free_addr
+                .load(std::sync::atomic::Ordering::Acquire),
+            PUBLISHED_BUMP
+                .top_addr
+                .load(std::sync::atomic::Ordering::Acquire),
+            PUBLISHED_BUMP
+                .type_info_base
+                .load(std::sync::atomic::Ordering::Acquire),
+            PUBLISHED_BUMP
+                .type_info_len
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        assert_eq!(after_cursor, before);
+
+        // `republish_singleton_bump` must never publish a frozen type-info
+        // table either (that belongs to `freeze_types` /
+        // `publish_singleton_nursery`).
+        republish_singleton_bump(&local);
+        let after_republish_ti = (
+            PUBLISHED_BUMP
+                .type_info_base
+                .load(std::sync::atomic::Ordering::Acquire),
+            PUBLISHED_BUMP
+                .type_info_len
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        assert_eq!(after_republish_ti, (before.2, before.3));
+        assert_ne!(
+            Some((after_republish_ti.0, after_republish_ti.1)),
+            local.frozen_type_info_table()
+        );
+    }
+
+    #[test]
+    fn try_malloc_fast_bump_only_respects_gc_stress_feature() {
+        let _lock = GUARD_HOOKS_TEST_LOCK.lock();
+        if !gc_sync::is_initialized() {
+            gc_sync::store_singleton(Box::new(collector::MiniMarkGC::new()));
+        }
+        // Register at least one fast type if needed and verify gc_stress gate:
+        // when `gc_stress` is enabled, inline bump must stay disabled so
+        // allocations reach `alloc_with_type`.
+        if gc_stress_enabled() {
+            let tid = 0;
+            assert!(unsafe { try_malloc_fast_bump_only(tid, 16) }.is_none());
+            assert!(try_alloc_nursery_fast_inline(tid, 16).is_none());
         }
     }
 }

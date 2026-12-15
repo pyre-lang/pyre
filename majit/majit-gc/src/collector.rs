@@ -385,7 +385,7 @@ fn env_var(varname: &str) -> Option<String> {
 /// on a guest that has no process env. The `gc_stress` reader is the only
 /// production call; without that feature the name still travels in
 /// [`GC_ENV_NAMES`] so a host can forward it.
-#[cfg(test)]
+#[cfg(any(test, feature = "gc_stress"))]
 fn env_is_set(varname: &str) -> bool {
     majit_ir::environ::env_is_set(varname)
 }
@@ -1654,13 +1654,17 @@ impl MiniMarkGC {
         let me = crate::threadlocal::threadlocal_nursery_ptrs();
         unsafe { self.nursery.claim_cursor(me) };
         crate::threadlocal::note_cursor_owner();
-        crate::republish_singleton_bump(self);
+        if crate::gc_sync::is_singleton(self as *const MiniMarkGC) {
+            crate::republish_singleton_bump(self);
+        }
     }
 
     /// Return the live cursor to the GC-owned fallback pair.
     pub fn release_cursor_to_fallback(&mut self) {
         self.nursery.release_to_fallback();
-        crate::republish_singleton_bump(self);
+        if crate::gc_sync::is_singleton(self as *const MiniMarkGC) {
+            crate::republish_singleton_bump(self);
+        }
     }
 
     /// Address of the live cursor words.
@@ -10460,16 +10464,11 @@ impl MiniMarkGC {
     /// remember_young_pointer (generic).
     pub fn do_write_barrier_card(&mut self, obj: GcRef, index: usize, card_page_shift: u32) {
         // incminimark.py write_barrier_from_array / write_barrier: nursery
-        // objects never carry TRACK_YOUNG_PTRS, and an aligned object whose
-        // header word has the bit clear needs no ownership lookup. Check
-        // null, nursery bounds, and a clear TRACK_YOUNG_PTRS bit before paying
-        // `is_managed_heap_object`.
+        // objects never carry TRACK_YOUNG_PTRS, so null and nursery addresses
+        // return before paying `is_managed_heap_object`. Validate managed
+        // ownership before reading `header_of(obj.0)` because this safe entry
+        // point can receive unmanaged host pointers without a preceding header.
         if obj.is_null() || self.is_in_nursery(obj.0) {
-            return;
-        }
-        if obj.0.is_multiple_of(GcHeader::ALIGN)
-            && unsafe { !(*header_of(obj.0)).has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS) }
-        {
             return;
         }
         if !self.is_managed_heap_object(obj.0) {
@@ -16351,15 +16350,23 @@ mod tests {
         );
     }
 
-    /// `incminimark.py write_barrier_from_array`: nursery objects and clean old
-    /// objects without `GCFLAG_TRACK_YOUNG_PTRS` return before any card work or
-    /// `is_managed_heap_object` lookup; old objects with the flag set mark
-    /// the targeted card.
+    /// `incminimark.py write_barrier_from_array`: nursery objects return before
+    /// `is_managed_heap_object`, unmanaged pointers (even aligned) return before
+    /// touching `header_of`, clean old objects skip card work, and old objects
+    /// with `GCFLAG_TRACK_YOUNG_PTRS` mark the targeted card.
     #[test]
     fn do_write_barrier_card_skips_nursery_and_clear_track_flag() {
         let mut gc = test_gc(4096);
         let ptr_size = std::mem::size_of::<GcRef>();
         let arr_tid = gc.register_type(TypeInfo::varsize(8, ptr_size, 0, true, Vec::new()));
+
+        gc.do_write_barrier_card(GcRef::NULL, 0, DEFAULT_CARD_PAGE_SHIFT);
+        // Aligned unmapped/unowned address: `is_managed_heap_object` rejects it
+        // without dereferencing `header_of`.
+        gc.do_write_barrier_card(GcRef(0x2000), 0, DEFAULT_CARD_PAGE_SHIFT);
+        let raw_host = Box::into_raw(Box::new([0u64; 2]));
+        gc.do_write_barrier_card(GcRef(raw_host as usize), 0, DEFAULT_CARD_PAGE_SHIFT);
+        unsafe { drop(Box::from_raw(raw_host)) };
 
         let young = gc.alloc_with_type(arr_tid, 8 + ptr_size * 4);
         assert!(gc.is_in_nursery(young.0));
