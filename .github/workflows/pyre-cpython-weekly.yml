@@ -50,9 +50,13 @@ jobs:
     - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
       with:
         cache-bin: false
-    - name: Cache Charon binary
+        # Reuse `pyre-ci.yml`'s `X64-check` release dependency cache rather than
+        # saving a separate ~1 GB `full-suite` entry against the 10 GB budget.
+        shared-key: ${{ runner.arch }}-check
+        save-if: false
+    - name: Restore Charon binary
       id: charon-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           .pyre-build/charon
@@ -64,27 +68,100 @@ jobs:
       if: steps.charon-cache.outputs.cache-hit != 'true'
       shell: bash
       run: scripts/install-charon.py
-    - name: Compute LLBC fingerprint
+    - name: Compute LLBC fingerprints
       id: llbc-fingerprint
       shell: bash
       run: |
-        value="$(scripts/extract-llbc.py --fingerprint majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit)"
-        echo "value=${value}" >> "$GITHUB_OUTPUT"
-    - name: Cache LLBC
-      id: llbc-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        fingerprints="$RUNNER_TEMP/llbc-fingerprints.txt"
+        scripts/extract-llbc.py --fingerprint --per-crate \
+          majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit > "$fingerprints"
+        for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
+          value="$(sed -n "s/^source\[$crate\]=//p" "$fingerprints")"
+          test -n "$value" || { echo "no source[$crate]= for $crate" >&2; exit 1; }
+          echo "${crate//-/_}=${value}" >> "$GITHUB_OUTPUT"
+        done
+    - name: Restore LLBC (majit-rlib)
+      id: llbc-cache-rlib
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: target/llbc
-        key: llbc3-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.value }}
-        # A miss with no prefix to fall back on restores nothing and re-extracts
-        # all four crates. A loose restore is safe: `extract-llbc.py` re-judges
-        # each crate against the tree and re-extracts the ones that moved.
+        path: |
+          target/llbc/majit-rlib.ullbc
+          target/llbc/majit-rlib.ullbc.fingerprint
+          target/llbc/majit-rlib.ullbc.readfiles
+          target/llbc/majit-rlib.*.layouts.ullbc
+        key: llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
         restore-keys: |
-          llbc3-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-object)
+      id: llbc-cache-object
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-object.ullbc
+          target/llbc/pyre-object.ullbc.fingerprint
+          target/llbc/pyre-object.ullbc.readfiles
+          target/llbc/pyre-object.*.layouts.ullbc
+        key: llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
+        restore-keys: |
+          llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-interpreter)
+      id: llbc-cache-interpreter
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-interpreter.ullbc
+          target/llbc/pyre-interpreter.ullbc.fingerprint
+          target/llbc/pyre-interpreter.ullbc.readfiles
+          target/llbc/pyre-interpreter.*.layouts.ullbc
+        key: llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
+        restore-keys: |
+          llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-module)
+      id: llbc-cache-module
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-module.ullbc
+          target/llbc/pyre-module.ullbc.fingerprint
+          target/llbc/pyre-module.ullbc.readfiles
+          target/llbc/pyre-module.*.layouts.ullbc
+        key: llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
+        restore-keys: |
+          llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-jit)
+      id: llbc-cache-jit
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-jit.ullbc
+          target/llbc/pyre-jit.ullbc.fingerprint
+          target/llbc/pyre-jit.ullbc.readfiles
+          target/llbc/pyre-jit.*.layouts.ullbc
+        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        restore-keys: |
+          llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
-      if: steps.llbc-cache.outputs.cache-hit != 'true'
+      if: >-
+        steps.llbc-cache-rlib.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-object.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-interpreter.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-module.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-jit.outputs.cache-hit != 'true'
       shell: bash
       run: scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit
+    - name: Compute prepass cache key
+      id: jit-trace-cache-key
+      shell: bash
+      run: |
+        key="$("${{ steps.cpython.outputs.python-path }}" scripts/prepass-cache-key.py)"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "prepass cache key: $key"
+    - name: Restore prepass cache
+      id: jit-trace-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/pyre-jit-trace-cache
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-dynasm-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Build the dynasm backend
       id: build-dynasm
       run: cargo build --release -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,pyre-module,prepass-module
@@ -140,11 +217,11 @@ jobs:
         # Restore what pyre CI saved on main and save nothing: an entry written
         # once a week is evicted before the next run reads it, and until then
         # it takes about a gigabyte of the 10 GB budget from the other jobs.
-        shared-key: ${{ runner.arch }}
+        shared-key: ${{ runner.arch }}-check
         save-if: false
-    - name: Cache Charon binary
+    - name: Restore Charon binary
       id: charon-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           .pyre-build/charon
@@ -156,25 +233,85 @@ jobs:
       if: steps.charon-cache.outputs.cache-hit != 'true'
       shell: bash
       run: scripts/install-charon.py
-    - name: Compute LLBC fingerprint
+    - name: Compute LLBC fingerprints
       id: llbc-fingerprint
       shell: bash
       run: |
-        value="$(scripts/extract-llbc.py --fingerprint majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit)"
-        echo "value=${value}" >> "$GITHUB_OUTPUT"
-    - name: Cache LLBC
-      id: llbc-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        fingerprints="$RUNNER_TEMP/llbc-fingerprints.txt"
+        scripts/extract-llbc.py --fingerprint --per-crate \
+          majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit > "$fingerprints"
+        for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
+          value="$(sed -n "s/^source\[$crate\]=//p" "$fingerprints")"
+          test -n "$value" || { echo "no source[$crate]= for $crate" >&2; exit 1; }
+          echo "${crate//-/_}=${value}" >> "$GITHUB_OUTPUT"
+        done
+    - name: Restore LLBC (majit-rlib)
+      id: llbc-cache-rlib
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: target/llbc
-        key: llbc3-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.value }}
-        # A miss with no prefix to fall back on restores nothing and re-extracts
-        # all four crates. A loose restore is safe: `extract-llbc.py` re-judges
-        # each crate against the tree and re-extracts the ones that moved.
+        path: |
+          target/llbc/majit-rlib.ullbc
+          target/llbc/majit-rlib.ullbc.fingerprint
+          target/llbc/majit-rlib.ullbc.readfiles
+          target/llbc/majit-rlib.*.layouts.ullbc
+        key: llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
         restore-keys: |
-          llbc3-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-object)
+      id: llbc-cache-object
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-object.ullbc
+          target/llbc/pyre-object.ullbc.fingerprint
+          target/llbc/pyre-object.ullbc.readfiles
+          target/llbc/pyre-object.*.layouts.ullbc
+        key: llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
+        restore-keys: |
+          llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-interpreter)
+      id: llbc-cache-interpreter
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-interpreter.ullbc
+          target/llbc/pyre-interpreter.ullbc.fingerprint
+          target/llbc/pyre-interpreter.ullbc.readfiles
+          target/llbc/pyre-interpreter.*.layouts.ullbc
+        key: llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
+        restore-keys: |
+          llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-module)
+      id: llbc-cache-module
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-module.ullbc
+          target/llbc/pyre-module.ullbc.fingerprint
+          target/llbc/pyre-module.ullbc.readfiles
+          target/llbc/pyre-module.*.layouts.ullbc
+        key: llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
+        restore-keys: |
+          llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (pyre-jit)
+      id: llbc-cache-jit
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/llbc/pyre-jit.ullbc
+          target/llbc/pyre-jit.ullbc.fingerprint
+          target/llbc/pyre-jit.ullbc.readfiles
+          target/llbc/pyre-jit.*.layouts.ullbc
+        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        restore-keys: |
+          llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
-      if: steps.llbc-cache.outputs.cache-hit != 'true'
+      if: >-
+        steps.llbc-cache-rlib.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-object.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-interpreter.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-module.outputs.cache-hit != 'true' ||
+        steps.llbc-cache-jit.outputs.cache-hit != 'true'
       shell: bash
       run: scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit
     - name: Add wasm32 target

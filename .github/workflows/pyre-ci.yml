@@ -1326,6 +1326,14 @@ jobs:
   pyre-check-linux:
     name: pyre/check.py ${{ matrix.label }} (ubuntu-24.04)
     runs-on: ubuntu-24.04
+    # `actions: write` for `Drop superseded prepass cache entries` and `Drop
+    # superseded CPython oracle cache entries`, which prune older entries via
+    # `gh cache delete` on `main`. Without it the workflow-level `contents:
+    # read` fails with 403 and lets obsolete entries accumulate against the
+    # 10 GB repo cache budget.
+    permissions:
+      contents: read
+      actions: write
     needs: prepare-charon-llbc-linux
     if: ${{ !cancelled() && needs.prepare-charon-llbc-linux.result == 'success' }}
     timeout-minutes: 120
@@ -1891,6 +1899,10 @@ jobs:
   pyre-check-macos:
     name: pyre/check.py ${{ matrix.label }} (macos-latest)
     runs-on: macos-latest
+    # See pyre-check-linux for why this job grants `actions: write`.
+    permissions:
+      contents: read
+      actions: write
     needs: prepare-charon-llbc-macos
     if: ${{ !cancelled() && needs.prepare-charon-llbc-macos.result == 'success' }}
     strategy:
@@ -1907,6 +1919,10 @@ jobs:
   pyre-check-windows:
     name: pyre/check.py ${{ matrix.label }} (windows-latest)
     runs-on: windows-latest
+    # See pyre-check-linux for why this job grants `actions: write`.
+    permissions:
+      contents: read
+      actions: write
     needs: prepare-charon-llbc-windows
     if: ${{ !cancelled() && needs.prepare-charon-llbc-windows.result == 'success' }}
     strategy:
