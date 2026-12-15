@@ -691,6 +691,32 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+    - name: Compute prepass cache key (Linux)
+      # `pyre-check-linux (dynasm)` saves `target/pyre-jit-trace-cache` under
+      # `jit-trace-cache-Linux-X64-dynasm-<key>` on `main`. Restoring it here
+      # (restore-only, never save so we do not race with `pyre-check-linux`
+      # saving the combined native+wasm32 entry) lets `cargo-test-linux` build
+      # with `cache-restore` and skip compiling host `majit-translate`,
+      # `pyre-interpreter`, and `pyre-module` build-deps plus the ~15 min
+      # prepass whenever translator and LLBC inputs are unchanged.
+      if: runner.os == 'Linux'
+      id: jit-trace-cache-key
+      shell: bash
+      run: |
+        key="$(python3 scripts/prepass-cache-key.py)"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "prepass cache key: $key"
+    - name: Restore prepass cache (Linux)
+      # Exact-key match only (no `restore-keys`): stale entries are never
+      # downloaded, and `pyre-jit-trace/build/cache_restore.rs` validates its
+      # own authoritative Rust `codegen_cache_key` (with fallback to
+      # `prepass-module` below if the key differs or the entry is absent).
+      if: runner.os == 'Linux'
+      id: jit-trace-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/pyre-jit-trace-cache
+        key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-dynasm-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Download generated JIT cache (non-Linux)
       # Optional acceleration from `pyre-check-macos` / `pyre-check-windows`:
       # `pyre-jit-trace`'s build script validates the full content key and
@@ -722,6 +748,7 @@ jobs:
         wait
         df -h /
     - name: Build test binaries (dynasm)
+      id: build-dynasm
       shell: bash
       # Separate compilation failures from test failures in the job log. The
       # following test command reuses these artifacts. The package selection
@@ -755,19 +782,37 @@ jobs:
           fi
         fi
         if [ "${{ runner.os }}" = "Linux" ]; then
-          # Isolate `pyre-jit-trace`'s translation prepass (~6.8 GiB peak RSS)
-          # from the workspace test-harness compiles/links (`majit-translate`,
-          # `majit-metainterp`, `pyre-interpreter`, `pyre-module`) so the two
-          # never overlap on the 16 GiB `ubuntu-24.04` runner and OOM-kill the
-          # worker VM. Both passes name the exact same `--all --features
-          # --exclude` flags so Cargo unifies features identically and Phase 2
-          # recompiles zero crates from Phase 1. `-j 2` caps concurrent heavy
-          # `rustc`/GNU `ld` processes while `rustc`'s internal `codegen-units`
-          # still saturates all 4 vCPUs.
-          cargo test --all --no-run -j 2 --no-default-features \
-            --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
-            --exclude majit-backend-wasm \
-            --test llbc_fingerprint_format_test
+          set -o pipefail
+          # Isolate `pyre-jit-trace`'s build script (either `cache-restore` or
+          # the ~6.7 GiB `prepass-module` fallback) from the workspace
+          # test-harness compiles/links (`majit-translate`, `majit-metainterp`,
+          # `pyre-interpreter`, `pyre-module`) so the two never overlap on the
+          # 16 GiB `ubuntu-24.04` runner and OOM-kill the worker VM. Both passes
+          # name the exact same `--all --features --exclude` flags so Cargo
+          # unifies features identically and Phase 2 recompiles zero crates from
+          # Phase 1. `-j 2` caps concurrent heavy `rustc`/GNU `ld` processes
+          # while `rustc`'s internal `codegen-units` still saturates all 4 vCPUs.
+          if [ "${{ steps.jit-trace-cache.outputs.cache-hit }}" = "true" ]; then
+            log="$(mktemp)"
+            if cargo test --all --no-run -j 2 --no-default-features \
+              --features "dynasm,cpyext,pyre-module,cache-restore" \
+              --exclude majit-backend-wasm \
+              --test llbc_fingerprint_format_test 2>&1 | tee "$log"; then
+              prepass_feature="cache-restore"
+            elif grep -Eq "no cached prepass entry exists for key|cache-restore mode cannot run while" "$log"; then
+              echo "::notice::Linux cargo-test prepass cache-restore missed; falling back to full prepass-module"
+            else
+              rm -f "$log"
+              exit 1
+            fi
+            rm -f "$log"
+          fi
+          if [ "$prepass_feature" = "prepass-module" ]; then
+            cargo test --all --no-run -j 2 --no-default-features \
+              --features "dynasm,cpyext,pyre-module,prepass-module" \
+              --exclude majit-backend-wasm \
+              --test llbc_fingerprint_format_test
+          fi
           cargo test --all --no-run -j 2 --no-default-features \
             --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
@@ -775,6 +820,7 @@ jobs:
           cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
         fi
+        echo "prepass-feature=${prepass_feature}" >> "$GITHUB_OUTPUT"
 
     - name: Run cargo tests (dynasm)
       shell: bash
@@ -794,17 +840,12 @@ jobs:
       # serially below on Linux/Windows. See the in-script comment.
       run: |
         extra_excludes=()
-        prepass_feature="prepass-module"
+        prepass_feature="${{ steps.build-dynasm.outputs.prepass-feature }}"
         if [ "${{ runner.os }}" != "Linux" ]; then
           # Must match `Build test binaries (dynasm)` above so Cargo reuses the
           # compiled targets without re-resolving workspace features.
           extra_excludes+=(--exclude majit-translate --exclude majit-translate-tests --exclude majit-charon-reader)
           extra_excludes+=(--exclude pyre-jit-trace-translate-tests)
-          shopt -s nullglob
-          cache_entries=(target/pyre-jit-trace-cache/*/*/jitcodes.bin)
-          if [ "${#cache_entries[@]}" -gt 0 ]; then
-            prepass_feature="cache-restore"
-          fi
         fi
         cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
           --exclude majit-backend-wasm "${extra_excludes[@]}"
@@ -859,7 +900,7 @@ jobs:
       # too: omitting it re-unifies workspace features and recompiles the
       # workspace (~4.1 min on ubuntu-24.04) just to run one 0.2s test.
       run: |
-        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
+        cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${{ steps.build-dynasm.outputs.prepass-feature }}" \
           --exclude majit-backend-wasm \
           --test llbc_fingerprint_format_test -- --ignored
 
@@ -888,7 +929,7 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module \
+        cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${{ steps.build-dynasm.outputs.prepass-feature }}" \
           --exclude majit-backend-wasm \
           --test vable_projection_census -- --ignored --exact \
           framebox_new_is_the_only_non_deref_pyframe_vable_projection
