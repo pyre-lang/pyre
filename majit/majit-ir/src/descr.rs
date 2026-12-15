@@ -516,6 +516,16 @@ pub fn array_identity_hash(s: &str) -> u64 {
     }
 }
 
+/// `_cache_array` key for one interned ARRAY (`descr.py get_array_descr`).
+///
+/// `identity` is unique per interned ARRAY lltype and stable across
+/// `cpu.arraydescrof` calls for that ARRAY. Runtime reconstruction
+/// prefers the packed `BhDescr::Array.type_id` this stamps
+/// ([`array_cache_key`]).
+pub fn interned_array_gccache_key(identity: &str) -> u64 {
+    array_cache_key(0, Some(identity), 0)
+}
+
 /// Whether a struct SizeDescr still carries the truncated low word of its
 /// serialized structural identity instead of a collector-issued type id.
 ///

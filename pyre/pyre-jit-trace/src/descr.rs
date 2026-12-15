@@ -14962,7 +14962,11 @@ mod tests {
         type K = i64;
         type V = pyre_object::PyObjectRef;
         let atid = "GcArray<pyre_object::rordereddict_entries::Entry<i64,*mut PyObject>>";
-        let runtime = crate::state::runtime_gcarray_descr(atid).expect("DICTENTRYARRAY descr");
+        let packed = majit_ir::descr::path_hash("pr9b-distinct-key");
+        assert_ne!(packed, 0);
+        assert_ne!(packed, majit_ir::descr::path_hash(atid));
+        let runtime =
+            crate::state::runtime_gcarray_descr(atid, packed).expect("DICTENTRYARRAY descr");
         let bridged = make_descr_from_bh(&BhDescr::Array {
             base_size: std::mem::offset_of!(pyre_object::rordereddict::GcEntries<K, V>, items),
             itemsize: std::mem::size_of::<pyre_object::rordereddict::Entry<K, V>>(),
@@ -14970,7 +14974,7 @@ mod tests {
                 pyre_object::rordereddict::GcEntries<K, V>,
                 length
             )),
-            type_id: majit_ir::descr::path_hash(atid),
+            type_id: packed,
             gc_type_id: 0,
             item_type: Type::Ref,
             is_array_of_pointers: false,
@@ -18144,7 +18148,7 @@ mod tests {
     #[test]
     fn str_list_gcarray_descr_shares_the_object_items_array() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let descr = crate::state::runtime_gcarray_descr("[str]")
+        let descr = crate::state::runtime_gcarray_descr("[str]", 0)
             .expect("[str] must resolve through the object-items ARRAY");
         let array = descr
             .as_array_descr()
@@ -18164,7 +18168,7 @@ mod tests {
             Some(PY_OBJECT_ARRAY_GC_TYPE_ID),
         );
         let via_object =
-            crate::state::runtime_gcarray_descr(atid).expect("object-items ARRAY identity");
+            crate::state::runtime_gcarray_descr(atid, 0).expect("object-items ARRAY identity");
         assert_eq!(
             via_object.as_array_descr().unwrap().type_id(),
             PY_OBJECT_ARRAY_GC_TYPE_ID
@@ -21214,18 +21218,17 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 // analyzer mint `init_array_descr` assigned.
                 // `descr.py get_array_descr` / `cpu.arraydescrof(ARRAY)`.
                 if let Some(atid) = array_type_id.as_deref() {
-                    let _ = crate::state::runtime_gcarray_descr(atid);
+                    let _ = crate::state::runtime_gcarray_descr(atid, *type_id);
                 }
                 // `descr.py get_array_descr(gccache, ARRAY)`:
-                // the u64 `*type_id` from `BhDescr::Array` is the cache
-                // key (`path_hash` of the producer-side `array_type_id`,
-                // see `BhSizeSpec.type_id` doc); thread it into the
-                // keyed factory so `gc_cache._cache_array[LLType::Array(
-                // cache_key)]` is populated and subsequent lookups
-                // resolve to the same Arc.  The u32 truncation for the
-                // SimpleArrayDescr gc tid is a TODO
-                // (gc tid should come from `init_array_descr`
-                // sequential allocation).
+                // the u64 `*type_id` from `BhDescr::Array` is the packed
+                // interned ARRAY cache key (`array_cache_key`); thread it
+                // into the keyed factory so
+                // `gc_cache._cache_array[LLType::Array(cache_key)]` is
+                // populated and subsequent lookups resolve to the same
+                // Arc.  The u32 truncation for the SimpleArrayDescr gc
+                // tid is a TODO (gc tid should come from
+                // `init_array_descr` sequential allocation).
                 make_struct_array_descr_full_keyed(
                     u32::MAX,
                     *base_size,
@@ -21238,7 +21241,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 )
             } else if let Some(runtime) = array_type_id
                 .as_deref()
-                .and_then(crate::state::runtime_gcarray_descr)
+                .and_then(|atid| crate::state::runtime_gcarray_descr(atid, *type_id))
                 .or_else(|| {
                     // `descr.py get_array_descr` cache hit: `type_id` is the
                     // `cache_key` the producer read off a published descr
