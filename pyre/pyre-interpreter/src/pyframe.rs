@@ -1713,12 +1713,17 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// conversion lives in this body so a traced call keeps the Signed length
 /// and `new_array_clear` sees it.
 ///
+/// `Arguments._parse` uses this for `scope_w = [None] * scopelen` so the
+/// bound scope and `locals_cells_stack_w` share the arraydescr
+/// (`FIXED_ARRAY_ITEMS_OFFSET`). `ll_new_items_array` is the list-items
+/// `ItemsBlock` twin and is crate-private to pyre-object.
+///
 /// # Safety
 /// `count` is the frame locals array length. The returned block is unpublished
 /// until the caller roots it.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
-unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObjectArray {
+pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObjectArray {
     let len = count as usize;
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
         + len * std::mem::size_of::<pyre_object::PyObjectRef>();

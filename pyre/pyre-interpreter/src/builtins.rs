@@ -6920,22 +6920,29 @@ fn parse_single_required(
     if args.len() == 1 {
         return Ok(args[0]);
     }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let n_args = args.len();
     let pos_base = pyre_object::gc_roots::pin_roots(args);
-    let refreshed_pos: Vec<PyObjectRef> = (0..args.len())
+    let signature = crate::gateway::Signature::new(vec![name], None, None, 0, 0);
+    let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
+    let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
+    let refreshed_pos: Vec<PyObjectRef> = (0..n_args)
         .map(|index| pyre_object::gc_roots::shadow_stack_get(pos_base + index))
         .collect();
-    let signature = crate::gateway::Signature::new(vec![name], None, None, 0, 0);
     let arguments = crate::argument::Arguments::positional_only(&refreshed_pos)?;
-    let mut scope_w = vec![PY_NULL; signature.scope_length()];
     arguments.parse_into_scope(
         PY_NULL,
-        &mut scope_w,
+        pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut pyre_object::FixedObjectArray,
         Wtf8::new(fn_name),
         &signature,
         &[],
         PY_NULL,
     )?;
-    Ok(scope_w[0])
+    Ok(
+        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot))
+            [0],
+    )
 }
 
 /// Reject `f(x, name=...)` when `name` already arrived positionally.

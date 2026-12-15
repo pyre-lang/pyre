@@ -14,8 +14,57 @@
 //! `Arguments::positional_only`.  Both shortcuts now delegate to `new`
 //! so the PyPy `__init__` invariant chain runs once.
 
-use pyre_object::PyObjectRef;
+use pyre_object::{FixedObjectArray, PyObjectRef};
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
+
+/// `Arguments._parse`: `scope_w = [None] * scopelen`.
+///
+/// `rlist.py` `_ll_alloc_and_clear` (`@jit.oopspec("newlist_clear(count)")`).
+/// `alloc_frame_locals_array_clear` is that oopspec and returns the
+/// `FixedObjectArray` used for `locals_cells_stack_w`, so `_parse` and
+/// `parse_into_scope` share the arraydescr. `ll_new_items_array` is the
+/// list-items `ItemsBlock` twin and is crate-private to pyre-object.
+pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
+    let arr = unsafe { crate::pyframe::alloc_frame_locals_array_clear(scopelen as i64) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && arr.is_null() {
+        Err(crate::runtime_ops::fetch_memory_error())
+    } else {
+        Ok(arr)
+    }
+}
+
+/// Item copy of a `_parse` / `parse_obj` `scope_w` array. Take the
+/// resulting host slice only at the call that consumes it; do not hold
+/// it across an allocation.
+///
+/// Returns a `Vec` (rtyper List) rather than a raw view of the GC
+/// array: a function that yields `from_raw_parts` of `FixedObjectArray`
+/// is rtype-skipped. `#[inline(never)]` plus the copy loop keep this
+/// off AccessDirect `call_with_kwargs_in_ctx_impl`.
+#[inline(never)]
+pub fn scope_array_as_slice(scope_w: PyObjectRef) -> Vec<PyObjectRef> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.publish(&[scope_w]);
+    roots.normalize(slot, 1);
+    let n = {
+        let w = roots.get(slot);
+        if w.is_null() {
+            0
+        } else {
+            unsafe { (*(w as *const FixedObjectArray)).len() }
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    let w = roots.get(slot);
+    if w.is_null() {
+        return out;
+    }
+    let items = unsafe { (*(w as *const FixedObjectArray)).items_ptr() };
+    for i in 0..n {
+        out.push(unsafe { *items.add(i) });
+    }
+    out
+}
 
 /// The `%T` conversion `oefmt` applies, for the `*args` / `**kwargs` parity
 /// messages ("Value after * must be an iterable, not %T" /
@@ -832,6 +881,25 @@ macro_rules! reload_gc_twins {
     };
 }
 
+/// `setarrayitem` into the `_parse` / `parse_into_scope` `scope_w` array.
+/// Reload from the root after every collecting call (`framework.py` `pop_roots`).
+macro_rules! scope_store {
+    ($scope_slot:expr, $index:expr, $value:expr) => {{
+        let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe { (*arr).set_ref($index, $value) };
+    }};
+}
+
+/// `getarrayitem` of the `_parse` / `parse_into_scope` `scope_w` array.
+macro_rules! scope_load {
+    ($scope_slot:expr, $index:expr) => {{
+        let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
+            as *mut pyre_object::FixedObjectArray;
+        unsafe { (*arr).as_slice()[$index] }
+    }};
+}
+
 /// `make_sure_not_resized` list stored as a raw pointer on this non-GC
 /// `Arguments` struct. Empty is PyPy's `None` / `_ll_prebuilt_empty_array`.
 /// Non-empty uses the stable (non-moving) path so the pointer stays valid
@@ -1372,7 +1440,9 @@ impl Arguments {
     /// pypy/interpreter/argument.py `_match_signature`.
     ///
     /// Parse positional + kwargs arguments against `signature`, filling
-    /// `scope_w` (caller-provided buffer of length `signature.scope_length()`).
+    /// `scope_w` (`FixedObjectArray` of length `signature.scope_length()`,
+    /// or the frame's `locals_cells_stack_w`). `_parse` allocates it;
+    /// `parse_into_scope` may pass the frame array.
     /// Returns [`MatchOutcome::Shape`] on shape mismatch. PyPy raises ArgErr
     /// from the call site and converts to `oefmt(space.w_TypeError, ...)`
     /// at `parse_obj` / `parse_into_scope`.
@@ -1380,8 +1450,8 @@ impl Arguments {
     /// Inputs (matching the upstream parameter names):
     /// - `w_firstarg`: optional implicit first arg (e.g. `self` for
     ///   bound methods); `PY_NULL` means absent.
-    /// - `scope_w`: output buffer, must be `signature.scope_length()`
-    ///   long, pre-filled with `PY_NULL`.
+    /// - `scope_w`: output `FixedObjectArray`, must be at least
+    ///   `signature.scope_length()` long, pre-filled with `PY_NULL`.
     /// - `signature`: callee signature.
     /// - `defaults_w`: positional default values; empty when PyPy passes `None`.
     /// - `w_kw_defs`: keyword-only defaults dict, `PY_NULL` if absent.
@@ -1392,7 +1462,7 @@ impl Arguments {
     pub fn match_signature(
         &self,
         w_firstarg: PyObjectRef,
-        scope_w: &mut [PyObjectRef],
+        scope_w: *mut FixedObjectArray,
         signature: &crate::gateway::Signature,
         defaults_w: &[PyObjectRef],
         w_kw_defs: PyObjectRef,
@@ -1403,7 +1473,7 @@ impl Arguments {
         let co_kwonlyargcount = signature.num_kwonlyargnames();
         let mut too_many_args = false;
 
-        // argument.py:191-201 — put `w_firstarg` into the scope.
+        // argument.py `_match_signature` — put `w_firstarg` into the scope.
         // `[w_firstarg] + args_w` for `def meth(*args)` is a flag plus
         // an extra stararg element: a sibling `Vec<PyObjectRef>` local
         // unions with `upfront` (`UnionError: RustVec ∪ Integer`) and
@@ -1411,7 +1481,6 @@ impl Arguments {
         let mut upfront: usize = 0;
         let prepend_first = !w_firstarg.is_null() && co_argcount == 0;
         if !w_firstarg.is_null() && co_argcount > 0 {
-            scope_w[0] = w_firstarg;
             upfront = 1;
         }
         // `make_sure_not_resized` twins (`GETFIELD` + `arraylen` /
@@ -1430,61 +1499,72 @@ impl Arguments {
         let names_len = unsafe { (&*keyword_names_w_gc).len() };
         let num_args = args_len + usize::from(prepend_first);
         let avail = num_args + upfront;
-        // argument.py:206-209 — kwds count. Empty is PyPy's `None`.
+        // argument.py `_match_signature` — kwds count. Empty is PyPy's `None`.
         let num_kwds = names_len;
 
         // `w_kw_defs`, the keyword values, the leftover positionals that
-        // become `*args`, the positional defaults and the words already
-        // copied into `scope_w` are all read after the allocations below —
-        // the vararg tuple, the dict itself, the keyword collection, the
-        // kwonly-default lookups — and a `list` or `dict` among them moves
-        // under any of those. `_match_signature` assigns `scope_w[i]` in
-        // place. Scalars are pinned first (`ShadowStackFrameworkGCTransformer.push_roots`
-        // of those locals). `erase_shadow_stack` aliases those pins
-        // so the jitcode sees ordinary array ops; Close is `RootScope` Drop.
+        // become `*args`, the positional defaults and the `scope_w` array
+        // are all read after the allocations below — the vararg tuple, the
+        // dict itself, the keyword collection, the kwonly-default lookups —
+        // and a `list` or `dict` among them moves under any of those.
+        // `_match_signature` assigns `scope_w[i]` through `setarrayitem`
+        // (`FixedObjectArray::set_ref`). Scalars and the array object are
+        // pinned first (`ShadowStackFrameworkGCTransformer.push_roots`).
+        // `erase_shadow_stack` aliases those pins so the jitcode sees
+        // ordinary array ops; Close is `RootScope` Drop.
         let _roots = pyre_object::gc_roots::push_roots();
         let args_gc_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::publish_roots(&[
             arguments_w_gc as PyObjectRef,
             keyword_names_w_gc as PyObjectRef,
             keywords_w_gc as PyObjectRef,
+            scope_w as PyObjectRef,
         ]);
         let names_gc_slot = args_gc_slot + 1;
         let keywords_gc_slot = args_gc_slot + 2;
-
-        // argument.py — positional copy. Index the `make_sure_not_resized`
-        // GcArray (`GETFIELD` + `getarrayitem_gc`) so a CALL_KW walker's
-        // seeded `NEW_ARRAY` of red operands is what the compiled loop reads.
-        let mut input_argcount = upfront;
-        if input_argcount < co_argcount {
-            let take = num_args.min(co_argcount - upfront);
-            for i in 0..take {
-                scope_w[i + input_argcount] = unsafe { (&*arguments_w_gc)[i] };
-            }
-            input_argcount += take;
-        }
+        let scope_slot = args_gc_slot + 3;
 
         let has_kwarg = signature.has_kwarg();
         let defaults_len = defaults_w.len();
-        let scope_len = scope_w.len();
         // Per-word `publish_roots` then one `normalize_roots`: a slice
         // literal of mixed GcArray/PyObject words is not lowerable on this
-        // look-inside path (`try_walker_descend_match_signature`). The three
+        // look-inside path (`try_walker_descend_match_signature`). The four
         // arrays above are `publish_roots`. `shadowstack.py`
         // `push_roots` writes the whole livevar set before any query.
         let kw_defs_slot = pyre_object::gc_roots::publish_roots(&[w_kw_defs]);
         let firstarg_slot = pyre_object::gc_roots::publish_roots(&[w_firstarg]);
         let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
-        let scope_base = pyre_object::gc_roots::publish_roots(scope_w);
-        // Always a scalar publish: joining `scope_base` (`SliceBase`) into this
-        // local on the no-kwarg arm rebinds the special and refuses erase.
+        // Always a scalar publish: joining a slice base into this local on
+        // the no-kwarg arm rebinds the special and refuses erase.
         let kwds_slot = pyre_object::gc_roots::publish_roots(&[pyre_object::PY_NULL]);
-        pyre_object::gc_roots::normalize_roots(args_gc_slot, 6 + defaults_len + scope_len);
+        pyre_object::gc_roots::normalize_roots(args_gc_slot, 7 + defaults_len);
         // Gets stay in this body: `gcarray_from_slot` is ParamSlots and
         // refuses erase (`copy_shadow_range_to_vec`).
         let (arguments_w_gc, mut keyword_names_w_gc, mut keywords_w_gc) =
             reload_gc_twins!(args_gc_slot, names_gc_slot, keywords_gc_slot);
         let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
+
+        // argument.py `_match_signature` — positional copy. Index the
+        // `make_sure_not_resized` GcArray (`GETFIELD` + `getarrayitem_gc`)
+        // so a CALL_KW walker's seeded `NEW_ARRAY` of red operands is what
+        // the compiled loop reads. Store through `set_ref` after the array
+        // is rooted (`framework.py` `pop_roots`).
+        if upfront == 1 {
+            scope_store!(
+                scope_slot,
+                0,
+                pyre_object::gc_roots::shadow_stack_get(firstarg_slot)
+            );
+        }
+        let mut input_argcount = upfront;
+        if input_argcount < co_argcount {
+            let take = num_args.min(co_argcount - upfront);
+            for i in 0..take {
+                let w_value = unsafe { (&*arguments_w_gc)[i] };
+                scope_store!(scope_slot, i + input_argcount, w_value);
+            }
+            input_argcount += take;
+        }
 
         // argument.py:222-236 — *vararg collection.
         let outcome = 'done: {
@@ -1508,8 +1588,7 @@ impl Arguments {
                     prepend_first,
                     pyre_object::gc_roots::shadow_stack_get(firstarg_slot),
                 );
-                pyre_object::gc_roots::shadow_stack_set(scope_base + loc, w_stararg);
-                scope_w[loc] = w_stararg;
+                scope_store!(scope_slot, loc, w_stararg);
             } else if avail > co_argcount {
                 too_many_args = true;
             }
@@ -1526,8 +1605,7 @@ impl Arguments {
                 // and `_collect_keyword_args` `setitem`s that same key.
                 let w_new = pyre_object::dictmultiobject::w_dict_new_kwargs();
                 pyre_object::gc_roots::shadow_stack_set(kwds_slot, w_new);
-                pyre_object::gc_roots::shadow_stack_set(scope_base + kwarg_loc, w_new);
-                scope_w[kwarg_loc] = w_new;
+                scope_store!(scope_slot, kwarg_loc, w_new);
                 (_, keyword_names_w_gc, keywords_w_gc) =
                     reload_gc_twins!(args_gc_slot, names_gc_slot, keywords_gc_slot);
             }
@@ -1543,14 +1621,10 @@ impl Arguments {
             // through — a copy would residual-malloc every CALL_KW.
             if num_kwds > 0 {
                 let mapping_len = co_argcount + co_kwonlyargcount - input_argcount;
-                // A callee that publishes `scope_w` or `shadow_stack_set`s a
-                // passed `scope_base` is ParamSlots; erase then refuses this
-                // body (`calls-stack-sensitive-fn`) and the walker hits the
-                // leftover `shadow_stack_copy_range`. Keep both arms inline
-                // so the Open/Close stay this function's. The cap-sized
-                // `[i64; N]` is `NewArrayClear` and virtualizes; the
-                // longer `Vec` residual-mallocs and is for signatures the
-                // JIT constant-folds off.
+                // Keep both arms inline so the Open/Close stay this
+                // function's. The cap-sized `[i64; N]` is `NewArrayClear`
+                // and virtualizes; the longer `Vec` residual-mallocs and
+                // is for signatures the JIT constant-folds off.
                 if mapping_len > KWDS_MAPPING_CAP {
                     let mut mapping = vec![-1isize; mapping_len];
                     let num_remainingkwds = match match_keywords_vec(
@@ -1594,8 +1668,7 @@ impl Arguments {
                         j += 1;
                         if kwds_index >= 0 {
                             let w_value = unsafe { (&*keywords_w_gc)[kwds_index as usize] };
-                            pyre_object::gc_roots::shadow_stack_set(scope_base + i, w_value);
-                            scope_w[i] = w_value;
+                            scope_store!(scope_slot, i, w_value);
                         }
                     }
                 } else {
@@ -1665,8 +1738,7 @@ impl Arguments {
                             j += 1;
                             if kwds_index >= 0 {
                                 let w_value = unsafe { (&*keywords_w_gc)[kwds_index as usize] };
-                                pyre_object::gc_roots::shadow_stack_set(scope_base + i, w_value);
-                                scope_w[i] = w_value;
+                                scope_store!(scope_slot, i, w_value);
                             }
                         }
                     }
@@ -1682,26 +1754,40 @@ impl Arguments {
                 def_first = co_argcount as isize - defaults_len as isize;
             }
 
-            // argument.py:289-300 — too-many-args ArgErr.
+            // argument.py `_match_signature`: count `kwonly_given` with
+            // `scope_w[i] is not None` then `raise ArgErrTooMany` /
+            // `ArgErrTooManyMethod`. The residual takes those integers so
+            // `scope_w` does not escape (`_match_keywords` "must not take a
+            // scope_w, to make the scope not escape").
             if too_many_args {
+                let mut kwonly_given: usize = 0;
+                for i in co_argcount..(co_argcount + co_kwonlyargcount) {
+                    if !scope_load!(scope_slot, i).is_null() {
+                        kwonly_given += 1;
+                    }
+                }
                 break 'done too_many_args_err(
                     signature,
-                    scope_w.as_ptr(),
-                    scope_w.len(),
-                    co_argcount,
-                    co_kwonlyargcount,
                     defaults_len,
                     avail,
+                    kwonly_given,
                     methodcall,
                 );
             }
 
             // argument.py:302-338 — fill defaults + collect missing names.
+            // `ArgErrMissing.__init__(missing, positional)` takes the name
+            // list `_match_signature` appends here (`signature.argnames[i]`
+            // when `scope_w[i] is None`). `argname_at` is the one-word
+            // form of that name; the residual receives the collection so
+            // `scope_w` does not escape. A host `Vec` here is rvec raw
+            // malloc (`conditional_call`) and is unrewindable; the
+            // collection is a `newlist_clear` GcArray of the boxed names.
             if more_filling {
-                let mut missing_pos = false;
+                let mut missing_pos_n = 0usize;
                 // argument.py:306-315 — posonly defaults.
                 for i in input_argcount..co_argcount {
-                    if !pyre_object::gc_roots::shadow_stack_get(scope_base + i).is_null() {
+                    if !scope_load!(scope_slot, i).is_null() {
                         continue;
                     }
                     let defnum = (i as isize) - def_first;
@@ -1709,10 +1795,9 @@ impl Arguments {
                         let w_default = pyre_object::gc_roots::shadow_stack_get(
                             defaults_base + defnum as usize,
                         );
-                        pyre_object::gc_roots::shadow_stack_set(scope_base + i, w_default);
-                        scope_w[i] = w_default;
+                        scope_store!(scope_slot, i, w_default);
                     } else {
-                        missing_pos = true;
+                        missing_pos_n += 1;
                     }
                 }
                 // [3.15-spec] `Python/ceval.c initialize_locals` raises
@@ -1733,14 +1818,14 @@ impl Arguments {
                 // from a colliding key's `__eq__` propagates.
                 // measured: python3.15t 3.15.2 prints 1 / TypeError for a dict subclass
                 // whose __getitem__ returns 999 / whose __missing__ returns 555; pypy3 prints 999 / 555
-                let mut missing_kw = false;
-                if !missing_pos {
+                let mut missing_kw_n = 0usize;
+                if missing_pos_n == 0 {
                     for i in co_argcount..(co_argcount + co_kwonlyargcount) {
-                        if !pyre_object::gc_roots::shadow_stack_get(scope_base + i).is_null() {
+                        if !scope_load!(scope_slot, i).is_null() {
                             continue;
                         }
                         if w_kw_defs.is_null() {
-                            missing_kw = true;
+                            missing_kw_n += 1;
                             continue;
                         }
                         // argument.py `_match_signature`:
@@ -1753,42 +1838,67 @@ impl Arguments {
                             i,
                         ) {
                             Ok(Some(w_def)) => {
-                                pyre_object::gc_roots::shadow_stack_set(scope_base + i, w_def);
-                                scope_w[i] = w_def;
+                                scope_store!(scope_slot, i, w_def);
                             }
                             Ok(None) => {
-                                missing_kw = true;
+                                missing_kw_n += 1;
                             }
                             Err(err) => break 'done MatchOutcome::Py(err),
                         }
                     }
                 }
-                if missing_pos {
+                if missing_pos_n > 0 {
+                    let names_w = match alloc_scope_array(missing_pos_n) {
+                        Ok(p) => p,
+                        Err(e) => break 'done MatchOutcome::Py(e),
+                    };
+                    let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
+                    let mut k = 0usize;
+                    for i in input_argcount..co_argcount {
+                        if !scope_load!(scope_slot, i).is_null() {
+                            continue;
+                        }
+                        let defnum = (i as isize) - def_first;
+                        if defnum >= 0 {
+                            continue;
+                        }
+                        let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray;
+                        unsafe { (*arr).set_ref(k, w_name) };
+                        k += 1;
+                    }
                     break 'done match_signature_missing_err(
-                        signature,
-                        scope_w.as_ptr(),
-                        scope_w.len(),
-                        input_argcount,
-                        co_argcount,
+                        pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray,
                         true,
                     );
                 }
-                if missing_kw {
+                if missing_kw_n > 0 {
+                    let names_w = match alloc_scope_array(missing_kw_n) {
+                        Ok(p) => p,
+                        Err(e) => break 'done MatchOutcome::Py(e),
+                    };
+                    let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
+                    let mut k = 0usize;
+                    for i in co_argcount..(co_argcount + co_kwonlyargcount) {
+                        if !scope_load!(scope_slot, i).is_null() {
+                            continue;
+                        }
+                        let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray;
+                        unsafe { (*arr).set_ref(k, w_name) };
+                        k += 1;
+                    }
                     break 'done match_signature_missing_err(
-                        signature,
-                        scope_w.as_ptr(),
-                        scope_w.len(),
-                        co_argcount,
-                        co_argcount + co_kwonlyargcount,
+                        pyre_object::gc_roots::shadow_stack_get(names_slot)
+                            as *mut FixedObjectArray,
                         false,
                     );
                 }
             }
 
-            // `pop_roots` restores `scope_w` (`shadow_stack_copy_range`).
-            // `erase_shadow_stack` aliases `scope_base` to `scope_w`, so the
-            // copy is a no-op in the jitcode.
-            pyre_object::gc_roots::shadow_stack_copy_range(scope_base, scope_w);
             MatchOutcome::Ok
         };
         outcome
@@ -1811,7 +1921,7 @@ impl Arguments {
         defaults_w: &[PyObjectRef],
         w_kw_defs: PyObjectRef,
         blindargs: usize,
-    ) -> Result<Vec<PyObjectRef>, MatchSignatureError> {
+    ) -> Result<PyObjectRef, MatchSignatureError> {
         let _roots = pyre_object::gc_roots::push_roots();
         let base = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::publish_roots(&[
@@ -1825,19 +1935,23 @@ impl Arguments {
         let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
         pyre_object::gc_roots::normalize_roots(base, 5 + ndef);
         let scopelen = signature.scope_length();
-        let mut scope_w: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; scopelen];
+        // `newlist_clear` can collect. The twins are already published;
+        // pin the array before `_match_signature`.
+        let scope_w = alloc_scope_array(scopelen).map_err(MatchSignatureError::Py)?;
+        let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(scope_w as PyObjectRef);
         let defaults_now: Vec<PyObjectRef> = (0..ndef)
             .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
             .collect();
         match self.match_signature(
             pyre_object::gc_roots::shadow_stack_get(first_slot),
-            &mut scope_w,
+            pyre_object::gc_roots::shadow_stack_get(scope_slot) as *mut FixedObjectArray,
             signature,
             &defaults_now,
             pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
             blindargs,
         ) {
-            MatchOutcome::Ok => Ok(scope_w),
+            MatchOutcome::Ok => Ok(pyre_object::gc_roots::shadow_stack_get(scope_slot)),
             MatchOutcome::Shape(e) => Err(MatchSignatureError::Shape(e)),
             MatchOutcome::Py(e) => Err(MatchSignatureError::Py(e)),
         }
@@ -1865,7 +1979,7 @@ impl Arguments {
     pub fn parse_into_scope(
         &self,
         w_firstarg: PyObjectRef,
-        scope_w: &mut [PyObjectRef],
+        scope_w: *mut FixedObjectArray,
         fnname: &Wtf8,
         signature: &crate::gateway::Signature,
         defaults_w: &[PyObjectRef],
@@ -1904,7 +2018,7 @@ impl Arguments {
         defaults_w: &[PyObjectRef],
         w_kw_defs: PyObjectRef,
         blindargs: usize,
-    ) -> Result<Vec<PyObjectRef>, crate::PyError> {
+    ) -> Result<PyObjectRef, crate::PyError> {
         match self._parse(w_firstarg, signature, defaults_w, w_kw_defs, blindargs) {
             Ok(scope_w) => Ok(scope_w),
             Err(MatchSignatureError::Shape(ArgErr::UnknownKwds { num_kwds, kwd_name })) => {
@@ -2837,27 +2951,17 @@ fn unknown_kwds_err_vec(
     })
 }
 
-/// Residual `ArgErrTooMany` / `ArgErrTooManyMethod` builder. Signature
-/// field reads stay in rustc layout. `scope_w` is a thin pointer plus
-/// length so the residual ABI can describe every slot.
+/// Residual `ArgErrTooMany` / `ArgErrTooManyMethod` builder.
+/// `argument.py` `ArgErrTooMany.__init__(signature, num_defaults, given,
+/// kwonly_given)`: `_match_signature` already counted `kwonly_given`.
 #[majit_macros::dont_look_inside]
 fn too_many_args_err(
     signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    co_argcount: usize,
-    co_kwonlyargcount: usize,
     num_defaults: usize,
     given: usize,
+    kwonly_given: usize,
     methodcall: bool,
 ) -> MatchOutcome {
-    let scope_w = unsafe { std::slice::from_raw_parts(scope_ptr, scope_len) };
-    let mut kwonly_given: usize = 0;
-    for i in co_argcount..(co_argcount + co_kwonlyargcount) {
-        if !scope_w[i].is_null() {
-            kwonly_given += 1;
-        }
-    }
     if methodcall {
         MatchOutcome::Shape(ArgErr::TooManyMethod {
             signature: signature.clone(),
@@ -2875,23 +2979,29 @@ fn too_many_args_err(
     }
 }
 
-/// Residual `ArgErrMissing` builder. Collects still-null scope slots.
-/// Thin pointer plus length: `&[PyObjectRef]` is two words.
+/// Residual `ArgErrMissing` builder.
+/// `argument.py` `ArgErrMissing.__init__(missing, positional)`: the
+/// look-inside body already appended `signature.argnames[i]`
+/// (`argname_at` boxed as unicode) for every missing slot.
 #[majit_macros::dont_look_inside]
-fn match_signature_missing_err(
-    signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    start: usize,
-    end: usize,
-    positional: bool,
-) -> MatchOutcome {
-    let scope_w = unsafe { std::slice::from_raw_parts(scope_ptr, scope_len) };
+fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool) -> MatchOutcome {
+    let n = if names_w.is_null() {
+        0
+    } else {
+        unsafe { (*names_w).len() }
+    };
     let mut missing: Vec<String> = Vec::new();
-    for i in start..end {
-        if scope_w[i].is_null() {
-            missing.push(signature.argnames[i].as_ref().to_string());
-        }
+    for i in 0..n {
+        let w_name = unsafe { (*names_w).as_slice()[i] };
+        let name = if w_name.is_null() {
+            String::new()
+        } else {
+            match unsafe { pyre_object::w_str_get_value_opt(w_name) } {
+                Some(s) => s.to_string(),
+                None => unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_string(),
+            }
+        };
+        missing.push(name);
     }
     MatchOutcome::Shape(ArgErr::Missing {
         missing,
@@ -2929,38 +3039,26 @@ pub(crate) fn unknown_kwds_err_jit_abi(
 /// One-word residual ABI for [`too_many_args_err`].
 pub(crate) fn too_many_args_err_jit_abi(
     signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    co_argcount: usize,
-    co_kwonlyargcount: usize,
     num_defaults: usize,
     given: usize,
+    kwonly_given: usize,
     methodcall: bool,
 ) -> i64 {
     publish_match_outcome_as_residual(too_many_args_err(
         signature,
-        scope_ptr,
-        scope_len,
-        co_argcount,
-        co_kwonlyargcount,
         num_defaults,
         given,
+        kwonly_given,
         methodcall,
     ))
 }
 
 /// One-word residual ABI for [`match_signature_missing_err`].
 pub(crate) fn match_signature_missing_err_jit_abi(
-    signature: &crate::gateway::Signature,
-    scope_ptr: *const PyObjectRef,
-    scope_len: usize,
-    start: usize,
-    end: usize,
+    names_w: *mut FixedObjectArray,
     positional: bool,
 ) -> i64 {
-    publish_match_outcome_as_residual(match_signature_missing_err(
-        signature, scope_ptr, scope_len, start, end, positional,
-    ))
+    publish_match_outcome_as_residual(match_signature_missing_err(names_w, positional))
 }
 
 /// One-word residual ABI for [`match_keywords_multiple_values_err`].
@@ -3285,6 +3383,10 @@ pub(crate) fn format_too_many_method(
 mod tests {
     use super::*;
 
+    fn scope_item(scope: *mut FixedObjectArray, index: usize) -> PyObjectRef {
+        unsafe { (*scope).as_slice()[index] }
+    }
+
     /// `argument.py raise_type_error`: `w_function is None` vs the
     /// function-prefixed arm (scalar fallback through `object_functionstr`).
     #[test]
@@ -3519,11 +3621,11 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec!["a", "b"], None, None, 0, 0);
         let args = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&args).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
             arguments.match_signature(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &sig,
                 &[],
                 pyre_object::PY_NULL,
@@ -3532,8 +3634,8 @@ mod tests {
             MatchOutcome::Ok
         ));
         unsafe {
-            assert_eq!(pyre_object::w_int_get_value(scope[0]), 1);
-            assert_eq!(pyre_object::w_int_get_value(scope[1]), 2);
+            assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 0)), 1);
+            assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 1)), 2);
         }
     }
 
@@ -3548,10 +3650,10 @@ mod tests {
             pyre_object::w_int_new(3),
         ];
         let arguments = Arguments::positional_only(&args).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         match arguments.match_signature(
             pyre_object::PY_NULL,
-            &mut scope,
+            scope,
             &sig,
             &[],
             pyre_object::PY_NULL,
@@ -3571,10 +3673,10 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec!["a", "b"], None, None, 0, 0);
         let args = [pyre_object::w_int_new(1)];
         let arguments = Arguments::positional_only(&args).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         match arguments.match_signature(
             pyre_object::PY_NULL,
-            &mut scope,
+            scope,
             &sig,
             &[],
             pyre_object::PY_NULL,
@@ -3591,6 +3693,102 @@ mod tests {
         }
     }
 
+    fn leaked_arg_names(prefix: &str, n: usize) -> Vec<&'static str> {
+        (0..n)
+            .map(|i| Box::leak(format!("{prefix}{i}").into_boxed_str()) as &'static str)
+            .collect()
+    }
+
+    /// `_match_signature` collects every missing name in the look-inside
+    /// body (`ArgErrMissing.__init__(missing, positional)`); a slot past
+    /// index 64 is still in the list.
+    #[test]
+    fn match_signature_missing_positional_past_64_lists_both_names() {
+        crate::test_hooks::install_hash_hook();
+        let names = leaked_arg_names("a", 70);
+        let sig = crate::gateway::Signature::new(names.clone(), None, None, 0, 0);
+        let mut kw_names = Vec::new();
+        let mut kw_values = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if i == 0 || i == 68 {
+                continue;
+            }
+            kw_names.push(pyre_object::w_str_new(name));
+            kw_values.push(pyre_object::w_int_new(1));
+        }
+        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
+        match arguments.match_signature(
+            pyre_object::PY_NULL,
+            scope,
+            &sig,
+            &[],
+            pyre_object::PY_NULL,
+            0,
+        ) {
+            MatchOutcome::Shape(ArgErr::Missing {
+                missing,
+                positional,
+            }) => {
+                assert_eq!(missing, vec!["a0".to_string(), "a68".to_string()]);
+                assert!(positional);
+                assert_eq!(
+                    ArgErr::Missing {
+                        missing: missing.clone(),
+                        positional,
+                    }
+                    .getmsg(),
+                    "missing 2 required positional arguments: 'a0' and 'a68'",
+                );
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    /// Same collection for keyword-only names past index 64.
+    #[test]
+    fn match_signature_missing_kwonly_past_64_lists_both_names() {
+        crate::test_hooks::install_hash_hook();
+        let names = leaked_arg_names("k", 70);
+        let sig = crate::gateway::Signature::new(names.clone(), None, None, 70, 0);
+        let mut kw_names = Vec::new();
+        let mut kw_values = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            if i == 0 || i == 68 {
+                continue;
+            }
+            kw_names.push(pyre_object::w_str_new(name));
+            kw_values.push(pyre_object::w_int_new(1));
+        }
+        let arguments = Arguments::with_kw(&[], &kw_names, &kw_values).unwrap();
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
+        match arguments.match_signature(
+            pyre_object::PY_NULL,
+            scope,
+            &sig,
+            &[],
+            pyre_object::PY_NULL,
+            0,
+        ) {
+            MatchOutcome::Shape(ArgErr::Missing {
+                missing,
+                positional,
+            }) => {
+                assert_eq!(missing, vec!["k0".to_string(), "k68".to_string()]);
+                assert!(!positional);
+                assert_eq!(
+                    ArgErr::Missing {
+                        missing: missing.clone(),
+                        positional,
+                    }
+                    .getmsg(),
+                    "missing 2 required keyword-only arguments: 'k0' and 'k68'",
+                );
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
     /// pypy/interpreter/argument.py:223-234 `match_signature` collects
     /// extra positional args into the *vararg slot.
     #[test]
@@ -3602,11 +3800,11 @@ mod tests {
             pyre_object::w_int_new(3),
         ];
         let arguments = Arguments::positional_only(&args).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
             arguments.match_signature(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &sig,
                 &[],
                 pyre_object::PY_NULL,
@@ -3615,9 +3813,9 @@ mod tests {
             MatchOutcome::Ok
         ));
         unsafe {
-            assert_eq!(pyre_object::w_int_get_value(scope[0]), 1);
+            assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 0)), 1);
             // vararg lives at index 1 (after the named args).
-            assert_eq!(pyre_object::w_tuple_len(scope[1]), 2);
+            assert_eq!(pyre_object::w_tuple_len(scope_item(scope, 1)), 2);
         }
     }
 
@@ -3630,11 +3828,11 @@ mod tests {
         let names = [pyre_object::w_str_new("a")];
         let values = [pyre_object::w_int_new(1)];
         let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
             arguments.match_signature(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &sig,
                 &[],
                 pyre_object::PY_NULL,
@@ -3644,7 +3842,8 @@ mod tests {
         ));
         unsafe {
             assert_eq!(
-                pyre_object::dictmultiobject::w_dict_get_strategy(scope[0]).strategy_kind(),
+                pyre_object::dictmultiobject::w_dict_get_strategy(scope_item(scope, 0))
+                    .strategy_kind(),
                 pyre_object::dictmultiobject::StrategyKind::Kwargs
             );
         }
@@ -3667,11 +3866,11 @@ mod tests {
         let values = [pyre_object::w_int_new(1)];
         let names = [pyre_object::gc_roots::shadow_stack_get(subclass_slot)];
         let arguments = Arguments::with_kw(&[], &names, &values).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
             arguments.match_signature(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &sig,
                 &[],
                 pyre_object::PY_NULL,
@@ -3682,10 +3881,11 @@ mod tests {
         let subclass = pyre_object::gc_roots::shadow_stack_get(subclass_slot);
         unsafe {
             assert_eq!(
-                pyre_object::dictmultiobject::w_dict_get_strategy(scope[0]).strategy_kind(),
+                pyre_object::dictmultiobject::w_dict_get_strategy(scope_item(scope, 0))
+                    .strategy_kind(),
                 pyre_object::dictmultiobject::StrategyKind::Object
             );
-            let items = pyre_object::dictmultiobject::w_dict_items(scope[0]);
+            let items = pyre_object::dictmultiobject::w_dict_items(scope_item(scope, 0));
             assert_eq!(items.len(), 1);
             assert!(std::ptr::eq(items[0].0, subclass));
             assert_eq!(pyre_object::w_int_get_value(items[0].1), 1);
@@ -3847,11 +4047,11 @@ mod tests {
         )
         .expect("starstar expansion should succeed");
         let sig = crate::gateway::Signature::new(vec![], None, Some("kw"), 0, 0);
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         assert!(matches!(
             arguments.match_signature(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &sig,
                 &[],
                 pyre_object::PY_NULL,
@@ -3862,10 +4062,11 @@ mod tests {
         let subclass = pyre_object::gc_roots::shadow_stack_get(subclass_slot);
         unsafe {
             assert_eq!(
-                pyre_object::dictmultiobject::w_dict_get_strategy(scope[0]).strategy_kind(),
+                pyre_object::dictmultiobject::w_dict_get_strategy(scope_item(scope, 0))
+                    .strategy_kind(),
                 pyre_object::dictmultiobject::StrategyKind::Object
             );
-            let items = pyre_object::dictmultiobject::w_dict_items(scope[0]);
+            let items = pyre_object::dictmultiobject::w_dict_items(scope_item(scope, 0));
             assert_eq!(items.len(), 1);
             assert!(std::ptr::eq(items[0].0, subclass));
             assert_eq!(pyre_object::w_int_get_value(items[0].1), 1);
@@ -4072,11 +4273,11 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec!["a", "b"], None, None, 0, 0);
         let pos = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&pos).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         let scopelen = arguments
             .parse_into_scope(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 Wtf8::new("f"),
                 &sig,
                 &[],
@@ -4085,8 +4286,8 @@ mod tests {
             .expect("happy path should succeed");
         assert_eq!(scopelen, 2);
         unsafe {
-            assert_eq!(pyre_object::w_int_get_value(scope[0]), 1);
-            assert_eq!(pyre_object::w_int_get_value(scope[1]), 2);
+            assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 0)), 1);
+            assert_eq!(pyre_object::w_int_get_value(scope_item(scope, 1)), 2);
         }
     }
 
@@ -4097,11 +4298,11 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
         let pos = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&pos).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         let err = arguments
             .parse_into_scope(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 Wtf8::new("myfn"),
                 &sig,
                 &[],
@@ -4119,14 +4320,14 @@ mod tests {
         let sig = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
         let pos = [pyre_object::w_int_new(1), pyre_object::w_int_new(2)];
         let arguments = Arguments::positional_only(&pos).unwrap();
-        let mut scope: Vec<PyObjectRef> = vec![pyre_object::PY_NULL; sig.scope_length()];
+        let scope = alloc_scope_array(sig.scope_length()).expect("scope array");
         let mut fnname = Wtf8Buf::new();
         fnname.push_str("q");
         fnname.push(rustpython_wtf8::CodePoint::from_u32(0xDCFF).unwrap());
         let err = arguments
             .parse_into_scope(
                 pyre_object::PY_NULL,
-                &mut scope,
+                scope,
                 &fnname,
                 &sig,
                 &[],
