@@ -3101,6 +3101,7 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
             "extend_from_slice" => "rustvec_method_extend_from_slice",
             "extend" => "rustvec_method_extend",
             "insert" => "rustvec_method_insert",
+            "pop" => "rustvec_method_pop",
             _ => return None,
         },
         // rstring.py — the `UnicodeBuilder` surface the rtyper
@@ -3972,6 +3973,21 @@ pub(crate) fn call_builtin_method(
             };
             bind_builtin_method_args(args_s, kwds, &[], None, &method.analyser_name)?;
             return Ok(Some(SomeValue::Integer(SomeInteger::new(true, true))));
+        }
+        "rustvec_method_pop" => {
+            let SomeValue::RustVec(s_vec) = &*method.s_self else {
+                return Err(builtin_method_receiver_error(method));
+            };
+            bind_builtin_method_args(
+                args_s,
+                kwds,
+                &["s_index"],
+                Some(vec![s_none()]),
+                &method.analyser_name,
+            )?;
+            // unaryop.py method_pop: the item; the Rust item type fixes it, so there
+            // is no `listdef.resize`.
+            return Ok(Some((*s_vec.s_item).clone()));
         }
         "stringbuilder_method_append" => {
             let SomeValue::StringBuilder(s_self) = &*method.s_self else {
@@ -7600,6 +7616,7 @@ mod tests {
                     ("extend_from_slice", "rustvec_method_extend_from_slice"),
                     ("extend", "rustvec_method_extend"),
                     ("insert", "rustvec_method_insert"),
+                    ("pop", "rustvec_method_pop"),
                 ] {
                     let SomeValue::BuiltinMethod(bound) = s_self.find_method(name).unwrap() else {
                         panic!("Vec.{name} must be recognized");

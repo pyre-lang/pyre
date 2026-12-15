@@ -246,6 +246,8 @@ fn vec_op_name(op: VecOp) -> &'static str {
         VecOp::Prepend => "prepend",
         VecOp::InsertNonneg => "insert",
         VecOp::NewFixed => "newlist",
+        VecOp::PopZero => "pop_zero",
+        VecOp::PopNonneg => "pop_nonneg",
     }
 }
 
@@ -678,9 +680,56 @@ impl Repr for RustVecRepr {
                     LowLevelType::Void,
                 )
             }
+            // `rlist.py AbstractBaseListRepr.rtype_method_pop`.
             "pop" => {
                 self.require_kind("pop")?;
-                Err(self.missing_rtype_operation("method_pop"))
+                let spec_checkidx = hop.has_implicit_exception("IndexError");
+                let (op, args_v, arg_lltypes) = if hop.nb_args() == 2 {
+                    let v = hop.inputargs(vec![
+                        ConvertedTo::Repr(self),
+                        ConvertedTo::LowLevelType(&LowLevelType::Signed),
+                    ])?;
+                    let arg1 = hop.args_s.borrow().get(1).cloned().ok_or_else(|| {
+                        TyperError::message("RustVecRepr.rtype_method_pop: args_s[1] missing")
+                    })?;
+                    if arg1.is_constant()
+                        && matches!(
+                            arg1.const_(),
+                            Some(ConstValue::Int(0) | ConstValue::UInt(0))
+                        )
+                    {
+                        (
+                            VecOp::PopZero,
+                            vec![v[0].clone()],
+                            vec![self.lltype.clone()],
+                        )
+                    } else if matches!(&arg1, SomeValue::Integer(i) if i.nonneg) {
+                        let index_lltype = match &v[1] {
+                            Hlvalue::Variable(var) => {
+                                var.concretetype().unwrap_or(LowLevelType::Signed)
+                            }
+                            Hlvalue::Constant(c) => {
+                                c.concretetype.clone().unwrap_or(LowLevelType::Signed)
+                            }
+                        };
+                        (VecOp::PopNonneg, v, vec![self.lltype.clone(), index_lltype])
+                    } else {
+                        // `ll_pop` wraps a negative index (`index += length`); a Rust
+                        // `usize` index that lost `nonneg` has no such meaning.
+                        return Err(self.missing_rtype_operation("method_pop"));
+                    }
+                } else {
+                    // `ll_pop_default`: no Rust producer reaches it (`Vec::pop` returns `Option`).
+                    return Err(self.missing_rtype_operation("method_pop"));
+                };
+                if spec_checkidx {
+                    // `dum_checkidx` raises IndexError from the helper; the `ll_vec_pop_*`
+                    // helpers are the `dum_nocheck` variant (Rust `remove` panics, it has
+                    // no handler).
+                    return Err(self.missing_rtype_operation("method_pop"));
+                }
+                hop.exception_is_here()?;
+                self.call_helper(hop, op, args_v, arg_lltypes, self.item_lltype().clone())
             }
             _ => Err(self.missing_rtype_operation(&format!("method_{method_name}"))),
         }
@@ -2410,6 +2459,71 @@ mod tests {
             .extend(extra_reprs.iter().cloned().map(Some));
         *hop.r_result.borrow_mut() = Some(r.clone() as Arc<dyn Repr>);
         (hop, llops, r)
+    }
+
+    /// `rlist.py rtype_method_pop`: constant-0 is `ll_vec_pop_zero_*`, a
+    /// nonneg index is `ll_vec_pop_nonneg_*`.
+    #[test]
+    fn rtype_method_pop_zero_and_pop_nonneg_calls_the_helpers() {
+        use crate::annotator::model::{SomeInteger, SomeRustVec, SomeValue};
+        use crate::flowspace::model::{Constant, SpaceOperation, Variable};
+        use crate::translator::rtyper::rint::signed_repr;
+
+        let (_ann, rtyper) = setup_rtyper();
+        let s_item = *SomeRustVec::for_kind(VecItemKind::Ref).s_item;
+        let r = Arc::new(
+            RustVecRepr::new(rtyper.getrepr(&s_item).expect("item repr")).expect("RustVecRepr"),
+        );
+        let r_int: Arc<dyn Repr> = signed_repr();
+        let r_item = r.item_repr().clone();
+
+        let hop_pop = |index_s: SomeValue| {
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let v_vec = Variable::new();
+            v_vec.set_concretetype(Some(r.lowleveltype().clone()));
+            let v_idx = Variable::new();
+            v_idx.set_concretetype(Some(LowLevelType::Signed));
+            let v_result = Variable::new();
+            v_result.set_concretetype(Some(r_item.lowleveltype().clone()));
+            let hop = HighLevelOp::new(
+                rtyper.clone(),
+                SpaceOperation::new(
+                    "simple_call".to_string(),
+                    vec![Hlvalue::Variable(v_vec.clone()), Hlvalue::Variable(v_idx)],
+                    Hlvalue::Variable(v_result),
+                ),
+                Vec::new(),
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Ref)),
+                index_s,
+            ]);
+            hop.args_r
+                .borrow_mut()
+                .extend([Some(r.clone() as Arc<dyn Repr>), Some(r_int.clone())]);
+            *hop.r_result.borrow_mut() = Some(r_item.clone());
+            *hop.s_result.borrow_mut() = Some(s_item.clone());
+            (hop, llops)
+        };
+
+        let mut s_zero = SomeInteger::new(true, false);
+        s_zero.base.const_box = Some(Constant::new(ConstValue::Int(0)));
+        let (hop, llops) = hop_pop(SomeValue::Integer(s_zero));
+        r.rtype_method("pop", &hop)
+            .expect("pop(0) rtypes")
+            .expect("pop(0) returns the item");
+        assert_only_direct_call_to(&llops, vec_helper_path(VecOp::PopZero, VecItemKind::Ref));
+
+        let (hop, llops) = hop_pop(SomeValue::Integer(SomeInteger::new(true, false)));
+        r.rtype_method("pop", &hop)
+            .expect("pop(i) rtypes")
+            .expect("pop(i) returns the item");
+        assert_only_direct_call_to(&llops, vec_helper_path(VecOp::PopNonneg, VecItemKind::Ref));
     }
 
     /// Stride-dependent ops on a Char Vec raise at the op. `len` rtypes.

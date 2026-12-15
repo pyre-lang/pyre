@@ -1908,7 +1908,10 @@ pub(in crate::front::mir) fn navigate_single_arg_fmt_chain(
 /// Whether `var` can be rendered by the rstr `str` / `ll_int2dec` helpers
 /// the format collapse emits. A rust-heap `String` is `Ref("String")` or
 /// `Ref("string::String")`; collapse still emits `str(value)` (`ll_str`)
-/// so the interpolant is rstr `STR` before `ll_strconcat`. An untyped
+/// so the interpolant is rstr `STR` before `ll_strconcat`. A `Ref("str")`
+/// producer (a `&str` cast) is the rstr `STR` whose `ll_str` is the
+/// identity. Wtf8 spellings are not admitted: their `Display` replaces
+/// lone surrogates while `ll_str` copies the bytes. An untyped
 /// producer (synthetic tests, a phi with no defining op) keeps the
 /// historical collapse.
 pub(in crate::front::mir) fn fmt_value_renders_via_rstr(
@@ -1942,7 +1945,7 @@ pub(in crate::front::mir) fn fmt_value_renders_via_rstr(
             | ValueType::Bool
             | ValueType::Int128
             | ValueType::UInt128
-    ) || matches!(ty, ValueType::Ref(Some(root)) if is_rust_heap_string_root(root))
+    ) || matches!(ty, ValueType::Ref(Some(root)) if is_rust_heap_string_root(root) || root == "str")
 }
 
 /// `{name:?}` of a string-family value is Display plus quotes

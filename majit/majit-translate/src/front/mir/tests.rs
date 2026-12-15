@@ -20960,6 +20960,79 @@ fn one_word_item_vec_std_calls_retarget_to_the_vec_helpers() {
 }
 
 #[test]
+fn vec_remove_lowers_as_pop_nonneg() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let obj_adt = serde_json::json!({"Adt": {"id": 1, "generics": generics(vec![])}});
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let named = |path: &[&str], def_id: u64| {
+        let name: Vec<serde_json::Value> = path
+            .iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": name,
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 1}
+                }},
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": false
+            },
+            "kind": {"Struct": []}
+        })
+    };
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_remove",
+        &["alloc", "vec", "<Impl>", "remove"],
+        &[vec_ty, usize_ty],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["Object"], 1)],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "vec_remove").expect("lower Vec::remove");
+    let expected: Vec<String> = vec_helper_path(VecOp::PopNonneg, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if *segments == expected
+        ) && op.result.is_some()),
+        "Vec::remove must call {expected:?} and bind the dest; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("remove")
+        )),
+        "Vec::remove must not remain as a residual; ops={ops:?}"
+    );
+}
+
+#[test]
 fn one_word_item_vec_set_len_writes_the_len_word() {
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -32023,6 +32096,327 @@ fn option_map_fn_item_lowers_to_discriminant_and_direct_call() {
         .count();
     assert_eq!(some_ctors, 1, "Some arm rebuilds Some(f(x)); ops={ops:?}");
     let (_, called) = some_ctor_ops(&caller);
+    assert_eq!(called, 0, "Some is not a residual constructor call");
+}
+
+/// `opt.map(str::to_string)`: the Some arm names
+/// `FunctionDesc.cachedgraph` of the blanket ToString instantiation
+/// (`description.py` `specialize` / `getuniquegraph`), not the
+/// unregistered generic template `to_string`.
+fn option_map_to_string_fn_item_llbc() -> Llbc {
+    let str_ty = builtin_str_ty();
+    let str_ref = serde_json::json!({"Ref": ["Erased", str_ty.clone(), "Shared"]});
+    let string_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = option_adt_node(0, str_ref);
+    let dest_opt_ty = option_adt_node(0, string_ty.clone());
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let fn_def_generics = serde_json::json!({
+        "regions": [],
+        "types": [str_ty],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 2},
+            "generics": fn_def_generics.clone()
+        }
+    });
+    let to_string = serde_json::json!({
+        "def_id": 2,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["to_string", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [{"Ref": ["Erased", type_var.clone(), "Shared"]}],
+            "output": string_ty
+        },
+        "generics": {
+            "types": [{"index": 0}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "body": "Opaque"
+    });
+    let string_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["String", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "kind": {"Struct": []}
+    });
+    let trait_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["ToString", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "methods": [{"skip_binder": {"name": "to_string"}}]
+    });
+    let trait_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "types": [type_var]
+            }
+        },
+        "methods": []
+    });
+    let map_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "option", "<Impl>", "map"], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [opt_ty.clone(), fn_ty.clone()],
+            "output": dest_opt_ty.clone()
+        },
+        "body": "Missing"
+    });
+    let caller = interior_caller(
+        "map_fn_item",
+        1,
+        vec![opt_ty.clone()],
+        dest_opt_ty.clone(),
+        vec![
+            interior_local(0, None, &dest_opt_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &opt_ty)),
+                        serde_json::json!({"Const": [{
+                            "FnDef": {
+                                "kind": {"Fun": 2},
+                                "generics": fn_def_generics
+                            }
+                        }, fn_ty]}),
+                    ],
+                    interior_place(0, &dest_opt_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), string_decl],
+        vec![caller, map_decl, to_string],
+        vec![trait_decl],
+        vec![trait_impl],
+    )
+}
+
+#[test]
+fn option_map_generic_fn_item_calls_the_specialized_graph() {
+    let llbc = option_map_to_string_fn_item_llbc();
+    let to_string = llbc.fn_by_id(2).expect("ToString::to_string FunDecl");
+    let fn_def_generics = serde_json::json!({
+        "regions": [],
+        "types": [builtin_str_ty()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    assert!(
+        super::fun_decl_is_to_string(&llbc, to_string),
+        "impl_trait selects alloc::string::ToString"
+    );
+    assert!(
+        super::fun_decl_to_string_is_string_str(&llbc, to_string, &fn_def_generics),
+        "T = str is string-family; spec computes str(arg0)"
+    );
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for Option::map of string-family ToString");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let spec = program
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("to_string__spec_"))
+        .unwrap_or_else(|| panic!("expected to_string__spec_ graph, functions={names:?}"));
+    let caller = program
+        .functions
+        .iter()
+        .find(|f| f.name == "map_fn_item")
+        .unwrap_or_else(|| panic!("expected map_fn_item, functions={names:?}"));
+    let ops = graph_ops(caller.graph());
+    let residual_template = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.iter().any(|s| s.contains("<impl alloc::string::ToString"))
+                && segments.last().map(String::as_str) == Some("to_string")
+        )
+    });
+    assert!(
+        !residual_template,
+        "Some arm must not call the unspecialized to_string template; ops={ops:?}"
+    );
+    let spec_calls: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments
+                    .last()
+                    .is_some_and(|leaf| leaf.starts_with("to_string__spec_"))
+            )
+        })
+        .collect();
+    assert_eq!(
+        spec_calls.len(),
+        1,
+        "the Some arm calls to_string__spec_; ops={ops:?}"
+    );
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = &spec_calls[0].kind
+    else {
+        panic!("to_string__spec_ call");
+    };
+    assert_eq!(
+        segments.last().map(String::as_str),
+        Some(spec.name.as_str()),
+        "Some arm leaf is the registered spec function; segs={segments:?}"
+    );
+    assert_eq!(args.len(), 1, "the Some arm calls f(payload)");
+}
+
+/// `opt.map(Some)`: the function item is an ADT constructor
+/// (`src: "AdtConstructor"` → `constructor_fn_item_shape` →
+/// `emit_aggregate_value`). Combinator rewrite builds the variant;
+/// no residual `map` and no FunctionPath / fn-const names `Option::Some`.
+#[test]
+fn option_map_constructor_fn_item_builds_the_variant() {
+    let opt_ty = option_i64_ty();
+    let dest_opt_ty = option_adt_node(0, opt_ty.clone());
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let some_ctor = serde_json::json!({
+        "def_id": 2,
+        "item_meta": interior_meta(&["core", "option", "Option", "Some"], false),
+        "src": "AdtConstructor",
+        "generics": {
+            "types": [{"index": 0, "name": "T"}],
+            "trait_clauses": [],
+            "const_generics": []
+        },
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [type_var.clone()],
+            "output": option_adt_node(0, type_var)
+        },
+        "body": "Opaque"
+    });
+    let llbc = option_map_typed_fn_item_llbc(opt_ty, dest_opt_ty, vec![option_enum(0)], some_ctor);
+    assert!(
+        llbc.fn_by_id(2).expect("Some FunDecl").is_adt_constructor(),
+        "Some is the ADT constructor function item"
+    );
+    let caller = lower_interior(&llbc, "map_fn_item");
+    let ops = graph_ops(&caller);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "map"
+        ) || matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("map")
+        )),
+        "caller must not keep a residual map call; ops={ops:?}"
+    );
+    let leftover_some = ops.iter().any(|op| match &op.kind {
+        OpKind::Call { target, .. } => {
+            let segs = crate::model::fn_const_segments(target).or(match target {
+                CallTarget::FunctionPath { segments, .. } => Some(segments.as_slice()),
+                _ => None,
+            });
+            segs.is_some_and(|segs| {
+                segs.last().map(String::as_str) == Some("Some")
+                    && segs.iter().any(|s| s == "Option")
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        !leftover_some,
+        "Some arm must not name Option::Some as a FunctionPath or fn-const; ops={ops:?}"
+    );
+    let (built, called) = some_ctor_ops(&caller);
+    assert!(
+        built >= 1,
+        "Some arm builds the variant; built={built} dump={}",
+        caller.dump()
+    );
     assert_eq!(called, 0, "Some is not a residual constructor call");
 }
 
@@ -55007,6 +55401,120 @@ fn str_strip_prefix_lowers_to_startswith_and_getslice() {
             "char needle must become unichr_as_utf8; &str must not: {paths:#?}"
         );
     }
+}
+
+/// `core::str::<Impl>::rsplit_once` with a returned dest, so the
+/// rfind / getslice diamond survives `prune_dead_phis`. A `char`
+/// Pattern is `unichr_as_utf8` then `rfind` + slices (`rstr.py`
+/// `rtype_method_find` / `ll_rfind_char` / `ll_stringslice_startstop` /
+/// `ll_stringslice_startonly`; `rutf8.py unichr_as_utf8`).
+#[test]
+fn str_rsplit_once_char_lowers_to_rfind_and_slices() {
+    let str_ty = str_ref_ty();
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_rsplit_once_char",
+            &["core", "str", "<Impl>", "rsplit_once"],
+            &[str_ty, char_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_rsplit_once_char",
+    )
+    .expect("lower str::rsplit_once(char)");
+    assert_split_once_diamond(&graph, "rsplit_once", "rfind");
+}
+
+/// `core::str::<Impl>::split_once` with a returned dest. An `&str`
+/// Pattern stays a string needle (`rstr.py` `rtype_method_find` /
+/// `ll_find` / `ll_stringslice_startstop` / `ll_stringslice_startonly`).
+#[test]
+fn str_split_once_str_lowers_to_find_and_slices() {
+    let str_ty = str_ref_ty();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_split_once_str",
+            &["core", "str", "<Impl>", "split_once"],
+            &[str_ty.clone(), str_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_split_once_str",
+    )
+    .expect("lower str::split_once(&str)");
+    assert_split_once_diamond(&graph, "split_once", "find");
+}
+
+fn assert_split_once_diamond(graph: &crate::model::FunctionGraph, residual: &str, method: &str) {
+    let paths = oefmt_call_paths(graph);
+    assert!(
+        !paths
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some(residual)),
+        "str::{residual} must not remain residual: {paths:#?}"
+    );
+    let has_method = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == method
+        )
+    });
+    assert!(
+        has_method,
+        "str::{residual} must become Method {method}; paths={paths:#?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &["__getslice_rangeto".to_string()]),
+        "matched arm must slice head via __getslice_rangeto: {paths:#?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &["__getslice_rangefrom".to_string()]),
+        "matched arm must slice tail via __getslice_rangefrom: {paths:#?}"
+    );
+    let has_ge = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::BinOp { op, .. } if op == "ge"
+        )
+    });
+    assert!(
+        has_ge,
+        "found test must be ge(idx, 0); graph={}",
+        graph.dump()
+    );
 }
 
 /// Lowered `str::strip_prefix` annotates and rtypes: `startswith` →
@@ -92799,4 +93307,268 @@ fn opaque_import_with_a_loaded_graph_is_not_residual() {
             None,
         ));
     });
+}
+
+/// A `format!("a{}b{}c", x, y)` chain whose first interpolant is a
+/// `Call` typed `Ref("str")` (a `&str` cast) collapses; a `Ref("Wtf8Buf")`
+/// producer is not admitted.
+#[test]
+fn fmt_collapse_admits_a_str_ref_interpolant() {
+    use super::{collapse_fmt_chains_multi, fmt_path_ends_with, fmt_value_renders_via_rstr};
+    use crate::flowspace::model::Variable;
+    use crate::model::{
+        CallTarget, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
+        ValueType,
+    };
+
+    let mut graph = FunctionGraph::new("fmt_collapse_str_ref");
+    let b0 = graph.create_block();
+    let b1 = graph.create_block();
+    let bp = graph.create_block();
+    let bf = graph.create_block();
+    let bret = graph.create_block();
+
+    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
+        segments: segs.iter().map(|s| s.to_string()).collect(),
+        resolved_path: None,
+        fun_decl_id: None,
+        specialization: crate::parse::GraphSpecialization::Regular,
+    };
+
+    let x = Variable::new();
+    let y = Variable::new();
+    graph.block_mut(b0).inputargs = vec![x.clone(), y.clone()];
+    let fname = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(fname.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["__cast_instance_intrinsic"]),
+            args: crate::model::call_args(vec![x.clone()]),
+            result_ty: ValueType::Ref(Some("str".into())),
+        },
+    });
+    let wtf8 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(wtf8.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["Wtf8Buf", "new"]),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Wtf8Buf".into())),
+        },
+    });
+    assert!(
+        fmt_value_renders_via_rstr(&graph, &fname),
+        "Ref(\"str\") interpolant must render via rstr"
+    );
+    assert!(
+        !fmt_value_renders_via_rstr(&graph, &wtf8),
+        "Ref(\"Wtf8Buf\") must not render via rstr"
+    );
+
+    let tuple = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(tuple.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Tuple"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Tuple".to_string())),
+        },
+    });
+    for (i, v) in [&fname, &y].iter().enumerate() {
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: tuple.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Tuple".to_string())),
+                value: LinkArg::Value((*v).clone()),
+                ty: ValueType::Ref(None),
+            },
+        });
+    }
+    let ar0 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(ar0.clone()),
+        kind: OpKind::FieldRead {
+            base: tuple.clone(),
+            field: FieldDescriptor::new("__pos_0", Some("Tuple".to_string())),
+            ty: ValueType::Ref(None),
+            pure: false,
+        },
+    });
+    let nd0 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(nd0.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "rt", "Argument", "new_display"]),
+            args: crate::model::call_args(vec![ar0.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let tuple_in = Variable::new();
+    let nd0_in = Variable::new();
+    graph.block_mut(b1).inputargs = vec![tuple_in.clone(), nd0_in.clone()];
+    graph.block_mut(b0).exits =
+        vec![Link::from_variables(&graph, vec![tuple.clone(), nd0], b1, None).with_prevblock(b0)];
+
+    let ar1 = Variable::new();
+    graph.block_mut(b1).operations.push(SpaceOperation {
+        result: Some(ar1.clone()),
+        kind: OpKind::FieldRead {
+            base: tuple_in.clone(),
+            field: FieldDescriptor::new("__pos_1", Some("Tuple".to_string())),
+            ty: ValueType::Ref(None),
+            pure: false,
+        },
+    });
+    let nd1 = Variable::new();
+    graph.block_mut(b1).operations.push(SpaceOperation {
+        result: Some(nd1.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "rt", "Argument", "new_display"]),
+            args: crate::model::call_args(vec![ar1.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let nd0_p = Variable::new();
+    let nd1_p = Variable::new();
+    graph.block_mut(bp).inputargs = vec![nd0_p.clone(), nd1_p.clone()];
+    graph.block_mut(b1).exits =
+        vec![Link::from_variables(&graph, vec![nd0_in, nd1], bp, None).with_prevblock(b1)];
+
+    let args_arr = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(args_arr.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Array"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Array".to_string())),
+        },
+    });
+    for (i, v) in [&nd0_p, &nd1_p].iter().enumerate() {
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: args_arr.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
+                value: LinkArg::Value((*v).clone()),
+                ty: ValueType::Ref(None),
+            },
+        });
+    }
+    let pieces_arr = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(pieces_arr.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Array"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Array".to_string())),
+        },
+    });
+    for (i, byte) in [1i64, 97, 0xC0, 1, 98, 0xC0, 1, 99, 0].iter().enumerate() {
+        let v = Variable::new();
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: Some(v.clone()),
+            kind: OpKind::ConstInt(*byte),
+        });
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: pieces_arr.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+        });
+    }
+    let fmt_args = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(fmt_args.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "Arguments", "new"]),
+            args: crate::model::call_args(vec![pieces_arr, args_arr]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let fmt_args_in = Variable::new();
+    graph.block_mut(bf).inputargs = vec![fmt_args_in.clone()];
+    graph.block_mut(bp).exits =
+        vec![Link::from_variables(&graph, vec![fmt_args.clone()], bf, None).with_prevblock(bp)];
+
+    let formatted = Variable::new();
+    graph.block_mut(bf).operations.push(SpaceOperation {
+        result: Some(formatted.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["alloc", "fmt", "format"]),
+            args: crate::model::call_args(vec![fmt_args_in.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let ret = Variable::new();
+    graph.block_mut(bret).inputargs = vec![ret];
+    graph.block_mut(bf).exits =
+        vec![Link::from_variables(&graph, vec![formatted.clone()], bret, None).with_prevblock(bf)];
+
+    collapse_fmt_chains_multi(&mut graph);
+
+    for b in &graph.blocks {
+        for op in &b.operations {
+            if let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            {
+                assert!(
+                    !fmt_path_ends_with(segments, &["fmt", "format"]),
+                    "residual alloc::fmt::format survived: {segments:?}"
+                );
+            }
+        }
+    }
+}
+
+fn result_unwrap_or_call_kind(target: CallTarget, n_args: usize) -> OpKind {
+    let args: Vec<Variable> = (0..n_args).map(|_| Variable::new()).collect();
+    OpKind::Call {
+        target,
+        args: crate::model::call_args(args),
+        result_ty: ValueType::Int,
+    }
+}
+
+#[test]
+fn result_unwrap_or_predicate_accepts_the_specialized_function_path() {
+    use super::desugar::call::is_result_unwrap_or_call;
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path([
+            "result",
+            "Result",
+            "unwrap_or__spec_i64_RBigIntError_288b4e3a3c93b06c",
+        ]),
+        2,
+    )));
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["core", "result", "Result", "unwrap_or"]),
+        2,
+    )));
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::method("unwrap_or", Some("core::result::Result".into())),
+        2,
+    )));
+}
+
+#[test]
+fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
+    use super::desugar::call::is_result_unwrap_or_call;
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["option", "Option", "unwrap_or__spec_x"]),
+        2,
+    )));
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["result", "Result", "unwrap_or_else__spec_x"]),
+        2,
+    )));
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["result", "Result", "unwrap_or"]),
+        1,
+    )));
 }

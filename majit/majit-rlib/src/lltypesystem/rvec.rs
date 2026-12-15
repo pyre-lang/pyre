@@ -582,6 +582,49 @@ pub fn ll_vec_insert_nonneg_i(l: &mut Vec<usize>, index: usize, newitem: usize) 
     ll_vec_setitem_fast_i(l, index, newitem);
 }
 
+/// `_ll_list_resize_le`.
+pub fn ll_vec_resize_le_i(l: &mut Vec<usize>, newsize: usize) {
+    let allocated = vec_header_word(vec_header_i(l), VEC_CAP_WORD);
+    let cond = (newsize as isize) < ((allocated >> 1) as isize) - 5;
+    if crate::jit::isconstant(&allocated) && crate::jit::isconstant(&newsize) {
+        if cond {
+            ll_vec_resize_hint_really_i(l, newsize, false);
+        }
+    } else {
+        crate::jit::conditional_call3(cond, ll_vec_resize_hint_really_i, &mut *l, newsize, false);
+    }
+    vec_set_header_word(vec_header_i(l), VEC_LEN_WORD, newsize);
+}
+
+/// `rlist.py ll_delitem_nonneg` (`dum_nocheck`).
+pub fn ll_vec_delitem_nonneg_i(l: &mut Vec<usize>, index: usize) {
+    let length = ll_vec_length_i(l);
+    assert!(index < length, "list delitem index out of bound");
+    let newlength = length - 1;
+    ll_vec_arraymove_i(ll_vec_items_i(l), index + 1, index, newlength - index);
+    ll_vec_resize_le_i(l, newlength);
+}
+
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+pub fn ll_vec_pop_nonneg_i(l: &mut Vec<usize>, index: usize) -> usize {
+    let length = ll_vec_length_i(l);
+    assert!(index < length, "list pop index out of bound");
+    let res = ll_vec_getitem_fast_i(l, index);
+    ll_vec_delitem_nonneg_i(l, index);
+    res
+}
+
+/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+pub fn ll_vec_pop_zero_i(l: &mut Vec<usize>) -> usize {
+    let length = ll_vec_length_i(l);
+    assert!(length > 0, "pop(0) from empty list");
+    let res = ll_vec_getitem_fast_i(l, 0);
+    let newlength = length - 1;
+    ll_vec_arraymove_i(ll_vec_items_i(l), 1, 0, newlength);
+    ll_vec_resize_le_i(l, newlength);
+    res
+}
+
 /// `_ll_list_resize_ge`.
 pub fn ll_vec_resize_ge_i(l: &mut Vec<usize>, newsize: usize) {
     let allocated = vec_header_word(vec_header_i(l), VEC_CAP_WORD);
@@ -1016,6 +1059,51 @@ pub fn ll_vec_insert_nonneg_r(l: &mut Vec<GCREF>, index: usize, newitem: GCREF) 
     ll_vec_resize_ge_r(l, length + 1);
     ll_vec_arraymove_r(ll_vec_items_r(l), index, index + 1, length - index);
     ll_vec_setitem_fast_r(l, index, newitem);
+}
+
+/// `_ll_list_resize_le`.
+pub fn ll_vec_resize_le_r(l: &mut Vec<GCREF>, newsize: usize) {
+    let allocated = vec_header_word(vec_header_r(l), VEC_CAP_WORD);
+    let cond = (newsize as isize) < ((allocated >> 1) as isize) - 5;
+    if crate::jit::isconstant(&allocated) && crate::jit::isconstant(&newsize) {
+        if cond {
+            ll_vec_resize_hint_really_r(l, newsize, false);
+        }
+    } else {
+        crate::jit::conditional_call3(cond, ll_vec_resize_hint_really_r, &mut *l, newsize, false);
+    }
+    vec_set_header_word(vec_header_r(l), VEC_LEN_WORD, newsize);
+}
+
+/// `rlist.py ll_delitem_nonneg` (`dum_nocheck`).
+pub fn ll_vec_delitem_nonneg_r(l: &mut Vec<GCREF>, index: usize) {
+    let length = ll_vec_length_r(l);
+    assert!(index < length, "list delitem index out of bound");
+    let newlength = length - 1;
+    ll_vec_arraymove_r(ll_vec_items_r(l), index + 1, index, newlength - index);
+    ll_vec_setitem_fast_r(l, newlength, std::ptr::null_mut());
+    ll_vec_resize_le_r(l, newlength);
+}
+
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+pub fn ll_vec_pop_nonneg_r(l: &mut Vec<GCREF>, index: usize) -> GCREF {
+    let length = ll_vec_length_r(l);
+    assert!(index < length, "list pop index out of bound");
+    let res = ll_vec_getitem_fast_r(l, index);
+    ll_vec_delitem_nonneg_r(l, index);
+    res
+}
+
+/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+pub fn ll_vec_pop_zero_r(l: &mut Vec<GCREF>) -> GCREF {
+    let length = ll_vec_length_r(l);
+    assert!(length > 0, "pop(0) from empty list");
+    let res = ll_vec_getitem_fast_r(l, 0);
+    let newlength = length - 1;
+    ll_vec_arraymove_r(ll_vec_items_r(l), 1, 0, newlength);
+    ll_vec_setitem_fast_r(l, newlength, std::ptr::null_mut());
+    ll_vec_resize_le_r(l, newlength);
+    res
 }
 
 /// `_ll_list_resize_ge`. See [`ll_vec_resize_ge_i`].
@@ -1541,6 +1629,49 @@ pub fn ll_vec_insert_nonneg_f(l: &mut Vec<f64>, index: usize, newitem: f64) {
     ll_vec_setitem_fast_f(l, index, newitem);
 }
 
+/// `_ll_list_resize_le`.
+pub fn ll_vec_resize_le_f(l: &mut Vec<f64>, newsize: usize) {
+    let allocated = vec_header_word(vec_header_f(l), VEC_CAP_WORD);
+    let cond = (newsize as isize) < ((allocated >> 1) as isize) - 5;
+    if crate::jit::isconstant(&allocated) && crate::jit::isconstant(&newsize) {
+        if cond {
+            ll_vec_resize_hint_really_f(l, newsize, false);
+        }
+    } else {
+        crate::jit::conditional_call3(cond, ll_vec_resize_hint_really_f, &mut *l, newsize, false);
+    }
+    vec_set_header_word(vec_header_f(l), VEC_LEN_WORD, newsize);
+}
+
+/// `rlist.py ll_delitem_nonneg` (`dum_nocheck`).
+pub fn ll_vec_delitem_nonneg_f(l: &mut Vec<f64>, index: usize) {
+    let length = ll_vec_length_f(l);
+    assert!(index < length, "list delitem index out of bound");
+    let newlength = length - 1;
+    ll_vec_arraymove_f(ll_vec_items_f(l), index + 1, index, newlength - index);
+    ll_vec_resize_le_f(l, newlength);
+}
+
+/// `rlist.py ll_pop_nonneg` (`dum_nocheck`).
+pub fn ll_vec_pop_nonneg_f(l: &mut Vec<f64>, index: usize) -> f64 {
+    let length = ll_vec_length_f(l);
+    assert!(index < length, "list pop index out of bound");
+    let res = ll_vec_getitem_fast_f(l, index);
+    ll_vec_delitem_nonneg_f(l, index);
+    res
+}
+
+/// `rlist.py ll_pop_zero` (`dum_nocheck`).
+pub fn ll_vec_pop_zero_f(l: &mut Vec<f64>) -> f64 {
+    let length = ll_vec_length_f(l);
+    assert!(length > 0, "pop(0) from empty list");
+    let res = ll_vec_getitem_fast_f(l, 0);
+    let newlength = length - 1;
+    ll_vec_arraymove_f(ll_vec_items_f(l), 1, 0, newlength);
+    ll_vec_resize_le_f(l, newlength);
+    res
+}
+
 /// `_ll_list_resize_ge`. See [`ll_vec_resize_ge_i`].
 pub fn ll_vec_resize_ge_f(l: &mut Vec<f64>, newsize: usize) {
     let allocated = vec_header_word(vec_header_f(l), VEC_CAP_WORD);
@@ -1935,6 +2066,53 @@ mod tests {
         ll_vec_prepend_r(&mut r, a);
         ll_vec_insert_nonneg_r(&mut r, 2, c);
         assert_eq!(r, vec![a, b, c]);
+    }
+
+    #[test]
+    fn helpers_pop_zero_and_pop_nonneg() {
+        let mut v = ll_vec_newemptylist_i();
+        for item in 0..4 {
+            ll_vec_append_i(&mut v, item);
+        }
+        assert_eq!(ll_vec_pop_zero_i(&mut v), 0);
+        assert_eq!(v, vec![1, 2, 3]);
+        assert_eq!(ll_vec_length_i(&mut v), 3);
+        assert_eq!(ll_vec_pop_nonneg_i(&mut v, 1), 2);
+        assert_eq!(v, vec![1, 3]);
+        assert_eq!(ll_vec_pop_nonneg_i(&mut v, 1), 3);
+        assert_eq!(v, vec![1]);
+        assert_eq!(ll_vec_length_i(&mut v), 1);
+
+        let mut f = ll_vec_newemptylist_f();
+        ll_vec_append_f(&mut f, 0.5);
+        ll_vec_append_f(&mut f, 1.5);
+        ll_vec_append_f(&mut f, 2.5);
+        ll_vec_append_f(&mut f, 3.5);
+        assert_eq!(ll_vec_pop_zero_f(&mut f), 0.5);
+        assert_eq!(f, vec![1.5, 2.5, 3.5]);
+        assert_eq!(ll_vec_pop_nonneg_f(&mut f, 1), 2.5);
+        assert_eq!(f, vec![1.5, 3.5]);
+        assert_eq!(ll_vec_pop_nonneg_f(&mut f, 1), 3.5);
+        assert_eq!(f, vec![1.5]);
+        assert_eq!(ll_vec_length_f(&mut f), 1);
+
+        let a = 0x10 as GCREF;
+        let b = 0x20 as GCREF;
+        let c = 0x30 as GCREF;
+        let d = 0x40 as GCREF;
+        let mut r = ll_vec_newemptylist_r();
+        ll_vec_append_r(&mut r, a);
+        ll_vec_append_r(&mut r, b);
+        ll_vec_append_r(&mut r, c);
+        ll_vec_append_r(&mut r, d);
+        assert_eq!(ll_vec_pop_zero_r(&mut r), a);
+        assert_eq!(r, vec![b, c, d]);
+        assert_eq!(ll_vec_length_r(&mut r), 3);
+        assert_eq!(ll_vec_pop_nonneg_r(&mut r, 1), c);
+        assert_eq!(r, vec![b, d]);
+        assert_eq!(ll_vec_pop_nonneg_r(&mut r, 1), d);
+        assert_eq!(r, vec![b]);
+        assert_eq!(ll_vec_length_r(&mut r), 1);
     }
 
     #[test]

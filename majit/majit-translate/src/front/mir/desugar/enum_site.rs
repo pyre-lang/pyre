@@ -322,6 +322,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// The `Option`'s payload type `T` (its first `generics.types` entry).
+    /// `None` when the type is not an ADT head carrying a first type argument.
+    pub(in crate::front::mir) fn tyref_option_payload_tyref(&self, ty: &TyRef) -> Option<TyRef> {
+        let body = match ty {
+            TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
+            TyRef::Dedup { id } => self.llbc.dedup_body(*id)?,
+        };
+        let inner = type_decl_ref_generics(body.get("Adt")?.as_object()?, self.llbc)?
+            .get("types")?
+            .get(0)?;
+        Some(TyRef::Other(inner.clone().into()))
+    }
+
     /// The `Option`'s payload type `T` (its first `generics.types` entry)
     /// projected to a [`ValueType`] — the `Some::__pos_0` field kind a tagged
     /// Option construction writes.  `None`
@@ -330,14 +343,7 @@ impl<'a> Lowering<'a> {
         &self,
         ty: &TyRef,
     ) -> Option<ValueType> {
-        let body = match ty {
-            TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
-            TyRef::Dedup { id } => self.llbc.dedup_body(*id)?,
-        };
-        let inner = type_decl_ref_generics(body.get("Adt")?.as_object()?, self.llbc)?
-            .get("types")?
-            .get(0)?;
-        let inner_ty = TyRef::Other(inner.clone().into());
+        let inner_ty = self.tyref_option_payload_tyref(ty)?;
         if tyref_is_shared_u8_slice(&inner_ty, self.llbc)
             || tyref_is_bare_u8_slice(&inner_ty, self.llbc)
         {
@@ -1670,6 +1676,7 @@ impl<'a> Lowering<'a> {
         recv_ty: Option<&TyRef>,
         env_ty: Option<&TyRef>,
         fn_item_decl: Option<&FunDecl>,
+        fn_item_segments: Option<&[String]>,
         dest_ty: &TyRef,
         result_var: &Variable,
     ) -> Result<Option<DiscCombinatorSite>, LowerError> {
@@ -1824,8 +1831,20 @@ impl<'a> Lowering<'a> {
                                 closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
                         }
                         None => {
+                            // A constructor is built, not called
+                            // (`fn_item_ctor`), so it keeps the harvest name;
+                            // any other item is named by the decoded
+                            // instantiation (`fn_item_segments_from_instantiation`,
+                            // `description.py` `FunctionDesc.cachedgraph` for a
+                            // generic item), as `recognize_result_map_err_site`
+                            // does. A miss declines rather than the
+                            // unspecialized harvest.
                             let fd = fn_item_decl?;
-                            let segments = fundecl_fn_item_segments(self.llbc, fd);
+                            let segments = if fd.is_adt_constructor() {
+                                fundecl_fn_item_segments(self.llbc, fd)
+                            } else {
+                                fn_item_segments?.to_vec()
+                            };
                             if segments.is_empty() {
                                 return None;
                             }

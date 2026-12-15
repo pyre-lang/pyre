@@ -135,8 +135,14 @@ fn rust_vec_helper_ops(
         | VecOp::Length
         | VecOp::Reverse
         | VecOp::Free
-        | VecOp::Items => 1,
-        VecOp::GetItem | VecOp::Append | VecOp::AllocAndSet | VecOp::Extend | VecOp::Prepend => 2,
+        | VecOp::Items
+        | VecOp::PopZero => 1,
+        VecOp::GetItem
+        | VecOp::Append
+        | VecOp::AllocAndSet
+        | VecOp::Extend
+        | VecOp::Prepend
+        | VecOp::PopNonneg => 2,
         VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
     };
     if arg_hls.len() != arity {
@@ -170,6 +176,7 @@ fn rust_vec_helper_ops(
         VecOp::ExtendFromSlice => ("simple_call", Some("extend_from_slice")),
         VecOp::Extend => ("simple_call", Some("extend")),
         VecOp::InsertNonneg | VecOp::Prepend => ("simple_call", Some("insert")),
+        VecOp::PopZero | VecOp::PopNonneg => ("simple_call", Some("pop")),
     };
     let Some(method) = method else {
         return Ok(vec![FlowspaceOp::new(opname, arg_hls, result)]);
@@ -178,7 +185,7 @@ fn rust_vec_helper_ops(
     let receiver = args.next().expect("arity checked");
     let bound_method = Hlvalue::Variable(Variable::new());
     let mut call_args = vec![bound_method.clone()];
-    if op == VecOp::Prepend {
+    if op == VecOp::Prepend || op == VecOp::PopZero {
         call_args.push(Hlvalue::Constant(Constant::new(ConstValue::Int(0))));
     }
     call_args.extend(args);
@@ -16279,12 +16286,14 @@ mod tests {
                     | VecOp::Length
                     | VecOp::Reverse
                     | VecOp::Free
-                    | VecOp::Items => 1,
+                    | VecOp::Items
+                    | VecOp::PopZero => 1,
                     VecOp::GetItem
                     | VecOp::Append
                     | VecOp::AllocAndSet
                     | VecOp::Extend
-                    | VecOp::Prepend => 2,
+                    | VecOp::Prepend
+                    | VecOp::PopNonneg => 2,
                     VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
                 };
                 let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
@@ -16368,7 +16377,9 @@ mod tests {
                     | VecOp::ExtendFromSlice
                     | VecOp::Extend
                     | VecOp::InsertNonneg
-                    | VecOp::Prepend => {
+                    | VecOp::Prepend
+                    | VecOp::PopZero
+                    | VecOp::PopNonneg => {
                         let method = match op {
                             VecOp::Append => "append",
                             VecOp::Reverse => "reverse",
@@ -16376,6 +16387,7 @@ mod tests {
                             VecOp::ExtendFromSlice => "extend_from_slice",
                             VecOp::Extend => "extend",
                             VecOp::InsertNonneg | VecOp::Prepend => "insert",
+                            VecOp::PopZero | VecOp::PopNonneg => "pop",
                             _ => "free",
                         };
                         assert_eq!(translated.len(), 2);
@@ -16387,17 +16399,20 @@ mod tests {
                         assert_eq!(name.value.as_text(), Some(method));
                         assert_eq!(last.opname, "simple_call");
                         assert_eq!(last.args[0], translated[0].result);
-                        if op == VecOp::Prepend {
-                            assert_eq!(last.args.len(), 3, "{path}");
+                        if op == VecOp::Prepend || op == VecOp::PopZero {
+                            let expected_len = if op == VecOp::Prepend { 3 } else { 2 };
+                            assert_eq!(last.args.len(), expected_len, "{path}");
                             let Hlvalue::Constant(index) = &last.args[1] else {
-                                panic!("{path}: prepend index must be a Constant");
+                                panic!("{path}: injected index must be a Constant");
                             };
                             assert!(
                                 matches!(index.value, ConstValue::Int(0)),
-                                "{path}: prepend index must be signed 0, got {:?}",
+                                "{path}: injected index must be signed 0, got {:?}",
                                 index.value
                             );
-                            assert_eq!(last.args[2], arg_hls[1]);
+                            if op == VecOp::Prepend {
+                                assert_eq!(last.args[2], arg_hls[1]);
+                            }
                         } else {
                             assert_eq!(&last.args[1..], &arg_hls[1..]);
                         }

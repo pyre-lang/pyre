@@ -10156,6 +10156,41 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// `core::str::<Impl>::split_once` / `rsplit_once` /
+    /// `core::str::split_once` / `rsplit_once`. Distinct from other
+    /// owners with no `str` path segment. Dedup-id caveat as
+    /// [`Self::is_str_contains_call`]. Returns the RPython find method
+    /// (`rstr.py` `rtype_method_find`): `split_once` → `find`
+    /// (`ll_find` / `ll_find_char`), `rsplit_once` → `rfind`
+    /// (`ll_rfind` / `ll_rfind_char`). The Some payload is
+    /// `(s[:i], s[i+len(pat):])` (`ll_stringslice_startstop` /
+    /// `ll_stringslice_startonly`); a `char` Pattern is
+    /// `rutf8.py unichr_as_utf8`.
+    pub(in crate::front::mir) fn is_str_split_once_call(
+        &self,
+        reg: &RegularCall,
+    ) -> Option<&'static str> {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return None;
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return None;
+        };
+        let path = fd.item_meta.name_path_str();
+        let leaf = path
+            .rsplit("::")
+            .next()
+            .map(crate::front::clause_spec::unspecialized_leaf);
+        if !path.split("::").any(|seg| seg == "str") {
+            return None;
+        }
+        match leaf {
+            Some("split_once") => Some("find"),
+            Some("rsplit_once") => Some("rfind"),
+            _ => None,
+        }
+    }
+
     /// `str::contains`'s `Pattern` generic, monomorphised.  `char` (and
     /// a code-point Variable that rustc still types as `char`) becomes a
     /// UTF-8 string needle; `&str` / `&String` stay a string needle.
@@ -10438,6 +10473,228 @@ impl<'a> Lowering<'a> {
                         none_vsid,
                     )
                 }
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// `str::split_once(s, pat)` / `str::rsplit_once(s, pat)` is
+    /// `Some((s[:i], s[i+len(pat):]))` when `i = s.find(pat)` /
+    /// `s.rfind(pat)` satisfies `i >= 0`, else `None` (`rstr.py`
+    /// `rtype_method_find` / `ll_find_char` / `ll_rfind_char` /
+    /// `ll_stringslice_startstop` / `ll_stringslice_startonly`). The
+    /// `ge` against 0 is what `binaryop.py` `_compare_helper` uses to
+    /// mark `i` `nonneg=True` on the true branch, so `s[:i]` has a
+    /// proven non-negative stop. A `char` Pattern becomes a
+    /// one-code-point UTF-8 string (`rutf8.py unichr_as_utf8`) so the
+    /// find pairtype is String+String and `len(pat)` is
+    /// `pat.len_utf8()`. Any other Pattern keeps the residual
+    /// FunctionPath.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Needle typing and dest Option wiring match the findlike / strip_prefix intercepts"
+    )]
+    pub(in crate::front::mir) fn try_lower_str_split_once(
+        &mut self,
+        mir_bb: usize,
+        reg: &RegularCall,
+        args: &[Variable],
+        needle_operand: Option<&Operand>,
+        second_arg_ty: Option<&TyRef>,
+        second_const_arg_ty: Option<&TyRef>,
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        if args.len() != 2 {
+            return Ok(false);
+        }
+        let Some(method) = self.is_str_split_once_call(reg) else {
+            return Ok(false);
+        };
+        let Some(kind) = self.str_contains_needle_kind(reg, second_arg_ty, second_const_arg_ty)
+        else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_option(dest_ty, self.llbc) {
+            return Ok(false);
+        }
+        if self.tyref_is_niche_option_ptr(dest_ty) {
+            return Ok(false);
+        }
+        let Some((option_owner, some_owner, payload_value_ty)) =
+            self.resolve_option_dest_owners(dest_ty)
+        else {
+            return Ok(false);
+        };
+        let Some(payload_tuple_ty) = self.tyref_option_payload_tyref(dest_ty) else {
+            return Ok(false);
+        };
+        let Some(elem0) = tyref_tuple_element(&payload_tuple_ty, 0, self.llbc) else {
+            return Ok(false);
+        };
+        let Some(elem1) = tyref_tuple_element(&payload_tuple_ty, 1, self.llbc) else {
+            return Ok(false);
+        };
+        if tyref_tuple_element(&payload_tuple_ty, 2, self.llbc).is_some() {
+            return Ok(false);
+        }
+        let kind_json = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let AggregateShape::Ctor(ctor) = self.aggregate_shape(&kind_json, &payload_tuple_ty, 2)?
+        else {
+            return Ok(false);
+        };
+        let some_vsid = self.stamp_variant_vsid(dest_ty, "Some")?;
+        let none_vsid = self.stamp_variant_vsid(dest_ty, "None")?;
+        let needle = match kind {
+            StrContainsNeedleKind::Char => {
+                self.emit_codepoint_as_utf8(mir_bb, &args[1], needle_operand)?
+            }
+            StrContainsNeedleKind::Str => args[1].clone(),
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let idx = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(idx.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::method(method, Some("str".into())),
+                args: crate::model::call_args(vec![args[0].clone(), needle.clone()]),
+                result_ty: ValueType::Int,
+            },
+        });
+        let zero = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(zero.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        let found = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(found.clone()),
+            kind: OpKind::BinOp {
+                op: "ge".to_string(),
+                lhs: idx.clone(),
+                rhs: zero,
+                result_ty: ValueType::Bool,
+            },
+        });
+        let haystack = args[0].clone();
+        self.close_call_diamond(
+            mir_bb,
+            target,
+            dest_local,
+            found,
+            false,
+            false,
+            &[haystack, needle, idx],
+            &[],
+            |this, some_bb, mapped| {
+                let hay = mapped[0].clone();
+                let pat = mapped[1].clone();
+                let i = mapped[2].clone();
+                let head = this
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                stamp_as_rstr_str(&head);
+                this.graph
+                    .block_mut(some_bb)
+                    .operations
+                    .push(SpaceOperation {
+                        result: Some(head.clone()),
+                        kind: OpKind::Call {
+                            target: CallTarget::FunctionPath {
+                                segments: vec!["__getslice_rangeto".to_string()],
+                                resolved_path: None,
+                                fun_decl_id: None,
+                                specialization: crate::parse::GraphSpecialization::Regular,
+                            },
+                            args: crate::model::call_args(vec![hay.clone(), i.clone()]),
+                            result_ty: ValueType::Str,
+                        },
+                    });
+                let plen = this
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                this.graph
+                    .block_mut(some_bb)
+                    .operations
+                    .push(SpaceOperation {
+                        result: Some(plen.clone()),
+                        kind: OpKind::Call {
+                            target: CallTarget::FunctionPath {
+                                segments: vec!["__strlen".to_string()],
+                                resolved_path: None,
+                                fun_decl_id: None,
+                                specialization: crate::parse::GraphSpecialization::Regular,
+                            },
+                            args: crate::model::call_args(vec![pat]),
+                            result_ty: ValueType::Int,
+                        },
+                    });
+                let start = this
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                this.graph
+                    .block_mut(some_bb)
+                    .operations
+                    .push(SpaceOperation {
+                        result: Some(start.clone()),
+                        kind: OpKind::BinOp {
+                            op: "add".to_string(),
+                            lhs: i,
+                            rhs: plen,
+                            result_ty: ValueType::Int,
+                        },
+                    });
+                let tail = this
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                stamp_as_rstr_str(&tail);
+                this.graph
+                    .block_mut(some_bb)
+                    .operations
+                    .push(SpaceOperation {
+                        result: Some(tail.clone()),
+                        kind: OpKind::Call {
+                            target: CallTarget::FunctionPath {
+                                segments: vec!["__getslice_rangefrom".to_string()],
+                                resolved_path: None,
+                                fun_decl_id: None,
+                                specialization: crate::parse::GraphSpecialization::Regular,
+                            },
+                            args: crate::model::call_args(vec![hay, start]),
+                            result_ty: ValueType::Str,
+                        },
+                    });
+                let tuple = this.emit_tuple_ctor_with_typed_fields(
+                    some_bb,
+                    &ctor,
+                    &[head, tail],
+                    &[elem0, elem1],
+                );
+                crate::front::option_variant::emit_option_variant(
+                    &mut this.graph,
+                    some_bb,
+                    &option_owner,
+                    1,
+                    Some((&some_owner, tuple, payload_value_ty)),
+                    some_vsid,
+                )
+            },
+            |this, none_bb, _| {
+                crate::front::option_variant::emit_option_variant(
+                    &mut this.graph,
+                    none_bb,
+                    &option_owner,
+                    0,
+                    None,
+                    none_vsid,
+                )
             },
         )?;
         Ok(true)

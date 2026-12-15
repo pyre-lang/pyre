@@ -282,10 +282,15 @@ pub enum VecOp {
     /// Distinct from [`VecOp::NewHint`] (`ll_newlist_hint`): this helper
     /// yields `len = N` and `cap = N`. It has no `newlist` oopspec.
     NewFixed,
+    /// `v.pop(0)` / `v.remove(0)` — `rlist.py ll_pop_zero`.
+    PopZero,
+    /// `v.pop(i)` / `v.remove(i)` with `i` proven non-negative —
+    /// `rlist.py ll_pop_nonneg`.
+    PopNonneg,
 }
 
 impl VecOp {
-    pub const ALL: [VecOp; 15] = [
+    pub const ALL: [VecOp; 17] = [
         VecOp::NewEmpty,
         VecOp::NewHint,
         VecOp::Length,
@@ -301,6 +306,8 @@ impl VecOp {
         VecOp::Prepend,
         VecOp::InsertNonneg,
         VecOp::NewFixed,
+        VecOp::PopZero,
+        VecOp::PopNonneg,
     ];
 
     fn row(self) -> usize {
@@ -320,6 +327,8 @@ impl VecOp {
             VecOp::Prepend => 12,
             VecOp::InsertNonneg => 13,
             VecOp::NewFixed => 14,
+            VecOp::PopZero => 15,
+            VecOp::PopNonneg => 16,
         }
     }
 }
@@ -449,7 +458,7 @@ pub const VEC_BUF_ALLOC_CLEAR: &str = "majit_rlib::lltypesystem::rvec::vec_buf_a
 
 /// `(operation, item kind)` → helper path, rows in [`VecOp::ALL`] order and
 /// columns in [`VecItemKind::ALL`] order. Every path is spelled here once.
-const VEC_HELPERS: [[&str; 3]; 15] = [
+const VEC_HELPERS: [[&str; 3]; 17] = [
     [
         "majit_rlib::lltypesystem::rvec::ll_vec_newemptylist_i",
         "majit_rlib::lltypesystem::rvec::ll_vec_newemptylist_r",
@@ -528,6 +537,16 @@ const VEC_HELPERS: [[&str; 3]; 15] = [
         "majit_rlib::lltypesystem::rvec::ll_vec_newlist_i",
         "majit_rlib::lltypesystem::rvec::ll_vec_newlist_r",
         "majit_rlib::lltypesystem::rvec::ll_vec_newlist_f",
+    ],
+    [
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_zero_i",
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_zero_r",
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_zero_f",
+    ],
+    [
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_i",
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_r",
+        "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_f",
     ],
 ];
 
