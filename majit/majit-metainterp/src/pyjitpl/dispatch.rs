@@ -786,10 +786,10 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                         // attach this field to the wrong parent.  Mint fresh
                         // instead — the same carve-out
                         // `simple_descr_group_from_bh_size`
-                        // (`pyre-jit-trace/src/descr.rs`) takes.  Its group's
-                        // size descr is registered strongly by
-                        // `descr_registry::register_size`, so the field's Weak
-                        // parent back-reference still upgrades.  The missing key
+                        // (`pyre-jit-trace/src/descr.rs`) takes.  The keyed
+                        // group factory interns the SizeDescr in `_cache_size`,
+                        // so the field's Weak parent back-reference still
+                        // upgrades.  The missing key
                         // says nothing about the STRUCT's shape, so
                         // `is_gc_managed`/`headerless` are carried through
                         // exactly as the keyed arm carries them:

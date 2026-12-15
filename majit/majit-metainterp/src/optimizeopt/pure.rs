@@ -3043,11 +3043,15 @@ mod tests {
             Type::Ref => majit_ir::ArrayFlag::Unsigned,
             _ => unreachable!("getfield CSE test requires a typed field"),
         };
-        let group = majit_ir::descr::make_simple_descr_group(
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
             index,
             16,
             1,
+            majit_ir::descr::path_hash(&format!(
+                "majit_metainterp::optimizeopt::pure::tests::run_immutable_getfield_cse::CseField{index}"
+            )),
             0,
+            true,
             &[majit_ir::descr::SimpleFieldDescrSpec {
                 is_class_word: Some(false),
                 index,

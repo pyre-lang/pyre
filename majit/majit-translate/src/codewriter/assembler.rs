@@ -8116,7 +8116,8 @@ fn interiorfield_bh_descr(
 /// Pool spelling of `cpu.arraydescrof(ARRAY)`. `descr.py get_array_descr`
 /// keys one ARRAY; RPython has no second dump name. Stamp
 /// `array_type_id_of_lltype(ARRAY)` when the interned ARRAY is present
-/// (the same string `arraydescrof_concrete` hashed into `cache_key`).
+/// (the dump spelling `get_type_flag` reads). `cache_key` is
+/// `interned_array_gccache_key` of the interned ARRAY identity.
 /// Dump-only mints still join `[i64]` / `GcArray<i64>` through
 /// `canonical_array_type_id`.
 fn bh_array_pool_type_id(
@@ -8167,7 +8168,7 @@ fn arraydescrof(
             itemsize: array_descr.item_size(),
             len_offset: array_descr.len_descr().map(|fd| fd.offset()),
             // `descr.py` cache identity — `ArrayDescr.cache_key()`
-            // returns the u64 `path_hash(array_type_id)` slot the analyzer
+            // returns the interned ARRAY gccache key the analyzer
             // stamped at `gc_cache.get_array_descr` cache-miss-mint.
             // Round-trips through `_cache_array[LLType::Array(cache_key)]`
             // on the runtime side.
@@ -9746,10 +9747,12 @@ mod tests {
     /// Acquire stamp (`ArrayDescr::load_is_acquire`).
     #[test]
     fn arraydescrof_rebuild_keeps_acquire_from_source_descr() {
-        use crate::call::{CallControl, array_type_id_of_lltype};
+        use crate::call::{CallControl, interned_array_gccache_identity};
         use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Struct};
-        use majit_ir::descr::{ArrayFlag, LLType, SimpleArrayDescr, gc_cache, path_hash};
+        use majit_ir::descr::{
+            ArrayFlag, LLType, SimpleArrayDescr, gc_cache, interned_array_gccache_key,
+        };
         use majit_ir::value::Type;
         use std::sync::Arc;
 
@@ -9762,7 +9765,7 @@ mod tests {
             ))),
             vec![("nolength".into(), ConstValue::Bool(true))],
         );
-        let key = path_hash(&array_type_id_of_lltype(&array));
+        let key = interned_array_gccache_key(&interned_array_gccache_identity(&array));
         let mut ad = SimpleArrayDescr::with_flag(u32::MAX, 0, 8, 0, Type::Int, ArrayFlag::Unsigned)
             .with_load_is_acquire(true);
         ad.set_cache_key(key);
@@ -9788,12 +9791,12 @@ mod tests {
     /// `descr.py get_array_descr` keys one ARRAY. A dump alias of
     /// `LIST_INT_ITEMS_ARRAY` on interned `GcArray(Unsigned)` must not
     /// become the pool spelling: `cache_key` is
-    /// `path_hash(array_type_id_of_lltype(ARRAY))`.
+    /// `interned_array_gccache_key` of the interned ARRAY identity.
     #[test]
     fn arraydescrof_stamps_interned_array_spelling_not_dump_alias() {
-        use crate::call::{CallControl, array_type_id_of_lltype};
+        use crate::call::{CallControl, array_type_id_of_lltype, interned_array_gccache_identity};
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
-        use majit_ir::descr::path_hash;
+        use majit_ir::descr::interned_array_gccache_key;
         use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
 
         let cc = CallControl::new();
@@ -9803,7 +9806,7 @@ mod tests {
         let descr = arraydescrof(
             &crate::model::ValueType::Ref(None),
             &dump,
-            &Some(array),
+            &Some(array.clone()),
             Some(0),
             Some(&cc),
         );
@@ -9816,7 +9819,10 @@ mod tests {
             } => {
                 assert_eq!(array_type_id.as_deref(), Some(interned.as_str()));
                 assert_ne!(array_type_id.as_deref(), Some(LIST_INT_ITEMS_ARRAY));
-                assert_eq!(type_id, path_hash(&interned));
+                assert_eq!(
+                    type_id,
+                    interned_array_gccache_key(&interned_array_gccache_identity(&array))
+                );
                 assert_eq!(itemsize, crate::layout::target_signed_size());
             }
             other => panic!("arraydescrof must mint a BhDescr::Array, got {other:?}"),
@@ -15439,7 +15445,9 @@ mod tests {
         // subset of `all_fielddescrs`. The class word is that subset's
         // header row. `w_class_obj()` is absent because the minted
         // vtable carries no app-level class (`resolve_w_class_obj(0)`).
-        let gc_field_offsets = |spec: &crate::jitcode::BhSizeSpec| -> Vec<usize> {
+        let gc_field_offsets = |spec: &crate::jitcode::BhSizeSpec,
+                                struct_name: &str|
+         -> Vec<usize> {
             use majit_ir::descr::SizeDescr;
             let fields: Vec<_> = spec
                 .all_fielddescrs
@@ -15461,11 +15469,15 @@ mod tests {
                     store_is_release: row.store_is_release,
                 })
                 .collect();
-            let group = majit_ir::descr::make_simple_descr_group(
+            let group = majit_ir::descr::make_simple_descr_group_keyed(
                 0,
                 spec.size,
                 spec.type_id as u32,
+                majit_ir::descr::path_hash(&format!(
+                    "majit_translate::codewriter::assembler::tests::minted_class_layout_starts_at_host_header_and_traces_gc_pointers::{struct_name}"
+                )),
                 0,
+                true,
                 &fields,
             );
             let size_descr = group.size_descr.as_ref();
@@ -15480,11 +15492,11 @@ mod tests {
                 .map(|field| field.offset())
                 .collect()
         };
-        let parent_gc = gc_field_offsets(&parent_spec);
-        let child_gc = gc_field_offsets(&child_spec);
+        let parent_gc = gc_field_offsets(&parent_spec, "Parent");
+        let child_gc = gc_field_offsets(&child_spec, "Child");
         assert_eq!(parent_gc, vec![word, missing.offset, msg.offset]);
         assert_eq!(child_gc, parent_gc);
-        assert_eq!(gc_field_offsets(&base_spec), vec![word]);
+        assert_eq!(gc_field_offsets(&base_spec, "Mix"), vec![word]);
         for offsets in [&parent_gc, &child_gc] {
             assert!(!offsets.contains(&count.offset));
             assert!(!offsets.contains(&signature.offset));

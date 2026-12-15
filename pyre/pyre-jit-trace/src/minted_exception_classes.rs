@@ -865,7 +865,17 @@ mod tests {
             field_spec(3, "missing", "Minted.missing", list_off, true),
             field_spec(4, "signature", "Minted.signature", raw_off, false),
         ];
-        let group = majit_ir::descr::make_simple_descr_group(0, inst_size, 0, 0, &fields);
+        let group = majit_ir::descr::make_simple_descr_group_keyed(
+            0,
+            inst_size,
+            0,
+            majit_ir::descr::path_hash(
+                "pyre_jit_trace::minted_exception_classes::tests::minted_instance_clears_header_class_word_on_a_dirty_nursery::Minted",
+            ),
+            0,
+            true,
+            &fields,
+        );
         let size = group.size_descr.as_ref();
         assert_eq!(size.w_class_obj(), None);
         assert_eq!(

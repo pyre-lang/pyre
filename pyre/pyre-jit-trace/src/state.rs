@@ -4553,14 +4553,22 @@ pub fn pyobject_gcarray_descr() -> DescrRef {
 /// named by its ARRAY identity.  The build-time descr pool consults this
 /// before minting, so the GC tid stamped here reaches the shared
 /// `_cache_array` slot first.
-pub(crate) fn runtime_gcarray_descr(array_type_id: &str) -> Option<DescrRef> {
+///
+/// `packed_cache_key` is `BhDescr::Array.type_id` (`descr.py get_array_descr`
+/// `cache[ARRAY]`). LIST_INT/FLOAT/OBJ identities already hash to the same
+/// key as `path_hash` of those names; a `DICTENTRYARRAY` uses the packed
+/// interned key so the runtime slot is the one the codewriter stamped.
+pub(crate) fn runtime_gcarray_descr(
+    array_type_id: &str,
+    packed_cache_key: u64,
+) -> Option<DescrRef> {
     use majit_jitcode::codewriter::jtransform as jt;
     let canonical = jt::canonical_array_type_id(array_type_id);
     match canonical.as_ref() {
         jt::LIST_INT_ITEMS_ARRAY => Some(int_gcarray_descr()),
         jt::LIST_FLOAT_ITEMS_ARRAY => Some(float_gcarray_descr()),
         jt::LIST_OBJ_ITEMS_ARRAY => Some(pyobject_gcarray_descr()),
-        other => entries_gcarray_descr_for_type_id(other),
+        other => entries_gcarray_descr_for_type_id(other, packed_cache_key),
     }
 }
 
@@ -4583,45 +4591,52 @@ fn is_entry_kv(array_type_id: &str, key: &str, value_is_pyobject: bool) -> bool 
 }
 
 /// `cpu.arraydescrof(ENTRIES)` for every `entries_gc_type_id!` pair.
-fn entries_gcarray_descr_for_type_id(array_type_id: &str) -> Option<DescrRef> {
+fn entries_gcarray_descr_for_type_id(
+    array_type_id: &str,
+    packed_cache_key: u64,
+) -> Option<DescrRef> {
     type V = pyre_object::PyObjectRef;
     if is_entry_kv(array_type_id, "i64", true) {
-        return Some(entries_gcarray_descr::<i64, V>(array_type_id));
+        return Some(entries_gcarray_descr::<i64, V>(
+            array_type_id,
+            packed_cache_key,
+        ));
     }
     if is_entry_kv(array_type_id, "ObjectKey", true) {
         return Some(entries_gcarray_descr::<
             pyre_object::dictmultiobject::ObjectKey,
             V,
-        >(array_type_id));
+        >(array_type_id, packed_cache_key));
     }
     if is_entry_kv(array_type_id, "BytesKey", true) {
         return Some(entries_gcarray_descr::<
             pyre_object::dictmultiobject::BytesKey,
             V,
-        >(array_type_id));
+        >(array_type_id, packed_cache_key));
     }
     if is_entry_kv(array_type_id, "IdentityKey", true) {
         return Some(entries_gcarray_descr::<
             pyre_object::identitydict::IdentityKey,
             V,
-        >(array_type_id));
+        >(array_type_id, packed_cache_key));
     }
     if is_entry_kv(array_type_id, "StrKey", true) {
         return Some(entries_gcarray_descr::<pyre_object::celldict::StrKey, V>(
             array_type_id,
+            packed_cache_key,
         ));
     }
     if is_entry_kv(array_type_id, "ObjectKey", false) {
         return Some(entries_gcarray_descr::<
             pyre_object::dictmultiobject::ObjectKey,
             (),
-        >(array_type_id));
+        >(array_type_id, packed_cache_key));
     }
     None
 }
 
 /// `cpu.arraydescrof(ENTRIES)` for one `GcEntries<K, V>` ARRAY identity.
-fn entries_gcarray_descr<K, V>(array_type_id: &str) -> DescrRef
+fn entries_gcarray_descr<K, V>(array_type_id: &str, packed_cache_key: u64) -> DescrRef
 where
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
@@ -4630,7 +4645,13 @@ where
     let item_size = std::mem::size_of::<pyre_object::rordereddict::Entry<K, V>>();
     let len_offset = std::mem::offset_of!(pyre_object::rordereddict::GcEntries<K, V>, length);
     let tid = <(K, V) as pyre_object::rordereddict::GcEntriesType>::entries_gc_type_id();
-    let key = LLType::Array(majit_ir::descr::path_hash(array_type_id));
+    // `descr.py get_array_descr` `cache[ARRAY]`: packed `BhDescr::Array.type_id`
+    // wins when nonzero; dump-spelling hash only when 0.
+    let key = LLType::Array(majit_ir::descr::array_cache_key(
+        packed_cache_key,
+        Some(array_type_id),
+        0,
+    ));
     let descr = {
         let mut cache = majit_ir::descr::gc_cache().lock();
         cache.get_array_descr(
