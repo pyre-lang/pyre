@@ -547,23 +547,32 @@ fn is_a_float(w_ob: PyObjectRef) -> bool {
 
 /// `misc.py as_long`.  Accepts an `int`, and anything with `__index__`;
 /// refuses a float.
-pub fn as_long(mut w_ob: PyObjectRef) -> Result<i64, PyError> {
-    match pyre_object::with_roots!(w_ob => pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false))
-    {
-        Ok(value) => return Ok(value),
+///
+/// `space.int_w(w_ob, allow_conversion=False)` then, on the typed miss,
+/// `_raise_if_inconvertible` and `space.int_w(allow_conversion=True)`.
+pub fn as_long(w_ob: PyObjectRef) -> Result<i64, PyError> {
+    match pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false) {
+        Ok(value) => Ok(value),
+        Err(_) => as_long_from_err(w_ob),
+    }
+}
+
+/// `as_long` miss — `e.match` then `_raise_if_inconvertible` then
+/// `space.int_w(allow_conversion=True)`. The `__index__` conversion is
+/// looked inside (`misc.py as_long`); it is not an error-only path.
+fn as_long_from_err(w_ob: PyObjectRef) -> Result<i64, PyError> {
+    match pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false) {
+        Ok(value) => Ok(value),
         Err(e) => {
-            // `space.int_w(w_ob, allow_conversion=False)` runs no
-            // application code, so its error is one of the two kinds it
-            // builds itself and `e.match` reads the kind.
             if !(e.kind == pyre_interpreter::PyErrorKind::OverflowError
                 || e.kind == pyre_interpreter::PyErrorKind::TypeError)
                 || is_a_float(w_ob)
             {
                 return Err(e);
             }
+            pyre_interpreter::baseobjspace::int_w(w_ob)
         }
     }
-    pyre_interpreter::baseobjspace::int_w(w_ob)
 }
 
 /// `misc.py as_long_long`.  Same as [`as_long`] on a 64-bit word.
@@ -574,14 +583,34 @@ pub fn as_long_long(w_ob: PyObjectRef) -> Result<i64, PyError> {
 /// `misc.py as_unsigned_long_long`.  `strict` reports an out-of-range value
 /// as `OverflowError`; otherwise the value is masked and a float rounded
 /// down, which is what an explicit `ffi.cast()` asks for.
-pub fn as_unsigned_long_long(mut w_ob: PyObjectRef, strict: bool) -> Result<u64, PyError> {
-    match pyre_object::with_roots!(w_ob => pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false))
-    {
+pub fn as_unsigned_long_long(w_ob: PyObjectRef, strict: bool) -> Result<u64, PyError> {
+    match pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false) {
+        Ok(value) => {
+            if strict && value < 0 {
+                return Err(overflow_negative_unsigned());
+            }
+            Ok(value as u64)
+        }
+        Err(_) => as_unsigned_long_long_from_err(w_ob, strict),
+    }
+}
+
+/// `as_unsigned_long_long` — `OverflowError` for a negative `strict` value.
+#[majit_macros::dont_look_inside]
+fn overflow_negative_unsigned() -> PyError {
+    PyError::overflow_error(NEG_MSG)
+}
+
+/// `as_unsigned_long_long` miss — `_raise_if_inconvertible` then
+/// `space.int()` / `toulonglong`. The `__index__` conversion is looked
+/// inside (`misc.py as_unsigned_long_long`).
+fn as_unsigned_long_long_from_err(w_ob: PyObjectRef, strict: bool) -> Result<u64, PyError> {
+    match pyre_interpreter::baseobjspace::int_w_allow_conversion(w_ob, false) {
         Ok(value) => {
             if strict && value < 0 {
                 return Err(PyError::overflow_error(NEG_MSG));
             }
-            return Ok(value as u64);
+            Ok(value as u64)
         }
         Err(e) => {
             if !(e.kind == pyre_interpreter::PyErrorKind::OverflowError
@@ -590,24 +619,24 @@ pub fn as_unsigned_long_long(mut w_ob: PyObjectRef, strict: bool) -> Result<u64,
             {
                 return Err(e);
             }
+            // Note that if not `strict`, then `space.int()` will round down floats.
+            let w_int = pyre_interpreter::baseobjspace::space_int(w_ob)?;
+            if strict {
+                // `toulonglong` signals a negative value as `ValueError` and a value
+                // too wide for the word as `OverflowError`; both surface here as an
+                // `OverflowError`, under their own messages.
+                return pyre_interpreter::baseobjspace::uint_w(w_int).map_err(|err| {
+                    let message = if err.kind == pyre_interpreter::error::PyErrorKind::ValueError {
+                        NEG_MSG
+                    } else {
+                        OVF_MSG
+                    };
+                    PyError::overflow_error(message)
+                });
+            }
+            Ok(bigint_mask_u64(w_int))
         }
     }
-    // Note that if not `strict`, then `space.int()` will round down floats.
-    let w_int = pyre_interpreter::baseobjspace::space_int(w_ob)?;
-    if strict {
-        // `toulonglong` signals a negative value as `ValueError` and a value
-        // too wide for the word as `OverflowError`; both surface here as an
-        // `OverflowError`, under their own messages.
-        return pyre_interpreter::baseobjspace::uint_w(w_int).map_err(|err| {
-            let message = if err.kind == pyre_interpreter::error::PyErrorKind::ValueError {
-                NEG_MSG
-            } else {
-                OVF_MSG
-            };
-            PyError::overflow_error(message)
-        });
-    }
-    Ok(bigint_mask_u64(w_int))
 }
 
 /// `misc.py as_unsigned_long`.  Identical to [`as_unsigned_long_long`] on a

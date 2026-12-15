@@ -221,7 +221,7 @@ impl W_CType {
 
     /// `isinstance(ct, W_CTypePrimitive)`.
     pub fn is_primitive(&self) -> bool {
-        (KIND_PRIM_CHAR..=KIND_PRIM_COMPLEX).contains(&self.kind)
+        self.kind >= KIND_PRIM_CHAR && self.kind <= KIND_PRIM_COMPLEX
     }
 
     /// `isinstance(ct, W_CTypePrimitiveFloat)` — which
@@ -253,11 +253,8 @@ impl W_CType {
         if self.size >= 0 {
             return Ok(());
         }
-        let msg = format!("'{}' is opaque or not completed yet", self.name());
-        Err(if value_error {
-            PyError::value_error(msg)
-        } else {
-            PyError::type_error(msg)
+        Err(unsafe {
+            PyError::from_exc_object(pyerror_incomplete_cdata_to_exc_object(self, value_error))
         })
     }
 
@@ -354,6 +351,18 @@ impl W_CType {
     }
 }
 
+/// `W_CTypeStructOrUnion.check_complete` miss — `oefmt`.
+#[majit_macros::dont_look_inside]
+fn pyerror_incomplete_cdata_to_exc_object(ct: &W_CType, value_error: bool) -> PyObjectRef {
+    let msg = format!("'{}' is opaque or not completed yet", ct.name());
+    if value_error {
+        PyError::value_error(msg)
+    } else {
+        PyError::type_error(msg)
+    }
+    .to_exc_object()
+}
+
 /// Borrow the `W_CType` a `PyObjectRef` names, or `None` when it is not one.
 pub fn ctype_at(w_ctype: PyObjectRef) -> Option<&'static mut W_CType> {
     if w_ctype.is_null() {
@@ -368,15 +377,24 @@ pub fn ctype_of(cdata: &W_CData) -> Option<&'static mut W_CType> {
 }
 
 /// `@unwrap_spec(w_ctype=ctypeobj.W_CType)`.
+/// `@unwrap_spec(w_ctype=W_CType)` miss — `oefmt`.
+#[majit_macros::dont_look_inside]
+fn pyerror_expected_ctype_to_exc_object(w_got: PyObjectRef) -> PyObjectRef {
+    PyError::type_error(format!(
+        "expected a ctype object, got '{}'",
+        pyre_interpreter::type_methods::arg_type_name(w_got)
+    ))
+    .to_exc_object()
+}
+
 pub fn ctype_arg(w_ctype: PyObjectRef) -> Result<&'static mut W_CType, PyError> {
     // A `match`, not `Option::ok_or_else`: the combinator's closure is a
     // callee a traced caller would stop at.
     match ctype_at(w_ctype) {
         Some(ct) => Ok(ct),
-        None => Err(PyError::type_error(format!(
-            "expected a ctype object, got '{}'",
-            pyre_interpreter::type_methods::arg_type_name(w_ctype)
-        ))),
+        None => {
+            Err(unsafe { PyError::from_exc_object(pyerror_expected_ctype_to_exc_object(w_ctype)) })
+        }
     }
 }
 
@@ -508,7 +526,11 @@ pub fn root_forever_slot(obj: PyObjectRef) -> *const usize {
 /// # Safety
 /// `cdata` must be readable for `ct.size` bytes.
 pub unsafe fn convert_to_object(ct: &W_CType, cdata: usize) -> Result<PyObjectRef, PyError> {
-    match ct.kind {
+    // `self = jit.promote(self)` then a subclass method: `kind` is the
+    // flattened class pointer (`jit_immutable_fields`), so promoting it
+    // makes this match the static overload the hierarchy gets for free.
+    let kind = majit_metainterp::jit::promote(ct.kind);
+    match kind {
         // `W_CTypeFunc(W_CTypePtrBase)` inherits the same conversion.
         KIND_POINTER | KIND_FUNC => {
             Ok(unsafe { super::ctypeptr::pointer_convert_to_object(ct, cdata as *const u8) })
@@ -519,8 +541,13 @@ pub unsafe fn convert_to_object(ct: &W_CType, cdata: usize) -> Result<PyObjectRe
         KIND_STRUCT | KIND_UNION => unsafe {
             super::ctypestruct::convert_to_object(ct, cdata as *const u8)
         },
-        _ if ct.is_primitive() => unsafe { super::ctypeprim::convert_to_object(ct, cdata) },
-        _ => Err(unsafe { PyError::from_exc_object(cannot_return_cdata(ct)) }),
+        KIND_PRIM_CHAR | KIND_PRIM_UNICHAR | KIND_PRIM_SIGNED | KIND_PRIM_UNSIGNED
+        | KIND_PRIM_BOOL | KIND_PRIM_FLOAT | KIND_PRIM_LONGDOUBLE | KIND_PRIM_COMPLEX => unsafe {
+            super::ctypeprim::convert_to_object(ct, cdata)
+        },
+        _ => {
+            Err(unsafe { PyError::from_exc_object(pyerror_cannot_return_cdata_to_exc_object(ct)) })
+        }
     }
 }
 
@@ -532,7 +559,7 @@ pub unsafe fn convert_to_object(ct: &W_CType, cdata: usize) -> Result<PyObjectRe
 /// `OperationError` stores `w_value`. The other `_cffi_backend` `oefmt`
 /// leaves take the same shape.
 #[majit_macros::dont_look_inside]
-pub(crate) fn cannot_return_cdata(ct: &W_CType) -> PyObjectRef {
+pub(crate) fn pyerror_cannot_return_cdata_to_exc_object(ct: &W_CType) -> PyObjectRef {
     PyError::type_error(format!("cannot return a cdata '{}'", ct.name())).to_exc_object()
 }
 
@@ -578,25 +605,31 @@ pub unsafe fn convert_from_object(
         KIND_STRUCT | KIND_UNION => unsafe {
             super::ctypestruct::convert_from_object(ct, cdata as *mut u8, w_ob)
         },
-        _ if ct.is_primitive() => unsafe { super::ctypeprim::convert_from_object(ct, cdata, w_ob) },
-        _ => Err(unsafe { PyError::from_exc_object(cannot_initialize_cdata(ct)) }),
+        KIND_PRIM_CHAR | KIND_PRIM_UNICHAR | KIND_PRIM_SIGNED | KIND_PRIM_UNSIGNED
+        | KIND_PRIM_BOOL | KIND_PRIM_FLOAT | KIND_PRIM_LONGDOUBLE | KIND_PRIM_COMPLEX => unsafe {
+            super::ctypeprim::convert_from_object(ct, cdata, w_ob)
+        },
+        _ => Err(unsafe {
+            PyError::from_exc_object(pyerror_cannot_initialize_cdata_to_exc_object(ct))
+        }),
     }
 }
 
 /// `W_CType.convert_from_object` — `oefmt("cannot initialize cdata '%s'")`.
 #[majit_macros::dont_look_inside]
-pub(crate) fn cannot_initialize_cdata(ct: &W_CType) -> PyObjectRef {
+pub(crate) fn pyerror_cannot_initialize_cdata_to_exc_object(ct: &W_CType) -> PyObjectRef {
     PyError::type_error(format!("cannot initialize cdata '{}'", ct.name())).to_exc_object()
 }
 
 /// `W_CType._convert_error` — the initializer-mismatch TypeError, with the
 /// two special cases a same-named cdata gets.
 ///
-/// Shaped as [`cannot_return_cdata`]. `expected` is one of the callers'
-/// literals, passed through a `'static` reference because a `&str` is two
-/// words and the residual ABI passes one per argument.
+/// Shaped as [`pyerror_cannot_return_cdata_to_exc_object`]. `expected` is
+/// one of the callers' literals, passed through a `'static` reference
+/// because a `&str` is two words and the residual ABI passes one per
+/// argument.
 #[majit_macros::dont_look_inside]
-pub(crate) fn convert_error(
+pub(crate) fn pyerror_convert_error_to_exc_object(
     ct: &W_CType,
     expected: &'static &'static str,
     w_got: PyObjectRef,

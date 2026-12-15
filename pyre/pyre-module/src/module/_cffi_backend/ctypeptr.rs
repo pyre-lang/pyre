@@ -55,7 +55,11 @@ pub unsafe fn pointer_convert_from_object(
 ) -> Result<(), PyError> {
     let Some(source) = W_CData::from_obj(w_ob) else {
         return Err(unsafe {
-            PyError::from_exc_object(ctypeobj::convert_error(ct, &"cdata pointer", w_ob))
+            PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+                ct,
+                &"cdata pointer",
+                w_ob,
+            ))
         });
     };
     // Spelled as a `match` rather than `Option::ok_or_else`: the closure
@@ -63,18 +67,30 @@ pub unsafe fn pointer_convert_from_object(
     // call would stop at it.
     let mut other = match ctypeobj::ctype_at(source.ctype) {
         Some(ct) => ct,
-        None => return Err(PyError::system_error("cdata without a ctype")),
+        None => {
+            return Err(unsafe {
+                PyError::from_exc_object(pyerror_cdata_without_ctype_to_exc_object())
+            });
+        }
     };
     if other.kind == ctypeobj::KIND_ARRAY {
         other = match ctypeobj::ctype_at(other.ctptr) {
             Some(ct) => ct,
-            None => return Err(PyError::system_error("array without a pointer type")),
+            None => {
+                return Err(unsafe {
+                    PyError::from_exc_object(pyerror_array_without_pointer_type_to_exc_object())
+                });
+            }
         };
     }
     // `W_CTypeFunc` and `W_CTypePointer` are both `W_CTypePtrBase` upstream.
     if !matches!(other.kind, ctypeobj::KIND_POINTER | ctypeobj::KIND_FUNC) {
         return Err(unsafe {
-            PyError::from_exc_object(ctypeobj::convert_error(ct, &"compatible pointer", w_ob))
+            PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+                ct,
+                &"compatible pointer",
+                w_ob,
+            ))
         });
     }
     if !std::ptr::eq(ct as *const W_CType, other as *const W_CType) {
@@ -93,12 +109,28 @@ pub unsafe fn pointer_convert_from_object(
             }
         } else {
             return Err(unsafe {
-                PyError::from_exc_object(ctypeobj::convert_error(ct, &"compatible pointer", w_ob))
+                PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+                    ct,
+                    &"compatible pointer",
+                    w_ob,
+                ))
             });
         }
     }
     cdataobj::raw_write_ptr(cdata as usize, source.ptr);
     Ok(())
+}
+
+/// `W_CTypePtrBase.convert_from_object` miss — `oefmt`.
+#[majit_macros::dont_look_inside]
+fn pyerror_cdata_without_ctype_to_exc_object() -> PyObjectRef {
+    PyError::system_error("cdata without a ctype").to_exc_object()
+}
+
+/// `W_CTypePtrBase.convert_from_object` array-decay miss — `oefmt`.
+#[majit_macros::dont_look_inside]
+fn pyerror_array_without_pointer_type_to_exc_object() -> PyObjectRef {
+    PyError::system_error("array without a pointer type").to_exc_object()
 }
 
 /// `W_CTypePtrBase.convert_from_object` — the `char *` compatibility warning.
@@ -178,6 +210,10 @@ pub unsafe fn array_convert_from_object(
 
 /// `W_CTypePtrOrArray.convert_array_from_object`.
 ///
+/// The same-type memcpy stays in [`array_convert_from_object`]. The
+/// list/tuple/bytes initializer is looked inside; the descent scan prunes
+/// this arm when the promoted `kind` is not ARRAY.
+///
 /// # Safety
 /// `cdata` must be writable for as many items as `w_ob` supplies.
 #[pyre_macros::gc_roots]
@@ -209,7 +245,7 @@ pub unsafe fn convert_array_from_object(
     if ct.has(ctypeobj::CTypeFlags::ACCEPT_STR) {
         if !unsafe { pyre_object::bytesobject::is_bytes(w_ob) } {
             return Err(unsafe {
-                PyError::from_exc_object(ctypeobj::convert_error(
+                PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
                     ct,
                     &"bytes or list or tuple",
                     w_ob,
@@ -236,7 +272,7 @@ pub unsafe fn convert_array_from_object(
     if item.kind == ctypeobj::KIND_PRIM_UNICHAR {
         if !unsafe { pyre_object::unicodeobject::is_str(w_ob) } {
             return Err(unsafe {
-                PyError::from_exc_object(ctypeobj::convert_error(
+                PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
                     ct,
                     &"unicode or list or tuple",
                     w_ob,
@@ -262,7 +298,13 @@ pub unsafe fn convert_array_from_object(
         }
         return Ok(());
     }
-    Err(unsafe { PyError::from_exc_object(ctypeobj::convert_error(ct, &"list or tuple", w_ob)) })
+    Err(unsafe {
+        PyError::from_exc_object(ctypeobj::pyerror_convert_error_to_exc_object(
+            ct,
+            &"list or tuple",
+            w_ob,
+        ))
+    })
 }
 
 /// `W_CTypePtrOrArray.cast`.
