@@ -309,20 +309,39 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
     }
 
     /// `inputconst(r_to, None)` for a call parameter or stored field / item
-    /// of type `ty`. The narrowed value is a `SomeInstance` / `SomePBC`
+    /// of type `ty`, i.e. `r_to.convert_const(None)`.
+    ///
+    /// The narrowed value is a `SomeInstance` / `SomePBC`
     /// (`none_identity_is_decided`) that already reached this consumer
-    /// under its own repr, so `r_to` is one that takes `None`: an instance
-    /// or string repr (null GC pointer), a raw instance pointer word, or a
-    /// `FunctionsPBCRepr` (`rpbc.py convert_const`: `nullptr(FUNCTYPE)`),
-    /// which `ValueType` spells `Int`. The bank `history.getkind` gives the
-    /// type picks the null; a Void, float or `Unknown` type names no such
-    /// repr.
+    /// under its own repr, so the consumer's repr is the one that value
+    /// takes: an instance or string repr (null GC pointer), a raw instance
+    /// pointer word, or a `FunctionsPBCRepr` (`rpbc.py convert_const`:
+    /// `nullptr(FUNCTYPE)`). `ValueType` spells the last two `Int`, the
+    /// same tag as a `Signed` number, so `Int` takes the null word.
+    /// A type that only a number repr spells refuses `None`
+    /// (`rint.py IntegerRepr.convert_const`, `rbool.py
+    /// BoolRepr.convert_const`, `rfloat.py FloatRepr.convert_const`); a
+    /// Void or `Unknown` type names no repr to convert into.
     fn none_constant(
         graph: &mut FunctionGraph,
         callcontrol: &CallControl,
         ty: &ValueType,
         nulls: &mut Vec<SpaceOperation>,
     ) -> Option<Variable> {
+        if matches!(
+            ty,
+            ValueType::Unsigned
+                | ValueType::Bool
+                | ValueType::Float
+                | ValueType::SingleFloat
+                | ValueType::Int128
+                | ValueType::UInt128
+        ) {
+            panic!(
+                "TyperError: convert_const(None) into a {ty:?} repr ({})",
+                graph.name
+            );
+        }
         let (kind, op) = match callcontrol.value_type_kind(ty)? {
             Type::Ref => (ConcreteType::GcRef, OpKind::ConstRefNull),
             // A raw pointer or function pointer word (`history.getkind`
@@ -4015,6 +4034,30 @@ mod skip_arm_tdc_order_tests {
         );
         let (mut graph, _, _) = caller_none_in_slot1();
         super::convert_none_operands(&mut graph, &cc);
+    }
+
+    #[test]
+    #[should_panic(expected = "TyperError: convert_const(None)")]
+    fn none_repr_store_into_a_float_field_is_refused() {
+        // `rfloat.py FloatRepr.convert_const` raises for `None`.
+        let mut graph = FunctionGraph::new("none_float_store");
+        let entry = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph.push_inputarg_var(entry, base.clone());
+        let x = none_repr_var(&mut graph);
+        graph.push_inputarg_var(entry, x.clone());
+        let _ = graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("ratio", Some("Owner".to_string())),
+                value: crate::model::LinkArg::Value(x),
+                ty: crate::model::ValueType::Float,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
     }
 
     #[test]
