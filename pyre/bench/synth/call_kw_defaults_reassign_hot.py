@@ -1,3 +1,4 @@
+# pyre-check: requires-modules=gc
 # CALL_KW filling omitted positional and keyword-only defaults from
 # `Function.defs_w` / `Function.w_kw_defs`. Both are quasi-immutable
 # (`function.py Function._immutable_fields_ = [..., 'defs_w?[*]', ...,

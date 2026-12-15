@@ -1,3 +1,4 @@
+# pyre-check: requires-modules=gc
 # Regression oracle: an exception raised inside a builtin (a residual call in
 # the trace) and caught in the same trace shows the handler the exception an
 # interpreter would have built -- its class, `args`, the kind-specific
