@@ -1619,19 +1619,8 @@ pub fn call_user_function_with_ctx(
 /// Keywords bind through the shared keyword path (`_match_signature` with
 /// keywords); positional-only calls keep `fill_user_function_args`.
 pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) -> PyResult {
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
-    if !names.is_empty() {
-        return call_with_kwargs_in_ctx_impl(
-            getexecutioncontext(),
-            func,
-            &args.arguments_w,
-            names,
-            values,
-            true,
-            std::ptr::null_mut(),
-            args.methodcall,
-        );
+    if crate::argument::arguments_keyword_count(args) > 0 {
+        return args.call_function_with_kwargs(func);
     }
     let code = unsafe { crate::getcode(func) };
     if unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) } {
@@ -2219,8 +2208,8 @@ fn arguments_from_call_kw(
     // not the form this look-inside body already uses
     // (`call_function_impl_result`). `shadowstack.py` `push_roots`.
     let fn_slot = pyre_object::gc_roots::publish_roots(&[w_function]);
-    let first_slot = pyre_object::gc_roots::publish_roots(&[self_or_null]);
     let kw_slot = pyre_object::gc_roots::publish_roots(&[kwarg_names]);
+    let first_slot = pyre_object::gc_roots::publish_roots(&[self_or_null]);
     let pos_base = pyre_object::gc_roots::publish_roots(positional);
     pyre_object::gc_roots::normalize_roots(fn_slot, 3 + nargs);
 
@@ -2261,43 +2250,35 @@ fn arguments_from_call_kw(
     }
     let names_base = pyre_object::gc_roots::pin_roots(&names);
 
-    let mut arguments_w = Vec::with_capacity(n_pos + usize::from(has_receiver));
-    if has_receiver {
-        arguments_w.push(pyre_object::gc_roots::shadow_stack_get(first_slot));
-    }
-    for i in 0..n_pos {
-        arguments_w.push(pyre_object::gc_roots::shadow_stack_get(pos_base + i));
-    }
-    let mut keyword_names_w = Vec::with_capacity(nkw);
-    let mut keywords_w = Vec::with_capacity(nkw);
-    for i in 0..nkw {
-        keyword_names_w.push(pyre_object::gc_roots::shadow_stack_get(names_base + i));
-        // `pos_base + (n_pos + i)` is SliceBase + one runtime local.
-        // `pos_base + n_pos + i` is SliceOffset + runtime, which erase
-        // does not model.
-        let pos_idx = n_pos + i;
-        keywords_w.push(pyre_object::gc_roots::shadow_stack_get(pos_base + pos_idx));
-    }
     // CALL_KW has no `*` / `**` to expand (`pyopcode.py CALL_FUNCTION_KW`
-    // already packed names and values), so the constructor is a struct
-    // literal. `Arguments::new` looks inside `_combine_wrapped`, which the
-    // annotator types even when both stars are None.
-    let (keyword_names_w, keywords_w, jit_few_keywords) = if nkw == 0 {
-        (None, None, true)
+    // already packed names and values). Allocate `Arguments` empty first and
+    // populate its Vecs + GcArray twins from the shadow pins inside the
+    // residual helper so `New(Arguments)` never crosses unrooted raw Vecs.
+    let args_base = if has_receiver { first_slot } else { pos_base };
+    let n_args = n_pos + usize::from(has_receiver);
+    let values_base = pos_base + n_pos;
+    let names_is_some = nkw != 0;
+    let jit_few_keywords = if nkw == 0 {
+        true
     } else {
-        (
-            Some(keyword_names_w),
-            Some(keywords_w),
-            majit_rlib::jit::isconstant(&nkw),
-        )
+        majit_rlib::jit::isconstant(&nkw)
     };
-    crate::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        keyword_names_w,
-        keywords_w,
+    let mut args = crate::argument::Arguments::from_owned_vecs(
+        Vec::new(),
+        None,
+        None,
         jit_few_keywords,
         has_receiver,
-    )
+    )?;
+    args.fill_and_freeze_from_shadow_pins(
+        args_base,
+        n_args,
+        names_base,
+        values_base,
+        nkw,
+        names_is_some,
+    )?;
+    Ok(args)
 }
 
 /// Pin the incoming `Arguments` Vecs and read the flags `funcrun_obj`
@@ -2332,9 +2313,9 @@ fn pin_funcrun_argument_vecs(
 }
 
 /// Rebuild `Arguments` from the shadow-stack pins taken before `createframe`.
-/// The copy loops live here so `funcrun` / `funcrun_obj` stay loop-free
-/// (`look_inside_graph` residualizes a loopy graph; `funcrun` is not
-/// `unroll_safe`).
+/// Allocates empty `Arguments` first so `New(Arguments)` never crosses
+/// unrooted raw-`Vec` storage (`look_inside_graph` residualizes loops;
+/// `funcrun` is not `unroll_safe`).
 #[inline(never)]
 fn arguments_from_funcrun_pins(
     args_base: usize,
@@ -2346,24 +2327,22 @@ fn arguments_from_funcrun_pins(
     methodcall: bool,
     names_is_some: bool,
 ) -> Result<crate::argument::Arguments, crate::PyError> {
-    let arguments_w = copy_shadow_slice(args_base, nargs);
-    let keyword_names_w = if names_is_some {
-        Some(copy_shadow_slice(names_base, nkw))
-    } else {
-        None
-    };
-    let keywords_w = if names_is_some {
-        Some(copy_shadow_slice(values_base, nkw))
-    } else {
-        None
-    };
-    crate::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        keyword_names_w,
-        keywords_w,
+    let mut args = crate::argument::Arguments::from_owned_vecs(
+        Vec::new(),
+        None,
+        None,
         jit_few_keywords,
         methodcall,
-    )
+    )?;
+    args.fill_and_freeze_from_shadow_pins(
+        args_base,
+        nargs,
+        names_base,
+        values_base,
+        nkw,
+        names_is_some,
+    )?;
+    Ok(args)
 }
 
 /// Pin each item of a tuple already rooted at `tuple_slot`.

@@ -975,22 +975,32 @@ impl Arguments {
                 "keyword_names_w and keywords_w must agree on Some/None"
             );
         }
+        let jit_few_keywords = match keyword_names_w {
+            None => true,
+            Some(names) => majit_rlib::jit::isconstant(&names.len()),
+        };
+        // `Arguments` is GC-allocated (`New(Arguments)` in JIT traces) while its
+        // owned `Vec<PyObjectRef>` fields use raw non-GC storage (`shadowstack.py`
+        // `push_roots` / `pop_roots`). Allocate `Self` empty first so a minor GC at
+        // `New(Arguments)` sees the live GC slices `args_w` / `keyword_names_w` /
+        // `keywords_w` in `gcmap` instead of leaving unrooted nursery pointers in
+        // raw Vec buffers before `freeze_gc_arrays` runs.
         let mut arguments = Self {
-            arguments_w: copy_object_slice(args_w),
-            keyword_names_w: keyword_names_w.map(copy_object_slice),
-            keywords_w: keywords_w.map(copy_object_slice),
+            arguments_w: Vec::new(),
+            keyword_names_w: None,
+            keywords_w: None,
             // argument.py `__init__` writes `_jit_few_keywords` after
             // `_combine_wrapped`; seed the same formula so the field is
             // defined before that helper runs.
-            jit_few_keywords: match keyword_names_w {
-                None => true,
-                Some(names) => majit_rlib::jit::isconstant(&names.len()),
-            },
+            jit_few_keywords,
             methodcall,
             arguments_w_gc: std::ptr::null_mut(),
             keyword_names_w_gc: std::ptr::null_mut(),
             keywords_w_gc: std::ptr::null_mut(),
         };
+        arguments.arguments_w = copy_object_slice(args_w);
+        arguments.keyword_names_w = keyword_names_w.map(copy_object_slice);
+        arguments.keywords_w = keywords_w.map(copy_object_slice);
         let w_function = w_function.unwrap_or(pyre_object::PY_NULL);
         arguments._combine_wrapped(w_stararg, w_starstararg, w_function)?;
         // argument.py — recompute after `_combine_wrapped`, since
@@ -1003,6 +1013,149 @@ impl Arguments {
         Ok(arguments)
     }
 
+    /// Allocate and publish the `make_sure_not_resized` GcArray twins and
+    /// reload the owned Vecs from already-normalized shadow-stack runs.
+    fn freeze_from_live_pins(
+        &mut self,
+        args_base: usize,
+        n_args: usize,
+        names_base: usize,
+        n_names: usize,
+        values_base: usize,
+        n_values: usize,
+        names_is_some: bool,
+        values_is_some: bool,
+    ) -> Result<(), crate::PyError> {
+        let arguments_w: Vec<PyObjectRef> = (0..n_args)
+            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_base + i))
+            .collect();
+        self.arguments_w_gc = freeze_one_gc_array(&arguments_w);
+        if self.arguments_w_gc.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let args_gc_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::publish_roots(&[self.arguments_w_gc as PyObjectRef]);
+        let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
+            .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
+            .collect();
+        self.keyword_names_w_gc = freeze_one_gc_array(&keyword_names_w);
+        if self.keyword_names_w_gc.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let names_gc_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::publish_roots(&[self.keyword_names_w_gc as PyObjectRef]);
+        let keywords_w: Vec<PyObjectRef> = (0..n_values)
+            .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
+            .collect();
+        self.keywords_w_gc = freeze_one_gc_array(&keywords_w);
+        if self.keywords_w_gc.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let keywords_gc_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::publish_roots(&[self.keywords_w_gc as PyObjectRef]);
+        // Each header was published before the next `alloc_mro_block_gc`;
+        // one `normalize_published_run` before the slot reads.
+        pyre_object::gc_roots::normalize_roots(args_gc_slot, 3);
+        self.arguments_w_gc = gcarray_from_slot(args_gc_slot);
+        self.keyword_names_w_gc = gcarray_from_slot(names_gc_slot);
+        self.keywords_w_gc = gcarray_from_slot(keywords_gc_slot);
+        self.arguments_w = (0..n_args)
+            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_base + i))
+            .collect();
+        self.keyword_names_w = if names_is_some {
+            Some(
+                (0..n_names)
+                    .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        self.keywords_w = if values_is_some {
+            Some(
+                (0..n_values)
+                    .map(|i| pyre_object::gc_roots::shadow_stack_get(values_base + i))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// Populate `arguments_w` / `keyword_names_w` / `keywords_w` and their
+    /// `make_sure_not_resized` GcArray twins directly from already-pinned
+    /// shadow-stack runs (`shadowstack.py` `push_roots` / `pop_roots`).
+    ///
+    /// Look-inside JIT callers must allocate an empty `Arguments` struct first
+    /// (so `New(Arguments)` precedes any unrooted raw-`Vec` storage) and then
+    /// invoke this residual initializer with the caller's live shadow pins.
+    #[majit_macros::dont_look_inside]
+    pub fn fill_and_freeze_from_shadow_pins(
+        &mut self,
+        args_base: usize,
+        n_args: usize,
+        names_base: usize,
+        values_base: usize,
+        n_kw: usize,
+        names_is_some: bool,
+    ) -> Result<(), crate::PyError> {
+        let _roots = pyre_object::gc_roots::push_roots();
+        if n_args > 0 {
+            pyre_object::gc_roots::normalize_roots(args_base, n_args);
+        }
+        if n_kw > 0 {
+            pyre_object::gc_roots::normalize_roots(names_base, n_kw);
+            pyre_object::gc_roots::normalize_roots(values_base, n_kw);
+        }
+        self.freeze_from_live_pins(
+            args_base,
+            n_args,
+            names_base,
+            n_kw,
+            values_base,
+            n_kw,
+            names_is_some,
+            names_is_some,
+        )
+    }
+
+    /// Publish `self.arguments_w` onto the shadow stack as one normalized run
+    /// and return its base slot (`shadowstack.py` `push_roots`).
+    #[majit_macros::dont_look_inside]
+    pub fn pin_positional_to_shadow_stack(&self) -> usize {
+        let base = pyre_object::gc_roots::publish_roots(&self.arguments_w);
+        let n = self.arguments_w.len();
+        if n > 0 {
+            pyre_object::gc_roots::normalize_roots(base, n);
+        }
+        base
+    }
+
+    /// Dispatch keyword-bearing `Arguments` through `call_with_kwargs_in_ctx_impl`
+    /// from Rust so look-inside traces do not emit sequential
+    /// `gcarray_from_pyobject_vec` calls over unrooted raw Vecs.
+    /// Uses explicit `Result<PyObjectRef, crate::PyError>` (not the `PyResult`
+    /// alias) so `#[majit_macros::dont_look_inside]` emits the impl trampoline.
+    #[majit_macros::dont_look_inside]
+    pub fn call_function_with_kwargs(
+        &self,
+        func: PyObjectRef,
+    ) -> Result<PyObjectRef, crate::PyError> {
+        let names = self.keyword_names_w.as_deref().unwrap_or(&[]);
+        let values = self.keywords_w.as_deref().unwrap_or(&[]);
+        crate::call::call_with_kwargs_in_ctx_impl(
+            crate::call::getexecutioncontext(),
+            func,
+            &self.arguments_w,
+            names,
+            values,
+            true,
+            std::ptr::null_mut(),
+            self.methodcall,
+        )
+    }
+
     /// Rebuild the `make_sure_not_resized` GcArray twins from the owned Vecs.
     /// The Vec words are published as one run before the first normalize
     /// (`framework.py` `push_roots`); each twin is published before the next
@@ -1012,7 +1165,6 @@ impl Arguments {
     /// leave a usable `Arguments` with a null list.
     #[majit_macros::dont_look_inside]
     pub fn freeze_gc_arrays(&mut self) -> Result<(), crate::PyError> {
-        let _roots = pyre_object::gc_roots::push_roots();
         let names_is_some = self.keyword_names_w.is_some();
         let values_is_some = self.keywords_w.is_some();
         let names = self.keyword_names_w.as_deref().unwrap_or(&[]);
@@ -1020,6 +1172,14 @@ impl Arguments {
         let n_args = self.arguments_w.len();
         let n_names = names.len();
         let n_values = values.len();
+        if n_args == 0 && n_names == 0 && n_values == 0 {
+            let empty = pyre_object::object_array::prebuilt_empty_object_array();
+            self.arguments_w_gc = empty;
+            self.keyword_names_w_gc = empty;
+            self.keywords_w_gc = empty;
+            return Ok(());
+        }
+        let _roots = pyre_object::gc_roots::push_roots();
         let args_base = pyre_object::gc_roots::publish_roots(&self.arguments_w);
         let names_base = pyre_object::gc_roots::publish_roots(names);
         let values_base = pyre_object::gc_roots::publish_roots(values);
@@ -1037,65 +1197,23 @@ impl Arguments {
         let names_live = pyre_object::gc_roots::publish_roots(&keyword_names_w);
         let values_live = pyre_object::gc_roots::publish_roots(&keywords_w);
         pyre_object::gc_roots::normalize_roots(args_live, n_args + n_names + n_values);
-        let arguments_w: Vec<PyObjectRef> = (0..n_args)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_live + i))
-            .collect();
-        self.arguments_w_gc = freeze_one_gc_array(&arguments_w);
-        if self.arguments_w_gc.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let args_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.arguments_w_gc as PyObjectRef]);
-        let keyword_names_w: Vec<PyObjectRef> = (0..n_names)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(names_live + i))
-            .collect();
-        self.keyword_names_w_gc = freeze_one_gc_array(&keyword_names_w);
-        if self.keyword_names_w_gc.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let names_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.keyword_names_w_gc as PyObjectRef]);
-        let keywords_w: Vec<PyObjectRef> = (0..n_values)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(values_live + i))
-            .collect();
-        self.keywords_w_gc = freeze_one_gc_array(&keywords_w);
-        if self.keywords_w_gc.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let keywords_gc_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::publish_roots(&[self.keywords_w_gc as PyObjectRef]);
-        // Each header was published before the next `alloc_mro_block_gc`;
-        // one `normalize_published_run` before the slot reads.
-        pyre_object::gc_roots::normalize_roots(args_gc_slot, 3);
-        self.arguments_w_gc = gcarray_from_slot(args_gc_slot);
-        self.keyword_names_w_gc = gcarray_from_slot(names_gc_slot);
-        self.keywords_w_gc = gcarray_from_slot(keywords_gc_slot);
-        self.arguments_w = (0..n_args)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(args_live + i))
-            .collect();
-        self.keyword_names_w = if names_is_some {
-            Some(
-                (0..n_names)
-                    .map(|i| pyre_object::gc_roots::shadow_stack_get(names_live + i))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        self.keywords_w = if values_is_some {
-            Some(
-                (0..n_values)
-                    .map(|i| pyre_object::gc_roots::shadow_stack_get(values_live + i))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        Ok(())
+        self.freeze_from_live_pins(
+            args_live,
+            n_args,
+            names_live,
+            n_names,
+            values_live,
+            n_values,
+            names_is_some,
+            values_is_some,
+        )
     }
 
-    /// Owned-Vec constructor used by CALL_KW packing (`arguments_from_call_kw`)
-    /// and the match_signature walker. `__init__` without star expansion.
+    /// Owned-Vec constructor used by host callers (`inline_call`,
+    /// `replace_arguments`, unit tests). `__init__` without star expansion.
+    /// Look-inside JIT paths call `Arguments::from_owned_vecs(Vec::new(),
+    /// None, None, ...)` first (allocating `New(Arguments)` with no unrooted
+    /// raw Vecs) and then populate via `fill_and_freeze_from_shadow_pins`.
     pub fn from_owned_vecs(
         arguments_w: Vec<PyObjectRef>,
         keyword_names_w: Option<Vec<PyObjectRef>>,
@@ -1150,11 +1268,35 @@ impl Arguments {
             w_starstararg.unwrap_or(pyre_object::PY_NULL),
             w_function,
         ]);
-        let w_function = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
         // argument.py — `if w_stararg is not None: self._combine_starargs_wrapped(...)`.
         if let Some(w_star) = w_stararg {
+            let kw_names_base = self
+                .keyword_names_w
+                .as_deref()
+                .map(pyre_object::gc_roots::publish_roots);
+            let kw_values_base = self
+                .keywords_w
+                .as_deref()
+                .map(pyre_object::gc_roots::publish_roots);
+            if let Some(nb) = kw_names_base {
+                let n_names = self
+                    .keyword_names_w
+                    .as_deref()
+                    .map_or(0, <[PyObjectRef]>::len);
+                let n_values = self.keywords_w.as_deref().map_or(0, <[PyObjectRef]>::len);
+                pyre_object::gc_roots::normalize_roots(nb, n_names + n_values);
+            } else if let Some(vb) = kw_values_base {
+                let n_values = self.keywords_w.as_deref().map_or(0, <[PyObjectRef]>::len);
+                pyre_object::gc_roots::normalize_roots(vb, n_values);
+            }
             let w_function = pyre_object::gc_roots::shadow_stack_get(root_base + 1);
             combine_starargs_wrapped(&mut self.arguments_w, w_star, w_function)?;
+            if let (Some(nb), Some(names)) = (kw_names_base, self.keyword_names_w.as_deref_mut()) {
+                pyre_object::gc_roots::shadow_stack_copy_range(nb, names);
+            }
+            if let (Some(vb), Some(values)) = (kw_values_base, self.keywords_w.as_deref_mut()) {
+                pyre_object::gc_roots::shadow_stack_copy_range(vb, values);
+            }
         }
         // argument.py — `if w_starstararg is not None: self._combine_starstarargs_wrapped(...)`.
         // Materialize keyword_names_w / keywords_w as empty Vecs if the
@@ -4529,5 +4671,81 @@ mod tests {
         PENDING.with(|p| p.set(false));
         majit_gc::set_active_raise_memory_error(None);
         majit_gc::set_active_exception_occurred(None);
+    }
+
+    #[test]
+    fn fill_and_freeze_from_shadow_pins_populates_vecs_and_gc_twins() {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let a0 = pyre_object::w_int_new(11);
+        let a1 = pyre_object::w_str_new("pos");
+        let k0 = pyre_object::w_str_new("kw");
+        let v0 = pyre_object::w_int_new(22);
+
+        let args_base = pyre_object::gc_roots::pin_roots(&[a0, a1]);
+        let names_base = pyre_object::gc_roots::pin_roots(&[k0]);
+        let values_base = pyre_object::gc_roots::pin_roots(&[v0]);
+
+        let mut no_kw = Arguments {
+            arguments_w: Vec::new(),
+            keyword_names_w: None,
+            keywords_w: None,
+            jit_few_keywords: true,
+            methodcall: false,
+            arguments_w_gc: std::ptr::null_mut(),
+            keyword_names_w_gc: std::ptr::null_mut(),
+            keywords_w_gc: std::ptr::null_mut(),
+        };
+        no_kw
+            .fill_and_freeze_from_shadow_pins(args_base, 2, names_base, values_base, 0, false)
+            .expect("empty-kwargs pin fill");
+        assert_eq!(no_kw.arguments_w, vec![a0, a1]);
+        assert!(no_kw.keyword_names_w.is_none());
+        assert!(no_kw.keywords_w.is_none());
+        unsafe {
+            assert_eq!((*no_kw.arguments_w_gc).as_slice(), &[a0, a1]);
+            assert_eq!((*no_kw.keyword_names_w_gc).len(), 0);
+            assert_eq!((*no_kw.keywords_w_gc).len(), 0);
+        }
+
+        let mut with_kw = Arguments {
+            arguments_w: Vec::new(),
+            keyword_names_w: None,
+            keywords_w: None,
+            jit_few_keywords: true,
+            methodcall: true,
+            arguments_w_gc: std::ptr::null_mut(),
+            keyword_names_w_gc: std::ptr::null_mut(),
+            keywords_w_gc: std::ptr::null_mut(),
+        };
+        with_kw
+            .fill_and_freeze_from_shadow_pins(args_base, 2, names_base, values_base, 1, true)
+            .expect("with-kwargs pin fill");
+        assert_eq!(with_kw.arguments_w, vec![a0, a1]);
+        assert_eq!(with_kw.keyword_names_w.as_deref(), Some(&[k0][..]));
+        assert_eq!(with_kw.keywords_w.as_deref(), Some(&[v0][..]));
+        unsafe {
+            assert_eq!((*with_kw.arguments_w_gc).as_slice(), &[a0, a1]);
+            assert_eq!((*with_kw.keyword_names_w_gc).as_slice(), &[k0]);
+            assert_eq!((*with_kw.keywords_w_gc).as_slice(), &[v0]);
+        }
+    }
+
+    #[test]
+    fn jit_trace_fnaddrs_binds_arguments_residual_methods() {
+        let fnaddrs = crate::jit_fnaddr::jit_trace_fnaddrs();
+        for suffix in [
+            "::Arguments::fill_and_freeze_from_shadow_pins",
+            "::Arguments::pin_positional_to_shadow_stack",
+            "::Arguments::call_function_with_kwargs",
+        ] {
+            let entry = fnaddrs
+                .iter()
+                .find(|(path, _)| path.ends_with(suffix))
+                .unwrap_or_else(|| panic!("missing jit_trace_fnaddrs binding for {suffix}"));
+            assert_ne!(
+                entry.1, 0,
+                "jit_trace_fnaddrs binding for {suffix} must be nonzero"
+            );
+        }
     }
 }

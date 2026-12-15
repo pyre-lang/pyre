@@ -3897,3 +3897,68 @@ finally:
         "refresh_arguments_from_roots must copy keyword_names_w after the profile hooks",
     );
 }
+
+/// Regression for JIT `Arguments` construction crossing a collecting
+/// `New(Arguments)` nursery allocation with unrooted raw `Vec` buffers:
+/// `HOPELESS` builtins (`str.startswith`) and `CALL_KW` calls under tight
+/// nursery flips + retired-nursery poisoning/mprotect must see forwarded
+/// operands rather than dangling nursery pointers.
+#[test]
+fn arguments_jit_hopeless_builtin_and_call_kw_survive_nursery_flip() {
+    const CHILD: &str = "PYRE_ARGS_JIT_NURSERY_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "arguments_jit_hopeless_builtin_and_call_kw_survive_nursery_flip",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("PYPY_GC_NURSERY", "64k")
+            .env("PYPY_GC_DEBUG", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated JIT Arguments nursery-flip GC regression");
+        assert!(
+            output.status.success(),
+            "JIT Arguments read a stale nursery pointer:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+prefix = "test"
+names = [f"test_{i}" for i in range(60)] + [f"helper_{i}" for i in range(60)]
+
+def should_include(attrname):
+    return attrname.startswith(prefix)
+
+matched = 0
+for _ in range(200):
+    res = list(filter(should_include, names))
+    assert len(res) == 60
+    matched += len(res)
+assert matched == 12000
+
+def combine(item, tag=""):
+    return f"{tag}:{item}"
+
+kw_hits = 0
+for round_idx in range(150):
+    items = [f"item_{round_idx}_{j}" for j in range(40)]
+    for idx, item in enumerate(items):
+        out = combine(item, tag=f"t{idx}")
+        assert out.startswith("t")
+    ordered = sorted(items, reverse=True)
+    assert len(ordered) == 40
+    kw_hits += len(ordered)
+assert kw_hits == 6000
+"#,
+        "arguments_jit_nursery_flip.py",
+        "JIT Arguments nursery-flip rooting",
+        "HOPELESS builtin and CALL_KW Arguments paths must survive nursery collections",
+    );
+}

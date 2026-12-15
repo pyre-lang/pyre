@@ -4788,13 +4788,10 @@ pub fn funccall_valuestack(
     // (carries methodcall + w_function for diagnostics) and dispatch through
     // Function.call_args (`getcode().funcrun`).
     //
-    // `make_arguments` and `dropvalues` do not allocate, and every
-    // `function_call_args` branch publishes the positional slice before its
-    // first collecting call (`call_function_impl_result`,
-    // `fill_user_function_args`, `user_function_too_many_error`).  Keyword
-    // names and values live in native Vecs the root walker does not see;
-    // pin them with the positionals and `func` and copy them back before
-    // `function_call_args` (`Arguments::from_owned_vecs`).  HOPELESS
+    // Pin `Arguments.arguments_w` with `pin_positional_to_shadow_stack` and
+    // rebuild inside `fill_and_freeze_from_shadow_pins` after allocating an
+    // empty `Arguments`, so `New(Arguments)` never crosses unrooted raw-`Vec`
+    // buffers (`shadowstack.py` `push_roots` / `pop_roots`). HOPELESS
     // builtins (`make_builtin_function`, arity 0x400) always land here
     // because `nargs == 0x400` never matches `fastcall_N`.
     let _roots = pyre_object::gc_roots::push_roots();
@@ -4808,42 +4805,21 @@ pub fn funccall_valuestack(
                 return pyre_object::PY_NULL;
             }
         };
-    let npos = args.arguments_w.len();
-    let names_is_some = args.keyword_names_w.is_some();
-    let nkw = crate::argument::arguments_keyword_count(&args);
-    let jit_few_keywords = args.jit_few_keywords;
-    let methodcall_flag = args.methodcall;
-    let args_base = _roots.pin_roots(&args.arguments_w);
-    let names_base = _roots.pin_roots(args.keyword_names_w.as_deref().unwrap_or(&[]));
-    let values_base = _roots.pin_roots(args.keywords_w.as_deref().unwrap_or(&[]));
+    let args_base = args.pin_positional_to_shadow_stack();
     unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-    let mut arguments_w = vec![pyre_object::PY_NULL; npos];
-    pyre_object::gc_roots::shadow_stack_copy_range_into_vec(args_base, &mut arguments_w);
-    let mut keyword_names_w = vec![pyre_object::PY_NULL; nkw];
-    pyre_object::gc_roots::shadow_stack_copy_range_into_vec(names_base, &mut keyword_names_w);
-    let mut keywords_w = vec![pyre_object::PY_NULL; nkw];
-    pyre_object::gc_roots::shadow_stack_copy_range_into_vec(values_base, &mut keywords_w);
-    let args = match crate::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        if names_is_some {
-            Some(keyword_names_w)
-        } else {
-            None
-        },
-        if names_is_some {
-            Some(keywords_w)
-        } else {
-            None
-        },
-        jit_few_keywords,
-        methodcall_flag,
-    ) {
-        Ok(args) => args,
-        Err(e) => {
-            crate::call::set_call_error(e);
-            return pyre_object::PY_NULL;
-        }
-    };
+    let mut args =
+        match crate::argument::Arguments::from_owned_vecs(Vec::new(), None, None, true, methodcall)
+        {
+            Ok(args) => args,
+            Err(e) => {
+                crate::call::set_call_error(e);
+                return pyre_object::PY_NULL;
+            }
+        };
+    if let Err(e) = args.fill_and_freeze_from_shadow_pins(args_base, nargs, 0, 0, 0, false) {
+        crate::call::set_call_error(e);
+        return pyre_object::PY_NULL;
+    }
     match crate::call::function_call_args(_roots.get(root_base), &args) {
         Ok(v) => v,
         Err(e) => {
