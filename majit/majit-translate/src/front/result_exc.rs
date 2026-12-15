@@ -2083,25 +2083,30 @@ fn collect_shell_region(
     region
 }
 
+/// Incoming links of `block` from startblock-reachable predecessors
+/// (`FunctionGraph.iterlinks`; `mkentrymap`). A block left in storage
+/// that no reachable link leaves is not a predecessor.
 fn links_into(graph: &FunctionGraph, block: usize) -> Vec<(usize, &Link)> {
-    graph
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(pred, body)| {
-            body.exits
-                .iter()
-                .filter(move |link| link.target.0 == block)
-                .map(move |link| (pred, link))
-        })
-        .collect()
+    let mut links = Vec::new();
+    for pred in graph.iterblocks_order() {
+        let Some(body) = graph.blocks.get(pred.0) else {
+            continue;
+        };
+        for link in &body.exits {
+            if link.target.0 == block {
+                links.push((pred.0, link));
+            }
+        }
+    }
+    links
 }
 
 /// Every incoming link of a non-root region block must pass a tracked
 /// shell of this match in that argument position (`split_block` keeps
 /// each argument's mapping; `checkgraph` merge through block inputs;
 /// `remove_dead_exceptions` shared exception targets;
-/// `Replayer.guessexception`). `region` is the union of every live-shell
+/// `Replayer.guessexception`). Incoming links are `mkentrymap`'s, from
+/// `FunctionGraph.iterlinks`. `region` is the union of every live-shell
 /// handler region of one exception-sum match; a predecessor in any of
 /// those regions is acceptable. A forwarding block is checked even when
 /// it has no field read of its own, when `handler_inputarg_is_live`
@@ -30910,6 +30915,18 @@ mod exception_sum_match_installer_tests {
         Link::from_variables(graph, args, target, Some(ExitCase::Bool(flag)))
     }
 
+    /// Startblock-reachable predecessor of `into` off the diamond Ok arm
+    /// (`FunctionGraph.iterlinks`; `follow_single_exit` on the call).
+    fn reachable_outside_pred(graph: &mut FunctionGraph, switch: BlockId, into: BlockId) {
+        let (other, _) = graph.create_block_with_arg_vars(0);
+        let arg = graph
+            .push_op_var(other, OpKind::ConstInt(7), true)
+            .expect("const");
+        graph.set_goto(other, into, vec![arg]);
+        let ok = graph.blocks[switch.0].exits[0].target;
+        graph.set_goto(ok, other, vec![]);
+    }
+
     #[test]
     fn live_result_thread_is_rejected() {
         let (_hint, sum) = one_marked("synth::E", &["A"]);
@@ -31516,6 +31533,40 @@ mod exception_sum_match_installer_tests {
         open.graph.set_return(succ, Some(pos0));
         open.graph.set_goto(handler, mid, vec![inputs[0].clone()]);
         open.graph.set_goto(mid, succ, vec![mid_in[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, mid);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert_refused(&mut open, &sum, "not the tracked handler region");
+    }
+
+    #[test]
+    fn forwarded_shell_through_disconnected_predecessor_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("forwarded_disconnected_pred");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (mid, mid_in) = open.graph.create_block_with_arg_vars(1);
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let pos0 = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(pos0.clone()));
+        open.graph.set_goto(handler, mid, vec![inputs[0].clone()]);
+        open.graph.set_goto(mid, succ, vec![mid_in[0].clone()]);
         let (other, other_in) = open.graph.create_block_with_arg_vars(1);
         open.graph.set_goto(other, mid, vec![other_in[0].clone()]);
         open.graph.set_control_flow_metadata(
@@ -31527,7 +31578,28 @@ mod exception_sum_match_installer_tests {
                 handler,
             )],
         );
-        assert_refused(&mut open, &sum, "not the tracked handler region");
+        assert!(
+            install(&mut open, &sum)
+                .expect("disconnected predecessor of a live shell lowers")
+                .is_some(),
+            "disconnected predecessor of a live shell was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let mid = open.graph.blocks[handler.0].exits[0].target;
+        let succ = open.graph.blocks[mid.0].exits[0].target;
+        let input = &open.graph.blocks[succ.0].inputargs[0];
+        assert_eq!(
+            field_read_of(&open.graph, succ, &pos0),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_var(&open.graph, succ).as_ref(),
+            Some(input),
+            "{}",
+            open.graph.dump()
+        );
     }
 
     #[test]
@@ -31544,8 +31616,7 @@ mod exception_sum_match_installer_tests {
         let (join, _join_in) = open.graph.create_block_with_arg_vars(1);
         seal(&mut open.graph, join, 1);
         open.graph.set_goto(handler, join, vec![inputs[0].clone()]);
-        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
-        open.graph.set_goto(other, join, vec![other_in[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, join);
         open.graph.set_control_flow_metadata(
             open.err,
             Some(ExitSwitch::Value(disc)),
@@ -31710,9 +31781,7 @@ mod exception_sum_match_installer_tests {
             .set_goto(handler0, shared, vec![inputs0[0].clone()]);
         open.graph
             .set_goto(handler1, shared, vec![inputs1[0].clone()]);
-        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
-        open.graph
-            .set_goto(other, shared, vec![other_in[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, shared);
         open.graph.set_control_flow_metadata(
             open.err,
             Some(ExitSwitch::Value(disc)),
@@ -31751,8 +31820,7 @@ mod exception_sum_match_installer_tests {
             .expect("const");
         open.graph.set_return(succ, Some(pos0));
         open.graph.set_goto(handler, succ, vec![inputs[0].clone()]);
-        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
-        open.graph.set_goto(other, succ, vec![other_in[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, succ);
         open.graph.set_control_flow_metadata(
             open.err,
             Some(ExitSwitch::Value(disc)),
