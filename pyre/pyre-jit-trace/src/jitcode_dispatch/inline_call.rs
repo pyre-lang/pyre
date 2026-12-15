@@ -27925,16 +27925,37 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
     /// Drop every live sub-walk frame. `SwitchToBlackhole` /
     /// `TraceTooLong` leave the canonical portal for
     /// `initialize_state_from_start`; other unwinds close it once
-    /// (`popframe`).
+    /// (`popframe`). A frame owns a portal either through `portal_jd_no` or
+    /// as the child of a parent suspended with `PortalCall`, whose canonical
+    /// portal `note_inline_subwalk_start` pushed.
     fn unwind_all_frames(&mut self, close_open_portals: bool) {
         self.exchange.completed.clear();
         let close_portal = close_open_portals && !abort_blackhole_latched();
         while !self.frames.is_empty() {
             let frame = self.pop_frame();
-            if close_portal && frame.portal_jd_no.is_some() {
+            if !close_portal {
+                continue;
+            }
+            if frame.portal_jd_no.is_some() {
                 crate::state::note_inline_subwalk_end();
+            } else if self.frames.last().is_some_and(|parent| {
+                parent.resume_residual_by_dest_write == ResidualDestWrite::PortalCall
+            }) {
+                super::close_nested_recursive_portal(true);
             }
         }
+    }
+
+    /// [`Self::unwind_all_frames`] once the completed child is already
+    /// popped and its parent's `dest_kind` taken. A `PortalCall` child's
+    /// canonical portal (`note_inline_subwalk_start`) is then still the
+    /// innermost open frame; `popframe` closes it before the frames still on
+    /// the stack.
+    fn unwind_all_frames_after_child(&mut self, dest_kind: ResidualDestWrite) {
+        if dest_kind == ResidualDestWrite::PortalCall && !abort_blackhole_latched() {
+            super::close_nested_recursive_portal(true);
+        }
+        self.unwind_all_frames(true);
     }
 
     /// `SwitchToBlackhole` never reaches `ExecutionContext.leave`. Restore
@@ -28916,7 +28937,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     // `pyjitpl.py MIFrame.do_residual_or_indirect_call`
@@ -28988,7 +29009,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                     }
                     if unwind_dest_write {
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return match result {
                             Ok(_) => Err(DispatchError::UnexpectedVoidSubReturn { pc: caller_pc }),
                             Err(error) => Err(error),
@@ -29016,7 +29037,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                         let _ = return_pin;
                         if let Some(symbolic) = abort_perform_call {
-                            self.unwind_all_frames(true);
+                            self.unwind_all_frames_after_child(dest_kind);
                             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
                                 pc: caller_pc,
                                 symbolic,
@@ -29037,7 +29058,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                      applied an effect with no latched image caller_pc={caller_pc}"
                                 );
                             }
-                            self.unwind_all_frames(true);
+                            self.unwind_all_frames_after_child(dest_kind);
                             return result.map(|outcome| (outcome, class_state));
                         }
                         parent.pc = caller_pc;
@@ -29098,7 +29119,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                  an effect with no latched image caller_pc={caller_pc}"
                             );
                         }
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     SUBWALK_CALL_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
