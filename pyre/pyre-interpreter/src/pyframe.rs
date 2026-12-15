@@ -1718,9 +1718,16 @@ pub unsafe fn alloc_fixed_array_with_header(
 /// (`FIXED_ARRAY_ITEMS_OFFSET`). `ll_new_items_array` is the list-items
 /// `ItemsBlock` twin and is crate-private to pyre-object.
 ///
+/// `_ll_malloc_varsize` raises MemoryError (`GcAllocOutcome::allocated_or_raise`).
+/// `Failed` leaves MemoryError pending and returns null without the host
+/// `alloc_fixed_array_with_header` fallback; only `NoRoute` takes that
+/// fallback. Callers that can raise (`_parse`, `createframe_obj`,
+/// `finish_for_call_with_globals_obj`) propagate `fetch_memory_error`.
+///
 /// # Safety
 /// `count` is the frame locals array length. The returned block is unpublished
-/// until the caller roots it.
+/// until the caller roots it. A null return with `gc_alloc_failed_pending` is
+/// a refused allocation.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
 pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObjectArray {
@@ -1731,7 +1738,7 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
         pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
         payload,
     ))
-    .allocated_or_abort(payload)
+    .allocated_or_raise()
     .unwrap_or(std::ptr::null_mut());
     if !raw.is_null() {
         // Nursery memory is not zero-filled. The length and every item are
@@ -1747,6 +1754,9 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
             }
         }
         return arr;
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return std::ptr::null_mut();
     }
     unsafe { alloc_fixed_array_with_header(len, pyre_object::PY_NULL) }
 }

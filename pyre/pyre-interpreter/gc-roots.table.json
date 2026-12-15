@@ -8456,7 +8456,7 @@
       "live": [
         "fill"
       ],
-      "line": 1772,
+      "line": 1782,
       "col": 12
     },
     {
@@ -8471,13 +8471,13 @@
       "live": [
         "fill"
       ],
-      "line": 1776,
+      "line": 1786,
       "col": 48
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4549",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4559",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "alloc_frame_locals_array_clear",
@@ -8486,13 +8486,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4565,
+      "line": 4575,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4549",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4559",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "alloc_frame_locals_array",
@@ -8501,13 +8501,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4567,
+      "line": 4577,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::__init__",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4549",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::__init__@4559",
       "fn_ident": "__init__",
       "impl_self": "PyFrame",
       "segment": "set_w_globals",
@@ -8516,13 +8516,13 @@
       "live": [
         "outer_func"
       ],
-      "line": 4601,
+      "line": 4611,
       "col": 12
     },
     {
       "file": "pyre/pyre-interpreter/src/pyframe.rs",
       "func": "pyre_interpreter::pyframe::<Impl>::fset_f_trace",
-      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6201",
+      "func_key": "pyre_interpreter::pyframe::<Impl>::fset_f_trace@6211",
       "fn_ident": "fset_f_trace",
       "impl_self": "PyFrame",
       "segment": "getorcreate_debug_data",
@@ -8531,7 +8531,7 @@
       "live": [
         "w_trace"
       ],
-      "line": 6206,
+      "line": 6216,
       "col": 20
     },
     {
