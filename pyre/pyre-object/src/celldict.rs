@@ -1757,14 +1757,14 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
             crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
             return Some((k.0, v));
         }
-        let strategy = crate::dictmultiobject::w_module_dict_module_strategy_mut(w_dict);
         let storage = crate::dictmultiobject::w_module_dict_module_storage_mut(w_dict);
         let (key, cell) = storage.pop()?;
-        strategy.mutated();
-        crate::dictmultiobject::w_dict_bump_keys_version(w_dict);
         let roots = crate::gc_roots::push_roots();
-        let cell_slot = roots.pin_roots(&[cell]);
-        let block_slot = roots.pin_roots(&[key.0 as PyObjectRef]);
+        let dict_slot = roots.pin_roots(&[w_dict, cell, key.0 as PyObjectRef]);
+        let cell_slot = dict_slot + 1;
+        let block_slot = dict_slot + 2;
+        crate::dictmultiobject::w_module_dict_module_strategy_mut(roots.get(dict_slot)).mutated();
+        crate::dictmultiobject::w_dict_bump_keys_version(roots.get(dict_slot));
         let key_slot = roots.pin_roots(&[_wrapkey(
             roots.get(block_slot) as *mut crate::unicodeobject::Utf8Str
         )]);
@@ -1794,8 +1794,9 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
                 cells.push(cell);
             }
         }
-        let cells_base = roots.pin_roots(&cells);
-        let blocks_base = roots.pin_roots(&key_blocks);
+        let cells_base = roots.publish(&cells);
+        let blocks_base = roots.publish(&key_blocks);
+        roots.normalize(cells_base, cells.len() + key_blocks.len());
         let mut key_slots = Vec::with_capacity(key_blocks.len());
         let mut value_slots = Vec::with_capacity(key_blocks.len());
         for i in 0..key_blocks.len() {
@@ -1838,9 +1839,10 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
                 cells.push(cell);
             }
         }
-        let cells_base = roots.pin_roots(&cells);
-        let blocks_base = roots.pin_roots(&key_blocks);
-        let mut kept_blocks = Vec::new();
+        let cells_base = roots.publish(&cells);
+        let blocks_base = roots.publish(&key_blocks);
+        roots.normalize(cells_base, cells.len() + key_blocks.len());
+        let mut kept: Vec<usize> = Vec::new();
         let mut value_slots = Vec::new();
         for i in 0..key_blocks.len() {
             let unwrapped = unwrap_cell(roots.get(cells_base + i));
@@ -1850,10 +1852,9 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
             if unwrapped.is_null() {
                 continue;
             }
-            kept_blocks.push(roots.get(blocks_base + i));
+            kept.push(blocks_base + i);
             value_slots.push(roots.pin_roots(&[unwrapped]));
         }
-        let kept_base = roots.pin_roots(&kept_blocks);
         let strategy = crate::dictmultiobject::unicode_dict_strategy_ref();
         let new_slot = roots.publish(&[crate::dictmultiobject::w_dict_new_with(
             strategy,
@@ -1861,7 +1862,7 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
         )]);
         for i in 0..value_slots.len() {
             let key_slot = roots.pin_roots(&[_wrapkey(
-                roots.get(kept_base + i) as *mut crate::unicodeobject::Utf8Str
+                roots.get(kept[i]) as *mut crate::unicodeobject::Utf8Str
             )]);
             crate::dictmultiobject::w_dict_store(
                 roots.get(new_slot),

@@ -102,6 +102,30 @@ impl crate::rordereddict::DirectCompare for ObjectKey {
     }
 }
 
+/// Probe whose address is re-read from a shadow-stack slot on every
+/// comparison. `rordereddict.py` `ll_dict_lookup` keeps `key` as a live
+/// GC var; `framework.py` `gct_direct_call` / shadowstack `push_roots` /
+/// `pop_roots` reloads it after every `keyeq`.
+struct RootedObjectKey {
+    slot: usize,
+}
+
+impl crate::rordereddict::Equivalent<ObjectKey> for RootedObjectKey {
+    #[inline]
+    fn direct_compare(&self, k: &ObjectKey) -> bool {
+        if crate::interp_exceptions::rpyexc_occurred() {
+            return false;
+        }
+        std::ptr::eq(crate::gc_roots::shadow_stack_get(self.slot), k.0)
+    }
+
+    #[inline]
+    fn equivalent(&self, k: &ObjectKey) -> bool {
+        // Stored-left, matching `ObjectKey::eq` / `keyeq(checkingkey, key)`.
+        unsafe { dict_keys_equal(k.0, crate::gc_roots::shadow_stack_get(self.slot)) }
+    }
+}
+
 /// `BytesDictStrategy` key: the `str` the `W_BytesObject` holds.
 ///
 /// `unerase` yields that block; `wrap` builds a `bytes` object on it
@@ -2797,8 +2821,9 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
             values.push(*v);
         }
     }
-    let values_base = roots.pin_roots(&values);
-    let blocks_base = roots.pin_roots(&key_blocks);
+    let values_base = roots.publish(&values);
+    let blocks_base = roots.publish(&key_blocks);
+    roots.normalize(values_base, values.len() + key_blocks.len());
     // `celldict.py switch_to_object_strategy`: `get_empty_storage`, then
     // the `_wrapkey` / `unwrap_cell` copy into `d_new`. Box the empty
     // `RDict` so `_ll_malloc_entries` stores the array into a
@@ -3266,16 +3291,18 @@ unsafe fn w_module_dict_delitem_str_internal(
     if w_module_dict_is_object_strategy(obj) {
         // `baseobjspace.py` `W_Root.deldictvalue`: `space.delitem(w_dict,
         // space.newtext(attr))` — a collectable probe, then the object-
-        // strategy wrapped-key delete.
-        let mut w_key = crate::unicodeobject::w_str_from_wtf8_managed_borrowed(key);
-        let mut obj = _module_guard.root(0);
-        let removed = crate::with_roots!(obj, w_key => {
-            let (object_key, hash) = object_key_for(w_key);
-            obj = _module_guard.root(0);
-            w_module_dict_object_storage_mut(obj).remove_with_hash(hash as u64, &object_key)
-        });
+        // strategy wrapped-key delete. The probe stays a shadow-stack
+        // slot for the whole lookup (`ll_dict_lookup` reloads `key`
+        // after `keyeq`).
+        let w_key = crate::unicodeobject::w_str_from_wtf8_managed_borrowed(key);
+        let roots = crate::gc_roots::push_roots();
+        let obj_slot = roots.pin_roots(&[_module_guard.root(0), w_key]);
+        let key_slot = obj_slot + 1;
+        let (_, hash) = object_key_for(roots.get(key_slot));
+        let removed = w_module_dict_object_storage_mut(roots.get(obj_slot))
+            .remove_with_hash(hash as u64, &RootedObjectKey { slot: key_slot });
         if let Some(removed) = removed {
-            w_dict_bump_keys_version(obj);
+            w_dict_bump_keys_version(roots.get(obj_slot));
             return Some(removed);
         }
         return None;

@@ -164,19 +164,21 @@ m = types.ModuleType("m")
 d = m.__dict__
 k = "".join(["ab", "cd"])
 d[k] = 1
-print([x is k for x in d if x == k])
+assert [x is k for x in d if x == k] == [True], "caller key identity kept"
 s = "".join(["\ud800", "x"])
 d[s] = 2
-print([x is s for x in d if x == s])
+assert [x is s for x in d if x == s] == [True], "surrogate key identity kept"
 m2 = types.ModuleType("m2")
 d2 = m2.__dict__
 k2 = "".join(["ab", "cd"])
 d2[k2] = 1
-print(next(x for x in d if x == "abcd") is next(x for x in d2 if x == "abcd"))
+assert next(x for x in d if x == "abcd") is not next(
+    x for x in d2 if x == "abcd"
+), "independent wraps per module dict"
 d[1] = 0
 del d[s]
-print(s in d)
+assert s not in d, "deleted surrogate is gone"
 delattr(m, "abcd")
-print(hasattr(m, "abcd"))
+assert not hasattr(m, "abcd"), "delattr dropped abcd"
 
 print("OK")
