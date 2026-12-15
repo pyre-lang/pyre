@@ -783,22 +783,20 @@ jobs:
         fi
         if [ "${{ runner.os }}" = "Linux" ]; then
           set -o pipefail
-          # Isolate `pyre-jit-trace`'s build script (either `cache-restore` or
-          # the ~6.7 GiB `prepass-module` fallback) from the workspace
-          # test-harness compiles/links (`majit-translate`, `majit-metainterp`,
-          # `pyre-interpreter`, `pyre-module`) so the two never overlap on the
-          # 16 GiB `ubuntu-24.04` runner and OOM-kill the worker VM. Both passes
-          # name the exact same `--all --features --exclude` flags so Cargo
-          # unifies features identically and Phase 2 recompiles zero crates from
-          # Phase 1. `-j 2` caps concurrent heavy `rustc`/GNU `ld` processes
-          # while `rustc`'s internal `codegen-units` still saturates all 4 vCPUs.
+          # Phase 1: isolate `pyre-jit-trace`'s build script via `cargo check`
+          # (no target LLVM codegen or test-binary links, so the ~6.7 GiB
+          # `prepass-module` fallback runs alone on the 16 GiB runner without
+          # duplicating target compiles of `pyre-object`, `pyre-interpreter`,
+          # `pyre-module`, and `pyre-jit-trace` under a non-workspace dev-dep
+          # feature hash). Once Phase 1 succeeds, `target/pyre-jit-trace-cache`
+          # holds the exact `pyre-module` entry for this host/target, so Phase 2
+          # always builds the full workspace once in `cache-restore` mode.
+          cache_ready=0
           if [ "${{ steps.jit-trace-cache.outputs.cache-hit }}" = "true" ]; then
             log="$(mktemp)"
-            if cargo test --all --no-run -j 2 --no-default-features \
-              --features "dynasm,cpyext,pyre-module,cache-restore" \
-              --exclude majit-backend-wasm \
-              --test llbc_fingerprint_format_test 2>&1 | tee "$log"; then
-              prepass_feature="cache-restore"
+            if cargo check -j 2 -p pyre-jit-trace --lib --no-default-features \
+              --features "dynasm,pyre-module,cache-restore" 2>&1 | tee "$log"; then
+              cache_ready=1
             elif grep -Eq "no cached prepass entry exists for key|cache-restore mode cannot run while" "$log"; then
               echo "::notice::Linux cargo-test prepass cache-restore missed; falling back to full prepass-module"
             else
@@ -807,15 +805,46 @@ jobs:
             fi
             rm -f "$log"
           fi
-          if [ "$prepass_feature" = "prepass-module" ]; then
-            cargo test --all --no-run -j 2 --no-default-features \
-              --features "dynasm,cpyext,pyre-module,prepass-module" \
-              --exclude majit-backend-wasm \
-              --test llbc_fingerprint_format_test
+          if [ "$cache_ready" -eq 0 ]; then
+            cargo check -j 2 -p pyre-jit-trace --lib --no-default-features \
+              --features "dynasm,pyre-module,prepass-module"
           fi
+          prepass_feature="cache-restore"
           cargo test --all --no-run -j 2 --no-default-features \
             --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
+          # Record the exact Phase 2 test binary paths for the two Linux-only
+          # `#[ignore]` gates below so they execute directly with zero Cargo
+          # feature re-unification / rebuilds.
+          eval "$(
+            cargo test --all --no-run --message-format=json --no-default-features \
+              --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
+              --exclude majit-backend-wasm "${extra_excludes[@]}" |
+              python3 -c '
+        import json, shlex, sys
+        found = {}
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
+                name = msg["target"]["name"]
+                if name in ("llbc_fingerprint_format_test", "vable_projection_census"):
+                    found[name] = msg["executable"]
+        for key, var in (
+            ("llbc_fingerprint_format_test", "llbc_bin"),
+            ("vable_projection_census", "vable_bin"),
+        ):
+            if key not in found:
+                sys.exit(f"missing test executable in cargo JSON output: {key}")
+            print(f"{var}={shlex.quote(found[key])}")
+        '
+          )"
+          test -x "$llbc_bin"
+          test -x "$vable_bin"
+          echo "llbc-fingerprint-test-bin=${llbc_bin}" >> "$GITHUB_OUTPUT"
+          echo "vable-census-test-bin=${vable_bin}" >> "$GITHUB_OUTPUT"
         else
           cargo test --all --no-run --no-default-features --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
@@ -899,10 +928,13 @@ jobs:
       # Match `Build test binaries (dynasm)`'s `--exclude majit-backend-wasm`
       # too: omitting it re-unifies workspace features and recompiles the
       # workspace (~4.1 min on ubuntu-24.04) just to run one 0.2s test.
+      # Run the exact Phase 2 test binary recorded by `Build test binaries
+      # (dynasm)` directly: `cargo test --all --test llbc_fingerprint_format_test`
+      # resolves only `pyre-jit-trace`'s dev-dependencies instead of the full
+      # workspace's, which recompiled `pyre-object`/`pyre-interpreter`/
+      # `pyre-module`/`pyre-jit-trace` and re-ran the prepass.
       run: |
-        cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${{ steps.build-dynasm.outputs.prepass-feature }}" \
-          --exclude majit-backend-wasm \
-          --test llbc_fingerprint_format_test -- --ignored
+        "${{ steps.build-dynasm.outputs.llbc-fingerprint-test-bin }}" --ignored
 
     - name: Only frame construction accesses PyFrame virtualizable fields without a pointer (Linux only)
       # A red here means a virtualizable field of `PyFrame` is now reached off
@@ -916,11 +948,8 @@ jobs:
       # signature, and this is the corpus-level half.
       #
       # Reads the extracted LLBC that the steps above already downloaded — no
-      # corpus build, and no `charon pretty-print`. The test is `#[ignore]`d
-      # out of `cargo test --all` so the artefact walk does not share a
-      # process with the parallel suite; this step is the one run. Named
-      # under the same `--all` feature set as the steps above so it reuses
-      # what they compiled.
+      # corpus build, and no `charon pretty-print`. Executes the Phase 2 binary
+      # directly for the same reason as the fingerprint check above.
       #
       # The Linux gate is not an extraction limit: the property is
       # platform-independent, and so is the LLBC it reads. Running once is
@@ -929,9 +958,7 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        cargo test --all --no-default-features --features "dynasm,cpyext,pyre-module,${{ steps.build-dynasm.outputs.prepass-feature }}" \
-          --exclude majit-backend-wasm \
-          --test vable_projection_census -- --ignored --exact \
+        "${{ steps.build-dynasm.outputs.vable-census-test-bin }}" --ignored --exact \
           framebox_new_is_the_only_non_deref_pyframe_vable_projection
 
     - name: Build test binaries (cranelift)
