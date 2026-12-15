@@ -266,6 +266,13 @@ fn complete_pending_blocks(
         // each exception link is followed with the part of `s_exception`
         // its class catches, and that part is taken out for the links
         // after it.
+        //
+        // `flowin`'s `except BlockedInference` arms are not ported here:
+        // this pass annotates one graph at a time, so an input it was not
+        // handed stays `Impossible` as "not known yet", not as "never
+        // reached". Blocking on it (`consider_op`) would cut exits that the
+        // interprocedural annotator in `annrpython.rs` follows; that
+        // annotator owns BlockedInference.
         let mut s_exception = if block.canraise() {
             let bk = match bookkeeper {
                 Some(bk) => bk.clone(),

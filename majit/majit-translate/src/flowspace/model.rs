@@ -3695,6 +3695,12 @@ impl Hash for OpaqueConst {
     }
 }
 
+/// `float.__eq__(int)`: a finite float with no fractional part that
+/// holds exactly the integer `n`.
+fn float_equals_int(f: f64, n: &BigInt) -> bool {
+    f.is_finite() && f.fract() == 0.0 && num_traits::FromPrimitive::from_f64(f) == Some(n.clone())
+}
+
 impl PartialEq for ConstValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -4643,10 +4649,33 @@ impl ConstValue {
     }
 
     /// Python `==` for switch constants (`annrpython.py flowin`
-    /// `link.exitcase == s_exitswitch.const`; `False == 0`, `True == 1`).
+    /// `link.exitcase == s_exitswitch.const`; `False == 0`, `True == 1`,
+    /// `1.0 == 1`, `0.0 == -0.0`, `'a' == u'a'`).
     pub fn python_eq(&self, other: &Self) -> bool {
-        match (self.python_int_eq_key(), other.python_int_eq_key()) {
-            (Some(a), Some(b)) => a == b,
+        if let (Some(a), Some(b)) = (self.python_int_eq_key(), other.python_int_eq_key()) {
+            return a == b;
+        }
+        match (self, other) {
+            // `float.__eq__`: by value, so NaN is unequal to itself.
+            (ConstValue::Float(a), ConstValue::Float(b)) => {
+                f64::from_bits(*a) == f64::from_bits(*b)
+            }
+            // `r_longfloat.__eq__`: same class and equal `value` floats.
+            (ConstValue::LongFloat(a), ConstValue::LongFloat(b)) => {
+                f64::from_bits(*a) == f64::from_bits(*b)
+            }
+            // `float.__eq__(int)`: equal only to the integer it holds exactly.
+            (ConstValue::Float(f), n) | (n, ConstValue::Float(f)) => n
+                .python_int_eq_key()
+                .is_some_and(|n| float_equals_int(f64::from_bits(*f), &n)),
+            // `str.__eq__(unicode)` decodes the byte string with the
+            // default (ascii) codec; a byte string that does not decode
+            // compares unequal.
+            (ConstValue::ByteStr(b), u) | (u, ConstValue::ByteStr(b))
+                if matches!(u, ConstValue::UniStr(_) | ConstValue::UniChar(_)) =>
+            {
+                b.is_ascii() && u == &ConstValue::UniStr(String::from_utf8_lossy(b).into_owned())
+            }
             _ => self == other,
         }
     }
@@ -7717,6 +7746,35 @@ mod tests {
             ConstValue::UInt128(u128::MAX).python_eq(&ConstValue::Long(BigInt::from(u128::MAX)))
         );
         assert!(!long(2).python_eq(&ConstValue::Int(3)));
+    }
+
+    #[test]
+    fn python_eq_floats_compare_by_value_and_against_exact_ints() {
+        // `0.0 == -0.0`, `nan != nan`, `1.0 == 1 == True`, `1.5 != 1`.
+        let f = ConstValue::float;
+        assert!(f(0.0).python_eq(&f(-0.0)));
+        assert!(!f(f64::NAN).python_eq(&f(f64::NAN)));
+        assert!(f(1.0).python_eq(&ConstValue::Int(1)));
+        assert!(ConstValue::Int(1).python_eq(&f(1.0)));
+        assert!(f(1.0).python_eq(&ConstValue::Bool(true)));
+        assert!(f(-0.0).python_eq(&ConstValue::Int(0)));
+        assert!(!f(1.5).python_eq(&ConstValue::Int(1)));
+        assert!(!f(f64::INFINITY).python_eq(&ConstValue::Int(i64::MAX)));
+        assert!(f(2f64.powi(70)).python_eq(&ConstValue::Long(BigInt::from(1u128 << 70))));
+        assert!(
+            ConstValue::LongFloat(0.0f64.to_bits())
+                .python_eq(&ConstValue::LongFloat((-0.0f64).to_bits()))
+        );
+    }
+
+    #[test]
+    fn python_eq_byte_str_decodes_ascii_against_unicode() {
+        // `'a' == u'a'`; `'\xe9' == u'\xe9'` is False (ascii decode fails).
+        assert!(ConstValue::byte_str("a").python_eq(&ConstValue::uni_str("a")));
+        assert!(ConstValue::uni_str("ab").python_eq(&ConstValue::byte_str("ab")));
+        assert!(ConstValue::byte_str("A").python_eq(&ConstValue::UniChar(u32::from('A'))));
+        assert!(!ConstValue::byte_str([0xe9]).python_eq(&ConstValue::uni_str("\u{e9}")));
+        assert!(!ConstValue::byte_str("a").python_eq(&ConstValue::uni_str("b")));
     }
 
     #[test]
