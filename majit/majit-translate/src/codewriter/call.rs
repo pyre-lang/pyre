@@ -13676,12 +13676,19 @@ fn graph_arg_types(graph: &FunctionGraph) -> Vec<crate::model::ValueType> {
         .collect()
 }
 
-/// One callee parameter: its `FUNC.ARGS` type and the annotations it
-/// carries (one per family member that annotated it).
+/// One callee parameter: its `FUNC.ARGS` type and its annotation.
 pub(crate) type CalleeParam = (
     crate::model::ValueType,
-    Vec<Rc<crate::annotator::model::SomeValue>>,
+    Option<Rc<crate::annotator::model::SomeValue>>,
 );
+
+/// `graph`'s parameters, each with its type and annotation.
+fn graph_params(graph: &FunctionGraph) -> Vec<CalleeParam> {
+    graph_arg_types(graph)
+        .into_iter()
+        .zip(graph_arg_annotations(graph))
+        .collect()
+}
 
 /// Annotation of each parameter `graph_arg_types` lists, in the same order.
 fn graph_arg_annotations(
@@ -14321,33 +14328,22 @@ impl CallControl {
         target: &CallTarget,
     ) -> Option<(Vec<CalleeParam>, std::rc::Rc<FunctionGraph>)> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
-        let params = graph_arg_types(&graph)
-            .into_iter()
-            .zip(graph_arg_annotations(&graph))
-            .map(|(ty, s)| (ty, s.into_iter().collect()))
-            .collect();
-        Some((params, graph))
+        Some((graph_params(&graph), graph))
     }
 
-    /// Parameters shared by an indirect-call family (`rpbc.py`
-    /// `FunctionReprBase.call` converts through the family's `row_of_graphs`
-    /// signature): the types read off the first registered member, and
-    /// every registered member's annotation of each parameter.
-    pub(crate) fn family_arg_types(&self, graphs: &[CallPath]) -> Option<Vec<CalleeParam>> {
-        let members: Vec<_> = graphs
+    /// Parameters of an indirect-call family's witness graph: `rpbc.py`
+    /// `FunctionReprBase.call` takes `anygraph =
+    /// row_of_graphs.itervalues().next()`, and `callparse.callparse`
+    /// converts every argument into that graph's input reprs. The graph
+    /// comes back too, so a caller can read the same startblock formals.
+    pub(crate) fn family_arg_types(
+        &self,
+        graphs: &[CallPath],
+    ) -> Option<(Vec<CalleeParam>, std::rc::Rc<FunctionGraph>)> {
+        let anygraph = graphs
             .iter()
-            .filter_map(|path| self.function_graphs.get(path))
-            .collect();
-        let mut params: Vec<CalleeParam> = graph_arg_types(members.first()?)
-            .into_iter()
-            .map(|ty| (ty, Vec::new()))
-            .collect();
-        for graph in &members {
-            for (param, s) in params.iter_mut().zip(graph_arg_annotations(graph)) {
-                param.1.extend(s);
-            }
-        }
-        Some(params)
+            .find_map(|path| self.function_graphs.get(path))?;
+        Some((graph_params(&anygraph), anygraph))
     }
 
     /// Register kind of a value of type `ty` (`history.getkind`), `None`
