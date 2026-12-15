@@ -2098,17 +2098,20 @@ fn links_into(graph: &FunctionGraph, block: usize) -> Vec<(usize, &Link)> {
 }
 
 /// Every incoming link of a non-root region block must pass a tracked
-/// shell of this handler region in that argument position (`split_block`
-/// keeps each argument's mapping; `checkgraph` merge through block
-/// inputs; `Replayer.guessexception`). A forwarding block is checked
-/// even when it has no field read of its own.
+/// shell of this match in that argument position (`split_block` keeps
+/// each argument's mapping; `checkgraph` merge through block inputs;
+/// `remove_dead_exceptions` shared exception targets;
+/// `Replayer.guessexception`). `region` is the union of every live-shell
+/// handler region of one exception-sum match; a predecessor in any of
+/// those regions is acceptable. A forwarding block is checked even when
+/// it has no field read of its own.
 fn shell_region_successors_agree(
     graph: &FunctionGraph,
-    root: usize,
+    roots: &[usize],
     region: &[(usize, Variable)],
 ) -> Result<(), String> {
     for (block, shell) in region {
-        if *block == root {
+        if roots.contains(block) {
             continue;
         }
         let Some(slot) = graph
@@ -2147,6 +2150,74 @@ fn shell_region_successors_agree(
         }
     }
     Ok(())
+}
+
+/// Handler slots that `install_exception_sum_match` rewrites: each
+/// non-reraise input that back-substitutes to the raising Result
+/// (`Replayer.guessexception`).
+fn match_shell_slots(
+    graph: &FunctionGraph,
+    handlers: &[SumHandlerPlan],
+    result: &Variable,
+) -> Vec<(usize, Variable)> {
+    let mut slots = Vec::new();
+    for handler in handlers {
+        if handler.reraise {
+            continue;
+        }
+        let target = handler.target.0;
+        for (slot, planned) in handler.args.iter().enumerate() {
+            let Some(arg) = planned else {
+                continue;
+            };
+            if !matches!(arg, LinkArg::Value(var) if var == result) {
+                continue;
+            }
+            let Some(input) = graph
+                .blocks
+                .get(target)
+                .and_then(|block| block.inputargs.get(slot))
+                .cloned()
+            else {
+                continue;
+            };
+            if slots
+                .iter()
+                .any(|(seen_block, seen_input)| *seen_block == target && seen_input == &input)
+            {
+                continue;
+            }
+            slots.push((target, input));
+        }
+    }
+    slots
+}
+
+/// Union of `collect_shell_region` from every live-shell slot of one
+/// match. `remove_dead_exceptions` lets handlers share a target;
+/// `checkgraph` merges the incoming values through that target's
+/// inputargs.
+fn collect_match_shell_union(
+    graph: &FunctionGraph,
+    slots: &[(usize, Variable)],
+) -> (Vec<usize>, Vec<(usize, Variable)>) {
+    let mut roots = Vec::new();
+    let mut union = Vec::new();
+    for (handler, input) in slots {
+        if !roots.contains(handler) {
+            roots.push(*handler);
+        }
+        for pair in collect_shell_region(graph, *handler, input) {
+            if union
+                .iter()
+                .any(|(block, var)| *block == pair.0 && var == &pair.1)
+            {
+                continue;
+            }
+            union.push(pair);
+        }
+    }
+    (roots, union)
 }
 
 /// Result::Err tag of the diamond `split_diamond_exits` classified.
@@ -2329,10 +2400,11 @@ fn flatten_one_shell_identity(
 /// operations; a field of the Err payload is then a field of that
 /// inputarg (`InstanceRepr.getfield`) and is left in place.
 /// `checkgraph` `usevar` sees the inputarg, never the link extravar.
+/// `shells` are this block's slots in the match union; classify once.
 fn rewrite_shell_views_in_block(
     graph: &mut FunctionGraph,
     block: usize,
-    shell: &Variable,
+    shells: &[Variable],
     diamond_ok_exitcase: &Option<ExitCase>,
     diamond_err_exitcase: &Option<ExitCase>,
     result_adt_owner: Option<&str>,
@@ -2342,17 +2414,26 @@ fn rewrite_shell_views_in_block(
     let mut outer_disc_results = Vec::new();
     let mut pos0_results = Vec::new();
     for op in &graph.blocks[block].operations {
-        if is_outer_shell_identity(graph, block, op, shell) {
+        if let Some(shell) = shells
+            .iter()
+            .find(|shell| is_outer_shell_identity(graph, block, op, shell))
+        {
             if let Some(result) = op.result.as_ref() {
-                identity_results.push(result.clone());
+                identity_results.push((result.clone(), shell.clone()));
             }
-        } else if field_read_is_outer_shell_disc(graph, block, op, shell) {
+        } else if shells
+            .iter()
+            .any(|shell| field_read_is_outer_shell_disc(graph, block, op, shell))
+        {
             if let Some(result) = op.result.as_ref() {
                 outer_disc_results.push(result.clone());
             }
-        } else if field_read_is_sum_view(graph, block, op, shell, "__pos_0") {
+        } else if let Some(shell) = shells
+            .iter()
+            .find(|shell| field_read_is_sum_view(graph, block, op, shell, "__pos_0"))
+        {
             if let Some(result) = op.result.as_ref() {
-                pos0_results.push(result.clone());
+                pos0_results.push((result.clone(), shell.clone()));
             }
         }
     }
@@ -2366,31 +2447,42 @@ fn rewrite_shell_views_in_block(
             collapse_one_shell_disc(graph, block, result, disc);
         }
     }
-    for result in &identity_results {
+    for (result, shell) in &identity_results {
         flatten_one_shell_identity(graph, block, result, shell);
     }
-    for result in &pos0_results {
+    for (result, shell) in &pos0_results {
         collapse_one_shell_pos0(graph, block, result, shell, name)?;
     }
     Ok(())
 }
 
-fn rewrite_live_shell_slot(
+/// Rewrite each block of the match shell union once. Original-op
+/// classification holds (`InstanceRepr.getfield`); a second pass would
+/// see the payload field as an outer Result view.
+fn rewrite_match_shell_union(
     graph: &mut FunctionGraph,
-    handler: usize,
-    input: &Variable,
+    union: &[(usize, Variable)],
     diamond_ok_exitcase: &Option<ExitCase>,
     diamond_err_exitcase: &Option<ExitCase>,
     result_adt_owner: Option<&str>,
     name: &str,
 ) -> Result<(), String> {
-    let region = collect_shell_region(graph, handler, input);
-    shell_region_successors_agree(graph, handler, &region)?;
-    for (block, shell) in &region {
+    let mut seen_blocks = Vec::new();
+    for (block, _) in union {
+        if !seen_blocks.contains(block) {
+            seen_blocks.push(*block);
+        }
+    }
+    for block in seen_blocks {
+        let shells: Vec<Variable> = union
+            .iter()
+            .filter(|(seen, _)| *seen == block)
+            .map(|(_, shell)| shell.clone())
+            .collect();
         rewrite_shell_views_in_block(
             graph,
-            *block,
-            shell,
+            block,
+            &shells,
             diamond_ok_exitcase,
             diamond_err_exitcase,
             result_adt_owner,
@@ -2407,7 +2499,9 @@ fn rewrite_live_shell_slot(
 /// A slot that back-substitutes to the raising Result (`result`) is the
 /// occupied phi `checkgraph` would reject on the exception link. Supported
 /// shell views are rewritten onto the handler's own inputarg, which
-/// receives `last_exc_value` (`Replayer.guessexception`).
+/// receives `last_exc_value` (`Replayer.guessexception`). Incoming
+/// links of the shell region are checked against every live-shell
+/// handler of this match (`remove_dead_exceptions`).
 fn plan_handler_args(
     graph: &FunctionGraph,
     handler: usize,
@@ -2430,10 +2524,6 @@ fn plan_handler_args(
                         return Err(format!(
                             "handler block {handler} binds {input}, which is a live Result shell"
                         ));
-                    }
-                    if handler_inputarg_is_live(graph, handler, input, &mut Vec::new()) {
-                        let region = collect_shell_region(graph, handler, input);
-                        shell_region_successors_agree(graph, handler, &region)?;
                     }
                 }
                 args.push(Some(arg));
@@ -2813,58 +2903,23 @@ fn install_exception_sum_match(
     let Some(plan) = plan_exception_sum_match(graph, call_block, result, sum, &name)? else {
         return Ok(None);
     };
+    let slots = match_shell_slots(graph, &plan.handlers, result);
+    let (roots, union) = collect_match_shell_union(graph, &slots);
+    shell_region_successors_agree(graph, &roots, &union)?;
     let payload = remint_call_as_payload(graph, call_block, result, payload_ty.clone());
     if let Some(pos) = plan.ok_pos {
         collapse_pos0_read(graph, plan.ok_target, pos, &name)?;
     }
     let exc_type = graph.alloc_value_var();
     let exc_value = graph.alloc_value_var();
-    let mut rewritten = Vec::new();
-    for handler in &plan.handlers {
-        if handler.reraise {
-            continue;
-        }
-        let target = handler.target.0;
-        for (slot, planned) in handler.args.iter().enumerate() {
-            let Some(arg) = planned else {
-                continue;
-            };
-            let mapped = replace_link_var(arg.clone(), result, &payload);
-            let LinkArg::Value(mapped) = mapped else {
-                continue;
-            };
-            if mapped != payload {
-                continue;
-            }
-            let Some(input) = graph
-                .blocks
-                .get(target)
-                .and_then(|block| block.inputargs.get(slot))
-                .cloned()
-            else {
-                continue;
-            };
-            // One default link is several pending handlers. Classify the
-            // original ops once (`InstanceRepr.getfield`); a second pass
-            // would see the payload field as an outer Result view.
-            if rewritten
-                .iter()
-                .any(|(seen_block, seen_input)| *seen_block == target && seen_input == &input)
-            {
-                continue;
-            }
-            rewritten.push((target, input.clone()));
-            rewrite_live_shell_slot(
-                graph,
-                target,
-                &input,
-                &plan.diamond_ok_exitcase,
-                &plan.diamond_err_exitcase,
-                plan.result_adt_owner.as_deref(),
-                &name,
-            )?;
-        }
-    }
+    rewrite_match_shell_union(
+        graph,
+        &union,
+        &plan.diamond_ok_exitcase,
+        &plan.diamond_err_exitcase,
+        plan.result_adt_owner.as_deref(),
+        &name,
+    )?;
     let mut exits = vec![Link::new_mixed(
         plan.ok_args
             .into_iter()
@@ -30790,6 +30845,16 @@ mod exception_sum_match_installer_tests {
             .any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == name))
     }
 
+    fn no_op_reads(graph: &FunctionGraph, var: &crate::flowspace::model::Variable) -> bool {
+        graph.blocks.iter().all(|body| {
+            !body.operations.iter().any(|op| {
+                super::op_operand_vars(&op.kind)
+                    .iter()
+                    .any(|operand| operand == var)
+            })
+        })
+    }
+
     fn field_read_of(
         graph: &FunctionGraph,
         block: BlockId,
@@ -31453,7 +31518,7 @@ mod exception_sum_match_installer_tests {
     }
 
     #[test]
-    fn converging_handlers_pos0_is_rejected() {
+    fn converging_handlers_pos0_and_disc_lower() {
         let hint_e = hint_for("synth::E", &["A"]);
         let hint_f = hint_for("synth::F", &["B"]);
         let sum = sum_of(vec![
@@ -31468,7 +31533,106 @@ mod exception_sum_match_installer_tests {
                 payload: marked_payload("synth::F", &hint_f),
             },
         ]);
-        let mut open = open_match("converging_handlers_pos0");
+        let mut open = open_match("converging_handlers_pos0_and_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler0, inputs0) = open.graph.create_block_with_arg_vars(1);
+        let (handler1, inputs1) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler0, OpKind::ConstInt(90), true)
+            .expect("const");
+        let _ = open
+            .graph
+            .push_op_var(handler1, OpKind::ConstInt(91), true)
+            .expect("const");
+        let (shared, shared_in) = open.graph.create_block_with_arg_vars(1);
+        let pos0 = read_field(&mut open.graph, shared, shared_in[0].clone(), "__pos_0");
+        let outer_disc = read_field(
+            &mut open.graph,
+            shared,
+            shared_in[0].clone(),
+            "__discriminant",
+        );
+        let _ = open
+            .graph
+            .push_op_var(shared, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(shared, Some(pos0.clone()));
+        open.graph
+            .set_goto(handler0, shared, vec![inputs0[0].clone()]);
+        open.graph
+            .set_goto(handler1, shared, vec![inputs1[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![open.err_shell.clone()], handler0, 0),
+                int_link(&open.graph, vec![open.err_shell.clone()], handler1, 1),
+            ],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("converging handlers of one match lower")
+                .is_some(),
+            "converging handlers of one match were not an exception-sum match"
+        );
+        let exc = last_exc_value(&open);
+        assert!(no_op_reads(&open.graph, &exc), "{}", open.graph.dump());
+        let exits = call_exits(&open);
+        let shared = open.graph.blocks[exits[1].target.0].exits[0].target;
+        assert_eq!(
+            open.graph.blocks[exits[2].target.0].exits[0].target,
+            shared,
+            "{}",
+            open.graph.dump()
+        );
+        let input = &open.graph.blocks[shared.0].inputargs[0];
+        assert_eq!(
+            field_read_of(&open.graph, shared, &pos0),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_var(&open.graph, shared).as_ref(),
+            Some(input),
+            "{}",
+            open.graph.dump()
+        );
+        assert!(
+            no_named_field_read(&open.graph, shared, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            match super::producing_op(&open.graph, &outer_disc) {
+                Some(OpKind::ConstInt(tag)) => Some(*tag),
+                _ => None,
+            },
+            Some(1),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn converging_handlers_with_outside_pred_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("converging_handlers_outside_pred");
         let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
         let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
         let (handler0, inputs0) = open.graph.create_block_with_arg_vars(1);
@@ -31492,6 +31656,9 @@ mod exception_sum_match_installer_tests {
             .set_goto(handler0, shared, vec![inputs0[0].clone()]);
         open.graph
             .set_goto(handler1, shared, vec![inputs1[0].clone()]);
+        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
+        open.graph
+            .set_goto(other, shared, vec![other_in[0].clone()]);
         open.graph.set_control_flow_metadata(
             open.err,
             Some(ExitSwitch::Value(disc)),
