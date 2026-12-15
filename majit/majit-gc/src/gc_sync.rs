@@ -1410,7 +1410,6 @@ mod tests {
 
     #[test]
     fn a_panic_holding_the_running_count_lock_does_not_poison_later_safepoints() {
-        let before = lock_quiesce().running;
         let panicked = std::thread::spawn(|| {
             let _held = lock_quiesce();
             panic!("mutator panics while holding the RUNNING-count lock");
@@ -1418,7 +1417,11 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         assert!(GC_SYNC.quiesce.is_poisoned());
-        assert_eq!(lock_quiesce().running, before);
+        // The next safepoint still takes the lock instead of panicking on
+        // the poison. `running` is process-global and other tests in this
+        // binary register and unregister mutators concurrently, so its value
+        // is not compared against a snapshot taken before the panic.
+        drop(lock_quiesce());
         GC_SYNC.quiesce.clear_poison();
     }
 
