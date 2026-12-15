@@ -308,36 +308,25 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
         matches!(arg, LinkArg::Value(v) if is_none_repr(v))
     }
 
-    /// `inputconst(r_to, None)` for a destination of type `ty`. A pointer
-    /// repr (GC instance, string, raw struct pointer) converts `None` to its
-    /// null; a number repr refuses it (`rint.py IntegerRepr.convert_const`,
-    /// `rfloat.py FloatRepr.convert_const`). A Void destination needs no
-    /// conversion, and `Unknown` / `State` name no repr to convert into.
+    /// `inputconst(r_to, None)` for a call parameter or stored field / item
+    /// of type `ty`. The narrowed value is a `SomeInstance` / `SomePBC`
+    /// (`none_identity_is_decided`) that already reached this consumer
+    /// under its own repr, so `r_to` is one that takes `None`: an instance
+    /// or string repr (null GC pointer), a raw instance pointer word, or a
+    /// `FunctionsPBCRepr` (`rpbc.py convert_const`: `nullptr(FUNCTYPE)`),
+    /// which `ValueType` spells `Int`. The bank `history.getkind` gives the
+    /// type picks the null; a Void, float or `Unknown` type names no such
+    /// repr.
     fn none_constant(
         graph: &mut FunctionGraph,
         callcontrol: &CallControl,
         ty: &ValueType,
         nulls: &mut Vec<SpaceOperation>,
     ) -> Option<Variable> {
-        match ty {
-            ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => {}
-            ValueType::Int
-            | ValueType::Unsigned
-            | ValueType::SingleFloat
-            | ValueType::Int128
-            | ValueType::UInt128
-            | ValueType::Bool
-            | ValueType::Float => {
-                panic!(
-                    "TyperError: convert_const(None) into a {ty:?} repr ({})",
-                    graph.name
-                )
-            }
-            _ => return None,
-        }
         let (kind, op) = match callcontrol.value_type_kind(ty)? {
             Type::Ref => (ConcreteType::GcRef, OpKind::ConstRefNull),
-            // A raw pointer word (`history.getkind` of a raw `Ptr` is int).
+            // A raw pointer or function pointer word (`history.getkind`
+            // of a raw / `FuncType` `Ptr` is int).
             Type::Int => (ConcreteType::Signed, OpKind::ConstInt(0)),
             _ => return None,
         };
@@ -471,7 +460,9 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
             }
         }
         // `insert_link_conversions`: the target inputarg's repr is the one
-        // its committed concretetype names; a number repr refuses `None`.
+        // its committed concretetype names. A number repr refuses `None`
+        // (`rint.py IntegerRepr.convert_const`), and so does a low-level
+        // `PtrRepr` (`rmodel.py Repr.convert_const`: `_contains_value`).
         for ei in 0..graph.blocks[idx].exits.len() {
             let link = &graph.blocks[idx].exits[ei];
             let positions: Vec<(usize, ConcreteType, bool)> = link
@@ -481,22 +472,23 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
                 .enumerate()
                 .filter(|(_, (src, _))| is_none_arg(src))
                 .map(|(j, (_, dst))| {
-                    let number = matches!(
+                    let refuses = matches!(
                         dst.annotation.borrow().as_deref(),
                         Some(
                             crate::annotator::model::SomeValue::Integer(_)
                                 | crate::annotator::model::SomeValue::Bool(_)
                                 | crate::annotator::model::SomeValue::Float(_)
                                 | crate::annotator::model::SomeValue::SingleFloat(_)
+                                | crate::annotator::model::SomeValue::Ptr(_)
                         )
                     );
-                    (j, FunctionGraph::concretetype_of(dst), number)
+                    (j, FunctionGraph::concretetype_of(dst), refuses)
                 })
                 .collect();
-            for (j, kind, number) in positions {
-                if number {
+            for (j, kind, refuses) in positions {
+                if refuses {
                     panic!(
-                        "TyperError: convert_const(None) into a {kind:?} number repr ({})",
+                        "TyperError: convert_const(None) into a {kind:?} number or Ptr repr ({})",
                         graph.name
                     );
                 }
@@ -3797,6 +3789,44 @@ mod skip_arm_tdc_order_tests {
         };
         assert!(ops.iter().any(|op| {
             matches!(op.kind, OpKind::ConstRefNull) && op.result.as_ref() == Some(stored)
+        }));
+    }
+
+    #[test]
+    fn none_repr_store_into_a_function_pointer_word_is_a_null_word() {
+        // `rpbc.py FunctionsPBCRepr.convert_const(None)` is
+        // `nullptr(FUNCTYPE)`; `ValueType` spells a function pointer `Int`.
+        let mut graph = FunctionGraph::new("none_fn_store");
+        let entry = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph.push_inputarg_var(entry, base.clone());
+        let x = none_repr_var(&mut graph);
+        graph.push_inputarg_var(entry, x.clone());
+        let _ = graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("callback", Some("Owner".to_string())),
+                value: crate::model::LinkArg::Value(x),
+                ty: crate::model::ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
+        let ops = &graph.block(entry).operations;
+        let Some(OpKind::FieldWrite {
+            value: crate::model::LinkArg::Value(stored),
+            ..
+        }) = ops
+            .iter()
+            .map(|op| &op.kind)
+            .find(|k| matches!(k, OpKind::FieldWrite { .. }))
+        else {
+            panic!("FieldWrite survives");
+        };
+        assert!(ops.iter().any(|op| {
+            matches!(op.kind, OpKind::ConstInt(0)) && op.result.as_ref() == Some(stored)
         }));
     }
 

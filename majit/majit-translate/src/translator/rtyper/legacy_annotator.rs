@@ -870,8 +870,20 @@ fn identity_is_fold(c1: &ConstValue, c2: &ConstValue) -> Option<bool> {
     match (c1, c2) {
         (ConstValue::None, ConstValue::None) => Some(true),
         (ConstValue::None, _) | (_, ConstValue::None) => Some(false),
-        // `True` and `False` are singletons.
+        // `True` and `False` are singletons, distinct from every int.
         (ConstValue::Bool(a), ConstValue::Bool(b)) => Some(a == b),
+        (ConstValue::Bool(_), c) | (c, ConstValue::Bool(_))
+            if matches!(
+                c,
+                ConstValue::Int(_)
+                    | ConstValue::UInt(_)
+                    | ConstValue::Int128(_)
+                    | ConstValue::UInt128(_)
+                    | ConstValue::Long(_)
+            ) =>
+        {
+            Some(false)
+        }
         (ConstValue::HostObject(a), ConstValue::HostObject(b)) => Some(a == b),
         _ => None,
     }

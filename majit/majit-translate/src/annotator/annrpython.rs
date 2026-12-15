@@ -3500,6 +3500,12 @@ impl RPythonAnnotator {
                         super::super::flowspace::model::ConstValue::UInt(i) if int_keyed => {
                             Some(ExitCaseKey::Int(*i as i128))
                         }
+                        super::super::flowspace::model::ConstValue::Int128(i) if int_keyed => {
+                            Some(ExitCaseKey::Int(*i))
+                        }
+                        super::super::flowspace::model::ConstValue::UInt128(i) if int_keyed => {
+                            i128::try_from(*i).ok().map(ExitCaseKey::Int)
+                        }
                         super::super::flowspace::model::ConstValue::Bool(b) => {
                             Some(ExitCaseKey::Bool(*b))
                         }
@@ -3508,6 +3514,12 @@ impl RPythonAnnotator {
                             Some(ExitCaseKey::Bool(*i == 1))
                         }
                         super::super::flowspace::model::ConstValue::UInt(i @ (0 | 1)) => {
+                            Some(ExitCaseKey::Bool(*i == 1))
+                        }
+                        super::super::flowspace::model::ConstValue::Int128(i @ (0 | 1)) => {
+                            Some(ExitCaseKey::Bool(*i == 1))
+                        }
+                        super::super::flowspace::model::ConstValue::UInt128(i @ (0 | 1)) => {
                             Some(ExitCaseKey::Bool(*i == 1))
                         }
                         _ => None,
