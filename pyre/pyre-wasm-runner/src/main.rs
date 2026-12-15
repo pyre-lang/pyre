@@ -351,6 +351,16 @@ fn run(module_path: &Path, source: &str, script: &Path) -> Result<i32> {
     // belongs to the wasm host boundary; the shared frontend optimizer and IR
     // are unchanged.
     config.cranelift_opt_level(OptLevel::SpeedAndSize);
+    // Eager funcref-table init. wasmtime's default lazy init tags each
+    // table slot and checks "is this element initialized" on every
+    // `call_indirect` / `return_call_indirect`. Trace modules dispatch
+    // helpers and trace-to-trace jumps through the main module's imported
+    // `__indirect_function_table`, so that check sits on the hot path.
+    // Measured (user CPU, 5 interleaved runs vs lazy-init baseline):
+    // fib4.py median 4.08s -> 3.90s (-4.4%); fannkuch 1.36s -> 1.28s
+    // (-5.9%); builtin_len_descent 0.95s -> 0.83s (-12.6%). No fixture
+    // in that set slowed past its own run-to-run range.
+    config.table_lazy_init(false);
     // `ru_utime` sums every Cranelift worker. A bridge-heavy fixture
     // compiles dozens of few-kilobyte modules; the pool's extra user time
     // is what `inline_bignum_bridge_twoclamp` spent above dynasm (measured
@@ -1480,17 +1490,20 @@ fn deserialize_cache(engine: &Engine, cache_path: &Path) -> Option<Module> {
 }
 
 /// The suffix separating the compiled artifacts of engine configurations that
-/// emit different code for the same module. Both knobs below instrument every
-/// guest instruction, so their modules are neither interchangeable with the
-/// plain one nor with each other; sharing one cache path makes each switch
-/// between modes reject the stored artifact, recompile the whole module and
-/// rewrite the file the other mode just wrote.
+/// emit different code for the same module. Fuel and epoch interruption
+/// instrument every guest instruction, so their modules are neither
+/// interchangeable with the plain one nor with each other. `table_lazy_init`
+/// also changes generated `call_indirect` code (and deserialize rejects a
+/// mismatch), so eager-init artifacts live under their own name rather than
+/// overwriting the lazy-init `.cwasm`. Sharing one cache path makes each
+/// switch between modes reject the stored artifact, recompile the whole
+/// module and rewrite the file the other mode just wrote.
 fn cache_variant(meter_fuel: bool, epoch_interruption: bool) -> &'static str {
     match (meter_fuel, epoch_interruption) {
-        (false, false) => ".speed-and-size",
-        (true, false) => ".speed-and-size.fuel",
-        (false, true) => ".speed-and-size.epoch",
-        (true, true) => ".speed-and-size.fuel.epoch",
+        (false, false) => ".speed-and-size.eager-table",
+        (true, false) => ".speed-and-size.eager-table.fuel",
+        (false, true) => ".speed-and-size.eager-table.epoch",
+        (true, true) => ".speed-and-size.eager-table.fuel.epoch",
     }
 }
 
@@ -1501,6 +1514,7 @@ fn optimized_cache_variants_do_not_reuse_default_opt_level_artifacts() {
         for epoch in [false, true] {
             let variant = cache_variant(fuel, epoch);
             assert!(variant.contains("speed-and-size"));
+            assert!(variant.contains("eager-table"));
             assert!(!variants.contains(&variant));
             variants.push(variant);
         }
