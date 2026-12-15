@@ -3195,11 +3195,14 @@ impl HLOperation {
         annotator: &crate::annotator::annrpython::RPythonAnnotator,
     ) -> Option<Vec<BuiltinException>> {
         use crate::annotator::model::SomeValue;
+        // One entry per operand: an operand without an annotation leaves
+        // no specialization to read, rather than shifting the operands
+        // after it into its position.
         let args_s: Vec<SomeValue> = self
             .args
             .iter()
-            .filter_map(|a| annotator.annotation(a))
-            .collect();
+            .map(|a| annotator.annotation(a))
+            .collect::<Option<_>>()?;
         can_only_throw_of(self.kind, &args_s)
     }
 }

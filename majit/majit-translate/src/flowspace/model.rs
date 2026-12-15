@@ -3695,6 +3695,10 @@ impl Hash for OpaqueConst {
     }
 }
 
+fn python_seq_eq(a: &[ConstValue], b: &[ConstValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.python_eq(y))
+}
+
 /// `float.__eq__(int)`: a finite float with no fractional part that
 /// holds exactly the integer `n`.
 fn float_equals_int(f: f64, n: &BigInt) -> bool {
@@ -4668,6 +4672,9 @@ impl ConstValue {
             (ConstValue::Float(f), n) | (n, ConstValue::Float(f)) => n
                 .python_int_eq_key()
                 .is_some_and(|n| float_equals_int(f64::from_bits(*f), &n)),
+            // `tuple.__eq__` / `list.__eq__`: same length, items by `==`.
+            (ConstValue::Tuple(a), ConstValue::Tuple(b)) => python_seq_eq(a, b),
+            (ConstValue::List(a), ConstValue::List(b)) => python_seq_eq(a, b),
             // `str.__eq__(unicode)` decodes the byte string with the
             // default (ascii) codec; a byte string that does not decode
             // compares unequal.
@@ -7775,6 +7782,25 @@ mod tests {
         assert!(ConstValue::byte_str("A").python_eq(&ConstValue::UniChar(u32::from('A'))));
         assert!(!ConstValue::byte_str([0xe9]).python_eq(&ConstValue::uni_str("\u{e9}")));
         assert!(!ConstValue::byte_str("a").python_eq(&ConstValue::uni_str("b")));
+    }
+
+    #[test]
+    fn python_eq_compares_tuple_and_list_items_by_python_eq() {
+        // `(True, 1.0) == (1, 1)`; `[u'a'] == ['a']`; lengths must agree.
+        let t = |v: Vec<ConstValue>| ConstValue::Tuple(v);
+        assert!(
+            t(vec![ConstValue::Bool(true), ConstValue::float(1.0)])
+                .python_eq(&t(vec![ConstValue::Int(1), ConstValue::Int(1)]))
+        );
+        assert!(
+            ConstValue::List(Arc::new(vec![ConstValue::uni_str("a")]))
+                .python_eq(&ConstValue::List(Arc::new(vec![ConstValue::byte_str("a")])))
+        );
+        assert!(!t(vec![ConstValue::Int(1)]).python_eq(&t(vec![])));
+        assert!(
+            !t(vec![ConstValue::Int(1)])
+                .python_eq(&ConstValue::List(Arc::new(vec![ConstValue::Int(1)])))
+        );
     }
 
     #[test]
