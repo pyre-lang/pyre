@@ -2104,7 +2104,10 @@ fn links_into(graph: &FunctionGraph, block: usize) -> Vec<(usize, &Link)> {
 /// `Replayer.guessexception`). `region` is the union of every live-shell
 /// handler region of one exception-sum match; a predecessor in any of
 /// those regions is acceptable. A forwarding block is checked even when
-/// it has no field read of its own.
+/// it has no field read of its own, when `handler_inputarg_is_live`
+/// follows that forward to a use. A dead slot is skipped:
+/// `transform_dead_op_vars_in_blocks` drops unused link arguments and
+/// does not require their values to agree.
 fn shell_region_successors_agree(
     graph: &FunctionGraph,
     roots: &[usize],
@@ -2112,6 +2115,9 @@ fn shell_region_successors_agree(
 ) -> Result<(), String> {
     for (block, shell) in region {
         if roots.contains(block) {
+            continue;
+        }
+        if !handler_inputarg_is_live(graph, *block, shell, &mut Vec::new()) {
             continue;
         }
         let Some(slot) = graph
@@ -2458,7 +2464,9 @@ fn rewrite_shell_views_in_block(
 
 /// Rewrite each block of the match shell union once. Original-op
 /// classification holds (`InstanceRepr.getfield`); a second pass would
-/// see the payload field as an outer Result view.
+/// see the payload field as an outer Result view. A dead slot is
+/// skipped (`transform_dead_op_vars_in_blocks`); `rewrite_shell_views_in_block`
+/// would find no shell view there.
 fn rewrite_match_shell_union(
     graph: &mut FunctionGraph,
     union: &[(usize, Variable)],
@@ -2476,9 +2484,14 @@ fn rewrite_match_shell_union(
     for block in seen_blocks {
         let shells: Vec<Variable> = union
             .iter()
-            .filter(|(seen, _)| *seen == block)
+            .filter(|(seen, shell)| {
+                *seen == block && handler_inputarg_is_live(graph, block, shell, &mut Vec::new())
+            })
             .map(|(_, shell)| shell.clone())
             .collect();
+        if shells.is_empty() {
+            continue;
+        }
         rewrite_shell_views_in_block(
             graph,
             block,
@@ -31515,6 +31528,47 @@ mod exception_sum_match_installer_tests {
             )],
         );
         assert_refused(&mut open, &sum, "not the tracked handler region");
+    }
+
+    #[test]
+    fn dead_forwarded_shell_join_with_outside_pred_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("dead_forwarded_join");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (join, _join_in) = open.graph.create_block_with_arg_vars(1);
+        seal(&mut open.graph, join, 1);
+        open.graph.set_goto(handler, join, vec![inputs[0].clone()]);
+        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
+        open.graph.set_goto(other, join, vec![other_in[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("dead forwarded join lowers")
+                .is_some(),
+            "dead forwarded join was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 2, "{}", open.graph.dump());
+        assert_eq!(
+            returned_const_int(&open.graph, join),
+            Some(1),
+            "{}",
+            open.graph.dump()
+        );
     }
 
     #[test]
