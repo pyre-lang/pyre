@@ -6708,6 +6708,13 @@ def parse_args():
         "can time the build apart from the run",
     )
     parser.add_argument(
+        "--cranelift-with-modules",
+        action="store_true",
+        help="build pyre-cranelift with cpyext,pyre-module,prepass-module "
+             "(matching pyre-dynasm) so a combined dynasm,cranelift build "
+             "reuses pyre-interpreter and the pyre-jit-trace prepass cache",
+    )
+    parser.add_argument(
         "--wasm-engine",
         choices=["wasmtime", "wasmi"],
         default="wasmtime",
@@ -6812,6 +6819,12 @@ def main():
     args = parse_args()
     global WASM_ENGINE
     WASM_ENGINE = args.wasm_engine
+    if args.cranelift_with_modules:
+        CARGO_CONFIG["cranelift"]["extra"] = [
+            "--no-default-features",
+            "--features",
+            "cranelift,cpyext,pyre-module,prepass-module,mimalloc",
+        ]
     chk = Check(args)
 
     backends = args.backends

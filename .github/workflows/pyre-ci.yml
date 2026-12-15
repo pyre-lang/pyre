@@ -1536,12 +1536,20 @@ jobs:
       # skip-subject ratchet step below then reads it with `--no-build` in
       # under a second instead of re-running the ~20 min prepass in
       # `dispatcher-graph-linux`.
+      #
+      # On macOS (which builds `dynasm,cranelift` in one job), pass
+      # `--cranelift-with-modules` so `pyre-cranelift` aligns with `pyre-dynasm`'s
+      # `cpyext,pyre-module,prepass-module` feature set and reuses the already
+      # compiled `pyre-interpreter` and `pyre-dynasm`'s prepass cache entry
+      # instead of recompiling `pyre-interpreter` and running a second core
+      # prepass on the 10x runner (`pyre-check-linux` cranelift still gates
+      # the core non-`pyre-module` build).
       env:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         MAJIT_DECLINE_LOG: ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && '1' || '' }}
         PYRE_PREPASS_CACHE_ONLY: ${{ (runner.os != 'Linux' || matrix.backend != 'dynasm') && steps.jit-trace-cache.outputs.cache-hit == 'true' && 'auto' || '' }}
-      run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=only
+      run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} ${{ runner.os == 'macOS' && '--cranelift-with-modules' || '' }} --build=only
     - name: Upload generated JIT cache (non-Linux)
       # Hand `pyre-dynasm`'s release-built `pyre-jit-trace` prepass cache to
       # `cargo-test-macos` / `cargo-test-windows`. The cache content key
@@ -1611,7 +1619,7 @@ jobs:
         PYRE_CHECK_PYTHON3: ${{ steps.cpython.outputs.python-path }}
         PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
         PYRE_ORACLE_CACHE: .pyre-build/oracle-cache
-      run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} --build=no
+      run: ${{ steps.cpython.outputs.python-path }} pyre/check.py --backend ${{ (runner.os == 'Linux' && matrix.backend == 'dynasm') && 'dynasm,wasm' || matrix.backend }} ${{ runner.os == 'macOS' && '--cranelift-with-modules' || '' }} --build=no
     - name: Run pyre/extra_tests/parity_tests
       # Every script must exit 0 and print "OK" as its last line under CPython
       # AND under each pyre backend, so a divergence from CPython observable
