@@ -3487,7 +3487,6 @@ pub(in crate::front::mir) fn no_immutable_fields() -> &'static ImmutableFieldsTa
 /// Empty `_alloc_flavor_ = raw` set for paint calls outside a crate
 /// lowering. Production [`adt_def_is_raw_storage`] reads the program-wide
 /// harvest (`rclass.py` `getgcflavor`).
-#[cfg(test)]
 pub(in crate::front::mir) fn no_raw_alloc_flavor() -> &'static std::collections::HashSet<String> {
     static EMPTY: std::sync::OnceLock<std::collections::HashSet<String>> =
         std::sync::OnceLock::new();
@@ -4102,58 +4101,6 @@ pub(in crate::front::mir) fn declared_adt_struct_id(
     }
 }
 
-/// Struct that stores a payload-carrying enum: the tagged instance
-/// (`getkind` ref), not a C raw struct. `Fmt` stores `Code`; a
-/// one-field wrapper stores the payload enum itself.
-fn tyref_struct_holds_payload_enum(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
-        return false;
-    };
-    let Some(td) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
-        return false;
-    };
-    let TypeDeclKind::Struct(fields) = &td.kind else {
-        return false;
-    };
-    fields.iter().any(|field| {
-        let inner = tyref_instantiate_adt_field_ty(ty, &field.ty, llbc);
-        // `Option<T>` is a nullable field, not the owner's class. `Fmt.code`
-        // is a payload enum stored by value and makes `Fmt` an instance.
-        crate::front::result_exc::tyref_option_payload(&inner, llbc).is_none()
-            && tyref_payload_enum_class_root_with(&inner, llbc, no_tombstoned_leaves()).is_some()
-    })
-}
-
-/// One-field wrapper whose unique non-ZST field is a payload-carrying
-/// enum: the tagged instance, not a C raw overlay.
-fn tyref_unique_payload_enum_wrapper(ty: &TyRef, llbc: &Llbc) -> bool {
-    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
-        return false;
-    };
-    let Some(td) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
-        return false;
-    };
-    let TypeDeclKind::Struct(fields) = &td.kind else {
-        return false;
-    };
-    let mut unique = None;
-    for field in fields {
-        if field_is_zst(&field.ty, llbc) {
-            continue;
-        }
-        if unique.is_some() {
-            return false;
-        }
-        unique = Some(field);
-    }
-    let Some(field) = unique else {
-        return false;
-    };
-    let inner = tyref_instantiate_adt_field_ty(ty, &field.ty, llbc);
-    crate::front::result_exc::tyref_option_payload(&inner, llbc).is_none()
-        && tyref_payload_enum_class_root_with(&inner, llbc, no_tombstoned_leaves()).is_some()
-}
-
 /// `repr(transparent)` wrapper whose unique field already paints Ref:
 /// the GC handle, not a C raw overlay. A non-transparent unique-field
 /// holder (`GcRefHolder`) stays on [`declared_gckind`].
@@ -4359,6 +4306,11 @@ fn adt_def_is_raw_storage_at(
         raw_alloc_flavor_structs,
         td.item_meta.name_path_str(),
     ) {
+        return false;
+    }
+    // A user Drop is a destructor (`getgcflavor` default `'gc'`).
+    // Transparent wrappers peel and stay overlay storage.
+    if type_decl_is_drop_gc_instance(td, llbc, raw_alloc_flavor_structs) {
         return false;
     }
     // Fieldless enum: the discriminant integer, not a struct.
@@ -4630,27 +4582,114 @@ pub(in crate::front::mir) fn tyref_call_signature_raw_value(
     tyref_rtyper_raw_value_word(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs)
 }
 
+/// True when this by-value ADT intern's as a GC class instance.
+///
+/// `rclass.py` `InstanceRepr.lowleveltype` is `Ptr(object_type)` and
+/// `getgcflavor` defaults to `'gc'`. A raw `Struct` is only
+/// `lltype.malloc(T, flavor='raw')` / `_alloc_flavor_ = raw`.
+/// `history.py` `getkind` of that one TYPE is both `call.py`
+/// `getcalldescr` `FUNC.RESULT` and the body's `ref_return` /
+/// `int_return`. Stamp and `AggregateCtor.raw` both read this fact.
+pub(in crate::front::mir) fn tyref_interned_as_gc_instance(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    if tyref_is_one_level_pointer(ty, llbc) {
+        return false;
+    }
+    if frame_anchor::tyref_is_anchor(ty, llbc) || frame_box::tyref_is_frame_box(ty, llbc) {
+        return true;
+    }
+    if tyref_transparent_gc_handle(ty, llbc, gc_struct_ids) {
+        return true;
+    }
+    if tyref_peels_to_integer_word(ty, llbc, gc_struct_ids) {
+        return false;
+    }
+    if tyref_option_of_declared_raw_struct(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return false;
+    }
+    if tyref_is_flavor_raw_instance(ty, llbc, raw_alloc_flavor_structs) {
+        return false;
+    }
+    if tyref_payload_enum_class_root_with(ty, llbc, no_tombstoned_leaves()).is_some() {
+        return true;
+    }
+    tyref_class_root_with(ty, llbc, no_tombstoned_leaves()).is_some()
+}
+
+/// Peeled integer / address word: `RootScope`, a transparent scalar, or
+/// a positional integer newtype (`IntegerRepr.lowleveltype`). A named
+/// unique integer field stays a class instance.
+fn tyref_peels_to_integer_word(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    if tyref_is_rootscope_word(ty, llbc, no_tombstoned_leaves(), gc_struct_ids) {
+        return true;
+    }
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    let Some(td) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    let path = td.item_meta.name_path();
+    if llbc.transparent_scalar_kind(&path).is_some() {
+        return true;
+    }
+    let TypeDeclKind::Struct(fields) = &td.kind else {
+        return false;
+    };
+    if integer_newtype_inner_field(td, fields, llbc, gc_struct_ids).is_some() {
+        return true;
+    }
+    td.is_repr_transparent()
+        && unique_nonzst_field(td, llbc).is_some_and(|(index, _)| {
+            fields
+                .get(index)
+                .is_some_and(|field| one_word_integer_scalar_value_type(&field.ty, llbc).is_some())
+        })
+}
+
+fn tyref_is_flavor_raw_instance(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    let Some(td) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    let path = td.item_meta.name_path();
+    if crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, &path)
+        || llbc.is_raw_alloc_flavor_path(&path)
+    {
+        return true;
+    }
+    tyref_class_root_with(ty, llbc, no_tombstoned_leaves()).is_some_and(|root| {
+        crate::front::llbc_hints::alloc_flavor_raw_contains(raw_alloc_flavor_structs, &root)
+    })
+}
+
 fn tyref_rtyper_raw_value_word(
     ty: &TyRef,
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> bool {
-    // A payload enum of a scalar (`Option<i64>`) is a tagged instance
-    // (`history.getkind` ref). `tyref_is_raw_value` still answers true
-    // for that Option as a raw-storage field; getkind of the value is
-    // the interned enum, not that field fact. `Option<raw struct>` is
-    // the nullable raw `Ptr` (`tyref_option_of_declared_raw_struct`).
-    // A transparent GC handle stays Ref (`PyError`); getkind of a
-    // non-transparent holder without `GcType` is still Int.
-    if tyref_transparent_gc_handle(ty, llbc, gc_struct_ids) {
-        return false;
-    }
-    // Overlay intern, not a kind answer: a payload-enum owner (`Fmt`)
-    // and a unique wrapper (`DynLike`) stay the class instance so a
-    // Tuple/Option FieldWrite of that value is Ref. [`declared_gckind`]
-    // of those structs is still Raw (`tyref_is_raw_struct_value`).
-    if tyref_struct_holds_payload_enum(ty, llbc) || tyref_unique_payload_enum_wrapper(ty, llbc) {
+    // Intern as `InstanceRepr` is the lltype owner. Stamp must not remap
+    // that instance to Int while construction New's / FieldWrite intern's
+    // it as a class. A payload enum (`Option<i64>`, `Fmt`), a named
+    // integer field (`CodePoint`), and a pin-set (`RootedItems`) are
+    // that intern. `Option<raw Ptr>` / `_alloc_flavor_ = raw` / a peeled
+    // integer newtype stay the raw word.
+    if tyref_interned_as_gc_instance(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
         return false;
     }
     tyref_declared_raw_struct_no_gc_ptr(ty, llbc, gc_struct_ids)
@@ -4746,12 +4785,83 @@ fn tyref_option_payload_struct(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
     Some(tyref_instantiate_adt_field_ty(src, &field.ty, llbc))
 }
 
-/// A by-value raw struct (`Fmt`, `Position`):
+/// True when `td` is a user struct whose TYPE has a destructor.
+///
+/// `rclass.py getgcflavor` defaults to `'gc'`. A destructor (`__del__`)
+/// is a GC instance (`rpython/memory/gctransform` finalizers). Compiler
+/// ADTs (`Tuple`, `Box`, closure env, vtable) are not that class: a
+/// tuple is `rtuple.py TupleRepr` only when its items are GCREFs, and
+/// a `Vec` header is raw three-word overlay. `_alloc_flavor_ = 'raw'`
+/// structs have no destructor. A `repr(transparent)` wrapper peels to
+/// its inner word.
+pub(in crate::front::mir) fn type_decl_is_drop_gc_instance(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    if td.published_struct_copy || type_decl_is_builtin_adt(td) {
+        return false;
+    }
+    if !matches!(td.src, TypeDeclSrc::Normal) {
+        return false;
+    }
+    if !matches!(&td.kind, TypeDeclKind::Struct(_)) {
+        return false;
+    }
+    if td.is_repr_transparent() {
+        return false;
+    }
+    if adt_path_is_gc_container(llbc, td.def_id) {
+        return false;
+    }
+    if crate::front::llbc_hints::alloc_flavor_raw_contains(
+        raw_alloc_flavor_structs,
+        td.item_meta.name_path_str(),
+    ) || llbc.is_raw_alloc_flavor_path(&td.item_meta.name_path())
+    {
+        return false;
+    }
+    llbc.has_explicit_drop_impl(td.def_id, |ty| resolve_tyexpr_to_adt_def_id_free(llbc, ty))
+}
+
+/// Field of a candidate raw struct that rtypes as a GC pointer.
+/// `lltype.py Struct.__init__` refuses a GC pointer inside a raw Struct.
+/// A `Ref`/`RawPtr` field uses [`pointer_elem_pointee_is_gc`]. A nested
+/// ADT that is a GC container (`rstr.py` `STR`, `rlist.py` `LIST`, `Rc`)
+/// or a Drop-bearing instance is the same stored GC word after lowering.
+fn tyref_field_holds_gc_ptr(
+    field_ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> bool {
+    let Some(node) = tyref_node(field_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    if node
+        .as_object()
+        .is_some_and(|elem| pointer_elem_pointee_is_gc(elem, llbc, gc_struct_ids))
+    {
+        return true;
+    }
+    let Some(id) = adt_node_def_id(node) else {
+        return false;
+    };
+    if adt_path_is_gc_container(llbc, id) {
+        return true;
+    }
+    llbc.type_by_id(id).is_some_and(|field_td| {
+        type_decl_is_drop_gc_instance(field_td, llbc, no_raw_alloc_flavor())
+    })
+}
+
+/// A by-value raw struct (`DictOperationGuard`, `Position`):
 /// `lltype.malloc(T, flavor='raw')`, annotator `SomePtr`. `history.py`
 /// `getkind` of that raw `Ptr` is `'int'` at the JIT only. Enums stay
 /// out: a payload `Option` is still a tagged instance even when every
 /// payload word is raw. A transparent scalar (`RootScope`) peels to its
-/// inner word; it is not this malloc'd struct.
+/// inner word; it is not this malloc'd struct. A struct with a user
+/// `Drop` is a GC instance (`rclass.py getgcflavor` default `'gc'`;
+/// `rpython/memory/gctransform` finalizers).
 ///
 /// A *pointer* to a raw struct is the same `Ptr(T)`: the annotator
 /// keeps SomePtr, and `_alloc_flavor_ = raw` / `rclass.py getgcflavor`
@@ -4795,18 +4905,20 @@ pub(in crate::front::mir) fn tyref_is_raw_struct_value(
         if td.is_repr_transparent() || llbc.transparent_scalar_kind(&path).is_some() {
             return false;
         }
+        // `rclass.py getgcflavor` default `'gc'` when the class has a
+        // destructor. `_alloc_flavor_ = raw` structs have no destructor.
+        if type_decl_is_drop_gc_instance(td, llbc, no_raw_alloc_flavor()) {
+            return false;
+        }
         // `lltype.py Struct.__init__`: a raw struct (`_gckind == 'raw'`) cannot
         // hold a GC pointer (e.g. `IntArray { block: *mut TypedItemsBlock }`).
         // Keep structs with a GC-pointer field as GC structs so `malloc.rs`
         // lowers returning constructors (`IntArray::empty`) to `New` instead of
         // leaving a dead `SyntheticTransparentCtor` residual.
         match &td.kind {
-            TypeDeclKind::Struct(fields) => !fields.iter().any(|field| {
-                tyref_node(&field.ty, llbc)
-                    .and_then(|n| strip_ty_indirections(n, llbc))
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|elem| pointer_elem_pointee_is_gc(elem, llbc, gc_struct_ids))
-            }),
+            TypeDeclKind::Struct(fields) => !fields
+                .iter()
+                .any(|field| tyref_field_holds_gc_ptr(&field.ty, llbc, gc_struct_ids)),
             TypeDeclKind::Opaque => llbc.is_raw_struct_path(&path),
             _ => false,
         }
@@ -5727,6 +5839,12 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
             Some(crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc) => {}
             Some(crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw)
                 if tyref_is_raw_struct_value(ty, llbc, gc_struct_ids)
+                    && !tyref_interned_as_gc_instance(
+                        ty,
+                        llbc,
+                        gc_struct_ids,
+                        raw_alloc_flavor_structs,
+                    )
                     && tyref_transparent_inner_value_type(
                         ty,
                         llbc,

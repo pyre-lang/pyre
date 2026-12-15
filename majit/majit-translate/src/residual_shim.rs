@@ -124,6 +124,9 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
         if path.is_empty() {
             continue;
         }
+        if crate::front::mir::frame_anchor::fun_decl_erased_anchor_abi(fd, llbc) {
+            continue;
+        }
         let lookup_path = crate::front::mir::registered_path_for_fun_decl(llbc, fd).canonical_key();
         let (callable_path, impl_callable) = callable_rust_path(fd, llbc);
         let arg_rust_types = fd
@@ -1559,6 +1562,9 @@ fn from_word_expr(
         'f' | 'L' => format!(
             "<{rust_ty} as ::majit_ir::helper_fnaddr::ResidualFromF64>::from_residual_f64({word})"
         ),
+        _ if is_residual_int_word_ty(rust_ty) => format!(
+            "unsafe {{ <{rust_ty} as ::majit_ir::helper_fnaddr::ResidualFromI64>::from_residual_i64({word}) }}"
+        ),
         _ => format!("unsafe {{ ::majit_ir::helper_fnaddr::residual_word_to_value({word}) }}"),
     }
 }
@@ -2765,6 +2771,28 @@ mod tests {
         assert!(
             src.contains(".map(|__ok|"),
             "Ok payload is mapped before residual_result_i64: {src}"
+        );
+    }
+
+    #[test]
+    fn generate_rebuilds_signed_int_args_from_the_int_register() {
+        let mut target = sample_target();
+        target.arg_classes = "ri".into();
+        target.arg_rust_types = vec!["*mut pyre_object::pyobject::PyObject".into(), "i64".into()];
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(
+            src.contains(
+                "<i64 as ::majit_ir::helper_fnaddr::ResidualFromI64>::from_residual_i64(__a1)"
+            ),
+            "i64 arg uses ResidualFromI64 (Signed register): {src}"
+        );
+        let p1_line = src
+            .lines()
+            .find(|line| line.contains("let __p1"))
+            .expect("emits __p1");
+        assert!(
+            !p1_line.contains("residual_word_to_value"),
+            "i64 arg must not ptr::read the Signed word as a GcStruct: {p1_line}"
         );
     }
 

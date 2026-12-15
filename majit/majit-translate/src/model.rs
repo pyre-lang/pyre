@@ -10505,6 +10505,14 @@ pub struct FuncEffects {
     /// (`pypy/module/pypyjit/policy.py` `PyPyJitPolicy`); `None` stands
     /// for the absent attribute that `func.__module__ or '?'` covers.
     pub module: Option<String>,
+    /// Host trampoline ABI does not match the lowered graph: a formal is
+    /// `FrameAnchor` / `&FrameAnchor`, which the front end paints as the
+    /// frame `Ref`, while rustc still sees `{depth: usize}`.
+    /// `getfunctionptr(graph)` would build `FUNCTYPE` from the graph so
+    /// `bhimpl_inline_call_*` could native-call; pyre binds a separate
+    /// host address. Same refusal as `__majit_wrap_*`: leave `fnaddr`
+    /// symbolic so blackhole interprets the erased jitcode.
+    pub erased_frame_anchor_abi: bool,
 }
 
 impl Default for FuncEffects {
@@ -10530,6 +10538,7 @@ impl Default for FuncEffects {
             unroll_safe: false,
             is_closure_body: false,
             module: None,
+            erased_frame_anchor_abi: false,
         }
     }
 }
@@ -10647,6 +10656,7 @@ impl FuncEffects {
         if other.module.is_some() {
             self.module = other.module.clone();
         }
+        self.erased_frame_anchor_abi |= other.erased_frame_anchor_abi;
     }
 }
 
@@ -14009,6 +14019,7 @@ mod tests {
             unroll_safe: true,
             is_closure_body: true,
             module: Some("m".to_string()),
+            erased_frame_anchor_abi: true,
             ..FuncEffects::default()
         };
 

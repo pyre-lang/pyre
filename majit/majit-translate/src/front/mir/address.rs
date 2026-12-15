@@ -415,10 +415,12 @@ pub(in crate::front::mir) fn residual_shared_ref_arg_kind(
 ///
 /// `register_rdict_key_word_inst` binds these three FunDecl paths to
 /// `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word` /
-/// `ll_dict_contains_trampoline_word`, which take `K` by value.
-/// `register_rdict_key_by_address_inst` keeps the `&K` pointer ABI for
-/// a BytesKey / ObjectKey instantiation of the same names. A generic
-/// residual `&i64` (`ResidualSlot` for `&T`) is not this.
+/// `ll_dict_contains_trampoline_word`, which take `K` by value
+/// (`rordereddict.py` `ll_dict_lookup` / `d.keyhash(key)`). One-word
+/// keys (i64, BytesKey / StrKey / ObjectKey / IdentityKey as Ptr(STR)
+/// / OBJECTPTR) use that ABI. `register_rdict_key_by_address_inst`
+/// keeps the `&K` pointer ABI for a two-word key (`IdentitySetKey`).
+/// A generic residual `&i64` (`ResidualSlot` for `&T`) is not this.
 fn residual_word_key_callee(fd: &FunDecl) -> bool {
     let path = fd.item_meta.name_path_str();
     let leaf = path.rsplit("::").next().unwrap_or(path);
@@ -438,8 +440,10 @@ fn residual_word_key_callee(fd: &FunDecl) -> bool {
 /// per-instantiation `DICTENTRY` layout the substituted `&i64` matches
 /// [`residual_shared_ref_arg_kind`] and would otherwise spill; the
 /// published `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word`
-/// take that word. A `&mut` out-parameter, a transparent pointer ADT
-/// (`BytesKey`), and any other residual `&i64` still spill.
+/// take that word. A `&mut` out-parameter still spills. A transparent
+/// GCREF wrapper (`BytesKey` / `StrKey`) is Ptr(STR), not a residual
+/// scalar word (`residual_scalar_word_descr` refuses the peel), so the
+/// graph already passes the GCREF; it is not this integer-key path.
 fn residual_shared_integer_key_is_word(
     fd: &FunDecl,
     declared: &TyRef,

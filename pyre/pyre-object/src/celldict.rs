@@ -657,13 +657,9 @@ pub unsafe fn _getdictvalue_no_unwrapping_pure_w(
     version_tag: *mut VersionTag,
 ) -> PyObjectRef {
     let _ = version_tag;
-    // Module storage is keyed by `&str`; a lone-surrogate name is never in it.
-    let Some(key) = (unsafe { crate::unicodeobject::w_str_get_value_opt(w_key) }) else {
-        return std::ptr::null_mut();
-    };
     module_dict_entries_get(
         unsafe { crate::dictmultiobject::w_module_dict_module_storage(w_dict) },
-        key,
+        unsafe { crate::unicodeobject::w_str_get_wtf8(w_key) },
     )
     .unwrap_or(std::ptr::null_mut())
 }

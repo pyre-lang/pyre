@@ -24863,9 +24863,26 @@ fn rooted_items_containing_root_scope_is_ref() {
         "RootScope getkind is ref"
     );
     let (llbc, items) = load_handle(decls, serde_json::json!([]), 2);
+    let paint = super::tyref_to_value_type(&items, &llbc);
     assert!(
-        matches!(super::tyref_to_value_type(&items, &llbc), ValueType::Ref(_)),
+        matches!(paint, ValueType::Ref(_)),
         "RootedItems stores a RootScope instance; getkind is ref"
+    );
+    let gc = crate::front::mir::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = super::no_raw_alloc_flavor();
+    let tomb = super::no_tombstoned_leaves();
+    assert!(
+        super::tyref_interned_as_gc_instance(&items, &llbc, &gc, flavors),
+        "RootedItems intern's as InstanceRepr"
+    );
+    assert!(
+        !super::tyref_call_signature_raw_value(&items, &llbc, tomb, &gc, flavors),
+        "FUNC.RESULT of the set instance stays ref"
+    );
+    assert_eq!(
+        super::raw_value_getkind(paint.clone(), &[&items], &llbc, &gc, flavors),
+        paint,
+        "getkind of the interned set instance stays Ref"
     );
 }
 
@@ -40505,4 +40522,419 @@ fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
             .is_some(),
         "intern of pyframe::PyFrame must yield a ClassDef"
     );
+}
+
+/// A struct with a user `Drop` is a GC instance (`rclass.py getgcflavor`
+/// default `'gc'`). The same layout without `Drop` stays a raw struct
+/// value. Transparent Drop peels; flavor-raw Drop stays raw.
+#[test]
+fn drop_struct_is_gc_instance_not_raw_struct_value() {
+    use crate::front::mir::{
+        declared_gckind, harvest_declared_gc_facts, raw_value_getkind, struct_id_for_type_decl,
+        tyref_call_signature_raw_value, tyref_is_raw_struct_value, tyref_to_value_type_with,
+    };
+    use crate::model::ValueType;
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+    use majit_charon_reader::ullbc::TyRef;
+
+    fn adt_ty(def_id: u64) -> TyRef {
+        TyRef::Other(serde_json::json!({"Adt": {"id": def_id, "builtin": null}}).into())
+    }
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(), "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let field = |name: &str, ty: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "ty": ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+        })
+    };
+    let layout = |size: u64, align: u64, transparent: bool| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size, "align": align,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"repr_algo": "Rust", "transparent": transparent}
+            }
+        }])
+    };
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let self_ty = |id: u64| {
+        serde_json::json!({"Value": [1, {"Adt": {"id": id, "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        }}}]})
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201", "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(&["fixture", "DropGuard"]),
+                    "kind": {"Struct": [field("armed", bool_ty.clone())]},
+                    "layout": layout(1, 1, false)
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(&["fixture", "PlainGuard"]),
+                    "kind": {"Struct": [field("armed", bool_ty.clone())]},
+                    "layout": layout(1, 1, false)
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(&["fixture", "TransparentDrop"]),
+                    "kind": {"Struct": [field("word", u64_ty)]},
+                    "layout": layout(8, 8, true)
+                },
+                {
+                    "def_id": 3,
+                    "item_meta": meta(&["fixture", "FlavorRawGuard"]),
+                    "kind": {"Struct": [field("armed", bool_ty)]},
+                    "layout": layout(1, 1, false)
+                },
+                {
+                    "def_id": 4,
+                    "item_meta": meta(&["alloc", "string", "String"]),
+                    "kind": "Opaque",
+                    "layout": layout(24, 8, false)
+                },
+                {
+                    "def_id": 5,
+                    "item_meta": meta(&["fixture", "HasString"]),
+                    "kind": {"Struct": [field(
+                        "s",
+                        serde_json::json!({"Adt": {"id": 4, "builtin": null}})
+                    )]},
+                    "layout": layout(24, 8, false)
+                }
+            ],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(&["core", "ops", "drop", "Drop"])
+            }],
+            "trait_impls": [
+                {"impl_trait": {"id": 0, "generics": {"types": [self_ty(0)]}}},
+                {"impl_trait": {"id": 0, "generics": {"types": [self_ty(2)]}}},
+                {"impl_trait": {"id": 0, "generics": {"types": [self_ty(3)]}}}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    llbc.register_raw_alloc_flavor_paths(std::iter::once("FlavorRawGuard".to_string()));
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = std::collections::HashSet::<String>::from(["FlavorRawGuard".to_string()]);
+    let tomb = no_tombstoned_leaves();
+    let drop_ty = adt_ty(0);
+    let plain_ty = adt_ty(1);
+    let trans_ty = adt_ty(2);
+    let flavor_ty = adt_ty(3);
+    let kind_of = |td_id: u64, leaf: &str| {
+        declared_gckind(
+            struct_id_for_type_decl(llbc.type_by_id(td_id).unwrap()),
+            leaf,
+            &gc,
+        )
+    };
+
+    assert!(
+        !tyref_is_raw_struct_value(&drop_ty, &llbc, &gc),
+        "Drop-bearing struct is a GC instance"
+    );
+    assert_eq!(kind_of(0, "DropGuard"), GcKind::Gc);
+    assert!(super::tyref_interned_as_gc_instance(
+        &drop_ty, &llbc, &gc, &flavors
+    ));
+    assert!(
+        !tyref_call_signature_raw_value(&drop_ty, &llbc, tomb, &gc, &flavors),
+        "Drop-bearing FUNC.RESULT stays ref"
+    );
+    let drop_paint = tyref_to_value_type_with(&drop_ty, &llbc, tomb, &gc, &flavors, None);
+    assert!(
+        matches!(drop_paint, ValueType::Ref(_)),
+        "Drop-bearing instance stays Ref, got {drop_paint:?}"
+    );
+    assert_eq!(
+        raw_value_getkind(drop_paint.clone(), &[&drop_ty], &llbc, &gc, &flavors),
+        drop_paint,
+        "getkind of a Drop-bearing instance stays Ref"
+    );
+
+    assert!(
+        tyref_is_raw_struct_value(&plain_ty, &llbc, &gc),
+        "the same layout without Drop stays a raw struct value"
+    );
+    assert_eq!(kind_of(1, "PlainGuard"), GcKind::Raw);
+    assert!(
+        super::tyref_interned_as_gc_instance(&plain_ty, &llbc, &gc, &flavors),
+        "a named class intern's as InstanceRepr even when declared_gckind is Raw"
+    );
+    assert!(
+        !tyref_call_signature_raw_value(&plain_ty, &llbc, tomb, &gc, &flavors),
+        "FUNC.RESULT of the interned instance stays ref"
+    );
+    let plain_paint = tyref_to_value_type_with(&plain_ty, &llbc, tomb, &gc, &flavors, None);
+    assert!(
+        matches!(plain_paint, ValueType::Ref(_)),
+        "interned PlainGuard stays Ref, got {plain_paint:?}"
+    );
+    assert_eq!(
+        raw_value_getkind(plain_paint.clone(), &[&plain_ty], &llbc, &gc, &flavors),
+        plain_paint,
+        "getkind of the interned instance stays Ref"
+    );
+
+    assert!(
+        !tyref_is_raw_struct_value(&trans_ty, &llbc, &gc),
+        "transparent Drop peels; it is not the malloc'd struct"
+    );
+    assert_eq!(kind_of(2, "TransparentDrop"), GcKind::Raw);
+
+    assert!(
+        tyref_is_raw_struct_value(&flavor_ty, &llbc, &gc),
+        "_alloc_flavor_ = raw keeps a Drop-bearing struct raw"
+    );
+    assert_eq!(kind_of(3, "FlavorRawGuard"), GcKind::Raw);
+    assert!(
+        !super::tyref_interned_as_gc_instance(&flavor_ty, &llbc, &gc, &flavors),
+        "_alloc_flavor_ = raw is not InstanceRepr"
+    );
+    assert!(tyref_call_signature_raw_value(
+        &flavor_ty, &llbc, tomb, &gc, &flavors
+    ));
+
+    let empty_gc = std::collections::HashSet::new();
+    assert!(
+        !tyref_is_raw_struct_value(&drop_ty, &llbc, &empty_gc),
+        "Drop exclusion does not depend on a harvested GcType seed"
+    );
+
+    let has_string = adt_ty(5);
+    assert!(
+        !tyref_is_raw_struct_value(&has_string, &llbc, &gc),
+        "a struct that stores STR is not a raw struct value"
+    );
+    assert!(
+        !tyref_call_signature_raw_value(&has_string, &llbc, tomb, &gc, &flavors),
+        "FUNC.RESULT of a STR-holding struct stays ref"
+    );
+}
+
+/// A named unique integer field intern's as the class instance
+/// (`nth` payload `value`). `declared_gckind` stays Raw; FUNC.RESULT
+/// getkind is ref (`InstanceRepr.lowleveltype`).
+#[test]
+fn named_integer_field_struct_func_result_stays_ref() {
+    use crate::front::mir::{
+        harvest_declared_gc_facts, no_raw_alloc_flavor, no_tombstoned_leaves, raw_value_getkind,
+        tyref_call_signature_raw_value, tyref_is_raw_struct_value, tyref_to_value_type_with,
+    };
+    use crate::model::ValueType;
+    use majit_charon_reader::ullbc::TyRef;
+
+    fn adt_ty(def_id: u64) -> TyRef {
+        TyRef::Other(serde_json::json!({"Adt": {"id": def_id, "builtin": null}}).into())
+    }
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(), "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let field = |name: Option<&str>, ty: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "ty": ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+        })
+    };
+    let layout = |size: u64, align: u64, transparent: bool| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size, "align": align,
+                "variant_layouts": [{"field_offsets": [0]}],
+                "repr": {"repr_algo": "Rust", "transparent": transparent}
+            }
+        }])
+    };
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201", "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(&["fixture", "NamedWord"]),
+                    "kind": {"Struct": [field(Some("value"), u32_ty.clone())]},
+                    "layout": layout(4, 4, false)
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(&["fixture", "PositionalWord"]),
+                    "kind": {"Struct": [field(None, u32_ty)]},
+                    "layout": layout(4, 4, false)
+                }
+            ],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = no_raw_alloc_flavor();
+    let tomb = no_tombstoned_leaves();
+    let named = adt_ty(0);
+    let positional = adt_ty(1);
+
+    assert!(
+        tyref_is_raw_struct_value(&named, &llbc, &gc),
+        "named unique integer field still has declared_gckind Raw"
+    );
+    assert!(
+        super::tyref_interned_as_gc_instance(&named, &llbc, &gc, flavors),
+        "named unique integer field intern's as InstanceRepr"
+    );
+    assert!(
+        !tyref_call_signature_raw_value(&named, &llbc, tomb, &gc, &flavors),
+        "FUNC.RESULT of the interned named-field instance stays ref"
+    );
+    let named_paint = tyref_to_value_type_with(&named, &llbc, tomb, &gc, &flavors, None);
+    assert!(
+        matches!(named_paint, ValueType::Ref(_)),
+        "named unique integer field stays Ref, got {named_paint:?}"
+    );
+    assert_eq!(
+        raw_value_getkind(named_paint.clone(), &[&named], &llbc, &gc, &flavors),
+        named_paint,
+        "getkind of the interned named-field instance stays Ref"
+    );
+
+    assert!(
+        !super::tyref_interned_as_gc_instance(&positional, &llbc, &gc, flavors),
+        "positional integer newtype peels to IntegerRepr"
+    );
+    assert!(
+        tyref_call_signature_raw_value(&positional, &llbc, tomb, &gc, &flavors)
+            || matches!(
+                tyref_to_value_type_with(&positional, &llbc, tomb, &gc, &flavors, None),
+                ValueType::Unsigned | ValueType::Int
+            ),
+        "positional integer newtype peels to the word"
+    );
+}
+
+/// Stamp getkind and intern (`InstanceRepr.lowleveltype`) are one fact.
+/// A class intern cannot be FUNC.RESULT int while construction New's.
+#[test]
+fn interned_gc_instance_and_call_sig_raw_cannot_disagree() {
+    use crate::front::mir::{
+        harvest_declared_gc_facts, no_raw_alloc_flavor, no_tombstoned_leaves,
+        tyref_call_signature_raw_value, tyref_interned_as_gc_instance,
+    };
+    use majit_charon_reader::ullbc::TyRef;
+
+    fn adt_ty(def_id: u64) -> TyRef {
+        TyRef::Other(serde_json::json!({"Adt": {"id": def_id, "builtin": null}}).into())
+    }
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(), "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let field = |name: Option<&str>, ty: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "ty": ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+        })
+    };
+    let layout = |size: u64, align: u64, nfields: usize| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size, "align": align,
+                "variant_layouts": [{"field_offsets": vec![0u64; nfields]}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }])
+    };
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let file = serde_json::json!({
+        "charon_version": "0.1.201", "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(&["pyre_object", "gc_roots", "RootScope"]),
+                    "kind": {"Struct": [field(Some("save_point"), usize_ty.clone())]},
+                    "layout": layout(8, 8, 1)
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(&["pyre_object", "gc_roots", "RootedItems"]),
+                    "kind": {"Struct": [
+                        field(Some("scope"), serde_json::json!({"Adt": {"id": 0, "builtin": null}})),
+                        field(Some("base"), usize_ty.clone()),
+                        field(Some("len"), usize_ty.clone())
+                    ]},
+                    "layout": layout(24, 8, 3)
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(&["dictmultiobject", "DictOperationGuard"]),
+                    "kind": {"Struct": [
+                        field(Some("scope"), serde_json::json!({"Adt": {"id": 0, "builtin": null}})),
+                        field(Some("root_base"), usize_ty)
+                    ]},
+                    "layout": layout(16, 8, 2)
+                },
+                {
+                    "def_id": 3,
+                    "item_meta": meta(&["fixture", "NamedWord"]),
+                    "kind": {"Struct": [field(Some("value"), u32_ty)]},
+                    "layout": layout(4, 4, 1)
+                }
+            ],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [], "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = no_raw_alloc_flavor();
+    let tomb = no_tombstoned_leaves();
+    for id in [1u64, 2, 3] {
+        let ty = adt_ty(id);
+        let interned = tyref_interned_as_gc_instance(&ty, &llbc, &gc, flavors);
+        let raw_sig = tyref_call_signature_raw_value(&ty, &llbc, tomb, &gc, flavors);
+        assert!(
+            interned != raw_sig,
+            "id={id}: interned={interned} call_sig_raw={raw_sig}"
+        );
+        assert!(interned, "id={id} intern's as InstanceRepr");
+    }
 }

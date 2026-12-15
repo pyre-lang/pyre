@@ -403,56 +403,36 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
     guard
 }
 
-/// Read `py_recursion_depth` for the traced `execute_frame` arm.
+/// Heap budget [`enter_recursive_frame`] will charge: the execution
+/// context, `py_recursion_depth`, and `accounted_activation`.
 ///
-/// One residual word so unique look-inside leftover is `>i`.
-/// `dont_look_inside`: `rstack.py stack_check` stays residual
-/// (`driver.py task_stackcheckinsertion_lltype` / `insert_ll_stackcheck`
-/// after `make_jitcodes`). This is that seam split into word-returning
-/// pieces. `#[inline(never)]` keeps rustc from splicing a CAST into
-/// callers.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn recursion_saved_depth() -> usize {
-    recursion_state_get(recursion_home()).0
-}
-
-/// Read `accounted_activation` as a frame pointer.
-///
-/// Unique look-inside leftover is `>r`; the dest is an r register the
-/// JIT and blackhole root and forward. Twin of [`recursion_saved_depth`].
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn recursion_accounted_activation() -> *mut PyFrame {
-    recursion_state_get(recursion_home()).1
-}
-
-/// Charge this frame if it is not already the accounted claim.
-///
-/// Same semantics as [`enter_recursive_frame`] (`if accounted != frame {
-/// set(saved_depth + 1, frame) }`) without a shadow-stack pin or a
-/// restore record. `executioncontext.py ExecutionContext.enter` keeps
-/// the previous value in a frame-local.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn charge_recursive_frame(frame: *const PyFrame, saved_depth: usize, accounted: *mut PyFrame) {
+/// `pyframe.py` `execute_frame` keeps the values `finally` needs as
+/// ordinary locals (`ExecutionContext.leave`). The RAII guard still
+/// roots the displaced claim for host `?` edges.
+#[inline]
+pub fn recursion_charge_snapshot() -> (*mut crate::PyExecutionContext, usize, *mut PyFrame) {
     let home = recursion_home();
-    let key = frame as *mut PyFrame;
-    if !std::ptr::eq(accounted, key) {
-        recursion_state_set(home, saved_depth + 1, key);
-    }
+    let (saved_depth, accounted) = recursion_state_get(home);
+    (home, saved_depth, accounted)
 }
 
-/// Write both activation slots back from the locals saved at the
-/// activation boundary (`executioncontext.py ExecutionContext.leave`).
+/// Give back the unit [`enter_recursive_frame`] spent.
 ///
-/// Unique look-inside leftover of the traced `execute_frame` finally.
-/// `finally_cleanups_to_returnblock` / `is_exception_tail_cleanup`
-/// replay this call on the raise edge.
-#[inline(never)]
-#[majit_macros::dont_look_inside]
-pub fn restore_recursive_frame(saved_depth: usize, accounted: *mut PyFrame) {
-    recursion_state_set(recursion_home(), saved_depth, accounted);
+/// `pyframe.py` `execute_frame` restores the frame chain from a `finally`
+/// (`ExecutionContext.leave`, `FinallyBlock.handle`). This is the matching
+/// restore of the heap budget as ordinary stores so the translator records
+/// them on those same modelled exits. It does not consume
+/// [`RecursionDepthGuard`]: that guard is a raw owned-root leftover whose
+/// Drop is the paired `pop_to` (`shadowstack.py` `pop_roots`), and a call
+/// that takes the guard is that Drop. [`RecursionDepthGuard`]'s `Drop` is
+/// the host twin for `?` edges this call does not reach.
+#[inline]
+pub fn leave_recursive_frame(
+    home: *mut crate::PyExecutionContext,
+    saved_depth: usize,
+    accounted: *mut PyFrame,
+) {
+    recursion_state_set(home, saved_depth, accounted);
 }
 
 /// Spend one unit of the recursion budget on a dispatch level that pushes no

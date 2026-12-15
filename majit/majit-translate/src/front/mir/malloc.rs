@@ -84,8 +84,8 @@ pub(in crate::front::mir) struct StructAggregateCtorSite {
 /// Owner of a niladic named-struct `SyntheticTransparentCtor`.
 ///
 /// A GC instance is `ValueType::Ref(Some(owner))`. A raw stack struct
-/// (`DictOperationGuard`) is annotator `SomePtr` (`Ref(None)`); the
-/// owner is the ctor path. `raw` keeps the New fallback from firing.
+/// (`lltype.malloc` flavor raw) is annotator `SomePtr` (`Ref(None)`);
+/// the owner is the ctor path. `raw` keeps the New fallback from firing.
 pub(in crate::front::mir) fn named_struct_ctor_owner(
     target: &CallTarget,
     result_ty: &ValueType,

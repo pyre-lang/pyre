@@ -5794,6 +5794,15 @@ impl<'a> Lowering<'a> {
         if rust_vec_deref_feeds_only_reverse(self.body, self.llbc, dest_local) {
             return false;
         }
+        // A W2 list dest stays the list (`rlist.py` `ll_length` /
+        // `ll_getitem_nonneg`). The dest is still unbound here, so the
+        // mark is `list_view_locals`, not `local_holds_list_view`. A
+        // length shadow on that dest is the function-boundary window;
+        // converting here splits `ll_items` from `ll_length` and a later
+        // `__len` sees only the CCHARP.
+        if self.list_view_locals.contains(&dest_local) {
+            return false;
+        }
         let dest_is_window_slot = self.len_shadow.get(dest_local).copied().flatten().is_some()
             && self.body.locals.locals.get(dest_local).is_some_and(|loc| {
                 tyref_is_u8_window(&loc.ty, self.llbc)

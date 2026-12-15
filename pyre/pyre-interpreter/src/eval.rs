@@ -1849,27 +1849,26 @@ pub extern "C" fn raise_prepared_exc(w_value: PyObjectRef) -> PyObjectRef {
 }
 
 unsafe fn raise_prepared_exc_obj(w_value: PyObjectRef) -> PyObjectRef {
-    if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
+    let mut w_exc = if crate::baseobjspace::exception_is_valid_obj_as_class_w(w_value) {
         match instantiate_raised_class(w_value) {
-            Ok(result) => {
-                if attach_raise_cause(result, None).is_err() {
-                    return pyre_object::PY_NULL;
-                }
-                result
-            }
+            Ok(result) => result,
             Err(err) => {
                 crate::call::set_call_error(err);
-                pyre_object::PY_NULL
+                return pyre_object::PY_NULL;
             }
         }
     } else if pyre_object::is_exception(w_value) {
-        if attach_raise_cause(w_value, None).is_err() {
-            return pyre_object::PY_NULL;
-        }
         w_value
     } else {
-        pyre_object::PY_NULL
+        return pyre_object::PY_NULL;
+    };
+    // `attach_raise_cause` reaches a collection point; the returned
+    // instance is the reloaded root, not the pre-call address.
+    let attached = pyre_object::with_roots!(w_exc => attach_raise_cause(w_exc, None));
+    if attached.is_err() {
+        return pyre_object::PY_NULL;
     }
+    w_exc
 }
 
 unsafe fn instantiate_raised_class(mut w_type: PyObjectRef) -> Result<PyObjectRef, PyError> {
@@ -2957,24 +2956,13 @@ pub(crate) fn eval_frame_plain_with_resume(
     // `FrameRoot`, and this interpreter entry does the same with `FrameAnchor`
     // (`shadowstack.py` `push_roots` / `pop_roots`).
     let frame_anchor = FrameAnchor::new(frame);
-    // `executioncontext.py ExecutionContext.enter` / `leave` keep the
-    // previous value in a frame-local; no restore record, no stack index.
-    // `FrameAnchor` is identity in the jitcode (`front/frame_anchor.rs`) and
-    // a shadow-stack slot in native rustc, so one body serves both jitted and
-    // native runs without duplicating `return_trace` / `leave` root brackets.
-    let saved_depth = crate::call::recursion_saved_depth();
-    let accounted = crate::call::recursion_accounted_activation();
-    let accounted_anchor = unsafe { FrameAnchor::from_raw(accounted) };
-    crate::call::charge_recursive_frame(frame_anchor.live(), saved_depth, accounted_anchor.live());
-    let mut w_exitvalue: PyObjectRef;
-    let mut err: Option<crate::PyError>;
-    // `'body` ensures `restore_recursive_frame` runs after every exit,
-    // including the raise edge `finally_cleanups_to_returnblock` replays.
-    // `dispatch_frame` stays a direct call here so it remains an InlineCall of
-    // `eval_frame_plain_with_resume` (`interp_jit.py PyFrame.dispatch`).
-    'body: {
-        let frame = unsafe { &mut *frame_anchor.live() };
-        frame.fix_array_ptrs();
+    let (recursion_home, saved_depth, accounted) = crate::call::recursion_charge_snapshot();
+    let _recursion_depth = crate::call::enter_recursive_frame(frame_anchor.live());
+    let frame = unsafe { &mut *frame_anchor.live() };
+    frame.fix_array_ptrs();
+    crate::reload_resume_args!(pins, resume);
+    let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
+    if ec.is_null() {
         crate::reload_resume_args!(pins, resume);
         let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
         if ec.is_null() {
@@ -3151,9 +3139,39 @@ pub(crate) fn eval_frame_plain_with_resume(
         }
         break 'body;
     }
-    crate::call::restore_recursive_frame(saved_depth, accounted_anchor.live());
-    match err {
-        Some(e) => Err(e),
+    {
+        let roots = pyre_object::gc_roots::push_roots();
+        match &mut operr {
+            Some(err) => {
+                let err_slot = err.pin(&roots);
+                let result =
+                    execution_context.leave(frame_anchor.live(), w_exitvalue, got_exception);
+                err.reload(&roots, err_slot);
+                if let Err(leave_err) = result {
+                    operr = Some(leave_err);
+                }
+            }
+            None => {
+                let exit_slot = roots.base();
+                let exit = roots.pin_root(w_exitvalue);
+                match execution_context.leave(frame_anchor.live(), exit, got_exception) {
+                    Err(leave_err) => {
+                        w_exitvalue = roots.get(exit_slot);
+                        operr = Some(leave_err);
+                    }
+                    Ok(live) => w_exitvalue = live,
+                }
+            }
+        }
+    }
+    // `pyframe.py execute_frame` `finally: ec.leave(...)`. The heap budget
+    // `enter_recursive_frame` charged is restored here as ordinary stores
+    // (`FinallyBlock.handle`), matching `leave`. The values are the locals
+    // the snapshot captured, not `RecursionDepthGuard`: that guard is the
+    // paired leftover whose Drop is `pop_to`. Host `?` edges still run Drop.
+    crate::call::leave_recursive_frame(recursion_home, saved_depth, accounted);
+    match operr {
+        Some(err) => Err(err),
         None => Ok(w_exitvalue),
     }
 }

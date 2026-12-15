@@ -7695,11 +7695,11 @@ pub extern "C" fn take_published_residual_error_jit_abi() -> i64 {
 /// constant-folds to `false` without calling `dunder_import_absolute_head`.
 #[majit_macros::elidable]
 pub fn import_name_has_dot(w_name: PyObjectRef) -> bool {
-    rpython_str_find_char(
-        unsafe { utf8_str_as_str(pyre_object::w_str_storage(w_name)) },
-        '.',
-        0,
-    ) >= 0
+    let storage = unsafe { pyre_object::w_str_storage(w_name) };
+    match unsafe { utf8_str_as_str(storage) } {
+        Some(s) => rpython_str_find_char(s, '.', 0) >= 0,
+        None => unsafe { utf8_payload_bytes(storage) }.contains(&b'.'),
+    }
 }
 
 /// `interp___import__` empty-fromlist arm: answer `name.partition('.')[0]`.

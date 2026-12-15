@@ -240,10 +240,29 @@ pub trait ResidualFromI64: Sized {
     unsafe fn from_residual_i64(word: i64) -> Self;
 }
 
+/// Whether `T` occupies one residual ABI register rather than a `GcStruct`.
+///
+/// Pointer-width values pack in the `'r'` / Address word. An i64-aligned
+/// scalar packs in the Signed INT register (`CallDescr.create_call_stub`
+/// `rffi.cast(lltype.Signed, res)`). An 8-byte pair whose alignment is a
+/// pointer is a TupleRepr GCREF (`rtuple.py` `newtuple`): packing it into
+/// i64 and truncating with `as usize` keeps only the low half.
+fn residual_pack_in_register<T>() -> bool {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    if size == 0 {
+        return true;
+    }
+    if size <= core::mem::size_of::<usize>() && align <= core::mem::align_of::<usize>() {
+        return true;
+    }
+    size <= core::mem::size_of::<i64>() && align >= core::mem::align_of::<i64>()
+}
+
 /// Rebuild any residual-call argument from one ABI word.
 ///
-/// A value that fits in a machine word is the word's bits — a pointer
-/// newtype, a fieldless enum, a `Cell<i64>` payload. A larger value sits
+/// A value that [`residual_pack_in_register`] accepts is the word's bits — a
+/// pointer newtype, a fieldless enum, a Signed `i64`. A larger value sits
 /// behind the pointer the `'r'` word carries, the representation genc uses
 /// for a `GcStruct` argument (`getfunctionptr` / `handle_residual_call`).
 ///
@@ -254,9 +273,7 @@ pub unsafe fn residual_word_to_value<T>(word: i64) -> T {
     if size == 0 {
         return unsafe { core::mem::zeroed() };
     }
-    if size <= core::mem::size_of::<i64>()
-        && core::mem::align_of::<T>() <= core::mem::align_of::<i64>()
-    {
+    if residual_pack_in_register::<T>() {
         let mut tmp = core::mem::MaybeUninit::<T>::uninit();
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -273,20 +290,19 @@ pub unsafe fn residual_word_to_value<T>(word: i64) -> T {
 
 /// Pack a residual-call result into one ABI int/ref word.
 ///
-/// The inverse of [`residual_word_to_value`]. A value larger than a word is
-/// returned as a pointer to a leaked box — the `'r'` result of a `GcStruct`.
-/// Primitive integer and `bool` results use [`ResidualIntoI64`] (`self as i64`)
-/// instead: a zeroed word plus a byte copy zero-extends a narrow signed
-/// integer (`-1i32` becomes `4294967295`).
+/// The inverse of [`residual_word_to_value`]. A value that does not
+/// [`residual_pack_in_register`] is returned as a pointer to a leaked box —
+/// the `'r'` result of a `GcStruct`. Primitive integer and `bool` results
+/// use [`ResidualIntoI64`] (`self as i64`) instead: a zeroed word plus a
+/// byte copy zero-extends a narrow signed integer (`-1i32` becomes
+/// `4294967295`).
 #[inline]
 pub fn residual_value_to_word<T>(value: T) -> i64 {
     let size = core::mem::size_of::<T>();
     if size == 0 {
         return 0;
     }
-    if size <= core::mem::size_of::<i64>()
-        && core::mem::align_of::<T>() <= core::mem::align_of::<i64>()
-    {
+    if residual_pack_in_register::<T>() {
         let mut word = 0i64;
         unsafe {
             core::ptr::copy_nonoverlapping(
@@ -1070,5 +1086,58 @@ mod residual_into_i64_tests {
     #[test]
     fn i32_minus_one_sign_extends_to_i64_minus_one() {
         assert_eq!(<i32 as ResidualIntoI64>::into_residual_i64(-1), -1);
+    }
+}
+
+#[cfg(test)]
+mod residual_word_pack_tests {
+    use super::{residual_value_to_word, residual_word_to_value};
+
+    /// `(u32, usize)` is 8 B on 32-bit (fits in i64, not in a machine word)
+    /// and 16 B on 64-bit. Either way it is a GCREF tuple image, not an
+    /// in-register pair: packing then `as usize` would keep only `flag`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct KeepPair {
+        flag: u32,
+        ptr: usize,
+    }
+
+    #[test]
+    fn pair_larger_than_machine_word_roundtrips_as_boxed_gcref() {
+        let pair = KeepPair {
+            flag: 1,
+            ptr: 0x027b_d058,
+        };
+        let size = core::mem::size_of::<KeepPair>();
+        let word = residual_value_to_word(pair);
+        if size > core::mem::size_of::<usize>() {
+            assert_ne!(
+                word as usize, 1,
+                "packed KeepPair truncated to the flag word"
+            );
+        }
+        let got = unsafe { residual_word_to_value::<KeepPair>(word) };
+        assert_eq!(got, pair);
+    }
+
+    #[test]
+    fn machine_word_pointer_packs_in_register() {
+        let ptr = 0x027b_d058usize;
+        let word = residual_value_to_word(ptr);
+        assert_eq!(word as usize, ptr);
+        let got = unsafe { residual_word_to_value::<usize>(word) };
+        assert_eq!(got, ptr);
+    }
+
+    #[test]
+    fn signed_i64_minus_one_packs_in_int_register() {
+        let word = residual_value_to_word(-1i64);
+        assert_eq!(
+            word, -1,
+            "Signed residual is the i64 word, not a boxed pointer"
+        );
+        let got = unsafe { residual_word_to_value::<i64>(word) };
+        assert_eq!(got, -1);
     }
 }
