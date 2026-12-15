@@ -8098,12 +8098,11 @@ impl PyPyJitDriver {
         let next_instr = skip_caches(code, next_instr);
         let env = PyreEnv;
         let (driver, info) = driver_pair();
-        // This body runs only as a native warm entry (`jtransform` rewrites
-        // the traced call to `loop_header`). A residual that re-enters the
-        // interpreter while a trace is open must not start a second one.
-        if driver.is_tracing() {
-            return false;
-        }
+        // Native warm entry (`jtransform.py` `handle_jit_marker__can_enter_jit`
+        // aliases to `loop_header`). Residual re-entry while an outer attempt
+        // is live still ticks other greenkeys (`warmstate.py
+        // maybe_compile_and_run`); `NestedTraceGuard` parks that attempt if
+        // this key fires (`bound_reached`).
         let green_key_hash = make_green_key(pycode_root.get(), next_instr, is_being_profiled);
         let resolved = driver.resolve_jit_cell(
             green_key_hash,
@@ -20099,20 +20098,11 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     let matched = Some(resolved.clone());
     let green_key = resolved.cell_key().unwrap_or(green_key_hash);
 
-    // One MetaInterp. A nested Python call that arrives while a trace is
-    // already running must not start its own (`compile_and_run_once` is
-    // may-force, so the outer trace would record `CallMayForce` and the
-    // callee would compile apart from the caller). Falling through runs
-    // the portal body, which the metainterp inlines.
-    if pair.0.is_tracing() {
-        return None;
-    }
     // `warmstate.py maybe_compile_and_run` tests `cell.flags & JC_TRACING` on
     // the cell the chain walk found (`function_entry_step` → AlreadyTracing,
-    // no tick) and ticks every other greenkey. `is_tracing_key` also matches
-    // `inline_frames`, which is `_opimpl_recursive_call`'s unroll test, not
-    // JC_TRACING: skipping here dropped residual portal ticks for inlined
-    // callees during the parent trace.
+    // no tick) and ticks every other greenkey. A fire while an outer attempt
+    // is live parks via `NestedTraceGuard` (`bound_reached` /
+    // `compile_and_run_once`).
 
     // warmstate.py maybe_compile_and_run: read the cell's procedure
     // token, and only when it is absent ask the counter. A bare

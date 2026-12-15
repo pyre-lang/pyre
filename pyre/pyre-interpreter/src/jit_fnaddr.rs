@@ -10733,6 +10733,31 @@ mod fnaddr_alias {
         }
     }
 
+    /// True when `a` and `b` are the `{crate}::{leaf}` short alias and the
+    /// crate-stripped `{rest}` emitted for one `HELPER_FNADDR` row
+    /// `full_path = "{crate}::{rest}"` by `merge_macro_helper_fnaddrs`.
+    pub(super) fn are_macro_helper_short_and_remainder_of(
+        a: &str,
+        b: &str,
+        full_path: &str,
+    ) -> bool {
+        let Some((crate_seg, rest)) = full_path.split_once("::") else {
+            return false;
+        };
+        let leaf = rest.rsplit("::").next().unwrap_or(rest);
+        if rest == leaf {
+            return false;
+        }
+        let matches_pair = |short: &str, rem: &str| {
+            short
+                .strip_prefix(crate_seg)
+                .and_then(|s| s.strip_prefix("::"))
+                == Some(leaf)
+                && rem == rest
+        };
+        matches_pair(a, b) || matches_pair(b, a)
+    }
+
     /// Pairs of `rows` that name two functions and share one address, as
     /// `(address, path, path)`, sorted.
     ///
@@ -10779,11 +10804,35 @@ mod fnaddr_alias {
         // the endpoints are two functions. A union of accepted pairs would
         // hide that. Every pair on one address has to be a spelling of the
         // same item.
+        //
+        // `merge_macro_helper_fnaddrs` publishes both `{crate}::{leaf}` and
+        // crate-stripped `{rest}` for a unique-address free `HELPER_FNADDR`
+        // row `{crate}::{rest}`. That exception is anchored on the row's full
+        // path instead of relaxing `are_alias_spellings`.
+        let mut macro_rows: Vec<(i64, &'static str)> = Vec::new();
+        majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
+            let addr = desc.get() as i64;
+            if addr != 0 && !desc.is_impl_method() {
+                macro_rows.push((addr, desc.path));
+            }
+        });
+        macro_rows.sort_unstable();
+        let unique_macro_full_path = |addr: i64| {
+            let start = macro_rows.partition_point(|row| row.0 < addr);
+            match &macro_rows[start..] {
+                [row, next, ..] if row.0 == addr && next.0 != addr => Some(row.1),
+                [row] if row.0 == addr => Some(row.1),
+                _ => None,
+            }
+        };
         let mut collisions = Vec::new();
         for group in by_addr.chunk_by(|a, b| a.0 == b.0) {
+            let macro_full_path = unique_macro_full_path(group[0].0);
             for (i, &(addr, a)) in group.iter().enumerate() {
                 for &(_, b) in &group[i + 1..] {
-                    if !are_alias_spellings(a, b) {
+                    let is_macro_pair = macro_full_path
+                        .is_some_and(|full| are_macro_helper_short_and_remainder_of(a, b, full));
+                    if !is_macro_pair && !are_alias_spellings(a, b) {
                         collisions.push((addr, a, b));
                     }
                 }
@@ -10822,7 +10871,10 @@ mod tests {
             && *addr == super::copy_object_slice_word as *const () as usize as i64));
     }
 
-    use super::fnaddr_alias::{are_alias_spellings, crate_root_glob_reexport_modules};
+    use super::fnaddr_alias::{
+        are_alias_spellings, are_macro_helper_short_and_remainder_of,
+        crate_root_glob_reexport_modules,
+    };
     use super::*;
     use std::collections::HashMap;
 
@@ -12994,6 +13046,35 @@ mod tests {
         let glob = crate_root_glob_reexport_modules();
         assert!(glob.contains(&"pyframe"));
         assert!(!glob.contains(&"argument"));
+    }
+
+    #[test]
+    fn macro_helper_short_and_remainder_requires_anchoring_full_path() {
+        assert!(are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::w_type",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(are_macro_helper_short_and_remainder_of(
+            "lltypesystem::rvec::vec_buf_free",
+            "majit_rlib::vec_buf_free",
+            "majit_rlib::lltypesystem::rvec::vec_buf_free",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "other::w_type",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::other",
+            "typedef::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
+        assert!(!are_macro_helper_short_and_remainder_of(
+            "pyre_interpreter::w_type",
+            "other::w_type",
+            "pyre_interpreter::typedef::w_type",
+        ));
     }
 
     #[test]

@@ -4291,6 +4291,7 @@ impl<'a> Transformer<'a> {
         // `rewrite.py handle_write_barrier_setfield` emits `COND_CALL_GC_WB`
         // on the lowered setfield. Drop again now that the store is that op.
         drop_guarded_gc_write_barriers(&mut rewritten);
+        self.drop_renamed_none_getfields(&mut rewritten);
         // A rewrite can itself define a condition as a constant (notably the
         // false result paired with `can_enter_jit`'s `loop_header`).  Follow
         // that constant exit after rewriting, matching the block-following
@@ -4435,6 +4436,127 @@ impl<'a> Transformer<'a> {
         }
         self.constant_for_rename_target(variable)
             .is_some_and(|c| matches!(c.value, crate::flowspace::model::ConstValue::None))
+    }
+
+    /// Instance `_do_renaming(renamings, op)` would already have made
+    /// `Constant(None)` (`jtransform.py` `do_rename` stores Void None in
+    /// `renamings`; `_do_renaming` writes that Constant into `getfield`'s
+    /// args). `FieldRead.base` cannot hold a Constant, so the getfield
+    /// fold keys on `renamings_constants` rather than the cell's
+    /// concretetype: intern-as-GC can leave dest `GcRef` after the
+    /// marker None rename (`tyref_interned_as_gc_instance`).
+    fn field_base_is_renamed_none(&self, base: &crate::flowspace::model::Variable) -> bool {
+        self.constant_for_rename_target(base)
+            .is_some_and(|c| matches!(c.value, crate::flowspace::model::ConstValue::None))
+    }
+
+    /// Portal / identity-None `getfield` (`rewrite_op_getfield` Void-None
+    /// arm). `__discriminant` becomes the switch 0-like;
+    /// `__pos_0` and other Some-arm extracts bind the result None and
+    /// drop the load.
+    ///
+    /// `defined` is the leftover-pass set of `inputargs` / `op.result`
+    /// ids. A `FieldRead.base` missing from it is the Identity dest
+    /// whose defining Call was dropped without a `renamings` entry
+    /// (`insert_renamed_constant` skips typed None; `_do_renaming`
+    /// would already have written `Constant(None)` into the getfield
+    /// instance). Fold that load the same way.
+    fn rewrite_getfield_of_renamed_none(
+        &mut self,
+        op: &SpaceOperation,
+        field: &FieldDescriptor,
+        graph: &mut FunctionGraph,
+        defined: Option<&std::collections::HashSet<u64>>,
+    ) -> Option<RewriteResult> {
+        let OpKind::FieldRead { base, .. } = &op.kind else {
+            return None;
+        };
+        // After leftover `remap_op_renamings`, `base` is already the
+        // alias. Follow again so a dest Identity of a live def (typed
+        // None `same_as` of a `ConstNone` producer) is not treated as
+        // the portal marker (`insert_renamed_constant` skips typed None).
+        // Intern-as-GC dest is `GcRef` (`tyref_interned_as_gc_instance`);
+        // an untyped test alloc or a Void `ConstNone` result that
+        // `rewrite_op` erased is not that dest.
+        let vanished = defined.is_some_and(|ids| {
+            let resolved = resolve_alias(base, &self.aliases);
+            FunctionGraph::concretetype_of(base) == crate::model::ConcreteType::GcRef
+                && FunctionGraph::concretetype_of(&resolved) == crate::model::ConcreteType::GcRef
+                && !ids.contains(&base.id())
+                && !ids.contains(&resolved.id())
+        });
+        if !self.field_base_is_renamed_none(base) && !vanished {
+            return None;
+        }
+        if field.name == "__discriminant" {
+            if let Some(result) = &op.result {
+                let c = none_switch_zero_like_constant(graph, result)
+                    .unwrap_or_else(|| zero_like_for_disc_result(result));
+                stamp_switch_constant_type(result, &c);
+                return Some(RewriteResult::Constant(c));
+            }
+            return Some(RewriteResult::Replace(Vec::new()));
+        }
+        if let Some(result) = &op.result {
+            self.bind_jit_merge_point_none_result(result);
+        }
+        Some(RewriteResult::Replace(Vec::new()))
+    }
+
+    /// Snapshot `optimize_block` can Keep a `FieldRead` whose base is
+    /// renamed later in the same graph (`_do_renaming` rewrites that
+    /// instance on the next op). Remap leftover ops through
+    /// `renamings` (`aliases` + `renamings_constants`) then drop
+    /// getfields of renamed None, and of a base that is no longer an
+    /// `inputarg` / `op.result`, before `promote_gc_field_bases`
+    /// restamps a Void None dest to GcRef (`stamp_gc_ref_base`).
+    fn drop_renamed_none_getfields(&mut self, graph: &mut FunctionGraph) {
+        let defined: std::collections::HashSet<u64> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.inputargs.iter().map(|v| v.id()).chain(
+                    block
+                        .operations
+                        .iter()
+                        .filter_map(|op| op.result.as_ref().map(|v| v.id())),
+                )
+            })
+            .collect();
+        let n = graph.blocks.len();
+        for block_idx in 0..n {
+            let ops = std::mem::take(&mut graph.blocks[block_idx].operations);
+            let mut new_ops = Vec::with_capacity(ops.len());
+            for op in ops {
+                let op =
+                    remap_op_renamings(&op, &self.aliases, Some((&self.renamings_constants, true)));
+                match &op.kind {
+                    OpKind::FieldRead { field, .. } => {
+                        match self.rewrite_getfield_of_renamed_none(
+                            &op,
+                            field,
+                            graph,
+                            Some(&defined),
+                        ) {
+                            None => new_ops.push(op),
+                            Some(RewriteResult::Replace(ops)) => new_ops.extend(ops),
+                            Some(RewriteResult::Constant(c)) => {
+                                if let Some(result) = op.result.clone() {
+                                    self.emit_constant_result(&mut new_ops, result, c);
+                                }
+                            }
+                            Some(RewriteResult::Identity(_) | RewriteResult::Keep) => {
+                                unreachable!(
+                                    "rewrite_getfield_of_renamed_none returns Replace or Constant"
+                                )
+                            }
+                        }
+                    }
+                    _ => new_ops.push(op),
+                }
+            }
+            graph.blocks[block_idx].operations = new_ops;
+        }
     }
 
     /// `jtransform.py Transformer.optimize_block.do_rename`.
@@ -4632,7 +4754,14 @@ impl<'a> Transformer<'a> {
                     last_op_rewritten_away = true;
                     if let Some(result) = op.result.clone() {
                         if let Some(c) = self.constant_for_rename_target(&alias_target) {
-                            self.emit_constant_result(&mut new_ops, result, c);
+                            self.emit_constant_result(&mut new_ops, result.clone(), c);
+                            // Typed None is not stored (`insert_renamed_constant`).
+                            // `do_rename` of a Variable still records the
+                            // alias so leftover getfield instances remap
+                            // (`_do_renaming`).
+                            if self.constant_for_rename_target(&result).is_none() {
+                                self.do_rename(result, RenameTarget::Var(alias_target));
+                            }
                         } else {
                             let target = resolve_alias(&alias_target, &self.aliases);
                             // `rtyper.py` `setconcretetype` typed the marker
@@ -11739,38 +11868,25 @@ impl<'a> Transformer<'a> {
         }
         // Portal `if let Some` after `bind_jit_merge_point_none_result`.
         // The marker result is Void None; a niche Option's None tag is
-        // not knowable here (`option_none_discriminant`). Only that Void
-        // portal base is folded. `__discriminant` becomes the 0-like
-        // `llexitcase` already on the switch, or the 0-like of the unique
-        // Some-arm kind when None is the SwitchInt `"default"`
-        // (`jtransform.py Transformer.follow_constant_exit` compares
-        // `link.llexitcase` and takes default when nothing matches).
-        // Flatten concatenates the marker goto into the match block, so
-        // a missed switch still has to drop this getfield: the Void
-        // Option is never written (kind `'v'`), and `getfield_gc_i` of
-        // that unwritten ref is the runtime panic. Fall back to the
-        // FieldRead result's own 0-like when no related switch is found.
-        // Any other field is a Some-arm extract: bind that result to
-        // None so offset-0 `getsubstruct` Identity does not recast Void
-        // onto a Ptr.
-        if let OpKind::FieldRead { base, .. } = &op.kind
-            && FunctionGraph::concretetype_of(base) == crate::model::ConcreteType::Void
-            && self.operand_is_none_constant(graph, base)
-        {
-            if field.name == "__discriminant" {
-                if let Some(result) = &op.result {
-                    let c = none_switch_zero_like_constant(graph, result)
-                        .unwrap_or_else(|| zero_like_for_disc_result(result));
-                    stamp_switch_constant_type(result, &c);
-                    return RewriteResult::Constant(c);
-                }
-                return RewriteResult::Replace(Vec::new());
-            } else {
-                if let Some(result) = &op.result {
-                    self.bind_jit_merge_point_none_result(result);
-                }
-                return RewriteResult::Replace(Vec::new());
-            }
+        // not knowable here (`option_none_discriminant`). `_do_renaming`
+        // would already have put `Constant(None, Void)` in the getfield
+        // instance slot; intern-as-GC can leave that dest `GcRef`
+        // (`tyref_interned_as_gc_instance`), so the fold keys on
+        // `renamings_constants` rather than `concretetype == Void`.
+        // `__discriminant` becomes the 0-like `llexitcase` already on
+        // the switch, or the 0-like of the unique Some-arm kind when
+        // None is the SwitchInt `"default"` (`jtransform.py
+        // Transformer.follow_constant_exit` compares `link.llexitcase`
+        // and takes default when nothing matches). Flatten concatenates
+        // the marker goto into the match block, so a missed switch still
+        // has to drop this getfield: the Void Option is never written
+        // (kind `'v'`), and `getfield_gc_i` of that unwritten ref is the
+        // runtime panic. Fall back to the FieldRead result's own 0-like
+        // when no related switch is found. Any other field is a Some-arm
+        // extract: bind that result to None so offset-0 `getsubstruct`
+        // Identity does not recast Void onto a Ptr.
+        if let Some(folded) = self.rewrite_getfield_of_renamed_none(op, field, graph, None) {
+            return folded;
         }
         // Native-vec `Option<Vec<T>>` is the header word (`None` = 0)
         // (`rrustvec.rs rust_vec_lltype`; optional `header & mask`).
@@ -44062,6 +44178,221 @@ mod tests {
             reached_none,
             "portal continuation must take the default None arm; last={cursor:?}"
         );
+    }
+
+    /// Production `generatorentry_portal`: rustc `if let Some` emits
+    /// `cast_instance(Option::Some, opt)` then `FieldRead dest.__pos_0`.
+    /// Intern-as-GC types dest as `GcStruct Option::Some` (`getkind` Ref).
+    /// Identity of the marker None drops that Call (`rewrite_op_same_as`);
+    /// a leftover FieldRead of dest is an uncoloured Ref operand
+    /// (`liveness.py` `compute_liveness` / `flatten.py` `getcolor`).
+    /// `_do_renaming` would already have put `Constant(None, Void)` in
+    /// the getfield instance; drop that load even when dest's cell is
+    /// still GcRef, including when the FieldRead is rewritten before the
+    /// Identity that binds dest.
+    #[test]
+    fn autoreds_portal_marker_none_drops_downcast_dest_pos0() {
+        use crate::codewriter::call::CallControl;
+        use crate::model::FieldDescriptor;
+        use crate::parse::CallPath;
+
+        let mut graph = FunctionGraph::new("autoreds_portal_downcast_dest_pos0");
+        let entry = graph.startblock;
+        let green = graph.alloc_value_var();
+        let red = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
+        graph.blocks[entry.0].inputargs = vec![green.clone(), red.clone()];
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .unwrap();
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver, green.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("marker call defines the Option result");
+
+        let dest = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let some_root = "option::Option<Result<*mut PyObject,PyError>>::Some";
+        let payload = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(payload.clone()),
+            kind: OpKind::FieldRead {
+                base: dest.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(some_root.into())),
+                ty: ValueType::Ref(None),
+                pure: false,
+            },
+        });
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(dest.clone()),
+            kind: crate::model::cast_instance_call(some_root, opt),
+        });
+        graph.set_return(entry, Some(red));
+
+        let mut cc = CallControl::new();
+        cc.setup_jitdriver(
+            CallPath::from_segments(["autoreds_portal_downcast_dest_pos0"]),
+            vec!["greenkey".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            CallPath::from_segments(["autoreds_portal_downcast_dest_pos0"]),
+        );
+        let mut rewritten = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .with_portal_jd(Some(0))
+            .transform(&graph)
+            .graph;
+        assert!(
+            rewritten
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+            "Identity of marker None must drop getfield of the Option::Some dest: {:?}",
+            rewritten
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .collect::<Vec<_>>()
+        );
+
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, Some(&cc));
+        crate::model_ssa::ssa_to_ssi(&mut rewritten);
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, Some(&cc));
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&rewritten);
+        let mut flat = crate::flatten::flatten_graph(&rewritten, &mut regallocs);
+        crate::liveness::compute_liveness(&mut flat, &regallocs);
+    }
+
+    /// `rewrite_op_cast_pointer` → `rewrite_op_same_as` Identity of a
+    /// live dest. A `FieldRead` of that dest emitted before the cast is
+    /// still in `newoperations` (`_do_renaming` rewrites the instance
+    /// on later ops only). Remap the leftover getfield onto the alias
+    /// so intern-as-GC dest is not an uncoloured Ref operand
+    /// (`tyref_interned_as_gc_instance`).
+    #[test]
+    fn leftover_getfield_of_identity_cast_dest_uses_alias() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("leftover_cast_dest_pos0");
+        let entry = graph.startblock;
+        let opt = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.blocks[entry.0].inputargs = vec![opt.clone()];
+
+        let dest = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let some_root = "option::Option<Result<*mut PyObject,PyError>>::Some";
+        let payload = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(payload.clone()),
+            kind: OpKind::FieldRead {
+                base: dest.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(some_root.into())),
+                ty: ValueType::Ref(None),
+                pure: false,
+            },
+        });
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(dest.clone()),
+            kind: crate::model::cast_instance_call(some_root, opt.clone()),
+        });
+        graph.set_return(entry, Some(payload));
+
+        let mut rewritten = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        let field_bases: Vec<_> = rewritten
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { base, .. } => Some(base.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_bases.iter().all(|base| base == &opt),
+            "leftover getfield of Identity dest must use the alias: {field_bases:?}"
+        );
+        assert!(
+            field_bases.iter().all(|base| base != &dest),
+            "interned Option::Some dest must not remain a getfield instance"
+        );
+
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, None);
+        crate::model_ssa::ssa_to_ssi(&mut rewritten);
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, None);
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&rewritten);
+        let mut flat = crate::flatten::flatten_graph(&rewritten, &mut regallocs);
+        crate::liveness::compute_liveness(&mut flat, &regallocs);
+    }
+
+    /// Identity of the downcast Call can drop dest without a
+    /// `renamings` entry (`insert_renamed_constant` skips typed None).
+    /// A leftover `FieldRead dest.__pos_0` then names a Variable that
+    /// is not an `inputarg` or `op.result`. `_do_renaming` would already
+    /// have put `Constant(None)` in that getfield instance; drop the
+    /// load so intern-as-GC dest is not an uncoloured Ref operand
+    /// (`tyref_interned_as_gc_instance`).
+    #[test]
+    fn leftover_getfield_of_undefined_identity_dest_is_dropped() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("leftover_undefined_dest_pos0");
+        let entry = graph.startblock;
+        let red = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.blocks[entry.0].inputargs = vec![red.clone()];
+
+        let dest = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let some_root = "option::Option<Result<*mut PyObject,PyError>>::Some";
+        let payload = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(payload),
+            kind: OpKind::FieldRead {
+                base: dest,
+                field: FieldDescriptor::new("__pos_0", Some(some_root.into())),
+                ty: ValueType::Ref(None),
+                pure: false,
+            },
+        });
+        graph.set_return(entry, Some(red));
+
+        let mut rewritten = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        assert!(
+            rewritten
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+            "getfield of a vanished Identity dest must drop: {:?}",
+            rewritten
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .collect::<Vec<_>>()
+        );
+
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, None);
+        crate::model_ssa::ssa_to_ssi(&mut rewritten);
+        crate::codewriter::type_state::promote_gc_field_bases(&mut rewritten, None);
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&rewritten);
+        let mut flat = crate::flatten::flatten_graph(&rewritten, &mut regallocs);
+        crate::liveness::compute_liveness(&mut flat, &regallocs);
     }
 
     /// A Ptr-typed None is not the portal marker. Folding its
