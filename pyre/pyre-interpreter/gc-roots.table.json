@@ -2774,7 +2774,7 @@
       "live": [
         "obj"
       ],
-      "line": 6998,
+      "line": 6995,
       "col": 25
     },
     {
@@ -2789,7 +2789,7 @@
       "live": [
         "obj"
       ],
-      "line": 7003,
+      "line": 7000,
       "col": 16
     },
     {
@@ -2804,7 +2804,7 @@
       "live": [
         "obj"
       ],
-      "line": 7008,
+      "line": 7005,
       "col": 29
     },
     {
@@ -2819,7 +2819,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 7657,
+      "line": 7654,
       "col": 8
     },
     {
@@ -2835,7 +2835,7 @@
         "w_os_error",
         "w_type"
       ],
-      "line": 9798,
+      "line": 9795,
       "col": 29
     },
     {
@@ -2850,7 +2850,7 @@
       "live": [
         "w_self"
       ],
-      "line": 9888,
+      "line": 9885,
       "col": 8
     },
     {
@@ -2866,13 +2866,13 @@
         "w_self",
         "w_state"
       ],
-      "line": 9978,
+      "line": 9975,
       "col": 8
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call",
-      "func_key": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call@12694",
+      "func_key": "pyre_interpreter::builtins::make_exc_type_with_init::closure::<Impl>::call@12691",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "isinstance_str_w",
@@ -2882,7 +2882,7 @@
         "w_note",
         "w_self"
       ],
-      "line": 12711,
+      "line": 12708,
       "col": 41
     },
     {
@@ -2897,7 +2897,7 @@
       "live": [
         "w_condition"
       ],
-      "line": 13215,
+      "line": 13212,
       "col": 7
     },
     {
@@ -2912,7 +2912,7 @@
       "live": [
         "canonical"
       ],
-      "line": 14090,
+      "line": 14087,
       "col": 4
     },
     {
@@ -2927,7 +2927,7 @@
       "live": [
         "w_obj"
       ],
-      "line": 14686,
+      "line": 14683,
       "col": 30
     },
     {
@@ -2942,7 +2942,7 @@
       "live": [
         "obj"
       ],
-      "line": 15243,
+      "line": 15240,
       "col": 21
     },
     {
@@ -2957,7 +2957,7 @@
       "live": [
         "obj"
       ],
-      "line": 15279,
+      "line": 15276,
       "col": 21
     },
     {
@@ -2972,7 +2972,7 @@
       "live": [
         "obj"
       ],
-      "line": 15322,
+      "line": 15319,
       "col": 23
     },
     {
@@ -2987,7 +2987,7 @@
       "live": [
         "w_name"
       ],
-      "line": 15350,
+      "line": 15347,
       "col": 17
     },
     {
@@ -3002,7 +3002,7 @@
       "live": [
         "w_self"
       ],
-      "line": 15798,
+      "line": 15795,
       "col": 15
     },
     {
@@ -3018,7 +3018,7 @@
         "obj_or_type",
         "start_type"
       ],
-      "line": 16029,
+      "line": 16026,
       "col": 15
     },
     {
@@ -3033,7 +3033,7 @@
       "live": [
         "w_globals"
       ],
-      "line": 21231,
+      "line": 21228,
       "col": 64
     },
     {
@@ -3048,7 +3048,7 @@
       "live": [
         "obj"
       ],
-      "line": 22204,
+      "line": 22201,
       "col": 21
     },
     {
@@ -3063,7 +3063,7 @@
       "live": [
         "obj"
       ],
-      "line": 22473,
+      "line": 22470,
       "col": 8
     },
     {
@@ -3078,7 +3078,7 @@
       "live": [
         "obj"
       ],
-      "line": 22591,
+      "line": 22588,
       "col": 20
     },
     {
@@ -3093,7 +3093,7 @@
       "live": [
         "obj"
       ],
-      "line": 22620,
+      "line": 22617,
       "col": 34
     },
     {
@@ -3108,7 +3108,7 @@
       "live": [
         "obj"
       ],
-      "line": 22679,
+      "line": 22676,
       "col": 34
     },
     {
@@ -3123,7 +3123,7 @@
       "live": [
         "obj"
       ],
-      "line": 23098,
+      "line": 23095,
       "col": 4
     },
     {
@@ -3138,7 +3138,7 @@
       "live": [
         "obj"
       ],
-      "line": 23103,
+      "line": 23100,
       "col": 4
     },
     {
@@ -3153,7 +3153,7 @@
       "live": [
         "obj"
       ],
-      "line": 23521,
+      "line": 23518,
       "col": 15
     },
     {
@@ -3168,7 +3168,7 @@
       "live": [
         "obj"
       ],
-      "line": 23612,
+      "line": 23609,
       "col": 34
     },
     {
@@ -3183,7 +3183,7 @@
       "live": [
         "obj"
       ],
-      "line": 26343,
+      "line": 26340,
       "col": 19
     },
     {
@@ -3198,7 +3198,7 @@
       "live": [
         "obj"
       ],
-      "line": 26825,
+      "line": 26822,
       "col": 12
     },
     {
@@ -3213,7 +3213,7 @@
       "live": [
         "obj"
       ],
-      "line": 26826,
+      "line": 26823,
       "col": 16
     },
     {
@@ -3228,7 +3228,7 @@
       "live": [
         "obj"
       ],
-      "line": 26837,
+      "line": 26834,
       "col": 22
     },
     {
@@ -3243,7 +3243,7 @@
       "live": [
         "obj"
       ],
-      "line": 27898,
+      "line": 27895,
       "col": 12
     },
     {
@@ -3258,13 +3258,13 @@
       "live": [
         "obj"
       ],
-      "line": 27899,
+      "line": 27896,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/builtins.rs",
       "func": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut",
-      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28691",
+      "func_key": "pyre_interpreter::builtins::builtin_open_impl::<Impl>::call_mut@28688",
       "fn_ident": "call_mut",
       "impl_self": "closure#5",
       "segment": "w_int_new",
@@ -3273,7 +3273,7 @@
       "live": [
         "buffer_type"
       ],
-      "line": 28737,
+      "line": 28734,
       "col": 48
     },
     {
@@ -3288,7 +3288,7 @@
       "live": [
         "value"
       ],
-      "line": 30383,
+      "line": 30380,
       "col": 8
     },
     {
@@ -8667,7 +8667,7 @@
       "live": [
         "self_"
       ],
-      "line": 7736,
+      "line": 7740,
       "col": 4
     },
     {
@@ -8682,7 +8682,7 @@
       "live": [
         "dict_type"
       ],
-      "line": 7815,
+      "line": 7819,
       "col": 17
     },
     {
@@ -9076,7 +9076,7 @@
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_list_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8169",
+      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8163",
       "fn_ident": "call",
       "impl_self": "closure#5",
       "segment": "arity_slot",
@@ -9085,13 +9085,13 @@
       "live": [
         "obj"
       ],
-      "line": 8171,
+      "line": 8165,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_list_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8184",
+      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8178",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "arity_no_args",
@@ -9100,13 +9100,13 @@
       "live": [
         "obj"
       ],
-      "line": 8190,
+      "line": 8184,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_list_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8184",
+      "func_key": "pyre_interpreter::typedef::init_list_type::<Impl>::call@8178",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "map_err",
@@ -9115,7 +9115,7 @@
       "live": [
         "obj"
       ],
-      "line": 8192,
+      "line": 8186,
       "col": 24
     },
     {
@@ -9130,7 +9130,7 @@
       "live": [
         "obj"
       ],
-      "line": 10529,
+      "line": 10523,
       "col": 38
     },
     {
@@ -9145,13 +9145,13 @@
       "live": [
         "w_mapping"
       ],
-      "line": 12462,
+      "line": 12456,
       "col": 22
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12594",
+      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12588",
       "fn_ident": "call",
       "impl_self": "closure#4",
       "segment": "arity_slot",
@@ -9160,13 +9160,13 @@
       "live": [
         "proxy"
       ],
-      "line": 12596,
+      "line": 12590,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12639",
+      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12633",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "arity_slot",
@@ -9175,13 +9175,13 @@
       "live": [
         "proxy"
       ],
-      "line": 12641,
+      "line": 12635,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12701",
+      "func_key": "pyre_interpreter::typedef::init_mappingproxy_type::<Impl>::call@12695",
       "fn_ident": "call",
       "impl_self": "closure#8",
       "segment": "isinstance_w",
@@ -9191,13 +9191,13 @@
         "lhs",
         "self_mapping"
       ],
-      "line": 12718,
+      "line": 12712,
       "col": 33
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call@13154",
+      "func_key": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call@13148",
       "fn_ident": "call",
       "impl_self": "closure#3",
       "segment": "arity_slot",
@@ -9206,13 +9206,13 @@
       "live": [
         "tuple"
       ],
-      "line": 13157,
+      "line": 13151,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call@13175",
+      "func_key": "pyre_interpreter::typedef::init_tuple_type::<Impl>::call@13169",
       "fn_ident": "call",
       "impl_self": "closure#4",
       "segment": "arity_slot",
@@ -9221,7 +9221,7 @@
       "live": [
         "obj"
       ],
-      "line": 13177,
+      "line": 13171,
       "col": 20
     },
     {
@@ -9238,7 +9238,7 @@
         "w_obj",
         "w_self"
       ],
-      "line": 14474,
+      "line": 14468,
       "col": 41
     },
     {
@@ -9254,7 +9254,7 @@
         "w_obj",
         "w_self"
       ],
-      "line": 14572,
+      "line": 14566,
       "col": 13
     },
     {
@@ -9271,7 +9271,7 @@
         "w_obj",
         "w_self"
       ],
-      "line": 14580,
+      "line": 14574,
       "col": 24
     },
     {
@@ -9288,7 +9288,7 @@
         "w_self",
         "w_value"
       ],
-      "line": 14632,
+      "line": 14626,
       "col": 13
     },
     {
@@ -9307,13 +9307,13 @@
         "w_self",
         "w_value"
       ],
-      "line": 14639,
+      "line": 14633,
       "col": 24
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call@14813",
+      "func_key": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call@14807",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "getset_descr_check",
@@ -9323,13 +9323,13 @@
         "w_obj",
         "w_self"
       ],
-      "line": 14816,
+      "line": 14810,
       "col": 29
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call@14813",
+      "func_key": "pyre_interpreter::typedef::init_getset_descriptor_type::<Impl>::call@14807",
       "fn_ident": "call",
       "impl_self": "closure#1",
       "segment": "descr_self_interp_w",
@@ -9341,13 +9341,13 @@
         "w_obj",
         "w_self"
       ],
-      "line": 14863,
+      "line": 14857,
       "col": 40
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::patch_getset_descriptor_metadata::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::patch_getset_descriptor_metadata::<Impl>::call@14989",
+      "func_key": "pyre_interpreter::typedef::patch_getset_descriptor_metadata::<Impl>::call@14983",
       "fn_ident": "call",
       "impl_self": "closure",
       "segment": "w_str_new_managed",
@@ -9356,13 +9356,13 @@
       "live": [
         "descr"
       ],
-      "line": 15032,
+      "line": 15026,
       "col": 31
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_type_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16044",
+      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16038",
       "fn_ident": "call",
       "impl_self": "closure#6",
       "segment": "type_dict_delete",
@@ -9371,13 +9371,13 @@
       "live": [
         "w_type"
       ],
-      "line": 16055,
+      "line": 16049,
       "col": 15
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_type_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16464",
+      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16458",
       "fn_ident": "call",
       "impl_self": "closure#22",
       "segment": "type_dict_lookup",
@@ -9386,13 +9386,13 @@
       "live": [
         "cls"
       ],
-      "line": 16483,
+      "line": 16477,
       "col": 33
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_type_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16501",
+      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16495",
       "fn_ident": "call",
       "impl_self": "closure#23",
       "segment": "type_dict_delete",
@@ -9401,13 +9401,13 @@
       "live": [
         "cls"
       ],
-      "line": 16525,
+      "line": 16519,
       "col": 20
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_type_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16613",
+      "func_key": "pyre_interpreter::typedef::init_type_type::<Impl>::call@16607",
       "fn_ident": "call",
       "impl_self": "closure#27",
       "segment": "isinstance_str_w",
@@ -9417,7 +9417,7 @@
         "value",
         "w_type"
       ],
-      "line": 16619,
+      "line": 16613,
       "col": 25
     },
     {
@@ -9433,7 +9433,7 @@
         "w_base",
         "w_type"
       ],
-      "line": 16784,
+      "line": 16778,
       "col": 29
     },
     {
@@ -9449,7 +9449,7 @@
         "w_type",
         "w_value"
       ],
-      "line": 16858,
+      "line": 16852,
       "col": 17
     },
     {
@@ -9464,7 +9464,7 @@
       "live": [
         "obj"
       ],
-      "line": 17751,
+      "line": 17745,
       "col": 4
     },
     {
@@ -9479,7 +9479,7 @@
       "live": [
         "function"
       ],
-      "line": 17808,
+      "line": 17802,
       "col": 4
     },
     {
@@ -9494,7 +9494,7 @@
       "live": [
         "value"
       ],
-      "line": 18143,
+      "line": 18137,
       "col": 17
     },
     {
@@ -9509,7 +9509,7 @@
       "live": [
         "bf_type"
       ],
-      "line": 19353,
+      "line": 19347,
       "col": 29
     },
     {
@@ -9524,7 +9524,7 @@
       "live": [
         "bf_type"
       ],
-      "line": 19359,
+      "line": 19353,
       "col": 25
     },
     {
@@ -9539,7 +9539,7 @@
       "live": [
         "function_type"
       ],
-      "line": 19382,
+      "line": 19376,
       "col": 29
     },
     {
@@ -9554,7 +9554,7 @@
       "live": [
         "module_type"
       ],
-      "line": 19400,
+      "line": 19394,
       "col": 29
     },
     {
@@ -9569,7 +9569,7 @@
       "live": [
         "cell_type"
       ],
-      "line": 19418,
+      "line": 19412,
       "col": 25
     },
     {
@@ -9585,7 +9585,7 @@
         "descr",
         "obj"
       ],
-      "line": 19632,
+      "line": 19626,
       "col": 25
     },
     {
@@ -9602,13 +9602,13 @@
         "obj",
         "owner"
       ],
-      "line": 19633,
+      "line": 19627,
       "col": 18
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_slot_wrapper_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_slot_wrapper_type::<Impl>::call@19692",
+      "func_key": "pyre_interpreter::typedef::init_slot_wrapper_type::<Impl>::call@19686",
       "fn_ident": "call",
       "impl_self": "closure",
       "segment": "fget_func_objclass",
@@ -9617,7 +9617,7 @@
       "live": [
         "descr"
       ],
-      "line": 19694,
+      "line": 19688,
       "col": 37
     },
     {
@@ -9633,7 +9633,7 @@
         "descr",
         "obj"
       ],
-      "line": 19812,
+      "line": 19806,
       "col": 25
     },
     {
@@ -9650,7 +9650,7 @@
         "obj",
         "owner"
       ],
-      "line": 19813,
+      "line": 19807,
       "col": 18
     },
     {
@@ -9666,7 +9666,7 @@
         "obj",
         "w_type"
       ],
-      "line": 19856,
+      "line": 19850,
       "col": 16
     },
     {
@@ -9682,13 +9682,13 @@
         "obj",
         "w_type"
       ],
-      "line": 19869,
+      "line": 19863,
       "col": 16
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_method_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_method_descriptor_type::<Impl>::call@20127",
+      "func_key": "pyre_interpreter::typedef::init_method_descriptor_type::<Impl>::call@20121",
       "fn_ident": "call",
       "impl_self": "closure",
       "segment": "fget_func_objclass",
@@ -9697,7 +9697,7 @@
       "live": [
         "descr"
       ],
-      "line": 20129,
+      "line": 20123,
       "col": 37
     },
     {
@@ -9712,7 +9712,7 @@
       "live": [
         "w_klass"
       ],
-      "line": 20254,
+      "line": 20248,
       "col": 25
     },
     {
@@ -9727,7 +9727,7 @@
       "live": [
         "w_klass"
       ],
-      "line": 20267,
+      "line": 20261,
       "col": 17
     },
     {
@@ -9744,13 +9744,13 @@
         "obj",
         "w_type"
       ],
-      "line": 20281,
+      "line": 20275,
       "col": 4
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@20905",
+      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@20899",
       "fn_ident": "call",
       "impl_self": "closure#2",
       "segment": "isinstance_w",
@@ -9760,13 +9760,13 @@
         "descr",
         "obj"
       ],
-      "line": 20920,
+      "line": 20914,
       "col": 28
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@20984",
+      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@20978",
       "fn_ident": "call",
       "impl_self": "closure#3",
       "segment": "isinstance_w",
@@ -9777,13 +9777,13 @@
         "obj",
         "value"
       ],
-      "line": 20996,
+      "line": 20990,
       "col": 28
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call",
-      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@21031",
+      "func_key": "pyre_interpreter::typedef::init_member_descriptor_type::<Impl>::call@21025",
       "fn_ident": "call",
       "impl_self": "closure#4",
       "segment": "isinstance_w",
@@ -9793,7 +9793,7 @@
         "descr",
         "obj"
       ],
-      "line": 21042,
+      "line": 21036,
       "col": 28
     },
     {
@@ -9808,7 +9808,7 @@
       "live": [
         "cls"
       ],
-      "line": 21651,
+      "line": 21645,
       "col": 19
     },
     {
@@ -9823,7 +9823,7 @@
       "live": [
         "sm"
       ],
-      "line": 21701,
+      "line": 21695,
       "col": 19
     },
     {
@@ -9838,7 +9838,7 @@
       "live": [
         "cm"
       ],
-      "line": 22350,
+      "line": 22344,
       "col": 19
     },
     {
@@ -9854,7 +9854,7 @@
         "function",
         "w_klass"
       ],
-      "line": 22373,
+      "line": 22367,
       "col": 8
     },
     {
@@ -9869,7 +9869,7 @@
       "live": [
         "w_self"
       ],
-      "line": 25873,
+      "line": 25867,
       "col": 4
     },
     {
@@ -9884,7 +9884,7 @@
       "live": [
         "w_object"
       ],
-      "line": 26152,
+      "line": 26146,
       "col": 31
     },
     {
@@ -9899,7 +9899,7 @@
       "live": [
         "w_object"
       ],
-      "line": 26159,
+      "line": 26153,
       "col": 30
     },
     {
@@ -9914,13 +9914,13 @@
       "live": [
         "w_sub"
       ],
-      "line": 27789,
+      "line": 27783,
       "col": 11
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
       "func": "pyre_interpreter::typedef::bytes_prefix_match::<Impl>::call_mut",
-      "func_key": "pyre_interpreter::typedef::bytes_prefix_match::<Impl>::call_mut@28037",
+      "func_key": "pyre_interpreter::typedef::bytes_prefix_match::<Impl>::call_mut@28031",
       "fn_ident": "call_mut",
       "impl_self": "closure#1",
       "segment": "w_tuple_getitem",
@@ -9929,7 +9929,7 @@
       "live": [
         "needle"
       ],
-      "line": 28061,
+      "line": 28055,
       "col": 24
     },
     {
@@ -9944,7 +9944,7 @@
       "live": [
         "obj"
       ],
-      "line": 28276,
+      "line": 28270,
       "col": 26
     },
     {
@@ -9959,7 +9959,7 @@
       "live": [
         "obj"
       ],
-      "line": 28283,
+      "line": 28277,
       "col": 17
     },
     {
@@ -9974,7 +9974,7 @@
       "live": [
         "obj"
       ],
-      "line": 28344,
+      "line": 28338,
       "col": 12
     },
     {
@@ -9989,7 +9989,7 @@
       "live": [
         "obj"
       ],
-      "line": 28366,
+      "line": 28360,
       "col": 4
     },
     {
@@ -10004,7 +10004,7 @@
       "live": [
         "obj"
       ],
-      "line": 28367,
+      "line": 28361,
       "col": 10
     },
     {
@@ -10019,7 +10019,7 @@
       "live": [
         "cls"
       ],
-      "line": 29741,
+      "line": 29735,
       "col": 22
     },
     {
@@ -10034,7 +10034,7 @@
       "live": [
         "cls"
       ],
-      "line": 29763,
+      "line": 29757,
       "col": 22
     },
     {
@@ -10049,7 +10049,7 @@
       "live": [
         "value"
       ],
-      "line": 30682,
+      "line": 30676,
       "col": 23
     },
     {
@@ -10064,7 +10064,7 @@
       "live": [
         "receiver"
       ],
-      "line": 36143,
+      "line": 36137,
       "col": 17
     },
     {
@@ -10079,7 +10079,7 @@
       "live": [
         "obj"
       ],
-      "line": 36786,
+      "line": 36782,
       "col": 27
     },
     {
@@ -10094,60 +10094,8 @@
       "live": [
         "obj"
       ],
-      "line": 36787,
+      "line": 36783,
       "col": 29
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/typedef.rs",
-      "func": "pyre_interpreter::typedef::count_descr_new_from",
-      "func_key": "pyre_interpreter::typedef::count_descr_new_from",
-      "fn_ident": "count_descr_new_from",
-      "impl_self": null,
-      "segment": "count_check_number",
-      "ordinal": 0,
-      "segment_calls": 2,
-      "live": [
-        "cls",
-        "w_start",
-        "w_step"
-      ],
-      "line": 36836,
-      "col": 4
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/typedef.rs",
-      "func": "pyre_interpreter::typedef::count_descr_new_from",
-      "func_key": "pyre_interpreter::typedef::count_descr_new_from",
-      "fn_ident": "count_descr_new_from",
-      "impl_self": null,
-      "segment": "count_check_number",
-      "ordinal": 1,
-      "segment_calls": 2,
-      "live": [
-        "cls",
-        "w_start",
-        "w_step"
-      ],
-      "line": 36837,
-      "col": 4
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/typedef.rs",
-      "func": "pyre_interpreter::typedef::count_descr_new_from",
-      "func_key": "pyre_interpreter::typedef::count_descr_new_from",
-      "fn_ident": "count_descr_new_from",
-      "impl_self": null,
-      "segment": "check_user_subclass",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "exact",
-        "w_start",
-        "w_step"
-      ],
-      "line": 36840,
-      "col": 4
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
@@ -10161,25 +10109,8 @@
       "live": [
         "w_step"
       ],
-      "line": 36854,
+      "line": 36862,
       "col": 39
-    },
-    {
-      "file": "pyre/pyre-interpreter/src/typedef.rs",
-      "func": "pyre_interpreter::typedef::repeat_descr_new_from",
-      "func_key": "pyre_interpreter::typedef::repeat_descr_new_from",
-      "fn_ident": "repeat_descr_new_from",
-      "impl_self": null,
-      "segment": "check_user_subclass",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "cls",
-        "exact",
-        "w_obj"
-      ],
-      "line": 37027,
-      "col": 4
     },
     {
       "file": "pyre/pyre-interpreter/src/typedef.rs",
@@ -10193,7 +10124,7 @@
       "live": [
         "exact"
       ],
-      "line": 37236,
+      "line": 37258,
       "col": 45
     },
     {
@@ -10208,7 +10139,7 @@
       "live": [
         "exact"
       ],
-      "line": 37247,
+      "line": 37269,
       "col": 8
     },
     {
@@ -10226,7 +10157,7 @@
         "iterator",
         "predicate"
       ],
-      "line": 37259,
+      "line": 37281,
       "col": 4
     },
     {
@@ -10241,7 +10172,7 @@
       "live": [
         "exact"
       ],
-      "line": 37273,
+      "line": 37295,
       "col": 45
     },
     {
@@ -10256,7 +10187,7 @@
       "live": [
         "exact"
       ],
-      "line": 37284,
+      "line": 37306,
       "col": 8
     },
     {
@@ -10274,7 +10205,7 @@
         "iterator",
         "predicate"
       ],
-      "line": 37296,
+      "line": 37318,
       "col": 4
     },
     {
@@ -10289,7 +10220,7 @@
       "live": [
         "exact"
       ],
-      "line": 37310,
+      "line": 37332,
       "col": 41
     },
     {
@@ -10304,7 +10235,7 @@
       "live": [
         "exact"
       ],
-      "line": 37321,
+      "line": 37343,
       "col": 8
     },
     {
@@ -10319,7 +10250,7 @@
       "live": [
         "exact"
       ],
-      "line": 37436,
+      "line": 37461,
       "col": 35
     },
     {
@@ -10334,7 +10265,7 @@
       "live": [
         "exact"
       ],
-      "line": 37446,
+      "line": 37471,
       "col": 35
     }
   ]

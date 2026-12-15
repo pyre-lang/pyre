@@ -5847,62 +5847,14 @@ pub fn pack_varargs(code: &crate::CodeObject, args: Vec<PyObjectRef>) -> Vec<PyO
 
 #[cfg(test)]
 mod pack_varargs_tests {
-    use std::cell::Cell;
-    use std::sync::{Once, OnceLock};
+    use std::sync::OnceLock;
 
     use super::pack_varargs;
+    use crate::test_hooks::collect_on_alloc;
+    use crate::test_hooks::collect_on_alloc::PROBE_PAYLOAD;
     use majit_gc::GcAllocator;
-    use majit_gc::collector::MiniMarkGC;
     use majit_gc::trace::TypeInfo;
-    use majit_ir::GcRef;
     use rustpython_compiler_core::bytecode::ConstantData;
-
-    const PROBE_PAYLOAD: usize = 16;
-
-    thread_local! {
-        static COLLECT_ON_ALLOC: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn walk_pinned_pyre_roots(visitor: &mut dyn FnMut(&mut GcRef)) {
-        pyre_object::gc_roots::walk_shadow_stack(|slot| {
-            // PyObjectRef and GcRef are both pointer-sized.
-            let gcref = unsafe { &mut *(slot as *mut pyre_object::PyObjectRef as *mut GcRef) };
-            visitor(gcref);
-        });
-    }
-
-    /// `w_tuple_new` allocates through the no-collect hook, which spills
-    /// instead of moving. This test hook takes the collecting entry so a
-    /// full nursery relocates a pinned positional during that allocation.
-    fn collecting_alloc_hook(type_id: u32, payload_size: usize) -> majit_gc::GCREF {
-        if !COLLECT_ON_ALLOC.with(Cell::get) {
-            let layout = std::alloc::Layout::from_size_align(payload_size.max(1), 8)
-                .expect("probe fallback layout");
-            return unsafe { std::alloc::alloc_zeroed(layout) as majit_gc::GCREF };
-        }
-        majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type(type_id, payload_size)).0
-            as majit_gc::GCREF
-    }
-
-    fn install_collecting_heap() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let mut gc = MiniMarkGC::new();
-            for _ in 0..16 {
-                let _ = gc.register_type(TypeInfo::simple(PROBE_PAYLOAD));
-            }
-            if !majit_gc::gc_sync::is_initialized() {
-                majit_gc::gc_sync::store_singleton(Box::new(gc));
-            }
-            majit_gc::shadow_stack::register_extra_root_walker(
-                walk_pinned_pyre_roots,
-                "pinned_pyre_roots",
-            );
-        });
-        // `compile_exec` already entered this thread. A second
-        // `register_thread` panics; this acquire is idempotent.
-        crate::module::thread::ensure_runtime_thread();
-    }
 
     /// `argument.py` `_match_signature` stores into a rooted `scope_w`
     /// GcArray (`pycode.py` `PyCode.funcrun` / `parse_into_scope`). The
@@ -5965,23 +5917,7 @@ mod pack_varargs_tests {
     /// A still-young probe with less free nursery than a tuple header, so the
     /// next collecting allocation runs a minor collection.
     fn young_probe_in_a_tight_nursery() -> (pyre_object::gc_roots::RootScope, usize) {
-        let step = majit_gc::header::GcHeader::SIZE + PROBE_PAYLOAD;
-        let young = majit_gc::gc_sync::gc_op(|gc| {
-            while (gc.nursery_top() as usize).saturating_sub(gc.nursery_free() as usize) >= step * 2
-            {
-                let _ = gc.alloc_with_type_no_collect(0, PROBE_PAYLOAD);
-            }
-            gc.alloc_with_type(0, PROBE_PAYLOAD)
-        });
-        assert_ne!(young.0, 0, "probe allocation failed");
-        let roots = pyre_object::gc_roots::push_roots();
-        let slot = roots.base();
-        let _ = roots.pin_root(young.0 as pyre_object::PyObjectRef);
-        majit_gc::gc_sync::gc_op(|gc| {
-            while (gc.nursery_top() as usize).saturating_sub(gc.nursery_free() as usize) >= step {
-                let _ = gc.alloc_with_type_no_collect(0, PROBE_PAYLOAD);
-            }
-        });
+        let (roots, slot) = collect_on_alloc::young_probe_in_a_tight_nursery();
         assert!(
             majit_gc::gc_is_nursery_object(roots.get(slot) as usize),
             "probe left the nursery before pack_varargs"
@@ -5991,6 +5927,14 @@ mod pack_varargs_tests {
             "nursery still has room for the tuple header"
         );
         (roots, slot)
+    }
+
+    struct ClearKwargsExtras;
+    impl Drop for ClearKwargsExtras {
+        fn drop(&mut self) {
+            pyre_object::gc_hook::clear_gc_alloc_stable_hook();
+            pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(0);
+        }
     }
 
     #[test]
@@ -6004,7 +5948,7 @@ mod pack_varargs_tests {
         assert!(code.flags.contains(crate::CodeFlags::VARARGS));
         assert!(!code.flags.contains(crate::CodeFlags::VARKEYWORDS));
         assert_eq!(code.arg_count, 1);
-        install_collecting_heap();
+        collect_on_alloc::install_collecting_heap();
         let (roots, slot) = young_probe_in_a_tight_nursery();
         let before = roots.get(slot);
         // One overflow word, not a second real positional: `w_tuple_new` pins
@@ -6012,16 +5956,7 @@ mod pack_varargs_tests {
         let args = vec![before, pyre_object::PY_NULL];
         // Install only across the call. A hook that stays up makes every
         // other test's `try_gc_alloc` take this process's collector.
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                COLLECT_ON_ALLOC.with(|flag| flag.set(false));
-                pyre_object::gc_hook::clear_gc_alloc_hook();
-            }
-        }
-        COLLECT_ON_ALLOC.with(|flag| flag.set(true));
-        pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
-        let _clear = ClearHook;
+        let _clear = collect_on_alloc::arm();
         let packed = pack_varargs(&code, args);
         drop(_clear);
         let after = roots.get(slot);
@@ -6037,7 +5972,7 @@ mod pack_varargs_tests {
     }
 
     fn collecting_stable_hook(type_id: u32, payload_size: usize) -> majit_gc::GCREF {
-        if COLLECT_ON_ALLOC.with(Cell::get) {
+        if collect_on_alloc::is_armed() {
             // A full nursery makes the collecting entry run a minor collection
             // before this stable request returns.
             let _ = majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type(type_id.min(15), 16));
@@ -6107,7 +6042,7 @@ mod pack_varargs_tests {
         // collector traces the positional stored into it.
         let name_c = pyre_object::w_str_new("c");
         let value_c = pyre_object::w_str_new("v");
-        install_collecting_heap();
+        collect_on_alloc::install_collecting_heap();
         majit_gc::gc_sync::gc_op(|gc| {
             while gc.types.len() <= pyre_object::dictmultiobject::W_DICT_GC_TYPE_ID as usize {
                 let _ = gc.register_type(TypeInfo::simple(
@@ -6127,19 +6062,9 @@ mod pack_varargs_tests {
         // hook's malloc fallback never forwards.
         let args = crate::argument::Arguments::with_kw(&[before], &[name_c], &[value_c])
             .expect("arguments");
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                COLLECT_ON_ALLOC.with(|flag| flag.set(false));
-                pyre_object::gc_hook::clear_gc_alloc_hook();
-                pyre_object::gc_hook::clear_gc_alloc_stable_hook();
-                pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(0);
-            }
-        }
-        COLLECT_ON_ALLOC.with(|flag| flag.set(true));
-        pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
+        let _clear = collect_on_alloc::arm();
         pyre_object::gc_hook::register_gc_alloc_stable_hook(collecting_stable_hook);
-        let _clear = ClearHook;
+        let _clear_kw = ClearKwargsExtras;
         parse_into_scope_call_kw(
             func,
             w_code,
@@ -6148,6 +6073,7 @@ mod pack_varargs_tests {
         )
         .expect("keyword binding should succeed");
         drop(_clear);
+        drop(_clear_kw);
         let after = roots.get(slot);
         assert_ne!(
             before, after,
@@ -6221,7 +6147,7 @@ mod pack_varargs_tests {
         let name_b = pyre_object::w_str_new("b");
         let value_a = pyre_object::w_int_new(1);
         let value_b = pyre_object::w_int_new(2);
-        install_collecting_heap();
+        collect_on_alloc::install_collecting_heap();
         majit_gc::gc_sync::gc_op(|gc| {
             while gc.types.len() <= pyre_object::dictmultiobject::W_DICT_GC_TYPE_ID as usize {
                 let _ = gc.register_type(TypeInfo::simple(
@@ -6240,21 +6166,11 @@ mod pack_varargs_tests {
             let _ = roots.pin_root(scope as pyre_object::PyObjectRef);
             n
         };
-        struct ClearHook;
-        impl Drop for ClearHook {
-            fn drop(&mut self) {
-                COLLECT_ON_ALLOC.with(|flag| flag.set(false));
-                pyre_object::gc_hook::clear_gc_alloc_hook();
-                pyre_object::gc_hook::clear_gc_alloc_stable_hook();
-                pyre_object::kwargsdict::set_kwargs_dict_storage_gc_type_id(0);
-            }
-        }
         let args = crate::argument::Arguments::with_kw(&[], &[name_a, name_b], &[value_a, value_b])
             .expect("arguments");
-        COLLECT_ON_ALLOC.with(|flag| flag.set(true));
-        pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
+        let _clear = collect_on_alloc::arm();
         pyre_object::gc_hook::register_gc_alloc_stable_hook(collecting_stable_hook);
-        let _clear = ClearHook;
+        let _clear_kw = ClearKwargsExtras;
         parse_into_scope_call_kw(
             func,
             w_code,
@@ -6263,6 +6179,7 @@ mod pack_varargs_tests {
         )
         .expect("keyword binding should succeed");
         drop(_clear);
+        drop(_clear_kw);
         let after = roots.get(slot);
         assert_ne!(
             before, after,

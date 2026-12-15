@@ -251,6 +251,107 @@ pub mod test_hooks {
         pyre_object::dict_eq_hook::register_hash_w_hook(test_hash_w);
         pyre_object::dict_eq_hook::register_hash_str_hook(test_hash_str);
     }
+
+    /// MiniMark collect-on-alloc harness shared by pack_varargs, dict
+    /// `init_or_update`, and itertools `count` tests. One process-wide
+    /// `Once` registers the extra root walker; the `thread_local!` flag
+    /// stays test-only.
+    #[cfg(test)]
+    pub mod collect_on_alloc {
+        use majit_gc::GcAllocator;
+        use majit_gc::collector::MiniMarkGC;
+        use majit_gc::trace::TypeInfo;
+        use majit_ir::GcRef;
+        use pyre_object::PyObjectRef;
+        use std::cell::Cell;
+        use std::sync::Once;
+
+        pub const PROBE_PAYLOAD: usize = 16;
+
+        thread_local! {
+            static COLLECT_ON_ALLOC: Cell<bool> = const { Cell::new(false) };
+        }
+
+        fn walk_pinned_pyre_roots(visitor: &mut dyn FnMut(&mut GcRef)) {
+            pyre_object::gc_roots::walk_shadow_stack(|slot| {
+                let gcref = unsafe { &mut *(slot as *mut PyObjectRef as *mut GcRef) };
+                visitor(gcref);
+            });
+        }
+
+        /// When the flag is set, allocate through MiniMark so a full nursery
+        /// relocates pinned objects. Otherwise spill with malloc (no collect).
+        fn collecting_alloc_hook(type_id: u32, payload_size: usize) -> majit_gc::GCREF {
+            if !COLLECT_ON_ALLOC.with(Cell::get) {
+                let layout = std::alloc::Layout::from_size_align(payload_size.max(1), 8)
+                    .expect("probe fallback layout");
+                return unsafe { std::alloc::alloc_zeroed(layout) as majit_gc::GCREF };
+            }
+            majit_gc::gc_sync::gc_op(|gc| gc.alloc_with_type(type_id, payload_size)).0
+                as majit_gc::GCREF
+        }
+
+        pub fn install_collecting_heap() {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                let mut gc = MiniMarkGC::new();
+                for _ in 0..16 {
+                    let _ = gc.register_type(TypeInfo::simple(PROBE_PAYLOAD));
+                }
+                if !majit_gc::gc_sync::is_initialized() {
+                    majit_gc::gc_sync::store_singleton(Box::new(gc));
+                }
+                majit_gc::shadow_stack::register_extra_root_walker(
+                    walk_pinned_pyre_roots,
+                    "pinned_pyre_roots",
+                );
+            });
+            crate::module::thread::ensure_runtime_thread();
+        }
+
+        /// A still-young probe with a tight remaining nursery, so the next
+        /// collecting allocation runs a minor collection.
+        pub fn young_probe_in_a_tight_nursery() -> (pyre_object::gc_roots::RootScope, usize) {
+            let step = majit_gc::header::GcHeader::SIZE + PROBE_PAYLOAD;
+            let young = majit_gc::gc_sync::gc_op(|gc| {
+                while (gc.nursery_top() as usize).saturating_sub(gc.nursery_free() as usize)
+                    >= step * 2
+                {
+                    let _ = gc.alloc_with_type_no_collect(0, PROBE_PAYLOAD);
+                }
+                gc.alloc_with_type(0, PROBE_PAYLOAD)
+            });
+            assert_ne!(young.0, 0, "probe allocation failed");
+            let roots = pyre_object::gc_roots::push_roots();
+            let slot = roots.base();
+            let _ = roots.pin_root(young.0 as PyObjectRef);
+            majit_gc::gc_sync::gc_op(|gc| {
+                while (gc.nursery_top() as usize).saturating_sub(gc.nursery_free() as usize) >= step
+                {
+                    let _ = gc.alloc_with_type_no_collect(0, PROBE_PAYLOAD);
+                }
+            });
+            (roots, slot)
+        }
+
+        pub struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                COLLECT_ON_ALLOC.with(|flag| flag.set(false));
+                pyre_object::gc_hook::clear_gc_alloc_hook();
+            }
+        }
+
+        pub fn arm() -> ClearHook {
+            COLLECT_ON_ALLOC.with(|flag| flag.set(true));
+            pyre_object::gc_hook::register_gc_alloc_hook(collecting_alloc_hook);
+            ClearHook
+        }
+
+        pub fn is_armed() -> bool {
+            COLLECT_ON_ALLOC.with(Cell::get)
+        }
+    }
 }
 
 // ── Declarative builtin-module registration ──

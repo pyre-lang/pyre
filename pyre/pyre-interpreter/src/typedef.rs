@@ -7682,10 +7682,7 @@ fn set_descr_init_from_peel(
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(
-        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot))
-            [1],
-    );
+    let _ = pyre_object::gc_roots::pin_root(crate::argument::scope_load!(scope_slot, 1));
 
     // setobject.py `_initialize_set` — `w_obj.clear()` drops the
     // storage in one go, then the iterable populates it when it is not None
@@ -7745,10 +7742,7 @@ fn set_descr_init_bind(
         pyre_object::PY_NULL,
     )?;
     let iterable_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(
-        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot))
-            [1],
-    );
+    let _ = pyre_object::gc_roots::pin_root(crate::argument::scope_load!(scope_slot, 1));
     unsafe { pyre_object::w_set_clear(pyre_object::gc_roots::shadow_stack_get(set_obj_slot)) };
     let w_iterable = pyre_object::gc_roots::shadow_stack_get(iterable_slot);
     if !w_iterable.is_null() && !unsafe { pyre_object::is_none(w_iterable) } {
@@ -36608,7 +36602,7 @@ fn itertools_constructor_scope(
     fn_name: &str,
     names: Vec<&'static str>,
     defaults: &[PyObjectRef],
-) -> Result<(PyObjectRef, Vec<PyObjectRef>), crate::PyError> {
+) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
     itertools_constructor_scope_kwonly(args, fn_name, names, defaults, 0)
 }
 
@@ -36618,7 +36612,7 @@ fn itertools_constructor_scope_from_args(
     fn_name: &str,
     names: Vec<&'static str>,
     defaults: &[PyObjectRef],
-) -> Result<(PyObjectRef, Vec<PyObjectRef>), crate::PyError> {
+) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
     itertools_constructor_scope_from_args_kwonly(cls, args, fn_name, names, defaults, 0)
 }
 
@@ -36629,7 +36623,7 @@ fn itertools_constructor_scope_from_args_kwonly(
     names: Vec<&'static str>,
     defaults: &[PyObjectRef],
     kwonlyargcount: usize,
-) -> Result<(PyObjectRef, Vec<PyObjectRef>), crate::PyError> {
+) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let n_defaults = defaults.len();
     let positional_default_count = n_defaults.saturating_sub(kwonlyargcount);
@@ -36695,9 +36689,10 @@ fn itertools_constructor_scope_from_args_kwonly(
         &defaults_w,
         w_kw_defs,
     )?;
-    let scope_w =
-        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot));
-    Ok((pyre_object::gc_roots::shadow_stack_get(cls_slot), scope_w))
+    Ok((
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+        pyre_object::gc_roots::shadow_stack_get(scope_slot),
+    ))
 }
 
 fn itertools_constructor_scope_kwonly(
@@ -36706,7 +36701,7 @@ fn itertools_constructor_scope_kwonly(
     names: Vec<&'static str>,
     defaults: &[PyObjectRef],
     kwonlyargcount: usize,
-) -> Result<(PyObjectRef, Vec<PyObjectRef>), crate::PyError> {
+) -> Result<(PyObjectRef, PyObjectRef), crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let cls = args.first().copied().unwrap_or(PY_NULL);
     let positional = args.get(1..).unwrap_or(&[]);
@@ -36785,9 +36780,10 @@ fn itertools_constructor_scope_kwonly(
         &defaults_w,
         w_kw_defs,
     )?;
-    let scope_w =
-        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot));
-    Ok((pyre_object::gc_roots::shadow_stack_get(cls_slot), scope_w))
+    Ok((
+        pyre_object::gc_roots::shadow_stack_get(cls_slot),
+        pyre_object::gc_roots::shadow_stack_get(scope_slot),
+    ))
 }
 
 fn count_check_number(obj: PyObjectRef) -> Result<(), crate::PyError> {
@@ -36839,22 +36835,32 @@ fn count_descr_new_args(
 
 fn count_descr_new_from(
     cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
+    scope: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let w_start = scope[0];
-    let w_step = scope[1];
-    count_check_number(w_start)?;
-    count_check_number(w_step)?;
+    // W_Count___new__: `w_start` / `w_step` are `scope_w[0]` / `scope_w[1]`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 2);
+    let w_start = crate::argument::scope_load!(scope_slot, 0);
+    let w_step = crate::argument::scope_load!(scope_slot, 1);
+    let start_slot = pyre_object::gc_roots::pin_roots(&[w_start, w_step]);
+    let step_slot = start_slot + 1;
+    count_check_number(pyre_object::gc_roots::shadow_stack_get(start_slot))?;
+    count_check_number(pyre_object::gc_roots::shadow_stack_get(step_slot))?;
     let exact =
         gettypefor(&pyre_object::interp_itertools::COUNT_TYPE).map_or(PY_NULL, |p| p.as_ptr());
-    check_user_subclass(exact, cls)?;
+    check_user_subclass(exact, pyre_object::gc_roots::shadow_stack_get(cls_slot))?;
+    let cls = pyre_object::gc_roots::shadow_stack_get(cls_slot);
     let w_subtype = if std::ptr::eq(cls, exact) {
         PY_NULL
     } else {
         cls
     };
     Ok(pyre_object::interp_itertools::w_count_new(
-        w_start, w_step, w_subtype,
+        pyre_object::gc_roots::shadow_stack_get(start_slot),
+        pyre_object::gc_roots::shadow_stack_get(step_slot),
+        w_subtype,
     ))
 }
 
@@ -37022,26 +37028,38 @@ fn repeat_descr_new_args(
 }
 
 fn repeat_descr_new_from(
-    mut cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
+    cls: PyObjectRef,
+    scope: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let mut w_obj = scope[0];
-    let w_times = scope[1];
-    let times = if w_times.is_null() {
+    // W_Repeat___new__: `w_object` / `w_times` are `scope_w[0]` / `scope_w[1]`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 2);
+    let w_obj = crate::argument::scope_load!(scope_slot, 0);
+    let w_times = crate::argument::scope_load!(scope_slot, 1);
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[w_obj, w_times]);
+    let times_slot = obj_slot + 1;
+    let times = if pyre_object::gc_roots::shadow_stack_get(times_slot).is_null() {
         None
     } else {
-        Some(pyre_object::with_roots!(cls, w_obj => crate::builtins::space_index_w(w_times))?)
+        Some(crate::builtins::space_index_w(
+            pyre_object::gc_roots::shadow_stack_get(times_slot),
+        )?)
     };
     let exact =
         gettypefor(&pyre_object::interp_itertools::REPEAT_TYPE).map_or(PY_NULL, |p| p.as_ptr());
-    check_user_subclass(exact, cls)?;
+    check_user_subclass(exact, pyre_object::gc_roots::shadow_stack_get(cls_slot))?;
+    let cls = pyre_object::gc_roots::shadow_stack_get(cls_slot);
     let w_subtype = if std::ptr::eq(cls, exact) {
         PY_NULL
     } else {
         cls
     };
     Ok(pyre_object::interp_itertools::w_repeat_new(
-        w_obj, times, w_subtype,
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        times,
+        w_subtype,
     ))
 }
 
@@ -37384,15 +37402,18 @@ fn compress_descr_new_args(
 
 fn compress_descr_new_from(
     cls: PyObjectRef,
-    scope_w: Vec<PyObjectRef>,
-    mut exact: PyObjectRef,
+    scope: PyObjectRef,
+    exact: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls, scope_w[0], scope_w[1]]);
+    let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
-    pyre_object::gc_roots::normalize_roots(cls_slot, 4);
-    let data_arg_slot = cls_slot + 1;
-    let selectors_arg_slot = cls_slot + 2;
+    pyre_object::gc_roots::normalize_roots(cls_slot, 3);
+    let data_arg = crate::argument::scope_load!(scope_slot, 0);
+    let selectors_arg = crate::argument::scope_load!(scope_slot, 1);
+    let data_arg_slot = pyre_object::gc_roots::pin_roots(&[data_arg, selectors_arg]);
+    let selectors_arg_slot = data_arg_slot + 1;
     let w_data = crate::baseobjspace::iter(unsafe {
         pyre_object::gc_roots::shadow_stack_get(data_arg_slot)
     })?;
@@ -38193,15 +38214,17 @@ fn combinations_descr_new_args(
 
 fn combinations_descr_new_from(
     cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
-    mut exact: PyObjectRef,
+    scope: PyObjectRef,
+    exact: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let n_scope = scope.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let values_base = pyre_object::gc_roots::publish_roots(&scope);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_scope + 1);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 3);
+    let w_iterable = crate::argument::scope_load!(scope_slot, 0);
+    let w_r = crate::argument::scope_load!(scope_slot, 1);
+    let values_base = pyre_object::gc_roots::pin_roots(&[w_iterable, w_r]);
     let r = crate::builtins::space_index_w(unsafe {
         pyre_object::gc_roots::shadow_stack_get(values_base + 1)
     })?;
@@ -38322,15 +38345,17 @@ fn combinations_with_replacement_descr_new_args(
 
 fn combinations_with_replacement_descr_new_from(
     cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
-    mut exact: PyObjectRef,
+    scope: PyObjectRef,
+    exact: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let n_scope = scope.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let values_base = pyre_object::gc_roots::publish_roots(&scope);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_scope + 1);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 3);
+    let w_iterable = crate::argument::scope_load!(scope_slot, 0);
+    let w_r = crate::argument::scope_load!(scope_slot, 1);
+    let values_base = pyre_object::gc_roots::pin_roots(&[w_iterable, w_r]);
     let r = crate::builtins::space_index_w(unsafe {
         pyre_object::gc_roots::shadow_stack_get(values_base + 1)
     })?;
@@ -38449,15 +38474,17 @@ fn permutations_descr_new_args(
 
 fn permutations_descr_new_from(
     cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
-    mut exact: PyObjectRef,
+    scope: PyObjectRef,
+    exact: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let n_scope = scope.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let values_base = pyre_object::gc_roots::publish_roots(&scope);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_scope + 1);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 3);
+    let w_iterable = crate::argument::scope_load!(scope_slot, 0);
+    let w_r = crate::argument::scope_load!(scope_slot, 1);
+    let values_base = pyre_object::gc_roots::pin_roots(&[w_iterable, w_r]);
 
     // PyPy fixedview and CPython PySequence_Tuple both consume the iterable
     // before validating the optional r object.
@@ -38588,18 +38615,21 @@ fn groupby_descr_new_args(
 
 fn groupby_descr_new_from(
     cls: PyObjectRef,
-    scope: Vec<PyObjectRef>,
-    mut exact: PyObjectRef,
+    scope: PyObjectRef,
+    exact: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let n_scope = scope.len();
     let _roots = pyre_object::gc_roots::push_roots();
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
-    let values_base = pyre_object::gc_roots::publish_roots(&scope);
+    let scope_slot = pyre_object::gc_roots::publish_roots(&[scope]);
     let exact_slot = pyre_object::gc_roots::publish_roots(&[exact]);
-    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_scope + 1);
+    pyre_object::gc_roots::normalize_roots(cls_slot, 3);
+    let w_iterable = crate::argument::scope_load!(scope_slot, 0);
+    let w_keyfunc = crate::argument::scope_load!(scope_slot, 1);
+    let values_base = pyre_object::gc_roots::pin_roots(&[w_iterable, w_keyfunc]);
     let w_iterator =
         crate::baseobjspace::iter(unsafe { pyre_object::gc_roots::shadow_stack_get(values_base) })?;
-    let w_keyfunc = unsafe { pyre_object::gc_roots::shadow_stack_get(values_base + 1) };
+    let iterator_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_iterator);
     let exact = unsafe { pyre_object::gc_roots::shadow_stack_get(exact_slot) };
     let cls = unsafe { pyre_object::gc_roots::shadow_stack_get(cls_slot) };
     check_user_subclass(exact, cls)?;
@@ -38611,7 +38641,9 @@ fn groupby_descr_new_from(
         cls
     };
     Ok(pyre_object::interp_itertools::w_groupby_new(
-        w_iterator, w_keyfunc, w_subtype,
+        pyre_object::gc_roots::shadow_stack_get(iterator_slot),
+        unsafe { pyre_object::gc_roots::shadow_stack_get(values_base + 1) },
+        w_subtype,
     ))
 }
 
@@ -41081,5 +41113,74 @@ mod tests {
         let err = crate::builtins::try_hash_value(one).unwrap_err();
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
         assert_eq!(err.message_text(), "unhashable type: 'cell'");
+    }
+}
+
+/// `W_Count___new__` binds `start` / `step` as `scope_w[0]` /
+/// `scope_w[1]`. A collecting allocation between those loads and
+/// `w_count_new` must forward the keyword values.
+#[cfg(test)]
+mod itertools_count_collect_on_alloc_tests {
+    #[test]
+    fn itertools_count_keyword_args_survive_collection() {
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        let _signal_lock =
+            crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+        crate::typedef::init_typeobjects();
+        crate::typedef::ensure_itertools_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        crate::test_hooks::collect_on_alloc::install_collecting_heap();
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let cls = crate::typedef::gettypefor(&pyre_object::interp_itertools::COUNT_TYPE)
+            .expect("itertools.count")
+            .as_ptr();
+        let cls_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(cls);
+        let start_name = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new("start"));
+        let step_name = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_str_new("step"));
+        let start_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(10_000));
+        let step_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(pyre_object::w_int_new(3));
+        let args = crate::argument::Arguments::with_kw(
+            &[],
+            &[
+                pyre_object::gc_roots::shadow_stack_get(start_name),
+                pyre_object::gc_roots::shadow_stack_get(step_name),
+            ],
+            &[
+                pyre_object::gc_roots::shadow_stack_get(start_slot),
+                pyre_object::gc_roots::shadow_stack_get(step_slot),
+            ],
+        )
+        .expect("arguments");
+
+        let (probe_roots, probe_slot) =
+            crate::test_hooks::collect_on_alloc::young_probe_in_a_tight_nursery();
+        let before_probe = probe_roots.get(probe_slot);
+        let _clear = crate::test_hooks::collect_on_alloc::arm();
+        let it =
+            super::count_descr_new_args(pyre_object::gc_roots::shadow_stack_get(cls_slot), &args)
+                .expect("count(start=…, step=…) should bind");
+        drop(_clear);
+        let after_probe = probe_roots.get(probe_slot);
+        assert_ne!(
+            before_probe, after_probe,
+            "the count allocation did not collect, so the test did not run"
+        );
+        let live_start = pyre_object::gc_roots::shadow_stack_get(start_slot);
+        let live_step = pyre_object::gc_roots::shadow_stack_get(step_slot);
+        unsafe {
+            assert_eq!(pyre_object::interp_itertools::w_count_get_c(it), live_start);
+            assert_eq!(
+                pyre_object::interp_itertools::w_count_get_step(it),
+                live_step
+            );
+            assert_eq!(pyre_object::w_int_get_value(live_start), 10_000);
+            assert_eq!(pyre_object::w_int_get_value(live_step), 3);
+        }
     }
 }

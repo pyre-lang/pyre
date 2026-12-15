@@ -894,6 +894,10 @@ macro_rules! scope_store {
 }
 
 /// `getarrayitem` of the `_parse` / `parse_into_scope` `scope_w` array.
+///
+/// `rlist.py` `ll_fixed_getitem_fast` / `UnwrapSpec_EmitRun.scopenext`
+/// (`scope_w[n]`). Expanded at the load site so the Get stays in that
+/// body (`reload_gc_twins`).
 macro_rules! scope_load {
     ($scope_slot:expr, $index:expr) => {{
         let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
@@ -901,6 +905,7 @@ macro_rules! scope_load {
         unsafe { (*arr).as_slice()[$index] }
     }};
 }
+pub(crate) use scope_load;
 
 /// `make_sure_not_resized` list stored as a raw pointer on this non-GC
 /// `Arguments` struct. Empty is PyPy's `None` / `_ll_prebuilt_empty_array`.
