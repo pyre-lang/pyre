@@ -1,3 +1,4 @@
+# pyre-check: requires-modules=gc
 # CALL_KW filling omitted positional and keyword-only defaults from
 # `Function.defs_w` / `Function.w_kw_defs`. Both are quasi-immutable
 # (`function.py Function._immutable_fields_ = [..., 'defs_w?[*]', ...,
@@ -11,6 +12,8 @@
 # Code/globals guards pass across the list, so a getfield of `defs_w` /
 # `w_kw_defs` off a recording-time `const_ref` answers every later
 # `fs[i % 4](1, c=0)` with the traced function's defaults.
+import gc
+
 N = 3000
 ROUND_ROBIN_N = 4000
 
@@ -104,6 +107,11 @@ def round_robin_layout_and_length():
     )
 
 
+# `must_compile` keys a failing ref GUARD_VALUE by the object's address
+# (compile.py `lltype.cast_ptr_to_int`). Promote the code objects the loops
+# guard on before they warm up, so a minor collection does not move one
+# mid-burst and restart its counter at a point set by the nursery size.
+gc.collect()
 print(after_compile(), midloop(), round_robin_defaults(), round_robin_layout_and_length())
 
 
