@@ -926,11 +926,10 @@ pub fn isspecialvar(v: &Hlvalue) -> bool {
     }
 }
 
-/// Extends `Block::renamevariables` with the `last_exception` /
-/// `last_exc_value` rewrites that upstream's `remove_identical_vars_SSA`
-/// requires. `Block::renamevariables` matches RPython's canonical shape
-/// (args / operations / exitswitch / link.args) but stops short of the
-/// exception-extras Links carry; this helper closes that gap.
+/// RPython `Block.renamevariables(mapping)` (`flowspace/model.py`).
+/// `remove_identical_vars_SSA` (`simplify.py`) calls this after pruning
+/// phis. Exception extras stay link-local (`checkgraph`
+/// `definevar(..., only_in_link=link)`).
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -939,38 +938,7 @@ fn renamevariables_hl(block: &BlockRef, mapping: &HashMap<Variable, Hlvalue>) {
     if mapping.is_empty() {
         return;
     }
-    let new_ops: Vec<SpaceOperation> = {
-        let b = block.borrow();
-        b.operations
-            .iter()
-            .map(|op| rename_op(op, mapping))
-            .collect()
-    };
-    let new_exitswitch = {
-        let b = block.borrow();
-        b.exitswitch.as_ref().map(|sw| rename_hl(sw, mapping))
-    };
-    {
-        let mut b = block.borrow_mut();
-        b.operations = new_ops;
-        b.exitswitch = new_exitswitch;
-    }
-    // link.args are Vec<Option<Hlvalue>>; rename in place.
-    let exits_snapshot: Vec<LinkRef> = block.borrow().exits.to_vec();
-    for link in exits_snapshot {
-        let mut l = link.borrow_mut();
-        l.args = l
-            .args
-            .iter()
-            .map(|arg| arg.as_ref().map(|v| rename_hl(v, mapping)))
-            .collect();
-        if let Some(sw) = &l.last_exception {
-            l.last_exception = Some(rename_hl(sw, mapping));
-        }
-        if let Some(sw) = &l.last_exc_value {
-            l.last_exc_value = Some(rename_hl(sw, mapping));
-        }
-    }
+    block.borrow_mut().renamevariables(mapping);
 }
 
 /// RPython `remove_identical_vars_SSA(graph)` (simplify.py).
@@ -3710,6 +3678,141 @@ mod tests {
         remove_identical_vars_SSA(&graph);
         // body lost at least one inputarg.
         assert!(body.borrow().inputargs.len() < 2);
+    }
+
+    /// `remove_identical_vars_SSA` (`simplify.py`) calls
+    /// `Block.renamevariables` on the raising block when it is in
+    /// `entrymap`. A mapping that sends dummy extras to another
+    /// block's inputargs must not rewrite `Link.last_exc_value`
+    /// (`checkgraph` `definevar(..., only_in_link=link)`).
+    #[test]
+    fn renamevariables_hl_keeps_raise_extras_link_local() {
+        use crate::flowspace::model::{SpaceOperation, checkgraph};
+        use std::collections::HashMap;
+
+        let a = Variable::new();
+        let r = Variable::new();
+        let last_exc = Variable::new();
+        let last_val = Variable::new();
+        let h0 = Variable::new();
+        let h1 = Variable::new();
+
+        let start = Block::shared(vec![Hlvalue::Variable(a.clone())]);
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "int_neg",
+            vec![Hlvalue::Variable(a.clone())],
+            Hlvalue::Variable(r.clone()),
+        ));
+        let handler = Block::shared(vec![
+            Hlvalue::Variable(h0.clone()),
+            Hlvalue::Variable(h1.clone()),
+        ]);
+        let graph = FunctionGraph::new("extras_rename", start.clone());
+        let except = graph.exceptblock.clone();
+
+        let mut raise = Link::new(
+            vec![
+                Hlvalue::Variable(last_exc.clone()),
+                Hlvalue::Variable(last_val.clone()),
+            ],
+            Some(handler.clone()),
+            Some(Hlvalue::Constant(Constant::new(ConstValue::builtin(
+                "Exception",
+            )))),
+        );
+        raise.extravars(
+            Some(Hlvalue::Variable(last_exc.clone())),
+            Some(Hlvalue::Variable(last_val.clone())),
+        );
+        let normal = Link::new(
+            vec![Hlvalue::Variable(r.clone())],
+            Some(graph.returnblock.clone()),
+            None,
+        );
+        start.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
+        start.closeblock(vec![normal.into_ref(), raise.into_ref()]);
+        handler.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(h0.clone()), Hlvalue::Variable(h1.clone())],
+                Some(except),
+                None,
+            )
+            .into_ref(),
+        ]);
+
+        checkgraph(&graph);
+        let mut mapping: HashMap<Variable, Hlvalue> = HashMap::new();
+        mapping.insert(last_exc.clone(), Hlvalue::Variable(a.clone()));
+        mapping.insert(last_val.clone(), Hlvalue::Variable(a.clone()));
+        renamevariables_hl(&start, &mapping);
+        checkgraph(&graph);
+        let extra = start.borrow().exits[1]
+            .borrow()
+            .last_exc_value
+            .clone()
+            .expect("last_exc_value");
+        assert_eq!(extra, Hlvalue::Variable(last_val));
+    }
+
+    /// Post-lift wrap shape: `last_exc_value_` extras on a raise into
+    /// `exceptblock`, distinct from that block's inputargs.
+    /// `simplify_graph` (`simplify.py`) must keep `checkgraph`.
+    #[test]
+    fn simplify_graph_keeps_exceptblock_raise_extras_link_local() {
+        use crate::flowspace::model::{SpaceOperation, checkgraph};
+
+        let a = Variable::named("a");
+        let r = Variable::named("res");
+        let mut last_exc = Variable::new();
+        last_exc.rename("last_exception");
+        let mut last_val = Variable::new();
+        last_val.rename("last_exc_value");
+
+        let start = Block::shared(vec![Hlvalue::Variable(a.clone())]);
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "simple_call",
+            vec![Hlvalue::Variable(a.clone())],
+            Hlvalue::Variable(r.clone()),
+        ));
+        let graph = FunctionGraph::new("wrap_new_like", start.clone());
+        let except = graph.exceptblock.clone();
+        let except_evalue = except.borrow().inputargs[1].clone();
+
+        let mut raise = Link::new(
+            vec![
+                Hlvalue::Variable(last_exc.clone()),
+                Hlvalue::Variable(last_val.clone()),
+            ],
+            Some(except),
+            Some(Hlvalue::Constant(Constant::new(ConstValue::builtin(
+                "Exception",
+            )))),
+        );
+        raise.extravars(
+            Some(Hlvalue::Variable(last_exc.clone())),
+            Some(Hlvalue::Variable(last_val.clone())),
+        );
+        let normal = Link::new(
+            vec![Hlvalue::Variable(r.clone())],
+            Some(graph.returnblock.clone()),
+            None,
+        );
+        start.borrow_mut().exitswitch = Some(Hlvalue::Constant(c_last_exception()));
+        start.closeblock(vec![normal.into_ref(), raise.into_ref()]);
+
+        checkgraph(&graph);
+        simplify_graph(&graph, None);
+        let start_b = graph.startblock.borrow();
+        let extra = start_b.exits[1]
+            .borrow()
+            .last_exc_value
+            .clone()
+            .expect("last_exc_value");
+        assert_ne!(
+            Some(&extra),
+            Some(&except_evalue),
+            "simplify_graph must not alias last_exc_value with exceptblock.inputargs[1]"
+        );
     }
 
     #[test]
