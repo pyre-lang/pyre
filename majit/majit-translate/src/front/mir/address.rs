@@ -2486,6 +2486,16 @@ impl<'a> Lowering<'a> {
                 }
                 GcMutRefCopy::Place { cell, root, place } => {
                     let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
+                    // A niche `Option<Ref>` local is the payload word itself
+                    // (`resolve_place` reads `Some.0` as identity), so the
+                    // payload comes back by rebinding that local. The tagged
+                    // `Option::Some.__pos_0` field sits one word into the
+                    // shell; on the payload word it names a field of the
+                    // payload object.
+                    if let Some(owner) = self.niche_option_some_payload_owner(place) {
+                        self.local_var[owner] = Some(LocalValue::One(loaded));
+                        continue;
+                    }
                     let PlaceKind::Projection(inner, elem) = &place.kind else {
                         return Err(LowerError::Unsupported(format!(
                             "bb{mir_bb}: GC reference copy-out place is not a projection"
@@ -2510,6 +2520,28 @@ impl<'a> Lowering<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The local a `Some` payload place of a niche `Option<Ref>` names:
+    /// the `Option` local itself, or the local `r` borrows for `*r`. A cell
+    /// local holds an address, not the word, and is not one.
+    fn niche_option_some_payload_owner(&self, place: &Place) -> Option<usize> {
+        let base = option_some_payload_base_place(place)?;
+        let PlaceKind::Local(local) = base.kind else {
+            return None;
+        };
+        let owner = if self.tyref_is_niche_option_ptr(&base.ty) {
+            local as usize
+        } else {
+            let borrowed = self.resolved_borrow_place(Some(local as usize))?;
+            match borrowed.kind {
+                PlaceKind::Local(owner) if self.tyref_is_niche_option_ptr(&borrowed.ty) => {
+                    owner as usize
+                }
+                _ => return None,
+            }
+        };
+        (!self.is_cell_local(owner)).then_some(owner)
     }
 
     /// Parameters where the callee wants a raw address and the operand

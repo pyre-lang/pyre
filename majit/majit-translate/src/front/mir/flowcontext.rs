@@ -7402,6 +7402,15 @@ pub(in crate::front::mir) fn option_payload_src_local(place: &Place, llbc: &Llbc
 /// then `Field[null, 0]` (`if let Some(p) = opt`). A leading Deref
 /// covers `&Option`. Variant None (`Field[0, 0]`) is rejected.
 pub(in crate::front::mir) fn option_some_payload_local(place: &Place) -> Option<usize> {
+    match option_some_payload_base_place(place)?.kind {
+        PlaceKind::Local(i) => Some(i as usize),
+        _ => None,
+    }
+}
+
+/// [`option_some_payload_local`]'s base place: the `Option` place under the
+/// `Some` payload projection, with `Deref` and `Downcast(1)` peeled.
+pub(in crate::front::mir) fn option_some_payload_base_place(place: &Place) -> Option<&Place> {
     let PlaceKind::Projection(inner, elem) = &place.kind else {
         return None;
     };
@@ -7409,14 +7418,11 @@ pub(in crate::front::mir) fn option_some_payload_local(place: &Place) -> Option<
     if field.len() != 2 || field[1].as_u64() != Some(0) {
         return None;
     }
-    if field[0].as_u64() == Some(0) {
-        return None;
-    }
     if field[0].as_u64() == Some(1) {
-        return peel_option_base(inner, true);
+        return peel_option_base_place(inner, true);
     }
     if field[0].is_null() {
-        return peel_option_base(inner, false);
+        return peel_option_base_place(inner, false);
     }
     None
 }

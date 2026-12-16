@@ -459,7 +459,13 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         .enumerate()
         .filter_map(|(i, plan)| plan.as_ref().map(|plan| (i, plan)))
         .collect();
-    if !rooted_args.is_empty() {
+    // `PyError::pin` publishes its handle on the caller's root bracket and
+    // returns that slot for `PyError::reload`. A bracket of the adapter's own
+    // would sit under the pin and closing it would truncate the pin away, so
+    // the handle goes to `pin` unrooted: nothing collects before `pin_root`
+    // has it on the stack.
+    let bracketed = !publishes_caller_root(adapter.path);
+    if bracketed && !rooted_args.is_empty() {
         out.push_str("    let adapter_roots = ::pyre_object::gc_roots::push_roots();\n");
         out.push_str("    let adapter_root_base = adapter_roots.pin_roots(&[\n");
         for &(i, _) in &rooted_args {
@@ -473,7 +479,14 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     // native call can collect.
     for (root_index, &(i, plan)) in rooted_args.iter().enumerate() {
         let binding = if plan.mutable { "let mut" } else { "let" };
-        let reg = if plan.cell {
+        let reg = if !bracketed {
+            let r = adapter.input_regs[i];
+            if plan.cell {
+                format!("unsafe {{ *(a{r} as *const i64) }}")
+            } else {
+                format!("a{r}")
+            }
+        } else if plan.cell {
             format!(
                 "unsafe {{ *(adapter_roots.get(adapter_root_base + {root_index}) as *const i64) }}"
             )
@@ -558,10 +571,18 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         if !plan.cell || !plan.mutable {
             continue;
         }
-        let _ = writeln!(
-            out,
-            "    let a{i}_cell = adapter_roots.get(adapter_root_base + {root_index});"
-        );
+        if bracketed {
+            let _ = writeln!(
+                out,
+                "    let a{i}_cell = adapter_roots.get(adapter_root_base + {root_index});"
+            );
+        } else {
+            let r = adapter.input_regs[*i];
+            let _ = writeln!(
+                out,
+                "    let a{i}_cell = a{r} as usize as ::pyre_object::PyObjectRef;"
+            );
+        }
         let _ = writeln!(
             out,
             "    ::pyre_object::gc_hook::try_gc_write_barrier(a{i}_cell as ::pyre_object::gc_hook::GCREF);"
@@ -573,6 +594,15 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         );
     }
     out.push_str("    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(result)\n}\n\n");
+}
+
+/// A callee that leaves a root on the caller's bracket for the caller to read
+/// back by slot (`PyError::pin`).
+fn publishes_caller_root(path: &str) -> bool {
+    path.rsplit("::").next() == Some("pin")
+        && path
+            .split("::")
+            .any(|segment| segment == "PyError" || segment == "error")
 }
 
 fn any_borrowed_scalar_adt(selected: &[SelectedAdapter<'_>]) -> bool {

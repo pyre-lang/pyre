@@ -339,6 +339,23 @@ pub fn try_gc_alloc_stable(type_id: u32, payload_size: usize) -> Option<GCREF> {
     Some(f(type_id, payload_size))
 }
 
+/// Clear the payload of a block a residual allocator hands out.
+///
+/// `framework.py` `gct_fv_gc_malloc` follows the malloc with
+/// `gct_zero_gc_pointers_inside` in the same graph, so a `@dont_look_inside`
+/// allocator never returns a block whose GC fields hold stale nursery words.
+/// A trace sees the allocator as one residual call and the caller's own field
+/// stores as later operations; the tracer can collect between them (a guard's
+/// resume data is GC-allocated), and that collection must trace a null payload.
+#[inline]
+fn zero_allocated_payload(obj: GCREF, payload_size: usize) -> GCREF {
+    if !obj.is_null() {
+        // SAFETY: `obj` is a fresh block of at least `payload_size` bytes.
+        unsafe { core::ptr::write_bytes(obj as *mut u8, 0, payload_size) };
+    }
+    obj
+}
+
 /// [`try_gc_alloc_stable`] narrowed to the one answer its callers can act on.
 ///
 /// `null` is [`GcAllocOutcome::NoRoute`] or [`Failed`](GcAllocOutcome::Failed)
@@ -358,9 +375,10 @@ pub fn try_gc_alloc_stable_raw(type_id: u32, payload_size: usize) -> GCREF {
     if GC_ALLOC_STABLE_HOOK.get().is_some() {
         assert_gil_held_for_alloc();
     }
-    GcAllocOutcome::from_hook(try_gc_alloc_stable(type_id, payload_size))
+    let obj = GcAllocOutcome::from_hook(try_gc_alloc_stable(type_id, payload_size))
         .allocated_or_raise()
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    zero_allocated_payload(obj, payload_size)
 }
 
 majit_gc::global_hook!(static GC_ALLOC_YOUNG_NONMOVING_HOOK: GcAllocHookFn);
@@ -514,9 +532,10 @@ pub fn try_gc_alloc_nursery_raw(type_id: u32, payload_size: usize) -> GCREF {
     if GC_ALLOC_HOOK.get().is_some() {
         assert_gil_held_for_alloc();
     }
-    GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
+    let obj = GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
         .allocated_or_raise()
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    zero_allocated_payload(obj, payload_size)
 }
 
 majit_gc::global_hook!(static GC_ALLOC_COLLECTING_HOOK: GcAllocHookFn);
@@ -596,9 +615,10 @@ pub fn try_gc_alloc_collecting_raw(type_id: u32, payload_size: usize) -> GCREF {
     if GC_ALLOC_COLLECTING_HOOK.get().is_some() {
         assert_gil_held_for_alloc();
     }
-    GcAllocOutcome::from_hook(try_gc_alloc_collecting(type_id, payload_size))
+    let obj = GcAllocOutcome::from_hook(try_gc_alloc_collecting(type_id, payload_size))
         .allocated_or_raise()
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    zero_allocated_payload(obj, payload_size)
 }
 
 /// Signature of the host-side collection callback. Used by
