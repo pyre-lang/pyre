@@ -1128,8 +1128,10 @@ impl VirtualizableInfo {
             } else {
                 // virtualizable.py `force_now` — ResumeGuardForcedDescr.force_now.
                 force_fn(token as u64);
+                let live_ptr = majit_gc::gc_current_object_address(obj_ptr as usize) as *mut u8;
+                let live_token_ptr = live_ptr.add(self.token_offset) as *mut usize;
                 assert_eq!(
-                    *token_ptr, 0,
+                    *live_token_ptr, 0,
                     "virtualizable.py force_now must leave TOKEN_NONE"
                 );
             }
@@ -4194,18 +4196,11 @@ unsafe fn follow_forwarded_vable(obj_ptr: *mut u8) -> *mut u8 {
     if obj_ptr.is_null() {
         return obj_ptr;
     }
-    unsafe {
-        let hdr = majit_gc::header::header_of(obj_ptr as usize);
-        if (*hdr).is_forwarded() {
-            majit_gc::header::GcHeader::forwarding_address(hdr) as *mut u8
-        } else {
-            obj_ptr
-        }
-    }
+    majit_gc::gc_current_object_address(obj_ptr as usize) as *mut u8
 }
 
 #[inline]
-pub(crate) unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) -> *mut u8 {
+pub unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) -> *mut u8 {
     // virtualizable.py `clear_vable_token`: if token: force_now(); assert not token.
     // A zero token is the steady entry. Do not build the force closure and
     // do not walk a forwarding header that only a live token can have left.
