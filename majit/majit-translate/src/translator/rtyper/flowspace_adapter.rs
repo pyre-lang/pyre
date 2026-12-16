@@ -6472,12 +6472,13 @@ fn link_arg_to_hlvalue(
 
 /// Translate an exception-link extra variable.
 ///
-/// RPython `flowspace/model.py` defines `link.last_exception`
-/// and `link.last_exc_value` in the link scope before checking
-/// `link.args`; those same Variables may then appear in `link.args`.
-/// Pyre's legacy graph represents them as fresh slots whose only
-/// definition site is the link, so the adapter must materialise them in
-/// a per-link map instead of requiring a block-local definition.
+/// `BlockRecorder.guessexception` mints link-local `last_exception` /
+/// `last_exc_value` Variables for `Link.args` and `Link.extravars`; the
+/// target `EggBlock` gets different Variables. `checkgraph` `definevar`
+/// (`only_in_link=link`) rejects an extra that is also a block inputarg
+/// or op result. The legacy graph may reuse a source-defined Variable as
+/// the extra; always mint a named twin into the per-link map so args of
+/// the same legacy var become that extra.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -6490,9 +6491,6 @@ fn link_extravar_to_hlvalue(
 ) -> Result<Hlvalue, TyperError> {
     match arg {
         LinkArg::Value(legacy_var) => {
-            if let Some(existing) = value_map.get(legacy_var).cloned() {
-                return Ok(existing);
-            }
             let mut var = seed_variable(legacy_var);
             // flowcontext.py BlockRecorder.guessexception gives these
             // link-scoped definitions their last_exception/last_exc_value
@@ -20698,6 +20696,109 @@ mod tests {
         flowspace_model::checkgraph(&graph);
         crate::translator::backendopt::ssa::ssa_to_ssi(&graph, None);
         flowspace_model::checkgraph(&graph);
+    }
+
+    /// `link_extravar_to_hlvalue` reused a source-block Variable from
+    /// `value_map` as `last_exception` / `last_exc_value`. `checkgraph`
+    /// `definevar(..., only_in_link=link)` then sees that Variable as a
+    /// block inputarg and as a link extra (`duplicate variable`).
+    /// `BlockRecorder.guessexception` mints link-local extras instead.
+    #[test]
+    fn function_graph_to_flowspace_extravars_are_link_local_not_source_inputargs() {
+        let mut graph = LegacyGraph::new("canraise_source_extravars");
+        let vars = mint_vars(&mut graph, 12);
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![SpaceOperation {
+                result: Some(vars[3].clone()),
+                kind: OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs: vars[1].clone(),
+                    rhs: vars[2].clone(),
+                    result_ty: ValueType::Int,
+                },
+            }],
+            exitswitch: Some(crate::model::ExitSwitch::LastException),
+            exits: vec![
+                link_to_returnblock(vec![LinkArg::Value(vars[3].clone())], graph.returnblock),
+                crate::model::Link::new_mixed(
+                    vec![
+                        LinkArg::Value(vars[1].clone()),
+                        LinkArg::Value(vars[2].clone()),
+                    ],
+                    graph.exceptblock,
+                    Some(crate::model::exception_exitcase()),
+                )
+                .extravars(
+                    Some(LinkArg::Value(vars[1].clone())),
+                    Some(LinkArg::Value(vars[2].clone())),
+                ),
+            ],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[4]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        let exceptblock = Block {
+            id: graph.exceptblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock, exceptblock];
+
+        let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            .expect("exception graph assembles");
+        let flowspace_graph = output.graph.borrow();
+        let start_inputargs = flowspace_graph.startblock.borrow().inputargs.clone();
+        let except_inputargs = flowspace_graph.exceptblock.borrow().inputargs.clone();
+        let startblock = flowspace_graph.startblock.borrow();
+        let exc_link = startblock.exits[1].borrow();
+        let last_exception = exc_link
+            .last_exception
+            .as_ref()
+            .expect("last_exception extra");
+        let last_exc_value = exc_link
+            .last_exc_value
+            .as_ref()
+            .expect("last_exc_value extra");
+        assert_eq!(exc_link.args[0].as_ref(), Some(last_exception));
+        assert_eq!(exc_link.args[1].as_ref(), Some(last_exc_value));
+        assert_ne!(
+            Some(last_exception),
+            start_inputargs.first(),
+            "last_exception must not be the source inputarg"
+        );
+        assert_ne!(
+            Some(last_exc_value),
+            start_inputargs.get(1),
+            "last_exc_value must not be the source inputarg"
+        );
+        assert_ne!(
+            Some(last_exception),
+            except_inputargs.first(),
+            "last_exception must not be the exceptblock inputarg"
+        );
+        assert_ne!(
+            Some(last_exc_value),
+            except_inputargs.get(1),
+            "last_exc_value must not be the exceptblock inputarg"
+        );
+        drop(exc_link);
+        drop(startblock);
+        drop(flowspace_graph);
+        flowspace_model::checkgraph(&output.graph.borrow());
     }
 
     #[test]
