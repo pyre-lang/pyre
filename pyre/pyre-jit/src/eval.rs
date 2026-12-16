@@ -17570,7 +17570,13 @@ fn execute_assembler(
         eprintln!("[jit][execute-assembler][locals] {:?}", locals);
     }
 
-    let mut jit_state = build_jit_state(frame_root.frame(), info);
+    // `frame_root` already pins the `PyFrame` across `execute_assembler` and
+    // nothing reads `jit_state` after `run_compiled_detailed_with_bridge_token`
+    // (`warmstate.py execute_assembler`).
+    let mut jit_state = PyreJitState::new_borrowed(
+        frame_root.frame() as *const PyFrame as usize,
+        pyre_interpreter::call::getexecutioncontext() as usize,
+    );
 
     if majit_metainterp::majit_log_enabled() {
         eprintln!(
@@ -18697,7 +18703,12 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
         // recursive callee (`fib(n-1)`) arrives with a tagged-immediate arg
         // local; without this the compiled `GuardClass(n)` derefs the tag.
         untag_tagged_frame_locals(&mut frame_root);
-        let mut jit_state = build_jit_state(frame_root.frame(), info);
+        // `frame_root` already pins the `PyFrame` across the compiled run and
+        // `handle_jit_outcome` does not read `jit_state`.
+        let mut jit_state = PyreJitState::new_borrowed(
+            frame_root.frame() as *const PyFrame as usize,
+            pyre_interpreter::call::getexecutioncontext() as usize,
+        );
         // The `execute_assembler` door's `topframeref` bracket, at the
         // function-entry door: the trace a function entry runs inlines the same
         // callees and exits through the same guards.

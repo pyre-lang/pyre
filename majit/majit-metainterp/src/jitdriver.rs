@@ -8657,8 +8657,8 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// One class dispatch (`FailDescr::plain_resume_guard_storage`),
     /// matching the virtual `handle_fail`. Plain `ResumeGuardDescr` /
-    /// `ResumeAtPositionDescr` with no heap virtualizable (none, or one
-    /// without a `vable_token`) take the straight-line function; Forced /
+    /// `ResumeAtPositionDescr` take the straight-line function regardless of
+    /// whether the driver carries a heap virtualizable (`vable_token`); Forced /
     /// Exc / Copied / Finish / Propagate keep `consume_executed_frame` +
     /// [`Self::consume_compiled_entry_result`].
     fn dispatch_handle_fail_control(
@@ -8696,45 +8696,34 @@ impl<S: JitState> JitDriver<S> {
             .backend()
             .get_latest_descr(&frame);
         if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
-            // `compile.py ResumeGuardDescr.handle_fail` has one body. A
-            // driver whose virtualizable carries no `vable_token` (a
-            // state-field machine) has no heap virtualizable to force, so it
-            // takes the same straight-line function once the recording
-            // context's saved pointer is put back.
+            // `compile.py ResumeGuardDescr.handle_fail` has one body for
+            // every driver, with or without a virtualizable or `vable_token`.
+            // Forced / Exc / Copied / Finish / Propagate are the only descrs
+            // that need `consume_executed_frame` +
+            // `consume_compiled_entry_result`.
             // `pyjitpl.py` `self.jitdriver_sd.virtualizable_info` — this
             // driver's slot. `MetaInterp::virtualizable_info` scans for an
             // elected sibling; `handle_fail` is a method on this portal.
             let jitdriver_sd = self.index().unwrap_or(0);
-            let restore = match unsafe { &mut *attempt }
+            let has_vable = unsafe { &mut *attempt }
                 .meta
                 .staticdata
-                .with_jitdriver_sd(jitdriver_sd, |jd| {
-                    jd.virtualizable_info
-                        .as_ref()
-                        .map(|info| info.has_vable_token())
-                })
-                .flatten()
-            {
-                None => Some(false),
-                Some(false) => Some(true),
-                Some(true) => None,
-            };
-            if let Some(restore) = restore {
-                if restore {
-                    self.restore_trace_vable_ptr(saved_vable_ptr);
-                }
-                return self.handle_fail(
-                    attempt,
-                    &frame,
-                    green_key,
-                    target_pc,
-                    state,
-                    env,
-                    compiled_meta,
-                    jitdriver_sd,
-                    rgd,
-                );
+                .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
+                .unwrap_or(false);
+            if has_vable {
+                self.restore_trace_vable_ptr(saved_vable_ptr);
             }
+            return self.handle_fail(
+                attempt,
+                &frame,
+                green_key,
+                target_pc,
+                state,
+                env,
+                compiled_meta,
+                jitdriver_sd,
+                rgd,
+            );
         }
         let mut result = unsafe { &mut *attempt }
             .meta
@@ -8823,9 +8812,8 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
-    /// `compile.py` `AbstractResumeGuardDescr.handle_fail` for the plain
-    /// `ResumeGuardDescr` / `ResumeAtPositionDescr` with no heap virtualizable
-    /// (none, or one without a `vable_token`).
+    /// `compile.py` `AbstractResumeGuardDescr.handle_fail` for every plain
+    /// `ResumeGuardDescr` / `ResumeAtPositionDescr` portal.
     fn handle_fail(
         &mut self,
         attempt: *mut TraceAttempt<S>,
@@ -8931,8 +8919,7 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// `compile.py AbstractResumeGuardDescr.handle_fail(self, deadframe, ...)`
     /// for Forced / Exc / Copied / Finish / Propagate. Plain
-    /// `ResumeGuardDescr` / `ResumeAtPositionDescr` with no heap virtualizable
-    /// (none, or one without a `vable_token`) run [`Self::handle_fail`].
+    /// `ResumeGuardDescr` / `ResumeAtPositionDescr` run [`Self::handle_fail`].
     fn consume_compiled_entry_result(
         &mut self,
         green_key: u64,
@@ -22884,6 +22871,231 @@ mod tests {
                 .and_then(|ctx| ctx.virtualizable_heap_ptr()),
             Some(p_outer),
             "outer trace must keep its virtualizable pointer after compiled execute"
+        );
+    }
+
+    struct PortalVableWithTokenState {
+        vable: *mut u8,
+        live_values: Vec<Value>,
+    }
+
+    impl JitState for PortalVableWithTokenState {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+
+        fn build_meta(&self, _header_pc: usize, _env: &Self::Env) -> Self::Meta {}
+
+        fn extract_live(&mut self, _meta: &Self::Meta) -> Vec<i64> {
+            self.live_values
+                .iter()
+                .map(|v| match v {
+                    Value::Int(i) => *i,
+                    Value::Ref(r) => r.as_usize() as i64,
+                    Value::Float(f) => f.to_bits() as i64,
+                    Value::Void => 0,
+                })
+                .collect()
+        }
+
+        fn extract_live_values(&mut self, _meta: &Self::Meta) -> Vec<Value> {
+            self.live_values.clone()
+        }
+
+        fn create_sym(_meta: &Self::Meta, _header_pc: usize) -> Self::Sym {}
+
+        fn is_compatible(&self, _meta: &Self::Meta) -> bool {
+            true
+        }
+
+        fn restore(&mut self, _meta: &Self::Meta, _values: &[i64]) {}
+
+        fn collect_jump_args(_sym: &Self::Sym) -> Vec<OpRef> {
+            Vec::new()
+        }
+
+        fn validate_close(_sym: &Self::Sym, _meta: &Self::Meta) -> bool {
+            true
+        }
+
+        fn virtualizable_heap_ptr(
+            &mut self,
+            _meta: &Self::Meta,
+            _virtualizable: &str,
+            _info: &crate::virtualizable::VirtualizableInfo,
+        ) -> Option<*mut u8> {
+            Some(self.vable)
+        }
+
+        fn __build_virtualizable_info()
+        -> Option<std::sync::Arc<crate::virtualizable::VirtualizableInfo>> {
+            let mut info = crate::virtualizable::VirtualizableInfo::new(0);
+            info.name = "frame".into();
+            Some(std::sync::Arc::new(info))
+        }
+
+        fn driver_descriptor(&self, _meta: &Self::Meta) -> Option<JitDriverStaticData> {
+            Some(JitDriverStaticData::with_virtualizable(
+                vec![("pc", Type::Int)],
+                vec![("frame", Type::Ref), ("y", Type::Int)],
+                Some("frame"),
+            ))
+        }
+    }
+
+    #[test]
+    fn dispatch_handle_fail_control_takes_handle_fail_for_has_vable_token_portal() {
+        let _test_gil = crate::test_gil();
+        let mut driver = JitDriver::<PortalVableWithTokenState>::new(1);
+        let descriptor = JitDriverStaticData::with_virtualizable(
+            vec![("pc", Type::Int)],
+            vec![("frame", Type::Ref), ("y", Type::Int)],
+            Some("frame"),
+        );
+        driver.register_descriptor(descriptor.clone());
+        assert!(
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .with_jitdriver_sd(0, |jd| {
+                    jd.virtualizable_info
+                        .as_ref()
+                        .is_some_and(|info| info.has_vable_token())
+                })
+                .unwrap_or(false),
+            "fixture driver must carry a vable_token virtualizable"
+        );
+
+        let mut resume_asm = majit_jitcode::codewriter::assembler::Assembler::new();
+        resume_asm.register_insn("live/", crate::jitcode::insns::BC_LIVE);
+        resume_asm.register_insn(
+            "catch_exception/L",
+            crate::jitcode::insns::BC_CATCH_EXCEPTION,
+        );
+        resume_asm.register_insn("rvmprof_code/ii", crate::jitcode::insns::BC_RVMPROF_CODE);
+        let mut resume_builder = crate::JitCodeBuilder::new();
+        resume_builder.live(&mut resume_asm, &[0], &[], &[]);
+        resume_builder.int_return(0);
+        let resume_jitcode = resume_builder.finish();
+        resume_jitcode.set_index(0);
+        driver.install_canonical_liveness(&resume_asm);
+        driver
+            .meta_interp_mut()
+            .install_jitcodes(vec![Arc::new(resume_jitcode)]);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+
+        let compiled_key = gk(0xBADF);
+        let mut vable_buf = [0usize; 4];
+        let p_callee = vable_buf.as_mut_ptr() as *mut u8;
+        let live = [Value::Ref(GcRef(p_callee as usize)), Value::Int(1)];
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
+                driver.attempt_mut().meta.on_back_edge_typed(
+                    compiled_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some(compiled_key.clone()),
+                    Some(&descriptor),
+                    &live,
+                )
+            },
+            BackEdgeAction::StartedTracing,
+        ));
+        {
+            let ctx = driver
+                .attempt_mut()
+                .meta
+                .trace_ctx()
+                .expect("trace starts at threshold 1");
+            let i0 = OpRef::input_arg_int(0);
+            let guard = ctx.record_guard(OpCode::GuardFalse, &[i0]);
+            ctx.capture_snapshot_for_last_guard(&[i0], 0, 0);
+            ctx.set_fail_args(guard, &[i0]);
+        }
+        let jump_boxes = jump_boxes_from_recorder(
+            &mut driver.attempt_mut().meta,
+            &[OpRef::input_arg_ref(0), OpRef::input_arg_int(0)],
+        );
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let token = driver
+            .runnable_procedure_token(compiled_key.get_uhash())
+            .expect("compiled loop must have a procedure token");
+
+        let outer_key = gk(0x0A7E);
+        assert!(matches!(
+            {
+                let _zbh_pin =
+                    crate::warmstate::GreenRefPin::pin_slices(&outer_key.values, &outer_key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    outer_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&outer_key.values, &outer_key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        let outer_buf = [0usize; 4];
+        let p_outer = outer_buf.as_ptr() as *const u8;
+        driver
+            .attempt_mut()
+            .meta
+            .trace_ctx()
+            .expect("outer trace")
+            .set_virtualizable_heap_ptr(p_callee);
+
+        let deadframe = driver
+            .attempt_mut()
+            .meta
+            .backend()
+            .execute_token(&token, &live);
+        assert!(
+            crate::compile::plain_resume_guard(
+                driver.attempt().meta.backend().get_latest_descr(&deadframe)
+            )
+            .is_some(),
+            "failing GuardFalse must produce a plain ResumeGuardDescr"
+        );
+
+        let mut state = PortalVableWithTokenState {
+            vable: p_callee,
+            live_values: live.to_vec(),
+        };
+        let saved_vable_ptr = SavedVablePtr::from_optional(Some(p_outer));
+        let attempt = driver.ensure_attempt();
+        let control = driver.dispatch_handle_fail_control(
+            attempt,
+            compiled_key.get_uhash(),
+            0,
+            &mut state,
+            &(),
+            deadframe,
+            &(),
+            None,
+            0,
+            false,
+            &saved_vable_ptr,
+        );
+        assert!(
+            matches!(control, Some(PortalControl::JitException { .. })),
+            "plain ResumeGuardDescr on has_vable_token()==true portal must take straight-line handle_fail"
+        );
+        assert_eq!(
+            driver
+                .attempt()
+                .meta
+                .tracing
+                .as_ref()
+                .and_then(|ctx| ctx.virtualizable_heap_ptr()),
+            Some(p_outer),
+            "dispatch_handle_fail_control must restore the outer virtualizable pointer before handle_fail"
         );
     }
 }

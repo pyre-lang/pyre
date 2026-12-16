@@ -16,9 +16,9 @@ The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
 charter §1 is real in the tree and none of the anti-roadmap (§3.5) items have
 been rebuilt. Open work comprises structural parity findings **F3, F5–F15, F17–F30**
-(F4, F16 closed) and performance parity impediments **P1–P10**: the translator
+(F4, F16 closed) and performance parity impediments **P1–P7, P9–P10** (P8 closed): the translator
 spine (F5) is the deepest structural dependency, the rooting discipline (F17)
-gates F18 and F3's exit test, and P1–P10 capture the concrete hot-path barriers
+gates F18 and F3's exit test, and P1–P7, P9–P10 capture the concrete hot-path barriers
 standing between pyre and PyPy-class performance.
 
 | group | findings | waits on |
@@ -29,7 +29,7 @@ standing between pyre and PyPy-class performance.
 | majit internals | F12, F13, F14, F15, F28 | — (F13 feeds F12) |
 | interpreter & object model | F22, F23, F29 | — (F23 tied to §3.3 / gh#396) |
 | threading, backends & platform | F20, F21, F30 | §3.3 decision settled (F20) |
-| performance parity | P1–P10 | P1/P5/P7/P8 unblocked; P3/P6 track F5/§3.8 |
+| performance parity | P1–P7, P9–P10 | P1/P5/P7 unblocked; P3/P6 track F5/§3.8 |
 
 ---
 
@@ -282,7 +282,7 @@ charter §3.9 instead).
 
 ---
 
-## Performance parity gaps (P1–P10, audited 2026-12-07)
+## Performance parity gaps (P1–P7, P9–P10, audited 2026-12-07)
 
 Concrete runtime, object-layout, GC, optimizer, and codegen bottlenecks
 impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
@@ -410,36 +410,6 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `pow` in `nbody`); (b) no `flush_loop` loop-header alignment; (c) 3–6-insn
   `emit_guard_no_exception_check` and repeated `ldr [sp, #SAVED_THREADLOCAL_OFS]`
   per nursery alloc.
-- **P8 — Per-entry & per-guard-exit host marshalling overhead. [v]**
-  *Closed:*
-  - `execute_assembler` (`pyre-jit/src/eval.rs`) now calls
-    `try_gc_write_barrier_managed` directly on the `PyFrame` (`GcFramePrefix`)
-    and `FixedObjectArray` instead of `try_gc_owns_object` ×2 +
-    `try_gc_write_barrier` ×2.
-  - `JitDriver::run_compiled_detailed_with_bridge_token`
-    (`majit-metainterp/src/jitdriver.rs`) now builds `live_meta` lazily via
-    `JitState::sync_virtualizable_before_jit_without_meta` (skipping
-    `PyreJitState::build_meta` / `concrete_slot_types` on warmed compiled
-    entries), calls `run_compiled_with_token_on_driver`
-    (`consume_executed_frame`, eliminating the unused `decode_exit_slots` copy
-    on guard exits), reads `GUARD_VALUE` counter operands off `deadframe`
-    (`must_compile_with_owning_key_on_frame`), and skips
-    `raw_exit_slots_from_deadframe` (`Vec<i64>`) on non-bridging guard exits
-    whenever `fail_arg_source_from_frame` succeeds (`dynasm`/`cranelift`).
-  - `handle_fail` / `resume_in_blackhole` (`pyre-jit/src/eval.rs`) skip all 3
-    root guards on non-bridging exits, reuse `dispatch_handle_fail`'s
-    `GuardExcRoot`, and drop the two redundant `savedata` `DeadFrameRefRoots`
-    guards in `resume_in_blackhole`.
-  *Measured (N5):* on `jit-core` `dynasm` (`pyre/check.py`), `fannkuch` (5,868
-  guard exits) stayed flat at `1.7x` vs PyPy (`0.47s`/`0.29s` baseline →
-  `0.51s`/`0.30s` after; quiet 7-run user-CPU `1.67x`) and `fib_recursive`
-  (3,593 guard exits) stayed at `1.9x`→`2.0x` (`0.54s`/`0.29s` →
-  `0.59s`/`0.31s`; quiet 7-run `1.85x`), showing host marshalling on guard
-  exits is not a measurable share of `fannkuch`'s gap to PyPy.
-  *Remaining:* `PyreJitState` wrapper construction in `execute_assembler` /
-  function-entry door and `dispatch_handle_fail_control` for
-  `has_vable_token() == true` portals in `jitdriver.rs` (low priority for
-  `fannkuch` given the N5 measurement above).
 - **P9 — SIMD vectorization (`OptVector`) & Cranelift / Wasm backend perf gaps. [v]**
   `optimizeopt/vector.rs` has unported pieces (`SchedulerState::walk_and_emit`,
   `split_overloaded_packs`), defaults OFF, and `DynasmBackend::vector_register_size()`
@@ -510,7 +480,7 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   1. *Quick wins:* P7 remaining AArch64 items (`RegisterHints`, `flush_loop`),
      F30 (`wasm_float_tol`).
   2. *Medium-term:* P1 (`w_int_gc_alloc`/`w_float_gc_alloc` lowering), P2
-     (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census), P8 (zero-copy `handle_fail` for `PyFrame` portals),
+     (`W_ListObject` 112 B → 32 B; the `PyObject.w_class` census),
      P6 (top 100×–1420× OOP/descriptor/slice/closure cliffs).
   3. *Longer-term:* P3 (auxiliary `JitDriver`s), P5 (`#[pyre_class]` off
      `try_rawmalloc_block`), P9 (`OptVector` + `dynasm` SSE/AVX & NEON;
@@ -530,6 +500,7 @@ Close every item via N4/N5/N7, **then delete its section here.**
 - *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
 - *F4 — eight unported opcodes (`codewriter.rs`):* closed. All 8 (`CheckEgMatch`, `BuildInterpolation`, `BuildTemplate`, remaining `CallIntrinsic1`, all `CallIntrinsic2`, async `LoadSpecial`, `LoadFromDictOrDeref`, `SetupAnnotations`) now lower to shared interpreter value-level helpers; the 13 remaining `emit_abort_permanent!` sites are only genuine async/generator trace boundaries (7), narrow conditional shapes (3), and compiler-unemittable opcodes (3).
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
+- *P8 — per-entry & per-guard-exit host marshalling:* closed. Write-barrier fast path, lazy `live_meta`, zero-copy guard exits, externally-rooted `PyreJitState::new_borrowed`, and straight-line `handle_fail` for `has_vable_token() == true` portals are landed; N5 measurement on `jit-core` `dynasm` showed `fannkuch` flat at `1.7x` vs PyPy and `fib_recursive` at `1.85–2.0x`, so host marshalling is not a measurable share of the remaining gap to PyPy.
 - *Dense→sparse `pc_map` migration (#209):* refuted. Guard liveness needs carry-forward semantics a sparse map cannot supply; key resume/liveness by jitcode PC (the `blackhole.py` model).
 - *Relaxing the `reconstruct_inline_recipe` register-section `color == semantic` gate:* never done; the gate was deleted. The 2026-07-10 census (4264 recipe reconstructions: 4257 vable-array, 7 int/float-bank declines, 0 register-section) describes that tree, not this one. The rule stands: an inert relaxation of a decline nothing exercises is not landed in the resume zone.
 

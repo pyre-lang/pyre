@@ -8933,6 +8933,22 @@ impl PyreJitState {
         state
     }
 
+    /// Build a transient `PyreJitState` for a compiled-code entry whose caller
+    /// already roots `frame` (e.g., via `FrameRoot`) and does not read the
+    /// wrapper after compiled code returns.
+    ///
+    /// Avoids `gc_current_object_address`, `gc_owns_object` (GC heap lock), and
+    /// a duplicate `OwnerRootGuard` on every compiled entry
+    /// (`warmstate.py execute_assembler` passes the live frame directly as an
+    /// argument without allocating an extra root wrapper).
+    pub fn new_borrowed(frame: usize, execution_context: usize) -> Self {
+        Self {
+            frame,
+            execution_context,
+            frame_root: OwnerRoot::default(),
+        }
+    }
+
     /// Address of the live virtualizable after any minor that ran since
     /// [`Self::publish_frame`].
     pub(crate) fn live_frame(&self) -> usize {
@@ -14373,15 +14389,12 @@ impl JitState for PyreJitState {
         _virtualizable: &str,
         info: &VirtualizableInfo,
     ) -> Option<bool> {
-        // Heap is source of truth — just validate the frame is usable.
-        if !self.validate_frame() {
+        let Some(frame_ptr) = self.frame_ptr() else {
             return Some(false);
-        }
+        };
         // `virtualizable.py` `clear_vable_token` / `force_token_before_residual_call`:
         // clear `vable_token` so the JIT knows the virtualizable is synced.
-        if let Some(frame_ptr) = self.frame_ptr() {
-            unsafe { info.reset_vable_token(frame_ptr) };
-        }
+        unsafe { info.reset_vable_token(frame_ptr) };
         Some(true)
     }
 
@@ -16803,6 +16816,42 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    #[test]
+    fn new_borrowed_avoids_owner_root_and_drives_entry_hooks() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let code = compile_exec("x = 1").expect("test code should compile");
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.fix_array_ptrs();
+        frame.vable_token = 0x5678;
+        let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
+        let fake_ec = 0x1000usize;
+
+        let mut state = PyreJitState::new_borrowed(frame_ptr, fake_ec);
+        assert!(state.frame_root.inner.is_none());
+
+        let mut reds = Vec::new();
+        assert!(<PyreJitState as JitState>::fill_entry_reds_without_meta(
+            &mut state, &mut reds
+        ));
+        assert_eq!(
+            reds,
+            vec![
+                Value::Ref(majit_ir::GcRef(frame_ptr)),
+                Value::Ref(majit_ir::GcRef(fake_ec)),
+            ]
+        );
+
+        let info = crate::frame_layout::build_pyframe_virtualizable_info();
+        assert_eq!(
+            <PyreJitState as JitState>::sync_virtualizable_before_jit_without_meta(
+                &mut state, "frame", &info,
+            ),
+            Some(true)
+        );
+        assert_eq!(frame.vable_token, 0);
     }
 
     // the preserves-comparison-truth-across-extended-arg-trivia test was
