@@ -2307,7 +2307,9 @@ impl VariantDecl {
 /// Trait declaration — referenced when populating
 /// `SemanticProgram.known_trait_names`. `methods` carries the name a
 /// `CallKind::Trait` payload indexes, the provided-body id, and whether
-/// the signature lists a receiver.
+/// the signature lists a receiver. `has_consts` / `has_types` record
+/// whether `consts` / `types` are nonempty. `concrete_clause_ref` reads
+/// the three together (`BuiltinImplData`).
 #[derive(Debug, Deserialize)]
 pub struct TraitDecl {
     pub def_id: u64,
@@ -2318,6 +2320,12 @@ pub struct TraitDecl {
     /// nonempty array.
     #[serde(default, deserialize_with = "trait_methods")]
     pub methods: Vec<TraitMethod>,
+    /// Whether `consts` is a nonempty array (`nonempty_json_array`).
+    #[serde(default, rename = "consts", deserialize_with = "nonempty_json_array")]
+    pub has_consts: bool,
+    /// Whether `types` is a nonempty array (`nonempty_json_array`).
+    #[serde(default, rename = "types", deserialize_with = "nonempty_json_array")]
+    pub has_types: bool,
 }
 
 /// One `TraitDecl.methods[]` row: name, provided-body id, and whether
@@ -2396,6 +2404,13 @@ pub struct ItemMeta {
     pub attr_info: AttrInfo,
     #[serde(default)]
     pub is_local: bool,
+    /// `lang_item` string, when Charon recorded one (`"Sized"` is
+    /// `BuiltinImplData::Sized`). JSON `null` and a missing key are
+    /// `None`. `concrete_clause_ref` copies it onto
+    /// `BuiltinOrAuto.builtin_data`; a missing name is
+    /// `BuiltinImplData::Auto`. The string does not choose the obligation.
+    #[serde(default)]
+    pub lang_item: Option<String>,
     /// [`ItemMeta::name_path`], rendered on first query.
     #[serde(skip)]
     name_path: OnceLock<String>,
@@ -6214,6 +6229,62 @@ mod tests {
         assert!(td.methods[1].has_inputs);
         assert_eq!(td.methods[2].name.as_deref(), Some("empty"));
         assert!(!td.methods[2].has_inputs);
+        assert!(!td.has_consts);
+        assert!(!td.has_types);
+        assert_eq!(td.item_meta.lang_item, None);
+    }
+
+    #[test]
+    fn trait_decl_keeps_item_presence_and_lang_item() {
+        let meta = serde_json::json!({
+            "name": [{"Ident": ["T", 0]}],
+            "span": {"Deduplicated": 0},
+            "source_text": null,
+            "attr_info": {"inline": null, "rename": null, "public": true}
+        });
+        let sized: TraitDecl = serde_json::from_value(serde_json::json!({
+            "def_id": 0,
+            "item_meta": {
+                "name": [{"Ident": ["Sized", 0]}],
+                "span": {"Deduplicated": 0},
+                "source_text": null,
+                "attr_info": {"inline": null, "rename": null, "public": true},
+                "lang_item": "Sized"
+            },
+            "methods": [],
+            "consts": [],
+            "types": []
+        }))
+        .expect("Sized TraitDecl parses");
+        assert!(sized.methods.is_empty());
+        assert!(!sized.has_consts);
+        assert!(!sized.has_types);
+        assert_eq!(sized.item_meta.lang_item.as_deref(), Some("Sized"));
+
+        let mut pointee_meta = meta.clone();
+        pointee_meta["lang_item"] = serde_json::Value::Null;
+        let pointee: TraitDecl = serde_json::from_value(serde_json::json!({
+            "def_id": 1,
+            "item_meta": pointee_meta,
+            "methods": [],
+            "consts": [],
+            "types": [{"skip_binder": {"name": "Metadata"}}]
+        }))
+        .expect("Pointee TraitDecl parses");
+        assert!(!pointee.has_consts);
+        assert!(pointee.has_types);
+        assert_eq!(pointee.item_meta.lang_item, None);
+
+        let with_const: TraitDecl = serde_json::from_value(serde_json::json!({
+            "def_id": 2,
+            "item_meta": meta,
+            "methods": [],
+            "consts": [null],
+            "types": []
+        }))
+        .expect("const TraitDecl parses");
+        assert!(with_const.has_consts);
+        assert!(!with_const.has_types);
     }
 
     fn bb(kind: Value, is_cleanup: bool, term_span: u64) -> Value {

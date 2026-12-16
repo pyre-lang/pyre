@@ -16732,31 +16732,129 @@ fn trait_clone_of_hand_written_copy_wrapper_in_noncopy_tuple_calls_the_impl() {
     assert_tuple_ctor(&ops, "(HandClone, Vec<i64>)");
 }
 
+/// `(Alias, Vec<i64>)` where `type Alias = HandClone`. The field clone is
+/// `HandClone`'s impl (`ClassDesc.lookup` on the class, not the alias spelling).
+#[test]
+fn trait_clone_of_type_alias_in_noncopy_tuple_calls_the_named_impl() {
+    let named = named_adt(1, vec![]);
+    let alias = named_adt(2, vec![]);
+    let tuple = tuple_ty(vec![alias, vec_of(i64_ty())]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        hand_clone_decl(1),
+        type_decl_alias(2, &["fixture", "Alias"], named.clone()),
+    ];
+    let (llbc, graph) = lower_hand_written_clone(
+        "clone_alias_tuple",
+        tuple,
+        decls,
+        &["fixture", "HandClone"],
+        named,
+        true,
+    );
+    let ops = graph_ops(&graph);
+    assert_selected_clone_impl(&llbc, &ops, "(Alias, Vec<i64>)");
+    assert_list_copies(&ops, 1, "(Alias, Vec<i64>)");
+    assert_tuple_ctor(&ops, "(Alias, Vec<i64>)");
+}
+
 fn holder_type_var() -> serde_json::Value {
     serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
 }
 
 fn generic_holder_clone_impl(self_ty: serde_json::Value, fn_id: u64) -> serde_json::Value {
+    generic_holder_clone_impl_clauses(self_ty, fn_id, &[0])
+}
+
+fn generic_holder_clone_impl_clauses(
+    self_ty: serde_json::Value,
+    fn_id: u64,
+    clause_trait_ids: &[u64],
+) -> serde_json::Value {
     let mut row = clone_impl_json(self_ty, fn_id);
-    row["generics"] = serde_json::json!({
-        "types": [holder_type_var()],
-        "const_generics": [],
-        "trait_refs": [{
-            "kind": {"BuiltinOrAuto": {"builtin_data": "Clone"}},
-            "trait_decl_ref": {
-                "skip_binder": {
-                    "id": 0,
-                    "generics": {
-                        "regions": [],
-                        "types": [holder_type_var()],
-                        "const_generics": [],
-                        "trait_refs": []
+    // `impl<T: …> Clone for Holder<T>`: each bound is a clause, not a
+    // resolved `trait_refs` entry (`FunctionDesc.cachedgraph`). The
+    // predicate sits under `skip_binder`, so `T` is `Bound(1, 0)`
+    // (`move_under_binder`). Clause order is the `trait_refs` order.
+    let clauses = clause_trait_ids
+        .iter()
+        .enumerate()
+        .map(|(clause_id, trait_id)| {
+            serde_json::json!({
+                "clause_id": clause_id,
+                "origin": "WhereClauseOnImpl",
+                "trait_": {
+                    "regions": [],
+                    "outlives": [],
+                    "skip_binder": {
+                        "id": trait_id,
+                        "generics": {
+                            "regions": [],
+                            "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                            "const_generics": [],
+                            "trait_refs": []
+                        }
                     }
                 }
-            }
-        }]
+            })
+        })
+        .collect::<Vec<_>>();
+    row["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": clauses
     });
     row
+}
+
+/// `core::marker::Sized`: no methods, consts, or types, and `lang_item`
+/// `"Sized"` (`BuiltinImplData::Sized`). No `impl Sized` row.
+fn marker_sized_trait_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["marker", 0]},
+                {"Ident": ["Sized", 0]}
+            ],
+            "span": fixture_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false,
+            "lang_item": "Sized"
+        },
+        "methods": [],
+        "consts": [],
+        "types": []
+    })
+}
+
+/// `impl Clone for i64`. No clauses; the predicate is the scalar.
+fn i64_clone_impl() -> serde_json::Value {
+    serde_json::json!({
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        },
+        "generics": {
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_clauses": []
+        }
+    })
 }
 
 fn generic_holder_clone_fun_decl(self_ty: serde_json::Value) -> serde_json::Value {
@@ -16797,7 +16895,8 @@ fn trait_clone_of_generic_holder_in_noncopy_tuple_specializes_the_impl() {
         ),
     ];
     let clone_fd = generic_holder_clone_fun_decl(holder_t.clone());
-    let impls = vec![generic_holder_clone_impl(holder_t, 1)];
+    // Row 0 is `Holder<T>`. Row 1 is `impl Clone for i64`, the clause target.
+    let impls = vec![generic_holder_clone_impl(holder_t, 1), i64_clone_impl()];
     let llbc = trait_clone_call_fixture_full(
         "clone_holder_tuple",
         tuple,
@@ -16835,6 +16934,15 @@ fn trait_clone_of_generic_holder_in_noncopy_tuple_specializes_the_impl() {
             "Clone obligation is T = i64; trait_refs={:?}",
             req.trait_refs
         );
+        assert_eq!(
+            req.trait_refs.first().and_then(|tref| {
+                tref.pointer("/kind/TraitImpl/id")
+                    .and_then(serde_json::Value::as_u64)
+            }),
+            Some(1),
+            "T: Clone is impl Clone for i64; trait_refs={:?}",
+            req.trait_refs
+        );
         assert_ne!(
             spec_path, template,
             "specialized segments must not be the generic template"
@@ -16850,6 +16958,176 @@ fn trait_clone_of_generic_holder_in_noncopy_tuple_specializes_the_impl() {
         );
         assert_list_copies(&ops, 1, "(Holder<i64>, Vec<i64>)");
         assert_tuple_ctor(&ops, "(Holder<i64>, Vec<i64>)");
+    });
+}
+
+/// `(Holder<i64>, Vec<i64>)` where `impl<T: Sized + Clone> Clone for Holder<T>`.
+/// `Sized` has no items and no impl row, so that clause is
+/// `BuiltinImplData::Sized`. `Clone` still names `impl Clone for i64`.
+/// Clause order is the `trait_refs` order (`FunctionDesc.specialize`).
+#[test]
+fn trait_clone_of_generic_holder_with_sized_clause_specializes_the_impl() {
+    let holder_t = named_adt(1, vec![holder_type_var()]);
+    let holder_i64 = named_adt(1, vec![i64_ty()]);
+    let tuple = tuple_ty(vec![holder_i64, vec_of(i64_ty())]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Holder"],
+            vec![struct_field_json("value", holder_type_var())],
+        ),
+    ];
+    let clone_fd = generic_holder_clone_fun_decl(holder_t.clone());
+    // Clause 0 is `T: Sized` (trait decl 1). Clause 1 is `T: Clone`.
+    // Row 0 is `Holder<T>`. Row 1 is `impl Clone for i64`.
+    let impls = vec![
+        generic_holder_clone_impl_clauses(holder_t, 1, &[1, 0]),
+        i64_clone_impl(),
+    ];
+    let llbc = trait_clone_call_fixture_full(
+        "clone_holder_sized_tuple",
+        tuple,
+        decls,
+        vec![marker_sized_trait_decl()],
+        impls,
+        vec![clone_fd],
+    );
+    with_crate_lowering(&llbc, |lowering| {
+        let caller = llbc.fn_by_id(0).expect("caller");
+        let function = lowering
+            .lower_decl(caller, None, None)
+            .expect("lower (Holder<i64>, Vec<i64>) Clone");
+        let ops = graph_ops(function.graph());
+        let mut req = None;
+        while let Some(next) = lowering.pop_spec() {
+            if next.fn_id == 1 {
+                req = Some(next);
+                break;
+            }
+        }
+        let req = req.expect("Holder<i64> clone spec");
+        assert_eq!(
+            req.trait_refs.len(),
+            2,
+            "Sized then Clone; trait_refs={:?}",
+            req.trait_refs
+        );
+        assert_eq!(
+            req.trait_refs[0],
+            serde_json::json!({
+                "kind": {
+                    "BuiltinOrAuto": {
+                        "builtin_data": "Sized",
+                        "parent_trait_refs": [],
+                        "types": []
+                    }
+                },
+                "trait_decl_ref": {
+                    "skip_binder": {
+                        "id": 1,
+                        "generics": {
+                            "regions": [],
+                            "types": [i64_ty()],
+                            "const_generics": [],
+                            "trait_refs": []
+                        }
+                    }
+                }
+            }),
+            "T: Sized is BuiltinOrAuto; trait_refs={:?}",
+            req.trait_refs
+        );
+        assert_eq!(
+            req.trait_refs[1]
+                .pointer("/kind/TraitImpl/id")
+                .and_then(serde_json::Value::as_u64),
+            Some(1),
+            "T: Clone is impl Clone for i64; trait_refs={:?}",
+            req.trait_refs
+        );
+        assert_eq!(
+            req.trait_refs[1].pointer("/trait_decl_ref/skip_binder/generics/types/0"),
+            Some(&i64_ty()),
+            "Clone obligation is T = i64; trait_refs={:?}",
+            req.trait_refs
+        );
+        let clone_fd = llbc.fn_by_id(1).expect("holder clone");
+        let spec_path = super::spec_segments(&llbc, clone_fd, &req.leaf);
+        let (_fn_id, template) =
+            super::impl_method_call_segments(&llbc, 0, 0).expect("unspecialized clone impl");
+        assert_ne!(
+            spec_path, template,
+            "specialized segments must not be the generic template"
+        );
+        let paths = call_paths(&ops);
+        assert!(
+            paths.iter().any(|path| path == &spec_path),
+            "call must name the T = i64 graph {spec_path:?}; paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == &template),
+            "call must not name the generic template {template:?}; paths={paths:?}"
+        );
+        assert_list_copies(&ops, 1, "(Holder<i64>, Vec<i64>)");
+        assert_tuple_ctor(&ops, "(Holder<i64>, Vec<i64>)");
+    });
+}
+
+/// `(Holder<NoClone>, Vec<i64>)` where `NoClone: Clone` has no impl.
+/// The tuple clone declines (`ClassDesc.lookup`): no template call and
+/// no spec (`FunctionDesc.cachedgraph` needs a concrete obligation).
+#[test]
+fn trait_clone_of_generic_holder_declines_when_clause_is_unresolved() {
+    let noclone = named_adt(2, vec![]);
+    let holder_t = named_adt(1, vec![holder_type_var()]);
+    let holder_arg = named_adt(1, vec![noclone]);
+    let tuple = tuple_ty(vec![holder_arg, vec_of(i64_ty())]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Holder"],
+            vec![struct_field_json("value", holder_type_var())],
+        ),
+        type_decl_struct(2, &["fixture", "NoClone"], vec![]),
+    ];
+    let clone_fd = generic_holder_clone_fun_decl(holder_t.clone());
+    let impls = vec![generic_holder_clone_impl(holder_t, 1)];
+    let llbc = trait_clone_call_fixture_full(
+        "clone_holder_noclone_tuple",
+        tuple,
+        decls,
+        Vec::new(),
+        impls,
+        vec![clone_fd],
+    );
+    with_crate_lowering(&llbc, |lowering| {
+        let caller = llbc.fn_by_id(0).expect("caller");
+        let function = lowering
+            .lower_decl(caller, None, None)
+            .expect("lower (Holder<NoClone>, Vec<i64>) Clone");
+        let ops = graph_ops(function.graph());
+        let mut specs = Vec::new();
+        while let Some(next) = lowering.pop_spec() {
+            specs.push(next.fn_id);
+        }
+        let (_fn_id, template) =
+            super::impl_method_call_segments(&llbc, 0, 0).expect("unspecialized clone impl");
+        let paths = call_paths(&ops);
+        let residual = vec!["Clone".to_string(), "clone".to_string()];
+        assert!(
+            paths.iter().any(|path| path == &residual),
+            "unresolved T: Clone declines to the trait path; paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == &template),
+            "unresolved T: Clone must not call the template {template:?}; paths={paths:?}"
+        );
+        assert!(
+            specs.is_empty(),
+            "unresolved T: Clone must not enqueue a spec; specs={specs:?}"
+        );
     });
 }
 

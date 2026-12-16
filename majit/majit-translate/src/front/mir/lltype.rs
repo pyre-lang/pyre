@@ -741,7 +741,25 @@ pub(in crate::front::mir) fn reconstructed_impl_generics(
     subst: &[Option<serde_json::Value>],
     const_subst: &[Option<serde_json::Value>],
     lens: Option<&majit_charon_reader::ImplGenericsLens>,
+    llbc: &Llbc,
 ) -> Option<serde_json::Value> {
+    reconstructed_impl_generics_at(subst, const_subst, lens, llbc, 0)
+}
+
+/// `FunctionDesc.specialize` / `cachedgraph`: the copied graph is for
+/// these argument types, so each impl `trait_clauses` entry is a concrete
+/// trait ref in clause order. A missing clause key keeps `trait_refs`.
+/// An unresolved clause is `None` — a `Clause` ref would stay in the copy.
+fn reconstructed_impl_generics_at(
+    subst: &[Option<serde_json::Value>],
+    const_subst: &[Option<serde_json::Value>],
+    lens: Option<&majit_charon_reader::ImplGenericsLens>,
+    llbc: &Llbc,
+    depth: usize,
+) -> Option<serde_json::Value> {
+    if depth > 8 {
+        return None;
+    }
     let type_n = lens
         .and_then(|lens| lens.types_len)
         .map(|n| n as usize)
@@ -752,14 +770,224 @@ pub(in crate::front::mir) fn reconstructed_impl_generics(
         .unwrap_or(const_subst.len());
     let types = filled_subst(subst, type_n)?;
     let const_generics = filled_subst(const_subst, const_n)?;
-    let trait_refs = lens
-        .and_then(|lens| lens.trait_refs.clone())
-        .unwrap_or_else(|| serde_json::json!([]));
+    let trait_refs = if let Some(clauses) = lens.and_then(|lens| lens.trait_clauses.as_ref()) {
+        let refs = concrete_clause_refs(clauses, &types, &const_generics, llbc, depth)?;
+        if refs.len() != clauses.len() {
+            return None;
+        }
+        serde_json::Value::Array(refs)
+    } else {
+        lens.and_then(|lens| lens.trait_refs.clone())
+            .unwrap_or_else(|| serde_json::json!([]))
+    };
     Some(serde_json::json!({
         "types": types,
         "const_generics": const_generics,
         "trait_refs": trait_refs,
     }))
+}
+
+/// One concrete ref per clause, same order as `trait_clauses`.
+/// `ClassDesc.lookup`: `Ty: Trait` is the impl whose predicate unifies
+/// with the substituted arguments. Several matches stay unresolved.
+/// Zero matches of a decl with no items is `BuiltinImplData`
+/// (`TraitRefKind::BuiltinOrAuto`). Zero matches of a decl with items
+/// stays unresolved (`FunctionDesc.cachedgraph`).
+fn concrete_clause_refs(
+    clauses: &[majit_charon_reader::schema::ImplTraitClause],
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+    llbc: &Llbc,
+    depth: usize,
+) -> Option<Vec<serde_json::Value>> {
+    let mut refs = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        refs.push(concrete_clause_ref(
+            clause,
+            types,
+            const_generics,
+            llbc,
+            depth,
+        )?);
+    }
+    Some(refs)
+}
+
+fn concrete_clause_ref(
+    clause: &majit_charon_reader::schema::ImplTraitClause,
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+    llbc: &Llbc,
+    depth: usize,
+) -> Option<serde_json::Value> {
+    if clause.has_trait_refs {
+        return None;
+    }
+    let trait_id = clause.trait_id?;
+    let (arg_types, arg_consts) = substituted_clause_args(clause, types, const_generics, llbc)?;
+    match unique_impl_for_predicate(trait_id, &arg_types, &arg_consts, llbc) {
+        ClausePredicateImpls::Several => None,
+        ClausePredicateImpls::One {
+            row_index,
+            subst,
+            const_subst,
+        } => {
+            let impl_generics = reconstructed_impl_generics_at(
+                &subst,
+                &const_subst,
+                llbc.trait_impl_generics(row_index),
+                llbc,
+                depth + 1,
+            )?;
+            Some(serde_json::json!({
+                "kind": {
+                    "TraitImpl": {
+                        "id": row_index as u64,
+                        "generics": impl_generics,
+                    }
+                },
+                "trait_decl_ref": clause_trait_decl_ref(trait_id, &arg_types, &arg_consts),
+            }))
+        }
+        ClausePredicateImpls::Zero => {
+            builtin_or_auto_clause_ref(trait_id, &arg_types, &arg_consts, llbc)
+        }
+    }
+}
+
+fn clause_trait_decl_ref(
+    trait_id: u64,
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+) -> serde_json::Value {
+    serde_json::json!({
+        "skip_binder": {
+            "id": trait_id,
+            "generics": {
+                "regions": [],
+                "types": types,
+                "const_generics": const_generics,
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+/// Zero impl rows and a decl with no methods, consts, or types.
+/// `TraitRefKind::BuiltinOrAuto` / `BuiltinImplData`: `lang_item` is the
+/// label (`BuiltinImplData::Sized`), and a decl without one is
+/// `BuiltinImplData::Auto`. A decl with items stays unresolved.
+/// `FunctionDesc.specialize` keys the copy on what the body calls, and an
+/// item-less decl has nothing to dispatch.
+fn builtin_or_auto_clause_ref(
+    trait_id: u64,
+    arg_types: &[serde_json::Value],
+    arg_consts: &[serde_json::Value],
+    llbc: &Llbc,
+) -> Option<serde_json::Value> {
+    let decl = llbc.trait_by_id(trait_id)?;
+    if !decl.methods.is_empty() || decl.has_consts || decl.has_types {
+        return None;
+    }
+    let builtin_data = decl.item_meta.lang_item.as_deref().unwrap_or("Auto");
+    Some(serde_json::json!({
+        "kind": {
+            "BuiltinOrAuto": {
+                "builtin_data": builtin_data,
+                "parent_trait_refs": [],
+                "types": []
+            }
+        },
+        "trait_decl_ref": clause_trait_decl_ref(trait_id, arg_types, arg_consts),
+    }))
+}
+
+/// Clause arguments with the impl's type and const parameters replaced.
+/// A clause is a `PolyTraitRef`: its variables are `Bound(1, i)` under
+/// `skip_binder` (`move_under_binder`). `substitute_type_vars` enters
+/// that binder. `None` when a variable is still open
+/// (`FunctionDesc.cachedgraph`).
+fn substituted_clause_args(
+    clause: &majit_charon_reader::schema::ImplTraitClause,
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+    llbc: &Llbc,
+) -> Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
+    let mut pred = serde_json::json!({
+        "regions": [],
+        "skip_binder": {
+            "generics": {
+                "types": clause.types,
+                "const_generics": clause.const_generics,
+            }
+        }
+    });
+    crate::front::clause_spec::substitute_type_vars(&mut pred, llbc, types, const_generics);
+    let generics = pred.pointer("/skip_binder/generics")?;
+    crate::front::clause_spec::concrete_type_args(generics, llbc)
+}
+
+/// How many `trait_impls` rows prove one clause predicate.
+/// `ClassDesc.lookup`: several rows are ambiguous.
+enum ClausePredicateImpls {
+    Zero,
+    One {
+        row_index: usize,
+        subst: Vec<Option<serde_json::Value>>,
+        const_subst: Vec<Option<serde_json::Value>>,
+    },
+    Several,
+}
+
+fn unique_impl_for_predicate(
+    trait_id: u64,
+    types: &Vec<serde_json::Value>,
+    const_generics: &Vec<serde_json::Value>,
+    llbc: &Llbc,
+) -> ClausePredicateImpls {
+    let mut found = None;
+    for (row_index, row) in llbc.trait_impl_rows_of(trait_id) {
+        let mut subst = Vec::new();
+        let mut const_subst = Vec::new();
+        if !impl_predicate_unifies(
+            row,
+            types,
+            const_generics,
+            &mut subst,
+            &mut const_subst,
+            llbc,
+        ) {
+            continue;
+        }
+        if found.is_some() {
+            return ClausePredicateImpls::Several;
+        }
+        found = Some(ClausePredicateImpls::One {
+            row_index,
+            subst,
+            const_subst,
+        });
+    }
+    found.unwrap_or(ClausePredicateImpls::Zero)
+}
+
+fn impl_predicate_unifies(
+    row: &serde_json::Value,
+    types: &Vec<serde_json::Value>,
+    const_generics: &Vec<serde_json::Value>,
+    subst: &mut Vec<Option<serde_json::Value>>,
+    const_subst: &mut Vec<Option<serde_json::Value>>,
+    llbc: &Llbc,
+) -> bool {
+    let generics = row.pointer("/impl_trait/generics");
+    let pattern_types = generics
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array);
+    let pattern_consts = generics
+        .and_then(|generics| generics.get("const_generics"))
+        .and_then(serde_json::Value::as_array);
+    unify_generic_type_lists(pattern_types, Some(types), subst, const_subst, llbc)
+        && unify_const_generic_lists(pattern_consts, Some(const_generics), const_subst)
 }
 
 pub(in crate::front::mir) fn filled_subst(
@@ -843,7 +1071,7 @@ pub(in crate::front::mir) fn trait_impl_match_for_receiver(
             return None;
         }
         let impl_generics =
-            reconstructed_impl_generics(&subst, &const_subst, llbc.trait_impl_generics(i))?;
+            reconstructed_impl_generics(&subst, &const_subst, llbc.trait_impl_generics(i), llbc)?;
         found = Some((impl_id, fn_id, impl_generics));
     }
     found
@@ -15617,8 +15845,9 @@ fn clone_trait_method_index(llbc: &Llbc, trait_id: u64) -> Option<u64> {
 
 /// `&T` for a field of type `T`. `Clone::clone` takes `&self`
 /// (`ClassDesc.lookup`); the field value itself is owned.
+/// `type Alias = Named` is `Named`: lookup is the class, not the spelling.
 fn shared_borrow_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
-    let inner = tyref_node(ty, llbc)?.clone();
+    let inner = json_ty_peeled(tyref_node(ty, llbc)?, llbc)?.clone();
     Some(TyRef::Other(
         serde_json::json!({"Ref": ["_", inner, "Shared"]}).into(),
     ))

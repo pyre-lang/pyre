@@ -52,11 +52,11 @@ pub struct Translated {
     /// trait-associated-type resolution. Each row keeps only the paths
     /// the translator reads: `def_id`; `impl_trait.id`,
     /// `impl_trait.generics.types`, `impl_trait.generics.const_generics`;
-    /// `implied_trait_refs`; `consts`. Method ids live on
-    /// [`Translated::trait_impl_methods`]; row-generic lengths on
-    /// [`Translated::trait_impl_generics`]; associated types on
-    /// [`Translated::trait_impl_types`]. A new reader of another path
-    /// must add it to `TraitImplRow`.
+    /// `generics.trait_clauses`; `implied_trait_refs`; `consts`. Method
+    /// ids live on [`Translated::trait_impl_methods`]; row-generic
+    /// lengths and `trait_clauses` on [`Translated::trait_impl_generics`];
+    /// associated types on [`Translated::trait_impl_types`]. A new reader
+    /// of another path must add it to `TraitImplRow`.
     ///
     /// Every other top-level surface Charon emits (`ordered_decls`,
     /// `options`, `item_names`, `short_names`, …) is intentionally not
@@ -70,8 +70,8 @@ pub struct Translated {
     /// `None`. A missing `methods` key is `None`; JSON `null` slots stay
     /// `None` inside the inner vec.
     pub(crate) trait_impl_methods: Vec<Option<Vec<Option<ImplMethod>>>>,
-    /// Per-row `generics.types` / `const_generics` lengths and
-    /// `trait_refs` of [`Self::trait_impls`], same indices.
+    /// Per-row `generics.types` / `const_generics` lengths, `trait_refs`,
+    /// and `trait_clauses` of [`Self::trait_impls`], same indices.
     pub(crate) trait_impl_generics: Vec<Option<ImplGenericsLens>>,
     /// Per-row associated types of [`Self::trait_impls`], same indices.
     /// Holes stay `None`. A missing `types` key is `None`.
@@ -328,12 +328,30 @@ impl TraitRefGenerics {
 }
 
 /// Lengths of a `trait_impls` row's `generics.types` /
-/// `generics.const_generics`, and the `trait_refs` array when present.
+/// `generics.const_generics`, the `trait_refs` array when present, and
+/// `generics.trait_clauses` when that key is present.
+///
+/// Extracted impls store parameter bounds as `trait_clauses`, not as a
+/// resolved `trait_refs` array (`FunctionDesc.cachedgraph`). `None` for
+/// `trait_clauses` means the key was absent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImplGenericsLens {
     pub types_len: Option<u32>,
     pub const_generics_len: Option<u32>,
     pub trait_refs: Option<Value>,
+    pub trait_clauses: Option<Vec<ImplTraitClause>>,
+}
+
+/// One `generics.trait_clauses[]` bound: the trait id and its type and
+/// const arguments. Nested predicate `trait_refs` are not kept; a
+/// nonempty list sets [`Self::has_trait_refs`] so the bound stays
+/// unresolved (`FunctionDesc.cachedgraph`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImplTraitClause {
+    pub trait_id: Option<u64>,
+    pub types: Vec<Value>,
+    pub const_generics: Vec<Value>,
+    pub has_trait_refs: bool,
 }
 
 #[derive(Deserialize)]
@@ -344,16 +362,102 @@ struct RowGenerics {
     const_generics: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     trait_refs: Option<Value>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    trait_clauses: Option<Nullable<Vec<Option<ImplClauseRow>>>>,
 }
 
 impl RowGenerics {
     fn into_lens(self) -> ImplGenericsLens {
+        let trait_clauses = self.trait_clauses.map(|clauses| match clauses {
+            Nullable::Null => Vec::new(),
+            Nullable::Some(entries) => entries
+                .into_iter()
+                .map(|entry| entry.map(ImplClauseRow::into_clause).unwrap_or_default())
+                .collect(),
+        });
         ImplGenericsLens {
             types_len: self.types,
             const_generics_len: self.const_generics,
             trait_refs: self.trait_refs,
+            trait_clauses,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ImplClauseRow {
+    #[serde(default, deserialize_with = "present_nullable")]
+    trait_: Option<Nullable<ImplClausePred>>,
+}
+
+impl ImplClauseRow {
+    fn into_clause(self) -> ImplTraitClause {
+        let Some(Nullable::Some(pred)) = self.trait_ else {
+            return ImplTraitClause::default();
+        };
+        let Some(Nullable::Some(binder)) = pred.skip_binder else {
+            return ImplTraitClause::default();
+        };
+        let trait_id = binder.id.and_then(|id| id.as_u64());
+        let Some(Nullable::Some(generics)) = binder.generics else {
+            return ImplTraitClause {
+                trait_id,
+                ..ImplTraitClause::default()
+            };
+        };
+        let Some(types) = optional_json_array(generics.types) else {
+            return ImplTraitClause::default();
+        };
+        let Some(const_generics) = optional_json_array(generics.const_generics) else {
+            return ImplTraitClause::default();
+        };
+        ImplTraitClause {
+            trait_id,
+            types,
+            const_generics,
+            has_trait_refs: json_array_nonempty(generics.trait_refs.as_ref()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ImplClausePred {
+    #[serde(default, deserialize_with = "present_nullable")]
+    skip_binder: Option<Nullable<ImplClauseBinder>>,
+}
+
+#[derive(Deserialize)]
+struct ImplClauseBinder {
+    #[serde(default, deserialize_with = "present")]
+    id: Option<Value>,
+    #[serde(default, deserialize_with = "present_nullable")]
+    generics: Option<Nullable<ImplClauseGenerics>>,
+}
+
+#[derive(Deserialize)]
+struct ImplClauseGenerics {
+    #[serde(default, deserialize_with = "present")]
+    types: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    const_generics: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    trait_refs: Option<Value>,
+}
+
+/// `None` when `value` is present and not an array. Missing and JSON
+/// `null` are an empty list.
+fn optional_json_array(value: Option<Value>) -> Option<Vec<Value>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => None,
+    }
+}
+
+fn json_array_nonempty(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
 }
 
 fn json_array_len<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {

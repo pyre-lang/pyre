@@ -8849,8 +8849,9 @@ fn unify_receiver_ty_distinguishes_adt_const_generics() {
         types_len: None,
         const_generics_len: Some(1),
         trait_refs: Some(serde_json::json!([])),
+        trait_clauses: None,
     };
-    let got = super::reconstructed_impl_generics(&subst, &const_subst, Some(&lens))
+    let got = super::reconstructed_impl_generics(&subst, &const_subst, Some(&lens), &llbc)
         .expect("const N bound from Buffer<4>");
     assert_eq!(got["const_generics"], serde_json::json!([cg("4")]));
 }
@@ -8897,8 +8898,9 @@ fn reconstructed_impl_generics_binds_swapped_const_params() {
         types_len: None,
         const_generics_len: Some(2),
         trait_refs: Some(serde_json::json!([])),
+        trait_clauses: None,
     };
-    let got = super::reconstructed_impl_generics(&subst, &const_subst, Some(&lens))
+    let got = super::reconstructed_impl_generics(&subst, &const_subst, Some(&lens), &llbc)
         .expect("N and M bound");
     assert_eq!(got["const_generics"], serde_json::json!([cg("3"), cg("2")]));
     let mut subst = Vec::new();

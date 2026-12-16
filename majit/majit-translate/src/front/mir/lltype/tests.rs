@@ -14477,6 +14477,156 @@ fn trait_method_on_known_receiver_names_the_impl_graph() {
 }
 
 #[test]
+fn trait_method_on_known_receiver_keeps_sized_marker_clause() {
+    // `impl<T: Sized> Trait for Holder<T>`: `Sized` has no items and no
+    // impl row, so the match still names the impl graph and `trait_refs`
+    // is that one `BuiltinImplData::Sized` ref (`FunctionDesc.specialize`).
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }});
+    let meta = |path: &[&str], lang: Option<&str>| {
+        let mut item = serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        });
+        if let Some(lang) = lang {
+            item["lang_item"] = serde_json::Value::String(lang.to_string());
+        }
+        item
+    };
+    let holder_var = named_adt(0, vec![serde_json::json!({"TypeVar": {"Bound": [0, 0]}})]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64.clone(), "Shared"]});
+    let method = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["fixture", 0]},
+                {"Ident": ["Holder", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["method", 0]}
+            ],
+            "span": span.clone(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [recv_pat],
+            "output": {"Tuple": []}
+        },
+        "body": {"Unstructured": {
+            "span": span.clone(),
+            "locals": {"arg_count": 1, "locals": []},
+            "body": []
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [{
+                "def_id": 0,
+                "item_meta": meta(&["fixture", "Holder"], None),
+                "kind": {"Struct": []}
+            }],
+            "fun_decls": [null, method],
+            "global_decls": [],
+            "trait_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(&["fixture", "Trait"], None),
+                    "methods": [{"skip_binder": {"name": "method"}}],
+                    "consts": [],
+                    "types": []
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(&["core", "marker", "Sized"], Some("Sized")),
+                    "methods": [],
+                    "consts": [],
+                    "types": []
+                }
+            ],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [named_adt(0, vec![serde_json::json!({"TypeVar": {"Bound": [0, 0]}})])]}
+                },
+                "generics": {
+                    "regions": [],
+                    "types": [{"index": 0, "name": "T"}],
+                    "const_generics": [],
+                    "trait_clauses": [{
+                        "clause_id": 0,
+                        "origin": "WhereClauseOnImpl",
+                        "trait_": {
+                            "regions": [],
+                            "outlives": [],
+                            "skip_binder": {
+                                "id": 1,
+                                "generics": {
+                                    "regions": [],
+                                    "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                                    "const_generics": [],
+                                    "trait_refs": []
+                                }
+                            }
+                        }
+                    }]
+                },
+                "methods": [{
+                    "kind": {"TraitMethod": [0, 0]},
+                    "skip_binder": {"id": 1}
+                }]
+            }]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let recv = TyRef::Other(recv_act.into());
+    let payload = serde_json::json!([
+        {
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"skip_binder": {"id": 0}}
+        },
+        0
+    ]);
+    let (fn_id, _, generics) = super::trait_method_on_known_receiver(Some(&recv), &payload, &llbc)
+        .expect("T: Sized still matches");
+    assert_eq!(fn_id, 1);
+    assert_eq!(
+        generics.get("trait_refs").cloned(),
+        Some(serde_json::json!([{
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {
+                "skip_binder": {
+                    "id": 1,
+                    "generics": {
+                        "regions": [],
+                        "types": [i64_ty()],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        }])),
+        "trait_refs={generics}"
+    );
+}
+
+#[test]
 fn trait_box_slice_deref_is_container_identity() {
     // `description.py` `ClassDesc.lookup`: `<Box<[T]> as Deref>::deref`
     // is that impl's FunDecl. The impl is bodyless (`Box::deref`); the
