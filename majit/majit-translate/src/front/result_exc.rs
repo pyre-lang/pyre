@@ -9262,13 +9262,8 @@ fn defined_in(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
             .any(|op| op.result.as_ref() == Some(var))
 }
 
-/// Walk from `block` towards `target`, keeping constants as constants
-/// (`unsimplify.py` `split_block.get_new_name`). Several predecessors
-/// merge like `FrameState.union` / `union`: the value every incoming
-/// path agrees on is kept; a real phi is rejected. A back edge onto
-/// the current path is loop-invariant only when it passes the tracked
-/// Variable of that path frame (`union` keeps `w1 == w2`); any other
-/// back edge is a phi.
+/// [`back_sub_arg_to_from`] using every stored predecessor
+/// (`predecessor_exits`).
 fn back_sub_arg_to(
     graph: &FunctionGraph,
     block: usize,
@@ -9288,6 +9283,15 @@ fn back_sub_arg_to_reachable(
     back_sub_arg_to_from(graph, block, arg, target, reachable_predecessor_exits)
 }
 
+/// Iterative worklist from `block` towards `target`, keeping constants
+/// as constants (`unsimplify.py` `split_block.get_new_name`). Several
+/// predecessors merge like `FrameState.union` / `union`: the value
+/// every incoming path agrees on is kept; a real phi is rejected.
+/// Pending `(block, Variable)` nodes are a worklist like
+/// `FlowContext.build_flow`; a node already seen is skipped the way
+/// `mergeblock` reuses a matching state. Every non-leaf is an inputarg
+/// rename, so the start value is the union of the leaves; a cycle of
+/// renames adds none, and an op result fails the inputarg check.
 fn back_sub_arg_to_from(
     graph: &FunctionGraph,
     block: usize,
@@ -9295,69 +9299,56 @@ fn back_sub_arg_to_from(
     target: usize,
     preds_of: fn(&FunctionGraph, usize) -> Vec<(usize, usize)>,
 ) -> Option<LinkArg> {
-    fn walk(
-        graph: &FunctionGraph,
-        block: usize,
-        arg: LinkArg,
-        target: usize,
-        preds_of: fn(&FunctionGraph, usize) -> Vec<(usize, usize)>,
-        path: &mut Vec<(usize, Variable)>,
-    ) -> Option<LinkArg> {
-        match arg {
-            c @ LinkArg::Const(_) => Some(c),
-            LinkArg::Value(var) => {
-                if block == target {
-                    return defined_in(graph, block, &var).then_some(LinkArg::Value(var));
-                }
-                let pos = graph.blocks[block]
-                    .inputargs
-                    .iter()
-                    .position(|v| v == &var)?;
-                let preds = preds_of(graph, block);
-                if preds.is_empty() {
-                    return None;
-                }
-                path.push((block, var.clone()));
-                let mut agreed: Option<LinkArg> = None;
-                for (pred, ei) in preds {
-                    let pred_arg = match graph.blocks[pred].exits[ei].args.get(pos).cloned() {
-                        Some(arg) => arg,
-                        None => {
-                            path.pop();
-                            return None;
-                        }
-                    };
-                    // Back edge onto a path frame for `pred`: `union`
-                    // keeps `w1 == w2`; a different Variable is a phi
-                    // (`FrameState.union`).
-                    if let Some((_, v_p)) = path.iter().rev().find(|(b, _)| *b == pred) {
-                        match &pred_arg {
-                            LinkArg::Value(a) if a == v_p => continue,
-                            _ => {
-                                path.pop();
-                                return None;
-                            }
-                        }
-                    }
-                    let Some(got) = walk(graph, pred, pred_arg, target, preds_of, path) else {
-                        path.pop();
+    let LinkArg::Value(start) = arg else {
+        return Some(arg);
+    };
+    let mut visited: Vec<Vec<Variable>> = vec![Vec::new(); graph.blocks.len()];
+    visited[block].push(start.clone());
+    let mut work = vec![(block, start)];
+    let mut agreed: Option<LinkArg> = None;
+    fn keep_leaf(agreed: &mut Option<LinkArg>, leaf: LinkArg) -> bool {
+        match agreed {
+            None => {
+                *agreed = Some(leaf);
+                true
+            }
+            Some(prev) if prev == &leaf => true,
+            Some(_) => false,
+        }
+    }
+    while let Some((b, v)) = work.pop() {
+        if b == target {
+            if !defined_in(graph, b, &v) {
+                return None;
+            }
+            if !keep_leaf(&mut agreed, LinkArg::Value(v)) {
+                return None;
+            }
+            continue;
+        }
+        let pos = graph.blocks[b].inputargs.iter().position(|a| a == &v)?;
+        let preds = preds_of(graph, b);
+        if preds.is_empty() {
+            return None;
+        }
+        for (pred, ei) in preds {
+            match graph.blocks[pred].exits[ei].args.get(pos).cloned()? {
+                c @ LinkArg::Const(_) => {
+                    if !keep_leaf(&mut agreed, c) {
                         return None;
-                    };
-                    match &agreed {
-                        None => agreed = Some(got),
-                        Some(prev) if prev == &got => {}
-                        Some(_) => {
-                            path.pop();
-                            return None;
-                        }
                     }
                 }
-                path.pop();
-                agreed
+                LinkArg::Value(w) => {
+                    if visited[pred].iter().any(|have| have == &w) {
+                        continue;
+                    }
+                    visited[pred].push(w.clone());
+                    work.push((pred, w));
+                }
             }
         }
     }
-    walk(graph, block, arg, target, preds_of, &mut Vec::new())
+    agreed
 }
 
 /// Continuation inputarg position → source at `at_block`.  Built once
@@ -34492,5 +34483,75 @@ mod exception_sum_match_installer_tests {
             None,
         );
         assert_refused(&mut open, &sum, "not the caught exception");
+    }
+
+    /// A chain of agreeing diamonds is one `(block, Variable)` per
+    /// node (`FlowContext.build_flow` / `mergeblock`); 24 diamonds is
+    /// 2^24 paths for a recursive walk without a visited set.
+    #[test]
+    fn handler_extra_agreeing_diamond_chain_back_subs() {
+        const DIAMONDS: usize = 24;
+        let mut open = open_match("handler_extra_agreeing_diamond_chain");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let mut cur = open.err;
+        let mut cur_var = at_err[0].clone();
+        for i in 0..DIAMONDS {
+            let (left, left_in) = open.graph.create_block_with_arg_vars(1);
+            let (right, right_in) = open.graph.create_block_with_arg_vars(1);
+            let (join, join_in) = open.graph.create_block_with_arg_vars(1);
+            open.graph.set_goto(left, join, vec![left_in[0].clone()]);
+            open.graph.set_goto(right, join, vec![right_in[0].clone()]);
+            let disc = open
+                .graph
+                .push_op_var(cur, OpKind::ConstInt(i as i64), true)
+                .expect("disc");
+            let next = join_in[0].clone();
+            open.graph.set_control_flow_metadata(
+                cur,
+                Some(ExitSwitch::Value(disc)),
+                vec![
+                    int_link(&open.graph, vec![cur_var.clone()], left, 0),
+                    int_link(&open.graph, vec![cur_var], right, 1),
+                ],
+            );
+            cur = join;
+            cur_var = next;
+        }
+        assert_eq!(
+            super::back_sub_arg_to_from(
+                &open.graph,
+                cur.0,
+                LinkArg::Value(cur_var),
+                open.graph.startblock.0,
+                super::reachable_predecessor_exits,
+            ),
+            Some(LinkArg::Value(extra)),
+        );
+    }
+
+    /// `H -> T -> H` is a cycle of inputarg renames: `T` forwards `H`'s
+    /// extra unchanged (`FrameState.union` / `union` keep `w1 == w2`).
+    #[test]
+    fn handler_extra_two_block_rename_cycle_keeps_entry() {
+        let mut open = open_match("handler_extra_two_block_rename_cycle");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let (handler, h_in) = open.graph.create_block_with_arg_vars(1);
+        let (tail, t_in) = open.graph.create_block_with_arg_vars(1);
+        open.graph
+            .set_goto(open.err, handler, vec![at_err[0].clone()]);
+        open.graph.set_goto(handler, tail, vec![h_in[0].clone()]);
+        open.graph.set_goto(tail, handler, vec![t_in[0].clone()]);
+        assert_eq!(
+            super::back_sub_arg_to_from(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(h_in[0].clone()),
+                open.graph.startblock.0,
+                super::reachable_predecessor_exits,
+            ),
+            Some(LinkArg::Value(extra)),
+        );
     }
 }
