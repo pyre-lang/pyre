@@ -3449,15 +3449,16 @@ pub fn union(s1: &SomeValue, s2: &SomeValue) -> Result<SomeValue, UnionError> {
             Ok(SomeValue::Bool(s))
         }
 
-        // SomeBool ↔ SomeInteger: bool is a subtype of int, so the
-        // union widens to SomeInteger. Upstream:
-        // `__union__(SomeBool, SomeInteger)` / reverse — both return
-        // SomeInteger with nonneg=True (because bool is always ≥ 0).
-        (SomeValue::Bool(_), SomeValue::Integer(b)) => {
-            Ok(SomeValue::Integer(SomeInteger::new(b.nonneg, b.unsigned)))
+        // `SomeBool` is a `SomeInteger` subclass (`model.py`). There is
+        // no `pairtype(SomeBool, SomeInteger).union`; MRO lands on
+        // `pairtype(SomeInteger, SomeInteger).union` (`binaryop.py`)
+        // with the bool side as `SomeInteger(nonneg=True)` (knowntype
+        // `int`). `SomeInteger::new` would drop `r_longlonglong`.
+        (SomeValue::Bool(_), SomeValue::Integer(_)) => {
+            union(&SomeValue::Integer(SomeInteger::new(true, false)), s2)
         }
-        (SomeValue::Integer(a), SomeValue::Bool(_)) => {
-            Ok(SomeValue::Integer(SomeInteger::new(a.nonneg, a.unsigned)))
+        (SomeValue::Integer(_), SomeValue::Bool(_)) => {
+            union(s1, &SomeValue::Integer(SomeInteger::new(true, false)))
         }
 
         // SomeFloat ↔ SomeFloat (different constants / NaN) → generic
@@ -5960,10 +5961,20 @@ mod tests {
             std::collections::BTreeMap::new(),
         ));
         let u = union(&a, &b).unwrap();
-        let SomeValue::Instance(inst) = u else {
+        let SomeValue::Instance(ref inst) = u else {
             panic!("expected SomeInstance");
         };
         assert!(classdef_opt_eq(&inst.classdef, &Some(base)));
+        assert!(u.contains(&a), "base instance must contain subclass");
+        assert!(u.contains(&b), "base instance must contain itself");
+        assert!(
+            b.contains(&a),
+            "SomeInstance(base).contains(subclass) via commonbase"
+        );
+        assert!(
+            !a.contains(&b),
+            "subclass does not contain the base instance"
+        );
     }
 
     /// `SomeInstance.noneify` / `nonnoneify` reconstruct with the
@@ -6336,6 +6347,80 @@ mod tests {
             assert!(!merged.unsigned);
             assert!(!merged.nonneg);
         }
+    }
+
+    #[test]
+    fn union_int_and_longlonglong_contains_both() {
+        // `pairtype(SomeInteger, SomeInteger).union` (`binaryop.py`) plus
+        // `rarithmetic.compute_restype`: `int` is in `(bool, int, long)`,
+        // so the join with `r_longlonglong` is `r_longlonglong`.
+        // `SomeObject.contains` is `union(self, other) == self`.
+        let int = SomeValue::Integer(SomeInteger::new_with_knowntype(false, KnownType::Int));
+        let lll = SomeValue::Integer(SomeInteger::new_with_knowntype(
+            false,
+            KnownType::LongLongLong,
+        ));
+        let u = union(&int, &lll).expect("int ∪ r_longlonglong");
+        let SomeValue::Integer(merged) = &u else {
+            panic!("expected SomeInteger, got {u:?}");
+        };
+        assert_eq!(merged.base.knowntype, KnownType::LongLongLong);
+        assert!(u.contains(&int), "join must contain int");
+        assert!(u.contains(&lll), "join must contain r_longlonglong");
+        assert!(
+            lll.contains(&int),
+            "r_longlonglong.contains(int) via compute_restype"
+        );
+        assert!(!int.contains(&lll), "int does not contain r_longlonglong");
+    }
+
+    #[test]
+    fn union_bool_and_longlonglong_contains_both() {
+        // `SomeBool` ⊂ `SomeInteger`; `pairtype(SomeInteger, SomeInteger).union`
+        // (`binaryop.py`) plus `compute_restype(bool, r_longlonglong)` keeps
+        // `r_longlonglong`. `SomeInteger::new` would have dropped it to `int`.
+        let b = SomeValue::Bool(SomeBool::new());
+        let lll = SomeValue::Integer(SomeInteger::new_with_knowntype(
+            false,
+            KnownType::LongLongLong,
+        ));
+        for (lhs, rhs) in [(&b, &lll), (&lll, &b)] {
+            let u = union(lhs, rhs).expect("bool ∪ r_longlonglong");
+            let SomeValue::Integer(merged) = &u else {
+                panic!("expected SomeInteger, got {u:?}");
+            };
+            assert_eq!(merged.base.knowntype, KnownType::LongLongLong);
+            assert!(u.contains(&b), "join must contain bool");
+            assert!(u.contains(&lll), "join must contain r_longlonglong");
+        }
+        assert!(lll.contains(&b), "r_longlonglong.contains(bool)");
+        assert!(!b.contains(&lll), "bool does not contain r_longlonglong");
+    }
+
+    #[test]
+    fn union_someptr_constants_of_same_type_is_nonconst_and_contains_both() {
+        // `llannotation.py` `pairtype(SomePtr, SomePtr).union`:
+        // `return SomePtr(p1.ll_ptrtype)` — no const.
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FuncType, LowLevelType, Ptr, PtrTarget,
+        };
+        let ll_ptrtype = Ptr {
+            TO: PtrTarget::Func(FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Void,
+            }),
+        };
+        let mut p1 = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
+        let mut p2 = SomeValue::Ptr(SomePtr::new(ll_ptrtype));
+        p1.set_const_box(Constant::new(crate::flowspace::model::ConstValue::Int(1)));
+        p2.set_const_box(Constant::new(crate::flowspace::model::ConstValue::Int(2)));
+        let u = union(&p1, &p2).expect("SomePtr ∪ SomePtr same ll_ptrtype");
+        assert!(
+            !u.is_constant(),
+            "union of distinct constants drops const: {u:?}"
+        );
+        assert!(u.contains(&p1), "non-const SomePtr must contain const p1");
+        assert!(u.contains(&p2), "non-const SomePtr must contain const p2");
     }
 
     #[test]

@@ -4578,6 +4578,7 @@ fn bind_rust_vec_return_annotation(
     };
     if let Some(annotator) = bookkeeper.try_annotator() {
         annotator.setbinding(&mut ret, s_vec);
+        mark_returnblock_annotated(&annotator, graph);
     } else if ret.annotation.borrow().is_none() {
         *ret.annotation.borrow_mut() = Some(Rc::new(s_vec));
     }
@@ -4622,6 +4623,7 @@ fn bind_unit_return_annotation(
     };
     if let Some(annotator) = bookkeeper.try_annotator() {
         annotator.setbinding(&mut ret, s_none);
+        mark_returnblock_annotated(&annotator, graph);
     } else if ret.annotation.borrow().is_none() {
         *ret.annotation.borrow_mut() = Some(Rc::new(s_none));
     }
@@ -4690,24 +4692,53 @@ fn bind_classed_ref_return_annotation(
             legacy.return_can_be_none,
             std::collections::BTreeMap::new(),
         )),
+        bookkeeper.as_ref(),
     );
+}
+
+/// `MixLevelHelperAnnotator.finish_annotate`:
+/// `ann.annotated[graph.returnblock] = graph`. A bound return var
+/// belongs on a block in `annotated`, so later `addpendingblock` of
+/// that block is `mergeinputargs` (`annrpython.py` `addpendingblock`).
+fn mark_returnblock_annotated(
+    annotator: &crate::annotator::annrpython::RPythonAnnotator,
+    graph: &crate::flowspace::model::GraphRef,
+) {
+    let returnblock = graph.borrow().returnblock.clone();
+    let bkey = crate::flowspace::model::BlockKey::of(&returnblock);
+    annotator
+        .annotated
+        .borrow_mut()
+        .insert(bkey.clone(), Some(graph.clone()));
+    annotator.all_blocks.borrow_mut().insert(bkey, returnblock);
 }
 
 fn stamp_return_var_if_classdef_less(
     graph: &crate::flowspace::model::GraphRef,
     s_val: crate::annotator::model::SomeValue,
+    bookkeeper: &crate::annotator::bookkeeper::Bookkeeper,
 ) {
-    let Hlvalue::Variable(ret) = graph.borrow().getreturnvar() else {
+    let Hlvalue::Variable(mut ret) = graph.borrow().getreturnvar() else {
         return;
     };
-    let mut slot = ret.annotation.borrow_mut();
-    let stamp = match slot.as_deref() {
+    let stamp = match ret.annotation.borrow().as_deref() {
         None => true,
         Some(crate::annotator::model::SomeValue::Instance(inst)) if inst.classdef.is_none() => true,
         _ => false,
     };
-    if stamp {
-        *slot = Some(Rc::new(s_val));
+    if let Some(annotator) = bookkeeper.try_annotator() {
+        if stamp {
+            // A classdef-less Ref shell is not MixLevel `getgraph`'s
+            // declared `s_result`. Drop it so `setbinding` is the first
+            // bind, then `finish_annotate` marks `returnblock`.
+            if ret.annotation.borrow().is_some() {
+                *ret.annotation.borrow_mut() = None;
+            }
+            annotator.setbinding(&mut ret, s_val);
+        }
+        mark_returnblock_annotated(&annotator, graph);
+    } else if stamp {
+        *ret.annotation.borrow_mut() = Some(Rc::new(s_val));
     }
 }
 
@@ -7888,12 +7919,6 @@ fn drive_lifted_subject(
     // blocks into the shared annotator; subsequent
     // `specialize_more_blocks` rtype only the newly-added blocks.
     let (annotator, rtyper) = call_registry.ensure_session()?;
-    // Same `getreturnvar` binding as the lifted callee. The subject does
-    // not pass through `FunctionDesc.pycall`; `setconcretetype` still
-    // reads this variable.
-    bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
-    bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
-    bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
     // Dual-gate subject isolation: `enter_subject_scope` is the
     // one-helper `complete_helpers` (`annrpython.py`) batch plus
     // `MixLevelHelperAnnotator.finish_annotate` (`annlowlevel.py`)
@@ -7902,6 +7927,14 @@ fn drive_lifted_subject(
     // completes only its own pending frontier. Foreign work is not
     // drained under this subject's name and is not inherited on Skip.
     let _subject_block_scope = annotator.enter_subject_scope();
+    // Same `getreturnvar` binding as the lifted callee, inside the
+    // subject scope so uncommitted Drop clears it with the rest of
+    // this subject's `annotated` rows. `MixLevelHelperAnnotator.getgraph`
+    // `setbinding`s the return var; `finish_annotate` then puts
+    // `returnblock` in `annotated`.
+    bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
+    bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
+    bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
     // Queue `graph.startblock` onto the orthodox `addpendingblock`
     // queue, mirroring how callees enter through
     // `pycall -> recursivecall -> addpendingblock`
@@ -7940,19 +7973,13 @@ fn drive_lifted_subject(
     // without reading `Variable.annotation`, so the block needs no
     // `flowin`; it only needs to appear in `annotator.annotated`.
     //
-    // Additionally, seed each inputarg with a `setbinding`-level
-    // annotation (`Impossible` when none is already present) so that
+    // Additionally, seed each unbound inputarg with `Impossible` so
     // a raising subject's `follow_raise_link` — which reaches the
     // same exceptblock via `addpendingblock` with `seen_before=true`
     // and routes to `mergeinputargs` — does not panic on the unbound
-    // `seed_variable(legacy_v)` inputargs from
-    // `flowspace_adapter.rs:1839`.  `setbinding` widens via the
-    // lattice's `contains` check, so an `Integer`-already-annotated
-    // slot stays `Integer`; a `None`-annotated slot becomes
-    // `Impossible`, which any later `mergeinputargs` widens to the
-    // real cell.  The `annotated[block] = Some(graph)` bare insert
-    // (the next block) keeps the pre-fix `specialize_block` walk
-    // semantic intact — the block is treated as already annotated
+    // `seed_variable` inputargs. A later `mergeinputargs` unions the
+    // real cell. The `annotated[block] = Some(graph)` insert keeps
+    // the `specialize_block` walk: the block is already annotated
     // and never enters `complete_pending_blocks`.
     {
         let blk = exceptblock.borrow();
@@ -25780,6 +25807,11 @@ mod tests {
         let entry_key = FunctionPathKey::from_segments(["shared_int_value"]);
         registry.register_callee(entry_key.clone(), signature, lifted);
         let (annotator, _) = registry.ensure_session().expect("session must initialize");
+        let s_int = crate::annotator::model::SomeValue::Integer(
+            crate::annotator::model::SomeInteger::default(),
+        );
+        let start = stale.borrow().startblock.clone();
+        annotator.addpendingblock(&stale, &start, &[Some(s_int)]);
         let stale_blocks = stale.borrow().iterblocks();
         for block in &stale_blocks {
             let bkey = BlockKey::of(block);
@@ -26072,6 +26104,372 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_subject_unpoison_replaces_rtyped_callee_for_later_caller() {
+        // Codex PR #2861 §1: `drive_lifted_subject` returns (uncommitted
+        // `AddedBlocksGuard` Drop) before `dual_gate_check_with_registry`
+        // calls `unpoison_failed_subject_callees`. Upstream
+        // `addpendingblock` keeps `fixed_graphs` because those graphs
+        // already hold low-level operations. Drop must not unfix them;
+        // unpoison is the single unfix / cache-replace / already_seen
+        // clear.
+        let _lock = anchor_lock();
+        use crate::flowspace::model::GraphKey;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let mut callee = LegacyGraph::new("shared_callee");
+        let callee_vars = mint_vars(&mut callee, 2);
+        let callee_arg = callee_vars[1].clone();
+        callee.blocks = vec![
+            Block {
+                id: callee.startblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(callee_arg.clone())],
+                    callee.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            },
+            Block {
+                id: callee.returnblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            },
+        ];
+        setbinding(&callee_arg, ValueType::Int);
+
+        let bookkeeper = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let registry = CallRegistry::new(bookkeeper);
+        let signature =
+            crate::flowspace::argument::Signature::new(vec!["arg0".to_string()], None, None);
+        let lifted = lift_callee_to_pygraph(&callee, signature.clone(), &registry)
+            .expect("shared callee must lift");
+        let stale = lifted.graph.clone();
+        let stale_blocks: Vec<_> = {
+            let g = stale.borrow();
+            let mut blocks = g.iterblocks();
+            for extra in [g.returnblock.clone(), g.exceptblock.clone()] {
+                if !blocks.iter().any(|b| Rc::ptr_eq(b, &extra)) {
+                    blocks.push(extra);
+                }
+            }
+            blocks
+        };
+        registry.register_callee(
+            FunctionPathKey::from_segments(["shared_callee"]),
+            signature,
+            lifted,
+        );
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(
+            crate::parse::CallPath::from_segments(["shared_callee"]),
+            callee,
+        );
+
+        let mut poisoning = LegacyGraph::new("poisoning_caller");
+        let start = poisoning.startblock;
+        let x = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        poisoning.block_mut(start).inputargs.push(x.clone());
+        setbinding(&x, ValueType::Int);
+        let call_r = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["shared_callee"]),
+                    args: crate::model::call_args(vec![x.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let extra = poisoning.create_block();
+        poisoning.block_mut(extra).inputargs.push(call_r.clone());
+        poisoning.set_goto(start, extra, vec![call_r.clone()]);
+        let c128 = poisoning
+            .push_op_var(extra, crate::model::OpKind::ConstInt128(1), true)
+            .unwrap();
+        poisoning.set_return(extra, Some(c128));
+
+        let first = dual_gate_check_with_registry(&poisoning, &registry, &store);
+        match &first {
+            Ok(DualGateOutcome::Skip(_)) | Err(_) => {}
+            Ok(other) => {
+                panic!("poisoning caller must fail after rtyping the callee, got {other:?}")
+            }
+        }
+        assert!(
+            stale.borrow().getargs().iter().any(|value| match value {
+                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                _ => false,
+            }),
+            "callee must have been rtyped before the subject failed; first={first:?}"
+        );
+
+        let (annotator, rtyper) = registry
+            .session_if_started()
+            .expect("failed subject started the session");
+        assert!(
+            !annotator
+                .fixed_graphs
+                .borrow()
+                .contains_key(&GraphKey::of(&stale)),
+            "unpoison must unfix the rtyped callee"
+        );
+        assert!(
+            registry.find_entry_with_cached_graph(&stale).is_none(),
+            "unpoison must replace FunctionDesc.cache so the lowered graph is gone"
+        );
+        for block in &stale_blocks {
+            assert!(
+                !rtyper
+                    .already_seen
+                    .borrow()
+                    .contains_key(&crate::flowspace::model::BlockKey::of(block)),
+                "unpoison must clear already_seen of the lowered callee"
+            );
+        }
+
+        let mut later = LegacyGraph::new("later_caller");
+        let later_start = later.startblock;
+        let y = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Input {
+                    name: "y".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        later.block_mut(later_start).inputargs.push(y.clone());
+        setbinding(&y, ValueType::Int);
+        let later_r = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["shared_callee"]),
+                    args: crate::model::call_args(vec![y.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        later.set_return(later_start, Some(later_r));
+
+        let second = dual_gate_check_with_registry(&later, &registry, &store)
+            .unwrap_or_else(|e| panic!("later caller must not Err, got {e}"));
+        let DualGateOutcome::Match { .. } = second else {
+            panic!("later caller must Match a fresh annotated graph, got {second:?}");
+        };
+        let entry = registry
+            .lookup(&FunctionPathKey::from_segments(["shared_callee"]))
+            .expect("callee stays registered");
+        let fd = entry.function_desc.borrow();
+        let cache = fd.cache.borrow();
+        let fresh = cache
+            .values()
+            .find(|pg| !Rc::ptr_eq(&pg.graph, &stale))
+            .expect("cache must hold a replacement graph");
+        assert!(
+            fresh
+                .graph
+                .borrow()
+                .getargs()
+                .iter()
+                .all(|value| match value {
+                    Hlvalue::Variable(var) => var.annotation.borrow().is_some(),
+                    _ => true,
+                }),
+            "the replacement graph must be annotated for the later caller"
+        );
+    }
+
+    #[test]
+    fn failed_subject_on_returning_value_to_var_keeps_rtyped_callee() {
+        // Codex PR #2861 §1: this entry point must not unpoison with an
+        // empty GraphStore. A graph rtyped inside a failed subject stays
+        // in `fixed_graphs` (`AddedBlocksGuard` Drop) with its bindings
+        // and low-level ops. Upstream `addpendingblock`
+        // (`annrpython.py` `RPythonAnnotator.addpendingblock`) keeps
+        // already-rtyped graphs and validates later arguments against
+        // their existing annotations. Empty-store unpoison deleted
+        // `FunctionDesc.cache` and recorded "callee graph poisoned …
+        // no re-lift source", so a later subject sharing the registry
+        // lost a valid callee.
+        let _lock = anchor_lock();
+        use crate::flowspace::model::GraphKey;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let mut callee = LegacyGraph::new("kept_callee");
+        let callee_vars = mint_vars(&mut callee, 2);
+        let callee_arg = callee_vars[1].clone();
+        callee.blocks = vec![
+            Block {
+                id: callee.startblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(callee_arg.clone())],
+                    callee.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            },
+            Block {
+                id: callee.returnblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            },
+        ];
+        setbinding(&callee_arg, ValueType::Int);
+
+        let bookkeeper = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let registry = CallRegistry::new(bookkeeper);
+        let signature =
+            crate::flowspace::argument::Signature::new(vec!["arg0".to_string()], None, None);
+        let lifted = lift_callee_to_pygraph(&callee, signature.clone(), &registry)
+            .expect("shared callee must lift");
+        let stale = lifted.graph.clone();
+        registry.register_callee(
+            FunctionPathKey::from_segments(["kept_callee"]),
+            signature,
+            lifted,
+        );
+
+        let mut poisoning = LegacyGraph::new("failing_caller");
+        let start = poisoning.startblock;
+        let x = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        poisoning.block_mut(start).inputargs.push(x.clone());
+        setbinding(&x, ValueType::Int);
+        let call_r = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["kept_callee"]),
+                    args: crate::model::call_args(vec![x.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let extra = poisoning.create_block();
+        poisoning.block_mut(extra).inputargs.push(call_r.clone());
+        poisoning.set_goto(start, extra, vec![call_r.clone()]);
+        let c128 = poisoning
+            .push_op_var(extra, crate::model::OpKind::ConstInt128(1), true)
+            .unwrap();
+        poisoning.set_return(extra, Some(c128));
+
+        let first =
+            specialize_legacy_graph_with_registry_returning_value_to_var(&poisoning, &registry);
+        assert!(
+            first.is_err(),
+            "failing caller must fail after rtyping the callee, got {first:?}"
+        );
+        assert!(
+            stale.borrow().getargs().iter().any(|value| match value {
+                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                _ => false,
+            }),
+            "callee must have been rtyped before the subject failed; first={first:?}"
+        );
+
+        let mut later = LegacyGraph::new("later_caller_kept");
+        let later_start = later.startblock;
+        let y = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Input {
+                    name: "y".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        later.block_mut(later_start).inputargs.push(y.clone());
+        setbinding(&y, ValueType::Int);
+        let later_r = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["kept_callee"]),
+                    args: crate::model::call_args(vec![y.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        later.set_return(later_start, Some(later_r));
+
+        specialize_legacy_graph_with_registry_returning_value_to_var(&later, &registry)
+            .unwrap_or_else(|e| {
+                panic!("later caller must succeed against the kept callee, got {e}")
+            });
+
+        let entry = registry
+            .lookup(&FunctionPathKey::from_segments(["kept_callee"]))
+            .expect("callee stays registered");
+        assert!(
+            entry.lift_error().is_none(),
+            "empty-store unpoison must not record a lift error, got {:?}",
+            entry.lift_error()
+        );
+        let fd = entry.function_desc.borrow();
+        let cache = fd.cache.borrow();
+        assert!(
+            cache.values().any(|pg| Rc::ptr_eq(&pg.graph, &stale)),
+            "FunctionDesc.cache must still hold the rtyped callee graph"
+        );
+        let (annotator, _) = registry
+            .session_if_started()
+            .expect("failed subject started the session");
+        assert!(
+            annotator
+                .fixed_graphs
+                .borrow()
+                .contains_key(&GraphKey::of(&stale)),
+            "the rtyped callee must stay in fixed_graphs"
+        );
+    }
+
     // There is no program-wide annotator pre-pass to test: per-session
     // annotator construction inside
     // `specialize_legacy_graph_with_registry_returning_value_to_var`
@@ -26279,6 +26677,15 @@ mod tests {
         assert!(
             matches!(result, SomeValue::None_(_)),
             "recursivecall must return s_None once the unit return var is bound, got {result:?}"
+        );
+        let returnblock = graph.borrow().returnblock.clone();
+        let bkey = crate::flowspace::model::BlockKey::of(&returnblock);
+        assert!(
+            matches!(
+                ann.annotated.borrow().get(&bkey),
+                Some(Some(g)) if std::rc::Rc::ptr_eq(g, &graph)
+            ),
+            "MixLevelHelperAnnotator.finish_annotate marks returnblock"
         );
     }
 

@@ -228,31 +228,12 @@ fn newrustvec_item_lltype(
 
 fn seed_variable(legacy_var: &Variable) -> Variable {
     let var = Variable::new();
-    // Copy the precise per-`Variable.annotation` `SomeValue` shell
-    // from the legacy Variable onto the freshly minted one,
-    // matching upstream `_setbinding(v, s_value)` semantics
-    // (`rpython/annotator/annrpython.py`).
-    //
-    // Source: tests that hand-seed annotations call
-    // `legacy_annotator::setbinding(&legacy_var, ty)` before
-    // reaching here;
-    // the production `addpendingblock` flowin path leaves
-    // `legacy_var.annotation` empty so the fresh Variable
-    // starts unannotated and flowin populates it via `setbinding`.
-    // The dual-gate baseline that calls `legacy_annotator::annotate`
-    // runs AFTER specialize completes (cutover.rs:dual_gate_check /
-    // dual_gate_check_with_registry baseline section), so the wider
-    // legacy lift never reaches this site.
-    //
-    // An empty `legacy_var.annotation` slot (unpopulated or
-    // `ValueType::Unknown`) leaves the fresh `Variable.annotation`
-    // empty — the rtyper then fails at `bindingrepr` with `KeyError:
-    // no binding for arg` on first touch, surfacing the producer-
-    // side gap rather than silently bridging to `GcRef` via a
-    // fabricated `SomeInstance(None)` shell.
-    if let Some(s) = legacy_var.annotation.borrow().as_ref() {
-        *var.annotation.borrow_mut() = Some(s.clone());
-    }
+    // `buildflowgraph` Variables start unbound;
+    // `annrpython.py` `bindinputargs` is the first `setbinding`.
+    // `MixLevelHelperAnnotator.getgraph` / `finish_annotate` bind
+    // helper graphs; `lltype.getfunctionptr` reads `concretetype`
+    // (`_getconcretetype`). Copying `legacy_var.annotation` onto the
+    // twin left a first-visit leftover for `bindinputargs`.
     // Live fn dests carry `Ptr(FuncType)` (`FunctionsPBCRepr.lowleveltype`);
     // copy that stamp onto the twin. A spelled `null_fn` dest is
     // `NoneRepr` Void (`fn_null_constant`) and is not a fn-ptr, so this
@@ -260,8 +241,7 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
     crate::model::FunctionGraph::copy_fn_ptr_concretetype(legacy_var, &var);
     // The annotator holds `SomeInteriorPtr` (`llannotation.py`);
     // `InteriorPtrRepr.lowleveltype` is the carrier (`rptr.py`
-    // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype
-    // and keep the source annotation on the twin.
+    // `InteriorPtrRepr.__init__`). Copy the carrier as concretetype.
     copy_interior_ptr_concretetype(legacy_var, &var);
     var
 }
@@ -269,8 +249,8 @@ fn seed_variable(legacy_var: &Variable) -> Variable {
 /// Carry an already-lowered interior reference across the adapter boundary.
 /// `rptr.py InteriorPtrRepr.__init__` / `llannotation.py annotation_to_lltype`
 /// use Ptr(Interior {ptr: Ptr(PARENTTYPE), index: Signed}) for indexed
-/// references, or Ptr(PARENTTYPE) without an index. The twin keeps
-/// `SomeInteriorPtr`; only `concretetype` is the carrier.
+/// references, or Ptr(PARENTTYPE) without an index. Copy only
+/// `concretetype`; `bindinputargs` / `flowin` bind the twin.
 fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
@@ -6492,12 +6472,13 @@ fn link_arg_to_hlvalue(
 
 /// Translate an exception-link extra variable.
 ///
-/// RPython `flowspace/model.py` defines `link.last_exception`
-/// and `link.last_exc_value` in the link scope before checking
-/// `link.args`; those same Variables may then appear in `link.args`.
-/// Pyre's legacy graph represents them as fresh slots whose only
-/// definition site is the link, so the adapter must materialise them in
-/// a per-link map instead of requiring a block-local definition.
+/// `BlockRecorder.guessexception` mints link-local `last_exception` /
+/// `last_exc_value` Variables for `Link.args` and `Link.extravars`; the
+/// target `EggBlock` gets different Variables. `checkgraph` `definevar`
+/// (`only_in_link=link`) rejects an extra that is also a block inputarg
+/// or op result. The legacy graph may reuse a source-defined Variable as
+/// the extra; always mint a named twin into the per-link map so args of
+/// the same legacy var become that extra.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -6510,9 +6491,6 @@ fn link_extravar_to_hlvalue(
 ) -> Result<Hlvalue, TyperError> {
     match arg {
         LinkArg::Value(legacy_var) => {
-            if let Some(existing) = value_map.get(legacy_var).cloned() {
-                return Ok(existing);
-            }
             let mut var = seed_variable(legacy_var);
             // flowcontext.py BlockRecorder.guessexception gives these
             // link-scoped definitions their last_exception/last_exc_value
@@ -8836,25 +8814,20 @@ mod tests {
     }
 
     #[test]
-    fn seed_variable_attaches_lifted_annotation_observable_via_clone() {
+    fn seed_variable_leaves_annotation_unbound_for_bindinputargs() {
+        // `buildflowgraph` Variables start unbound;
+        // `annrpython.py` `bindinputargs` is the first `setbinding`.
         let mut graph = LegacyGraph::new("seed_test");
         let vars = mint_vars(&mut graph, 8); // vars[0..8]
         let legacy_var = vars[7].clone();
         setbinding(&legacy_var, ValueType::Int);
         let var = seed_variable(&legacy_var);
-
-        // Reference semantics: the annotation Rc-shares across clones
-        // (flowspace/model.rs), so a clone observes the same
-        // shell instance.
-        let clone = var.clone();
-        let clone_ann = clone.annotation.borrow();
-        let shell = clone_ann
-            .as_ref()
-            .expect("seed_variable must populate annotation slot");
         assert!(
-            matches!(shell.as_ref(), SomeValue::Integer(_)),
-            "annotation must round-trip the lifted SomeInteger shell"
+            var.annotation.borrow().is_none(),
+            "lift twin must start unbound so bindinputargs is the first binding"
         );
+        let clone = var.clone();
+        assert!(clone.annotation.borrow().is_none());
     }
 
     #[test]
@@ -8895,14 +8868,10 @@ mod tests {
                 SomeInteriorPtr::new(interior),
             )));
             let allocated_twin = seed_variable(&allocated);
-            assert_eq!(
-                allocated_twin.annotation.borrow().as_deref(),
-                allocated.annotation.borrow().as_deref()
+            assert!(
+                allocated_twin.annotation.borrow().is_none(),
+                "lift twin starts unbound; InteriorPtr is a concretetype carrier"
             );
-            assert!(matches!(
-                allocated_twin.annotation.borrow().as_deref(),
-                Some(SomeValue::InteriorPtr(_))
-            ));
             assert_eq!(allocated_twin.concretetype(), Some(carrier.clone()));
             carriers.push(carrier);
         }
@@ -8977,11 +8946,8 @@ mod tests {
 
         let twin_index = seed_variable(&index);
         let twin_item = seed_variable(&item_var);
-        let twin_tuple = SomeTuple::new(vec![
-            twin_index.annotation.borrow().as_deref().unwrap().clone(),
-            twin_item.annotation.borrow().as_deref().unwrap().clone(),
-        ]);
-        assert_eq!(twin_tuple.items, source_tuple.items);
+        assert!(twin_index.annotation.borrow().is_none());
+        assert!(twin_item.annotation.borrow().is_none());
         assert_eq!(twin_item.concretetype(), Some(carrier));
     }
 
@@ -9045,26 +9011,12 @@ mod tests {
             "map must seed both the inputarg and the op result"
         );
         assert!(
-            matches!(
-                map[&vars[1]]
-                    .annotation
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.as_ref().clone()),
-                Some(SomeValue::Integer(_))
-            ),
-            "inputarg slot 1 (Int) must be seeded with SomeInteger"
+            map[&vars[1]].annotation.borrow().is_none(),
+            "inputarg twin starts unbound; bindinputargs is the first binding"
         );
         assert!(
-            matches!(
-                map[&vars[2]]
-                    .annotation
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.as_ref().clone()),
-                Some(SomeValue::Instance(_))
-            ),
-            "op-result slot 2 (Ref) must be seeded with SomeInstance(classdef=None)"
+            map[&vars[2]].annotation.borrow().is_none(),
+            "op-result twin starts unbound; flowin setbinding is the first binding"
         );
     }
 
@@ -20744,6 +20696,109 @@ mod tests {
         flowspace_model::checkgraph(&graph);
         crate::translator::backendopt::ssa::ssa_to_ssi(&graph, None);
         flowspace_model::checkgraph(&graph);
+    }
+
+    /// `link_extravar_to_hlvalue` reused a source-block Variable from
+    /// `value_map` as `last_exception` / `last_exc_value`. `checkgraph`
+    /// `definevar(..., only_in_link=link)` then sees that Variable as a
+    /// block inputarg and as a link extra (`duplicate variable`).
+    /// `BlockRecorder.guessexception` mints link-local extras instead.
+    #[test]
+    fn function_graph_to_flowspace_extravars_are_link_local_not_source_inputargs() {
+        let mut graph = LegacyGraph::new("canraise_source_extravars");
+        let vars = mint_vars(&mut graph, 12);
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![SpaceOperation {
+                result: Some(vars[3].clone()),
+                kind: OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs: vars[1].clone(),
+                    rhs: vars[2].clone(),
+                    result_ty: ValueType::Int,
+                },
+            }],
+            exitswitch: Some(crate::model::ExitSwitch::LastException),
+            exits: vec![
+                link_to_returnblock(vec![LinkArg::Value(vars[3].clone())], graph.returnblock),
+                crate::model::Link::new_mixed(
+                    vec![
+                        LinkArg::Value(vars[1].clone()),
+                        LinkArg::Value(vars[2].clone()),
+                    ],
+                    graph.exceptblock,
+                    Some(crate::model::exception_exitcase()),
+                )
+                .extravars(
+                    Some(LinkArg::Value(vars[1].clone())),
+                    Some(LinkArg::Value(vars[2].clone())),
+                ),
+            ],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[4]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        let exceptblock = Block {
+            id: graph.exceptblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock, exceptblock];
+
+        let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            .expect("exception graph assembles");
+        let flowspace_graph = output.graph.borrow();
+        let start_inputargs = flowspace_graph.startblock.borrow().inputargs.clone();
+        let except_inputargs = flowspace_graph.exceptblock.borrow().inputargs.clone();
+        let startblock = flowspace_graph.startblock.borrow();
+        let exc_link = startblock.exits[1].borrow();
+        let last_exception = exc_link
+            .last_exception
+            .as_ref()
+            .expect("last_exception extra");
+        let last_exc_value = exc_link
+            .last_exc_value
+            .as_ref()
+            .expect("last_exc_value extra");
+        assert_eq!(exc_link.args[0].as_ref(), Some(last_exception));
+        assert_eq!(exc_link.args[1].as_ref(), Some(last_exc_value));
+        assert_ne!(
+            Some(last_exception),
+            start_inputargs.first(),
+            "last_exception must not be the source inputarg"
+        );
+        assert_ne!(
+            Some(last_exc_value),
+            start_inputargs.get(1),
+            "last_exc_value must not be the source inputarg"
+        );
+        assert_ne!(
+            Some(last_exception),
+            except_inputargs.first(),
+            "last_exception must not be the exceptblock inputarg"
+        );
+        assert_ne!(
+            Some(last_exc_value),
+            except_inputargs.get(1),
+            "last_exc_value must not be the exceptblock inputarg"
+        );
+        drop(exc_link);
+        drop(startblock);
+        drop(flowspace_graph);
+        flowspace_model::checkgraph(&output.graph.borrow());
     }
 
     #[test]
