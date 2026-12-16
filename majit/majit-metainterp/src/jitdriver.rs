@@ -7260,6 +7260,21 @@ impl<S: JitState> JitDriver<S> {
         })
     }
 
+    /// Write back after `pyjitpl.py run_blackhole_interp_to_cancel_tracing`.
+    fn finish_cancel_tracing_handoff(
+        &mut self,
+        resume: &PortalResume,
+        state: &mut S,
+        env: &S::Env,
+    ) {
+        self.writeback_scalar_state_fields(state);
+        self.writeback_ref_scalar_state_fields(state);
+        self.writeback_virt_array_state_fields(state);
+        state.recover_after_compiled_run();
+        self.log_single_pass_parity_resume(resume.resume_pc().unwrap_or(usize::MAX), state, env);
+        self.discard_single_pass_resume();
+    }
+
     /// `compile.py handle_fail`'s bridging arm.
     ///
     /// Upstream's `handle_fail` is an if/else: a guard that `must_compile()`
@@ -7383,15 +7398,12 @@ impl<S: JitState> JitDriver<S> {
             )
             .map_err(|_| Decline::ForeignJitcode)?;
             if root_index != dispatch_index {
-                // Unlike the pending-fields decline this one cannot be
-                // hoisted: the frame it reads only exists once
-                // `rebuild_from_resumedata` has run, which is inside the call
-                // this rung is downstream of. A guard declined here therefore
-                // has had its virtuals allocated and its stores applied once
-                // before the blackhole applies them again — the re-application
-                // is idempotent (the stream carries the values, so neither
-                // pass reads what the other wrote) and the first set of
-                // virtuals becomes garbage.
+                // The root names a jitcode other than this driver's portal
+                // (`resume.py jitcodes[jitcode_pos]`). `start_bridge_tracing`
+                // has already allocated virtuals and stored pending fields.
+                // The Err arm cancels through
+                // `pyjitpl.py run_blackhole_interp_to_cancel_tracing` on that
+                // rebuilt framestack; a second `allocate()` is not idempotent.
                 if crate::bridge_debug_enabled() {
                     eprintln!("[bridgeB] DECLINE root frame does not name the dispatch jitcode");
                 }
@@ -7755,7 +7767,24 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut()
                     .meta
                     .stage_abort_reason(crate::counters::ABORT_BRIDGE);
+                // ReplayIncomplete: deadframe re-read is still a double apply for this rung
+                // (`compile.py AbstractResumeGuardDescr.handle_fail`).
+                let cancel_from_framestack = !matches!(why, GuardResumeDecline::ReplayIncomplete);
+                if cancel_from_framestack {
+                    // `pyjitpl.py MetaInterp.handle_guard_failure`: after
+                    // `initialize_state_from_guard_failure` rebuilt the frames, a
+                    // `SwitchToBlackhole` is `run_blackhole_interp_to_cancel_tracing`
+                    // → `blackhole.py convert_and_run_from_pyjitpl` on the live
+                    // framestack. Same consumer as the walk-abort path below.
+                    self.attempt_mut().meta.interpret_framestack_for_abort = true;
+                }
                 self.attempt_mut().meta.abort_trace(false);
+                if cancel_from_framestack
+                    && let Some(resume) = self.run_pending_abort_blackhole(state, env)
+                {
+                    self.finish_cancel_tracing_handoff(&resume, state, env);
+                    return Some(resume);
+                }
                 self.clear_tracing_session_state();
                 self.attempt_mut().resume_data_result = None;
                 self.attempt_mut().last_bridge_is_exception_guard = false;
@@ -7823,16 +7852,7 @@ impl<S: JitState> JitDriver<S> {
         // blackhole reached, not the walk that aborted.
         if let Some(resume) = self.run_pending_abort_blackhole(state, env) {
             let _ = outcome;
-            self.writeback_scalar_state_fields(state);
-            self.writeback_ref_scalar_state_fields(state);
-            self.writeback_virt_array_state_fields(state);
-            state.recover_after_compiled_run();
-            self.log_single_pass_parity_resume(
-                resume.resume_pc().unwrap_or(usize::MAX),
-                state,
-                env,
-            );
-            self.discard_single_pass_resume();
+            self.finish_cancel_tracing_handoff(&resume, state, env);
             return Some(resume);
         }
         if let Some((pc, reds, args)) = outcome {
@@ -21523,6 +21543,160 @@ mod tests {
             1,
             "call_jit skips a second rebuild_from_resumedata when frames are already seated"
         );
+    }
+
+    #[test]
+    fn seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack() {
+        let _test_gil = crate::test_gil();
+        // `start_bridge_tracing(..., true)` applies resume data, then the
+        // seeded ladder declines `ForeignJitcode`. The Err arm must convert
+        // the rebuilt framestack (`run_pending_abort_blackhole`) rather than
+        // return None for `resume_in_blackhole` over the original deadframe.
+        use majit_ir::resumedata::RebuiltFrame;
+
+        struct SeededDeclineState;
+        impl JitState for SeededDeclineState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![0]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![RebuiltFrame {
+                        jitcode_index: 1,
+                        pc: 0,
+                        values: vec![],
+                    }]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<SeededDeclineState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        // `void_return` alone raises `DoneWithThisFrameVoid` with no
+        // terminal image; `drive_pending_abort_blackhole` then panics in
+        // `greens_from_blackhole_registers`. A merge point with a green pc
+        // is `bhimpl_jit_merge_point` → `ContinueRunningNormally`.
+        let foreign = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.load_const_i_value(0, 0);
+            b.jit_merge_point(0, &[0], &[], &[], &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            driver.attempt().meta.staticdata.push_jitcode(foreign);
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let decline_before = crate::mc_diag(84);
+        let no_handoff_before = crate::mc_diag(79);
+        let mut state = SeededDeclineState;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        assert!(
+            crate::mc_diag(84) > decline_before,
+            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
+        );
+        assert_eq!(
+            crate::mc_diag(79),
+            no_handoff_before,
+            "cancel-tracing must not fall through to guard_resume_bridge_no_handoff"
+        );
+        assert!(
+            matches!(resume, Some(PortalResume::ContinueRunningNormally(_))),
+            "a post-start seeded decline must convert the rebuilt framestack \
+             (`run_pending_abort_blackhole`) rather than return None for a \
+             deadframe re-read; got {resume:?}"
+        );
+        assert!(
+            driver.pending_abort_blackhole_mut().is_none(),
+            "run_pending_abort_blackhole consumes the staged convert image"
+        );
+        assert!(!driver.is_tracing());
     }
 
     #[test]
