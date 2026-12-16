@@ -204,7 +204,32 @@ fn lower_carrier_raises(
                 graph.blocks[bi].operations.remove(cast_idx);
             }
         }
-        let exc = push_call(graph, block_id, to_exc_object, evalue);
+        // `exc_from_raise` instance-raise wraps the payload in
+        // `ll_assert_not_none` before `type`. Drop that identity when it
+        // is only the raise operand so `to_exc_object` sees the carrier.
+        let mut payload = evalue.clone();
+        if let Some(assert_idx) = graph.blocks[bi].operations.iter().position(|op| {
+            op.result.as_ref() == Some(&payload)
+                && crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind).is_some()
+        }) && !variable_used_outside(graph, bi, assert_idx, &payload)
+        {
+            let operand = crate::front::exc_from_raise::ll_assert_not_none_arg(
+                &graph.blocks[bi].operations[assert_idx].kind,
+            )
+            .expect("ll_assert_not_none operand")
+            .clone();
+            graph.blocks[bi].operations.remove(assert_idx);
+            payload = operand;
+        }
+        // A leftover `ll_assert_not_none` of the carrier (`exc_from_raise`
+        // `check_not_none`) still uses it after the raise operand is
+        // rewritten to v0. Drop that identity so `fuse_kind_ctor_raise`
+        // sees the ctor's single use.
+        let drop_payload = payload.clone();
+        graph.blocks[bi].operations.retain(|op| {
+            crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind) != Some(&drop_payload)
+        });
+        let exc = push_call(graph, block_id, to_exc_object, payload);
         crate::front::exc_from_raise::set_raise_from_instance(graph, block_id, exc);
     }
 }
@@ -346,6 +371,9 @@ fn find_raise_type_op(
 /// `__cast_instance_intrinsic`). RPython peels `cast_pointer` only;
 /// pyre's jtransform folds that family to `same_as`.
 fn cast_pointer_operand(kind: &OpKind) -> Option<&Variable> {
+    if let Some(src) = crate::front::exc_from_raise::ll_assert_not_none_arg(kind) {
+        return Some(src);
+    }
     match kind {
         OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
             Some(operand)
@@ -462,15 +490,16 @@ mod tests {
             vec![
                 Some("make_error".to_string()),
                 Some("pyre_interpreter::error::pyerror_to_exc_object".to_string()),
+                Some("majit_rlib::debug::ll_assert_not_none".to_string()),
                 Some("type".to_string()),
             ],
             "the carrier's own `type(e)` gives way to `type(to_exc_object(e))`"
         );
-        let exc = block.operations[1].result.clone().unwrap();
+        let asserted = block.operations[2].result.clone().unwrap();
         let [_, LinkArg::Value(raised)] = block.exits[0].args.as_slice() else {
             panic!("raise link");
         };
-        assert_eq!(*raised, exc);
+        assert_eq!(*raised, asserted);
         assert_eq!(block.exits[0].target, graph.exceptblock);
     }
 
@@ -970,6 +999,15 @@ mod tests {
             .collect()
     }
 
+    fn check_not_none_count(graph: &FunctionGraph) -> usize {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.operations.iter())
+            .filter(|op| crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind).is_some())
+            .count()
+    }
+
     fn fresh_evalue(graph: &FunctionGraph) -> Variable {
         let mut found = Vec::new();
         for block in &graph.blocks {
@@ -981,7 +1019,15 @@ mod tests {
                     continue;
                 }
                 if let [LinkArg::Value(_), LinkArg::Value(evalue)] = link.args.as_slice() {
-                    found.push(evalue.clone());
+                    let peeled = block
+                        .operations
+                        .iter()
+                        .find(|op| op.result.as_ref() == Some(evalue))
+                        .and_then(|op| {
+                            crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind).cloned()
+                        })
+                        .unwrap_or_else(|| evalue.clone());
+                    found.push(peeled);
                 }
             }
         }
@@ -1342,6 +1388,304 @@ mod tests {
                 .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
             "typeptr FieldRead raise must fuse; leafs={leafs:?}\n{}",
             g_field.dump()
+        );
+    }
+
+    fn push_ll_assert_not_none(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        value: Variable,
+    ) -> Variable {
+        graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "majit_rlib",
+                        "debug",
+                        "ll_assert_not_none",
+                    ]),
+                    args: crate::model::call_args(vec![value]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap()
+    }
+
+    /// `exc_from_raise` `check_not_none` between the kind ctor and
+    /// `pyerror_to_exc_object` is identity; fusion peels it the same way
+    /// it peels `__cast_instance_intrinsic`.
+    #[test]
+    fn kind_ctor_raise_fuses_through_ll_assert_not_none_before_materialiser() {
+        let mut graph = FunctionGraph::new("truediv_assert_before_mat");
+        let entry = graph.startblock;
+        let msg = graph
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let asserted = push_ll_assert_not_none(&mut graph, entry, err);
+        let exc = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "pyerror_to_exc_object",
+                    ]),
+                    args: crate::model::call_args(vec![asserted]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, entry, exc);
+
+        crate::front::result_exc::fuse_kind_ctor_raise(&mut graph);
+
+        let leafs = call_leafs(&graph);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "ll_assert_not_none before the materialiser must not block fusion; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == "zero_division" || leaf == "pyerror_to_exc_object"),
+            "raw ctor and materialiser must be fused away; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert_eq!(
+            check_not_none_count(&graph),
+            1,
+            "one exc_from_raise check_not_none after fusion\n{}",
+            graph.dump()
+        );
+    }
+
+    /// Two-block twin: the predecessor forwards `ll_assert_not_none` of
+    /// the kind ctor; fusion still rewrites the constructor.
+    #[test]
+    fn two_block_kind_ctor_raise_fuses_through_ll_assert_not_none() {
+        let mut graph = FunctionGraph::new("truediv_two_block_assert");
+        let entry = graph.startblock;
+        let msg = graph
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let asserted = push_ll_assert_not_none(&mut graph, entry, err);
+        let (succ, inputs) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, succ, vec![asserted]);
+        let exc = graph
+            .push_op_var(
+                succ,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "pyerror_to_exc_object",
+                    ]),
+                    args: crate::model::call_args(vec![inputs[0].clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, succ, exc);
+
+        crate::front::result_exc::fuse_kind_ctor_raise(&mut graph);
+
+        let leafs = call_leafs(&graph);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "two-block ll_assert_not_none must not block fusion; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == "zero_division" || leaf == "pyerror_to_exc_object"),
+            "raw ctor and materialiser must be fused away; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert_eq!(
+            check_not_none_count(&graph),
+            1,
+            "one exc_from_raise check_not_none after two-block fusion\n{}",
+            graph.dump()
+        );
+    }
+
+    /// Spine B `rtype_ll_assert_not_none` is void `debug_assert_not_none`
+    /// (`jtransform.py rewrite_op_debug_assert_not_none` → `assert_not_none`).
+    /// Fusion must count that leftover the same way as the Call form.
+    #[test]
+    fn kind_ctor_raise_fuses_through_void_assert_not_none() {
+        let mut graph = FunctionGraph::new("truediv_void_assert");
+        let entry = graph.startblock;
+        let msg = graph
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            entry,
+            OpKind::LoweredBlackholeOp {
+                opname: "assert_not_none".into(),
+                args: vec![err.clone().into()],
+            },
+            false,
+        );
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, entry, err);
+
+        crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
+            &mut graph,
+            &carrier(),
+            &|_| false,
+        );
+
+        let leafs = call_leafs(&graph);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "void assert_not_none must not block fusion; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == "zero_division" || leaf == "pyerror_to_exc_object"),
+            "raw ctor and materialiser must be fused away; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert_eq!(
+            check_not_none_count(&graph),
+            1,
+            "one exc_from_raise check_not_none after void leftover fusion\n{}",
+            graph.dump()
+        );
+    }
+
+    /// Two-block Spine B leftover: void `assert_not_none` of the ctor lives
+    /// in the predecessor (`rtype_ll_assert_not_none`). Fusion must drop
+    /// that leftover so `set_raise_from_instance` emits the one remaining
+    /// `exc_from_raise` `check_not_none`.
+    #[test]
+    fn two_block_kind_ctor_raise_drops_pred_void_assert_not_none() {
+        let mut graph = FunctionGraph::new("truediv_two_block_void_assert");
+        let entry = graph.startblock;
+        let msg = graph
+            .push_op_var(entry, OpKind::ConstStr(b"division by zero".to_vec()), true)
+            .unwrap();
+        let err = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "PyError",
+                        "zero_division",
+                    ]),
+                    args: crate::model::call_args(vec![msg]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            entry,
+            OpKind::LoweredBlackholeOp {
+                opname: "assert_not_none".into(),
+                args: vec![err.clone().into()],
+            },
+            false,
+        );
+        let (succ, inputs) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, succ, vec![err]);
+        let exc = graph
+            .push_op_var(
+                succ,
+                OpKind::Call {
+                    target: CallTarget::function_path([
+                        "pyre_interpreter",
+                        "error",
+                        "pyerror_to_exc_object",
+                    ]),
+                    args: crate::model::call_args(vec![inputs[0].clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, succ, exc);
+
+        crate::front::result_exc::fuse_kind_ctor_raise(&mut graph);
+
+        let leafs = call_leafs(&graph);
+        assert!(
+            leafs
+                .iter()
+                .any(|leaf| leaf == "pyerror_zero_division_to_exc_object"),
+            "two-block void leftover must not block fusion; leafs={leafs:?}\n{}",
+            graph.dump()
+        );
+        assert_eq!(
+            check_not_none_count(&graph),
+            1,
+            "pred leftover of the ctor must drop; one check_not_none remains\n{}",
+            graph.dump()
         );
     }
 }

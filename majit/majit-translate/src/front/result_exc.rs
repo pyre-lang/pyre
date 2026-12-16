@@ -6600,6 +6600,9 @@ fn op_instance_class(kind: &OpKind) -> Option<String> {
 
 /// Operand of an identity op. Not a `FieldRead` and not an arbitrary call.
 fn identity_predecessor(kind: &OpKind) -> Option<Variable> {
+    if let Some(src) = crate::front::exc_from_raise::ll_assert_not_none_arg(kind) {
+        return Some(src.clone());
+    }
     match kind {
         OpKind::UnaryOp { op, operand, .. }
             if op == "same_as" || op == "cast_pointer" || op == "cast_int_to_ptr" =>
@@ -13456,8 +13459,10 @@ fn is_type_of_call(kind: &OpKind) -> bool {
 }
 
 /// True when `rewire_one_call_site`'s exception continuation is only
-/// pure construction (plus a trailing `type` / raise). Root pops and
-/// other cleanup (`shadowstack.py` `ShadowStackFrameworkGCTransformer.pop_roots`)
+/// pure construction (plus a trailing `ll_assert_not_none` /
+/// `type` / raise). `exc_from_raise` `check_not_none` wraps the instance
+/// before `type`. Root pops and other cleanup
+/// (`shadowstack.py` `ShadowStackFrameworkGCTransformer.pop_roots`)
 /// refuse the replacement.
 fn exception_continuation_is_pure_construction(graph: &FunctionGraph, start: BlockId) -> bool {
     let except = graph.exceptblock.0;
@@ -13479,8 +13484,15 @@ fn exception_continuation_is_pure_construction(graph: &FunctionGraph, start: Blo
         let raises = body.exits.iter().any(|link| link.target.0 == except);
         let mut check_end = body.operations.len();
         if raises {
-            while check_end > 0 && is_type_of_call(&body.operations[check_end - 1].kind) {
-                check_end -= 1;
+            while check_end > 0 {
+                let kind = &body.operations[check_end - 1].kind;
+                if is_type_of_call(kind)
+                    || crate::front::exc_from_raise::ll_assert_not_none_arg(kind).is_some()
+                {
+                    check_end -= 1;
+                } else {
+                    break;
+                }
             }
         }
         let mut fresh = incoming_fresh;
@@ -17534,6 +17546,27 @@ fn is_frame_exit_cleanup(kind: &OpKind) -> bool {
         || super::mir::is_rust_vec_free_call(kind)
 }
 
+/// Void leftover of `ll_assert_not_none` (`exc_from_raise` `check_not_none`).
+/// Producer-form Calls keep a result and are peeled as identities.
+fn leftover_check_not_none_uses(block: &crate::model::Block, var: &Variable) -> usize {
+    leftover_check_not_none_idxs(block, var).len()
+}
+
+/// Indices of void leftover `check_not_none` of `var` (`rtype_ll_assert_not_none`
+/// leftover `debug_assert_not_none` / `assert_not_none`).
+fn leftover_check_not_none_idxs(block: &crate::model::Block, var: &Variable) -> Vec<usize> {
+    block
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| {
+            op.result.is_none()
+                && crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind) == Some(var)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// A bounded rendering of an op kind, for diagnostics that name the
 /// operation that disqualified a rewrite.
 ///
@@ -20835,9 +20868,13 @@ fn fused_kind_ctor(op: &OpKind) -> Option<(&'static str, Variable)> {
     Some((helper, v_msg.clone()))
 }
 
-/// The operand of a transparent instance cast (`__cast_instance_intrinsic` on
-/// Spine A, or `same_as` / `cast_pointer` after rtyper upcast on Spine B).
+/// The operand of a transparent instance identity (`exc_from_raise`
+/// `check_not_none`, `__cast_instance_intrinsic` on Spine A, or
+/// `same_as` / `cast_pointer` after rtyper upcast on Spine B).
 fn instance_cast_source(op: &OpKind) -> Option<Variable> {
+    if let Some(src) = crate::front::exc_from_raise::ll_assert_not_none_arg(op) {
+        return Some(src.clone());
+    }
     match op {
         OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
             Some(operand.clone())
@@ -20851,6 +20888,62 @@ fn instance_cast_source(op: &OpKind) -> Option<Variable> {
         }
         _ => None,
     }
+}
+
+/// Kind-ctor behind identity ops that consume `start`. Each identity's
+/// result has one consumer: the next identity, the materialiser, or the
+/// successor link (`forwarded`).
+fn fused_kind_ctor_through_identities(
+    graph: &FunctionGraph,
+    block: usize,
+    start_idx: usize,
+    start: &Variable,
+    forwarded: bool,
+) -> Option<(usize, &'static str, Variable, Vec<usize>)> {
+    let mut drop_idxs = Vec::new();
+    let mut idx = start_idx;
+    let mut current = start.clone();
+    let mut forwarded = forwarded;
+    for _ in 0..8 {
+        let leftover_current = leftover_check_not_none_uses(&graph.blocks[block], &current);
+        if let Some((helper, v_msg)) = fused_kind_ctor(&graph.blocks[block].operations[idx].kind) {
+            if forwarded {
+                let uses = count_var_uses(graph, &current);
+                if uses.op_uses != leftover_current || uses.link_uses != 1 {
+                    return None;
+                }
+            }
+            drop_idxs.extend(leftover_check_not_none_idxs(&graph.blocks[block], &current));
+            return Some((idx, helper, v_msg, drop_idxs));
+        }
+        let Some(src) = instance_cast_source(&graph.blocks[block].operations[idx].kind) else {
+            return None;
+        };
+        let uses = count_var_uses(graph, &current);
+        if forwarded {
+            if uses.op_uses != leftover_current || uses.link_uses != 1 {
+                return None;
+            }
+        } else if uses.op_uses != 1 + leftover_current || uses.link_uses != 0 {
+            return None;
+        }
+        let leftover_src = leftover_check_not_none_uses(&graph.blocks[block], &src);
+        let src_uses = count_var_uses(graph, &src);
+        if src_uses.op_uses != 1 + leftover_src || src_uses.link_uses != 0 {
+            return None;
+        }
+        drop_idxs.push(idx);
+        drop_idxs.extend(leftover_check_not_none_idxs(&graph.blocks[block], &current));
+        drop_idxs.extend(leftover_check_not_none_idxs(&graph.blocks[block], &src));
+        let next_idx = graph.blocks[block]
+            .operations
+            .iter()
+            .position(|o| o.result.as_ref() == Some(&src))?;
+        current = src;
+        idx = next_idx;
+        forwarded = false;
+    }
+    None
 }
 
 /// Fuse `PyError::<kind>(msg)` and the `pyerror_to_exc_object` that consumes
@@ -20893,8 +20986,8 @@ fn instance_cast_source(op: &OpKind) -> Option<Variable> {
 /// to (`rstr.py StringRepr.convert_const`), and a runtime-built message need
 /// not be one.
 pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
-    // (pred, ctor op index, helper leaf, succ, payload position)
-    let mut fusions: Vec<(usize, usize, &'static str, usize, usize)> = Vec::new();
+    // (pred, ctor op index, helper leaf, succ, payload position, pred drop idxs)
+    let mut fusions: Vec<(usize, usize, &'static str, usize, usize, Vec<usize>)> = Vec::new();
     for si in 0..graph.blocks.len() {
         let succ = &graph.blocks[si];
         // `succ` holds the materialisation, optionally followed by
@@ -20906,11 +20999,15 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
             .operations
             .iter()
             .enumerate()
-            .filter(|(_, op)| !is_frame_exit_cleanup(&op.kind))
+            .filter(|(_, op)| {
+                !is_frame_exit_cleanup(&op.kind)
+                    && !(op.result.is_none()
+                        && crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind).is_some())
+            })
             .map(|(i, _)| i)
             .collect();
-        let (op, type_result) = match *non_close.as_slice() {
-            [i] => (&succ.operations[i], None),
+        let (op, type_result, asserted) = match *non_close.as_slice() {
+            [i] => (&succ.operations[i], None, None),
             [i, j] => {
                 let type_op = &succ.operations[j];
                 let OpKind::Call {
@@ -20927,6 +21024,34 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
                 (
                     &succ.operations[i],
                     Some((type_op.result.as_ref(), type_args.as_slice())),
+                    None,
+                )
+            }
+            [i, j, k] => {
+                // `set_raise_from_instance`: `ll_assert_not_none` then `type`
+                // (`exc_from_raise` `check_not_none`).
+                let assert_op = &succ.operations[j];
+                let Some(assert_arg) =
+                    crate::front::exc_from_raise::ll_assert_not_none_arg(&assert_op.kind)
+                else {
+                    continue;
+                };
+                let type_op = &succ.operations[k];
+                let OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args: type_args,
+                    ..
+                } = &type_op.kind
+                else {
+                    continue;
+                };
+                if segments.as_slice() != ["type"] {
+                    continue;
+                }
+                (
+                    &succ.operations[i],
+                    Some((type_op.result.as_ref(), type_args.as_slice())),
+                    Some((assert_op.result.as_ref(), assert_arg)),
                 )
             }
             _ => continue,
@@ -20945,9 +21070,14 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
         let ([v_payload], Some(v_exc)) = (args.as_slice(), op.result.as_ref()) else {
             continue;
         };
+        let raised = match asserted {
+            Some((Some(asserted_v), assert_arg)) if assert_arg == v_exc => asserted_v,
+            None => v_exc,
+            _ => continue,
+        };
         match type_result {
             None => {}
-            Some((Some(_), [type_arg])) if type_arg == v_exc => {}
+            Some((Some(_), [type_arg])) if type_arg == raised => {}
             _ => continue,
         }
         let [exit] = succ.exits.as_slice() else {
@@ -20956,11 +21086,11 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
         let raise_ok = exit.target == graph.exceptblock
             && match (type_result, exit.args.as_slice()) {
                 (Some((Some(etype), _)), [LinkArg::Value(t), LinkArg::Value(v)]) => {
-                    t == etype && v == v_exc
+                    t == etype && v == raised
                 }
                 (None, args) => args
                     .iter()
-                    .all(|a| matches!(a, LinkArg::Value(v) if v == v_exc)),
+                    .all(|a| matches!(a, LinkArg::Value(v) if v == raised)),
                 _ => false,
             };
         if !raise_ok {
@@ -20987,48 +21117,27 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
         // A `repr(transparent)` handle is forwarded through one
         // `__cast_instance_intrinsic`; that cast is the same word, not a
         // second consumer.
-        let Some(ctor_idx) = pred.operations.iter().position(|o| {
+        let Some(payload_idx) = pred.operations.iter().position(|o| {
             o.result.as_ref() == Some(v_err) && matches!(&o.kind, OpKind::Call { .. })
         }) else {
             continue;
         };
-        let produced = &pred.operations[ctor_idx].kind;
-        let (ctor_idx, helper, v_msg) = if let Some((helper, v_msg)) = fused_kind_ctor(produced) {
-            let uses = count_var_uses(graph, v_err);
-            if uses.op_uses != 0 || uses.link_uses != 1 {
-                continue;
-            }
-            (ctor_idx, helper, v_msg)
-        } else if let Some(cast_src) = instance_cast_source(produced) {
-            let cast_uses = count_var_uses(graph, v_err);
-            if cast_uses.op_uses != 0 || cast_uses.link_uses != 1 {
-                continue;
-            }
-            let src_uses = count_var_uses(graph, &cast_src);
-            if src_uses.op_uses != 1 || src_uses.link_uses != 0 {
-                continue;
-            }
-            let Some(real_idx) = pred
-                .operations
-                .iter()
-                .position(|o| o.result.as_ref() == Some(&cast_src))
-            else {
-                continue;
-            };
-            let Some((helper, v_msg)) = fused_kind_ctor(&pred.operations[real_idx].kind) else {
-                continue;
-            };
-            (real_idx, helper, v_msg)
-        } else {
+        let Some((ctor_idx, helper, v_msg, ident_drops)) =
+            fused_kind_ctor_through_identities(graph, pi, payload_idx, v_err, true)
+        else {
             continue;
         };
         // The helper reads the message as a `W_UnicodeObject`.
         if !message_is_str_literal(graph, pi, ctor_idx, &v_msg) {
             continue;
         }
-        fusions.push((pi, ctor_idx, helper, si, pos));
+        fusions.push((pi, ctor_idx, helper, si, pos, ident_drops));
     }
-    for &(pi, ctor_idx, helper, si, pos) in &fusions {
+    for (pi, ctor_idx, helper, si, pos, drop_idxs) in fusions {
+        let ctor_result = graph.blocks[pi].operations[ctor_idx]
+            .result
+            .clone()
+            .expect("fused constructor produces the exception object");
         if let OpKind::Call { target, .. } = &mut graph.blocks[pi].operations[ctor_idx].kind {
             *target = CallTarget::FunctionPath {
                 segments: [crate::runtime_names::crates::INTERPRETER, "error", helper]
@@ -21039,6 +21148,25 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
                 specialization: crate::parse::GraphSpecialization::Regular,
                 is_closure_body: false,
             };
+        }
+        // Drop pred identities and leftover `check_not_none` of the forwarded
+        // ctor (`rtype_ll_assert_not_none`). `set_raise_from_instance` then
+        // emits the one remaining `exc_from_raise` check on the raise block.
+        let mut drop_idxs = drop_idxs;
+        drop_idxs.sort_unstable_by(|a, b| b.cmp(a));
+        drop_idxs.dedup();
+        for idx in drop_idxs {
+            if idx == ctor_idx {
+                continue;
+            }
+            graph.blocks[pi].operations.remove(idx);
+        }
+        if let Some(arg) = graph.blocks[pi]
+            .exits
+            .first_mut()
+            .and_then(|exit| exit.args.get_mut(pos))
+        {
+            *arg = LinkArg::Value(ctor_result);
         }
         // The constructor's result variable now holds the exception object.
         // Re-close with `op.type(payload)` so exceptblock slot 0 stays
@@ -21056,7 +21184,8 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
 }
 
 /// Same-block twin of the two-block loop above: constructor, optional
-/// instance cast, `pyerror_to_exc_object`, and `op.type` live in the
+/// instance cast, `pyerror_to_exc_object`, `ll_assert_not_none`
+/// (`exc_from_raise` `check_not_none`), and `op.type` live in the
 /// raising block (`error_carrier_edges.lower_carrier_raises`).
 fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
     // (block, ctor op index, helper leaf, indices to drop: high to low)
@@ -21090,8 +21219,25 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
         }) else {
             continue;
         };
+        // `set_raise_from_instance` wraps the materialised object in
+        // `ll_assert_not_none` (`exc_from_raise` `check_not_none`) before
+        // `type`. Peel that identity so the materialiser is the raise operand.
+        let (mat_var, mut drop_idxs) = if let Some(assert_idx) =
+            block.operations.iter().position(|op| {
+                op.result.as_ref() == Some(evalue)
+                    && crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind).is_some()
+            }) {
+            let operand = crate::front::exc_from_raise::ll_assert_not_none_arg(
+                &block.operations[assert_idx].kind,
+            )
+            .expect("ll_assert_not_none operand")
+            .clone();
+            (operand, vec![type_idx, assert_idx])
+        } else {
+            (evalue.clone(), vec![type_idx])
+        };
         let Some(mat_idx) = block.operations.iter().position(|op| {
-            op.result.as_ref() == Some(evalue)
+            op.result.as_ref() == Some(&mat_var)
                 && matches!(
                     &op.kind,
                     OpKind::Call {
@@ -21102,16 +21248,25 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
         }) else {
             continue;
         };
-        // The materialised exception is consumed by `op.type(evalue)` and
-        // the exceptblock link. Any other use would keep reading `evalue`
-        // after the materialiser is dropped.
-        let evalue_uses = count_var_uses(graph, evalue);
-        if evalue_uses.op_uses != 1 || evalue_uses.link_uses != 1 {
+        drop_idxs.push(mat_idx);
+        // The raised value is consumed by `op.type` and the exceptblock link.
+        // A leftover void `debug_assert_not_none` (`rtype_ll_assert_not_none`
+        // returns v0) still uses it and is dropped with the materialiser.
+        let raised_uses = count_var_uses(graph, evalue);
+        let leftover = leftover_check_not_none_uses(block, evalue);
+        if raised_uses.op_uses != 1 + leftover || raised_uses.link_uses != 1 {
             continue;
         }
         let etype_uses = count_var_uses(graph, etype);
         if etype_uses.op_uses != 0 || etype_uses.link_uses != 1 {
             continue;
+        }
+        if mat_var != *evalue {
+            let mat_uses = count_var_uses(graph, &mat_var);
+            let leftover = leftover_check_not_none_uses(block, &mat_var);
+            if mat_uses.op_uses != 1 + leftover || mat_uses.link_uses != 0 {
+                continue;
+            }
         }
         let OpKind::Call { args: mat_args, .. } = &block.operations[mat_idx].kind else {
             continue;
@@ -21120,7 +21275,8 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
             continue;
         };
         let payload_uses = count_var_uses(graph, v_payload);
-        if payload_uses.op_uses != 1 || payload_uses.link_uses != 0 {
+        let leftover = leftover_check_not_none_uses(block, v_payload);
+        if payload_uses.op_uses != 1 + leftover || payload_uses.link_uses != 0 {
             continue;
         }
         let Some(payload_idx) = block
@@ -21130,37 +21286,22 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
         else {
             continue;
         };
-        let produced = &block.operations[payload_idx].kind;
-        let (ctor_idx, helper, v_msg, mut drop_idxs) = if let Some((helper, v_msg)) =
-            fused_kind_ctor(produced)
-        {
-            (payload_idx, helper, v_msg, vec![type_idx, mat_idx])
-        } else if let Some(cast_src) = instance_cast_source(produced) {
-            let src_uses = count_var_uses(graph, &cast_src);
-            if src_uses.op_uses != 1 || src_uses.link_uses != 0 {
-                continue;
-            }
-            let Some(real_idx) = block
-                .operations
-                .iter()
-                .position(|o| o.result.as_ref() == Some(&cast_src))
-            else {
-                continue;
-            };
-            let Some((helper, v_msg)) = fused_kind_ctor(&block.operations[real_idx].kind) else {
-                continue;
-            };
-            (
-                real_idx,
-                helper,
-                v_msg,
-                vec![type_idx, mat_idx, payload_idx],
-            )
-        } else {
+        let Some((ctor_idx, helper, v_msg, ident_drops)) =
+            fused_kind_ctor_through_identities(graph, bi, payload_idx, v_payload, false)
+        else {
             continue;
         };
+        drop_idxs.extend(ident_drops);
         if !message_is_str_literal(graph, bi, ctor_idx, &v_msg) {
             continue;
+        }
+        for (idx, op) in block.operations.iter().enumerate() {
+            if op.result.is_none()
+                && crate::front::exc_from_raise::ll_assert_not_none_arg(&op.kind)
+                    .is_some_and(|src| src == v_payload || src == &mat_var || src == evalue)
+            {
+                drop_idxs.push(idx);
+            }
         }
         drop_idxs.sort_unstable_by(|a, b| b.cmp(a));
         drop_idxs.dedup();
@@ -29181,13 +29322,22 @@ mod unwrap_returned_scalar_shell_tests {
     }
 
     fn producer<'a>(graph: &'a FunctionGraph, var: &Variable) -> Option<&'a OpKind> {
-        graph.blocks.iter().find_map(|block| {
-            block
-                .operations
-                .iter()
-                .find(|op| op.result.as_ref() == Some(var))
-                .map(|op| &op.kind)
-        })
+        let mut cur = var.clone();
+        for _ in 0..4 {
+            let kind = graph.blocks.iter().find_map(|block| {
+                block
+                    .operations
+                    .iter()
+                    .find(|op| op.result.as_ref() == Some(&cur))
+                    .map(|op| &op.kind)
+            })?;
+            if let Some(src) = crate::front::exc_from_raise::ll_assert_not_none_arg(kind) {
+                cur = src.clone();
+                continue;
+            }
+            return Some(kind);
+        }
+        None
     }
 
     #[test]
@@ -29868,7 +30018,7 @@ mod from_residual_conversion_tests {
     }
 
     fn raised_carrier(graph: &FunctionGraph) -> Variable {
-        graph
+        let evalue = graph
             .blocks
             .iter()
             .find_map(|block| {
@@ -29882,7 +30032,13 @@ mod from_residual_conversion_tests {
                     }
                 })
             })
-            .expect("raise link")
+            .expect("raise link");
+        match producing_op(graph, &evalue)
+            .and_then(crate::front::exc_from_raise::ll_assert_not_none_arg)
+        {
+            Some(src) => src.clone(),
+            None => evalue,
+        }
     }
 
     #[test]

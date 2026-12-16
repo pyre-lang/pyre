@@ -13193,6 +13193,31 @@ impl<'a> Transformer<'a> {
             if crate::translator::rtyper::cutover::is_no_effect_external(segments) {
                 return RewriteResult::Replace(Vec::new());
             }
+            // Skip-spine leftover of `exc_from_raise` `check_not_none`:
+            // `op.simple_call(const(ll_assert_not_none), w_value)`. The
+            // rtyper hop is `debug.py` `Entry.specialize_call` →
+            // `debug_assert_not_none`; hop returns v0. `jtransform.py`
+            // `rewrite_op_debug_assert_not_none`: Variable → void
+            // `assert_not_none`; Constant → []. Residualizing the
+            // FunctionPath plants a symbolic fnaddr
+            // (`report_symbolic_residual_call_target`).
+            if crate::front::exc_from_raise::is_ll_assert_not_none_target(target) && args.len() == 1
+            {
+                let src = resolve_alias(&args[0], &self.aliases);
+                if self.renamings_constants.contains_key(&src) {
+                    return RewriteResult::Identity(src);
+                }
+                if let Some(result) = op.result.clone() {
+                    self.do_rename(result, RenameTarget::Var(src.clone()));
+                }
+                return RewriteResult::Replace(vec![SpaceOperation {
+                    result: None,
+                    kind: OpKind::LoweredBlackholeOp {
+                        opname: "assert_not_none".into(),
+                        args: vec![src.into()],
+                    },
+                }]);
+            }
             // `rewrite_op_malloc_varsize` → `new_array_clear`. Reuse the
             // `newlist_clear` oopspec path (`_handle_list_call` /
             // `do_fixed_newlist_clear` / `newlist_clear_shape`).
@@ -42700,6 +42725,56 @@ mod tests {
             RewriteResult::Identity(alias) => assert_eq!(alias, arg),
             _ => panic!("expected Identity alias to the operand"),
         }
+    }
+
+    /// Skip-spine leftover Call of `ll_assert_not_none` is
+    /// `rewrite_op_debug_assert_not_none`: Variable → void
+    /// `assert_not_none`; hop result aliases the operand
+    /// (`rtype_ll_assert_not_none` returns v0).
+    #[test]
+    fn ll_assert_not_none_leftover_call_lowers_to_assert_not_none() {
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let mut graph = FunctionGraph::new("ll_assert_not_none_skip");
+        let arg = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let result_var = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let target = CallTarget::function_path(["majit_rlib", "debug", "ll_assert_not_none"]);
+        let result_ty = ValueType::Ref(None);
+        let op = SpaceOperation {
+            result: Some(result_var.clone()),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![arg.clone()]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let rewritten = transformer.rewrite_op_direct_call(
+            &op,
+            &target,
+            std::slice::from_ref(&arg),
+            &result_ty,
+            "ll_assert_not_none_skip",
+            &mut graph,
+        );
+        match rewritten {
+            RewriteResult::Replace(ops) => {
+                assert_eq!(ops.len(), 1, "void assert_not_none only: {ops:?}");
+                assert!(ops[0].result.is_none(), "assert_not_none is void");
+                match &ops[0].kind {
+                    OpKind::LoweredBlackholeOp { opname, args } => {
+                        assert_eq!(opname, "assert_not_none");
+                        assert_eq!(args.as_slice(), [LinkArg::Value(arg.clone())]);
+                    }
+                    other => panic!("expected LoweredBlackholeOp assert_not_none, got {other:?}"),
+                }
+            }
+            _ => panic!("expected Replace(assert_not_none)"),
+        }
+        assert_eq!(
+            resolve_alias(&result_var, &transformer.aliases),
+            arg,
+            "rtype_ll_assert_not_none returns v0"
+        );
     }
 
     /// RPython `Transformer.rewrite_op_cast_opaque_ptr` aliases the

@@ -1302,6 +1302,74 @@ fn raise_path_calls_in(llbc: &'static Llbc, name: &str) -> (usize, usize, usize)
     (fused, materialise, ctors)
 }
 
+fn is_check_not_none(kind: &OpKind) -> bool {
+    match kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some("ll_assert_not_none") => true,
+        OpKind::LoweredBlackholeOp { opname, .. }
+            if opname == "assert_not_none" || opname == "debug_assert_not_none" =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_fused_zero_division(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some("pyerror_zero_division_to_exc_object")
+    )
+}
+
+/// `exc_from_raise` `check_not_none` count on each fused raise site: the
+/// raise block plus leftover of the forwarded ctor in its unique predecessor.
+fn fused_raise_path_check_counts(graph: &majit_translate::model::FunctionGraph) -> Vec<usize> {
+    graph
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        })
+        .filter(|(si, succ)| {
+            succ.operations
+                .iter()
+                .any(|op| is_fused_zero_division(&op.kind))
+                || matches!(
+                    graph.predecessors(majit_translate::model::BlockId(*si))[..],
+                    [pred] if graph.blocks[pred.0]
+                        .operations
+                        .iter()
+                        .any(|op| is_fused_zero_division(&op.kind))
+                )
+        })
+        .map(|(si, succ)| {
+            let mut n = succ
+                .operations
+                .iter()
+                .filter(|op| is_check_not_none(&op.kind))
+                .count();
+            if let [pred] = graph.predecessors(majit_translate::model::BlockId(si))[..] {
+                n += graph.blocks[pred.0]
+                    .operations
+                    .iter()
+                    .filter(|op| is_check_not_none(&op.kind))
+                    .count();
+            }
+            n
+        })
+        .collect()
+}
+
 #[test]
 fn constant_message_raise_sites_fuse_their_constructor() {
     // `list_to_tuple_value` refuses a non-list with a literal message, which
@@ -1399,6 +1467,38 @@ fn gateway_wrapper_refusals_all_residualize() {
             })
             .count();
         assert!(residuals > 0, "{name}: the refusals must survive as calls");
+    }
+}
+
+#[test]
+fn truediv_zero_division_fuses_its_constructor() {
+    // `_truediv` / `_float_truediv` raise `PyError::zero_division` with a
+    // literal message. `exc_from_raise` `check_not_none` wraps that
+    // instance; fusion must still rewrite the pair into
+    // `pyerror_zero_division_to_exc_object` so the JitCode has no
+    // `inline_call` of the transparent constructor or materialiser.
+    for name in [
+        "pyre_interpreter::objspace::descroperation::_truediv",
+        "pyre_interpreter::objspace::descroperation::_float_truediv",
+    ] {
+        let (fused, materialise, ctors) = raise_path_calls(name);
+        assert!(
+            fused > 0,
+            "{name}: literal ZeroDivisionError must fuse (fused={fused}, materialise={materialise}, ctors={ctors})"
+        );
+        assert_eq!(ctors, 0, "{name}: PyError constructor must not survive");
+        assert_eq!(
+            materialise, 0,
+            "{name}: unfused materialisation must not survive"
+        );
+        let graph = lower_function_to_runtime_edges(interp(), name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        let checks = fused_raise_path_check_counts(&graph);
+        assert!(!checks.is_empty(), "{name}: fused raise path must exist");
+        assert!(
+            checks.iter().all(|&n| n == 1),
+            "{name}: one exc_from_raise check_not_none per fused raise (counts={checks:?})"
+        );
     }
 }
 

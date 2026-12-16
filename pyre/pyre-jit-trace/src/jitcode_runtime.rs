@@ -7434,6 +7434,10 @@ mod tests {
     /// keeps the unary llop, so assembled JitCodes carry the key and the
     /// production overlay registers it next to `cast_ptr_to_int/r>i`.
     ///
+    /// `assert_not_none/r` left with them: `jtransform.py
+    /// rewrite_op_debug_assert_not_none` emits it for the instance-raise
+    /// `ll_assert_not_none`, so the production overlay registers it.
+    ///
     /// The three `getinteriorfield_gc_*` loads left without the emitted set
     /// growing: they are registered pre-emptively, not in response to an
     /// observed panic naming one of them.  Their

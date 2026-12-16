@@ -935,89 +935,20 @@ impl RPythonAnnotator {
     /// driver passes owned `Variable` references while processing a
     /// block, so this is called with `&mut v` there.
     pub fn setbinding(&self, arg: &mut Variable, s_value: SomeValue) {
-        let stored = {
+        {
             let annotation_ref = arg.annotation.borrow();
             if let Some(s_old) = annotation_ref.as_ref()
                 && !s_value.contains(s_old)
             {
-                // Dual-gate eviction still leaves some inputargs bound
-                // when the block is missing from `annotated`.
-                // `bindinputargs` (`annrpython.py`) then
-                // `setbinding`s a non-null cell over a nullable
-                // leftover. Store the join until those paths clear.
-                // A union that fails, or a join that still does not
-                // contain the old value, is the upstream assert.
-                let _guard = super::listdef::SideEffectFreeGuard::enter();
-                let widened = super::model::union(&s_value, s_old)
-                    .ok()
-                    .filter(|u| u.contains(s_old));
-                drop(_guard);
-                if let Some(widened) = widened {
-                    widened
-                } else {
-                    let where_ = self.bookkeeper.current_position_key().map(|pk| {
-                        let gname = pk
-                            .graph()
-                            .map(|g| g.borrow().name.clone())
-                            .unwrap_or_default();
-                        let op_txt = pk
-                            .block()
-                            .map(|b| {
-                                let block = b.borrow();
-                                let fmt_op = |op: &crate::flowspace::model::SpaceOperation| {
-                                    let args = op
-                                        .args
-                                        .iter()
-                                        .map(|a| {
-                                            let s = a.to_string();
-                                            if s.len() > 96 {
-                                                format!("{}…", &s[..96])
-                                            } else {
-                                                s
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!("{}({}) -> {}", op.opname, args, op.result)
-                                };
-                                let n = block.operations.len();
-                                let mut parts = vec![format!(" nops={n}")];
-                                match block.operations.get(pk.op_index) {
-                                    Some(cur) => {
-                                        parts.push(format!(" op={}", fmt_op(cur)));
-                                        if let Some(prev) = pk
-                                            .op_index
-                                            .checked_sub(1)
-                                            .and_then(|i| block.operations.get(i))
-                                        {
-                                            parts.push(format!(" prev={}", fmt_op(prev)));
-                                        }
-                                    }
-                                    None => parts.push(" op=<oob>".to_string()),
-                                }
-                                let start = pk.op_index.saturating_sub(2);
-                                let end = (pk.op_index.saturating_add(3)).min(n);
-                                for i in start..end {
-                                    parts.push(format!(" [{i}]={}", fmt_op(&block.operations[i])));
-                                }
-                                parts.join("")
-                            })
-                            .unwrap_or_else(|| " block=<none>".to_string());
-                        format!(" graph={gname} op_index={}{op_txt}", pk.op_index)
-                    });
-                    panic!(
-                        "setbinding: new value does not contain old ({:?} ⊄ {:?}) var={}{}",
-                        s_value,
-                        **s_old,
-                        arg.name(),
-                        where_.unwrap_or_default()
-                    );
-                }
-            } else {
-                s_value
+                panic!(
+                    "setbinding: new value does not contain old ({:?} ⊄ {:?}) var={}",
+                    s_value,
+                    **s_old,
+                    arg.name(),
+                );
             }
-        };
-        *arg.annotation.borrow_mut() = Some(Rc::new(stored));
+        }
+        *arg.annotation.borrow_mut() = Some(Rc::new(s_value));
     }
 
     /// RPython `warning(self, msg, pos=None)` (annrpython.py-...).
@@ -3858,100 +3789,27 @@ mod tests {
     }
 
     #[test]
-    fn setbinding_widens_incompatible_discriminant_arms() {
-        use super::super::model::{ExitCaseKey, SomeInstance, add_knowntypedata};
+    #[should_panic(expected = "setbinding: new value does not contain old")]
+    fn setbinding_rejects_can_be_none_narrowing() {
+        use super::super::model::SomeInstance;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
-        let left = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Left"))
-            .expect("Left");
-        let right = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Right"))
-            .expect("Right");
-        let recv = Rc::new(Variable::named("recv"));
-        let arm = |classdef| {
-            let mut ktd = super::super::model::KnownTypeData::new();
-            add_knowntypedata(
-                &mut ktd,
-                ExitCaseKey::Int(0),
-                std::slice::from_ref(&recv),
-                SomeValue::Instance(SomeInstance::new(
-                    Some(classdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                )),
-            );
-            let mut si = SomeInteger::new(true, false);
-            si.set_knowntypedata(ktd);
-            SomeValue::Integer(si)
-        };
-        let mut v = Variable::named("disc");
-        ann.setbinding(&mut v, arm(left));
-        ann.setbinding(&mut v, arm(right));
-        let bound = v.annotation.borrow().as_ref().map(|rc| (**rc).clone());
-        match bound {
-            Some(SomeValue::Integer(si)) => {
-                assert!(
-                    si.knowntypedata.is_none(),
-                    "incompatible variant arms drop out of the join"
-                );
-            }
-            other => panic!("expected an integer binding, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn setbinding_keeps_instantiated_variant_over_template() {
-        use super::super::model::{ExitCaseKey, SomeInstance, add_knowntypedata};
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let bk = ann.bookkeeper.clone();
-        let template = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Result::Ok"))
-            .expect("template");
-        let inst = bk
-            .getuniqueclassdef(
-                &bk.intern_class_by_qualname("result::Result<StepResult,PyError>::Ok"),
-            )
-            .expect("inst");
-        let recv = Rc::new(Variable::named("recv"));
-        let arm = |classdef| {
-            let mut ktd = super::super::model::KnownTypeData::new();
-            add_knowntypedata(
-                &mut ktd,
-                ExitCaseKey::Int(0),
-                std::slice::from_ref(&recv),
-                SomeValue::Instance(SomeInstance::new(
-                    Some(classdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                )),
-            );
-            let mut si = SomeInteger::new(true, false);
-            si.set_knowntypedata(ktd);
-            SomeValue::Integer(si)
-        };
-        let mut v = Variable::named("disc");
-        ann.setbinding(&mut v, arm(inst.clone()));
-        ann.setbinding(&mut v, arm(template));
-        let name = {
-            let bound = v.annotation.borrow();
-            let Some(SomeValue::Integer(si)) = bound.as_ref().map(|rc| rc.as_ref()) else {
-                panic!("expected integer");
-            };
-            let ktd = si.knowntypedata.as_ref().expect("refinement kept");
-            let inner = ktd.get(&ExitCaseKey::Int(0)).expect("case 0");
-            let s = inner.get(&recv).expect("receiver");
-            match s {
-                SomeValue::Instance(inst) => {
-                    inst.classdef.as_ref().expect("class").borrow().name.clone()
-                }
-                other => panic!("expected instance, got {other:?}"),
-            }
-        };
-        assert!(
-            name.contains('<'),
-            "join keeps the instantiated variant, got {name}"
-        );
+        let classdef = bk
+            .getuniqueclassdef(&bk.intern_class_by_qualname("Cls"))
+            .expect("Cls");
+        let nullable = SomeValue::Instance(SomeInstance::new(
+            Some(classdef.clone()),
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let non_null = SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let mut v = Variable::named("evalue");
+        ann.setbinding(&mut v, nullable);
+        ann.setbinding(&mut v, non_null);
     }
 
     #[test]

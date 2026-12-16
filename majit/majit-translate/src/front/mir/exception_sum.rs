@@ -916,6 +916,10 @@ fn follow_same_as(graph: &FunctionGraph, mut var: Variable) -> Variable {
             var = operand.clone();
             continue;
         }
+        if let Some(next) = crate::front::exc_from_raise::ll_assert_not_none_arg(kind) {
+            var = next.clone();
+            continue;
+        }
         if (crate::model::cast_instance_root(kind).is_some()
             || crate::model::cast_pointer_root(kind).is_some())
             && let OpKind::Call { args, .. } = kind
@@ -979,6 +983,11 @@ fn classify(graph: &FunctionGraph, mut var: Variable) -> Raised {
         };
         match kind {
             OpKind::UnaryOp { op, operand, .. } if op == "same_as" => var = operand.clone(),
+            kind if crate::front::exc_from_raise::ll_assert_not_none_arg(kind).is_some() => {
+                var = crate::front::exc_from_raise::ll_assert_not_none_arg(kind)
+                    .expect("ll_assert_not_none operand")
+                    .clone();
+            }
             OpKind::Call {
                 target:
                     CallTarget::SyntheticTransparentCtor {
@@ -1694,11 +1703,12 @@ fn exception_sum_unclassed_from_and_carrier_convert() {
 }
 
 fn from_call_arg_is_err_field(graph: &FunctionGraph, var: &Variable) -> bool {
+    let var = follow_same_as(graph, var.clone());
     let Some(OpKind::Call {
         target: CallTarget::FunctionPath { segments, .. },
         args,
         ..
-    }) = producing(graph, var)
+    }) = producing(graph, &var)
     else {
         return false;
     };

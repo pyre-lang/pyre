@@ -7129,7 +7129,7 @@ impl TraceCtx {
         // pyjitpl.py `execute(ASSERT_NOT_NONE, ...)`. Void result, never
         // pure — the funnel records it and no cpu is consulted.
         self.execute_and_record(None, OpCode::AssertNotNone, None, &[opref], None, 0);
-        // pyjitpl.py:391 `self.metainterp.heapcache.nullity_now_known(box)`.
+        // pyjitpl.py `opimpl_assert_not_none`: `heapcache.nullity_now_known(box)`.
         self.heap_cache_mut().nullity_now_known(opref);
     }
 
