@@ -383,7 +383,8 @@ fn visit_block_bound_variables(block: &Block, mut visit: impl FnMut(&Variable)) 
 /// Revert an evicted block to a pristine "never annotated" state by
 /// clearing the annotation on every Variable the annotator bound
 /// (`inputargs`, op results, `exitswitch`, and raise-link extravars).
-/// Both dual-gate eviction paths ([`AddedBlocksGuard::drop`] and
+/// Dual-gate eviction of a block whose graph is not in `fixed_graphs`
+/// ([`AddedBlocksGuard::drop`] and
 /// [`RPythonAnnotator::raise_if_subject_blocked`]) must pair every
 /// `annotated.shift_remove` with this reset: dropping a block from
 /// `annotated` while its Variables retain annotations leaves a
@@ -394,6 +395,12 @@ fn visit_block_bound_variables(block: &Block, mut visit: impl FnMut(&Variable)) 
 /// tripping the monotonicity assert `setbinding: new value does not
 /// contain old` (e.g. two TypeOf last_exception cells, or two callers
 /// of one helper passing different constant static addresses).
+///
+/// Graphs in `fixed_graphs` already hold low-level operations
+/// (`annrpython.py` `addpendingblock` fixed-graph arm). Uncommitted Drop
+/// leaves those rows and skips this reset on their blocks;
+/// `unpoison_failed_subject_callees` is the single unfix and calls this
+/// after `blocks_evicted_with_graph`.
 ///
 /// Best-effort under `try_borrow`: a panic that unwinds while a cell
 /// is borrowed degrades to a leak rather than an abort-during-unwind
@@ -461,12 +468,6 @@ pub(crate) struct AddedBlocksGuard<'a> {
     saved_class_attr_journal: Option<Option<ClassAttrJournal>>,
     saved_immutable_cache_journal: Option<Option<Vec<ImmutableCacheKey>>>,
     annotated_at_entry: std::collections::HashSet<BlockKey>,
-    /// `fixed_graphs` keys at scope entry. Dual-gate rollback restores
-    /// that set: `rtyper.py` `specialize_block` inserts on the first
-    /// block, and `annrpython.py` `addpendingblock` `if graph in
-    /// self.fixed_graphs` is only valid while those blocks stay in
-    /// `annotated`.
-    fixed_graphs_at_entry: std::collections::HashSet<GraphKey>,
     /// `links_followed` at scope entry. `flowin` records a link only
     /// after the block's ops bind (`annrpython.py` `flowin`: a
     /// `BlockedInference` on `simple_call` returns before
@@ -575,12 +576,6 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
             // with the annotation or `specialize_block` bindingreprs it.
             *self.ann.links_followed.borrow_mut() =
                 std::mem::take(&mut self.links_followed_at_entry);
-            // Dual-gate: unfix graphs this subject specialized.
-            // `addpendingblock` `if graph in self.fixed_graphs` must not
-            // outlive the `annotated` rows Drop is about to evict.
-            if let Ok(mut fixed) = self.ann.fixed_graphs.try_borrow_mut() {
-                fixed.retain(|k, _| self.fixed_graphs_at_entry.contains(k));
-            }
             // Restore only previously-seen blocks that this subject actually
             // touched. `snapshot_block_if_tracking` records the cells before
             // mergeinputargs/reflow mutates them.
@@ -623,11 +618,29 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                     .keys()
                     .any(|k| !self.annotated_at_entry.contains(k));
                 if had_new {
+                    // `addpendingblock` keeps `fixed_graphs` because those
+                    // graphs already hold low-level operations. Drop must
+                    // not `clear_block_bindings` on them;
+                    // `unpoison_failed_subject_callees` is the single unfix.
+                    let still_fixed: std::collections::HashSet<BlockKey> =
+                        match self.ann.fixed_graphs.try_borrow() {
+                            Ok(fixed) => annotated
+                                .iter()
+                                .filter_map(|(k, g)| {
+                                    g.as_ref().and_then(|gr| {
+                                        fixed.contains_key(&GraphKey::of(gr)).then(|| k.clone())
+                                    })
+                                })
+                                .collect(),
+                            Err(_) => annotated.keys().cloned().collect(),
+                        };
                     all_blocks.retain(|k, block| {
                         if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
                             return true;
                         }
-                        clear_block_bindings(block);
+                        if !still_fixed.contains(k) {
+                            clear_block_bindings(block);
+                        }
                         false
                     });
                     blocked_blocks.retain(|k, _| {
@@ -1279,7 +1292,6 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry: std::collections::HashSet::new(),
-            fixed_graphs_at_entry: std::collections::HashSet::new(),
             links_followed_at_entry: self.links_followed.borrow().clone(),
             committed: std::cell::Cell::new(true),
             parked_pending: None,
@@ -1897,8 +1909,6 @@ impl RPythonAnnotator {
             .replace(Vec::new());
         let annotated_at_entry: std::collections::HashSet<BlockKey> =
             self.annotated.borrow().keys().cloned().collect();
-        let fixed_graphs_at_entry: std::collections::HashSet<GraphKey> =
-            self.fixed_graphs.borrow().keys().cloned().collect();
         let links_followed_at_entry = self.links_followed.borrow().clone();
         AddedBlocksGuard {
             ann: self,
@@ -1908,7 +1918,6 @@ impl RPythonAnnotator {
             saved_class_attr_journal: Some(saved_class_attr_journal),
             saved_immutable_cache_journal: Some(saved_immutable_cache_journal),
             annotated_at_entry,
-            fixed_graphs_at_entry,
             links_followed_at_entry,
             committed: std::cell::Cell::new(false),
             parked_pending: None,
@@ -2012,8 +2021,9 @@ impl RPythonAnnotator {
         for bkey in &added_keys {
             // `addpendingblock` `if graph in self.fixed_graphs` keeps
             // completed blocks in `annotated`. Dual-gate
-            // `AddedBlocksGuard` Drop unfixes graphs this subject
-            // added and evicts those rows. Blocked `None` sentinels
+            // `unpoison_failed_subject_callees` is the single unfix:
+            // it drops those rows after replacing `FunctionDesc.cache`
+            // and clearing `already_seen`. Blocked `None` sentinels
             // and non-fixed added blocks leave the maps and
             // `clear_block_bindings` so they do not re-feed
             // `specialize_block`.
@@ -3983,12 +3993,13 @@ mod tests {
     }
 
     #[test]
-    fn uncommitted_scope_unfixes_graph_so_bindinputargs_can_reseed() {
+    fn uncommitted_scope_keeps_fixed_graph_until_unpoison() {
         // Dual-gate: `rtyper.py` `specialize_block` may insert the
-        // graph into `fixed_graphs` during the scope.
-        // Uncommitted Drop restores that set and
-        // `clear_block_bindings` so `annrpython.py` `bindinputargs`
-        // is the first visit.
+        // graph into `fixed_graphs` during the scope. Uncommitted Drop
+        // keeps that set (`annrpython.py` `addpendingblock` fixed-graph
+        // arm). `unpoison_failed_subject_callees` is the single unfix:
+        // it drops `fixed_graphs` and `clear_block_bindings` so
+        // `annrpython.py` `bindinputargs` is the first visit.
         use super::super::model::SomeInstance;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
@@ -4024,21 +4035,25 @@ mod tests {
             "uncommitted Drop evicts blocks this subject added"
         );
         assert!(
-            !ann.fixed_graphs
+            ann.fixed_graphs
                 .borrow()
                 .contains_key(&GraphKey::of(&graph)),
-            "uncommitted Drop restores fixed_graphs to the entry snapshot"
+            "uncommitted Drop keeps fixed_graphs for unpoison"
         );
         {
             let blk = startblock.borrow();
             match &blk.inputargs[0] {
                 Hlvalue::Variable(v) => assert!(
-                    v.annotation.borrow().is_none(),
-                    "uncommitted Drop clears bindings of a graph specialized in the scope"
+                    v.annotation.borrow().is_some(),
+                    "uncommitted Drop keeps bindings of a graph still in fixed_graphs"
                 ),
                 _ => panic!("expected variable inputarg"),
             }
         }
+        ann.fixed_graphs
+            .borrow_mut()
+            .shift_remove(&GraphKey::of(&graph));
+        clear_block_bindings(&startblock);
         ann.addpendingblock(&graph, &startblock, &[Some(non_null)]);
         let bound = {
             let blk = startblock.borrow();
