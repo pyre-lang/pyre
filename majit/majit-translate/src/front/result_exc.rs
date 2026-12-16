@@ -3351,8 +3351,6 @@ fn install_exception_sum_match(
     if let Some(pos) = plan.ok_pos {
         collapse_pos0_read(graph, plan.ok_target, pos, &name)?;
     }
-    let exc_type = graph.alloc_value_var();
-    let exc_value = graph.alloc_value_var();
     rewrite_match_shell_union(
         graph,
         &union,
@@ -3373,7 +3371,12 @@ fn install_exception_sum_match(
         None,
     )];
     for handler in plan.handlers {
-        let (target, args, exitcase) = if handler.reraise {
+        // `BlockRecorder.guessexception`: each case mints its own
+        // `last_exc_value`; `last_exception` is `Constant(case)` unless
+        // `case is Exception`.
+        let exc_value = graph.alloc_value_var();
+        let (target, args, exitcase, last_exception) = if handler.reraise {
+            let exc_type = graph.alloc_value_var();
             (
                 graph.exceptblock,
                 vec![
@@ -3381,15 +3384,17 @@ fn install_exception_sum_match(
                     LinkArg::Value(exc_value.clone()),
                 ],
                 Some(crate::model::exception_exitcase()),
+                LinkArg::Value(exc_type),
             )
         } else if let Some(host) = handler.class_host {
-            // `Constant(cls)`: the harvested class object, not a fresh
-            // `ClassDef`. `Link::new_mixed` leaves `llexitcase` unset.
+            // Harvested class object, not a fresh `ClassDef`.
+            // `Link::new_mixed` leaves `llexitcase` unset.
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
             (
                 handler.target,
                 args,
-                Some(ExitCase::Const(ConstValue::HostObject(host))),
+                Some(ExitCase::Const(ConstValue::HostObject(host.clone()))),
+                LinkArg::Const(Constant::new(ConstValue::HostObject(host))),
             )
         } else {
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
@@ -3397,11 +3402,12 @@ fn install_exception_sum_match(
                 handler.target,
                 args,
                 Some(crate::model::error_carrier_exitcase()),
+                LinkArg::Value(graph.alloc_value_var()),
             )
         };
         let mut link = Link::new_mixed(args, target, exitcase);
-        link.last_exception = Some(LinkArg::Value(exc_type.clone()));
-        link.last_exc_value = Some(LinkArg::Value(exc_value.clone()));
+        link.last_exception = Some(last_exception);
+        link.last_exc_value = Some(LinkArg::Value(exc_value));
         exits.push(link);
     }
     graph.set_control_flow_metadata(BlockId(call_block), Some(ExitSwitch::LastException), exits);
@@ -34006,5 +34012,149 @@ mod exception_sum_match_installer_tests {
         assert_eq!(exits[1].target, exits[2].target);
         assert!(exits[1].args.is_empty());
         assert!(exits[2].args.is_empty());
+    }
+
+    fn extra_variables(link: &Link) -> Vec<crate::flowspace::model::Variable> {
+        [&link.last_exception, &link.last_exc_value]
+            .into_iter()
+            .flatten()
+            .filter_map(LinkArg::as_variable)
+            .cloned()
+            .collect()
+    }
+
+    fn assert_pairwise_distinct(vars: &[crate::flowspace::model::Variable], what: &str) {
+        for (i, a) in vars.iter().enumerate() {
+            for b in vars.iter().skip(i + 1) {
+                assert_ne!(a, b, "{what}: {a:?} appears twice");
+            }
+        }
+    }
+
+    /// `checkgraph` `definevar(..., only_in_link=link)`: an extra
+    /// Variable belongs to one exception exit of the call block.
+    fn assert_call_exception_extras_are_link_local(open: &OpenMatch) {
+        let exits = call_exits(open);
+        let mut seen = Vec::new();
+        for (index, link) in exits.iter().enumerate().skip(1) {
+            assert!(
+                link.last_exception.is_some() && link.last_exc_value.is_some(),
+                "exception exit {index} missing last_exception / last_exc_value"
+            );
+            let extras = extra_variables(link);
+            for extra in &extras {
+                assert!(
+                    !seen.iter().any(|have| have == extra),
+                    "exception extra {extra:?} appears on two exits of the call block"
+                );
+                seen.push(extra.clone());
+            }
+        }
+        assert_pairwise_distinct(&seen, "call-block exception extras");
+    }
+
+    #[test]
+    fn each_exception_link_owns_its_last_exception_pair() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+            ExceptionSumVariant {
+                name: "Carrier".into(),
+                discriminant: 2,
+                payload: ExceptionSumPayload::Carrier,
+            },
+        ]);
+        let mut open = open_match("per_link_extras");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler_e, _) = open.graph.create_block_with_arg_vars(0);
+        let (handler_f, _) = open.graph.create_block_with_arg_vars(0);
+        seal(&mut open.graph, handler_e, 1);
+        seal(&mut open.graph, handler_f, 2);
+        let (arm, inputs) = open.graph.create_block_with_arg_vars(1);
+        let converted = open
+            .graph
+            .push_op_var(
+                arm,
+                OpKind::Call {
+                    target: CallTarget::method("into", None),
+                    args: vec![LinkArg::Value(inputs[0].clone())],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("into");
+        open.graph.set_return(arm, Some(converted));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![], handler_e, 0),
+                int_link(&open.graph, vec![], handler_f, 1),
+                int_link(&open.graph, vec![payload], arm, 2),
+            ],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("two handlers plus reraise lower")
+                .is_some(),
+            "two handlers plus reraise was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 4, "{}", open.graph.dump());
+        assert_call_exception_extras_are_link_local(&open);
+        for link in exits.iter().skip(1) {
+            // `exception_exitcase` is `Constant(Exception)`, also a
+            // HostObject; `guessexception` still mints a Variable there.
+            if link.exitcase == Some(crate::model::exception_exitcase()) {
+                continue;
+            }
+            if let Some(host) = exit_host(&link.exitcase) {
+                match &link.last_exception {
+                    Some(LinkArg::Const(c)) => {
+                        assert_eq!(c.value, ConstValue::HostObject(host));
+                    }
+                    other => panic!("class_host last_exception is Constant(case), got {other:?}"),
+                }
+            }
+        }
+        let reraise = exits
+            .iter()
+            .find(|link| link.exitcase == Some(crate::model::exception_exitcase()))
+            .expect("reraise");
+        assert_eq!(reraise.target, open.graph.exceptblock);
+        assert_eq!(reraise.args.len(), 2);
+        let reraise_vars: Vec<_> = reraise
+            .args
+            .iter()
+            .filter_map(LinkArg::as_variable)
+            .cloned()
+            .collect();
+        assert_eq!(reraise_vars.len(), 2);
+        assert_pairwise_distinct(&reraise_vars, "reraise args");
+        assert_eq!(
+            reraise.args[0],
+            reraise
+                .last_exception
+                .clone()
+                .expect("reraise last_exception")
+        );
+        assert_eq!(
+            reraise.args[1],
+            reraise
+                .last_exc_value
+                .clone()
+                .expect("reraise last_exc_value")
+        );
     }
 }
