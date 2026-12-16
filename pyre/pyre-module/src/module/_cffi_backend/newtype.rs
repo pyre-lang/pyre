@@ -376,18 +376,14 @@ pub fn new_array_type(mut w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectR
     );
     // `W_CTypeArray.ctptr`, re-read for the same reason as above.
     let conv = pyre_object::gc_roots::push_roots();
-    let obj_slot0 = conv.base();
-    let _ = conv.pin_root(obj);
-    let _ = conv.pin_root(ptr_roots.get(ptr_slot0));
+    let obj_slot0 = conv.pin_roots(&[obj, ptr_roots.get(ptr_slot0)]);
     let array = ctypeobj::ctype_arg(conv.get(obj_slot0))?;
     obj = conv.get(obj_slot0);
     w_ctptr = conv.get(obj_slot0 + 1);
     array.ctptr = w_ctptr;
     let roots = pyre_object::gc_roots::push_roots();
-    let pointer_slot = roots.base();
-    let _ = roots.pin_root(w_ctptr);
+    let pointer_slot = roots.pin_roots(&[w_ctptr, obj]);
     let array_slot = pointer_slot + 1;
-    let _ = roots.pin_root(obj);
     let weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(roots.get(array_slot));
     let weak_slot = array_slot + 1;
     let _ = roots.pin_root(weak);
@@ -588,9 +584,7 @@ pub fn complete_struct_or_union(
         (sflags | StructFlags::PACKED.bits(), pack)
     };
     let conv = pyre_object::gc_roots::push_roots();
-    let ctype_slot0 = conv.base();
-    let _ = conv.pin_root(w_ctype);
-    let _ = conv.pin_root(w_fields);
+    let ctype_slot0 = conv.pin_roots(&[w_ctype, w_fields]);
     let ct = ctypeobj::ctype_arg(conv.get(ctype_slot0))?;
     w_ctype = conv.get(ctype_slot0);
     w_fields = conv.get(ctype_slot0 + 1);
@@ -1154,12 +1148,11 @@ pub fn build_function_type(
         }
     }
     let roots_conv = pyre_object::gc_roots::push_roots();
-    let result_slot = roots_conv.base();
-    let _ = roots_conv.pin_root(w_fresult);
-    let fargs_base = result_slot + 1;
-    for &w_farg in fargs {
-        let _ = roots_conv.pin_root(w_farg);
-    }
+    // `push_roots(hop)` publishes the whole livevar set before the first
+    // forwarding query (`shadowstack.py`): two slices, one normalize.
+    let result_slot = roots_conv.publish(&[w_fresult]);
+    let fargs_base = roots_conv.publish(fargs);
+    roots_conv.normalize(result_slot, 1 + fargs.len());
     let fresult = ctypeobj::ctype_arg(roots_conv.get(result_slot))?;
     let mut fargs_live = vec![pyre_object::PY_NULL; fargs.len()];
     pyre_object::gc_roots::shadow_stack_copy_range(fargs_base, &mut fargs_live);

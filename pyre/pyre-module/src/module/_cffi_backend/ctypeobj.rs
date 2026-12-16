@@ -668,9 +668,7 @@ pub(crate) fn pyerror_convert_error_to_exc_object(
 #[pyre_macros::gc_roots]
 pub fn cast(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let ctype_slot = roots.base();
-    let _ = roots.pin_root(w_ctype);
-    let _ = roots.pin_root(w_ob);
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_ob]);
     let ct = ctype_arg(roots.get(ctype_slot))?;
     w_ctype = roots.get(ctype_slot);
     w_ob = roots.get(ctype_slot + 1);
@@ -697,10 +695,7 @@ pub fn newp_with_allocator(
     mut w_allocator: PyObjectRef,
 ) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let ctype_slot = roots.base();
-    let _ = roots.pin_root(w_ctype);
-    let _ = roots.pin_root(w_init);
-    let _ = roots.pin_root(w_allocator);
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_init, w_allocator]);
     let ct = ctype_arg(roots.get(ctype_slot))?;
     w_ctype = roots.get(ctype_slot);
     w_init = roots.get(ctype_slot + 1);

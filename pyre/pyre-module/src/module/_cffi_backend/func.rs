@@ -226,9 +226,7 @@ pub fn direct_typeoffsetof(
     following: bool,
 ) -> Result<(PyObjectRef, i64), PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let ctype_slot = roots.base();
-    let _ = roots.pin_root(w_ctype);
-    let _ = roots.pin_root(w_field_or_index);
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_field_or_index]);
     let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
     w_field_or_index = roots.get(ctype_slot + 1);
     if unsafe { pyre_object::unicodeobject::is_str(w_field_or_index) } {

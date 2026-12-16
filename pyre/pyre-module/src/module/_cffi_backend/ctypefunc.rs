@@ -325,14 +325,12 @@ fn do_call_fargs(
     args_w: &[PyObjectRef],
 ) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let fargs_slot = roots.base();
-    let _ = roots.pin_root(w_fargs);
+    // `push_roots(hop)` publishes the whole livevar set before the first
+    // forwarding query (`shadowstack.py`): two slices, one normalize.
+    let fargs_slot = roots.publish(&[w_fargs, w_fresult]);
     let fresult_slot = fargs_slot + 1;
-    let _ = roots.pin_root(w_fresult);
-    let args_slot = fresult_slot + 1;
-    for &w_arg in args_w {
-        let _ = roots.pin_root(w_arg);
-    }
+    let args_slot = roots.publish(args_w);
+    roots.normalize(fargs_slot, 2 + args_w.len());
     let fresult = ctypeobj::ctype_arg(roots.get(fresult_slot))?;
     let size = unsafe { exchange_size(cif) };
     let buffer = cdataobj::raw_malloc_varsize_char(size);
