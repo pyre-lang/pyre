@@ -6701,100 +6701,73 @@ mod fast_bump_type_filter_tests {
 
     #[test]
     fn non_singleton_cursor_handoff_and_freeze_do_not_publish_bump() {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let _lock = GUARD_HOOKS_TEST_LOCK.lock();
         if !gc_sync::is_initialized() {
             gc_sync::store_singleton(Box::new(collector::MiniMarkGC::new()));
         }
-        struct RestoreSingletonBump {
-            free_addr: usize,
-            top_addr: usize,
-            large: usize,
-            type_info_base: usize,
-            type_info_len: usize,
-        }
-        impl Drop for RestoreSingletonBump {
-            fn drop(&mut self) {
-                PUBLISHED_BUMP
-                    .free_addr
-                    .store(self.free_addr, std::sync::atomic::Ordering::Release);
-                PUBLISHED_BUMP
+        let published_cursor = || {
+            (
+                PUBLISHED_BUMP.free_addr.load(Acquire),
+                PUBLISHED_BUMP.top_addr.load(Acquire),
+            )
+        };
+        let published_type_info = || {
+            (
+                PUBLISHED_BUMP.type_info_base.load(Acquire),
+                PUBLISHED_BUMP.type_info_len.load(Acquire),
+            )
+        };
+        let type_info_before = published_type_info();
+
+        // Other tests hand the singleton cursor between their own threads at
+        // any moment (`gc_thread_run`, `rgil::release`, a test thread's exit
+        // returning it to the fallback pair), and each hand-off republishes
+        // the singleton bump. So the cursor words are checked against the
+        // local collector's own, not against a snapshot. The hand-off runs
+        // on a fresh thread: claiming on a thread that installed the
+        // singleton would overwrite the singleton's live cursor words.
+        std::thread::spawn(move || {
+            let mut local = collector::MiniMarkGC::new();
+            let _ = local.register_type(TypeInfo::simple(16));
+            local.freeze_types();
+            let local_cursor = |gc: &collector::MiniMarkGC| {
+                let (free, top, _) = GcAllocator::malloc_fast_bump_addrs(gc).unwrap();
+                (free, top)
+            };
+
+            local.claim_this_thread_cursor();
+            assert_ne!(published_cursor(), local_cursor(&local));
+            local.release_cursor_to_fallback();
+            assert_ne!(published_cursor(), local_cursor(&local));
+            assert_eq!(published_type_info(), type_info_before);
+
+            // `republish_singleton_bump` must never publish a frozen
+            // type-info table either (that belongs to `freeze_types` /
+            // `publish_singleton_nursery`). It does publish `local`'s cursor
+            // words; put back what it replaced unless a hand-off has since
+            // published the singleton's again.
+            let (free, top) = published_cursor();
+            let large = PUBLISHED_BUMP.large.load(Acquire);
+            let (local_free, local_top) = local_cursor(&local);
+            republish_singleton_bump(&local);
+            assert_eq!(published_type_info(), type_info_before);
+            assert_ne!(Some(published_type_info()), local.frozen_type_info_table());
+            if PUBLISHED_BUMP
+                .free_addr
+                .compare_exchange(local_free, free, AcqRel, Acquire)
+                .is_ok()
+            {
+                let _ = PUBLISHED_BUMP
                     .top_addr
-                    .store(self.top_addr, std::sync::atomic::Ordering::Release);
+                    .compare_exchange(local_top, top, AcqRel, Acquire);
                 PUBLISHED_BUMP
                     .large
-                    .store(self.large, std::sync::atomic::Ordering::Release);
-                PUBLISHED_BUMP
-                    .type_info_len
-                    .store(self.type_info_len, std::sync::atomic::Ordering::Release);
-                PUBLISHED_BUMP
-                    .type_info_base
-                    .store(self.type_info_base, std::sync::atomic::Ordering::Release);
+                    .store(large, std::sync::atomic::Ordering::Release);
             }
-        }
-        let before_all = RestoreSingletonBump {
-            free_addr: PUBLISHED_BUMP
-                .free_addr
-                .load(std::sync::atomic::Ordering::Acquire),
-            top_addr: PUBLISHED_BUMP
-                .top_addr
-                .load(std::sync::atomic::Ordering::Acquire),
-            large: PUBLISHED_BUMP
-                .large
-                .load(std::sync::atomic::Ordering::Acquire),
-            type_info_base: PUBLISHED_BUMP
-                .type_info_base
-                .load(std::sync::atomic::Ordering::Acquire),
-            type_info_len: PUBLISHED_BUMP
-                .type_info_len
-                .load(std::sync::atomic::Ordering::Acquire),
-        };
-        let before = (
-            before_all.free_addr,
-            before_all.top_addr,
-            before_all.type_info_base,
-            before_all.type_info_len,
-        );
-        let _restore = before_all;
-
-        let mut local = collector::MiniMarkGC::new();
-        let _ = local.register_type(TypeInfo::simple(16));
-        local.freeze_types();
-
-        local.claim_this_thread_cursor();
-        local.release_cursor_to_fallback();
-        let after_cursor = (
-            PUBLISHED_BUMP
-                .free_addr
-                .load(std::sync::atomic::Ordering::Acquire),
-            PUBLISHED_BUMP
-                .top_addr
-                .load(std::sync::atomic::Ordering::Acquire),
-            PUBLISHED_BUMP
-                .type_info_base
-                .load(std::sync::atomic::Ordering::Acquire),
-            PUBLISHED_BUMP
-                .type_info_len
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        assert_eq!(after_cursor, before);
-
-        // `republish_singleton_bump` must never publish a frozen type-info
-        // table either (that belongs to `freeze_types` /
-        // `publish_singleton_nursery`).
-        republish_singleton_bump(&local);
-        let after_republish_ti = (
-            PUBLISHED_BUMP
-                .type_info_base
-                .load(std::sync::atomic::Ordering::Acquire),
-            PUBLISHED_BUMP
-                .type_info_len
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        assert_eq!(after_republish_ti, (before.2, before.3));
-        assert_ne!(
-            Some((after_republish_ti.0, after_republish_ti.1)),
-            local.frozen_type_info_table()
-        );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
