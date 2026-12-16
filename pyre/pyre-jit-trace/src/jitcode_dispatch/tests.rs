@@ -16379,6 +16379,32 @@ fn jitcode_closes_root_scope(jc: &majit_jitcode::jitcode::JitCode, depth: usize)
     })
 }
 
+fn path_is_root_stack_open(path: &str) -> bool {
+    path.contains("push_roots") || path.contains("pin_root") || path.contains("shadow_stack_push")
+}
+
+/// Residual root-stack open or pin in this body, or in an `inline_call`
+/// callee the walk enters.
+fn jitcode_opens_root_scope(jc: &majit_jitcode::jitcode::JitCode, depth: usize) -> bool {
+    if jitcode_fnaddr_paths(jc)
+        .iter()
+        .any(|path| path_is_root_stack_open(path))
+    {
+        return true;
+    }
+    if crate::jitcode_runtime::decoded_ops(&jc.code).any(|op| path_is_root_stack_open(op.opname)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    crate::jitcode_runtime::decoded_ops(&jc.code).any(|op| {
+        inline_call_callee_index(&jc.code, &op)
+            .and_then(crate::jitcode_runtime::get_jitcode_ref_by_index)
+            .is_some_and(|callee| jitcode_opens_root_scope(callee, depth - 1))
+    })
+}
+
 #[test]
 fn key_error_with_key_jitcode_closes_its_root_scope() {
     // `PyError::key_error_with_key` builds a `RootedItems` whose
@@ -16386,7 +16412,8 @@ fn key_error_with_key_jitcode_closes_its_root_scope() {
     // (`root_scope_close_word`). rustc drop glue of that aggregate is
     // the field destructor; the jitcode must residualise the same close
     // or `inline_call` the `drop_in_place` that does (`shadowstack.py`
-    // `pop_roots`).
+    // `pop_roots`). A bracket `shadow_stack_erase` scalar-replaced has
+    // neither the open nor the close.
     let name = "pyre_interpreter::error::<Impl>::key_error_with_key";
     let jc = crate::jitcode_runtime::pathed_jitcode(name)
         .or_else(|| crate::jitcode_runtime::named_jitcode("key_error_with_key"))
@@ -16403,8 +16430,8 @@ fn key_error_with_key_jitcode_closes_its_root_scope() {
     let calls = jitcode_named_calls(&jc.code);
     eprintln!("{name} named calls: {calls:?}");
     assert!(
-        jitcode_closes_root_scope(&jc, 4),
-        "{name} must residualise root_scope_close_word or inline the native drop glue; relocs={relocs:?} ops={ops:?} calls={calls:?}"
+        jitcode_closes_root_scope(&jc, 4) || !jitcode_opens_root_scope(&jc, 4),
+        "{name} must residualise root_scope_close_word, inline the native drop glue, or erase the bracket; relocs={relocs:?} ops={ops:?} calls={calls:?}"
     );
 }
 
