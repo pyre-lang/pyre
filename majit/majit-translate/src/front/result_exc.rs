@@ -2327,7 +2327,10 @@ fn collect_match_shell_union(
 }
 
 /// Variant tag of every non-reraise arm whose handler region contains
-/// `block`. `None` when several variants reach the block: a
+/// `block`. A handler reaches `block` when any of its root slots in
+/// `slots` has `block` in `collect_shell_region` (`FrameState.getoutputargs`
+/// keeps every argument position). A root with no slot still reaches
+/// itself. `None` when several variants reach the block: a
 /// `__discriminant` of the sum is then not a constant
 /// (`BlockRecorder.guessexception`).
 fn unique_sum_disc_for_block(
@@ -2342,10 +2345,13 @@ fn unique_sum_disc_for_block(
             continue;
         }
         let root = handler.target.0;
-        let reaches = if let Some((_, shell)) = slots.iter().find(|(seen, _)| *seen == root) {
-            collect_shell_region(graph, root, shell)
-                .iter()
-                .any(|(seen, _)| *seen == block)
+        let reaches = if slots.iter().any(|(seen, _)| *seen == root) {
+            slots.iter().any(|(seen, shell)| {
+                *seen == root
+                    && collect_shell_region(graph, root, shell)
+                        .iter()
+                        .any(|(region, _)| *region == block)
+            })
         } else {
             root == block
         };
@@ -31964,6 +31970,113 @@ mod exception_sum_match_installer_tests {
             "{}",
             open.graph.dump()
         );
+    }
+
+    #[test]
+    fn duplicate_handler_shell_later_slot_sum_disc_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("dup_handler_later_slot_sum_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let succ_disc = read_field(&mut open.graph, succ, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(succ_disc));
+        open.graph.set_goto(handler, succ, vec![inputs[1].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone(), open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("duplicate handler shell later slot lowers")
+                .is_some(),
+            "duplicate handler shell later slot was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let succ = open.graph.blocks[handler.0].exits[0].target;
+        assert!(
+            no_named_field_read(&open.graph, succ, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_const_int(&open.graph, succ),
+            Some(0),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn later_slot_and_first_slot_mixed_sum_disc_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("later_and_first_slot_mixed_sum_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler0, inputs0) = open.graph.create_block_with_arg_vars(2);
+        let (handler1, inputs1) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler0, OpKind::ConstInt(90), true)
+            .expect("const");
+        let _ = open
+            .graph
+            .push_op_var(handler1, OpKind::ConstInt(91), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let succ_disc = read_field(&mut open.graph, succ, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(succ_disc));
+        open.graph
+            .set_goto(handler0, succ, vec![inputs0[1].clone()]);
+        open.graph
+            .set_goto(handler1, succ, vec![inputs1[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(
+                    &open.graph,
+                    vec![open.err_shell.clone(), open.err_shell.clone()],
+                    handler0,
+                    0,
+                ),
+                int_link(&open.graph, vec![open.err_shell.clone()], handler1, 1),
+            ],
+        );
+        assert_refused(&mut open, &sum, "discriminant is not unique");
     }
 
     #[test]
