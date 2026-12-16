@@ -1654,14 +1654,12 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
         // `helper_subwalk_level` left unpushed (`NoHelper`) are still this
         // walk (`transparent_helper_subwalk`).
         // A non-exception guard in an unpublished portal helper
-        // (`HelperChain::NoHelper`) uses the same numbering when every
-        // helper section has a resume marker that
-        // `helper_resume_reaches_blocker` cannot reach; `resume.py
-        // blackhole_from_resumedata` then runs that section from the
-        // guard. A missing marker or a residual blocker falls through to
-        // CALL-boundary collapse unless a heap-writing residual or
-        // journaled live-heap effect has already run since the CALL, in
-        // which case the guard is refused.
+        // (`HelperChain::NoHelper`) numbers paused callers plus live helper
+        // sections (`looked_inside_helper_resume_frames`,
+        // `call_entry_parent=false`). `resume.py blackhole_from_resumedata`
+        // rebuilds one blackhole frame per section;
+        // `blackhole.py _setup_return_value_*` writes the helper return into
+        // the caller's CALL destination register.
         // A helper whose return is not the CALL's result (`HelperReturn::Converted`
         // / `CalleePrologue`, or a boxed `'v'` `call_entry_helper_chain`) still
         // collapses to that CALL entry, as `helper_subwalk_level` does: no
@@ -1673,28 +1671,32 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
         if ctx.fbw_mode.transparent_helper_subwalk && helper_chain == HelperChain::NoHelper {
             let converted = unpublished_helper_resumes_at_call_entry(ctx);
             if !converted {
-                let frames = looked_inside_helper_resume_frames(
+                match looked_inside_helper_resume_frames(
                     ctx,
                     op_pc,
                     after_residual_call,
                     &scope,
                     parent_frames.clone(),
                     false,
-                );
-                let helper_sections_ok = match &frames {
-                    Ok(frames) => helper_sections_have_unblocked_markers(frames),
-                    Err(_) => false,
-                };
-                if let (Ok(frames), true) = (frames, helper_sections_ok) {
-                    if fbw_debug_abort_enabled() {
-                        eprintln!("[looked-inside-guard] frames op_pc={op_pc}");
+                ) {
+                    Ok(frames) => {
+                        if fbw_debug_abort_enabled() {
+                            eprintln!("[looked-inside-guard] frames op_pc={op_pc}");
+                        }
+                        return walker_capture_transparent_helper_snapshot(
+                            ctx,
+                            op_pc,
+                            frames,
+                            scope.guard_stamp,
+                        );
                     }
-                    return walker_capture_transparent_helper_snapshot(
-                        ctx,
-                        op_pc,
-                        frames,
-                        scope.guard_stamp,
-                    );
+                    Err(err) => {
+                        if fbw_debug_abort_enabled() {
+                            eprintln!(
+                                "[looked-inside-guard] frames-err site=noHelper op_pc={op_pc} err={err:?}"
+                            );
+                        }
+                    }
                 }
             }
             let heap_moved = ctx
@@ -5614,24 +5616,6 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
     Ok(frames)
 }
 
-/// Every helper section has a `resume_marker_jit_pc` that
-/// [`helper_resume_reaches_blocker`] cannot reach. Python frames pass.
-/// `resume.py` `blackhole_from_resumedata` rebuilds every encoded section
-/// and runs it from its saved pc without such a scan. The scan stands in
-/// for pyre lowering gaps the blackhole cannot execute (a symbolic fnaddr,
-/// an `abort/` region); closing those gaps retires it.
-fn helper_sections_have_unblocked_markers(frames: &[InlineParentFrame]) -> bool {
-    frames.iter().all(|f| {
-        if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
-            return true;
-        }
-        match f.resume_marker_jit_pc {
-            Some(pc) => !helper_resume_reaches_blocker(f.jitcode_index as usize, pc, None),
-            None => false,
-        }
-    })
-}
-
 /// Assemble the numbered helper frames at `op_pc` and whether they are
 /// runnable: `capture_resumedata` can number the helper section at this
 /// guard, so the blackhole resumes inside the helper rather than at the
@@ -6768,12 +6752,11 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
     if ctx.fbw_mode.transparent_helper_subwalk {
         // `pyjitpl.py` `MetaInterp.capture_resumedata` / `opencoder.py`
         // `Trace.capture_resumedata` number every `MIFrame`, including the
-        // innermost executing helper. A CallResult helper whose
-        // innermost Python parent is a dest-cleared after-CALL leftover
-        // (`innermost_python_in_a_call_leftover`) is numbered with its
-        // unpublished ancestors (`looked_inside_helper_resume_frames`,
-        // `call_entry_parent=false`): `blackhole.py` `_setup_return_value_r`
-        // fills that dest from the helper section.
+        // innermost executing helper. A CallResult helper is numbered with
+        // paused callers plus live helper sections
+        // (`looked_inside_helper_resume_frames`, `call_entry_parent=false`):
+        // `blackhole.py` `_setup_return_value_r` fills the CALL dest from
+        // the helper section.
         // A CALL-entry parent (`Backxlat`) keeps the CALL-entry image because
         // the parent walk owns the conversion, e.g.
         // `binary_slice_values_inner` → `w_str_from_storage_and_length`,
@@ -6781,14 +6764,7 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
         // A `Converted` / `CalleePrologue` return, a converted driver ancestor or a
         // `call_entry_helper_chain` walk is not the CALL's result
         // (`unpublished_helper_resumes_at_call_entry`), as in the NoHelper arm.
-        // A missing marker or a remaining body that
-        // `helper_resume_reaches_blocker` can reach keeps `parent_frames`
-        // unchanged; the leftover then collapses/refuses in
-        // `walker_capture_transparent_helper_snapshot`.
-        let leftover = parent_frames
-            .last()
-            .is_some_and(innermost_python_in_a_call_leftover);
-        let parent_frames = if !unpublished_helper_resumes_at_call_entry(ctx) && leftover {
+        let parent_frames = if !unpublished_helper_resumes_at_call_entry(ctx) {
             match looked_inside_helper_resume_frames(
                 ctx,
                 callee_op_pc,
@@ -6797,8 +6773,15 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
                 parent_frames.clone(),
                 false,
             ) {
-                Ok(frames) if helper_sections_have_unblocked_markers(&frames) => frames,
-                _ => parent_frames,
+                Ok(frames) => frames,
+                Err(err) => {
+                    if fbw_debug_abort_enabled() {
+                        eprintln!(
+                            "[looked-inside-guard] frames-err site=multiFrame op_pc={callee_op_pc} err={err:?}"
+                        );
+                    }
+                    parent_frames
+                }
             }
         } else {
             parent_frames
