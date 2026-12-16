@@ -341,7 +341,7 @@ fn same_struct_identity(a: &str, b: &str) -> bool {
 /// `SomeValue::Object` enum variant wraps this struct directly; every
 /// other `SomeXxx` struct embeds it as `pub base: SomeObject` so
 /// upstream's `super().__init__()` behaviour is preserved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SomeObject {
     /// RPython `self.const_box`. Populated via the
     /// `ConstAccessDelegator` when `self.const = xyz` is assigned;
@@ -354,6 +354,38 @@ pub struct SomeObject {
     /// is a trivial accessor.
     pub immutable: bool,
 }
+
+fn annotation_const_eq(a: &Option<Constant>, b: &Option<Constant>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (&a.value, &b.value) {
+            (
+                crate::flowspace::model::ConstValue::LLPtr(p),
+                crate::flowspace::model::ConstValue::LLPtr(q),
+            ) => {
+                // `model.py` `SomeObject.__eq__` is class + `__dict__`.
+                // `bookkeeper.py` `immutablevalue` does `result.const = x`
+                // so the dict holds the raw `_ptr`; `_ptr.__eq__`
+                // (`lltype.py`) compares `_obj`. Null-null of the same
+                // TYPE is equal. Skip `_ptr.__eq__` when TYPE differs so
+                // `SomePtr` field order cannot panic before `ll_ptrtype`.
+                p._TYPE == q._TYPE && p.as_ref() == q.as_ref()
+            }
+            _ => a == b,
+        },
+        _ => false,
+    }
+}
+
+impl PartialEq for SomeObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.knowntype == other.knowntype
+            && self.immutable == other.immutable
+            && annotation_const_eq(&self.const_box, &other.const_box)
+    }
+}
+
+impl Eq for SomeObject {}
 
 impl SomeObject {
     pub fn new(knowntype: KnownType, immutable: bool) -> Self {
@@ -6421,6 +6453,35 @@ mod tests {
         );
         assert!(u.contains(&p1), "non-const SomePtr must contain const p1");
         assert!(u.contains(&p2), "non-const SomePtr must contain const p2");
+    }
+
+    #[test]
+    fn someptr_null_funcptr_constants_of_same_type_are_equal() {
+        // `bookkeeper.py` `immutablevalue` `result.const = x`;
+        // `model.py` `SomeObject.__eq__` / `_ptr.__eq__` (`lltype.py`).
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            _ptr, FuncType, LowLevelType, Ptr, PtrTarget,
+        };
+        let ll_ptrtype = Ptr {
+            TO: PtrTarget::Func(FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Void,
+            }),
+        };
+        let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        let p2 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        assert_ne!(p1._hashable_identity(), p2._hashable_identity());
+        let mut a = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
+        let mut b = SomeValue::Ptr(SomePtr::new(ll_ptrtype));
+        a.set_const_box(Constant::new(crate::flowspace::model::ConstValue::LLPtr(
+            Box::new(p1),
+        )));
+        b.set_const_box(Constant::new(crate::flowspace::model::ConstValue::LLPtr(
+            Box::new(p2),
+        )));
+        assert_eq!(a, b);
+        assert!(a.contains(&b));
+        assert!(b.contains(&a));
     }
 
     #[test]

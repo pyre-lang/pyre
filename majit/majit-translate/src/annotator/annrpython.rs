@@ -3955,6 +3955,46 @@ mod tests {
     }
 
     #[test]
+    fn setbinding_accepts_structurally_equal_funcptr_constants() {
+        // `bookkeeper.py` `immutablevalue` `result.const = x` stores the
+        // raw `_ptr`. `SomeObject.__eq__` (`model.py`) then uses
+        // `_ptr.__eq__` (`lltype.py`): two nulls of the same TYPE are
+        // equal, so `SomeObject.contains` short-circuits and
+        // `setbinding` accepts the second constant.
+        use crate::annotator::model::SomePtr;
+        use crate::flowspace::model::Constant;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            _ptr, FuncType, LowLevelType, Ptr, PtrTarget,
+        };
+        let ll_ptrtype = Ptr {
+            TO: PtrTarget::Func(FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Void,
+            }),
+        };
+        let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        let p2 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        assert_ne!(
+            p1._hashable_identity(),
+            p2._hashable_identity(),
+            "two _ptr::__init__ mint distinct identities"
+        );
+        assert_eq!(p1, p2, "_ptr.__eq__ null-null of the same TYPE");
+        let mut s1 = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
+        let mut s2 = SomeValue::Ptr(SomePtr::new(ll_ptrtype));
+        s1.set_const_box(Constant::new(ConstValue::LLPtr(Box::new(p1))));
+        s2.set_const_box(Constant::new(ConstValue::LLPtr(Box::new(p2))));
+        assert!(
+            s2.contains(&s1),
+            "structurally equal funcptr constants contain each other"
+        );
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let mut v = Variable::named("fn");
+        ann.setbinding(&mut v, s1);
+        ann.setbinding(&mut v, s2);
+    }
+
+    #[test]
     fn gettype_variable_returns_knowntype_or_object() {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let mut v = Variable::named("x");

@@ -1462,11 +1462,19 @@ fn forward_exception(
     let Some(current) = exc else {
         return (None, narrow_payload);
     };
-    if narrow_payload
-        && let Some(payload) = pos0_read_var(graph, block, &current)
-        && let Some(next) = forward_var(graph, &payload, link)
-    {
-        return (Some(next), false);
+    if narrow_payload {
+        let extracts = pos0_extracts_of(graph, block, &current).unwrap_or_default();
+        for extract in &extracts {
+            if let Some(next) = forward_var(graph, &extract.result, link) {
+                return (Some(next), false);
+            }
+        }
+        if extracts.is_empty()
+            && let Some(payload) = pos0_read_var(graph, block, &current)
+            && let Some(next) = forward_var(graph, &payload, link)
+        {
+            return (Some(next), false);
+        }
     }
     if let Some(next) = forward_var(graph, &current, link) {
         return (Some(next), narrow_payload);
@@ -1493,6 +1501,13 @@ fn tests_caught_exception(
     caught: &Variable,
 ) -> bool {
     if aliases_var(graph, obj, caught) {
+        return true;
+    }
+    if let Ok(extracts) = pos0_extracts_of(graph, block, caught)
+        && extracts
+            .iter()
+            .any(|extract| aliases_var(graph, obj, &extract.result))
+    {
         return true;
     }
     pos0_read_var(graph, block, caught).is_some_and(|payload| aliases_var(graph, obj, &payload))
@@ -1829,8 +1844,14 @@ fn into_aliases_caught(
     caught: Option<&Variable>,
     operand: &Variable,
 ) -> bool {
+    let extracts = caught
+        .and_then(|current| pos0_extracts_of(graph, block, current).ok())
+        .unwrap_or_default();
     let narrowed = caught.and_then(|current| pos0_read_var(graph, block, current));
     caught.is_some_and(|current| aliases_var(graph, operand, current))
+        || extracts
+            .iter()
+            .any(|extract| aliases_var(graph, operand, &extract.result))
         || narrowed
             .as_ref()
             .is_some_and(|current| aliases_var(graph, operand, current))
@@ -2705,7 +2726,7 @@ fn collapse_one_shell_pos0(
     let Some(idx) = op_index_with_result(graph, block, result) else {
         return Ok(());
     };
-    drop_ops_and_remap_result(graph, block, idx, None, onto, name)?;
+    drop_ops_and_remap_result(graph, block, &[idx], None, onto, name)?;
     Ok(())
 }
 
@@ -12198,21 +12219,15 @@ fn err_payload_is_dead(graph: &FunctionGraph, exit: &Link, r: &Variable) -> bool
     };
     walk.reads.iter().all(|(block, pos)| {
         let carrier = graph.blocks[*block].inputargs[*pos].clone();
-        let Some(result) = graph.blocks[*block]
-            .operations
-            .iter()
-            .find_map(|op| match &op.kind {
-                OpKind::FieldRead { base, field, .. }
-                    if base == &carrier && field.name == "__pos_0" && op.result.is_some() =>
-                {
-                    op.result.clone()
-                }
-                _ => None,
-            })
-        else {
+        let Ok(extracts) = pos0_extracts_of(graph, *block, &carrier) else {
             return false;
         };
-        !variable_is_used(graph, &result)
+        if extracts.is_empty() {
+            return false;
+        }
+        extracts
+            .iter()
+            .all(|extract| !variable_is_used(graph, &extract.result))
     })
 }
 
@@ -14220,10 +14235,14 @@ fn plan_rebuilt_shell_match_group(
             }
         }
     }
+    // A join both arms reach with a dead Result phi (`FrameAnchor::live`)
+    // is not a shared unwrap. `ExceptionTransformer.transform_completely`
+    // still remaps each arm's payload extracts. Overlap of `__pos_0`
+    // read blocks is the dual-unwrap.
     if ok_walk
-        .visited
+        .reads
         .iter()
-        .any(|block| err_walk.visited.contains(block))
+        .any(|(b, _)| err_walk.reads.iter().any(|(e, _)| e == b))
     {
         return Err("rebuilt shell Ok and Err arms share a block".to_string());
     }
@@ -14239,8 +14258,8 @@ fn plan_rebuilt_shell_match_group(
     }
     let mut collapses = Vec::new();
     for (block, pos) in ok_walk.reads.iter().chain(err_walk.reads.iter()) {
-        let Some(read_result) = classify_pos0_carrier(graph, *block, *pos, "rebuilt shell match")?
-        else {
+        let read_results = classify_pos0_carrier(graph, *block, *pos, "rebuilt shell match")?;
+        if read_results.is_empty() {
             return Err(format!(
                 "rebuilt shell match: block {block} __pos_0 read vanished before collapse"
             ));
@@ -14249,7 +14268,7 @@ fn plan_rebuilt_shell_match_group(
         collapses.push(Pos0Collapse {
             block: *block,
             carrier,
-            read_result,
+            read_results,
         });
     }
     let merged_inputs: Vec<Variable> = graph.blocks[m]
@@ -14532,26 +14551,70 @@ fn value_occurrences(args: &[LinkArg], var: &Variable) -> usize {
         .count()
 }
 
+struct Pos0Extract {
+    index: usize,
+    result: Variable,
+    owner_root: Option<String>,
+}
+
+/// Same-owner `__pos_0` FieldReads of `carrier` in `block`.
+/// The payload is one value (`exc_from_raise`); every extract is that value
+/// (`ExceptionTransformer.transform_completely`).
+fn pos0_extracts_of(
+    graph: &FunctionGraph,
+    block: usize,
+    carrier: &Variable,
+) -> Result<Vec<Pos0Extract>, String> {
+    let mut extracts = Vec::new();
+    let mut owner: Option<Option<String>> = None;
+    for (index, op) in graph.blocks[block].operations.iter().enumerate() {
+        let OpKind::FieldRead { base, field, .. } = &op.kind else {
+            continue;
+        };
+        if base != carrier || field.name != "__pos_0" {
+            continue;
+        }
+        match &owner {
+            None => owner = Some(field.owner_root.clone()),
+            Some(prev) if prev == &field.owner_root => {}
+            Some(_) => {
+                return Err(format!("block {block} reads __pos_0 of different owners"));
+            }
+        }
+        let Some(result) = op.result.clone() else {
+            return Err(format!("block {block} __pos_0 read has no result"));
+        };
+        extracts.push(Pos0Extract {
+            index,
+            result,
+            owner_root: field.owner_root.clone(),
+        });
+    }
+    Ok(extracts)
+}
+
 struct Pos0Collapse {
     block: usize,
     carrier: Variable,
-    read_result: Variable,
+    read_results: Vec<Variable>,
 }
 
 /// The checks of [`collapse_pos0_read`] with no graph edit.
-/// `Some` is the `__pos_0` read's result; `None` is a discarded payload.
+/// Empty is a discarded payload. Several same-owner `__pos_0` extracts of
+/// one carrier are one payload (`ExceptionTransformer.transform_completely`
+/// remaps every extract of T).
 fn classify_pos0_carrier(
     graph: &FunctionGraph,
     block: usize,
     pos: usize,
     name: &str,
-) -> Result<Option<Variable>, String> {
+) -> Result<Vec<Variable>, String> {
     let carrier = graph.blocks[block]
         .inputargs
         .get(pos)
         .cloned()
         .ok_or_else(|| format!("{name}: continue target lacks inputarg {pos}"))?;
-    let mut read_result = None;
+    let extracts = pos0_extracts_of(graph, block, &carrier)?;
     for op in &graph.blocks[block].operations {
         if !op_operand_vars(&op.kind)
             .iter()
@@ -14559,47 +14622,39 @@ fn classify_pos0_carrier(
         {
             continue;
         }
-        match &op.kind {
+        let is_pos0 = matches!(
+            &op.kind,
+            OpKind::FieldRead { base, field, .. }
+                if base == &carrier && field.name == "__pos_0"
+        );
+        if !is_pos0 {
+            return Err(format!(
+                "{name}: continue target block {block} uses the ControlFlow \
+                 carrier outside a __pos_0 read — unsupported shape"
+            ));
+        }
+    }
+    Ok(extracts.into_iter().map(|extract| extract.result).collect())
+}
+
+/// Delete every `__pos_0` read [`classify_pos0_carrier`] already accepted
+/// and rename those results to the carrier. The carrier and the reads are
+/// unchanged by the shell-build removal, so this does not fail.
+fn apply_pos0_collapse(graph: &mut FunctionGraph, plan: &Pos0Collapse) {
+    let carrier = plan.carrier.clone();
+    let read_results = plan.read_results.clone();
+    graph.blocks[plan.block]
+        .operations
+        .retain(|op| match &op.kind {
             OpKind::FieldRead { base, field, .. }
                 if base == &carrier && field.name == "__pos_0" =>
             {
-                if read_result.is_some() {
-                    return Err(format!("block {block} reads __pos_0 twice"));
-                }
-                let Some(result) = op.result.clone() else {
-                    return Err(format!("{name}: __pos_0 read without result"));
-                };
-                read_result = Some(result);
+                false
             }
-            _ => {
-                return Err(format!(
-                    "{name}: continue target block {block} uses the ControlFlow \
-                     carrier outside a __pos_0 read — unsupported shape"
-                ));
-            }
-        }
-    }
-    Ok(read_result)
-}
-
-/// Delete the `__pos_0` read [`classify_pos0_carrier`] already accepted
-/// and rename its result to the carrier. The carrier and the read are
-/// unchanged by the shell-build removal, so this does not fail.
-fn apply_pos0_collapse(graph: &mut FunctionGraph, plan: &Pos0Collapse) {
-    let Some(read_idx) = graph.blocks[plan.block].operations.iter().position(|op| {
-        matches!(
-            &op.kind,
-            OpKind::FieldRead { base, field, .. }
-                if base == &plan.carrier && field.name == "__pos_0"
-        )
-    }) else {
-        return;
-    };
-    graph.blocks[plan.block].operations.remove(read_idx);
-    let carrier = plan.carrier.clone();
-    let read_result = plan.read_result.clone();
+            _ => true,
+        });
     let rename = |v: &Variable| -> Variable {
-        if *v == read_result {
+        if read_results.iter().any(|r| r == v) {
             carrier.clone()
         } else {
             v.clone()
@@ -15377,7 +15432,16 @@ fn shell_pos0_reads(
                 continue;
             }
         }
-        let mut read_result: Option<Variable> = None;
+        let extracts = pos0_extracts_of(graph, block, &var)?;
+        for extract in &extracts {
+            if !extract.owner_root.as_deref().is_some_and(|owner| {
+                owner_is_result_variant(owner, "Ok") || owner_is_result_variant(owner, "Err")
+            }) {
+                return Err(format!(
+                    "block {block} uses the Result shell outside __pos_0"
+                ));
+            }
+        }
         for op in &graph.blocks[block].operations {
             if !op_operand_vars(&op.kind)
                 .iter()
@@ -15385,31 +15449,22 @@ fn shell_pos0_reads(
             {
                 continue;
             }
-            match &op.kind {
+            let is_pos0 = matches!(
+                &op.kind,
                 OpKind::FieldRead { base, field, .. }
-                    if base == &var
-                        && field.name == "__pos_0"
-                        && field.owner_root.as_deref().is_some_and(|owner| {
-                            owner_is_result_variant(owner, "Ok")
-                                || owner_is_result_variant(owner, "Err")
-                        }) =>
-                {
-                    if read_result.is_some() {
-                        return Err(format!("block {block} reads __pos_0 twice"));
-                    }
-                    let Some(result) = op.result.clone() else {
-                        return Err(format!("block {block} __pos_0 read has no result"));
-                    };
-                    read_result = Some(result);
-                }
-                _ => {
-                    return Err(format!(
-                        "block {block} uses the Result shell outside __pos_0"
-                    ));
-                }
+                    if base == &var && field.name == "__pos_0"
+            );
+            if !is_pos0 {
+                return Err(format!(
+                    "block {block} uses the Result shell outside __pos_0"
+                ));
             }
         }
-        if read_result.is_some() {
+        let read_results: Vec<Variable> = extracts
+            .iter()
+            .map(|extract| extract.result.clone())
+            .collect();
+        if !read_results.is_empty() {
             let pos = graph.blocks[block]
                 .inputargs
                 .iter()
@@ -15418,13 +15473,13 @@ fn shell_pos0_reads(
             reads.push((block, pos));
         }
         if let Some(ExitSwitch::Value(sw)) = &graph.blocks[block].exitswitch
-            && (sw == &var || read_result.as_ref() == Some(sw))
+            && (sw == &var || read_results.iter().any(|result| result == sw))
         {
             return Err(format!("block {block} switches on the Result shell"));
         }
         for link in &graph.blocks[block].exits {
             for (i, arg) in link.args.iter().enumerate() {
-                // Only the shell alias. The payload (`read_result`) is the
+                // Only the shell alias. The payload extracts are the
                 // unwrapped value and may be matched, passed on, or returned.
                 let shell_alias = matches!(arg, LinkArg::Value(v) if v == &var);
                 if !shell_alias {
@@ -16292,35 +16347,45 @@ fn try_fuse_drain_match(
             "{name}: drain fuse: err arm does not forward the Result shell"
         ));
     };
-    let err_payload_read = graph.blocks[err_target]
-        .operations
-        .iter()
-        .enumerate()
-        .find_map(|(i, op)| match &op.kind {
-            OpKind::FieldRead { base, field, .. }
-                if *base == r_err
-                    && field.name == "__pos_0"
-                    && field
-                        .owner_root
-                        .as_deref()
-                        .is_some_and(|o| owner_is_result_variant(o, "Err")) =>
-            {
-                op.result.clone().map(|e| (i, e))
-            }
-            _ => None,
-        });
-    let Some((errpay_idx, err_payload)) = err_payload_read else {
+    let err_extracts = pos0_extracts_of(graph, err_target, &r_err)?;
+    if err_extracts.is_empty()
+        || err_extracts.iter().any(|extract| {
+            !extract
+                .owner_root
+                .as_deref()
+                .is_some_and(|owner| owner_is_result_variant(owner, "Err"))
+        })
+    {
         return Err(format!(
             "{name}: drain fuse: err arm has no Err.__pos_0 payload read"
         ));
-    };
+    }
     // A recast that retypes the payload may sit between the payload read
     // and the carrier predicate, and the predicate may be the single
     // successor of that recast (`with_roots!` restore hops included). A
     // keep-style predicate returns the reloaded handle as its second
-    // field; `H` re-issues the predicate on the caught carrier.
-    let located = locate_drain_stop_predicate(graph, err_target, errpay_idx, &err_payload, spec)
-        .map_err(|e| format!("{name}: drain fuse: no drain stop predicate: {e}"))?;
+    // field; `H` re-issues the predicate on the caught carrier. Every
+    // same-owner extract is the payload (`exc_from_raise`).
+    let mut located = None;
+    let mut err_payload = None;
+    let mut last_pred_err = None;
+    for extract in &err_extracts {
+        match locate_drain_stop_predicate(graph, err_target, extract.index, &extract.result, spec) {
+            Ok(found) => {
+                err_payload = Some(extract.result.clone());
+                located = Some(found);
+                break;
+            }
+            Err(err) => last_pred_err = Some(err),
+        }
+    }
+    let located = located.ok_or_else(|| {
+        format!(
+            "{name}: drain fuse: no drain stop predicate: {}",
+            last_pred_err.unwrap_or_else(|| "no Err.__pos_0 payload read".to_string())
+        )
+    })?;
+    let err_payload = err_payload.expect("predicate extract");
     let predicate_target = located.predicate_target.clone();
     let predicate_result = located.predicate_result.clone();
     let predicate_result_ty = located.predicate_result_ty.clone();
@@ -16408,28 +16473,42 @@ fn try_fuse_drain_match(
     // The guard binds `e` once. `Err(e) => Err(e)` on the false edge
     // re-reads `Result::Err.__pos_0` instead of threading that binding
     // (`except OperationError as e: raise` is the same carrier).
-    let e_reraise = forward_alias(graph, &e_bswitch, &reraise_link)
-        .or_else(|| {
+    let e_reraise = match forward_alias(graph, &e_bswitch, &reraise_link) {
+        Some(payload) => payload,
+        None => {
             let shell = forward_alias(graph, &r_err, &err_to_bswitch)
-                .and_then(|shell| forward_alias(graph, &shell, &reraise_link));
-            graph.blocks[reraise_target]
-                .operations
-                .iter()
-                .find_map(|op| match &op.kind {
-                    OpKind::FieldRead { base, field, .. }
-                        if field.name == "__pos_0"
-                            && field
-                                .owner_root
-                                .as_deref()
-                                .is_some_and(|owner| owner_is_result_variant(owner, "Err"))
-                            && shell.as_ref().is_none_or(|shell| base == shell) =>
-                    {
-                        op.result.clone()
-                    }
-                    _ => None,
+                .and_then(|shell| forward_alias(graph, &shell, &reraise_link))
+                .ok_or_else(|| format!("{name}: drain fuse: reraise link drops the Err payload"))?;
+            let extracts = pos0_extracts_of(graph, reraise_target, &shell)?;
+            if extracts.is_empty()
+                || extracts.iter().any(|extract| {
+                    !extract
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|owner| owner_is_result_variant(owner, "Err"))
                 })
-        })
-        .ok_or_else(|| format!("{name}: drain fuse: reraise link drops the Err payload"))?;
+            {
+                return Err(format!(
+                    "{name}: drain fuse: reraise link drops the Err payload"
+                ));
+            }
+            extracts
+                .iter()
+                .find(|extract| {
+                    graph.blocks[reraise_target].operations.iter().any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::FieldWrite { field, value, .. }
+                                if field.name == "__pos_0"
+                                    && matches!(value, LinkArg::Value(v) if v == &extract.result)
+                        )
+                    })
+                })
+                .or_else(|| extracts.first())
+                .map(|extract| extract.result.clone())
+                .ok_or_else(|| format!("{name}: drain fuse: reraise link drops the Err payload"))?
+        }
+    };
     // The bracket closes the reraise tail runs, remapped into A's namespace.
     // Block `R` replaces the tail, so `R` re-emits them before its raise.
     let reraise_closes =
@@ -16495,15 +16574,16 @@ fn try_fuse_drain_match(
     }
 
     // GAP#3 + collapse precondition (hoisted pre-mutation).  The Ok arm's
-    // `__pos_0[Result::Ok]` read is rewritten to the raw element by the
+    // `__pos_0[Result::Ok]` reads are rewritten to the raw element by the
     // post-mutation `collapse_pos0_read` at the tail; that call is fallible, so
     // its precondition is validated HERE, before any mutation, keeping a decline
-    // byte-identical.  The Result carrier must be consumed by EXACTLY the single
-    // `__pos_0[Result::Ok]` read (which must produce a value) and nothing else —
-    // a `__discriminant` read, a second `__pos_0` read, or an exit/switch that
-    // forwards the carrier would all survive the collapse pointing at the raw
-    // element read back as a Result (garbage).
+    // byte-identical.  The Result carrier must be consumed only by same-owner
+    // `__pos_0[Result::Ok]` extracts (`exc_from_raise`: every extract is the
+    // payload). A `__discriminant` read or an exit/switch that forwards the
+    // carrier would survive the collapse pointing at the raw element read back
+    // as a Result (garbage).
     if let Some(ok_carrier) = forward_alias(graph, &r_b, &ok_link) {
+        let extracts = pos0_extracts_of(graph, ok_target, &ok_carrier)?;
         let op_uses: Vec<usize> = graph.blocks[ok_target]
             .operations
             .iter()
@@ -16511,24 +16591,22 @@ fn try_fuse_drain_match(
             .filter(|(_, op)| op_operand_vars(&op.kind).contains(&ok_carrier))
             .map(|(i, _)| i)
             .collect();
-        let [read_only] = op_uses.as_slice() else {
+        if extracts.is_empty() || op_uses.len() != extracts.len() {
             return Err(format!(
                 "{name}: drain fuse: Ok arm uses the Result carrier in {} ops — \
-                 collapse requires exactly the __pos_0[Result::Ok] read",
+                 collapse requires only __pos_0[Result::Ok] reads",
                 op_uses.len()
             ));
-        };
-        let read_op = &graph.blocks[ok_target].operations[*read_only];
-        let is_pos0_read = matches!(&read_op.kind,
-            OpKind::FieldRead { base, field, .. }
-                if *base == ok_carrier
-                    && field.name == "__pos_0"
-                    && field.owner_root.as_deref().is_some_and(|o| owner_is_result_variant(o, "Ok")))
-            && read_op.result.is_some();
-        if !is_pos0_read {
+        }
+        if extracts.iter().any(|extract| {
+            !extract
+                .owner_root
+                .as_deref()
+                .is_some_and(|owner| owner_is_result_variant(owner, "Ok"))
+        }) {
             return Err(format!(
-                "{name}: drain fuse: Ok arm carrier's sole use is not a value-producing \
-                 __pos_0[Result::Ok] read"
+                "{name}: drain fuse: Ok arm carrier's uses are not value-producing \
+                 __pos_0[Result::Ok] reads"
             ));
         }
         // The collapse only rewrites the __pos_0 read; a carrier that also
@@ -16598,7 +16676,10 @@ fn try_fuse_drain_match(
                     ConstValue::Int(1),
                 ))));
             }
-            if current == err_payload || current == located.raised {
+            if current == err_payload
+                || err_extracts.iter().any(|extract| current == extract.result)
+                || current == located.raised
+            {
                 return Err(format!(
                     "{name}: drain fuse: break edge carries a detached Err-arm temp (dead `Err(e)` re-bind)"
                 ));
@@ -16719,7 +16800,7 @@ fn try_fuse_drain_match(
     let mut forwarded: Vec<Variable> = Vec::new();
     enum SlotSrc {
         Forward(Variable),
-        Exc(Variable, Variable),
+        Exc(Variable, Vec<Variable>),
     }
     let mut slot_srcs: Vec<SlotSrc> = Vec::with_capacity(live_slots.len());
     for &slot in &live_slots {
@@ -16732,28 +16813,21 @@ fn try_fuse_drain_match(
             }
             BreakArg::Exc => {
                 let carrier = graph.blocks[break_target].inputargs[slot].clone();
-                let read = graph.blocks[break_target].operations.iter().find(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { base, field, .. }
-                            if *base == carrier
-                                && field.name == "__pos_0"
-                                && field.owner_root.as_deref().is_some_and(|owner| {
-                                    owner_is_result_variant(owner, "Err")
-                                })
-                    )
-                });
-                let Some(read) = read else {
+                let extracts = pos0_extracts_of(graph, break_target, &carrier)?;
+                if extracts.is_empty()
+                    || extracts.iter().any(|extract| {
+                        !extract
+                            .owner_root
+                            .as_deref()
+                            .is_some_and(|owner| owner_is_result_variant(owner, "Err"))
+                    })
+                {
                     return Err(format!(
                         "{name}: drain fuse: break edge needs the Result value (dead `Err(e)` re-bind reads it)"
                     ));
                 };
-                let Some(payload) = read.result.clone() else {
-                    return Err(format!(
-                        "{name}: drain fuse: break edge Err payload read has no result"
-                    ));
-                };
-                slot_srcs.push(SlotSrc::Exc(carrier, payload));
+                let payloads = extracts.into_iter().map(|extract| extract.result).collect();
+                slot_srcs.push(SlotSrc::Exc(carrier, payloads));
             }
             BreakArg::Const(c) => {
                 return Err(format!(
@@ -16782,16 +16856,16 @@ fn try_fuse_drain_match(
     // All validation + arg-building passed; mutate.
     // The StopIteration arm read `e` out of the Result shell. The slot now
     // receives the caught carrier, so uses of that read name the slot.
-    let exc_rewrites: Vec<(Variable, Variable)> = slot_srcs
+    let exc_rewrites: Vec<(Variable, Vec<Variable>)> = slot_srcs
         .iter()
         .filter_map(|src| match src {
-            SlotSrc::Exc(carrier, payload) => Some((carrier.clone(), payload.clone())),
+            SlotSrc::Exc(carrier, payloads) => Some((carrier.clone(), payloads.clone())),
             SlotSrc::Forward(_) => None,
         })
         .collect();
-    for (carrier, payload) in exc_rewrites {
+    for (carrier, payloads) in exc_rewrites {
         let rename = |v: &Variable| -> Variable {
-            if *v == payload {
+            if payloads.iter().any(|payload| payload == v) {
                 carrier.clone()
             } else {
                 v.clone()
@@ -18799,35 +18873,34 @@ fn verify_break_arm_is_reraise(
         .cloned()
         .ok_or_else(|| format!("{name}: break arm target lacks inputarg {pos}"))?;
     let ops = &graph.blocks[e_block].operations;
-    let payload = ops.iter().enumerate().find_map(|(i, op)| match &op.kind {
-        OpKind::FieldRead { base, field, .. } if *base == cf_e && field.name == "__pos_0" => {
-            op.result.clone().map(|r| (i, r))
-        }
-        _ => None,
-    });
-    let Some((pos0_idx, payload_var)) = payload else {
+    let extracts = pos0_extracts_of(graph, e_block, &cf_e)?;
+    if extracts.is_empty() {
         return Err(format!(
             "{name}: break arm block {e_block} lacks the __pos_0 residual read — \
              custom `?` handler shapes are not supported yet"
         ));
-    };
-    let residual = ops.iter().enumerate().find_map(|(i, op)| match &op.kind {
-        OpKind::Call {
-            target: CallTarget::Method { name: m, .. },
-            args,
-            ..
-        } if m == "from_residual" && from_residual_arg_is_payload(ops, args, &payload_var) => {
-            op.result.clone().map(|r| (i, r))
-        }
-        _ => None,
+    }
+    let residual = extracts.iter().find_map(|extract| {
+        ops.iter().enumerate().find_map(|(i, op)| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::Method { name: m, .. },
+                args,
+                ..
+            } if m == "from_residual"
+                && from_residual_arg_is_payload(ops, args, &extract.result) =>
+            {
+                op.result.clone().map(|r| (extract.result.clone(), i, r))
+            }
+            _ => None,
+        })
     });
-    let Some((from_residual_idx, residual_result)) = residual else {
+    let Some((payload_var, from_residual_idx, residual_result)) = residual else {
         return Err(format!(
             "{name}: break arm block {e_block} lacks the from_residual call — \
              custom `?` handler shapes are not supported yet"
         ));
     };
-    // The `__pos_0` read, the `from_residual` call, and the copy chain
+    // The `__pos_0` reads, the `from_residual` call, and the copy chain
     // between them are the reraise. [`payload_bridge_indices`] names the
     // casts and the one `From::from` on that chain; anything else the
     // rewrite would drop has to be removable.
@@ -18840,7 +18913,8 @@ fn verify_break_arm_is_reraise(
         },
         _ => Vec::new(),
     };
-    let mut recognized = vec![pos0_idx, from_residual_idx];
+    let mut recognized: Vec<usize> = extracts.iter().map(|extract| extract.index).collect();
+    recognized.push(from_residual_idx);
     recognized.extend(bridge);
     assert_block_pure_besides(graph, e_block, &recognized, "break arm", name)?;
     match verify_forwards_to_returnblock_general(graph, e_block, &residual_result) {
@@ -20677,36 +20751,45 @@ fn replace_exit_value(graph: &mut FunctionGraph, block: usize, from: &Variable, 
 fn drop_ops_and_remap_result(
     graph: &mut FunctionGraph,
     block: usize,
-    read_idx: usize,
+    read_indices: &[usize],
     also_drop: Option<usize>,
     onto: &Variable,
     name: &str,
 ) -> Result<ValueType, String> {
-    let read_result = graph.blocks[block].operations[read_idx]
-        .result
-        .clone()
-        .ok_or_else(|| format!("{name}: __pos_0 read without result"))?;
-    let payload_ty = match &graph.blocks[block].operations[read_idx].kind {
+    let Some(&first) = read_indices.first() else {
+        return Err(format!("{name}: __pos_0 read without result"));
+    };
+    let mut read_results = Vec::new();
+    for &idx in read_indices {
+        let result = graph.blocks[block].operations[idx]
+            .result
+            .clone()
+            .ok_or_else(|| format!("{name}: __pos_0 read without result"))?;
+        read_results.push(result);
+    }
+    let payload_ty = match &graph.blocks[block].operations[first].kind {
         OpKind::FieldRead { ty, .. } => ty.clone(),
         _ => unreachable!("read_idx was selected by matching FieldRead"),
     };
-    let mut drop_at = vec![read_idx];
+    let mut drop_at = read_indices.to_vec();
     if let Some(idx) = also_drop {
         drop_at.push(idx);
     }
     drop_at.sort_unstable();
     drop_at.dedup();
-    copy_concretetype(&read_result, onto);
+    copy_concretetype(&read_results[0], onto);
     for idx in drop_at.into_iter().rev() {
         graph.blocks[block].operations.remove(idx);
     }
-    remap_var_uses_in_block(graph, crate::model::BlockId(block), &read_result, onto);
+    for result in &read_results {
+        remap_var_uses_in_block(graph, crate::model::BlockId(block), result, onto);
+    }
     Ok(payload_ty)
 }
 
-/// In the continue-arm target, the `__pos_0` read off the inputarg at
-/// `pos` collapses: the inherited value already *is* the payload.
-/// Deletes the read and renames its result to the inputarg.
+/// In the continue-arm target, the `__pos_0` reads off the inputarg at
+/// `pos` collapse: the inherited value already *is* the payload.
+/// Deletes every same-owner extract and renames those results to the inputarg.
 ///
 /// `Some(ty)` reports the collapsed read's declared kind, `None` that the
 /// arm discarded the payload and there was no read to collapse.  The
@@ -20728,72 +20811,22 @@ pub(crate) fn collapse_pos0_read(
         .get(pos)
         .cloned()
         .ok_or_else(|| format!("{name}: continue target lacks inputarg {pos}"))?;
-    let direct_read = graph.blocks[ti].operations.iter().position(|op| {
-        matches!(
-            &op.kind,
-            OpKind::FieldRead { base, field, .. }
-                if *base == carrier && field.name == "__pos_0"
-        )
-    });
+    let direct = pos0_extracts_of(graph, ti, &carrier)?;
+    if !direct.is_empty() {
+        let indices: Vec<usize> = direct.iter().map(|extract| extract.index).collect();
+        let payload_ty = drop_ops_and_remap_result(graph, ti, &indices, None, &carrier, name)?;
+        return Ok(Some(payload_ty));
+    }
     // `Some` / `Continue` / `Ok` often arrives as a downcast of the
     // scrutinee (`cast(opt, Option<T>::Some)`, `cast(r, Result<T, E>::Ok)`)
     // and the payload is `__pos_0` of that cast, not of the block input.
-    let cast_then_payload = if direct_read.is_some() {
-        None
-    } else {
-        let cast_idx = graph.blocks[ti].operations.iter().position(|op| {
-            op_operand_vars(&op.kind).contains(&carrier)
-                && crate::model::cast_instance_root(&op.kind).is_some_and(|root| {
-                    matches!(root.rsplit("::").next(), Some("Some" | "Continue" | "Ok"))
-                })
-        });
-        match cast_idx {
-            Some(cast_idx) => {
-                let other_carrier = graph.blocks[ti]
-                    .operations
-                    .iter()
-                    .enumerate()
-                    .any(|(i, op)| i != cast_idx && op_operand_vars(&op.kind).contains(&carrier));
-                if other_carrier {
-                    return Err(format!(
-                        "{name}: continue target block {ti} uses the ControlFlow \
-                         carrier outside a __pos_0 read — unsupported shape"
-                    ));
-                }
-                let narrowed = graph.blocks[ti].operations[cast_idx]
-                    .result
-                    .clone()
-                    .ok_or_else(|| format!("{name}: variant cast without result"))?;
-                let pos0 = graph.blocks[ti].operations.iter().position(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldRead { base, field, .. }
-                            if *base == narrowed && field.name == "__pos_0"
-                    )
-                });
-                let Some(pos0) = pos0 else {
-                    return Err(format!(
-                        "{name}: continue target block {ti} uses the ControlFlow \
-                         carrier outside a __pos_0 read — unsupported shape"
-                    ));
-                };
-                let other_narrow = graph.blocks[ti]
-                    .operations
-                    .iter()
-                    .enumerate()
-                    .any(|(i, op)| i != pos0 && op_operand_vars(&op.kind).contains(&narrowed));
-                if other_narrow {
-                    return Err(format!(
-                        "{name}: continue target block {ti} uses the ControlFlow \
-                         carrier outside a __pos_0 read — unsupported shape"
-                    ));
-                }
-                Some((pos0, cast_idx))
-            }
-            None => None,
-        }
-    };
-    let Some(read_idx) = direct_read.or(cast_then_payload.map(|(pos0, _)| pos0)) else {
+    let cast_idx = graph.blocks[ti].operations.iter().position(|op| {
+        op_operand_vars(&op.kind).contains(&carrier)
+            && crate::model::cast_instance_root(&op.kind).is_some_and(|root| {
+                matches!(root.rsplit("::").next(), Some("Some" | "Continue" | "Ok"))
+            })
+    });
+    let Some(cast_idx) = cast_idx else {
         // The continue arm may legitimately discard the payload
         // (`let _ = f()?;` or `f()?;` on a non-void T).  Nothing reads
         // the carrier — but verify so a moved read does not survive
@@ -20811,14 +20844,44 @@ pub(crate) fn collapse_pos0_read(
         }
         return Ok(None);
     };
-    let payload_ty = drop_ops_and_remap_result(
-        graph,
-        ti,
-        read_idx,
-        cast_then_payload.map(|(_, cast_idx)| cast_idx),
-        &carrier,
-        name,
-    )?;
+    let other_carrier = graph.blocks[ti]
+        .operations
+        .iter()
+        .enumerate()
+        .any(|(i, op)| i != cast_idx && op_operand_vars(&op.kind).contains(&carrier));
+    if other_carrier {
+        return Err(format!(
+            "{name}: continue target block {ti} uses the ControlFlow \
+             carrier outside a __pos_0 read — unsupported shape"
+        ));
+    }
+    let narrowed = graph.blocks[ti].operations[cast_idx]
+        .result
+        .clone()
+        .ok_or_else(|| format!("{name}: variant cast without result"))?;
+    let extracts = pos0_extracts_of(graph, ti, &narrowed)?;
+    if extracts.is_empty() {
+        return Err(format!(
+            "{name}: continue target block {ti} uses the ControlFlow \
+             carrier outside a __pos_0 read — unsupported shape"
+        ));
+    }
+    let extract_indices: Vec<usize> = extracts.iter().map(|extract| extract.index).collect();
+    let other_narrow = graph.blocks[ti]
+        .operations
+        .iter()
+        .enumerate()
+        .any(|(i, op)| {
+            !extract_indices.contains(&i) && op_operand_vars(&op.kind).contains(&narrowed)
+        });
+    if other_narrow {
+        return Err(format!(
+            "{name}: continue target block {ti} uses the ControlFlow \
+             carrier outside a __pos_0 read — unsupported shape"
+        ));
+    }
+    let payload_ty =
+        drop_ops_and_remap_result(graph, ti, &extract_indices, Some(cast_idx), &carrier, name)?;
     Ok(Some(payload_ty))
 }
 
@@ -25401,6 +25464,137 @@ mod rebuilt_shell_collapse_tests {
             follow(e.target.0),
             err_arm.0,
             "exception edge reaches the Err arm"
+        );
+    }
+
+    /// Two `Result::Ok.__pos_0` FieldReads of one shell are one payload
+    /// extract (`ExceptionTransformer.transform_completely`). rustc may
+    /// emit both (`Ok(buf) => (buf.len() - index) / size`); collapse
+    /// remaps every extract so the annotator never sees a residual
+    /// `Result` interned as `Instance` then rebound `Integer`.
+    #[test]
+    fn catch_and_rewrap_collapses_duplicate_ok_pos0_reads() {
+        let mut graph = FunctionGraph::new("rewrap_duplicate_ok_pos0");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<i64,PyError>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let ok_field = FieldDescriptor::new(
+            "__pos_0",
+            Some("core::result::Result<i64,PyError>::Ok".into()),
+        );
+        let v = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: ok_field.clone(),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok read");
+        let _v2 = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: ok_field,
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok read 2");
+        let (err_arm, err_args) = graph.create_block_with_arg_vars(1);
+        let zero = graph
+            .push_op_var(err_arm, OpKind::ConstInt(0), true)
+            .expect("zero");
+        // `Ok(buf) => …, Err(_) => 0` joins on the i64; rustc keeps the
+        // unused Result in the live set (`FrameAnchor::live`).
+        let (join, join_args) = graph.create_block_with_arg_vars(2);
+        graph.set_goto(ok_arm, join, vec![v, ok_args[0].clone()]);
+        graph.set_goto(err_arm, join, vec![zero, err_args[0].clone()]);
+        graph.set_return(join, Some(join_args[0].clone()));
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<i64,PyError>",
+            &ValueType::Int,
+            None,
+            None,
+        )
+        .expect("rewrap");
+        assert_eq!(
+            shell_ctors(&graph),
+            0,
+            "duplicate Ok.__pos_0 extracts collapse"
+        );
+        let leftover_ok_pos0 = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. }
+                        if field.name == "__pos_0"
+                            && field
+                                .owner_root
+                                .as_deref()
+                                .is_some_and(|owner| owner_is_result_variant(owner, "Ok"))
+                )
+            })
+            .count();
+        assert_eq!(leftover_ok_pos0, 0, "every Ok.__pos_0 extract is remapped");
+        assert!(
+            matches!(
+                graph.blocks[a.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "the call is LastException"
         );
     }
 
@@ -32973,6 +33167,71 @@ mod control_flow_path_tests {
     }
 }
 
+#[cfg(test)]
+mod collapse_pos0_read_tests {
+    use super::*;
+    use crate::model::FieldDescriptor;
+
+    /// Two same-owner `__pos_0` extracts of one carrier. Collapse remaps
+    /// every extract (`ExceptionTransformer.transform_completely`).
+    #[test]
+    fn collapse_pos0_read_remaps_every_same_owner_extract() {
+        let mut graph = FunctionGraph::new("collapse_two_pos0");
+        let (target, args) = graph.create_block_with_arg_vars(1);
+        let carrier = args[0].clone();
+        let field = FieldDescriptor::new("__pos_0", Some("core::result::Result<i64,E>::Ok".into()));
+        let first = graph
+            .push_op_var(
+                target,
+                OpKind::FieldRead {
+                    base: carrier.clone(),
+                    field: field.clone(),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("first extract");
+        let second = graph
+            .push_op_var(
+                target,
+                OpKind::FieldRead {
+                    base: carrier.clone(),
+                    field,
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("second extract");
+        let (join, join_args) = graph.create_block_with_arg_vars(2);
+        graph.set_goto(target, join, vec![first.clone(), second.clone()]);
+        graph.set_return(join, Some(join_args[0].clone()));
+        collapse_pos0_read(&mut graph, target, 0, "collapse_two_pos0")
+            .expect("collapse")
+            .expect("payload type");
+        let leftover = graph.blocks[target.0]
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+                )
+            })
+            .count();
+        assert_eq!(leftover, 0, "every __pos_0 extract is deleted");
+        let args = graph.blocks[target.0].exits[0].args.as_slice();
+        assert!(
+            matches!(
+                args,
+                [LinkArg::Value(a), LinkArg::Value(b)] if *a == carrier && *b == carrier
+            ),
+            "both extract results rename to the carrier: {args:?}"
+        );
+    }
+}
+
 /// `jit_bigint_toint` OverflowError catch (`rpython/rlib/rbigint.py`
 /// `rbigint.toint`): match / `unwrap_or` / `map_err(...)?`.
 #[cfg(test)]
@@ -33091,6 +33350,114 @@ mod toint_overflow_tests {
             })
             .count();
         assert_eq!(err_writes, 0, "dead Err(_) does not store a payload");
+    }
+
+    /// Two `Err.__pos_0` extracts of one payload: the first is unused, the
+    /// second is live. The payload is one value (`exc_from_raise`); liveness
+    /// must see the live extract and keep `RBigIntError::Overflow`.
+    #[test]
+    fn toint_live_second_err_pos0_keeps_overflow_materialization() {
+        let mut graph = FunctionGraph::new("toint_live_second_err_pos0");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(a, toint_call(), true)
+            .expect("jit_bigint_toint");
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: result_disc_field(),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let payload = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,RBigIntError>::Ok".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok payload");
+        graph.set_return(ok_arm, Some(payload));
+        let (err_arm, err_args) = graph.create_block_with_arg_vars(1);
+        let err_field = FieldDescriptor::new(
+            "__pos_0",
+            Some("core::result::Result<i64,RBigIntError>::Err".into()),
+        );
+        let _unused = graph
+            .push_op_var(
+                err_arm,
+                OpKind::FieldRead {
+                    base: err_args[0].clone(),
+                    field: err_field.clone(),
+                    ty: ValueType::Ref(Some("majit_rlib::rbigint::RBigIntError".into())),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("unused err extract");
+        let live = graph
+            .push_op_var(
+                err_arm,
+                OpKind::FieldRead {
+                    base: err_args[0].clone(),
+                    field: err_field,
+                    ty: ValueType::Ref(Some("majit_rlib::rbigint::RBigIntError".into())),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("live err extract");
+        graph.set_return(err_arm, Some(live));
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        rewire_toint_call_sites(&mut graph, &[ResultExcCall::new(r, None, ValueType::Int)])
+            .expect("toint match rewires");
+        let overflow_ctors = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, owner_path, .. },
+                        ..
+                    } if name == "Overflow"
+                        && owner_path.iter().any(|seg| seg == "RBigIntError")
+                )
+            })
+            .count();
+        assert_eq!(
+            overflow_ctors, 1,
+            "a live second Err.__pos_0 extract keeps RBigIntError::Overflow"
+        );
     }
 
     #[test]
