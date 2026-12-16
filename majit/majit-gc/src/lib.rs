@@ -3152,6 +3152,23 @@ fn published_type_is_fast(type_id: u32) -> bool {
 /// finalizer.
 #[inline(always)]
 unsafe fn try_malloc_fast_bump_only(type_id: u32, payload_size: usize) -> Option<GcRef> {
+    unsafe {
+        try_malloc_fast_bump_only_impl(
+            || crate::threadlocal::threadlocalref_addr(),
+            type_id,
+            payload_size,
+        )
+    }
+}
+
+/// Shared `malloc_fast` bump. `tl_base` is invoked only on the GIL-off arm
+/// so a TLS read is not hoisted onto the published-cursor path.
+#[inline(always)]
+unsafe fn try_malloc_fast_bump_only_impl(
+    tl_base: impl FnOnce() -> *const i64,
+    type_id: u32,
+    payload_size: usize,
+) -> Option<GcRef> {
     if gc_stress_enabled() {
         return None;
     }
@@ -3170,10 +3187,22 @@ unsafe fn try_malloc_fast_bump_only(type_id: u32, payload_size: usize) -> Option
             && !gc_sync::stw_requested()
             && !gc_stress_trace_alloc_enabled()
         {
-            return unsafe { malloc_fast_bump_threadlocal(type_id, payload_size) };
+            return unsafe {
+                malloc_fast_bump_threadlocal_with_tl(tl_base(), type_id, payload_size)
+            };
         }
         return None;
     }
+    unsafe { try_malloc_fast_bump_published(type_id, raw, free_addr, large) }
+}
+
+#[inline(always)]
+unsafe fn try_malloc_fast_bump_published(
+    type_id: u32,
+    raw: usize,
+    free_addr: usize,
+    large: usize,
+) -> Option<GcRef> {
     if raw >= large || gc_stress_trace_alloc_enabled() {
         return None;
     }
@@ -3228,8 +3257,29 @@ unsafe fn malloc_fast_bump(
     root_count: usize,
     needs_write_barrier: *mut bool,
 ) -> GcRef {
+    unsafe {
+        malloc_fast_bump_impl(
+            || crate::threadlocal::threadlocalref_addr(),
+            type_id,
+            payload_size,
+            roots,
+            root_count,
+            needs_write_barrier,
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn malloc_fast_bump_impl(
+    tl_base: impl FnOnce() -> *const i64,
+    type_id: u32,
+    payload_size: usize,
+    roots: *mut GcRef,
+    root_count: usize,
+    needs_write_barrier: *mut bool,
+) -> GcRef {
     unsafe { *needs_write_barrier = false };
-    if let Some(obj) = unsafe { try_malloc_fast_bump_only(type_id, payload_size) } {
+    if let Some(obj) = unsafe { try_malloc_fast_bump_only_impl(tl_base, type_id, payload_size) } {
         return obj;
     }
     unsafe {
@@ -3251,6 +3301,26 @@ unsafe fn malloc_fast_bump(
 /// to `collect_and_reserve` under the GC lock.
 #[inline]
 unsafe fn malloc_fast_bump_threadlocal(type_id: u32, payload_size: usize) -> Option<GcRef> {
+    unsafe {
+        malloc_fast_bump_threadlocal_with_tl(
+            crate::threadlocal::threadlocalref_addr(),
+            type_id,
+            payload_size,
+        )
+    }
+}
+
+/// GIL-disabled bump through an already-resolved `tlfield_nursery_*` pair.
+///
+/// # Safety
+/// Same contract as [`malloc_fast_bump_threadlocal`]. `tl_base` is this
+/// thread's `threadlocalref_addr()` pointer.
+#[inline]
+unsafe fn malloc_fast_bump_threadlocal_with_tl(
+    tl_base: *const i64,
+    type_id: u32,
+    payload_size: usize,
+) -> Option<GcRef> {
     let Some(raw) = header::GcHeader::SIZE.checked_add(payload_size) else {
         return Some(GcRef(0));
     };
@@ -3262,7 +3332,7 @@ unsafe fn malloc_fast_bump_threadlocal(type_id: u32, payload_size: usize) -> Opt
     }
     let total = raw.max(header::GcHeader::MIN_NURSERY_OBJ_SIZE);
     let total = (total + header::MEMORY_ALIGNMENT - 1) & !(header::MEMORY_ALIGNMENT - 1);
-    let ptrs = crate::threadlocal::threadlocal_nursery_ptrs();
+    let ptrs = unsafe { crate::threadlocal::nursery_ptrs_from_tl_base(tl_base) };
     let result = unsafe { (*ptrs).free };
     let new_free = result.wrapping_add(total);
     if (new_free as usize) > (unsafe { (*ptrs).top } as usize) {
@@ -4038,7 +4108,33 @@ pub unsafe fn alloc_fast_nursery_collecting_typed_roots(
     needs_write_barrier: *mut bool,
 ) -> GcRef {
     unsafe {
-        malloc_fast_bump(
+        alloc_fast_nursery_collecting_typed_roots_impl(
+            || crate::threadlocal::threadlocalref_addr(),
+            type_id,
+            payload_size,
+            roots,
+            root_count,
+            needs_write_barrier,
+        )
+    }
+}
+
+/// Shared typed-roots bump. `tl_base` is invoked only on the GIL-off arm.
+///
+/// # Safety
+/// Same contract as [`alloc_fast_nursery_collecting_typed_roots`].
+#[inline(always)]
+pub unsafe fn alloc_fast_nursery_collecting_typed_roots_impl(
+    tl_base: impl FnOnce() -> *const i64,
+    type_id: u32,
+    payload_size: usize,
+    roots: *mut GcRef,
+    root_count: usize,
+    needs_write_barrier: *mut bool,
+) -> GcRef {
+    unsafe {
+        malloc_fast_bump_impl(
+            tl_base,
             type_id,
             payload_size,
             roots,

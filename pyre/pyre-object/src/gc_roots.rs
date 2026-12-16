@@ -1394,6 +1394,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static PREBUILT_ROOTS_DIRTY: AtomicBool = AtomicBool::new(true);
 
+/// Per-thread count of [`mark_prebuilt_roots_dirty`] calls. Lib tests of
+/// dependent crates compile this crate with `test-hooks`, not `cfg(test)`.
+#[cfg(any(test, feature = "test-hooks"))]
+mod test_mark_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MARK_COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn bump() {
+        MARK_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    pub fn count() -> u64 {
+        MARK_COUNT.with(|c| c.get())
+    }
+}
+
 /// Write-barrier hook for the prebuilt/Box-immortal root family
 /// (incminimark `remember_young_pointer` analog).  Call from every helper
 /// that stores a `PyObjectRef` into a structure reached only by the
@@ -1404,7 +1423,17 @@ static PREBUILT_ROOTS_DIRTY: AtomicBool = AtomicBool::new(true);
 /// `rlib/jit.py`), the `pin_root` twin.
 #[majit_macros::dont_look_inside_cannot_raise]
 pub fn mark_prebuilt_roots_dirty() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_mark_count::bump();
     PREBUILT_ROOTS_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// This thread's [`mark_prebuilt_roots_dirty`] call count. A test compares
+/// a delta around one call so a concurrent writer cannot flip the
+/// process-global bit under it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn prebuilt_roots_dirty_mark_count() -> u64 {
+    test_mark_count::count()
 }
 
 /// Whether any prebuilt-family store happened since the last completed
@@ -1587,6 +1616,22 @@ mod tests {
 
     fn dummy(addr: usize) -> PyObjectRef {
         addr as PyObjectRef
+    }
+
+    #[test]
+    fn mark_prebuilt_roots_dirty_increments_this_thread_count() {
+        let before = prebuilt_roots_dirty_mark_count();
+        mark_prebuilt_roots_dirty();
+        assert_eq!(prebuilt_roots_dirty_mark_count(), before.wrapping_add(1));
+        let child = std::thread::spawn(|| {
+            let start = prebuilt_roots_dirty_mark_count();
+            mark_prebuilt_roots_dirty();
+            prebuilt_roots_dirty_mark_count() - start
+        })
+        .join()
+        .expect("child thread");
+        assert_eq!(child, 1);
+        assert_eq!(prebuilt_roots_dirty_mark_count(), before.wrapping_add(1));
     }
 
     #[test]

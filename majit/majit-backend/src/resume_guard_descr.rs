@@ -41,7 +41,7 @@ use std::sync::{Arc, OnceLock};
 
 use majit_ir::{
     AccumInfo, Const, Descr, DescrRef, FailDescr, GuardPendingFieldEntry, HandleFailClass,
-    RdVirtualInfo, Type,
+    PlainResumeGuardStorage, RdVirtualInfo, Type,
 };
 use smallvec::SmallVec;
 
@@ -342,8 +342,11 @@ impl FailDescr for ResumeGuardDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::ResumeGuard
     }
-    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
-        Some(std::ptr::NonNull::from(self).cast())
+    fn plain_resume_guard_storage(&self) -> Option<PlainResumeGuardStorage> {
+        // SAFETY: `self` is the `ResumeGuardDescr` that
+        // `compile.py` `ResumeGuardDescr.handle_fail` runs on, and it
+        // lives as long as this descr.
+        Some(unsafe { PlainResumeGuardStorage::new(std::ptr::NonNull::from(self).cast()) })
     }
     fn bridge_declined_terminally(&self) -> bool {
         self.bridge_declined_terminally.load(Ordering::Acquire)

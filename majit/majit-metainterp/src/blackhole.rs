@@ -319,10 +319,10 @@ pub struct BlackholeInterpreter {
     last_live_pc: usize,
     /// Caller frame in the blackhole frame chain.
     pub nextblackholeinterp: Option<Box<BlackholeInterpreter>>,
-    /// Whether `acquire_interp` registered this interpreter's traced fields
-    /// with `shadow_stack::register_bh_interp` for this acquisition (the
-    /// pooled, boxed case). `run()` roots an unregistered one per call.
-    pub(crate) rooted: bool,
+    /// Token of the `BH_INTERP_ROOTS` list that holds this interpreter's
+    /// entry, or null if it is not registered. `blackhole.py`'s interpreter
+    /// is a GC object for its whole life; this is the explicit-root form.
+    pub(crate) roots_home: *const (),
     /// Free-list link owned by `BlackholeInterpBuilder.blackholeinterps`.
     /// This is distinct from `nextblackholeinterp`, exactly as upstream's
     /// `back` pool link is distinct from the live caller-frame chain.
@@ -477,9 +477,16 @@ pub struct BlackholeInterpreter {
     /// Address of this thread's [`BH_LAST_EXC_VALUE`] cell. Residual and
     /// inline-call handlers clear and read that cell once per host call;
     /// resolving the thread-local each time was `_tlv_get_addr` on every
-    /// native `inline_call` (regex `shift`). Bound in [`Default`] and
-    /// valid for the interpreter's whole life on this thread.
+    /// native `inline_call` (regex `shift`). Rebound with [`Self::tl_base`]
+    /// and [`Self::shadow_slot`] when the interpreter migrates.
     last_exc_cell: *const std::cell::Cell<i64>,
+    /// [`majit_gc::threadlocal::threadlocalref_addr`] of the thread whose
+    /// `BH_INTERP_ROOTS` holds this interpreter. The GIL-off nursery bump
+    /// uses [`majit_gc::threadlocal::nursery_ptrs_from_tl_base`].
+    tl_base: *mut i64,
+    /// [`majit_gc::shadow_stack::ShadowStackSlot`] of that same thread.
+    /// Inlined `push` / `pop_to` in `run_inner` go through this handle.
+    shadow_slot: majit_gc::shadow_stack::ShadowStackSlot,
     /// [`BlackholeInterpBuilder::shared_fields_gen`] at the last
     /// [`BlackholeInterpBuilder::bind_shared_fields`]. A pool hit whose
     /// generation still matches skips the six builder-shared copies
@@ -572,8 +579,12 @@ static EMPTY_JITCODE: majit_gc::rgil::GilCell<std::cell::OnceCell<std::sync::Arc
 
 impl Drop for BlackholeInterpreter {
     fn drop(&mut self) {
-        if self.rooted {
-            majit_gc::shadow_stack::unregister_bh_interp(&self.registers_r);
+        if !self.roots_home.is_null() {
+            // SAFETY: `roots_home` is a live `bh_interp_roots_home()` value;
+            // `BhInterpRoots::Drop` nulls this slot if that thread has exited.
+            unsafe {
+                majit_gc::shadow_stack::unregister_bh_interp_in(self.roots_home, &self.registers_r);
+            }
         }
     }
 }
@@ -610,7 +621,7 @@ impl Default for BlackholeInterpreter {
             position: 0,
             last_live_pc: usize::MAX,
             nextblackholeinterp: None,
-            rooted: false,
+            roots_home: std::ptr::null(),
             back: None,
             return_type: BhReturnType::Void,
             aborted: false,
@@ -637,6 +648,8 @@ impl Default for BlackholeInterpreter {
             merge_point_args_scratch: None,
             state_field_layout: StateFieldLayout::default(),
             last_exc_cell: BH_LAST_EXC_VALUE.with(|c| c as *const std::cell::Cell<i64>),
+            tl_base: majit_gc::threadlocal::threadlocalref_addr(),
+            shadow_slot: majit_gc::shadow_stack::shadow_stack_slot(),
             bound_gen: 0,
         }
     }
@@ -716,6 +729,16 @@ fn expect_box_bank(
 }
 
 impl BlackholeInterpreter {
+    /// The three handles name the thread whose `BH_INTERP_ROOTS` holds the
+    /// interpreter (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`),
+    /// so they are rebound exactly when it migrates.
+    #[inline(never)]
+    fn bind_thread_handles(&mut self) {
+        self.last_exc_cell = BH_LAST_EXC_VALUE.with(|c| c as *const std::cell::Cell<i64>);
+        self.tl_base = majit_gc::threadlocal::threadlocalref_addr();
+        self.shadow_slot = majit_gc::shadow_stack::shadow_stack_slot();
+    }
+
     /// This thread's [`BH_LAST_EXC_VALUE`] cell, without a TLS resolve.
     #[inline]
     fn last_exc(&self) -> &std::cell::Cell<i64> {
@@ -905,8 +928,11 @@ impl BlackholeInterpreter {
     pub fn clone_context_from(&mut self, parent: &Self) {
         // `blackhole.py bhimpl_inline_call_*` invokes its callee on the same
         // thread. A scratch frame retained by a pooled parent must follow
-        // that parent's current acquisition, including its exception cell.
+        // that parent's current acquisition, including its thread-bound
+        // handles (`last_exc_cell`, `tl_base`, `shadow_slot`).
         self.last_exc_cell = parent.last_exc_cell;
+        self.tl_base = parent.tl_base;
+        self.shadow_slot = parent.shadow_slot;
         // Six builder-shared fields per `BlackholeInterpBuilder::acquire_interp`
         // in this file.
         self.cpu = parent.cpu;
@@ -1205,8 +1231,14 @@ impl BlackholeInterpreter {
 
     /// Whether this interpreter's traced fields are registered as GC roots
     /// for its whole life (`acquire_interp`).
+    #[inline]
+    pub fn rooted(&self) -> bool {
+        !self.roots_home.is_null()
+    }
+
+    /// Alias of [`Self::rooted`].
     pub fn is_rooted(&self) -> bool {
-        self.rooted
+        self.rooted()
     }
 
     /// Counted NULL stores over a live-ref prefix (`blackhole.py
@@ -1230,7 +1262,7 @@ impl BlackholeInterpreter {
     /// by [`Self::get_tmpreg_r`] after the read (`blackhole.py
     /// BlackholeInterpreter.get_tmpreg_r`).
     #[inline]
-    pub fn cleanup_registers(&mut self) -> usize {
+    pub fn cleanup_registers(&mut self) {
         // blackhole.py: `for i in range(self.jitcode.num_regs_r()):
         // self.registers_r[i] = NULL`. The `min` keeps the old per-index
         // guard's no-panic behaviour for a bank shorter than the count.
@@ -1242,7 +1274,6 @@ impl BlackholeInterpreter {
         Self::null_live_ref_prefix(&mut self.registers_r[..n_r]);
         self.exception_last_value = 0;
         self.pending_exc = 0;
-        n_r
     }
 
     /// blackhole.py `get_current_position_info`.
@@ -1837,7 +1868,7 @@ impl BlackholeInterpreter {
         }
         let jitcode_index = self.jitcode.try_index().map_or(-1, |index| index as i32);
         let position = self.last_opcode_position as i32;
-        let root = majit_gc::shadow_stack::push(GcRef(exc_value as usize));
+        let root = self.shadow_slot.push(GcRef(exc_value as usize));
         match self.record_caught_exception {
             Some(record) => record(
                 exc_value,
@@ -1860,8 +1891,8 @@ impl BlackholeInterpreter {
                 position,
             ),
         }
-        let exc_value = majit_gc::shadow_stack::get(root).0 as i64;
-        majit_gc::shadow_stack::pop_to(root);
+        let exc_value = self.shadow_slot.get(root).0 as i64;
+        self.shadow_slot.pop_to(root);
         exc_value
     }
 
@@ -1905,7 +1936,8 @@ impl BlackholeInterpreter {
     /// virtualizable roots. False when every frame is already registered
     /// and no heap virtualizable (`has_vable_token`) is attached.
     ///
-    /// Acquired pooled interpreters are registered until `release_interp`.
+    /// Pooled interpreters are registered for the Box lifetime
+    /// (`BlackholeInterpBuilder.acquire_interp`).
     /// `seed_deopt_vinfo_ptr` still stamps a no-token state-field
     /// `VirtualizableInfo` on every regex frame, and the vable register
     /// scan below then walks the whole chain on every `run()` — O(frames²)
@@ -1915,7 +1947,7 @@ impl BlackholeInterpreter {
     fn chain_needs_run_rooting(&self) -> bool {
         let mut frame = Some(self);
         while let Some(f) = frame {
-            if !f.rooted {
+            if !f.rooted() {
                 return true;
             }
             if !f.virtualizable_info.is_null() {
@@ -1984,7 +2016,7 @@ impl BlackholeInterpreter {
         unsafe {
             let mut frame = Some(&mut *self);
             while let Some(f) = frame {
-                if !f.rooted {
+                if !f.rooted() {
                     let ctx = f as *mut BlackholeInterpreter;
                     majit_gc::shadow_stack::push_bh_regs_with_live(
                         &mut (*ctx).registers_r,
@@ -2017,7 +2049,7 @@ impl BlackholeInterpreter {
                 // SLOT so the walker rewrites it, the same shape
                 // `blackhole_from_resumedata` already applies to the resume
                 // reader's own `virtualizable_ptr` for the chain-build window.
-                if !frame.rooted {
+                if !frame.rooted() {
                     majit_gc::shadow_stack::push_resume_ref_roots(std::slice::from_mut(
                         &mut frame.virtualizable_ptr,
                     ));
@@ -3369,25 +3401,55 @@ impl BlackholeInterpBuilder {
             // `record_frame_traceback` calls this hook; `resume_in_blackhole`
             // does not install one (the None arm is the process-global hook).
             head.record_caught_exception = None;
-            // `blackhole.py BlackholeInterpBuilder.acquire_interp` hands the
-            // pooled interpreter to this invocation.  Pyre's explicit roots
-            // and cached exception-cell address are the translated form of
-            // that invocation's thread-owned shadow-stack state, so migrate
-            // both when a process-global pool crosses threads.
-            head.last_exc_cell = BH_LAST_EXC_VALUE.with(|c| c as *const std::cell::Cell<i64>);
-            debug_assert!(!head.rooted, "idle blackhole interpreter is still rooted");
-            let ctx = &mut *head as *mut BlackholeInterpreter;
-            unsafe {
-                majit_gc::shadow_stack::register_bh_interp_with_live(
-                    &mut (*ctx).registers_r,
-                    &mut (*ctx).tmpreg_r,
-                    &mut (*ctx).exception_last_value,
-                    &mut (*ctx).virtualizable_ptr,
-                    &mut (*ctx).pending_exc,
-                    ctx as *const (),
-                );
+            // Roots live in a per-thread `BH_INTERP_ROOTS` stack rather than
+            // a process-global extra-root walker: extra-root walkers are not
+            // regrayed mid-major, but each mutator's stack is.
+            // `blackhole.py` `BlackholeInterpBuilder.acquire_interp` returns
+            // the same traced object the free list held. The root list is
+            // per-thread (`BH_INTERP_ROOTS`) while the pool is shared under
+            // the GIL, so an interp that last ran on another thread (or
+            // whose home was retired at `unregister_mutator`) moves here.
+            let home = majit_gc::shadow_stack::bh_interp_roots_home();
+            if head.roots_home != home {
+                // The three handles name the thread whose `BH_INTERP_ROOTS`
+                // holds the interpreter, so they are rebound exactly when it
+                // migrates. Equal-home leaves them untouched.
+                head.bind_thread_handles();
+                if head.roots_home.is_null() {
+                    // These slots went untraced when the home thread left
+                    // the mutator registry, so they may hold stale addresses.
+                    head.registers_r.fill(0);
+                    head.tmpreg_r = 0;
+                    head.exception_last_value = 0;
+                    head.virtualizable_ptr = 0;
+                    head.pending_exc = 0;
+                } else {
+                    // Previous home is still a registered mutator, so every
+                    // slot is 0 or a continuously traced ref. The
+                    // cross-thread unregister is sound only because the GIL
+                    // serializes acquire/release/Drop on the shared builder,
+                    // the same standing as the builder's `RefCell`.
+                    unsafe {
+                        majit_gc::shadow_stack::unregister_bh_interp_in(
+                            head.roots_home,
+                            &head.registers_r,
+                        );
+                    }
+                }
+                let ctx = &mut *head as *mut BlackholeInterpreter;
+                unsafe {
+                    majit_gc::shadow_stack::register_bh_interp_in(
+                        home,
+                        &mut (*ctx).registers_r,
+                        &mut (*ctx).tmpreg_r,
+                        &mut (*ctx).exception_last_value,
+                        &mut (*ctx).virtualizable_ptr,
+                        &mut (*ctx).pending_exc,
+                        ctx as *const (),
+                        &mut (*ctx).roots_home,
+                    );
+                }
             }
-            head.rooted = true;
             head
         } else {
             self.acquire_interp_new()
@@ -3400,21 +3462,24 @@ impl BlackholeInterpBuilder {
     #[inline(never)]
     fn acquire_interp_new(&mut self) -> Box<BlackholeInterpreter> {
         let mut bh = Box::new(BlackholeInterpreter::default());
+        // Default binds `last_exc_cell` / `tl_base` / `shadow_slot` for this
+        // thread (`blackhole.py` `BlackholeInterpreter.__init__`).
         // The interpreter is a GC object upstream, so its ref-holding
         // fields are traced for as long as it exists. The box gives them
         // a fixed address; `Drop` unregisters.
         let ctx = &mut *bh as *mut BlackholeInterpreter;
         unsafe {
-            majit_gc::shadow_stack::register_bh_interp_with_live(
+            majit_gc::shadow_stack::register_bh_interp_in(
+                majit_gc::shadow_stack::bh_interp_roots_home(),
                 &mut (*ctx).registers_r,
                 &mut (*ctx).tmpreg_r,
                 &mut (*ctx).exception_last_value,
                 &mut (*ctx).virtualizable_ptr,
                 &mut (*ctx).pending_exc,
                 ctx as *const (),
+                &mut (*ctx).roots_home,
             );
         }
-        bh.rooted = true;
         self.bind_shared_fields(&mut bh);
         bh
     }
@@ -3443,9 +3508,9 @@ impl BlackholeInterpBuilder {
     /// `blackhole.py` `BlackholeInterpBuilder.release_interp`
     #[inline(always)]
     pub fn release_interp(&mut self, mut interp: Box<BlackholeInterpreter>) {
-        let n_r = interp.cleanup_registers();
-        // The walker visits `virtualizable_ptr` while this acquisition is
-        // active; leave it null so a finished frame is not carried into the
+        interp.cleanup_registers();
+        // The walker visits `virtualizable_ptr` while this interpreter is a
+        // root; leave it null so a finished frame is not carried into the
         // next acquisition (`blackhole.py BlackholeInterpBuilder.release_interp`).
         interp.virtualizable_ptr = 0;
         // Owning `Box` link: abort-arm `release_bh_rd` (call_jit.rs) releases a
@@ -3456,25 +3521,14 @@ impl BlackholeInterpBuilder {
         // `bhimpl_ref_push` writes `tmpreg_r` and only `bhimpl_ref_pop` /
         // `get_tmpreg_r` consume it. An abort between those two leaves the
         // slot set; `_resume_mainloop` does not read it on that path.
-        // `visit_bh_interp_entry` still traces this acquisition here. Zero the
-        // leftover before retiring that root so the next `run` cannot observe
-        // a pushed box nobody popped.
+        // `visit_bh_interp_entry` traces the pooled interpreter, so zero the
+        // leftover: the next `run` cannot observe a pushed box nobody popped.
         interp.tmpreg_r = 0;
-        // `cleanup_registers` keeps the `constants_r` copies and any tail an
-        // earlier, larger jitcode left in the bank. Upstream's pooled
-        // interpreter stays a traced GC object, so those copies are forwarded
-        // with the pool. This one stops being a root below, while the GC keeps
-        // moving the constants it copied, and a later acquisition re-registers
-        // whatever the bank still holds. Clear the whole ref bank:
+        // The interpreter stays a traced root while pooled, so the constants
+        // copied past `num_regs_r()` and any tail from a larger earlier
+        // jitcode are forwarded by the GC exactly as upstream's pooled GC
+        // object is (`blackhole.py` `BlackholeInterpBuilder.release_interp`).
         // `setposition_ref` copies the constants again before any run.
-        // `cleanup_registers` already nulled the first `n_r` slots.
-        interp.registers_r[n_r..].fill(0);
-        // Upstream returns the interpreter object to the shared builder, but
-        // its active shadow-stack roots belonged to this acquisition. Pyre's
-        // manual registration is thread-owned, so retire it before the Box can
-        // be acquired by another GIL-holding thread or this thread exits.
-        majit_gc::shadow_stack::unregister_bh_interp(&interp.registers_r);
-        interp.rooted = false;
         interp.back = self.blackholeinterps.take();
         self.blackholeinterps = Some(interp);
     }
@@ -4112,7 +4166,10 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     // `pending_exc` is traced through the pool registration
     // (`acquire_interp_new`); every interpreter `_run_forever` drives comes
     // from `acquire_interp`.
-    debug_assert!(bh.rooted, "_run_forever on an interpreter outside the pool");
+    debug_assert!(
+        bh.rooted(),
+        "_run_forever on an interpreter outside the pool"
+    );
     // The chain only shrinks inside this loop (`nextblackholeinterp.take()`
     // and the portal frame `handle_jitexception` returns are both members
     // of it), so the answer for the whole chain covers every later level.
@@ -4200,7 +4257,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
         }
         let mut next = next.expect("_run_forever: nextblackholeinterp is None (unreachable)");
         debug_assert!(
-            next.rooted,
+            next.rooted(),
             "_run_forever on an interpreter outside the pool"
         );
         next.pending_exc = bh.pending_exc;
@@ -4301,7 +4358,7 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
             }
             // Every completed interpreter bank stays rooted while later frames
             // are acquired and throughout `run_forever` through the pool
-            // registration `acquire_interp` made (`register_bh_interp_with_live`
+            // registration `acquire_interp` made (`register_bh_interp_in`
             // names the `registers_r` field, not its buffer): upstream each
             // interpreter is a GC object whose `registers_r` is traced.  A
             // slice registration here would name the buffer instead.
@@ -4310,7 +4367,7 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
             // re-enters the JIT can acquire that interpreter and grow its
             // bank, leaving the slice pointing at freed memory.
             debug_assert!(
-                cur_bh.rooted,
+                cur_bh.rooted(),
                 "convert_and_run_from_pyjitpl: acquired interpreter outside the pool"
             );
             cur_bh.nextblackholeinterp = next_bh;
@@ -5693,7 +5750,7 @@ mod tests {
             let _test_gil = crate::test_gil();
             let mut builder = build_test_bh_builder();
             let bh = builder.acquire_interp();
-            assert!(bh.rooted);
+            assert!(bh.rooted());
             assert!(bh.virtualizable_info.is_null());
             assert!(!bh.chain_needs_run_rooting());
         }
@@ -7433,9 +7490,9 @@ mod tests {
         /// `cleanup_registers` NULLs only `registers_r[0..num_regs_r())`
         /// (`blackhole.py BlackholeInterpreter.cleanup_registers`) and keeps
         /// the int/float banks. `release_interp` then drops the caller `Box`
-        /// link and the idle virtualizable, and clears the constants an
-        /// unrooted pooled interpreter would otherwise hold past a moving
-        /// collection; the next `setposition_ref` copies them again.
+        /// link and the idle virtualizable; the interpreter stays a traced
+        /// root, so constants past `n_r` remain and `setposition_ref` copies
+        /// them again.
         #[test]
         fn release_interp_clears_the_ref_bank_and_setposition_restores_constants() {
             let _test_gil = crate::test_gil();
@@ -7468,19 +7525,199 @@ mod tests {
             bh.cleanup_registers();
             builder.release_interp(bh);
 
-            let pooled = builder
-                .blackholeinterps
-                .as_ref()
-                .expect("release_interp pools the interp");
-            assert!(pooled.registers_r.iter().all(|&slot| slot == 0));
-            assert_eq!(pooled.registers_i[0], 0xD);
-            assert_eq!(pooled.registers_f[0], 0xE);
-            assert_eq!(pooled.virtualizable_ptr, 0);
-            assert!(pooled.nextblackholeinterp.is_none());
+            let const_addr = {
+                let pooled = builder
+                    .blackholeinterps
+                    .as_ref()
+                    .expect("release_interp pools the interp");
+                assert_eq!(&pooled.registers_r[..2], &[0, 0]);
+                assert_eq!(pooled.registers_r[2], 0xC);
+                assert_eq!(pooled.registers_i[0], 0xD);
+                assert_eq!(pooled.registers_f[0], 0xE);
+                assert_eq!(pooled.virtualizable_ptr, 0);
+                assert!(pooled.nextblackholeinterp.is_none());
+                assert!(pooled.rooted());
+                std::ptr::from_ref(&pooled.registers_r[2]) as usize
+            };
+            let mut seen = false;
+            majit_gc::shadow_stack::walk_bh_regs(|slot| {
+                if std::ptr::from_mut(slot) as usize == const_addr {
+                    seen = true;
+                }
+            });
+            assert!(
+                seen,
+                "walk_bh_regs visits the pooled interp's constant slot"
+            );
 
             let mut reused = builder.acquire_interp();
             reused.setposition_ref(&jitcode, 0);
             assert_eq!(reused.registers_r[2], 0xC);
+        }
+
+        /// acquire → release → `walk_bh_regs` still sees the pooled interp;
+        /// Drop of the builder/Box removes the entry.
+        #[test]
+        fn pooled_interp_stays_registered_until_box_drop() {
+            let _test_gil = crate::test_gil();
+            let mut b = JitCodeBuilder::default();
+            b.ensure_r_regs(1);
+            b.add_const_r(0x51A7);
+            b.void_return();
+            let jitcode = std::sync::Arc::new(b.finish());
+
+            let mut builder = build_test_bh_builder();
+            let mut bh = builder.acquire_interp();
+            bh.setposition_ref(&jitcode, 0);
+            builder.release_interp(bh);
+
+            let const_addr = {
+                let pooled = builder
+                    .blackholeinterps
+                    .as_ref()
+                    .expect("release_interp pools the interp");
+                std::ptr::from_ref(&pooled.registers_r[1]) as usize
+            };
+            let mut seen = false;
+            majit_gc::shadow_stack::walk_bh_regs(|slot| {
+                if std::ptr::from_mut(slot) as usize == const_addr {
+                    seen = true;
+                }
+            });
+            assert!(seen, "pooled interp remains a BH_INTERP_ROOTS entry");
+
+            drop(builder);
+            let mut seen = false;
+            majit_gc::shadow_stack::walk_bh_regs(|slot| {
+                if std::ptr::from_mut(slot) as usize == const_addr {
+                    seen = true;
+                }
+            });
+            assert!(!seen, "Drop of the pooled Box unregisters the entry");
+        }
+
+        /// A pooled idle interpreter's constant slot (past `n_r`) is a
+        /// traced root for the Box lifetime, so a minor on the home thread
+        /// forwards the nursery object sitting there.
+        #[test]
+        fn pooled_idle_constant_slot_is_forwarded_by_minor_on_home_thread() {
+            let _test_gil = crate::test_gil();
+            use majit_gc::TypeInfo;
+            use majit_gc::collector::MiniMarkGC;
+            use majit_gc::shadow_stack::{
+                mutator_is_registered, register_mutator, unregister_mutator,
+            };
+
+            struct UnregisterOnDrop(bool);
+            impl Drop for UnregisterOnDrop {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unregister_mutator();
+                    }
+                }
+            }
+            let registered_here = !mutator_is_registered();
+            if registered_here {
+                register_mutator();
+            }
+            let _unregister = UnregisterOnDrop(registered_here);
+
+            let mut gc = MiniMarkGC::new();
+            let tid = gc.register_type(TypeInfo::simple(16));
+            let obj = gc.alloc_with_type(tid, 16);
+            let original = obj.0;
+            assert_ne!(original, 0, "nursery allocation must succeed");
+            unsafe {
+                *(original as *mut u64) = 0xC0FFEE;
+            }
+
+            let mut b = JitCodeBuilder::default();
+            b.ensure_r_regs(2);
+            b.add_const_r(0xC);
+            b.void_return();
+            let jitcode = std::sync::Arc::new(b.finish());
+            assert!(
+                jitcode.num_regs_r() == 2 && jitcode.num_regs_and_consts_r() >= 3,
+                "fixture: two live refs plus a constants_r slot"
+            );
+
+            let mut builder = build_test_bh_builder();
+            let mut bh = builder.acquire_interp();
+            bh.setposition_ref(&jitcode, 0);
+            bh.registers_r[2] = original as i64;
+            builder.release_interp(bh);
+
+            {
+                let pooled = builder
+                    .blackholeinterps
+                    .as_ref()
+                    .expect("release_interp pools the interp");
+                assert_eq!(pooled.registers_r[2], original as i64);
+                assert!(pooled.rooted());
+            }
+
+            gc.do_collect_nursery();
+
+            let pooled = builder
+                .blackholeinterps
+                .as_ref()
+                .expect("release_interp pools the interp");
+            let forwarded = pooled.registers_r[2] as usize;
+            assert_ne!(
+                forwarded, original,
+                "a rooted nursery constant must move during the minor"
+            );
+            assert_eq!(unsafe { *(forwarded as *const u64) }, 0xC0FFEE);
+            assert!(pooled.rooted());
+        }
+
+        /// A pooled interpreter whose home was retired (`roots_home` null)
+        /// zeroes the untraced bank on the next acquire, before
+        /// `setposition`.
+        #[test]
+        fn acquire_interp_with_null_home_zeroes_the_untraced_bank() {
+            let _test_gil = crate::test_gil();
+            let mut builder = build_test_bh_builder();
+            let mut bh = builder.acquire_interp();
+            bh.registers_r = vec![0x1111, 0x2222, 0x3333];
+            bh.tmpreg_r = 0x4444;
+            bh.exception_last_value = 0x5555;
+            bh.virtualizable_ptr = 0x6666;
+            bh.pending_exc = 0x7777;
+            builder.release_interp(bh);
+
+            {
+                let pooled = builder
+                    .blackholeinterps
+                    .as_mut()
+                    .expect("release_interp pools the interp");
+                pooled.registers_r.fill(0x1111);
+                pooled.tmpreg_r = 0x4444;
+                pooled.exception_last_value = 0x5555;
+                pooled.virtualizable_ptr = 0x6666;
+                pooled.pending_exc = 0x7777;
+                let home = pooled.roots_home;
+                assert!(!home.is_null());
+                unsafe {
+                    majit_gc::shadow_stack::unregister_bh_interp_in(home, &pooled.registers_r);
+                }
+                assert!(
+                    pooled.roots_home.is_null(),
+                    "retired home is null before the next acquire"
+                );
+                assert!(pooled.registers_r.iter().any(|&slot| slot != 0));
+            }
+
+            let reused = builder.acquire_interp();
+            assert!(
+                reused.registers_r.iter().all(|&slot| slot == 0),
+                "null-home acquire zeroes registers_r before setposition"
+            );
+            assert_eq!(reused.tmpreg_r, 0);
+            assert_eq!(reused.exception_last_value, 0);
+            assert_eq!(reused.virtualizable_ptr, 0);
+            assert_eq!(reused.pending_exc, 0);
+            assert!(reused.rooted());
         }
 
         /// Tier 2.1: ref-typed return propagation through
@@ -11592,7 +11829,14 @@ fn get_list_of_values_into(
 
 #[cfg(test)]
 fn read_list_from_regs(regs: &[i64], code: &[u8], pos: usize, gc_ptrs: bool) -> (BhArgList, usize) {
-    read_list_from(regs, code, pos, gc_ptrs, &mut [])
+    read_list_from(
+        regs,
+        code,
+        pos,
+        gc_ptrs,
+        &mut [],
+        majit_gc::threadlocal::threadlocalref_addr(),
+    )
 }
 
 #[inline(always)]
@@ -11602,12 +11846,18 @@ fn read_list_from(
     pos: usize,
     gc_ptrs: bool,
     live: &mut [GcRef],
+    tl_base: *const i64,
 ) -> (BhArgList, usize) {
     debug_assert!(pos < code.len());
     // SAFETY: an `'I'`/`'R'`/`'F'` argcode length byte names that many
     // following register-index bytes (`blackhole.py` `_get_method`).
     let count = unsafe { *code.get_unchecked(pos) } as usize;
-    let (mut values, needs) = BhArgList::alloc_with_roots(count, gc_ptrs, live);
+    // SAFETY: `tl_base` is the running interpreter's `tl_base`.
+    // `acquire_interp` rebinds it whenever the interpreter's home thread
+    // changes; `clone_context_from` copies it from a parent on the same
+    // thread.
+    let (mut values, needs) =
+        unsafe { BhArgList::alloc_with_roots_tl(tl_base, count, gc_ptrs, live) };
     values.fill_from_code(regs, code, pos + 1);
     // incminimark.py `write_barrier` is the `TRACK_YOUNG_PTRS` test; a
     // nursery-born list cannot have the flag, so only an old-gen birth
@@ -11634,7 +11884,7 @@ fn read_list_i_live(
     pos: usize,
     live: &mut [GcRef],
 ) -> (BhArgList, usize) {
-    read_list_from(&bh.registers_i, code, pos, false, live)
+    read_list_from(&bh.registers_i, code, pos, false, live, bh.tl_base)
 }
 #[inline(always)]
 fn read_list_r_live(
@@ -11643,7 +11893,7 @@ fn read_list_r_live(
     pos: usize,
     live: &mut [GcRef],
 ) -> (BhArgList, usize) {
-    read_list_from(&bh.registers_r, code, pos, true, live)
+    read_list_from(&bh.registers_r, code, pos, true, live, bh.tl_base)
 }
 #[inline(always)]
 fn read_list_f_live(
@@ -11652,7 +11902,7 @@ fn read_list_f_live(
     pos: usize,
     live: &mut [GcRef],
 ) -> (BhArgList, usize) {
-    read_list_from(&bh.registers_f, code, pos, false, live)
+    read_list_from(&bh.registers_f, code, pos, false, live, bh.tl_base)
 }
 
 struct IrfLists {
@@ -11732,7 +11982,7 @@ fn read_irf(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrfLists {
     live[2] = af.as_gcref();
     ai.reload(live[0]);
     ar.reload(live[1]);
-    let _roots = ListRootGuard::push(&live);
+    let _roots = ListRootGuard::push_in(bh.shadow_slot, &live);
     IrfLists {
         ai,
         ar,
@@ -11752,7 +12002,7 @@ fn read_ir(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrLists {
     // R alloc may have rewritten `live[0]` (`framework.py` `pop_roots`
     // around `collect_and_reserve`). `ar` is that alloc's return.
     ai.reload(live[0]);
-    let _roots = ListRootGuard::push(&live);
+    let _roots = ListRootGuard::push_in(bh.shadow_slot, &live);
     IrLists {
         ai,
         ar,
@@ -11765,7 +12015,7 @@ fn read_ir(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrLists {
 fn read_r(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> RList {
     let (ar, p) = read_list_r_live(bh, code, pos, &mut []);
     let live = [ar.as_gcref()];
-    let _roots = ListRootGuard::push(&live);
+    let _roots = ListRootGuard::push_in(bh.shadow_slot, &live);
     RList { ar, pos: p, _roots }
 }
 
@@ -16259,7 +16509,7 @@ fn read_recursive_call_args(bh: &BlackholeInterpreter, code: &[u8], p: usize) ->
     gf.reload(live[2]);
     ri.reload(live[3]);
     rr.reload(live[4]);
-    let _roots = ListRootGuard::push(&live);
+    let _roots = ListRootGuard::push_in(bh.shadow_slot, &live);
     RecurseLists {
         jdindex,
         gi,

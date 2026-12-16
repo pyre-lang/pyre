@@ -23092,15 +23092,20 @@ impl MetaInterpStaticData {
     }
     /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn virtualref_info(&self) -> crate::virtualref::VirtualRefInfo {
-        let info = unsafe { &*self.virtualref_info.get() };
-        info.clone()
+        // SAFETY: the clone ends the borrow before return.
+        unsafe { self.virtualref_info_ref() }.clone()
     }
-    /// `metainterp_sd.virtualref_info` read in place. `set_virtualref_info`
-    /// runs only during setup, never while a resume holds this borrow.
-    pub fn virtualref_info_ref(&self) -> &crate::virtualref::VirtualRefInfo {
+    /// `metainterp_sd.virtualref_info` read in place.
+    ///
+    /// # Safety
+    /// The caller must not call [`Self::set_virtualref_info`] (or anything
+    /// that calls it, such as [`Self::finish_setup`]) while the returned
+    /// reference is live.
+    pub unsafe fn virtualref_info_ref(&self) -> &crate::virtualref::VirtualRefInfo {
         unsafe { &*self.virtualref_info.get() }
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
+    /// `pyjitpl.py` `MetaInterpStaticData.finish_setup`
+    /// `self.virtualref_info = codewriter.callcontrol.virtualref_info`.
     pub fn set_virtualref_info(&self, info: crate::virtualref::VirtualRefInfo) {
         unsafe { *self.virtualref_info.get() = info }
     }

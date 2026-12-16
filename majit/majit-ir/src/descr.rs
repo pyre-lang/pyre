@@ -5700,6 +5700,26 @@ pub enum HandleFailClass {
     Other,
 }
 
+/// Address of the `ResumeGuardDescr` storage of a descr that takes the
+/// plain `compile.py` `ResumeGuardDescr.handle_fail` path. Only
+/// [`PlainResumeGuardStorage::new`] makes one, and its caller promises the
+/// pointee is a `ResumeGuardDescr` that lives as long as the descr.
+#[derive(Clone, Copy)]
+pub struct PlainResumeGuardStorage(std::ptr::NonNull<()>);
+impl PlainResumeGuardStorage {
+    /// # Safety
+    /// `ptr` points at a `ResumeGuardDescr` (`majit-backend`) that lives as
+    /// long as the descr returning this token.
+    #[inline(always)]
+    pub const unsafe fn new(ptr: std::ptr::NonNull<()>) -> Self {
+        Self(ptr)
+    }
+    #[inline(always)]
+    pub const fn as_ptr(self) -> std::ptr::NonNull<()> {
+        self.0
+    }
+}
+
 /// Descriptor for guard failures — carries resume information.
 ///
 /// Mirrors rpython/jit/metainterp/history.py AbstractFailDescr.
@@ -5917,7 +5937,8 @@ pub trait FailDescr: Descr {
     /// `ResumeGuardDescr.handle_fail` / `ResumeAtPositionDescr` (inherits).
     /// Default `None`. `ResumeGuardExcDescr::as_any` returns the inner
     /// `ResumeGuardDescr`, so a TypeId downcast cannot be the selector.
-    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
+    /// Only [`PlainResumeGuardStorage::new`] can mint a `Some` token.
+    fn plain_resume_guard_storage(&self) -> Option<PlainResumeGuardStorage> {
         None
     }
 

@@ -28077,15 +28077,15 @@ mod tests {
         crate::typedef::init_typeobjects();
         crate::test_hooks::install_hash_hook();
         let int_type = crate::typedef::gettypeobject(&pyre_object::INT_TYPE);
-        pyre_object::gc_roots::clear_prebuilt_roots_dirty();
+        let marks_before = pyre_object::gc_roots::prebuilt_roots_dirty_mark_count();
         let (w_class, w_value) = unsafe { lookup_where_with_method_cache(int_type, "bit_length") }
             .expect("int.bit_length is on the type");
         assert!(!w_value.is_null());
         let young = majit_gc::gc_is_nursery_object(w_class as usize)
             || majit_gc::gc_is_nursery_object(w_value as usize);
+        let marked = pyre_object::gc_roots::prebuilt_roots_dirty_mark_count() != marks_before;
         assert_eq!(
-            pyre_object::gc_roots::prebuilt_roots_dirty(),
-            young,
+            marked, young,
             "remember_young_pointer records the prebuilt cache only for a young pointer"
         );
     }

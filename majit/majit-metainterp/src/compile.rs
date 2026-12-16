@@ -12,6 +12,7 @@
 //! difference vs upstream is the use of cells, not a separate module.
 
 use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,7 +24,8 @@ use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
 use majit_ir::{
     AccumInfo, CompileArena, Const, DescrRef, FailDescr, GcRef, GreenKey, GuardPendingFieldEntry,
-    HandleFailClass, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, RdVirtualInfo, Type, Value,
+    HandleFailClass, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, PlainResumeGuardStorage,
+    RdVirtualInfo, Type, Value,
 };
 
 use crate::blackhole::ExceptionState;
@@ -1985,11 +1987,10 @@ pub fn resume_guard_from_fail(fd: &dyn FailDescr) -> Option<&ResumeGuardDescr> {
 /// `FailDescr::plain_resume_guard_storage` hands out.
 #[inline]
 pub fn plain_resume_guard(fd: &dyn FailDescr) -> Option<&ResumeGuardDescr> {
-    // SAFETY: only `ResumeGuardDescr` and `ResumeAtPositionDescr`
-    // implement `plain_resume_guard_storage`, and both point it at a
-    // `ResumeGuardDescr` that lives as long as `fd`.
+    // SAFETY: `PlainResumeGuardStorage::new` requires the pointee to be a
+    // `ResumeGuardDescr` that lives as long as the descr returning the token.
     fd.plain_resume_guard_storage()
-        .map(|p| unsafe { &*p.cast::<ResumeGuardDescr>().as_ptr() })
+        .map(|p| unsafe { &*p.as_ptr().cast::<ResumeGuardDescr>().as_ptr() })
 }
 
 /// The `ResumeGuardDescr` inside a descr that either is one or is one of its
@@ -2062,8 +2063,11 @@ impl FailDescr for ResumeAtPositionDescr {
     fn handle_fail_class(&self) -> HandleFailClass {
         HandleFailClass::ResumeGuard
     }
-    fn plain_resume_guard_storage(&self) -> Option<std::ptr::NonNull<()>> {
-        Some(std::ptr::NonNull::from(&self.inner).cast())
+    fn plain_resume_guard_storage(&self) -> Option<PlainResumeGuardStorage> {
+        // SAFETY: `self.inner` is the `ResumeGuardDescr` storage of this
+        // `ResumeAtPositionDescr` (`compile.py` `ResumeAtPositionDescr`
+        // subclass of `ResumeGuardDescr`) and lives as long as this descr.
+        Some(unsafe { PlainResumeGuardStorage::new(NonNull::from(&self.inner).cast()) })
     }
     fn bridge_declined_terminally(&self) -> bool {
         self.inner

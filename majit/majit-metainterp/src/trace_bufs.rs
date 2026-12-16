@@ -858,7 +858,14 @@ pub struct ListRootGuard {
 impl ListRootGuard {
     #[inline]
     pub fn push(refs: &[GcRef]) -> Self {
-        let slot = majit_gc::shadow_stack::shadow_stack_slot();
+        Self::push_in(majit_gc::shadow_stack::shadow_stack_slot(), refs)
+    }
+
+    /// [`Self::push`] through an already-resolved
+    /// [`majit_gc::shadow_stack::ShadowStackSlot`]
+    /// (`shadowstack.py` `gc_enter_roots_frame`).
+    #[inline]
+    pub fn push_in(slot: majit_gc::shadow_stack::ShadowStackSlot, refs: &[GcRef]) -> Self {
         let base = slot.depth();
         for &g in refs {
             // Nulls are pushed too so `get(i)` matches `refs[i]`;
@@ -920,6 +927,41 @@ impl FixedSignedList {
     /// in the same function so the call site is a bump and a branch.
     #[inline(always)]
     pub fn alloc_with_roots(len: usize, gc_ptrs: bool, live: &mut [GcRef]) -> (Self, bool) {
+        Self::alloc_with_roots_impl(
+            || majit_gc::threadlocal::threadlocalref_addr(),
+            len,
+            gc_ptrs,
+            live,
+        )
+    }
+
+    /// [`Self::alloc_with_roots`] with an already-resolved
+    /// `threadlocalref_addr` base. The GIL-off bump uses
+    /// `nursery_ptrs_from_tl_base` (`incminimark.py` `malloc_varsize`).
+    ///
+    /// # Safety
+    ///
+    /// `tl_base` must be the current thread's
+    /// [`majit_gc::threadlocal::threadlocalref_addr()`].
+    #[inline(always)]
+    pub unsafe fn alloc_with_roots_tl(
+        tl_base: *const i64,
+        len: usize,
+        gc_ptrs: bool,
+        live: &mut [GcRef],
+    ) -> (Self, bool) {
+        Self::alloc_with_roots_impl(|| tl_base, len, gc_ptrs, live)
+    }
+
+    /// Shared typed-list bump. `tl_base` is invoked only on the GIL-off arm
+    /// (`incminimark.py` `malloc_varsize`).
+    #[inline(always)]
+    fn alloc_with_roots_impl(
+        tl_base: impl FnOnce() -> *const i64,
+        len: usize,
+        gc_ptrs: bool,
+        live: &mut [GcRef],
+    ) -> (Self, bool) {
         // I/F: `GcArray` of `u64` / FLOATSTORAGE (`word_type_id`).
         // R: register-width slots (`fixed_list_refs_type_id`). Both kinds
         // use `items_offset::<i64>()` / `size_of::<i64>()`, matching the
@@ -940,7 +982,8 @@ impl FixedSignedList {
         };
         let mut needs = false;
         let fresh = unsafe {
-            majit_gc::alloc_fast_nursery_collecting_typed_roots(
+            majit_gc::alloc_fast_nursery_collecting_typed_roots_impl(
+                tl_base,
                 type_id,
                 payload,
                 live.as_mut_ptr(),
@@ -948,6 +991,18 @@ impl FixedSignedList {
                 &mut needs,
             )
         };
+        Self::finish_typed_list_alloc(fresh, payload, len, gc_ptrs, offset, needs)
+    }
+
+    #[inline(always)]
+    fn finish_typed_list_alloc(
+        fresh: GcRef,
+        payload: usize,
+        len: usize,
+        gc_ptrs: bool,
+        offset: usize,
+        needs: bool,
+    ) -> (Self, bool) {
         if fresh.0 == 0 {
             majit_gc::gc_alloc_failed(payload);
         }
