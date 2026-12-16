@@ -14368,22 +14368,31 @@ impl JitState for PyreJitState {
         None
     }
 
+    fn sync_virtualizable_before_jit_without_meta(
+        &mut self,
+        _virtualizable: &str,
+        info: &VirtualizableInfo,
+    ) -> Option<bool> {
+        // Heap is source of truth — just validate the frame is usable.
+        if !self.validate_frame() {
+            return Some(false);
+        }
+        // `virtualizable.py` `clear_vable_token` / `force_token_before_residual_call`:
+        // clear `vable_token` so the JIT knows the virtualizable is synced.
+        if let Some(frame_ptr) = self.frame_ptr() {
+            unsafe { info.reset_vable_token(frame_ptr) };
+        }
+        Some(true)
+    }
+
     fn sync_virtualizable_before_jit(
         &mut self,
         _meta: &Self::Meta,
         _virtualizable: &str,
         info: &VirtualizableInfo,
     ) -> bool {
-        // Heap is source of truth — just validate the frame is usable.
-        if !self.validate_frame() {
-            return false;
-        }
-        // virtualizable.py:170 force_token_before_residual_call parity:
-        // clear vable_token so the JIT knows the virtualizable is synced.
-        if let Some(frame_ptr) = self.frame_ptr() {
-            unsafe { info.reset_vable_token(frame_ptr) };
-        }
-        true
+        self.sync_virtualizable_before_jit_without_meta(_virtualizable, info)
+            .unwrap_or(false)
     }
 
     fn sync_virtualizable_after_jit(
@@ -16760,6 +16769,39 @@ mod tests {
                 &info,
             ),
             Some(vec![full_len])
+        );
+    }
+
+    #[test]
+    fn sync_virtualizable_before_jit_without_meta_clears_vable_token() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let code = compile_exec("x = 1").expect("test code should compile");
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.fix_array_ptrs();
+        frame.vable_token = 0x1234;
+        let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
+
+        let mut state = empty_state();
+        state.set_frame(frame_ptr);
+        let info = crate::frame_layout::build_pyframe_virtualizable_info();
+
+        assert_eq!(
+            <PyreJitState as JitState>::sync_virtualizable_before_jit_without_meta(
+                &mut state, "frame", &info,
+            ),
+            Some(true)
+        );
+        assert_eq!(frame.vable_token, 0);
+
+        let mut invalid = empty_state();
+        assert_eq!(
+            <PyreJitState as JitState>::sync_virtualizable_before_jit_without_meta(
+                &mut invalid,
+                "frame",
+                &info,
+            ),
+            Some(false)
         );
     }
 

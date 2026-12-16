@@ -17037,47 +17037,10 @@ fn handle_fail(
     should_bridge: bool,
     _owning_key: u64,
     raw_values: &mut [i64],
-    guard_exc: i64,
+    guard_exc_root: &majit_metainterp::blackhole::GuardExcRoot,
     _info: &majit_metainterp::virtualizable::VirtualizableInfo,
     savedata: Option<majit_ir::GcRef>,
 ) -> (HandleFailOutcome, Option<majit_ir::GcRef>) {
-    // compile.py ResumeGuardForcedDescr.handle_fail keeps the deadframe
-    // (and `jf_savedata`) alive across the bridge decision. The native
-    // raw-exit path has already copied that field out, so root the copy
-    // before this function's GC hooks and reload the forwarded address.
-    let mut savedata_slot = [savedata.map_or(0, majit_ir::GcRef::as_usize) as i64];
-    let _savedata_root = unsafe {
-        majit_metainterp::resume::DeadFrameRefRoots::enter(&mut savedata_slot, |_| {
-            savedata.is_some()
-        })
-    };
-    // The guard exception arrives as a bare pointer whose deadframe root is
-    // already gone, and bridge setup decodes resume data (allocating) before
-    // `setup_bridge_sym` copies it onto the sym. Park it for the walker first.
-    let _guard_exc_root = majit_metainterp::blackhole::GuardExcRoot::park(guard_exc);
-    // The exit values are a host copy of the JITFRAME slots; the JITFRAME's
-    // own gcmap rooting ended when `execute_token` returned. Bridge tracing
-    // below allocates, so root the traced Ref slots for this whole call
-    // (`DeadFrameRefRoots`).
-    // `llsupport/assembler.py compute_gcmap` skips the hole a virtual leaves
-    // (`if arg is None: continue`), marks every remaining `REF`-typed failarg,
-    // and narrows nothing else. A force token is marked like any other, because
-    // `resoperation.py FORCE_TOKEN/0/r` is REF — it returns the jitframe, itself
-    // a GC object that moves — and both emitted gcmaps
-    // (`guard_gcmap_from_faillocs`, `collect_guards`) mark it.
-    // The skip has nothing to do here: every fail arg is bound, so the type
-    // test is the whole rule. Do not narrow it by force-token position: that
-    // would stop rooting a live jitframe pointer.
-    let fail_arg_types = descr_arc
-        .as_fail_descr()
-        .map(|fd| fd.fail_arg_types())
-        .unwrap_or(&[]);
-    let _deadframe_roots = unsafe {
-        majit_metainterp::resume::DeadFrameRefRoots::enter(raw_values, |index| {
-            fail_arg_types.get(index) == Some(&majit_ir::Type::Ref)
-        })
-    };
-
     // A failure reported through a retired/inlined source descr can belong to
     // an invalidated JitCellToken even while the outer entry token is still
     // installed.  PyPy cannot make that namespace mistake: the live
@@ -17123,77 +17086,93 @@ fn handle_fail(
     }
 
     // compile.py: must_compile() AND not stack_almost_full()
-    if should_bridge && !stack_almost_full() {
-        // compile.py try/finally: start_compiling() before
-        // bridge, done_compiling() on every unwind path.  The RAII
-        // guard packages both halves: ctor fires `start_compiling`
-        // via `descr.as_fail_descr()` (direct instance-method
-        // dispatch matching `compile.py:786-795`); drop fires
-        // `done_compiling` so a panic inside
-        // `trace_and_compile_from_bridge` cannot latch
-        // `ST_BUSY_FLAG`.
-        let resolution = {
-            let _guard = GuardCompilingScope::new(descr_arc);
-            // force_plain_eval prevents concrete calls during bridge
-            // tracing from re-entering compiled code.
-            let _plain = pyre_interpreter::call::force_plain_eval();
-            // `allow_finish_direct_return = true`: the general guard path
-            // can hand a concrete `Finish` result back to its portal.
-            crate::call_jit::trace_and_compile_from_bridge(
-                descr_arc,
-                Some(frame),
-                raw_values,
-                _guard_exc_root.get(),
-                true,
-            )
-        };
-        match resolution {
-            crate::call_jit::BridgeResolution::CompiledContinue => {
-                // compile.py:708: bridge compiled → ContinueRunningNormally.
-                // RPython: the bridge is attached to the guard descr;
-                // re-entering compiled code will follow the bridge.
-                return (
-                    HandleFailOutcome::BridgeCompiled,
-                    savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
-                );
-            }
-            crate::call_jit::BridgeResolution::CompiledContinueLive(_) => {
-                return (
-                    HandleFailOutcome::BridgeCompiled,
-                    savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
-                );
-            }
-            crate::call_jit::BridgeResolution::Finished(cv) => {
-                // #177: the walk ran the resumed frame forward to its
-                // return and captured the concrete result; hand it back
-                // as `DoneWithThisFrame` (`interpret()` raising it from
-                // the post-walk state) rather than rewinding + re-running.
-                // The bridge stays attached for subsequent guard failures.
-                let v = match cv {
-                    // A void return stashes `Null`, i.e. Python `None`.
-                    pyre_jit_trace::state::ConcreteValue::Null => w_none(),
-                    other => other.to_pyobj(),
-                };
-                return (
-                    HandleFailOutcome::BridgeFinished(v),
-                    savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
-                );
-            }
-            crate::call_jit::BridgeResolution::FinishedException(cv) => {
-                return (
-                    HandleFailOutcome::BridgeRaised(finish_concrete_raise_error(cv)),
-                    savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
-                );
-            }
-            crate::call_jit::BridgeResolution::ResumeBlackhole => {}
+    if !should_bridge || stack_almost_full() {
+        // compile.py `AbstractResumeGuardDescr.handle_fail` else-arm:
+        // `resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)`.
+        // No bridge tracing runs here, so there are no collecting bridge
+        // calls that need `savedata` or `raw_values` rooted up front.
+        return (HandleFailOutcome::ResumeInBlackhole, savedata);
+    }
+
+    // compile.py ResumeGuardForcedDescr.handle_fail keeps the deadframe
+    // (and `jf_savedata`) alive across the bridge decision. The native
+    // raw-exit path has already copied that field out, so root the copy
+    // before bridge tracing allocates and reload the forwarded address.
+    let mut savedata_slot = [savedata.map_or(0, majit_ir::GcRef::as_usize) as i64];
+    let _savedata_root = savedata.is_some().then(|| unsafe {
+        majit_metainterp::resume::DeadFrameRefRoots::enter(&mut savedata_slot, |_| true)
+    });
+    // The exit values are a host copy of the JITFRAME slots; the JITFRAME's
+    // own gcmap rooting ended when `execute_token` returned. Bridge tracing
+    // below allocates, so root the traced Ref slots for the bridge walk
+    // (`DeadFrameRefRoots`, `llsupport/assembler.py compute_gcmap`).
+    let fail_arg_types = descr_arc
+        .as_fail_descr()
+        .map(|fd| fd.fail_arg_types())
+        .unwrap_or(&[]);
+    let _deadframe_roots = unsafe {
+        majit_metainterp::resume::DeadFrameRefRoots::enter(raw_values, |index| {
+            fail_arg_types.get(index) == Some(&majit_ir::Type::Ref)
+        })
+    };
+
+    // compile.py try/finally: start_compiling() before
+    // bridge, done_compiling() on every unwind path.  The RAII
+    // guard packages both halves: ctor fires `start_compiling`
+    // via `descr.as_fail_descr()` (direct instance-method
+    // dispatch matching `compile.py` `AbstractResumeGuardDescr.handle_fail`);
+    // drop fires `done_compiling` so a panic inside
+    // `trace_and_compile_from_bridge` cannot latch `ST_BUSY_FLAG`.
+    let resolution = {
+        let _guard = GuardCompilingScope::new(descr_arc);
+        // force_plain_eval prevents concrete calls during bridge
+        // tracing from re-entering compiled code.
+        let _plain = pyre_interpreter::call::force_plain_eval();
+        // `allow_finish_direct_return = true`: the general guard path
+        // can hand a concrete `Finish` result back to its portal.
+        crate::call_jit::trace_and_compile_from_bridge(
+            descr_arc,
+            Some(frame),
+            raw_values,
+            guard_exc_root.get(),
+            true,
+        )
+    };
+    let savedata = savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize));
+    match resolution {
+        crate::call_jit::BridgeResolution::CompiledContinue => {
+            // compile.py `handle_fail`: bridge compiled -> ContinueRunningNormally.
+            // RPython: the bridge is attached to the guard descr;
+            // re-entering compiled code will follow the bridge.
+            (HandleFailOutcome::BridgeCompiled, savedata)
+        }
+        crate::call_jit::BridgeResolution::CompiledContinueLive(_) => {
+            (HandleFailOutcome::BridgeCompiled, savedata)
+        }
+        crate::call_jit::BridgeResolution::Finished(cv) => {
+            // #177: the walk ran the resumed frame forward to its
+            // return and captured the concrete result; hand it back
+            // as `DoneWithThisFrame` (`interpret()` raising it from
+            // the post-walk state) rather than rewinding + re-running.
+            // The bridge stays attached for subsequent guard failures.
+            let v = match cv {
+                // A void return stashes `Null`, i.e. Python `None`.
+                pyre_jit_trace::state::ConcreteValue::Null => w_none(),
+                other => other.to_pyobj(),
+            };
+            (HandleFailOutcome::BridgeFinished(v), savedata)
+        }
+        crate::call_jit::BridgeResolution::FinishedException(cv) => (
+            HandleFailOutcome::BridgeRaised(finish_concrete_raise_error(cv)),
+            savedata,
+        ),
+        crate::call_jit::BridgeResolution::ResumeBlackhole => {
+            // compile.py `AbstractResumeGuardDescr.handle_fail` /
+            // `pyjitpl.py` SwitchToBlackhole:
+            // resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)
+            (HandleFailOutcome::ResumeInBlackhole, savedata)
         }
     }
-    // compile.py:710-716 / pyjitpl.py:2906 (SwitchToBlackhole):
-    // resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)
-    (
-        HandleFailOutcome::ResumeInBlackhole,
-        savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
-    )
 }
 
 /// Flattened `handle_fail` result after blackhole resume, shared by the
@@ -17253,7 +17232,7 @@ fn dispatch_handle_fail(
         should_bridge,
         owning_key,
         raw_values,
-        guard_exc_root.get(),
+        &guard_exc_root,
         info,
         savedata,
     ) {
@@ -17391,23 +17370,9 @@ pub(crate) fn resume_in_blackhole(
     // Native raw-exit doors that only kept a dense copy pass `None`.
     deadframe: Option<&majit_backend::DeadFrame>,
 ) -> crate::call_jit::BlackholeResult {
-    // compile.py ResumeGuardForcedDescr.handle_fail keeps `deadframe` alive
-    // while it reads `cpu.get_savedata_ref(deadframe)` and passes the revealed
-    // AllVirtuals cache into resume.py.  The native raw-exit adaptation has
-    // already copied that field out of the JITFRAME, so give the copied GCREF
-    // the same precise root lifetime.  In particular, re-read the slot after
-    // entering it: a collection while the blackhole is being prepared may
-    // forward AllVirtuals and write the new address here.
-    let mut savedata_slot = [savedata.map_or(0, majit_ir::GcRef::as_usize) as i64];
-    let _savedata_root = unsafe {
-        majit_metainterp::resume::DeadFrameRefRoots::enter(&mut savedata_slot, |_| {
-            savedata.is_some()
-        })
-    };
-    // `blackhole.py resume_in_blackhole` ends `deadframe`'s live range at
-    // `_prepare_resume_from_failure`, before `_run_forever`. TAGBOX reads
-    // through the jitframe when one arrived; the dense-copy root is only
-    // taken on the Slice fallback below.
+    // Nothing between entry and `take_forced_virtuals_for_frame` allocates on
+    // the GC heap (`AllVirtuals::show` only copies slices into `Vec`), so
+    // `savedata` stays at the address passed in until `show` reads it.
     let fd = descr_arc
         .as_fail_descr()
         .expect("a guard blackhole resume carries a FailDescr");
@@ -17449,16 +17414,6 @@ pub(crate) fn resume_in_blackhole(
         // read every slot's kind out of the self-describing deadframe+descr
         // they were handed, so no metadata a pending resume is about to
         // read can be retired under it.
-        // A missing slice would disarm both `ResumeDeadframeRoots::register`
-        // and the Ref/Int discrimination in `decode_ref` — an unrooted,
-        // mistyped raw word reaching the resume as a GCREF.
-        let mut savedata_slot = [savedata.map_or(0, majit_ir::GcRef::as_usize) as i64];
-        let _savedata_root = unsafe {
-            majit_metainterp::resume::DeadFrameRefRoots::enter(&mut savedata_slot, |_| {
-                savedata.is_some()
-            })
-        };
-        let savedata = savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize));
         let all_virtuals = take_forced_virtuals_for_frame(savedata);
         // `resume.py blackhole_from_resumedata` / `ResumeDataDirectReader.decode_ref`
         // TAGBOX: `cpu.get_ref_value(self.deadframe, num)` through `rd_locs`.
@@ -17635,12 +17590,13 @@ fn execute_assembler(
     {
         let f = frame_root.frame() as *mut PyFrame as *mut u8;
         let arr = unsafe { (*(f as *mut PyFrame)).locals_cells_stack_w };
-        if pyre_object::gc_hook::try_gc_owns_object(arr as pyre_object::gc_hook::GCREF) {
-            pyre_object::gc_hook::try_gc_write_barrier(arr as pyre_object::gc_hook::GCREF);
-        }
-        if pyre_object::gc_hook::try_gc_owns_object(f as pyre_object::gc_hook::GCREF) {
-            pyre_object::gc_hook::try_gc_write_barrier(f as pyre_object::gc_hook::GCREF);
-        }
+        // `FrameBox` (`GcFramePrefix`) and `FixedObjectArray` always carry a
+        // leading `GcHeader` with `GCFLAG_TRACK_YOUNG_PTRS` clear on unowned and
+        // nursery allocations (`pyframe.py FrameBox`, `incminimark.py
+        // write_barrier`), so the inline flag test skips both ownership lookup
+        // and the hook for young or already-remembered frames.
+        pyre_object::gc_hook::try_gc_write_barrier_managed(arr as pyre_object::gc_hook::GCREF);
+        pyre_object::gc_hook::try_gc_write_barrier_managed(f as pyre_object::gc_hook::GCREF);
     }
 
     // `executioncontext.py leave` runs from a `finally`, so upstream's

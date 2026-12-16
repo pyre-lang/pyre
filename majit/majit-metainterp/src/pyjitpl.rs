@@ -14308,6 +14308,27 @@ impl<M: Clone> MetaInterp<M> {
         self.handle_executed_frame_detailed(green_key, frame)
     }
 
+    /// Like [`Self::run_compiled_detailed_with_token_on_driver`], but leaves
+    /// guard-exit fail-arg decoding to the caller (`consume_executed_frame`
+    /// instead of `handle_executed_frame_detailed`). Finish exits still decode
+    /// their return values.
+    pub(crate) fn run_compiled_with_token_on_driver(
+        &mut self,
+        green_key: u64,
+        token: &Arc<JitCellToken>,
+        live_values: &[Value],
+        dispatch_key: u32,
+    ) -> CompileResult {
+        let frame = self.execute_assembler_at_dispatch_key(
+            token,
+            #[cfg(feature = "__execute-stage-probe")]
+            green_key,
+            live_values,
+            dispatch_key,
+        );
+        self.consume_executed_frame(green_key, frame)
+    }
+
     /// `warmstate.py execute_assembler` after `func_execute_token`, the
     /// non-fast-path arm handed to `fail_descr.handle_fail`.
     ///
@@ -15598,6 +15619,29 @@ impl<M: Clone> MetaInterp<M> {
         owning_key: u64,
         jitdriver_sd: usize,
     ) -> (bool, u64) {
+        self.must_compile_with_owning_key_on_frame(
+            descr_arc,
+            fail_values,
+            guard_value_operand,
+            owning_key,
+            jitdriver_sd,
+            None,
+        )
+    }
+
+    /// [`Self::must_compile_with_owning_key`] that reads a `GUARD_VALUE`
+    /// counter operand lazily from `deadframe` (`compile.py`
+    /// `AbstractResumeGuardDescr.must_compile` / `cpu.get_value_direct`) only
+    /// when `status` has type bits set and `ST_BUSY_FLAG` clear.
+    pub(crate) fn must_compile_with_owning_key_on_frame(
+        &mut self,
+        descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
+        fail_values: &[i64],
+        guard_value_operand: Option<i64>,
+        owning_key: u64,
+        jitdriver_sd: usize,
+        deadframe: Option<&majit_backend::DeadFrame>,
+    ) -> (bool, u64) {
         crate::mc_diag_bump(0); // must_compile_with_values entered
         let descr_addr = std::sync::Arc::as_ptr(descr_arc) as *const () as usize;
         let descr_fd = descr_arc
@@ -15625,8 +15669,9 @@ impl<M: Clone> MetaInterp<M> {
         // "resume in the blackhole".
         //
         // Returning `false` reaches that same blackhole resume through
-        // `compile.py:710-716`'s `else` arm, and the forced-virtuals cache the
-        // resume fishes (`compile.py:956-960`) is read on that side, so the
+        // `compile.py`'s `else` arm, and the forced-virtuals cache the
+        // resume fishes (`compile.py` `ResumeGuardForcedDescr.handle_fail`) is
+        // read on that side, so the
         // outcome is unchanged — only the counter traffic and the wasted
         // round-trip go away.
         if descr_arc.is_guard_forced() {
@@ -15652,6 +15697,15 @@ impl<M: Clone> MetaInterp<M> {
         // read on the resume-guard descr. `descr_fd` is the live `FailDescr`
         // we already resolved above; no backend round-trip.
         let status = descr_fd.get_status();
+        // `compile.py AbstractResumeGuardDescr.must_compile`: `get_value_direct`
+        // only when type bits set and `ST_BUSY_FLAG` clear.
+        let guard_value_operand =
+            if guard_value_operand.is_none() && Self::status_reads_guard_value(status) {
+                let index = (status >> Self::ST_SHIFT) as usize;
+                deadframe.map(|frame| self.backend.get_value_direct(frame, index))
+            } else {
+                guard_value_operand
+            };
         let hash =
             match Self::guard_status_hash(status, descr_addr, fail_values, guard_value_operand) {
                 Some(hash) => hash,

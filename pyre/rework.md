@@ -411,14 +411,35 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   `emit_guard_no_exception_check` and repeated `ldr [sp, #SAVED_THREADLOCAL_OFS]`
   per nursery alloc.
 - **P8 — Per-entry & per-guard-exit host marshalling overhead. [v]**
-  `execute_assembler` (`pyre-jit/src/eval.rs`) constructs `PyreJitState` and
-  runs `try_gc_owns_object` ×2 + `try_gc_write_barrier` ×2 on every compiled
-  entry. On guard exit, Python portals (`has_vable_token() == true`) never
-  qualify for zero-copy `dispatch_handle_fail_control`, so every guard failure
-  copies all exit slots into a heap `Vec<i64>` (`consume_executed_frame`) and
-  registers root guards twice across `handle_fail` and `resume_in_blackhole`
-  — paid on each of `fannkuch`'s 5,868 guard exits; its share of that
-  bench's gap to PyPy is not measured.
+  *Closed:*
+  - `execute_assembler` (`pyre-jit/src/eval.rs`) now calls
+    `try_gc_write_barrier_managed` directly on the `PyFrame` (`GcFramePrefix`)
+    and `FixedObjectArray` instead of `try_gc_owns_object` ×2 +
+    `try_gc_write_barrier` ×2.
+  - `JitDriver::run_compiled_detailed_with_bridge_token`
+    (`majit-metainterp/src/jitdriver.rs`) now builds `live_meta` lazily via
+    `JitState::sync_virtualizable_before_jit_without_meta` (skipping
+    `PyreJitState::build_meta` / `concrete_slot_types` on warmed compiled
+    entries), calls `run_compiled_with_token_on_driver`
+    (`consume_executed_frame`, eliminating the unused `decode_exit_slots` copy
+    on guard exits), reads `GUARD_VALUE` counter operands off `deadframe`
+    (`must_compile_with_owning_key_on_frame`), and skips
+    `raw_exit_slots_from_deadframe` (`Vec<i64>`) on non-bridging guard exits
+    whenever `fail_arg_source_from_frame` succeeds (`dynasm`/`cranelift`).
+  - `handle_fail` / `resume_in_blackhole` (`pyre-jit/src/eval.rs`) skip all 3
+    root guards on non-bridging exits, reuse `dispatch_handle_fail`'s
+    `GuardExcRoot`, and drop the two redundant `savedata` `DeadFrameRefRoots`
+    guards in `resume_in_blackhole`.
+  *Measured (N5):* on `jit-core` `dynasm` (`pyre/check.py`), `fannkuch` (5,868
+  guard exits) stayed flat at `1.7x` vs PyPy (`0.47s`/`0.29s` baseline →
+  `0.51s`/`0.30s` after; quiet 7-run user-CPU `1.67x`) and `fib_recursive`
+  (3,593 guard exits) stayed at `1.9x`→`2.0x` (`0.54s`/`0.29s` →
+  `0.59s`/`0.31s`; quiet 7-run `1.85x`), showing host marshalling on guard
+  exits is not a measurable share of `fannkuch`'s gap to PyPy.
+  *Remaining:* `PyreJitState` wrapper construction in `execute_assembler` /
+  function-entry door and `dispatch_handle_fail_control` for
+  `has_vable_token() == true` portals in `jitdriver.rs` (low priority for
+  `fannkuch` given the N5 measurement above).
 - **P9 — SIMD vectorization (`OptVector`) & Cranelift / Wasm backend perf gaps. [v]**
   `optimizeopt/vector.rs` has unported pieces (`SchedulerState::walk_and_emit`,
   `split_overloaded_packs`), defaults OFF, and `DynasmBackend::vector_register_size()`

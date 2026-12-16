@@ -924,6 +924,18 @@ pub trait JitState: Sized {
         self.import_virtualizable_boxes(meta, virtualizable, info, &boxes, &lengths)
     }
 
+    /// `sync_virtualizable_before_jit` without building `Self::Meta`.
+    /// Returns `Some(ok)` when the state can validate and clear `vable_token`
+    /// from live fields alone (`warmstate.py execute_assembler`); `None` falls
+    /// back to `build_meta` + `sync_before`.
+    fn sync_virtualizable_before_jit_without_meta(
+        &mut self,
+        _virtualizable: &str,
+        _info: &VirtualizableInfo,
+    ) -> Option<bool> {
+        None
+    }
+
     fn sync_virtualizable_after_jit(
         &mut self,
         meta: &Self::Meta,
