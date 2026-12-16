@@ -1854,6 +1854,14 @@ fn carrier_arm_reraises(
     }
 }
 
+struct PendingSumHandler {
+    class_host: Option<HostObject>,
+    reraise: bool,
+    target: usize,
+    caught: Option<Variable>,
+    disc: i64,
+}
+
 struct SumHandlerPlan {
     /// Harvested class object. `None` is the carrier arm or a reraise.
     class_host: Option<HostObject>,
@@ -1861,12 +1869,10 @@ struct SumHandlerPlan {
     target: crate::model::BlockId,
     /// `None` is the caught instance, substituted with `last_exc_value`.
     args: Vec<Option<LinkArg>>,
-    /// Discriminant of the exception-sum variant this handler is
-    /// reached for, when that variant is unique. A default arm that
-    /// covers several variants has `None`; a `__discriminant` read of
-    /// the shell is then unsupported (`guessexception` binds one
-    /// `last_exc_value` per link).
-    unique_disc: Option<i64>,
+    /// Exception-sum variant tag of the arm that targets this handler
+    /// (`map_sum_switch_arms`). Several arms may share a target; the
+    /// match union then has more than one tag at that root.
+    disc: i64,
 }
 
 struct SumMatchPlan {
@@ -1874,6 +1880,14 @@ struct SumMatchPlan {
     ok_pos: Option<usize>,
     ok_args: Vec<LinkArg>,
     handlers: Vec<SumHandlerPlan>,
+    /// Diamond exits `split_diamond_exits` classified. The Result::Err
+    /// tag is taken from these only when an outer `__discriminant` read
+    /// needs it (`discriminant_of_variant_name`).
+    diamond_ok_exitcase: Option<ExitCase>,
+    diamond_err_exitcase: Option<ExitCase>,
+    /// Owner of the diamond's Result `__discriminant` field, when the
+    /// FieldRead recorded one. The Err tag lookup uses this ADT.
+    result_adt_owner: Option<String>,
 }
 
 /// `var` is live in `block` when an operation reads it, the
@@ -1937,20 +1951,45 @@ fn handler_inputarg_is_live(
     false
 }
 
-fn is_shell_identity_op(op: &SpaceOperation, var: &Variable) -> bool {
+fn identity_operand(op: &SpaceOperation) -> Option<&Variable> {
     match &op.kind {
         OpKind::UnaryOp {
             op: name, operand, ..
-        } if (name == "same_as" || name == "cast_pointer") && operand == var => true,
+        } if name == "same_as" || name == "cast_pointer" => Some(operand),
         OpKind::Call { args, .. }
-            if (crate::model::cast_instance_root(&op.kind).is_some()
-                || crate::model::cast_pointer_root(&op.kind).is_some())
-                && args.first().and_then(LinkArg::as_variable) == Some(var) =>
+            if crate::model::cast_instance_root(&op.kind).is_some()
+                || crate::model::cast_pointer_root(&op.kind).is_some() =>
         {
-            true
+            args.first().and_then(LinkArg::as_variable)
         }
-        _ => false,
+        _ => None,
     }
+}
+
+fn is_shell_identity_op(op: &SpaceOperation, var: &Variable) -> bool {
+    identity_operand(op) == Some(var)
+}
+
+/// Identity of the shell, or of an identity of it (`bypass_op_allowed`).
+/// A `same_as` of `__pos_0` is an identity of the exception sum `S`, not
+/// of the Result wrapper (`InstanceRepr.getfield`).
+fn is_outer_shell_identity(
+    graph: &FunctionGraph,
+    block: usize,
+    op: &SpaceOperation,
+    shell: &Variable,
+) -> bool {
+    let Some(operand) = identity_operand(op) else {
+        return false;
+    };
+    value_is_sum_view_follow(
+        graph,
+        block,
+        operand,
+        std::slice::from_ref(shell),
+        &mut Vec::new(),
+        false,
+    )
 }
 
 fn field_read_is_sum_view(
@@ -1975,27 +2014,460 @@ fn field_read_is_sum_view(
     }
 }
 
-/// Remaining uses after `__pos_0` / `__discriminant` / identity views
+/// `__discriminant` of the Result shell, or an identity of it
+/// (`same_as`, `cast_pointer`, `__cast_instance_intrinsic`). That tag
+/// is Result::Err (`split_diamond_exits`, `discriminant_of_variant_name`).
+fn field_read_is_outer_shell_disc(
+    graph: &FunctionGraph,
+    block: usize,
+    op: &SpaceOperation,
+    shell: &Variable,
+) -> bool {
+    field_read_is_sum_view(graph, block, op, shell, "__discriminant")
+}
+
+/// `var` is `__pos_0` of the Result shell, or an identity of that
+/// payload (`same_as`, `cast_pointer`, `__cast_instance_intrinsic`).
+/// That payload is the exception sum `S` (`peel_sum_ctor_from`).
+fn pos0_of_tracked_shell(
+    graph: &FunctionGraph,
+    block: usize,
+    var: &Variable,
+    shell: &Variable,
+) -> bool {
+    pos0_of_tracked_shell_follow(graph, block, var, shell, &mut Vec::new())
+}
+
+fn pos0_of_tracked_shell_follow(
+    graph: &FunctionGraph,
+    block: usize,
+    var: &Variable,
+    shell: &Variable,
+    seen: &mut Vec<Variable>,
+) -> bool {
+    if seen.iter().any(|have| have == var) {
+        return false;
+    }
+    seen.push(var.clone());
+    let Some(kind) = producer_in_block(graph, block, var) else {
+        return false;
+    };
+    match kind {
+        OpKind::FieldRead { base, field, .. } if field.name == "__pos_0" => {
+            value_is_sum_view_follow(
+                graph,
+                block,
+                base,
+                std::slice::from_ref(shell),
+                &mut Vec::new(),
+                false,
+            )
+        }
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
+            pos0_of_tracked_shell_follow(graph, block, operand, shell, seen)
+        }
+        OpKind::Call { args, .. }
+            if crate::model::cast_instance_root(kind).is_some()
+                || crate::model::cast_pointer_root(kind).is_some() =>
+        {
+            args.first()
+                .and_then(LinkArg::as_variable)
+                .is_some_and(|arg| pos0_of_tracked_shell_follow(graph, block, arg, shell, seen))
+        }
+        _ => false,
+    }
+}
+
+/// `__discriminant` of the exception sum `S` (`__pos_0` of the Result
+/// shell, or an identity of `S`). That tag is the sum variant
+/// (`BlockRecorder.guessexception`).
+fn field_read_is_sum_disc(
+    graph: &FunctionGraph,
+    block: usize,
+    op: &SpaceOperation,
+    shell: &Variable,
+) -> bool {
+    match &op.kind {
+        OpKind::FieldRead { base, field, .. } if field.name == "__discriminant" => {
+            pos0_of_tracked_shell(graph, block, base, shell)
+        }
+        _ => false,
+    }
+}
+
+/// `__pos_0` of the exception sum `S`. That payload is the raised
+/// value `e` (`peel_sum_ctor_from`).
+fn field_read_is_sum_pos0(
+    graph: &FunctionGraph,
+    block: usize,
+    op: &SpaceOperation,
+    shell: &Variable,
+) -> bool {
+    match &op.kind {
+        OpKind::FieldRead { base, field, .. } if field.name == "__pos_0" => {
+            pos0_of_tracked_shell(graph, block, base, shell)
+        }
+        _ => false,
+    }
+}
+
+/// Identity of the exception sum `S` (`__pos_0` of the Result shell).
+fn is_sum_identity(
+    graph: &FunctionGraph,
+    block: usize,
+    op: &SpaceOperation,
+    shell: &Variable,
+) -> bool {
+    let Some(operand) = identity_operand(op) else {
+        return false;
+    };
+    pos0_of_tracked_shell(graph, block, operand, shell)
+}
+
+fn arg_is_tracked_shell(
+    graph: &FunctionGraph,
+    block: usize,
+    arg: &Variable,
+    shell: &Variable,
+) -> bool {
+    value_is_sum_view_follow(
+        graph,
+        block,
+        arg,
+        std::slice::from_ref(shell),
+        &mut Vec::new(),
+        false,
+    )
+}
+
+/// Blocks that receive the Result shell, or an identity of it, from
+/// `start`. Payload (`__pos_0`) forwards are not the shell.
+fn collect_shell_region(
+    graph: &FunctionGraph,
+    start: usize,
+    shell: &Variable,
+) -> Vec<(usize, Variable)> {
+    let mut region = Vec::new();
+    let mut stack = vec![(start, shell.clone())];
+    while let Some((block, var)) = stack.pop() {
+        if region
+            .iter()
+            .any(|(seen, held)| *seen == block && held == &var)
+        {
+            continue;
+        }
+        region.push((block, var.clone()));
+        let Some(body) = graph.blocks.get(block) else {
+            continue;
+        };
+        for link in &body.exits {
+            if link.target == graph.returnblock || link.target == graph.exceptblock {
+                continue;
+            }
+            for (slot, arg) in link.args.iter().enumerate() {
+                let Some(arg_var) = arg.as_variable() else {
+                    continue;
+                };
+                if !arg_is_tracked_shell(graph, block, arg_var, &var) {
+                    continue;
+                }
+                let Some(input) = graph
+                    .blocks
+                    .get(link.target.0)
+                    .and_then(|target| target.inputargs.get(slot))
+                    .cloned()
+                else {
+                    continue;
+                };
+                stack.push((link.target.0, input));
+            }
+        }
+    }
+    region
+}
+
+/// Incoming links of `block` from startblock-reachable predecessors
+/// (`FunctionGraph.iterlinks`; `mkentrymap`). A block left in storage
+/// that no reachable link leaves is not a predecessor.
+fn links_into(graph: &FunctionGraph, block: usize) -> Vec<(usize, &Link)> {
+    reachable_predecessor_exits(graph, block)
+        .into_iter()
+        .map(|(pred, ei)| (pred, &graph.blocks[pred].exits[ei]))
+        .collect()
+}
+
+/// Every incoming link of a non-root region block must pass a tracked
+/// shell of this match in that argument position (`split_block` keeps
+/// each argument's mapping; `checkgraph` merge through block inputs;
+/// `remove_dead_exceptions` shared exception targets;
+/// `Replayer.guessexception`). Incoming links are `mkentrymap`'s, from
+/// `FunctionGraph.iterlinks`. `region` is the union of every live-shell
+/// handler region of one exception-sum match; a predecessor in any of
+/// those regions is acceptable. A forwarding block is checked even when
+/// it has no field read of its own, when `handler_inputarg_is_live`
+/// follows that forward to a use. A dead slot is skipped:
+/// `transform_dead_op_vars_in_blocks` drops unused link arguments and
+/// does not require their values to agree.
+fn shell_region_successors_agree(
+    graph: &FunctionGraph,
+    roots: &[usize],
+    region: &[(usize, Variable)],
+) -> Result<(), String> {
+    for (block, shell) in region {
+        if roots.contains(block) {
+            continue;
+        }
+        if !handler_inputarg_is_live(graph, *block, shell, &mut Vec::new()) {
+            continue;
+        }
+        let Some(slot) = graph
+            .blocks
+            .get(*block)
+            .and_then(|body| body.inputargs.iter().position(|input| input == shell))
+        else {
+            return Err(format!(
+                "successor block {block} binds {shell}, which is a live Result shell"
+            ));
+        };
+        for (pred, link) in links_into(graph, *block) {
+            let pred_shells: Vec<&Variable> = region
+                .iter()
+                .filter(|(seen, _)| *seen == pred)
+                .map(|(_, var)| var)
+                .collect();
+            if pred_shells.is_empty() {
+                return Err(format!(
+                    "successor block {block} receives the Result shell from a predecessor that is not the tracked handler region"
+                ));
+            }
+            let Some(arg) = link.args.get(slot).and_then(LinkArg::as_variable) else {
+                return Err(format!(
+                    "successor block {block} receives the Result shell from a predecessor that is not the tracked handler region"
+                ));
+            };
+            if !pred_shells
+                .iter()
+                .any(|pred_shell| arg_is_tracked_shell(graph, pred, arg, pred_shell))
+            {
+                return Err(format!(
+                    "successor block {block} receives the Result shell from a predecessor that is not the tracked handler region"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Handler slots that `install_exception_sum_match` rewrites: each
+/// non-reraise input that back-substitutes to the raising Result
+/// (`Replayer.guessexception`).
+fn match_shell_slots(
+    graph: &FunctionGraph,
+    handlers: &[SumHandlerPlan],
+    result: &Variable,
+) -> Vec<(usize, Variable)> {
+    let mut slots = Vec::new();
+    for handler in handlers {
+        if handler.reraise {
+            continue;
+        }
+        let target = handler.target.0;
+        for (slot, planned) in handler.args.iter().enumerate() {
+            let Some(arg) = planned else {
+                continue;
+            };
+            if !matches!(arg, LinkArg::Value(var) if var == result) {
+                continue;
+            }
+            let Some(input) = graph
+                .blocks
+                .get(target)
+                .and_then(|block| block.inputargs.get(slot))
+                .cloned()
+            else {
+                continue;
+            };
+            if slots
+                .iter()
+                .any(|(seen_block, seen_input)| *seen_block == target && seen_input == &input)
+            {
+                continue;
+            }
+            slots.push((target, input));
+        }
+    }
+    slots
+}
+
+/// Union of `collect_shell_region` from every live-shell slot of one
+/// match. `remove_dead_exceptions` lets handlers share a target;
+/// `checkgraph` merges the incoming values through that target's
+/// inputargs.
+fn collect_match_shell_union(
+    graph: &FunctionGraph,
+    slots: &[(usize, Variable)],
+) -> (Vec<usize>, Vec<(usize, Variable)>) {
+    let mut roots = Vec::new();
+    let mut union = Vec::new();
+    for (handler, input) in slots {
+        if !roots.contains(handler) {
+            roots.push(*handler);
+        }
+        for pair in collect_shell_region(graph, *handler, input) {
+            if union
+                .iter()
+                .any(|(block, var)| *block == pair.0 && var == &pair.1)
+            {
+                continue;
+            }
+            union.push(pair);
+        }
+    }
+    (roots, union)
+}
+
+/// Variant tag of every non-reraise arm whose handler region contains
+/// `block`. A handler reaches `block` when any of its root slots in
+/// `slots` has `block` in `collect_shell_region` (`FrameState.getoutputargs`
+/// keeps every argument position). A root with no slot still reaches
+/// itself. `None` when several variants reach the block: a
+/// `__discriminant` of the sum is then not a constant
+/// (`BlockRecorder.guessexception`).
+fn unique_sum_disc_for_block(
+    graph: &FunctionGraph,
+    block: usize,
+    slots: &[(usize, Variable)],
+    handlers: &[SumHandlerPlan],
+) -> Option<i64> {
+    let mut discs = Vec::new();
+    for handler in handlers {
+        if handler.reraise {
+            continue;
+        }
+        let root = handler.target.0;
+        let reaches = if slots.iter().any(|(seen, _)| *seen == root) {
+            slots.iter().any(|(seen, shell)| {
+                *seen == root
+                    && collect_shell_region(graph, root, shell)
+                        .iter()
+                        .any(|(region, _)| *region == block)
+            })
+        } else {
+            root == block
+        };
+        if reaches && !discs.contains(&handler.disc) {
+            discs.push(handler.disc);
+        }
+    }
+    match discs.as_slice() {
+        [disc] => Some(*disc),
+        _ => None,
+    }
+}
+
+/// Result::Err tag of the diamond `split_diamond_exits` classified.
+/// An explicit integer Err case is that tag. A Bool diamond, or a
+/// default Err arm, takes the tag from the Result ADT
+/// (`discriminant_of_variant_name`). Missing that tag is a lowering
+/// rejection (`checkgraph`).
+fn result_err_disc_of_diamond(
+    ok_exitcase: &Option<ExitCase>,
+    err_exitcase: &Option<ExitCase>,
+    result_adt_owner: Option<&str>,
+) -> Result<i64, String> {
+    match (ok_exitcase, err_exitcase) {
+        (_, Some(ExitCase::Const(ConstValue::Int(disc)))) => Ok(*disc),
+        (Some(ExitCase::Const(ConstValue::Int(_))), _)
+        | (Some(ExitCase::Bool(false)), _)
+        | (_, Some(ExitCase::Bool(true))) => {
+            let err = result_err_disc_from_adt(result_adt_owner).ok_or_else(|| {
+                "Result::Err discriminant is not in the Result ADT variant table".to_string()
+            })?;
+            if let Some(ExitCase::Const(ConstValue::Int(ok))) = ok_exitcase
+                && err == *ok
+            {
+                return Err("Result Ok and Err discriminants are not distinct".to_string());
+            }
+            Ok(err)
+        }
+        _ => Err("Result diamond has no Err discriminant".to_string()),
+    }
+}
+
+/// Result::Err tag of `owner`, or of `core::result::Result` when the
+/// diamond FieldRead stored no owner (`discriminant_of_variant_name`).
+fn result_err_disc_from_adt(owner: Option<&str>) -> Option<i64> {
+    let name = match owner {
+        Some(owner) => format!("{owner}::Err"),
+        None => "core::result::Result::Err".to_string(),
+    };
+    crate::annotator::bookkeeper::Bookkeeper::new().discriminant_of_variant_name(&name)
+}
+
+fn result_adt_owner_of_diamond(graph: &FunctionGraph, switch_block: usize) -> Option<String> {
+    let disc = match graph.blocks.get(switch_block)?.exitswitch.clone() {
+        Some(ExitSwitch::Value(disc)) => disc,
+        _ => return None,
+    };
+    match producing_op(graph, &disc) {
+        Some(OpKind::FieldRead { field, .. }) if field.name == "__discriminant" => {
+            field.owner_root.clone()
+        }
+        _ => None,
+    }
+}
+
+enum HandlerShellFault {
+    LiveShell,
+    SumAsValue,
+    MixedDisc,
+}
+
+fn handler_shell_fault_message(
+    fault: HandlerShellFault,
+    handler: usize,
+    input: &Variable,
+    sum: &ExceptionSum,
+) -> String {
+    match fault {
+        HandlerShellFault::LiveShell => {
+            format!("handler block {handler} binds {input}, which is a live Result shell")
+        }
+        HandlerShellFault::SumAsValue => sum_used_as_value(sum),
+        HandlerShellFault::MixedDisc => {
+            format!("exception sum {} discriminant is not unique", sum.path)
+        }
+    }
+}
+
+/// Remaining uses after outer Result `__pos_0` / outer Result
+/// `__discriminant` / identity views, and after sum `__pos_0` /
+/// unique sum `__discriminant` / identity of the sum
 /// (`value_is_sum_view`, `bypass_op_allowed`) are rewritten. A call,
-/// return, store, other field, or a `__discriminant` on a multi-variant
-/// default is unsupported: `checkgraph` would then see the raising
-/// result on the exception link, which `guessexception` leaves undefined.
+/// return, store, or other field of the shell is unsupported:
+/// `checkgraph` would then see the raising result on the exception
+/// link, which `guessexception` leaves undefined. The sum `S` is not a
+/// value once the callee raises `e` (`peel_sum_ctor_from`,
+/// `sum_used_as_value`). A field of `e` is a field of `last_exc_value`
+/// (`InstanceRepr.getfield`) and is not a use of the shell or the sum.
 fn handler_shell_has_unsupported_use(
     graph: &FunctionGraph,
     block: usize,
     var: &Variable,
     unique_disc: Option<i64>,
+    require_unique_disc: bool,
+    follow_links: bool,
     visited: &mut Vec<(usize, Variable)>,
-) -> bool {
+) -> Option<HandlerShellFault> {
     if visited
         .iter()
         .any(|(seen, held)| *seen == block && held == var)
     {
-        return false;
+        return None;
     }
     visited.push((block, var.clone()));
     let Some(body) = graph.blocks.get(block) else {
-        return true;
+        return Some(HandlerShellFault::LiveShell);
     };
     for op in &body.operations {
         if !op_operand_vars(&op.kind)
@@ -2005,28 +2477,47 @@ fn handler_shell_has_unsupported_use(
             continue;
         }
         if field_read_is_sum_view(graph, block, op, var, "__pos_0") {
+            if let Some(payload) = op.result.as_ref()
+                && let Some(fault) = sum_view_has_unsupported_use(
+                    graph,
+                    block,
+                    payload,
+                    unique_disc,
+                    require_unique_disc,
+                    visited,
+                )
+            {
+                return Some(fault);
+            }
             continue;
         }
-        if field_read_is_sum_view(graph, block, op, var, "__discriminant") {
-            if unique_disc.is_none() {
-                return true;
-            }
+        if field_read_is_outer_shell_disc(graph, block, op, var) {
             continue;
         }
         if is_shell_identity_op(op, var) {
             if let Some(result) = op.result.as_ref()
-                && handler_shell_has_unsupported_use(graph, block, result, unique_disc, visited)
+                && let Some(fault) = handler_shell_has_unsupported_use(
+                    graph,
+                    block,
+                    result,
+                    unique_disc,
+                    require_unique_disc,
+                    follow_links,
+                    visited,
+                )
             {
-                return true;
+                return Some(fault);
             }
             continue;
         }
-        return true;
+        return Some(HandlerShellFault::LiveShell);
     }
     match &body.exitswitch {
-        Some(ExitSwitch::Value(sw)) if sw == var => return true,
+        Some(ExitSwitch::Value(sw)) if sw == var => {
+            return Some(HandlerShellFault::LiveShell);
+        }
         Some(ExitSwitch::Fused { args, .. }) if args.iter().any(|arg| arg == var) => {
-            return true;
+            return Some(HandlerShellFault::LiveShell);
         }
         _ => {}
     }
@@ -2036,166 +2527,385 @@ fn handler_shell_has_unsupported_use(
                 continue;
             }
             if link.target == graph.returnblock || link.target == graph.exceptblock {
-                return true;
+                return Some(HandlerShellFault::LiveShell);
+            }
+            if !follow_links {
+                continue;
             }
             let Some(target_input) = graph
                 .blocks
                 .get(link.target.0)
                 .and_then(|target| target.inputargs.get(slot))
             else {
-                return true;
+                return Some(HandlerShellFault::LiveShell);
             };
-            if handler_shell_has_unsupported_use(
+            if let Some(fault) = handler_shell_has_unsupported_use(
                 graph,
                 link.target.0,
                 target_input,
                 unique_disc,
+                require_unique_disc,
+                follow_links,
                 visited,
             ) {
-                return true;
+                return Some(fault);
             }
         }
     }
-    false
+    None
 }
 
-fn collapse_one_shell_disc(
-    graph: &mut FunctionGraph,
+/// Uses of the exception sum `S` (`p = shell.__pos_0`). `p.__pos_0` is
+/// the raised value; `p.__discriminant` is the variant tag, a constant
+/// only when every arm that reaches this block is one variant.
+/// Any other use is `sum_used_as_value`: the callee already raised `e`
+/// (`peel_sum_ctor_from`).
+fn sum_view_has_unsupported_use(
+    graph: &FunctionGraph,
     block: usize,
-    shell: &Variable,
-    disc: i64,
-) -> bool {
-    let idx = graph.blocks[block]
+    var: &Variable,
+    unique_disc: Option<i64>,
+    require_unique_disc: bool,
+    visited: &mut Vec<(usize, Variable)>,
+) -> Option<HandlerShellFault> {
+    if visited
+        .iter()
+        .any(|(seen, held)| *seen == block && held == var)
+    {
+        return None;
+    }
+    visited.push((block, var.clone()));
+    let Some(body) = graph.blocks.get(block) else {
+        return Some(HandlerShellFault::SumAsValue);
+    };
+    for op in &body.operations {
+        if !op_operand_vars(&op.kind)
+            .iter()
+            .any(|operand| operand == var)
+        {
+            continue;
+        }
+        if let OpKind::FieldRead { base, field, .. } = &op.kind
+            && value_is_sum_view_follow(
+                graph,
+                block,
+                base,
+                std::slice::from_ref(var),
+                &mut Vec::new(),
+                false,
+            )
+        {
+            if field.name == "__pos_0" {
+                continue;
+            }
+            if field.name == "__discriminant" {
+                if require_unique_disc && unique_disc.is_none() {
+                    return Some(HandlerShellFault::MixedDisc);
+                }
+                continue;
+            }
+            return Some(HandlerShellFault::SumAsValue);
+        }
+        if is_shell_identity_op(op, var) {
+            if let Some(result) = op.result.as_ref()
+                && let Some(fault) = sum_view_has_unsupported_use(
+                    graph,
+                    block,
+                    result,
+                    unique_disc,
+                    require_unique_disc,
+                    visited,
+                )
+            {
+                return Some(fault);
+            }
+            continue;
+        }
+        return Some(HandlerShellFault::SumAsValue);
+    }
+    match &body.exitswitch {
+        Some(ExitSwitch::Value(sw)) if sw == var => {
+            return Some(HandlerShellFault::SumAsValue);
+        }
+        Some(ExitSwitch::Fused { args, .. }) if args.iter().any(|arg| arg == var) => {
+            return Some(HandlerShellFault::SumAsValue);
+        }
+        _ => {}
+    }
+    for link in &body.exits {
+        if link.args.iter().any(|arg| arg.as_variable() == Some(var)) {
+            return Some(HandlerShellFault::SumAsValue);
+        }
+    }
+    None
+}
+
+fn op_index_with_result(graph: &FunctionGraph, block: usize, result: &Variable) -> Option<usize> {
+    graph.blocks[block]
         .operations
         .iter()
-        .position(|op| field_read_is_sum_view(graph, block, op, shell, "__discriminant"));
-    let Some(idx) = idx else {
-        return false;
-    };
-    graph.blocks[block].operations[idx].kind = OpKind::ConstInt(disc);
-    true
+        .position(|op| op.result.as_ref() == Some(result))
+}
+
+fn collapse_one_shell_disc(graph: &mut FunctionGraph, block: usize, result: &Variable, disc: i64) {
+    if let Some(idx) = op_index_with_result(graph, block, result) {
+        graph.blocks[block].operations[idx].kind = OpKind::ConstInt(disc);
+    }
 }
 
 fn collapse_one_shell_pos0(
     graph: &mut FunctionGraph,
     block: usize,
-    shell: &Variable,
+    result: &Variable,
     onto: &Variable,
     name: &str,
-) -> Result<bool, String> {
-    let idx = graph.blocks[block]
-        .operations
-        .iter()
-        .position(|op| field_read_is_sum_view(graph, block, op, shell, "__pos_0"));
-    let Some(idx) = idx else {
-        return Ok(false);
+) -> Result<(), String> {
+    let Some(idx) = op_index_with_result(graph, block, result) else {
+        return Ok(());
     };
     drop_ops_and_remap_result(graph, block, idx, None, onto, name)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Identity of the shell (`bypass_op_allowed`: `same_as`, `cast_pointer`,
 /// `__cast_instance_intrinsic`) is the shell. Remap its result onto the
 /// inputarg so a later `__pos_0` / `__discriminant` is a direct read
 /// (`collapse_pos0_read`) and the identity op cannot keep the slot live.
-fn flatten_one_shell_identity(graph: &mut FunctionGraph, block: usize, shell: &Variable) -> bool {
-    let idx = graph.blocks[block]
-        .operations
-        .iter()
-        .position(|op| is_shell_identity_op(op, shell));
-    let Some(idx) = idx else {
-        return false;
-    };
-    let result = graph.blocks[block].operations[idx].result.clone();
-    graph.blocks[block].operations.remove(idx);
-    if let Some(result) = result
-        && result != *shell
-    {
-        remap_var_uses_in_block(graph, crate::model::BlockId(block), &result, shell);
-    }
-    true
-}
-
-fn rewrite_shell_views_from(
+fn flatten_one_shell_identity(
     graph: &mut FunctionGraph,
     block: usize,
-    shell: &Variable,
-    exc_value: &Variable,
+    result: &Variable,
+    onto: &Variable,
+) {
+    let Some(idx) = op_index_with_result(graph, block, result) else {
+        return;
+    };
+    graph.blocks[block].operations.remove(idx);
+    if result != onto {
+        remap_var_uses_in_block(graph, crate::model::BlockId(block), result, onto);
+    }
+}
+
+fn drop_sum_view_op(graph: &mut FunctionGraph, block: usize, result: &Variable) {
+    if let Some(idx) = op_index_with_result(graph, block, result) {
+        graph.blocks[block].operations.remove(idx);
+    }
+}
+
+/// Collapse Result-shell and exception-sum views in `block`. Uses are
+/// classified on the original operations (`InstanceRepr.getfield`):
+///
+/// - outer `shell.__discriminant` is the Result Err tag;
+/// - identity of the shell is the shell;
+/// - `p = shell.__pos_0` is the exception sum `S`, not `last_exc_value`;
+/// - `p.__pos_0` is the raised value `e` and becomes the handler-local
+///   inputarg that receives `last_exc_value` (`Replayer.guessexception`,
+///   `peel_sum_ctor_from`);
+/// - `p.__discriminant` is `S`'s variant tag, a constant when every arm
+///   that reaches this block is one variant;
+/// - a field of `e` stays a field of that inputarg.
+///
+/// `checkgraph` `usevar` sees the inputarg, never the link extravar.
+/// `shells` are this block's slots in the match union; classify once.
+fn rewrite_shell_views_in_block(
+    graph: &mut FunctionGraph,
+    block: usize,
+    shells: &[Variable],
+    diamond_ok_exitcase: &Option<ExitCase>,
+    diamond_err_exitcase: &Option<ExitCase>,
+    result_adt_owner: Option<&str>,
     unique_disc: Option<i64>,
+    sum: &ExceptionSum,
     name: &str,
-    visited: &mut Vec<(usize, Variable)>,
 ) -> Result<(), String> {
-    if visited
-        .iter()
-        .any(|(seen, held)| *seen == block && held == shell)
-    {
-        return Ok(());
-    }
-    visited.push((block, shell.clone()));
-    loop {
-        let mut changed = false;
-        if flatten_one_shell_identity(graph, block, shell) {
-            changed = true;
-        }
-        if let Some(disc) = unique_disc
-            && collapse_one_shell_disc(graph, block, shell, disc)
+    let mut identity_results = Vec::new();
+    let mut outer_disc_results = Vec::new();
+    let mut outer_pos0_results = Vec::new();
+    let mut sum_identity_results = Vec::new();
+    let mut sum_disc_results = Vec::new();
+    let mut sum_pos0_results = Vec::new();
+    for op in &graph.blocks[block].operations {
+        if let Some(shell) = shells
+            .iter()
+            .find(|shell| is_outer_shell_identity(graph, block, op, shell))
         {
-            changed = true;
-        }
-        if collapse_one_shell_pos0(graph, block, shell, exc_value, name)? {
-            changed = true;
-        }
-        if !changed {
-            break;
+            if let Some(result) = op.result.as_ref() {
+                identity_results.push((result.clone(), shell.clone()));
+            }
+        } else if shells
+            .iter()
+            .any(|shell| field_read_is_outer_shell_disc(graph, block, op, shell))
+        {
+            if let Some(result) = op.result.as_ref() {
+                outer_disc_results.push(result.clone());
+            }
+        } else if let Some(shell) = shells
+            .iter()
+            .find(|shell| field_read_is_sum_view(graph, block, op, shell, "__pos_0"))
+        {
+            if let Some(result) = op.result.as_ref() {
+                outer_pos0_results.push((result.clone(), shell.clone()));
+            }
+        } else if let Some(shell) = shells
+            .iter()
+            .find(|shell| is_sum_identity(graph, block, op, shell))
+        {
+            if let Some(result) = op.result.as_ref() {
+                sum_identity_results.push((result.clone(), shell.clone()));
+            }
+        } else if shells
+            .iter()
+            .any(|shell| field_read_is_sum_disc(graph, block, op, shell))
+        {
+            if let Some(result) = op.result.as_ref() {
+                sum_disc_results.push(result.clone());
+            }
+        } else if let Some(shell) = shells
+            .iter()
+            .find(|shell| field_read_is_sum_pos0(graph, block, op, shell))
+        {
+            if let Some(result) = op.result.as_ref() {
+                sum_pos0_results.push((result.clone(), shell.clone()));
+            }
         }
     }
-    let forwards: Vec<(usize, Variable)> = graph.blocks[block]
-        .exits
-        .iter()
-        .flat_map(|link| {
-            link.args.iter().enumerate().filter_map(|(slot, arg)| {
-                if arg.as_variable() != Some(shell) {
-                    return None;
-                }
-                if link.target == graph.returnblock || link.target == graph.exceptblock {
-                    return None;
-                }
-                graph
-                    .blocks
-                    .get(link.target.0)
-                    .and_then(|target| target.inputargs.get(slot))
-                    .cloned()
-                    .map(|input| (link.target.0, input))
-            })
-        })
-        .collect();
-    for (target, input) in forwards {
-        rewrite_shell_views_from(graph, target, &input, exc_value, unique_disc, name, visited)?;
+    if !outer_disc_results.is_empty() {
+        let disc = result_err_disc_of_diamond(
+            diamond_ok_exitcase,
+            diamond_err_exitcase,
+            result_adt_owner,
+        )?;
+        for result in &outer_disc_results {
+            collapse_one_shell_disc(graph, block, result, disc);
+        }
+    }
+    for (result, shell) in &identity_results {
+        flatten_one_shell_identity(graph, block, result, shell);
+    }
+    for (result, shell) in &sum_identity_results {
+        let Some(p) = outer_pos0_results
+            .iter()
+            .find(|(_, held)| held == shell)
+            .map(|(p, _)| p)
+        else {
+            continue;
+        };
+        flatten_one_shell_identity(graph, block, result, p);
+    }
+    if !sum_disc_results.is_empty() {
+        let disc = unique_disc
+            .ok_or_else(|| format!("exception sum {} discriminant is not unique", sum.path))?;
+        for result in &sum_disc_results {
+            collapse_one_shell_disc(graph, block, result, disc);
+        }
+    }
+    for (result, shell) in &sum_pos0_results {
+        collapse_one_shell_pos0(graph, block, result, shell, name)?;
+    }
+    let mut drop_p: Vec<Variable> = outer_pos0_results.iter().map(|(p, _)| p.clone()).collect();
+    drop_p.sort_by_key(|p| op_index_with_result(graph, block, p).unwrap_or(0));
+    drop_p.dedup();
+    for p in drop_p.iter().rev() {
+        drop_sum_view_op(graph, block, p);
     }
     Ok(())
 }
 
-fn rewrite_live_shell_slot(
+/// Live-shell blocks of the match union, in first-seen order.
+fn match_union_blocks(union: &[(usize, Variable)]) -> Vec<usize> {
+    let mut seen_blocks = Vec::new();
+    for (block, _) in union {
+        if !seen_blocks.contains(block) {
+            seen_blocks.push(*block);
+        }
+    }
+    seen_blocks
+}
+
+fn live_shells_in_union_block(
+    graph: &FunctionGraph,
+    block: usize,
+    union: &[(usize, Variable)],
+) -> Vec<Variable> {
+    union
+        .iter()
+        .filter(|(seen, shell)| {
+            *seen == block && handler_inputarg_is_live(graph, block, shell, &mut Vec::new())
+        })
+        .map(|(_, shell)| shell.clone())
+        .collect()
+}
+
+/// Sum-level rejections for the match union, before any rewrite
+/// (`checkgraph`). Mixed `p.__discriminant` and `sum_used_as_value`
+/// uses of `S` are faults here; `plan_handler_args` already walked
+/// each handler with `follow_links` for the same uses except the
+/// per-block unique tag.
+fn reject_match_shell_union_uses(
+    graph: &FunctionGraph,
+    union: &[(usize, Variable)],
+    slots: &[(usize, Variable)],
+    handlers: &[SumHandlerPlan],
+    sum: &ExceptionSum,
+) -> Result<(), String> {
+    let seen_blocks = match_union_blocks(union);
+    for block in seen_blocks {
+        let shells = live_shells_in_union_block(graph, block, union);
+        if shells.is_empty() {
+            continue;
+        }
+        let unique_disc = unique_sum_disc_for_block(graph, block, slots, handlers);
+        for shell in &shells {
+            if let Some(fault) = handler_shell_has_unsupported_use(
+                graph,
+                block,
+                shell,
+                unique_disc,
+                true,
+                false,
+                &mut Vec::new(),
+            ) {
+                return Err(handler_shell_fault_message(fault, block, shell, sum));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite each block of the match shell union once. Original-op
+/// classification holds (`InstanceRepr.getfield`); a second pass would
+/// see the payload field as an outer Result view. A dead slot is
+/// skipped (`transform_dead_op_vars_in_blocks`); `rewrite_shell_views_in_block`
+/// would find no shell view there. Sum-level rejections already ran
+/// (`reject_match_shell_union_uses`).
+fn rewrite_match_shell_union(
     graph: &mut FunctionGraph,
-    handler: usize,
-    input: &Variable,
-    exc_value: &Variable,
-    unique_disc: Option<i64>,
+    union: &[(usize, Variable)],
+    slots: &[(usize, Variable)],
+    handlers: &[SumHandlerPlan],
+    sum: &ExceptionSum,
+    diamond_ok_exitcase: &Option<ExitCase>,
+    diamond_err_exitcase: &Option<ExitCase>,
+    result_adt_owner: Option<&str>,
     name: &str,
 ) -> Result<(), String> {
-    rewrite_shell_views_from(
-        graph,
-        handler,
-        input,
-        exc_value,
-        unique_disc,
-        name,
-        &mut Vec::new(),
-    )?;
-    if handler_inputarg_is_live(graph, handler, input, &mut Vec::new()) {
-        return Err(format!(
-            "handler block {handler} binds {input}, which is a live Result shell"
-        ));
+    for block in match_union_blocks(union) {
+        let shells = live_shells_in_union_block(graph, block, union);
+        if shells.is_empty() {
+            continue;
+        }
+        let unique_disc = unique_sum_disc_for_block(graph, block, slots, handlers);
+        rewrite_shell_views_in_block(
+            graph,
+            block,
+            &shells,
+            diamond_ok_exitcase,
+            diamond_err_exitcase,
+            result_adt_owner,
+            unique_disc,
+            sum,
+            name,
+        )?;
     }
     Ok(())
 }
@@ -2205,15 +2915,20 @@ fn rewrite_live_shell_slot(
 /// An input that is neither, and that does not reach the call, is not a
 /// caught exception. A handler that does not bind it has no such argument.
 /// A slot that back-substitutes to the raising Result (`result`) is the
-/// occupied phi `checkgraph` would reject on the exception link; it may
-/// be replaced by `last_exc_value` only when the inputarg is dead.
+/// occupied phi `checkgraph` would reject on the exception link. Supported
+/// shell views are rewritten onto the handler's own inputarg, which
+/// receives `last_exc_value` (`Replayer.guessexception`). Incoming
+/// links of the shell region are checked against every live-shell
+/// handler of this match (`remove_dead_exceptions`). Sum-as-value uses
+/// of `p = shell.__pos_0` reject here (`peel_sum_ctor_from`); a mixed
+/// sum discriminant is the match-union check.
 fn plan_handler_args(
     graph: &FunctionGraph,
     handler: usize,
     call_block: usize,
     caught: Option<&Variable>,
     result: &Variable,
-    unique_disc: Option<i64>,
+    sum: &ExceptionSum,
 ) -> Result<Vec<Option<LinkArg>>, String> {
     let mut args = Vec::new();
     for input in &graph.blocks[handler].inputargs {
@@ -2221,21 +2936,22 @@ fn plan_handler_args(
             args.push(None);
             continue;
         }
-        match back_sub_arg_to(graph, handler, LinkArg::Value(input.clone()), call_block) {
+        match back_sub_arg_to_reachable(graph, handler, LinkArg::Value(input.clone()), call_block) {
             Some(arg) => {
-                if matches!(&arg, LinkArg::Value(var) if var == result)
-                    && handler_inputarg_is_live(graph, handler, input, &mut Vec::new())
-                    && handler_shell_has_unsupported_use(
-                        graph,
-                        handler,
-                        input,
-                        unique_disc,
-                        &mut Vec::new(),
-                    )
-                {
-                    return Err(format!(
-                        "handler block {handler} binds {input}, which is a live Result shell"
-                    ));
+                if matches!(&arg, LinkArg::Value(var) if var == result) {
+                    if handler_inputarg_is_live(graph, handler, input, &mut Vec::new())
+                        && let Some(fault) = handler_shell_has_unsupported_use(
+                            graph,
+                            handler,
+                            input,
+                            None,
+                            false,
+                            true,
+                            &mut Vec::new(),
+                        )
+                    {
+                        return Err(handler_shell_fault_message(fault, handler, input, sum));
+                    }
                 }
                 args.push(Some(arg));
             }
@@ -2404,6 +3120,9 @@ fn plan_exception_sum_match(
         return Ok(None);
     }
     let (ok_link, err_link) = split_diamond_exits(&graph.blocks[switch_block].exits, name)?;
+    let diamond_ok_exitcase = ok_link.exitcase.clone();
+    let diamond_err_exitcase = err_link.exitcase.clone();
+    let result_adt_owner = result_adt_owner_of_diamond(graph, switch_block);
     let err_shell = forward_alias(graph, &shell, &err_link)
         .ok_or_else(|| format!("{name}: exception sum Err arm does not receive the Result"))?;
     let err_block = err_link.target.0;
@@ -2429,13 +3148,6 @@ fn plan_exception_sum_match(
         push_bypassed(&mut bypassed, sum_block, vec![sum_value.clone()]);
     }
     let variant_arms = map_sum_switch_arms(graph, sum_block, sum)?;
-    struct PendingSumHandler {
-        class_host: Option<HostObject>,
-        reraise: bool,
-        target: usize,
-        caught: Option<Variable>,
-        disc: i64,
-    }
     let mut pending = Vec::new();
     for (index, link) in variant_arms {
         let payload = &sum.variants[index].payload;
@@ -2478,29 +3190,15 @@ fn plan_exception_sum_match(
             }
         }
     }
-    let unique_discs: Vec<Option<i64>> = pending
-        .iter()
-        .map(|handler| {
-            if handler.reraise {
-                return None;
-            }
-            let mut discs = pending
-                .iter()
-                .filter(|other| !other.reraise && other.target == handler.target)
-                .map(|other| other.disc);
-            let first = discs.next()?;
-            discs.all(|disc| disc == first).then_some(first)
-        })
-        .collect();
     let mut handlers = Vec::new();
-    for (handler, unique_disc) in pending.into_iter().zip(unique_discs) {
+    for handler in pending {
         if handler.reraise {
             handlers.push(SumHandlerPlan {
                 class_host: None,
                 reraise: true,
                 target: graph.exceptblock,
                 args: Vec::new(),
-                unique_disc: None,
+                disc: handler.disc,
             });
             continue;
         }
@@ -2514,9 +3212,9 @@ fn plan_exception_sum_match(
                 call_block,
                 handler.caught.as_ref(),
                 result,
-                unique_disc,
+                sum,
             )?,
-            unique_disc,
+            disc: handler.disc,
         });
     }
     let ok_block = ok_link.target.0;
@@ -2542,8 +3240,9 @@ fn plan_exception_sum_match(
     }
     let mut ok_args = Vec::new();
     for input in &graph.blocks[ok_block].inputargs {
-        let arg = back_sub_arg_to(graph, ok_block, LinkArg::Value(input.clone()), call_block)
-            .ok_or_else(|| {
+        let arg =
+            back_sub_arg_to_reachable(graph, ok_block, LinkArg::Value(input.clone()), call_block)
+                .ok_or_else(|| {
                 format!("{name}: exception sum Ok arm value is not defined at the call")
             })?;
         ok_args.push(arg);
@@ -2575,6 +3274,9 @@ fn plan_exception_sum_match(
         }),
         ok_args,
         handlers,
+        diamond_ok_exitcase,
+        diamond_err_exitcase,
+        result_adt_owner,
     }))
 }
 
@@ -2594,13 +3296,14 @@ fn replace_link_var(arg: LinkArg, from: &Variable, to: &Variable) -> LinkArg {
 /// (`flowspace/model.py` `checkgraph`; `flowcontext.py` `guessexception`
 /// — the result is undefined, `last_exc_value` carries the exception).
 /// A Result/phi thread on the handler is replaced by `last_exc_value`
-/// only after `plan_handler_args` has proven the matching inputarg dead
-/// (`checkgraph` / `guessexception`): supported `__pos_0` /
-/// `__discriminant` views (`collapse_pos0_read`, `value_is_sum_view`)
-/// are rewritten first so the slot is dead, it stays occupied so the
-/// handler arity matches, and the raising result does not flow. A
-/// `None` slot is the caught exception itself and is also
-/// `last_exc_value`.
+/// after `plan_handler_args` has accepted the matching inputarg
+/// (`checkgraph` / `guessexception`): outer Result `__discriminant` /
+/// identity views (`collapse_pos0_read`, `value_is_sum_view`) stay on
+/// the shell; `p = shell.__pos_0` is the exception sum and is dropped;
+/// `p.__pos_0` (the raised value `e`) is rewritten onto that local
+/// inputarg (`peel_sum_ctor_from`, `Replayer.guessexception`). A field
+/// of `e` stays a field (`InstanceRepr.getfield`). A `None` slot is the
+/// caught exception itself and is also `last_exc_value`.
 fn exception_sum_handler_link_args(
     handler_args: Vec<Option<LinkArg>>,
     result: &Variable,
@@ -2634,46 +3337,27 @@ fn install_exception_sum_match(
     let Some(plan) = plan_exception_sum_match(graph, call_block, result, sum, &name)? else {
         return Ok(None);
     };
+    let slots = match_shell_slots(graph, &plan.handlers, result);
+    let (roots, union) = collect_match_shell_union(graph, &slots);
+    shell_region_successors_agree(graph, &roots, &union)?;
+    reject_match_shell_union_uses(graph, &union, &slots, &plan.handlers, sum)?;
     let payload = remint_call_as_payload(graph, call_block, result, payload_ty.clone());
     if let Some(pos) = plan.ok_pos {
         collapse_pos0_read(graph, plan.ok_target, pos, &name)?;
     }
     let exc_type = graph.alloc_value_var();
     let exc_value = graph.alloc_value_var();
-    for handler in &plan.handlers {
-        if handler.reraise {
-            continue;
-        }
-        let target = handler.target.0;
-        for (slot, planned) in handler.args.iter().enumerate() {
-            let Some(arg) = planned else {
-                continue;
-            };
-            let mapped = replace_link_var(arg.clone(), result, &payload);
-            let LinkArg::Value(mapped) = mapped else {
-                continue;
-            };
-            if mapped != payload {
-                continue;
-            }
-            let Some(input) = graph
-                .blocks
-                .get(target)
-                .and_then(|block| block.inputargs.get(slot))
-                .cloned()
-            else {
-                continue;
-            };
-            rewrite_live_shell_slot(
-                graph,
-                target,
-                &input,
-                &exc_value,
-                handler.unique_disc,
-                &name,
-            )?;
-        }
-    }
+    rewrite_match_shell_union(
+        graph,
+        &union,
+        &slots,
+        &plan.handlers,
+        sum,
+        &plan.diamond_ok_exitcase,
+        &plan.diamond_err_exitcase,
+        plan.result_adt_owner.as_deref(),
+        &name,
+    )?;
     let mut exits = vec![Link::new_mixed(
         plan.ok_args
             .into_iter()
@@ -8147,9 +8831,29 @@ fn defined_in(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
 /// constants as constants (`unsimplify.py` `split_block.get_new_name`).
 fn back_sub_arg_to(
     graph: &FunctionGraph,
+    block: usize,
+    arg: LinkArg,
+    target: usize,
+) -> Option<LinkArg> {
+    back_sub_arg_to_from(graph, block, arg, target, predecessor_exits)
+}
+
+/// [`back_sub_arg_to`] on a complete graph (`plan_exception_sum_match`).
+fn back_sub_arg_to_reachable(
+    graph: &FunctionGraph,
+    block: usize,
+    arg: LinkArg,
+    target: usize,
+) -> Option<LinkArg> {
+    back_sub_arg_to_from(graph, block, arg, target, reachable_predecessor_exits)
+}
+
+fn back_sub_arg_to_from(
+    graph: &FunctionGraph,
     mut block: usize,
     mut arg: LinkArg,
     target: usize,
+    preds_of: fn(&FunctionGraph, usize) -> Vec<(usize, usize)>,
 ) -> Option<LinkArg> {
     for _ in 0..=graph.blocks.len() {
         match arg {
@@ -8162,7 +8866,7 @@ fn back_sub_arg_to(
                     .inputargs
                     .iter()
                     .position(|v| v == &var)?;
-                let preds = predecessor_exits(graph, block);
+                let preds = preds_of(graph, block);
                 if preds.len() != 1 {
                     return None;
                 }
@@ -16982,16 +17686,44 @@ fn pending_result_vars(results: &[ResultExcCall]) -> Vec<Variable> {
 }
 
 /// Links that target `block`, as `(source block, exit index)`.
-fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+fn predecessor_exits_from(
+    graph: &FunctionGraph,
+    block: usize,
+    sources: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, usize)> {
     let mut incoming = Vec::new();
-    for (bi, source) in graph.blocks.iter().enumerate() {
-        for (ei, link) in source.exits.iter().enumerate() {
+    for pred in sources {
+        let Some(body) = graph.blocks.get(pred) else {
+            continue;
+        };
+        for (ei, link) in body.exits.iter().enumerate() {
             if link.target.0 == block {
-                incoming.push((bi, ei));
+                incoming.push((pred, ei));
             }
         }
     }
     incoming
+}
+
+/// Incoming links from every block still in storage.
+///
+/// `catch_and_rewrap` builds the Ok/Err shells and
+/// `collapse_rebuilt_shell_match` / `strip_tracked_hops` rewrite them
+/// before those blocks are startblock-reachable. `mkentrymap` runs only
+/// on a complete graph.
+fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+    predecessor_exits_from(graph, block, 0..graph.blocks.len())
+}
+
+/// Incoming links of startblock-reachable predecessors
+/// (`FunctionGraph.iterlinks`; `mkentrymap`). Complete graphs only
+/// (`plan_exception_sum_match`).
+fn reachable_predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+    predecessor_exits_from(
+        graph,
+        block,
+        graph.iterblocks_order().into_iter().map(|id| id.0),
+    )
 }
 
 /// First block on a tail-forward whose target has another predecessor.
@@ -30599,6 +31331,70 @@ mod exception_sum_match_installer_tests {
             .any(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == name))
     }
 
+    fn no_op_reads(graph: &FunctionGraph, var: &crate::flowspace::model::Variable) -> bool {
+        graph.blocks.iter().all(|body| {
+            !body.operations.iter().any(|op| {
+                super::op_operand_vars(&op.kind)
+                    .iter()
+                    .any(|operand| operand == var)
+            })
+        })
+    }
+
+    fn field_read_of(
+        graph: &FunctionGraph,
+        block: BlockId,
+        result: &crate::flowspace::model::Variable,
+    ) -> Option<(crate::flowspace::model::Variable, String)> {
+        graph.blocks[block.0].operations.iter().find_map(|op| {
+            if op.result.as_ref() != Some(result) {
+                return None;
+            }
+            match &op.kind {
+                OpKind::FieldRead { base, field, .. } => Some((base.clone(), field.name.clone())),
+                _ => None,
+            }
+        })
+    }
+
+    fn returned_var(
+        graph: &FunctionGraph,
+        block: BlockId,
+    ) -> Option<crate::flowspace::model::Variable> {
+        graph.blocks[block.0].exits[0].args[0]
+            .as_variable()
+            .cloned()
+    }
+
+    fn returned_const_int(graph: &FunctionGraph, block: BlockId) -> Option<i64> {
+        let arg = returned_var(graph, block)?;
+        match super::producing_op(graph, &arg)? {
+            OpKind::ConstInt(disc) => Some(*disc),
+            _ => None,
+        }
+    }
+
+    fn bool_link(
+        graph: &FunctionGraph,
+        args: Vec<crate::flowspace::model::Variable>,
+        target: BlockId,
+        flag: bool,
+    ) -> Link {
+        Link::from_variables(graph, args, target, Some(ExitCase::Bool(flag)))
+    }
+
+    /// Startblock-reachable predecessor of `into` off the diamond Ok arm
+    /// (`FunctionGraph.iterlinks`; `follow_single_exit` on the call).
+    fn reachable_outside_pred(graph: &mut FunctionGraph, switch: BlockId, into: BlockId) {
+        let (other, _) = graph.create_block_with_arg_vars(0);
+        let arg = graph
+            .push_op_var(other, OpKind::ConstInt(7), true)
+            .expect("const");
+        graph.set_goto(other, into, vec![arg]);
+        let ok = graph.blocks[switch.0].exits[0].target;
+        graph.set_goto(ok, other, vec![]);
+    }
+
     #[test]
     fn live_result_thread_is_rejected() {
         let (_hint, sum) = one_marked("synth::E", &["A"]);
@@ -30684,12 +31480,13 @@ mod exception_sum_match_installer_tests {
         let payload = read_field(&mut open.graph, open.err, cast, "__pos_0");
         let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
         let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
-        let pos0 = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let sum_value = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, handler, sum_value, "__pos_0");
         let _ = open
             .graph
             .push_op_var(handler, OpKind::ConstInt(1), true)
             .expect("const");
-        open.graph.set_return(handler, Some(pos0));
+        open.graph.set_return(handler, Some(raised));
         open.graph.set_control_flow_metadata(
             open.err,
             Some(ExitSwitch::Value(disc)),
@@ -30716,7 +31513,7 @@ mod exception_sum_match_installer_tests {
         );
         assert_eq!(
             open.graph.blocks[handler.0].exits[0].args[0],
-            LinkArg::Value(exc)
+            LinkArg::Value(open.graph.blocks[handler.0].inputargs[0].clone())
         );
     }
 
@@ -30740,12 +31537,13 @@ mod exception_sum_match_installer_tests {
             .push_op_var(handler, OpKind::ConstInt(99), true)
             .expect("const");
         let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
-        let pos0 = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let sum_value = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, succ, sum_value, "__pos_0");
         let _ = open
             .graph
             .push_op_var(succ, OpKind::ConstInt(1), true)
             .expect("const");
-        open.graph.set_return(succ, Some(pos0));
+        open.graph.set_return(succ, Some(raised));
         open.graph.set_goto(handler, succ, vec![inputs[0].clone()]);
         open.graph.set_control_flow_metadata(
             open.err,
@@ -30762,7 +31560,6 @@ mod exception_sum_match_installer_tests {
                 .is_some(),
             "forwarded pos0 was not an exception-sum match"
         );
-        let exc = last_exc_value(&open);
         let handler = call_exits(&open)[1].target;
         let succ = open.graph.blocks[handler.0].exits[0].target;
         assert!(
@@ -30772,7 +31569,7 @@ mod exception_sum_match_installer_tests {
         );
         assert_eq!(
             open.graph.blocks[succ.0].exits[0].args[0],
-            LinkArg::Value(exc)
+            LinkArg::Value(open.graph.blocks[succ.0].inputargs[0].clone())
         );
     }
 
@@ -30823,14 +31620,878 @@ mod exception_sum_match_installer_tests {
             "{}",
             open.graph.dump()
         );
-        assert!(
-            open.graph.blocks[handler.0]
-                .operations
-                .iter()
-                .any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        assert_eq!(
+            returned_const_int(&open.graph, handler),
+            Some(1),
             "{}",
             open.graph.dump()
         );
+    }
+
+    #[test]
+    fn live_result_thread_sum_discriminant_is_constant() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("live_result_thread_sum_disc");
+        let cast = open
+            .graph
+            .push_op_var(
+                open.err,
+                crate::model::cast_instance_call("Result::Err", open.err_shell.clone()),
+                true,
+            )
+            .expect("cast");
+        let payload = read_field(&mut open.graph, open.err, cast, "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let handler_disc = read_field(&mut open.graph, handler, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(handler_disc));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("sum discriminant Result thread lowers")
+                .is_some(),
+            "sum discriminant Result thread was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        assert!(
+            no_named_field_read(&open.graph, handler, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_const_int(&open.graph, handler),
+            Some(0),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn live_result_thread_outer_disc_with_shared_handler() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("live_result_thread_outer_shared");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let handler_disc = read_field(
+            &mut open.graph,
+            handler,
+            inputs[0].clone(),
+            "__discriminant",
+        );
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(handler_disc));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("shared-handler outer discriminant lowers")
+                .is_some(),
+            "shared-handler outer discriminant was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        assert!(
+            no_named_field_read(&open.graph, handler, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_const_int(&open.graph, handler),
+            Some(1),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn live_result_thread_raised_value_field_stays_a_field_read() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("live_result_thread_raised_field");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, handler, sum_value, "__pos_0");
+        let field = read_field(&mut open.graph, handler, raised.clone(), "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(field.clone()));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("raised-value field lowers")
+                .is_some(),
+            "raised-value field was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let input = &open.graph.blocks[handler.0].inputargs[0];
+        assert_eq!(
+            field_read_of(&open.graph, handler, &raised),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            field_read_of(&open.graph, handler, &field),
+            Some((input.clone(), "__pos_0".into())),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(returned_var(&open.graph, handler).as_ref(), Some(&field));
+    }
+
+    #[test]
+    fn live_result_thread_two_sum_discs_are_the_same_constant() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("live_result_thread_two_sum_discs");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let disc_a = read_field(&mut open.graph, handler, inner.clone(), "__discriminant");
+        let disc_b = read_field(&mut open.graph, handler, inner, "__discriminant");
+        let added = open
+            .graph
+            .push_op_var(
+                handler,
+                OpKind::BinOp {
+                    op: "int_add".into(),
+                    lhs: disc_a.clone(),
+                    rhs: disc_b.clone(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .expect("add");
+        open.graph.set_return(handler, Some(added));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("two sum discriminants lower")
+                .is_some(),
+            "two sum discriminants were not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        assert_eq!(
+            match super::producing_op(&open.graph, &disc_a) {
+                Some(OpKind::ConstInt(tag)) => Some(*tag),
+                _ => None,
+            },
+            Some(0),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            match super::producing_op(&open.graph, &disc_b) {
+                Some(OpKind::ConstInt(tag)) => Some(*tag),
+                _ => None,
+            },
+            Some(0),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(returned_const_int(&open.graph, handler), None);
+    }
+
+    #[test]
+    fn shared_handler_sum_disc_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("shared_handler_sum_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let handler_disc = read_field(&mut open.graph, handler, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(handler_disc));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert_refused(&mut open, &sum, "discriminant is not unique");
+    }
+
+    #[test]
+    fn live_result_thread_sum_returned_is_rejected() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("live_result_thread_sum_returned");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, handler, inputs[0].clone(), "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(sum_value));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert_refused(&mut open, &sum, "used as a value");
+    }
+
+    #[test]
+    fn duplicated_block_arguments_lower() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("duplicated_block_args");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (mid, mid_in) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(mid, OpKind::ConstInt(98), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(2);
+        let sum_value = read_field(&mut open.graph, succ, succ_in[1].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, succ, sum_value, "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(raised.clone()));
+        open.graph
+            .set_goto(handler, mid, vec![inputs[0].clone(), inputs[0].clone()]);
+        open.graph
+            .set_goto(mid, succ, vec![mid_in[0].clone(), mid_in[1].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("duplicated block arguments lower")
+                .is_some(),
+            "duplicated block arguments were not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let mid = open.graph.blocks[handler.0].exits[0].target;
+        let succ = open.graph.blocks[mid.0].exits[0].target;
+        let input = &open.graph.blocks[succ.0].inputargs[1];
+        assert_eq!(
+            field_read_of(&open.graph, succ, &raised),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_var(&open.graph, succ).as_ref(),
+            Some(input),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn duplicate_handler_shell_later_slot_sum_disc_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("dup_handler_later_slot_sum_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let succ_disc = read_field(&mut open.graph, succ, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(succ_disc));
+        open.graph.set_goto(handler, succ, vec![inputs[1].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone(), open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("duplicate handler shell later slot lowers")
+                .is_some(),
+            "duplicate handler shell later slot was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let succ = open.graph.blocks[handler.0].exits[0].target;
+        assert!(
+            no_named_field_read(&open.graph, succ, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_const_int(&open.graph, succ),
+            Some(0),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn later_slot_and_first_slot_mixed_sum_disc_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("later_and_first_slot_mixed_sum_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler0, inputs0) = open.graph.create_block_with_arg_vars(2);
+        let (handler1, inputs1) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler0, OpKind::ConstInt(90), true)
+            .expect("const");
+        let _ = open
+            .graph
+            .push_op_var(handler1, OpKind::ConstInt(91), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let inner = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let succ_disc = read_field(&mut open.graph, succ, inner, "__discriminant");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(succ_disc));
+        open.graph
+            .set_goto(handler0, succ, vec![inputs0[1].clone()]);
+        open.graph
+            .set_goto(handler1, succ, vec![inputs1[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(
+                    &open.graph,
+                    vec![open.err_shell.clone(), open.err_shell.clone()],
+                    handler0,
+                    0,
+                ),
+                int_link(&open.graph, vec![open.err_shell.clone()], handler1, 1),
+            ],
+        );
+        assert_refused(&mut open, &sum, "discriminant is not unique");
+    }
+
+    #[test]
+    fn bool_diamond_without_outer_disc_lowers() {
+        let (hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("bool_diamond_no_outer_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, _) = open.graph.create_block_with_arg_vars(0);
+        seal(&mut open.graph, handler, 1);
+        let ok = open.graph.blocks[open.switch.0].exits[0].target;
+        open.graph.set_control_flow_metadata(
+            open.switch,
+            open.graph.blocks[open.switch.0].exitswitch.clone(),
+            vec![
+                bool_link(&open.graph, vec![], ok, false),
+                bool_link(&open.graph, vec![open.shell.clone()], open.err, true),
+            ],
+        );
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(&open.graph, vec![], handler)],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("bool diamond without outer disc lowers")
+                .is_some(),
+            "bool diamond without outer disc was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 2, "{}", open.graph.dump());
+        assert!(exits[1].args.is_empty(), "{:?}", exits[1].args);
+        assert_eq!(
+            exit_host(&exits[1].exitcase).expect("class").qualname(),
+            hint.classes.base.qualname()
+        );
+    }
+
+    #[test]
+    fn forwarded_shell_through_unrelated_merge_is_rejected() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("forwarded_unrelated_merge");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (mid, mid_in) = open.graph.create_block_with_arg_vars(1);
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, succ, sum_value, "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(raised));
+        open.graph.set_goto(handler, mid, vec![inputs[0].clone()]);
+        open.graph.set_goto(mid, succ, vec![mid_in[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, mid);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert_refused(&mut open, &sum, "not the tracked handler region");
+    }
+
+    #[test]
+    fn forwarded_shell_through_disconnected_predecessor_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("forwarded_disconnected_pred");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (mid, mid_in) = open.graph.create_block_with_arg_vars(1);
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, succ, sum_value, "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(raised.clone()));
+        open.graph.set_goto(handler, mid, vec![inputs[0].clone()]);
+        open.graph.set_goto(mid, succ, vec![mid_in[0].clone()]);
+        let (other, other_in) = open.graph.create_block_with_arg_vars(1);
+        open.graph.set_goto(other, mid, vec![other_in[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("disconnected predecessor of a live shell lowers")
+                .is_some(),
+            "disconnected predecessor of a live shell was not an exception-sum match"
+        );
+        let handler = call_exits(&open)[1].target;
+        let mid = open.graph.blocks[handler.0].exits[0].target;
+        let succ = open.graph.blocks[mid.0].exits[0].target;
+        let input = &open.graph.blocks[succ.0].inputargs[0];
+        assert_eq!(
+            field_read_of(&open.graph, succ, &raised),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_var(&open.graph, succ).as_ref(),
+            Some(input),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn handler_with_disconnected_stored_predecessor_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("disconnected_handler_pred");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        let extra = LinkArg::Const(Constant::new(ConstValue::Int(7)));
+        let to_handler = Link::new_mixed(
+            vec![LinkArg::Value(open.err_shell.clone()), extra.clone()],
+            handler,
+            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
+        );
+        let (dead, dead_in) = open.graph.create_block_with_arg_vars(2);
+        open.graph
+            .set_goto(dead, handler, vec![dead_in[0].clone(), dead_in[1].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![to_handler],
+        );
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            1,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            Some(extra.clone()),
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("disconnected stored predecessor of a handler lowers")
+                .is_some(),
+            "disconnected stored predecessor of a handler was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 2, "{}", open.graph.dump());
+        assert_eq!(exits[1].args.get(1), Some(&extra), "{}", open.graph.dump());
+    }
+
+    #[test]
+    fn dead_forwarded_shell_join_with_outside_pred_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("dead_forwarded_join");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (join, _join_in) = open.graph.create_block_with_arg_vars(1);
+        seal(&mut open.graph, join, 1);
+        open.graph.set_goto(handler, join, vec![inputs[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, join);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("dead forwarded join lowers")
+                .is_some(),
+            "dead forwarded join was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 2, "{}", open.graph.dump());
+        assert_eq!(
+            returned_const_int(&open.graph, join),
+            Some(1),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn converging_handlers_pos0_and_disc_lower() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("converging_handlers_pos0_and_disc");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler0, inputs0) = open.graph.create_block_with_arg_vars(1);
+        let (handler1, inputs1) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler0, OpKind::ConstInt(90), true)
+            .expect("const");
+        let _ = open
+            .graph
+            .push_op_var(handler1, OpKind::ConstInt(91), true)
+            .expect("const");
+        let (shared, shared_in) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, shared, shared_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, shared, sum_value, "__pos_0");
+        let outer_disc = read_field(
+            &mut open.graph,
+            shared,
+            shared_in[0].clone(),
+            "__discriminant",
+        );
+        let _ = open
+            .graph
+            .push_op_var(shared, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(shared, Some(raised.clone()));
+        open.graph
+            .set_goto(handler0, shared, vec![inputs0[0].clone()]);
+        open.graph
+            .set_goto(handler1, shared, vec![inputs1[0].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![open.err_shell.clone()], handler0, 0),
+                int_link(&open.graph, vec![open.err_shell.clone()], handler1, 1),
+            ],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("converging handlers of one match lower")
+                .is_some(),
+            "converging handlers of one match were not an exception-sum match"
+        );
+        let exc = last_exc_value(&open);
+        assert!(no_op_reads(&open.graph, &exc), "{}", open.graph.dump());
+        let exits = call_exits(&open);
+        let shared = open.graph.blocks[exits[1].target.0].exits[0].target;
+        assert_eq!(
+            open.graph.blocks[exits[2].target.0].exits[0].target,
+            shared,
+            "{}",
+            open.graph.dump()
+        );
+        let input = &open.graph.blocks[shared.0].inputargs[0];
+        assert_eq!(
+            field_read_of(&open.graph, shared, &raised),
+            None,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            returned_var(&open.graph, shared).as_ref(),
+            Some(input),
+            "{}",
+            open.graph.dump()
+        );
+        assert!(
+            no_named_field_read(&open.graph, shared, "__discriminant"),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            match super::producing_op(&open.graph, &outer_disc) {
+                Some(OpKind::ConstInt(tag)) => Some(*tag),
+                _ => None,
+            },
+            Some(1),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn converging_handlers_with_outside_pred_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("converging_handlers_outside_pred");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler0, inputs0) = open.graph.create_block_with_arg_vars(1);
+        let (handler1, inputs1) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler0, OpKind::ConstInt(90), true)
+            .expect("const");
+        let _ = open
+            .graph
+            .push_op_var(handler1, OpKind::ConstInt(91), true)
+            .expect("const");
+        let (shared, shared_in) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, shared, shared_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, shared, sum_value, "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(shared, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(shared, Some(raised));
+        open.graph
+            .set_goto(handler0, shared, vec![inputs0[0].clone()]);
+        open.graph
+            .set_goto(handler1, shared, vec![inputs1[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, shared);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![open.err_shell.clone()], handler0, 0),
+                int_link(&open.graph, vec![open.err_shell.clone()], handler1, 1),
+            ],
+        );
+        assert_refused(&mut open, &sum, "not the tracked handler region");
+    }
+
+    #[test]
+    fn successor_with_unrelated_result_is_rejected() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("unrelated_result_pred");
+        let cast = open
+            .graph
+            .push_op_var(
+                open.err,
+                crate::model::cast_instance_call("Result::Err", open.err_shell.clone()),
+                true,
+            )
+            .expect("cast");
+        let payload = read_field(&mut open.graph, open.err, cast, "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(1);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        let (succ, succ_in) = open.graph.create_block_with_arg_vars(1);
+        let sum_value = read_field(&mut open.graph, succ, succ_in[0].clone(), "__pos_0");
+        let raised = read_field(&mut open.graph, succ, sum_value, "__pos_0");
+        let _ = open
+            .graph
+            .push_op_var(succ, OpKind::ConstInt(1), true)
+            .expect("const");
+        open.graph.set_return(succ, Some(raised));
+        open.graph.set_goto(handler, succ, vec![inputs[0].clone()]);
+        reachable_outside_pred(&mut open.graph, open.switch, succ);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![default_link(
+                &open.graph,
+                vec![open.err_shell.clone()],
+                handler,
+            )],
+        );
+        assert_refused(&mut open, &sum, "not the tracked handler region");
     }
 
     #[test]
