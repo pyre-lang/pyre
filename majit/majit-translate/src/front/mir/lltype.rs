@@ -16313,12 +16313,22 @@ pub(in crate::front::mir) fn fun_decl_is_residual(
         || !fun_decl_has_body_in_loaded_crate(fd, struct_fields, llbc)
 }
 
-fn place_root_local(place: &Place) -> Option<usize> {
+// Traversing `Deref` reaches the pointed-to target rather than the
+// containing tuple's own slots (`rpython/rtyper/rptr.py` `PtrRepr.rtype_setattr`
+// and `rpython/rtyper/rtuple.py` `TupleRepr.getitem_internal`), so writes
+// through a captured pointer (`(*args.0).f = v`) must not invalidate the
+// containing `Args` tuple.
+fn place_direct_root_local(place: &Place) -> Option<usize> {
     let mut cur = place;
     loop {
         match &cur.kind {
             PlaceKind::Local(local) => return Some(*local as usize),
-            PlaceKind::Projection(inner, _) => cur = inner,
+            PlaceKind::Projection(inner, elem) => {
+                if matches!(elem, ProjectionElem::Atom(atom) if atom == "Deref") {
+                    return None;
+                }
+                cur = inner;
+            }
             _ => return None,
         }
     }
@@ -16327,7 +16337,7 @@ fn place_root_local(place: &Place) -> Option<usize> {
 /// Dense, per-local copy of the operands used to build a tuple that is passed
 /// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
 /// A non-Args local is `None`. Multiple assignments, projected field writes,
-/// or call destinations writing the local fail closed to `None`.
+/// or call destinations directly overwriting the tuple local fail closed to `None`.
 pub(in crate::front::mir) fn fn_family_args_tuple_operands(
     body: &Unstructured,
     llbc: &Llbc,
@@ -16355,7 +16365,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
-            let Some(local) = place_root_local(&place) else {
+            let Some(local) = place_direct_root_local(&place) else {
                 continue;
             };
             if !args_locals.contains(&local) {
@@ -16385,7 +16395,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             }
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && let Some(local) = place_root_local(&call.dest)
+            && let Some(local) = place_direct_root_local(&call.dest)
             && args_locals.contains(&local)
         {
             conflicted[local] = true;
@@ -16688,6 +16698,9 @@ pub(in crate::front::mir) enum GcMutRefArg {
     /// Field or array element: copy-in is `getfield` / `getarrayitem`,
     /// copy-out is `setfield` / `setarrayitem`.
     Place(Place),
+    /// Projected tuple field that already stores a `MutRef` cell
+    /// (`rpython/rtyper/rtuple.py` `TupleRepr.getitem_internal`).
+    CellPlace(Place),
 }
 
 pub(in crate::front::mir) enum GcMutRefCopy {
@@ -20357,17 +20370,61 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
         .unwrap_or_default()
 }
 
-/// Representation of a tuple whose fields with set bits in `cell_mask`
+/// Unbounded per-field mask indicating which tuple items (`__pos_i`) hold a
+/// `MutRef` cell (`rpython/rtyper/rtuple.py` `TupleRepr.items_r` / `newtuple`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::front::mir) enum TupleCellFields {
+    #[default]
+    Empty,
+    All,
+    Bits(Vec<u64>),
+}
+
+impl TupleCellFields {
+    pub(in crate::front::mir) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(in crate::front::mir) fn contains(&self, index: usize) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::All => true,
+            Self::Bits(words) => words
+                .get(index / 64)
+                .is_some_and(|w| (w & (1u64 << (index % 64))) != 0),
+        }
+    }
+
+    pub(in crate::front::mir) fn insert(&mut self, index: usize) {
+        match self {
+            Self::All => {}
+            Self::Empty => {
+                let mut words = vec![0u64; index / 64 + 1];
+                words[index / 64] = 1u64 << (index % 64);
+                *self = Self::Bits(words);
+            }
+            Self::Bits(words) => {
+                let word = index / 64;
+                if words.len() <= word {
+                    words.resize(word + 1, 0);
+                }
+                words[word] |= 1u64 << (index % 64);
+            }
+        }
+    }
+}
+
+/// Representation of a tuple whose fields in `cell_fields`
 /// store a `MutRef` cell (`rpython/rtyper/rtuple.py` `TupleRepr.items_r`).
 /// Unmasked fields keep the plain element representation of
 /// [`tyref_tuple_suffix`].
 pub(in crate::front::mir) fn tyref_tuple_suffix_with_cell_mask(
     ty: &TyRef,
     llbc: &Llbc,
-    cell_mask: u64,
+    cell_fields: &TupleCellFields,
 ) -> String {
     let plain = tyref_tuple_suffix(ty, llbc);
-    if cell_mask == 0 || plain.is_empty() {
+    if cell_fields.is_empty() || plain.is_empty() {
         return plain;
     }
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
@@ -20389,7 +20446,7 @@ pub(in crate::front::mir) fn tyref_tuple_suffix_with_cell_mask(
     // A cold OnceLock must not silently change the tuple's representation.
     let inputs = value_type_inputs(llbc);
     for (index, arg) in args.iter_mut().enumerate() {
-        if index >= 64 || (cell_mask & (1u64 << index)) == 0 {
+        if !cell_fields.contains(index) {
             continue;
         }
         let Some(element) = tyref_tuple_element(&tuple_ty, index, llbc) else {
@@ -20413,7 +20470,7 @@ pub(in crate::front::mir) fn tyref_tuple_suffix_with_cell_mask(
 /// TupleRepr.items_r (rpython/rtyper/rtuple.py) is shared by stores and reads.
 /// Ordinary data tuples continue to use tyref_tuple_suffix.
 pub(in crate::front::mir) fn tyref_closure_args_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> String {
-    tyref_tuple_suffix_with_cell_mask(ty, llbc, u64::MAX)
+    tyref_tuple_suffix_with_cell_mask(ty, llbc, &TupleCellFields::All)
 }
 
 /// Number of type arguments on a Charon `Tuple` Adt, including `()` as 0.

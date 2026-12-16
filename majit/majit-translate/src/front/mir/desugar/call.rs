@@ -10988,6 +10988,23 @@ impl<'a> Lowering<'a> {
             &arg_operands,
             &resolved_call_args,
         )?);
+        let is_fn_family = matches!(
+            &call.func,
+            CallFunc::Regular(reg) if regular_call_is_fn_family(reg, self.llbc)
+        );
+        for (i, op) in arg_operands.iter().enumerate() {
+            if is_fn_family && i == 1 {
+                continue;
+            }
+            if !self.operand_tuple_cell_fields(op).is_empty() {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: passing a tuple with GC MutRef cell fields to a non-Fn-family call at arg {i} is unsupported"
+                )));
+            }
+        }
+        if tyref_is_tuple(&call.dest.ty, self.llbc) {
+            self.record_tuple_local_cell_fields(mir_bb, dest_local, TupleCellFields::Empty)?;
+        }
         let raw_scalar_reloads = self.install_raw_scalar_address_call(
             mir_bb,
             &mut op_kind,

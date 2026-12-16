@@ -7297,44 +7297,19 @@ impl<'a> Lowering<'a> {
                         // format interpolant stays the rust-heap header.
                         let mut operand_is_cell_addr = Vec::with_capacity(operands.len());
                         for op in &operands {
+                            if !self.operand_tuple_cell_fields(op).is_empty() {
+                                return Err(LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: nesting a tuple with GC MutRef cell fields inside an aggregate is unsupported"
+                                )));
+                            }
                             operand_is_cell_addr.push(self.operand_is_cell_address_repr(op)?);
                         }
                         let dest_is_tuple = tyref_is_tuple(dest_ty, self.llbc);
-                        let mut tuple_cell_mask = 0u64;
-                        if dest_is_tuple {
-                            for (i, op) in operands.iter().enumerate() {
-                                if i >= 64 {
-                                    break;
-                                }
-                                let Some(src_local) = operand_local(Some(op)) else {
-                                    continue;
-                                };
-                                if !self.gc_mut_ref_params.contains(&src_local) {
-                                    continue;
-                                }
-                                if operand_tyref(op).is_some_and(|ty| {
-                                    tyref_gc_mut_ref_cell_root(
-                                        ty,
-                                        self.llbc,
-                                        self.tombstoned_leaves,
-                                        self.gc_struct_ids,
-                                        &self.raw_alloc_flavor_structs,
-                                        self.struct_fields,
-                                    )
-                                    .is_some()
-                                }) {
-                                    tuple_cell_mask |= 1u64 << i;
-                                }
-                            }
-                        }
-                        if tuple_cell_mask != 0
-                            && let Some(local) = dest_local
-                            && self.multi_assigned_locals.contains(&local)
-                        {
-                            return Err(LowerError::Unsupported(format!(
-                                "bb{mir_bb}: multi-assigned tuple local {local} stores a GC MutRef cell"
-                            )));
-                        }
+                        let tuple_cell_fields = if dest_is_tuple {
+                            self.aggregate_tuple_cell_fields(&operands)
+                        } else {
+                            TupleCellFields::Empty
+                        };
                         let mut arg_vars: Vec<Variable> = Vec::with_capacity(operands.len());
                         let mut pair_lens: Vec<Option<Variable>> =
                             Vec::with_capacity(operands.len());
@@ -7560,11 +7535,11 @@ impl<'a> Lowering<'a> {
                                 *arg = value.clone();
                             }
                         }
-                        if tuple_cell_mask != 0 {
+                        if !tuple_cell_fields.is_empty() {
                             let suffix = tyref_tuple_suffix_with_cell_mask(
                                 dest_ty,
                                 self.llbc,
-                                tuple_cell_mask,
+                                &tuple_cell_fields,
                             );
                             if !suffix.is_empty() {
                                 let new_owner = format!("Tuple{suffix}");
@@ -7576,8 +7551,8 @@ impl<'a> Lowering<'a> {
                                 ) {
                                     ctor.target = CallTarget::synthetic_transparent_ctor(new_owner);
                                 }
-                                for i in 0..ctor.fields.len().min(64) {
-                                    if (tuple_cell_mask & (1u64 << i)) == 0 {
+                                for i in 0..ctor.fields.len() {
+                                    if !tuple_cell_fields.contains(i) {
                                         continue;
                                     }
                                     let Some(item_ty) = tyref_tuple_element(dest_ty, i, self.llbc)
@@ -15653,21 +15628,18 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn tuple_place_cell_mask(&self, place: &Place) -> u64 {
-        match place.kind {
-            PlaceKind::Local(local) => self
-                .gc_mut_ref_tuple_fields
-                .get(local as usize)
-                .copied()
-                .unwrap_or(0),
-            _ => 0,
+    pub(in crate::front::mir) fn tuple_place_cell_fields(&self, place: &Place) -> TupleCellFields {
+        let followed = self.concrete_borrow_place(clone_place(place));
+        match followed.kind {
+            PlaceKind::Local(local) => self.tuple_local_cell_fields(local as usize),
+            _ => TupleCellFields::Empty,
         }
     }
 
     fn tuple_suffix_for_place(&self, place: &Place) -> String {
-        let mask = self.tuple_place_cell_mask(place);
-        if mask != 0 {
-            tyref_tuple_suffix_with_cell_mask(&place.ty, self.llbc, mask)
+        let fields = self.tuple_place_cell_fields(place);
+        if !fields.is_empty() {
+            tyref_tuple_suffix_with_cell_mask(&place.ty, self.llbc, &fields)
         } else {
             tyref_tuple_suffix(&place.ty, self.llbc)
         }
@@ -15680,9 +15652,8 @@ impl<'a> Lowering<'a> {
         place_ty: &TyRef,
     ) -> ValueType {
         let element_ty = tyref_tuple_element(&tuple.ty, index, self.llbc);
-        let mask = self.tuple_place_cell_mask(tuple);
-        if index < 64
-            && (mask & (1u64 << index)) != 0
+        let fields = self.tuple_place_cell_fields(tuple);
+        if fields.contains(index)
             && let Some(root) = element_ty
                 .as_ref()
                 .and_then(|ty| {

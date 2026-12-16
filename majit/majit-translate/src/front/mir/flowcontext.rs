@@ -501,9 +501,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
     pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
-    /// Per-local bitmask of tuple fields (`__pos_i` for `i < 64`) that store
-    /// an existing `MutRef` cell rather than a peeled payload word.
-    pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<u64>,
+    /// Unbounded per-field mask of tuple fields (`__pos_i`) that store an
+    /// existing `MutRef` cell rather than a peeled payload word. `None`
+    /// before the tuple local is initialized (`SomeTuple.union`).
+    pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<Option<TupleCellFields>>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -1954,15 +1955,15 @@ impl<'a> Lowering<'a> {
         let closure_args_tuple_param =
             closure_args_tuple_param_local(&body.locals, llbc, trait_impl_id);
         let n_locals = body.locals.locals.len();
-        let mut gc_mut_ref_tuple_fields = vec![0u64; n_locals];
+        let mut gc_mut_ref_tuple_fields = vec![None; n_locals];
         if !self_dont_look_inside
             && let Some(args_local) = closure_args_tuple_param
             && let Some(local) = body.locals.locals.get(args_local)
         {
             let args_ty = resolve_fn_family_args_ty(&local.ty, llbc, trait_impl_id)
                 .unwrap_or_else(|| local.ty.clone());
-            let mut mask = 0u64;
-            for i in 0..tyref_tuple_arity(&args_ty, llbc).min(64) {
+            let mut fields = TupleCellFields::Empty;
+            for i in 0..tyref_tuple_arity(&args_ty, llbc) {
                 if let Some(elem_ty) = tyref_tuple_element(&args_ty, i, llbc)
                     && tyref_gc_mut_ref_cell_root(
                         &elem_ty,
@@ -1974,11 +1975,11 @@ impl<'a> Lowering<'a> {
                     )
                     .is_some()
                 {
-                    mask |= 1u64 << i;
+                    fields.insert(i);
                 }
             }
             if args_local < gc_mut_ref_tuple_fields.len() {
-                gc_mut_ref_tuple_fields[args_local] = mask;
+                gc_mut_ref_tuple_fields[args_local] = Some(fields);
             }
         }
         let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
@@ -4474,6 +4475,130 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    pub(in crate::front::mir) fn tuple_local_cell_fields(&self, local: usize) -> TupleCellFields {
+        self.gc_mut_ref_tuple_fields
+            .get(local)
+            .and_then(Clone::clone)
+            .unwrap_or_default()
+    }
+
+    pub(in crate::front::mir) fn record_tuple_local_cell_fields(
+        &mut self,
+        mir_bb: usize,
+        dest_local: usize,
+        fields: TupleCellFields,
+    ) -> Result<(), LowerError> {
+        let Some(slot) = self.gc_mut_ref_tuple_fields.get_mut(dest_local) else {
+            return Ok(());
+        };
+        match slot {
+            None => *slot = Some(fields),
+            // `rpython/annotator/binaryop.py` `SomeTuple.union`: compatible
+            // control-flow merges preserve the shared field representation;
+            // conflicting layouts fail closed.
+            Some(existing) if *existing == fields => {}
+            Some(existing) => {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: conflicting MutRef cell layouts on tuple local {dest_local}: {existing:?} vs {fields:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::front::mir) fn operand_tuple_cell_fields(&self, op: &Operand) -> TupleCellFields {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.tuple_place_cell_fields(place),
+            Operand::Const(_) => TupleCellFields::Empty,
+        }
+    }
+
+    pub(in crate::front::mir) fn place_is_gc_mut_ref_cell(&self, place: &Place) -> bool {
+        if let PlaceKind::Local(local) = place.kind
+            && self.gc_mut_ref_params.contains(&(local as usize))
+        {
+            return true;
+        }
+        if let Some(opt_base) = option_some_payload_base(place, self.llbc) {
+            let opt_is_cell = match &opt_base.kind {
+                PlaceKind::Local(opt_local) => self
+                    .gc_mut_ref_option_params
+                    .contains(&(*opt_local as usize)),
+                PlaceKind::Projection(inner, ProjectionElem::Tagged(field))
+                    if field.get("Field").is_some() && tyref_is_tuple(&inner.ty, self.llbc) =>
+                {
+                    tyref_option_gc_mut_ref_cell_root(
+                        &opt_base.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                }
+                _ => false,
+            };
+            if opt_is_cell {
+                return true;
+            }
+        }
+        if let PlaceKind::Projection(inner, elem @ ProjectionElem::Tagged(field)) = &place.kind
+            && field.get("Field").is_some()
+            && tyref_is_tuple(&inner.ty, self.llbc)
+        {
+            let field_idx = elem
+                .field_payload()
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize);
+            if field_idx.is_some_and(|i| self.tuple_place_cell_fields(inner).contains(i))
+                && tyref_gc_mut_ref_cell_root(
+                    &place.ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+                .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in crate::front::mir) fn aggregate_tuple_cell_fields(
+        &self,
+        operands: &[Operand],
+    ) -> TupleCellFields {
+        let mut fields = TupleCellFields::Empty;
+        for (index, operand) in operands.iter().enumerate() {
+            let is_cell = match operand {
+                Operand::Copy(place) | Operand::Move(place) => self.place_is_gc_mut_ref_cell(place),
+                Operand::Const(_) => false,
+            };
+            if is_cell
+                && operand_tyref(operand).is_some_and(|ty| {
+                    tyref_gc_mut_ref_cell_root(
+                        ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                })
+            {
+                fields.insert(index);
+            }
+        }
+        fields
+    }
+
     /// Copy cell / Option-cell provenance onto a single-assignment dest.
     /// Multi-assigned dests stay out: the map is not a flow-state.
     fn inherit_gc_mut_ref_provenance(&mut self, dest_local: usize, rvalue: &Rvalue) {
@@ -4510,13 +4635,6 @@ impl<'a> Lowering<'a> {
                     if self.gc_mut_ref_option_params.contains(&src_local) {
                         self.gc_mut_ref_option_params.insert(dest_local);
                     }
-                    if dest_local < self.gc_mut_ref_tuple_fields.len() {
-                        self.gc_mut_ref_tuple_fields[dest_local] = self
-                            .gc_mut_ref_tuple_fields
-                            .get(src_local)
-                            .copied()
-                            .unwrap_or(0);
-                    }
                 }
                 if let Some(opt_base) = option_some_payload_base(src, self.llbc) {
                     let opt_is_cell = match &opt_base.kind {
@@ -4546,8 +4664,8 @@ impl<'a> Lowering<'a> {
                 // `rtuple.py` `TupleRepr.items_r` / `getitem_internal`:
                 // each item keeps its stored repr through any tuple
                 // projection, whether the tuple came from `closure_args_tuple_param`,
-                // a move of one, or a data tuple carrying an incoming
-                // `CellParam`. `Option<&mut GC>` items stay nullable cells.
+                // a move/deref of one, or a data tuple carrying an incoming
+                // cell. `Option<&mut GC>` items stay nullable cells.
                 if let PlaceKind::Projection(inner, elem @ ProjectionElem::Tagged(field)) =
                     &src.kind
                     && field.get("Field").is_some()
@@ -4559,20 +4677,8 @@ impl<'a> Lowering<'a> {
                         .and_then(|a| a.get(1))
                         .and_then(serde_json::Value::as_u64)
                         .map(|n| n as usize);
-                    let tuple_item_is_cell = matches!(
-                        inner.kind,
-                        PlaceKind::Local(local)
-                            if field_idx.is_some_and(|i| {
-                                i < 64
-                                    && (self
-                                        .gc_mut_ref_tuple_fields
-                                        .get(local as usize)
-                                        .copied()
-                                        .unwrap_or(0)
-                                        & (1u64 << i))
-                                        != 0
-                            })
-                    );
+                    let tuple_item_is_cell =
+                        field_idx.is_some_and(|i| self.tuple_place_cell_fields(inner).contains(i));
                     if tuple_item_is_cell
                         && tyref_gc_mut_ref_cell_root(
                             &src.ty,
@@ -4599,33 +4705,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
             }
-            Rvalue::Aggregate(kind, operands) => {
-                if aggregate_kind_is_tuple(kind) && dest_local < self.gc_mut_ref_tuple_fields.len()
-                {
-                    let mut mask = 0u64;
-                    for (index, operand) in operands.iter().enumerate() {
-                        if index >= 64 {
-                            break;
-                        }
-                        if operand_local(Some(operand))
-                            .is_some_and(|src_local| self.gc_mut_ref_params.contains(&src_local))
-                            && operand_tyref(operand).is_some_and(|ty| {
-                                tyref_gc_mut_ref_cell_root(
-                                    ty,
-                                    self.llbc,
-                                    self.tombstoned_leaves,
-                                    self.gc_struct_ids,
-                                    &self.raw_alloc_flavor_structs,
-                                    self.struct_fields,
-                                )
-                                .is_some()
-                            })
-                        {
-                            mask |= 1u64 << index;
-                        }
-                    }
-                    self.gc_mut_ref_tuple_fields[dest_local] = mask;
-                }
+            Rvalue::Aggregate(_, operands) => {
                 if dest_is_gc_mut_ref_option
                     && (operands.is_empty()
                         || operands.iter().any(|operand| {
@@ -5621,14 +5701,30 @@ impl<'a> Lowering<'a> {
                 // cell (`&mut *p`) inherit the same set; `_trace` unwraps
                 // `operr` that way (`executioncontext.py` `_trace`).
                 self.inherit_gc_mut_ref_provenance(dest_local, &rvalue);
+                if tyref_is_tuple(&dest_ty, self.llbc)
+                    || matches!(&rvalue, Rvalue::Aggregate(kind, _) if aggregate_kind_is_tuple(kind))
+                {
+                    let fields = match &rvalue {
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
+                            self.tuple_place_cell_fields(src)
+                        }
+                        Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
+                            self.aggregate_tuple_cell_fields(operands)
+                        }
+                        _ => TupleCellFields::Empty,
+                    };
+                    if dest_local == 0 && !fields.is_empty() {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: returning a tuple with GC MutRef cell fields is unsupported"
+                        )));
+                    }
+                    self.record_tuple_local_cell_fields(mir_bb, dest_local, fields)?;
+                }
                 if positional_owner.is_some() && tyref_is_tuple(&dest_ty, self.llbc) {
-                    let mask = self
-                        .gc_mut_ref_tuple_fields
-                        .get(dest_local)
-                        .copied()
-                        .unwrap_or(0);
-                    if mask != 0 {
-                        let suffix = tyref_tuple_suffix_with_cell_mask(&dest_ty, self.llbc, mask);
+                    let fields = self.tuple_local_cell_fields(dest_local);
+                    if !fields.is_empty() {
+                        let suffix =
+                            tyref_tuple_suffix_with_cell_mask(&dest_ty, self.llbc, &fields);
                         if !suffix.is_empty() {
                             positional_owner = Some(format!("Tuple{suffix}"));
                         }

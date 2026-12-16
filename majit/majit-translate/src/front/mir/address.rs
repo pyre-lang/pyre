@@ -2084,6 +2084,9 @@ impl<'a> Lowering<'a> {
             if let Some(cell) = self.deref_cell_param_local(&followed) {
                 return Ok(GcMutRefArg::CellParam(cell));
             }
+            if self.place_is_gc_mut_ref_cell(&followed) {
+                return Ok(GcMutRefArg::CellPlace(followed));
+            }
             if tyref_gc_mut_ref_cell_root(
                 &followed.ty,
                 self.llbc,
@@ -2219,6 +2222,7 @@ impl<'a> Lowering<'a> {
                     });
                     replacements.push((index, cell));
                 }
+                GcMutRefArg::CellPlace(_) => {}
             }
         }
         let OpKind::Call { args, .. } = op_kind else {
@@ -2260,11 +2264,9 @@ impl<'a> Lowering<'a> {
             ))
         })?;
         let tuple_local = operand_local(arg_operands.get(1));
-        let src_cell_mask = tuple_local
-            .and_then(|local| self.gc_mut_ref_tuple_fields.get(local).copied())
-            .unwrap_or(0);
-        let src_suffix = if src_cell_mask != 0 {
-            tyref_tuple_suffix_with_cell_mask(tuple_ty, self.llbc, src_cell_mask)
+        let src_cell_fields = self.operand_tuple_cell_fields(&arg_operands[1]);
+        let src_suffix = if !src_cell_fields.is_empty() {
+            tyref_tuple_suffix_with_cell_mask(tuple_ty, self.llbc, &src_cell_fields)
         } else {
             tyref_tuple_suffix(tuple_ty, self.llbc)
         };
@@ -2347,7 +2349,7 @@ impl<'a> Lowering<'a> {
                 });
                 continue;
             };
-            let cell = if index < 64 && (src_cell_mask & (1u64 << index)) != 0 {
+            let cell = if src_cell_fields.contains(index) {
                 // Already stored as a MutRef cell in `tuple_value` — read the
                 // captured cell from the tuple instead of rereading the
                 // source MIR local (`rtuple.py` `TupleRepr.getitem_internal`).
@@ -2397,6 +2399,12 @@ impl<'a> Lowering<'a> {
                             place,
                         });
                         cell
+                    }
+                    GcMutRefArg::CellPlace(place) => {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: Fn-family Args tuple field {index} did not capture projected GC reference cell {:?}",
+                            place.kind
+                        )));
                     }
                 }
             };

@@ -17678,7 +17678,7 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
     lowering
         .lower_assign(0, move_dest, move_rv)
         .expect("args2 = move tupled_args must lower");
-    assert_eq!(lowering.gc_mut_ref_tuple_fields[3], 1);
+    assert!(lowering.tuple_local_cell_fields(3).contains(0));
 
     let p_dest: Place =
         serde_json::from_value(serde_json::json!({"kind": {"Local": 4}, "ty": mut_ref})).unwrap();
@@ -17825,7 +17825,7 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
     lowering
         .lower_assign(0, pair_dest, pair_rv)
         .expect("pair = (p, 7) must lower");
-    assert_eq!(lowering.gc_mut_ref_tuple_fields[2], 1);
+    assert!(lowering.tuple_local_cell_fields(2).contains(0));
 
     let q_dest: Place =
         serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": mut_ref})).unwrap();
@@ -17890,5 +17890,497 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
     assert!(
         has_read,
         "tuple __pos_0 FieldRead must carry matching MutRef cell owner & ty ({expected_owner}); ops={ops:?}"
+    );
+}
+
+#[test]
+fn tuple_with_more_than_64_fields_preserves_mut_ref_cell_at_index_64() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let pointee = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pointee, "Mut"]});
+    let i64_ty = interior_i64();
+    let mut field_types = vec![i64_ty.clone(); 64];
+    field_types.push(mut_ref.clone());
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": field_types}}
+    });
+    let tuple_ty_ref: super::TyRef = serde_json::from_value(tuple_ty.clone()).unwrap();
+    let mut_ref_ty: super::TyRef = serde_json::from_value(mut_ref.clone()).unwrap();
+    let cell_root = super::tyref_gc_mut_ref_cell_root(
+        &mut_ref_ty,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        None,
+    )
+    .expect("Handle &mut root");
+
+    let mut mask = super::TupleCellFields::Empty;
+    mask.insert(64);
+    assert!(mask.contains(64));
+    assert!(!mask.contains(63));
+    let masked_suffix = super::tyref_tuple_suffix_with_cell_mask(&tuple_ty_ref, &llbc, &mask);
+    assert!(
+        masked_suffix.ends_with(&format!(",{cell_root}>")),
+        "65th field must get MutRef cell suffix; got {masked_suffix}"
+    );
+    let expected_owner = format!("Tuple{masked_suffix}");
+
+    let unit = serde_json::json!({"Tuple": []});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let tuple_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
+    let item64 = serde_json::json!({
+        "kind": {"Projection": [tuple_place.clone(), {"Field": [null, 64]}]},
+        "ty": mut_ref
+    });
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("p"), &mut_ref),
+                local(2, Some("wide"), &tuple_ty),
+                local(3, Some("q"), &mut_ref)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let mut lowering = super::Lowering::new(
+        &llbc,
+        "fixture::wide_tuple".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        tomb,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let mut agg_operands: Vec<serde_json::Value> = (0..64)
+        .map(|n| serde_json::json!({"Const": [{"Integer": {"Signed": ["I64", n.to_string()]}}, i64_ty]}))
+        .collect();
+    agg_operands.push(serde_json::json!({"Read": {"kind": {"Local": 1}, "ty": mut_ref}}));
+    let wide_dest: Place = serde_json::from_value(tuple_place).unwrap();
+    let wide_rv: Rvalue =
+        serde_json::from_value(serde_json::json!({"Aggregate": ["Tuple", agg_operands]})).unwrap();
+    lowering
+        .lower_assign(0, wide_dest, wide_rv)
+        .expect("65-field tuple construction must lower");
+    assert!(lowering.tuple_local_cell_fields(2).contains(64));
+
+    let q_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 3}, "ty": mut_ref})).unwrap();
+    let q_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": item64}, "No"]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, q_dest, q_rv)
+        .expect("wide.64 projection must lower");
+    assert!(lowering.gc_mut_ref_params.contains(&3));
+
+    let expected_ty = ValueType::Ref(Some(cell_root));
+    let ops = graph_ops(&lowering.graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, ty, .. }
+                if field.name == "__pos_64"
+                    && field.owner_root.as_deref() == Some(expected_owner.as_str())
+                    && *ty == expected_ty
+        )),
+        "__pos_64 FieldWrite must use {expected_owner}; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "__pos_64"
+                    && field.owner_root.as_deref() == Some(expected_owner.as_str())
+                    && *ty == expected_ty
+        )),
+        "__pos_64 FieldRead must use {expected_owner}; ops={ops:?}"
+    );
+}
+
+#[test]
+fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let handle_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let i64_ty = interior_i64();
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
+    });
+    let unit = serde_json::json!({"Tuple": []});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let pair_place = serde_json::json!({"kind": {"Local": 4}, "ty": tuple_ty});
+    let make_pair = |local_idx: u64, num: &str| -> Rvalue {
+        serde_json::from_value(serde_json::json!({
+            "Aggregate": ["Tuple", [
+                {"Read": {"kind": {"Local": local_idx}, "ty": mut_ref}},
+                {"Const": [{"Integer": {"Signed": ["I64", num]}}, i64_ty]}
+            ]]
+        }))
+        .unwrap()
+    };
+    // Body where local 4 is assigned twice (so `multi_assigned_locals.contains(&4)`).
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 3,
+            "locals": [
+                local(0, None, &unit),
+                local(1, Some("p"), &mut_ref),
+                local(2, Some("q"), &mut_ref),
+                local(3, Some("h"), &handle_ty),
+                local(4, Some("joined"), &tuple_ty),
+                local(5, Some("h_ref"), &mut_ref),
+                local(6, Some("extracted"), &mut_ref)
+            ]
+        },
+        "body": [
+            {
+                "statements": [
+                    {"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 1}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "1"]}}, i64_ty]}]]}]}},
+                    {"span": span, "kind": {"Assign": [pair_place.clone(), {"Aggregate": ["Tuple", [{"Read": {"kind": {"Local": 2}, "ty": mut_ref}}, {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}]]}]}}
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }
+        ]
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let mut lowering = super::Lowering::new(
+        &llbc,
+        "fixture::tuple_join".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        tomb,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(lowering.multi_assigned_locals.contains(&4));
+
+    let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
+    lowering
+        .lower_assign(0, pair_dest.clone(), make_pair(1, "1"))
+        .expect("first branch of cell-tuple join must lower");
+    lowering
+        .lower_assign(0, pair_dest.clone(), make_pair(2, "2"))
+        .expect("matching second branch of cell-tuple join must lower");
+    assert!(lowering.tuple_local_cell_fields(4).contains(0));
+
+    let extracted_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 6}, "ty": mut_ref})).unwrap();
+    let extracted_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": {"kind": {"Projection": [pair_place, {"Field": [null, 0]}]}, "ty": mut_ref}}, "No"]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, extracted_dest, extracted_rv)
+        .expect("reading from matching joined cell-tuple must lower");
+    assert!(lowering.gc_mut_ref_params.contains(&6));
+
+    // Now assign local 5 = &mut h (non-cell) and assign (h_ref, 3) into local 4 -> must conflict.
+    let h_ref_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 5}, "ty": mut_ref})).unwrap();
+    let h_ref_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Ref": {"place": {"kind": {"Local": 3}, "ty": handle_ty}, "kind": "Mut", "ptr_metadata": null}
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, h_ref_dest, h_ref_rv)
+        .expect("h_ref = &mut h");
+    let err = lowering
+        .lower_assign(0, pair_dest, make_pair(5, "3"))
+        .expect_err("conflicting tuple cell layout join must fail closed");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(
+                msg.contains("conflicting MutRef cell layouts"),
+                "unexpected conflict message: {msg}"
+            );
+        }
+        other => panic!("expected LowerError::Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn borrowed_tuple_deref_and_escape_guards() {
+    use majit_charon_reader::ullbc::{Place, Rvalue};
+
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let pointee = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pointee, "Mut"]});
+    let i64_ty = interior_i64();
+    let tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
+    });
+    let ref_tuple_ty = serde_json::json!({"Ref": ["Erased", tuple_ty.clone(), "Shared"]});
+    let outer_tuple_ty = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": {"types": [tuple_ty.clone(), i64_ty.clone()]}}
+    });
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
+    let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
+    let deref_r_field0 = serde_json::json!({
+        "kind": {
+            "Projection": [
+                {"kind": {"Projection": [r_place.clone(), "Deref"]}, "ty": tuple_ty},
+                {"Field": [null, 0]}
+            ]
+        },
+        "ty": mut_ref
+    });
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "span": span,
+        "locals": {
+            "arg_count": 1,
+            "locals": [
+                local(0, None, &tuple_ty),
+                local(1, Some("p"), &mut_ref),
+                local(2, Some("pair"), &tuple_ty),
+                local(3, Some("r"), &ref_tuple_ty),
+                local(4, Some("q"), &mut_ref),
+                local(5, Some("outer"), &outer_tuple_ty)
+            ]
+        },
+        "body": [{
+            "statements": [],
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": "Return"}
+        }]
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let mut lowering = super::Lowering::new(
+        &llbc,
+        "fixture::deref_and_escape".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        tomb,
+        &gc_struct_ids,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+
+    // 1. Build pair = (p, 1)
+    let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
+    let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Aggregate": ["Tuple", [
+            {"Read": {"kind": {"Local": 1}, "ty": mut_ref}},
+            {"Const": [{"Integer": {"Signed": ["I64", "1"]}}, i64_ty]}
+        ]]
+    }))
+    .unwrap();
+    lowering
+        .lower_assign(0, pair_dest, pair_rv)
+        .expect("pair = (p, 1)");
+
+    // 2. Borrow r = &pair; q = (*r).0
+    let r_dest: Place = serde_json::from_value(r_place).unwrap();
+    let r_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Ref": {"place": pair_place, "kind": "Shared", "ptr_metadata": null}
+    }))
+    .unwrap();
+    lowering.lower_assign(0, r_dest, r_rv).expect("r = &pair");
+
+    let q_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 4}, "ty": mut_ref})).unwrap();
+    let q_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": deref_r_field0}, "No"]
+    }))
+    .unwrap();
+    lowering.lower_assign(0, q_dest, q_rv).expect("q = (*r).0");
+    assert!(
+        lowering.gc_mut_ref_params.contains(&4),
+        "(*r).0 must keep cell representation for q"
+    );
+    let mut_ref_ty: super::TyRef = serde_json::from_value(mut_ref).unwrap();
+    let cell_root = super::tyref_gc_mut_ref_cell_root(
+        &mut_ref_ty,
+        &llbc,
+        tomb,
+        &gc_struct_ids,
+        &raw_alloc,
+        None,
+    )
+    .expect("Handle &mut root");
+    let expected_owner = format!("Tuple<{cell_root},i64>");
+    let expected_ty = ValueType::Ref(Some(cell_root));
+    assert!(
+        graph_ops(&lowering.graph).iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, ty, .. }
+                if field.name == "__pos_0"
+                    && field.owner_root.as_deref() == Some(expected_owner.as_str())
+                    && *ty == expected_ty
+        )),
+        "(*r).0 must emit FieldRead on {expected_owner}"
+    );
+
+    // 3. Escape guard: nesting pair inside an outer tuple fails closed.
+    let outer_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 5}, "ty": outer_tuple_ty}))
+            .unwrap();
+    let outer_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Aggregate": ["Tuple", [
+            {"Read": pair_place},
+            {"Const": [{"Integer": {"Signed": ["I64", "2"]}}, i64_ty]}
+        ]]
+    }))
+    .unwrap();
+    let nest_err = lowering
+        .lower_assign(0, outer_dest, outer_rv)
+        .expect_err("nesting cell-bearing tuple in aggregate must fail closed");
+    assert!(
+        matches!(nest_err, super::LowerError::Unsupported(ref msg) if msg.contains("nesting a tuple with GC MutRef cell fields")),
+        "unexpected nesting error: {nest_err:?}"
+    );
+
+    // 4. Escape guard: returning a cell-bearing tuple via _0 fails closed.
+    let ret_dest: Place =
+        serde_json::from_value(serde_json::json!({"kind": {"Local": 0}, "ty": tuple_ty})).unwrap();
+    let ret_rv: Rvalue = serde_json::from_value(serde_json::json!({
+        "Use": [{"Read": {"kind": {"Local": 2}, "ty": tuple_ty}}, "No"]
+    }))
+    .unwrap();
+    let ret_err = lowering
+        .lower_assign(0, ret_dest, ret_rv)
+        .expect_err("returning cell-bearing tuple via _0 must fail closed");
+    assert!(
+        matches!(ret_err, super::LowerError::Unsupported(ref msg) if msg.contains("returning a tuple with GC MutRef cell fields")),
+        "unexpected return error: {ret_err:?}"
     );
 }
