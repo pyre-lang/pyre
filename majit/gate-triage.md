@@ -45,6 +45,7 @@ cover the condition they diagnose.
 | `MAJIT_RTYPER_FRONTIER` | OFF | Makes the flowspace adapter resume past an unresolvable call and report the subject's whole call-wall set instead of the first; remove when the census no longer needs sole-blocker ranking. |
 | `MAJIT_RTYPER_VERBOSE` | OFF | Emits per-graph rtyper failure census rows; remove when all supported graphs translate or fail through stable classifications. |
 | `MAJIT_SIZE_SHELL_OWNERS` | OFF | Reports owners of size-descriptor shells; remove when shell identity is enforced structurally. |
+| `MAJIT_SPINE_B_DEFER_LOG` | OFF | Emits per-subject `[SPINE_B_DEFER]` and `[SPINE_B_DEFER_DETAIL]` diagnostics in `codewriter.rs` (`spine_b_defer_detail_enabled`); remove once F5 Spine B retires the remaining deferral reasons in `opname_spine_defer_reason_in_graph`. |
 | `MAJIT_TRACE_CALL_DIAG` | OFF | Reports calls emitted by the native backend; remove when call lowering has sufficient trace-level coverage. |
 | `MAJIT_TRACE_OPS_DIAG` | OFF | Reports operations executed by the native backend; remove when operation lowering has sufficient trace-level coverage. |
 | `MAJIT_VABLE_IDX_PROBE` | OFF | Reports whether virtualizable array indices are constant; remove when supported index shapes are covered by ordinary tests. |

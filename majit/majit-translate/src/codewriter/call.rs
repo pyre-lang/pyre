@@ -7933,6 +7933,7 @@ impl CallControl {
         let layout = if mut_ref {
             std::rc::Rc::new(StructLayout::mut_ref_cell())
         } else {
+            let is_ll_tuple = ll_tuple.is_some();
             let pairs: Vec<(String, String)> = if let Some(rows) = ll_tuple {
                 rows
             } else {
@@ -7941,7 +7942,7 @@ impl CallControl {
                     .map(|row| (row.name.clone(), row.ty.clone()))
                     .collect()
             };
-            std::rc::Rc::new(StructLayout::from_type_strings(
+            let mut sl = StructLayout::from_type_strings(
                 &pairs,
                 &self.known_struct_names,
                 &HashMap::new(),
@@ -7949,7 +7950,15 @@ impl CallControl {
                 &HashMap::new(),
                 &self.raw_alloc_flavor_structs,
                 &HashMap::new(),
-            ))
+            );
+            if is_ll_tuple {
+                // `rtuple.py` `TUPLE_TYPE`: every rtyper tuple `tuple{n}<...>`
+                // is a `lltype.GcStruct`, even when all items are scalars such as
+                // `tuple2<isize,isize>`. Keep positional `Tuple<...>` raw when
+                // scalar-only.
+                sl.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
+            }
+            std::rc::Rc::new(sl)
         };
         self.struct_layouts.borrow_mut().insert(sid, layout.clone());
         Some(layout)
@@ -23743,6 +23752,20 @@ mod tests {
         assert_eq!(layout.fields[1].offset, word);
         assert_eq!(layout.fields[1].size, word);
         assert_eq!(layout.size, 2 * word);
+    }
+
+    /// `rtuple.py` `TUPLE_TYPE`: every rtyper tuple `tuple{n}<...>` is a
+    /// `lltype.GcStruct`, even when every item is a scalar.
+    #[test]
+    fn ll_tuple_scalar_items_layout_is_gc() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let cc = CallControl::new();
+        let layout = cc
+            .struct_layout_for("tuple2<isize,isize>")
+            .expect("tuple2<isize,isize> layout is computed on demand");
+        assert_eq!(layout.gckind, GcKind::Gc);
+        assert_eq!(layout.effective_gckind(), GcKind::Gc);
     }
 
     /// The cache key is the STRUCT (`descr.py` `get_field_descr`). Two

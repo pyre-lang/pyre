@@ -3986,6 +3986,7 @@ pub struct RecordRepr {
     object_type: LowLevelType,
     lowleveltype: LowLevelType,
     gcflavor: Flavor,
+    immutable_field_set: RefCell<HashSet<String>>,
     fields: RefCell<Vec<RecordField>>,
     iprebuiltinstances: RefCell<IndexMap<HostObject, _ptr>>,
     state: ReprState,
@@ -4237,6 +4238,7 @@ impl RecordRepr {
             object_type,
             lowleveltype,
             gcflavor,
+            immutable_field_set: RefCell::new(HashSet::new()),
             fields: RefCell::new(Vec::new()),
             iprebuiltinstances: RefCell::new(IndexMap::new()),
             state: ReprState::new(),
@@ -4293,6 +4295,31 @@ impl RecordRepr {
             .expect("getfield with a non-Void result yields a Variable"))
     }
 
+    /// RPython `InstanceRepr.is_quasi_immutable(self, fieldname)`
+    /// (rclass.py).
+    pub fn is_quasi_immutable(&self, fieldname: &str) -> bool {
+        let search1 = format!("{fieldname}?");
+        let search2 = format!("{fieldname}?[*]");
+        let set = self.immutable_field_set.borrow();
+        set.contains(&search1) || set.contains(&search2)
+    }
+
+    /// RPython `InstanceRepr.hook_setfield(self, vinst, fieldname, llops)`
+    /// (rclass.py).
+    pub fn hook_setfield(&self, vrecord: &Hlvalue, fieldname: &str, llops: &mut LowLevelOpList) {
+        if self.is_quasi_immutable(fieldname) {
+            let c_fieldname = Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::byte_str(format!("mutate_{fieldname}")),
+                LowLevelType::Void,
+            ));
+            llops.genop(
+                "jit_force_quasi_immutable",
+                vec![vrecord.clone(), c_fieldname],
+                GenopResult::Void,
+            );
+        }
+    }
+
     pub fn setfield(
         &self,
         vrecord: Hlvalue,
@@ -4305,6 +4332,7 @@ impl RecordRepr {
             ConstValue::byte_str(attr),
             LowLevelType::Void,
         ));
+        self.hook_setfield(&vrecord, attr, llops);
         llops.genop("setfield", vec![vrecord, cname, value], GenopResult::Void);
         Ok(())
     }
@@ -4539,6 +4567,15 @@ impl Repr for RecordRepr {
         forward
             .r#become(LowLevelType::Struct(Box::new(body)))
             .map_err(TyperError::message)?;
+        // rclass.py `InstanceRepr._check_for_immutable_hints`:
+        // `self.immutable_field_set = classdesc.immutable_fields`.
+        *self.immutable_field_set.borrow_mut() = self
+            .classdef
+            .borrow()
+            .classdesc
+            .borrow()
+            .immutable_fields
+            .clone();
         *self.fields.borrow_mut() = fields;
         Ok(())
     }
@@ -11185,6 +11222,49 @@ pub(crate) mod tests {
             Hlvalue::Constant(c) if c.value == ConstValue::byte_str("word")
         ));
         assert!(body._hints.get("fieldnames").is_none());
+    }
+
+    #[test]
+    fn record_setfield_emits_jit_force_quasi_immutable_for_quasi_field() {
+        use crate::front::mir::tests::interior_i64;
+        let (_ann, rtyper, classdef, repr, _layout, _registry) = record_repr_fixture_with_setup(
+            "fixture::QuasiRecord",
+            vec![("version", interior_i64()), ("other", interior_i64())],
+            vec![],
+            Flavor::Gc,
+            false,
+        );
+        classdef
+            .borrow()
+            .classdesc
+            .borrow_mut()
+            .immutable_fields
+            .insert("version?".to_string());
+        Repr::setup(repr.as_ref()).expect("record setup");
+        let record = as_record(&repr);
+        let mut llops = LowLevelOpList::new(rtyper, None);
+        let base = record.new_instance(&mut llops, false).expect("allocate");
+        let val = Hlvalue::Constant(Constant::with_concretetype(
+            ConstValue::Int(42),
+            LowLevelType::Signed,
+        ));
+        llops.ops.clear();
+        record
+            .setfield(base.clone(), "version", val.clone(), &mut llops)
+            .expect("set version");
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(opnames, vec!["jit_force_quasi_immutable", "setfield"]);
+        assert!(matches!(
+            &llops.ops[0].args[1],
+            Hlvalue::Constant(c) if c.value == ConstValue::byte_str("mutate_version")
+        ));
+
+        llops.ops.clear();
+        record
+            .setfield(base, "other", val, &mut llops)
+            .expect("set other");
+        let other_opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(other_opnames, vec!["setfield"]);
     }
 
     #[test]

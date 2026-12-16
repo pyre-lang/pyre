@@ -620,6 +620,12 @@ pub(crate) fn register_lowlevel_helper_callees(
     });
 }
 
+/// Whether `register_lowlevel_helper_callees` follows and specializes `func`
+/// as a regular callee graph (rather than treating it as builtin/recursive).
+pub(crate) fn will_register_lowlevel_helper_callee(cc: &CallControl, func: &_func) -> bool {
+    follow_regular_direct_call(cc, func)
+}
+
 /// `call.py CallControl.guess_call_kind` on a `direct_call` funcobj.
 /// `find_all_graphs` follows only `'regular'`. A missing graph is residual;
 /// a recorded oopspec is builtin. Residual-from-`graphs_from` during this

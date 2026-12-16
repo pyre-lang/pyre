@@ -2925,6 +2925,18 @@ impl Bookkeeper {
         }
     }
 
+    /// Stamp every bookkeeper class-host declaration (virtualizable, alloc
+    /// flavor, `_immutable_fields_`, `_freeze_`, enum discriminant) onto a
+    /// newly minted host before `insert_struct_root_class` /
+    /// `getuniqueclassdef` (`ClassDesc.__init__`).
+    fn stamp_class_host_hints(&self, host: &HostObject, key: &str) {
+        crate::virtualizable_decl::stamp_host_virtualizable(host, key);
+        self.stamp_raw_alloc_flavor(host, key);
+        self.stamp_immutable_fields(host, key);
+        self.stamp_freeze_method(host, key);
+        self.stamp_enum_variant_discriminant(host, key);
+    }
+
     fn stamp_immutable_fields(&self, host: &HostObject, key: &str) {
         let map = self.immutable_fields_structs.borrow();
         let Some(entries) = lookup_immutable_fields_entries(&map, key) else {
@@ -6328,6 +6340,7 @@ impl Bookkeeper {
             Vec::new(),
             base_members,
         );
+        self.stamp_class_host_hints(&base_host, &base_key);
         self.insert_struct_root_class(base_key, base_host.clone());
         // Index the base by the raw `base_root` spelling too, so the
         // receiver seed (`derive_subject_inputcells`) can match a
@@ -6356,6 +6369,7 @@ impl Bookkeeper {
                 vec![base_host.clone()],
                 members,
             );
+            self.stamp_class_host_hints(&impl_host, &impl_key);
             self.insert_struct_root_class(impl_key, impl_host.clone());
             self.getuniqueclassdef(&impl_host)?;
         }
@@ -7332,11 +7346,7 @@ impl Bookkeeper {
                 None => self.default_class_bases(&key),
             };
             let host = crate::flowspace::model::HostObject::new_class(key.clone(), bases);
-            crate::virtualizable_decl::stamp_host_virtualizable(&host, &key);
-            self.stamp_raw_alloc_flavor(&host, &key);
-            self.stamp_immutable_fields(&host, &key);
-            self.stamp_freeze_method(&host, &key);
-            self.stamp_enum_variant_discriminant(&host, &key);
+            self.stamp_class_host_hints(&host, &key);
             self.insert_struct_root_class(key, host.clone());
             base_host = Some(host);
         }
@@ -7382,11 +7392,7 @@ impl Bookkeeper {
             bases
         };
         let host = crate::flowspace::model::HostObject::new_class(key.clone(), bases);
-        crate::virtualizable_decl::stamp_host_virtualizable(&host, &key);
-        self.stamp_raw_alloc_flavor(&host, &key);
-        self.stamp_immutable_fields(&host, &key);
-        self.stamp_freeze_method(&host, &key);
-        self.stamp_enum_variant_discriminant(&host, &key);
+        self.stamp_class_host_hints(&host, &key);
         self.insert_struct_root_class(key, host.clone());
         host
     }
@@ -7527,11 +7533,7 @@ impl Bookkeeper {
             }
             panic!("exception class `{key}` is already interned as a different class object");
         }
-        crate::virtualizable_decl::stamp_host_virtualizable(host, &key);
-        self.stamp_raw_alloc_flavor(host, &key);
-        self.stamp_immutable_fields(host, &key);
-        self.stamp_freeze_method(host, &key);
-        self.stamp_enum_variant_discriminant(host, &key);
+        self.stamp_class_host_hints(host, &key);
         self.insert_struct_root_class(key, host.clone());
         host.clone()
     }
@@ -28120,6 +28122,40 @@ mod tests {
                 .as_ref()
                 .is_some_and(|b| Rc::ptr_eq(b, &base_cd)),
             "Thing basedef is the trait base"
+        );
+    }
+
+    #[test]
+    fn register_trait_family_stamps_immutable_fields_before_classdef() {
+        use crate::model::ImmutableRank;
+        use indexmap::IndexMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let mut by_struct = HashMap::new();
+        by_struct.insert(
+            "celldict::ModuleDictStrategy".to_string(),
+            vec![("version".to_string(), ImmutableRank::QuasiImmutable)],
+        );
+        bk.set_immutable_fields_structs(by_struct);
+
+        bk.register_trait_family(
+            "dictmultiobject::DictStrategy",
+            IndexMap::new(),
+            vec![("celldict::ModuleDictStrategy".to_string(), IndexMap::new())],
+        )
+        .expect("register_trait_family must succeed");
+
+        let strat = bk.intern_class_by_qualname("celldict::ModuleDictStrategy");
+        let cd = bk.getuniqueclassdef(&strat).expect("strategy classdef");
+        assert!(
+            cd.borrow()
+                .classdesc
+                .borrow()
+                .immutable_fields
+                .contains("version?"),
+            "classdesc.immutable_fields={:?}",
+            cd.borrow().classdesc.borrow().immutable_fields
         );
     }
 

@@ -2380,7 +2380,7 @@ fn resolved_struct_of(fr: &ForwardReference) -> Option<Struct> {
     }
 }
 
-fn owner_struct_of_lltype(ty: &LowLevelType) -> Option<Struct> {
+pub(crate) fn owner_struct_of_lltype(ty: &LowLevelType) -> Option<Struct> {
     match ty {
         LowLevelType::Ptr(ptr) => owner_struct_of_ptr_target(&ptr.TO),
         LowLevelType::Struct(s) => Some((**s).clone()),

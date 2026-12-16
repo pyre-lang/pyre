@@ -1725,14 +1725,21 @@ impl CodeWriter {
                             crate::codewriter::jtransform_opname::startblock_oopspec_argnames(
                                 &callee_graph_b,
                             );
-                        marks.push((path, spec, argnames));
+                        let native_src = oopspec_native_fnaddr_src(&spec, &callee_graph_b);
+                        marks.push((path, spec, argnames, native_src));
                     }
                 }
                 marks
             };
-            for (path, spec, argnames) in oopspec_marks {
+            for (path, spec, argnames, native_src) in oopspec_marks {
                 callcontrol.mark_oopspec(path.clone(), spec);
-                callcontrol.mark_oopspec_argnames(path, argnames);
+                callcontrol.mark_oopspec_argnames(path.clone(), argnames);
+                if let Some(src) = native_src
+                    && callcontrol.lookup_function_fnaddr(&path).is_none()
+                    && callcontrol.lookup_function_fnaddr(&src).is_some()
+                {
+                    callcontrol.alias_function_fnaddr(path, &src);
+                }
             }
         }
         let (mut lowered, belongs_bk, excmatch) = {
@@ -1819,6 +1826,11 @@ impl CodeWriter {
                 registry: dead_registry.as_deref(),
             },
         );
+        // Spine B runs `Transformer` with `rtyped_hooks_emitted(true)`, so every
+        // store to a `?` field must already carry a preceding
+        // `jit_force_quasi_immutable` in its block (`InstanceRepr::hook_setfield` /
+        // `RecordRepr::hook_setfield`, `rclass.py InstanceRepr.hook_setfield`).
+        verify_spine_b_quasi_immutable_hooks(&lowered, flow_graph, &belongs_bk, path, callcontrol);
         let portal_jd_index = callcontrol
             .jitdriver_sd_from_portal_graph(path)
             .map(|jd| jd.index);
@@ -1980,6 +1992,8 @@ impl CodeWriter {
         let mut spine_b_general_routed = 0usize;
         let mut spine_b_deferred: std::collections::BTreeMap<&'static str, usize> =
             std::collections::BTreeMap::new();
+        let log_spine_b_defers =
+            std::env::var_os("MAJIT_SPINE_B_DEFER_LOG").is_some_and(|v| v == "1");
         loop {
             let Some((path, jitcode)) = callcontrol.enum_pending_graphs() else {
                 break;
@@ -2037,6 +2051,9 @@ impl CodeWriter {
                             &tp.subject_paths,
                         ) {
                             *spine_b_deferred.entry(reason).or_default() += 1;
+                            if log_spine_b_defers {
+                                eprintln!("[SPINE_B_DEFER] {reason}\t{}", path.display_name());
+                            }
                             return None;
                         }
                         Some(crate::flowspace::model::copygraph(
@@ -2196,6 +2213,67 @@ fn opname_spine_defer_reason(
     )
 }
 
+fn spine_b_defer_detail_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAJIT_SPINE_B_DEFER_LOG").is_some_and(|v| v == "1"))
+}
+
+fn flow_returnblock_has_predecessor(flow_graph: &crate::flowspace::model::FunctionGraph) -> bool {
+    flow_graph.iterblocks().into_iter().any(|block| {
+        block.borrow().exits.iter().any(|link| {
+            link.borrow()
+                .target
+                .as_ref()
+                .is_some_and(|target| std::rc::Rc::ptr_eq(target, &flow_graph.returnblock))
+        })
+    })
+}
+
+/// Bind native `pyre_object::lowlevel_string` residual implementations for
+/// synthesized `STRPTR` `stroruni.*` oopspecs (`stroruni.{concat,equal,cmp,slice}`).
+fn oopspec_native_fnaddr_src(
+    spec: &str,
+    callee_graph: &crate::flowspace::model::FunctionGraph,
+) -> Option<crate::parse::CallPath> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let base = spec.split('(').next().unwrap_or(spec);
+    let non_void_args: Vec<LowLevelType> = callee_graph
+        .startblock
+        .borrow()
+        .inputargs
+        .iter()
+        .filter_map(hlv_lltype)
+        .filter(|ty| *ty != LowLevelType::Void)
+        .collect();
+    let first = non_void_args.first()?;
+    if *first != *crate::translator::rtyper::lltypesystem::rstr::STRPTR {
+        return None;
+    }
+    match (base, non_void_args.len()) {
+        ("stroruni.concat", 2) => Some(crate::parse::CallPath::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "jit_ll_strconcat",
+        ])),
+        ("stroruni.equal", 2) => Some(crate::parse::CallPath::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "jit_ll_streq",
+        ])),
+        ("stroruni.cmp", 2) => Some(crate::parse::CallPath::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "jit_ll_strcmp",
+        ])),
+        ("stroruni.slice", 3) => Some(crate::parse::CallPath::from_segments([
+            "pyre_object",
+            "lowlevel_string",
+            "_ll_stringslice",
+        ])),
+        _ => None,
+    }
+}
+
 /// Defer a `TwoPhaseSubject` when the hybrid prepass specialized its shared
 /// `None`-key graph to a subset of callers (constant-folding an inputarg into
 /// the body, e.g. `oefmt_noargs(ZeroDivisionError, "division by zero")`, or
@@ -2230,17 +2308,42 @@ fn subject_abi_or_const_input_defer_reason(
         .inputargs
         .iter()
         .filter(|arg| hlv_ir_type(arg) != majit_ir::value::Type::Void);
-    for (kind, requires_bool) in callcontrol.expected_non_void_arg_types(legacy_graph) {
+    for (idx, (kind, requires_bool)) in callcontrol
+        .expected_non_void_arg_types(legacy_graph)
+        .enumerate()
+    {
         let Some(arg) = flow_inputs.next() else {
+            if spine_b_defer_detail_enabled() {
+                eprintln!(
+                    "[SPINE_B_DEFER_DETAIL] input_or_return_abi_mismatch\t{} missing_flow_arg={idx} expected=({kind:?}, bool={requires_bool})",
+                    legacy_graph.name,
+                );
+            }
             return Some("input_or_return_abi_mismatch");
         };
         if hlv_ir_type(arg) != kind
             || (requires_bool && hlv_lltype(arg) != Some(LowLevelType::Bool))
         {
+            if spine_b_defer_detail_enabled() {
+                eprintln!(
+                    "[SPINE_B_DEFER_DETAIL] input_or_return_abi_mismatch\t{} arg[{idx}] flow={:?} ll={:?} expected=({kind:?}, bool={requires_bool})",
+                    legacy_graph.name,
+                    hlv_ir_type(arg),
+                    hlv_lltype(arg),
+                );
+            }
             return Some("input_or_return_abi_mismatch");
         }
     }
-    if flow_inputs.next().is_some() {
+    if let Some(extra) = flow_inputs.next() {
+        if spine_b_defer_detail_enabled() {
+            eprintln!(
+                "[SPINE_B_DEFER_DETAIL] input_or_return_abi_mismatch\t{} extra_flow_arg={:?} ll={:?}",
+                legacy_graph.name,
+                hlv_ir_type(extra),
+                hlv_lltype(extra),
+            );
+        }
         return Some("input_or_return_abi_mismatch");
     }
     let flow_result = flow_graph
@@ -2250,21 +2353,127 @@ fn subject_abi_or_const_input_defer_reason(
         .first()
         .map(hlv_ir_type)
         .unwrap_or(majit_ir::value::Type::Void);
-    if let Some(expected) = callcontrol.declared_graph_result_type(legacy_graph)
-        && flow_result != expected
-    {
-        return Some("input_or_return_abi_mismatch");
-    }
-    let flow_ret_non_void = flow_result != majit_ir::value::Type::Void;
-    let legacy_ret_non_void = legacy_graph
+    if let Some(expected) = callcontrol.declared_graph_result_type(legacy_graph) {
+        if flow_result != expected
+            && !(flow_result == majit_ir::value::Type::Void
+                && !flow_returnblock_has_predecessor(flow_graph))
+        {
+            if spine_b_defer_detail_enabled() {
+                eprintln!(
+                    "[SPINE_B_DEFER_DETAIL] input_or_return_abi_mismatch\t{} return flow={flow_result:?} expected={expected:?}",
+                    legacy_graph.name,
+                );
+            }
+            return Some("input_or_return_abi_mismatch");
+        }
+    } else if let Some(ret_var) = legacy_graph
         .block(legacy_graph.returnblock)
         .inputargs
         .first()
-        .is_some_and(|v| FunctionGraph::concretetype_of(v) != ConcreteType::Void);
-    if flow_ret_non_void != legacy_ret_non_void {
-        return Some("input_or_return_abi_mismatch");
+    {
+        let legacy_ct = FunctionGraph::concretetype_of(ret_var);
+        if legacy_ct != ConcreteType::Unknown
+            && (flow_result != majit_ir::value::Type::Void) != (legacy_ct != ConcreteType::Void)
+        {
+            if spine_b_defer_detail_enabled() {
+                eprintln!(
+                    "[SPINE_B_DEFER_DETAIL] input_or_return_abi_mismatch\t{} return flow={flow_result:?} legacy_ct={legacy_ct:?}",
+                    legacy_graph.name,
+                );
+            }
+            return Some("input_or_return_abi_mismatch");
+        }
     }
     None
+}
+
+fn verify_spine_b_quasi_immutable_hooks(
+    lowered: &FunctionGraph,
+    flow_graph: &crate::flowspace::model::FunctionGraph,
+    belongs_bk: &std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>,
+    path: &crate::parse::CallPath,
+    callcontrol: &CallControl,
+) {
+    use crate::model::{LinkArg, OpKind};
+    for block in &lowered.blocks {
+        let mut forced_mutate_fields = std::collections::HashSet::new();
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::JitForceQuasiImmutable { mutate_field, .. } => {
+                    forced_mutate_fields.insert(mutate_field.name.clone());
+                }
+                OpKind::Call { target, args, .. }
+                    if crate::codewriter::jtransform::is_jit_force_quasi_immutable_target(
+                        callcontrol,
+                        target,
+                    ) =>
+                {
+                    if let Some(LinkArg::Const(c)) = args.get(1)
+                        && let Some(name) = c.value.as_pystr()
+                    {
+                        forced_mutate_fields.insert(name.to_string());
+                    }
+                }
+                OpKind::FieldWrite { field, .. } => {
+                    if callcontrol
+                        .field_immutability(field.owner_root.as_deref(), &field.name)
+                        .is_some_and(|rank| rank.is_quasi_immutable())
+                    {
+                        let expected_mutate = format!("mutate_{}", field.name);
+                        if !forced_mutate_fields.contains(&expected_mutate) {
+                            let owner = field.owner_root.as_deref().unwrap_or("<?>");
+                            let lowered_ops: Vec<String> = block
+                                .operations
+                                .iter()
+                                .map(|o| format!("{:?}", o.kind))
+                                .collect();
+                            let mut flow_blocks = Vec::new();
+                            for fb in flow_graph.iterblocks() {
+                                let b = fb.borrow();
+                                let fops: Vec<String> = b
+                                    .operations
+                                    .iter()
+                                    .map(|fo| {
+                                        format!("{}({:?}) -> {:?}", fo.opname, fo.args, fo.result)
+                                    })
+                                    .collect();
+                                flow_blocks.push(format!(
+                                    "block({:?}): [{}]",
+                                    crate::flowspace::model::BlockKey::of(&fb),
+                                    fops.join("; ")
+                                ));
+                            }
+                            let bk_info = belongs_bk
+                                .classdef_for_known_struct_root(owner)
+                                .map(|cd| {
+                                    let cd_b = cd.borrow();
+                                    let desc = cd_b.classdesc.borrow();
+                                    format!(
+                                        "cd={:?}, classdesc.immutable_fields={:?}, host._immutable_fields_={:?}",
+                                        cd_b.name,
+                                        desc.immutable_fields,
+                                        desc.pyobj.class_get("_immutable_fields_"),
+                                    )
+                                })
+                                .unwrap_or_else(|| format!("no classdef for {owner:?}"));
+                            panic!(
+                                "Spine B missing jit_force_quasi_immutable hook before store to \
+                                 quasi-immutable field {owner}.{} in graph {path}\n\
+                                 bookkeeper: {bk_info}\n\
+                                 lowered block {:?} ops:\n  {}\n\
+                                 flow_graph blocks:\n  {}",
+                                field.name,
+                                block.id,
+                                lowered_ops.join("\n  "),
+                                flow_blocks.join("\n  "),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn legacy_adapter_layout_defer_reason(
@@ -2302,6 +2511,12 @@ fn legacy_adapter_layout_defer_reason(
                     }
                 }
                 OpKind::IndirectCall { .. } => {
+                    return Some("adapter_erased_indirect_call");
+                }
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == [crate::model::UNKNOWN_INDIRECT_CALL] => {
                     return Some("adapter_erased_indirect_call");
                 }
                 OpKind::Call {
@@ -2351,6 +2566,17 @@ fn legacy_adapter_layout_defer_reason(
         }
     }
     None
+}
+
+fn has_unspellable_tuple_owner(hlv: &crate::flowspace::model::Hlvalue) -> bool {
+    let Some(ty) = hlv_lltype(hlv) else {
+        return false;
+    };
+    let Some(st) = crate::codewriter::jtransform_opname::owner_struct_of_lltype(&ty) else {
+        return false;
+    };
+    crate::translator::rtyper::rtuple::tuple_struct_items(&st).is_some()
+        && crate::codewriter::call::ll_tuple_owner_spelling(&st).is_none()
 }
 
 fn hlv_lltype(
@@ -2477,6 +2703,9 @@ fn opname_spine_defer_reason_in_graph(
                             if !is_raw {
                                 return Some("gc_getsubstruct");
                             }
+                            if has_unspellable_tuple_owner(base) {
+                                return Some("unmapped_struct_field");
+                            }
                             let field =
                                 crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
                                     base,
@@ -2502,6 +2731,9 @@ fn opname_spine_defer_reason_in_graph(
                         && !crate::codewriter::jtransform_opname::is_typeptr_getset(op)
                         && let (Some(base), Some(fname_hlv)) = (op.args.first(), op.args.get(1))
                     {
+                        if has_unspellable_tuple_owner(base) {
+                            return Some("unmapped_struct_field");
+                        }
                         let ll_fname =
                             crate::codewriter::jtransform_opname::field_name_of(fname_hlv);
                         let field =
@@ -2580,17 +2812,32 @@ fn opname_spine_defer_reason_in_graph(
                         && let LowLevelType::Struct(st) = ty.as_ref()
                         && st._gckind == GcKind::Gc
                     {
-                        let owner = st._name.as_str();
-                        let owner_id = majit_ir::descr::struct_id_for_name(owner);
-                        if crate::codewriter::assembler::bh_size_spec_for(
-                            callcontrol,
-                            owner,
-                            owner_id,
-                        )
-                        .is_none()
-                            && crate::translator::rtyper::rtuple::tuple_struct_items(st).is_none()
-                        {
-                            return Some("unmapped_struct_malloc");
+                        if crate::translator::rtyper::rtuple::tuple_struct_items(st).is_some() {
+                            let Some(sp) = crate::codewriter::call::ll_tuple_owner_spelling(st)
+                            else {
+                                return Some("unmapped_struct_malloc");
+                            };
+                            if crate::codewriter::assembler::bh_size_spec_for(
+                                callcontrol,
+                                &sp,
+                                majit_ir::descr::struct_id_for_name(&sp),
+                            )
+                            .is_none()
+                            {
+                                return Some("unmapped_struct_malloc");
+                            }
+                        } else {
+                            let owner = st._name.as_str();
+                            let owner_id = majit_ir::descr::struct_id_for_name(owner);
+                            if crate::codewriter::assembler::bh_size_spec_for(
+                                callcontrol,
+                                owner,
+                                owner_id,
+                            )
+                            .is_none()
+                            {
+                                return Some("unmapped_struct_malloc");
+                            }
                         }
                     }
                 }
@@ -2633,6 +2880,12 @@ fn opname_spine_defer_reason_in_graph(
                                 ),
                             }
                         };
+                        let callee_is_oopspec = resolved_callee_rc.as_ref().is_some_and(|rc| {
+                            rc.borrow()
+                                .func
+                                .as_ref()
+                                .is_some_and(|f| f.oopspec.is_some())
+                        });
                         let callee_inline_oopspec = callcontrol
                             .get_oopspec(&target)
                             .as_deref()
@@ -2644,7 +2897,22 @@ fn opname_spine_defer_reason_in_graph(
                                     .and_then(|f| f.oopspec.as_deref())
                                     .is_some_and(is_inline_expanded_oopspec)
                             });
-                        if !callee_inline_oopspec {
+                        // Before `strfind::register_lowlevel_helper_callees` runs,
+                        // synthesized rtyper helper funcptrs still carry an
+                        // unspecialized `func._name` (e.g. `ll_inst_type`,
+                        // `ll_new`) that can collide with unrelated legacy Rust
+                        // functions in `CallControl::function_graphs` (such as
+                        // `pyre_object::pyobject::ll_inst_type`). Those helpers
+                        // are registered under their own specialized `callee_path`
+                        // and validated immediately below.
+                        let is_registered_lowlevel_helper = rtyper.is_some_and(|rt| {
+                            func.graph.is_some_and(|id| rt.is_lowlevel_helper_graph(id))
+                        }) && !callee_is_oopspec
+                            && crate::codewriter::strfind::will_register_lowlevel_helper_callee(
+                                callcontrol,
+                                &func,
+                            );
+                        if !callee_inline_oopspec && !is_registered_lowlevel_helper {
                             let actual_arg_types: Vec<majit_ir::value::Type> = op
                                 .args
                                 .get(1..)
@@ -2659,6 +2927,11 @@ fn opname_spine_defer_reason_in_graph(
                                 &actual_arg_types,
                                 actual_result_type,
                             ) {
+                                if spine_b_defer_detail_enabled() {
+                                    eprintln!(
+                                        "[SPINE_B_DEFER_DETAIL] callee_signature_mismatch\t{target}\tactual_args={actual_arg_types:?}\tactual_ret={actual_result_type:?}",
+                                    );
+                                }
                                 return Some("callee_signature_mismatch");
                             }
                         }
@@ -2680,7 +2953,16 @@ fn opname_spine_defer_reason_in_graph(
                                 .and_then(|f| f.oopspec.as_deref())
                                 && !is_inline_expanded_oopspec(spec)
                                 && !has_bound_native_fnaddr(&func._name, callcontrol)
+                                && !oopspec_native_fnaddr_src(spec, &callee_graph).is_some_and(
+                                    |src| callcontrol.lookup_function_fnaddr(&src).is_some(),
+                                )
                             {
+                                if spine_b_defer_detail_enabled() {
+                                    eprintln!(
+                                        "[SPINE_B_DEFER_DETAIL] oopspec_residual_no_fnaddr\t{}\tspec={spec}",
+                                        func._name,
+                                    );
+                                }
                                 return Some("oopspec_residual_no_fnaddr");
                             }
                         }
@@ -2757,6 +3039,12 @@ fn opname_spine_defer_reason_in_graph(
                                     && callcontrol.get_oopspec(&p_target).is_none()
                                     && !stripped_known
                                 {
+                                    if spine_b_defer_detail_enabled() {
+                                        eprintln!(
+                                            "[SPINE_B_DEFER_DETAIL] unmapped_cachedgraph_callee\t{}",
+                                            func._name,
+                                        );
+                                    }
                                     return Some("unmapped_cachedgraph_callee");
                                 }
                             }
@@ -2764,34 +3052,58 @@ fn opname_spine_defer_reason_in_graph(
                     }
                 }
                 "indirect_call" => {
-                    if let Some(Hlvalue::Constant(c)) = op.args.last()
-                        && matches!(c.concretetype, Some(LowLevelType::Void))
-                        && let ConstValue::Graphs(ids) = &c.value
-                    {
-                        let graphs: Vec<crate::parse::CallPath> = ids
-                            .iter()
-                            .filter_map(|id| {
-                                subject_paths
-                                    .get(&crate::flowspace::model::GraphKey::from_usize(*id))
-                                    .cloned()
-                            })
-                            .collect();
-                        let actual_arg_types: Vec<majit_ir::value::Type> = op
-                            .args
-                            .get(1..)
-                            .unwrap_or(&[])
-                            .iter()
-                            .filter(|a| !hlv_is_void(a))
-                            .map(&hlv_ir_type)
-                            .collect();
-                        let actual_result_type = hlv_ir_type(&op.result);
-                        if !callcontrol.indirect_call_signature_matches(
-                            &graphs,
-                            &actual_arg_types,
-                            actual_result_type,
-                        ) {
-                            return Some("callee_signature_mismatch");
+                    let graphs: Option<Vec<crate::parse::CallPath>> =
+                        op.args.last().and_then(|arg| match arg {
+                            Hlvalue::Constant(c)
+                                if matches!(c.concretetype, Some(LowLevelType::Void)) =>
+                            {
+                                match &c.value {
+                                    ConstValue::Graphs(ids) => {
+                                        let paths: Vec<crate::parse::CallPath> = ids
+                                            .iter()
+                                            .filter_map(|id| {
+                                                subject_paths
+                                                    .get(&crate::flowspace::model::GraphKey::from_usize(*id))
+                                                    .cloned()
+                                            })
+                                            .collect();
+                                        (!paths.is_empty()).then_some(paths)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        });
+                    let Some(graphs) = graphs else {
+                        if spine_b_defer_detail_enabled() {
+                            eprintln!(
+                                "[SPINE_B_DEFER_DETAIL] unknown_indirect_residual\top={}",
+                                op.opname,
+                            );
                         }
+                        return Some("unknown_indirect_residual");
+                    };
+                    let actual_arg_types: Vec<majit_ir::value::Type> = op
+                        .args
+                        .get(1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter(|a| !hlv_is_void(a))
+                        .map(&hlv_ir_type)
+                        .collect();
+                    let actual_result_type = hlv_ir_type(&op.result);
+                    if !callcontrol.indirect_call_signature_matches(
+                        &graphs,
+                        &actual_arg_types,
+                        actual_result_type,
+                    ) {
+                        if spine_b_defer_detail_enabled() {
+                            eprintln!(
+                                "[SPINE_B_DEFER_DETAIL] callee_signature_mismatch\tindirect({:?})\tactual_args={actual_arg_types:?}\tactual_ret={actual_result_type:?}",
+                                graphs.first().map(|p| p.display_name()),
+                            );
+                        }
+                        return Some("callee_signature_mismatch");
                     }
                 }
                 _ => {}
@@ -4828,6 +5140,405 @@ mod opname_spine_prejit_tests {
         assert_eq!(
             super::legacy_adapter_layout_defer_reason(&g, &CallControl::new()),
             Some("adapter_erased_narrow_item_width"),
+        );
+    }
+
+    #[test]
+    fn subject_abi_accepts_void_return_when_legacy_returnvar_is_unknown() {
+        use crate::flowspace::model::{Block, FunctionGraph as FlowGraph, Hlvalue, Link, Variable};
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+
+        let cc = CallControl::new();
+        let mut legacy = crate::model::FunctionGraph::new("mark_as_escaped");
+        legacy.return_type = Some("()".into());
+        let arg = legacy.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        legacy.block_mut(legacy.startblock).inputargs = vec![arg];
+        // Legacy returnvar remains ConcreteType::Unknown while declared return_type is `()`.
+        let flow_arg = Variable::named("self");
+        flow_arg.set_concretetype(Some(GCREF.clone()));
+        let flow_ret = Variable::named("ret");
+        flow_ret.set_concretetype(Some(LowLevelType::Void));
+        let start = Block::shared(vec![Hlvalue::Variable(flow_arg)]);
+        let fg = FlowGraph::with_return_var(
+            "mark_as_escaped",
+            start.clone(),
+            Hlvalue::Variable(flow_ret.clone()),
+        );
+        start.closeblock(vec![
+            Link::new(
+                vec![Hlvalue::Variable(flow_ret)],
+                Some(fg.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        ]);
+
+        assert_eq!(
+            super::subject_abi_or_const_input_defer_reason(&fg, &legacy, &cc),
+            None,
+        );
+    }
+
+    #[test]
+    fn subject_abi_accepts_impossible_void_return_for_always_raising_graph() {
+        use crate::flowspace::model::{Block, FunctionGraph as FlowGraph, Hlvalue, Link, Variable};
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+
+        let cc = CallControl::new();
+        let mut legacy = crate::model::FunctionGraph::new("always_raises");
+        legacy.return_type = Some("*mut PyObject".into());
+        let arg = legacy.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        legacy.block_mut(legacy.startblock).inputargs = vec![arg];
+
+        let make_fg = |with_return_link: bool| {
+            let flow_arg = Variable::named("self");
+            flow_arg.set_concretetype(Some(GCREF.clone()));
+            let flow_ret = Variable::named("ret");
+            flow_ret.set_concretetype(Some(LowLevelType::Void));
+            let start = Block::shared(vec![Hlvalue::Variable(flow_arg)]);
+            let fg = FlowGraph::with_return_var(
+                "always_raises",
+                start.clone(),
+                Hlvalue::Variable(flow_ret.clone()),
+            );
+            if with_return_link {
+                start.closeblock(vec![
+                    Link::new(
+                        vec![Hlvalue::Variable(flow_ret)],
+                        Some(fg.returnblock.clone()),
+                        None,
+                    )
+                    .into_ref(),
+                ]);
+            }
+            fg
+        };
+
+        assert_eq!(
+            super::subject_abi_or_const_input_defer_reason(&make_fg(false), &legacy, &cc),
+            None,
+        );
+        assert_eq!(
+            super::subject_abi_or_const_input_defer_reason(&make_fg(true), &legacy, &cc),
+            Some("input_or_return_abi_mismatch"),
+        );
+    }
+
+    #[test]
+    fn oopspec_native_fnaddr_src_binds_str_residuals_and_skips_unicode_or_wrong_arity() {
+        use crate::flowspace::model::{Block, FunctionGraph as FlowGraph, Hlvalue, Variable};
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::lltypesystem::rstr::{STRPTR, UNICODEPTR};
+
+        let make_graph = |arg_tys: &[LowLevelType]| {
+            let mut vars = Vec::with_capacity(arg_tys.len());
+            for (i, ty) in arg_tys.iter().enumerate() {
+                let v = Variable::named(format!("a{i}"));
+                v.set_concretetype(Some(ty.clone()));
+                vars.push(Hlvalue::Variable(v));
+            }
+            let start = Block::shared(vars);
+            let out = Variable::named("out");
+            FlowGraph::with_return_var("oopspec_helper", start, Hlvalue::Variable(out))
+        };
+
+        let str2 = make_graph(&[STRPTR.clone(), STRPTR.clone()]);
+        let str3 = make_graph(&[STRPTR.clone(), LowLevelType::Signed, LowLevelType::Signed]);
+        let uni2 = make_graph(&[UNICODEPTR.clone(), UNICODEPTR.clone()]);
+
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.concat(s1, s2)", &str2),
+            Some(CallPath::from_segments([
+                "pyre_object",
+                "lowlevel_string",
+                "jit_ll_strconcat"
+            ])),
+        );
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.equal(s1, s2)", &str2),
+            Some(CallPath::from_segments([
+                "pyre_object",
+                "lowlevel_string",
+                "jit_ll_streq"
+            ])),
+        );
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.cmp(s1, s2)", &str2),
+            Some(CallPath::from_segments([
+                "pyre_object",
+                "lowlevel_string",
+                "jit_ll_strcmp"
+            ])),
+        );
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.slice(s1, start, stop)", &str3),
+            Some(CallPath::from_segments([
+                "pyre_object",
+                "lowlevel_string",
+                "_ll_stringslice"
+            ])),
+        );
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.concat(s1, s2)", &uni2),
+            None
+        );
+        assert_eq!(
+            super::oopspec_native_fnaddr_src("stroruni.slice(s1, start, stop)", &str2),
+            None
+        );
+    }
+
+    #[test]
+    fn opname_spine_checks_tuple_malloc_spelling_and_defers_unspellable_items() {
+        use crate::flowspace::model::{
+            Block as FBlock, Constant, FunctionGraph as FlowGraph, Hlvalue, Link,
+            SpaceOperation as FOp,
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+
+        let check_malloc = |items: &[LowLevelType]| {
+            let tup_ptr = crate::translator::rtyper::rtuple::TUPLE_TYPE(items);
+            let LowLevelType::Ptr(ref p) = tup_ptr else {
+                panic!("TUPLE_TYPE must return Ptr");
+            };
+            let PtrTarget::Struct(ref st) = p.TO else {
+                panic!("TUPLE_TYPE Ptr target must be Struct");
+            };
+            let out = variable_with_lltype("tup", tup_ptr.clone());
+            let ty_const = Constant::with_concretetype(
+                ConstValue::LowLevelType(Box::new(LowLevelType::Struct(Box::new(st.clone())))),
+                LowLevelType::Void,
+            );
+            let flavor_const = Constant::with_concretetype(
+                ConstValue::Dict(std::sync::Arc::new(indexmap::IndexMap::from([(
+                    ConstValue::byte_str("flavor"),
+                    ConstValue::byte_str("gc"),
+                )]))),
+                LowLevelType::Void,
+            );
+            let start = FBlock::shared(vec![]);
+            start.borrow_mut().operations.push(FOp::new(
+                "malloc",
+                vec![Hlvalue::Constant(ty_const), Hlvalue::Constant(flavor_const)],
+                Hlvalue::Variable(out.clone()),
+            ));
+            let fg = FlowGraph::with_return_var(
+                "tup_malloc",
+                start.clone(),
+                Hlvalue::Variable(out.clone()),
+            );
+            start.borrow_mut().exits.push(
+                Link::new(
+                    vec![Hlvalue::Variable(out)],
+                    Some(fg.returnblock.clone()),
+                    None,
+                )
+                .into_ref(),
+            );
+            let cc = CallControl::new();
+            let config = GraphTransformConfig::default();
+            let subject_paths = indexmap::IndexMap::new();
+            let mut seen_helpers = std::collections::HashSet::new();
+            super::opname_spine_defer_reason_in_graph(
+                &fg,
+                &cc,
+                &config,
+                None,
+                &subject_paths,
+                &mut seen_helpers,
+            )
+        };
+
+        assert_eq!(
+            check_malloc(&[LowLevelType::Signed, LowLevelType::Signed]),
+            None
+        );
+        assert_eq!(
+            check_malloc(&[LowLevelType::Signed, LowLevelType::SignedLongLongLong]),
+            Some("unmapped_struct_malloc"),
+        );
+    }
+
+    #[test]
+    fn opname_spine_skips_legacy_name_collision_for_lowlevel_helper_graphs() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::flowspace::model::{
+            Block as FBlock, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, Link,
+            SpaceOperation as FOp, Variable as FVar,
+        };
+        use crate::model::{ConcreteType, OpKind, ValueType};
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FuncType, GCREF, LowLevelType, functionptr_for_graph_with_type,
+        };
+        use crate::translator::rtyper::rclass::{CLASSTYPE, OBJECTPTR};
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+
+        // Colliding legacy `["ll_inst_type"]` graph returning `Ref`, whereas the
+        // synthesized rtyper helper `ll_inst_type(OBJECTPTR) -> CLASSTYPE` returns `Int`.
+        let mut legacy = crate::model::FunctionGraph::new("ll_inst_type");
+        let p0 = legacy.alloc_value_var_with_type(ConcreteType::GcRef);
+        legacy.push_op_with_result_var(
+            legacy.startblock,
+            OpKind::Input {
+                name: "obj".into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            p0,
+        );
+        legacy.return_type = Some("PyObjectRef".into());
+
+        let mut cc = CallControl::new();
+        cc.register_function_graph(CallPath::from_segments(["ll_inst_type"]), legacy);
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = RPythonTyper::new(&ann);
+        let helper = rtyper
+            .lowlevel_helper_function("ll_inst_type", vec![OBJECTPTR.clone()], CLASSTYPE.clone())
+            .expect("ll_inst_type helper");
+        let ft = FuncType {
+            args: vec![OBJECTPTR.clone()],
+            result: CLASSTYPE.clone(),
+        };
+        let helper_graph = &helper.graph.as_ref().expect("ll_inst_type pygraph").graph;
+        let fptr = functionptr_for_graph_with_type(helper_graph, ft);
+        let fptr_ty = LowLevelType::Ptr(Box::new(fptr._TYPE.clone()));
+        let c_fn = Hlvalue::Constant(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(fptr)),
+            fptr_ty,
+        ));
+
+        let arg = FVar::named("obj");
+        arg.set_concretetype(Some(GCREF.clone()));
+        let res = FVar::named("cls");
+        res.set_concretetype(Some(CLASSTYPE.clone()));
+
+        let start = FBlock::shared(vec![Hlvalue::Variable(arg.clone())]);
+        start.borrow_mut().operations.push(FOp::new(
+            "direct_call",
+            vec![c_fn, Hlvalue::Variable(arg)],
+            Hlvalue::Variable(res.clone()),
+        ));
+        let fg =
+            FlowGraph::with_return_var("caller", start.clone(), Hlvalue::Variable(res.clone()));
+        start.borrow_mut().exits.push(
+            Link::new(
+                vec![Hlvalue::Variable(res)],
+                Some(fg.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        );
+
+        let config = GraphTransformConfig::default();
+        let subject_paths = indexmap::IndexMap::new();
+        let mut seen_helpers = std::collections::HashSet::new();
+        assert_eq!(
+            super::opname_spine_defer_reason_in_graph(
+                &fg,
+                &cc,
+                &config,
+                Some(&rtyper),
+                &subject_paths,
+                &mut seen_helpers,
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn legacy_adapter_defers_unknown_dyn_call_placeholder() {
+        use crate::model::{CallTarget, OpKind, ValueType};
+
+        let mut g = crate::model::FunctionGraph::new("string_iter_descr_next");
+        let fnptr = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let seq = g.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        let idx = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let res = g.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        g.push_op_with_result_var(
+            g.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path([crate::model::UNKNOWN_INDIRECT_CALL]),
+                args: crate::model::call_args(vec![fnptr, seq, idx]),
+                result_ty: ValueType::Ref(None),
+            },
+            res,
+        );
+        assert_eq!(
+            super::legacy_adapter_layout_defer_reason(&g, &CallControl::new()),
+            Some("adapter_erased_indirect_call"),
+        );
+    }
+
+    #[test]
+    fn opname_spine_defers_graphless_indirect_call_none_targets() {
+        use crate::flowspace::model::{
+            Block as FBlock, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, Link,
+            SpaceOperation as FOp, Variable as FVar,
+        };
+        use crate::translator::rtyper::lltypesystem::lltype::{FuncType, GCREF, LowLevelType};
+
+        let fptr_ty = LowLevelType::Ptr(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Ptr {
+                TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(FuncType {
+                    args: vec![GCREF.clone(), LowLevelType::Signed],
+                    result: GCREF.clone(),
+                }),
+            },
+        ));
+        let fnptr = FVar::named("getitem_fn");
+        fnptr.set_concretetype(Some(fptr_ty));
+        let seq = FVar::named("seq");
+        seq.set_concretetype(Some(GCREF.clone()));
+        let idx = FVar::named("index");
+        idx.set_concretetype(Some(LowLevelType::Signed));
+        let res = FVar::named("item");
+        res.set_concretetype(Some(GCREF.clone()));
+        let none_graphs = Constant::with_concretetype(ConstValue::None, LowLevelType::Void);
+
+        let start = FBlock::shared(vec![
+            Hlvalue::Variable(fnptr.clone()),
+            Hlvalue::Variable(seq.clone()),
+            Hlvalue::Variable(idx.clone()),
+        ]);
+        start.borrow_mut().operations.push(FOp::new(
+            "indirect_call",
+            vec![
+                Hlvalue::Variable(fnptr),
+                Hlvalue::Variable(seq),
+                Hlvalue::Variable(idx),
+                Hlvalue::Constant(none_graphs),
+            ],
+            Hlvalue::Variable(res.clone()),
+        ));
+        let fg =
+            FlowGraph::with_return_var("caller", start.clone(), Hlvalue::Variable(res.clone()));
+        start.borrow_mut().exits.push(
+            Link::new(
+                vec![Hlvalue::Variable(res)],
+                Some(fg.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        );
+
+        let cc = CallControl::new();
+        let config = GraphTransformConfig::default();
+        let subject_paths = indexmap::IndexMap::new();
+        let mut seen_helpers = std::collections::HashSet::new();
+        assert_eq!(
+            super::opname_spine_defer_reason_in_graph(
+                &fg,
+                &cc,
+                &config,
+                None,
+                &subject_paths,
+                &mut seen_helpers,
+            ),
+            Some("unknown_indirect_residual"),
         );
     }
 }
