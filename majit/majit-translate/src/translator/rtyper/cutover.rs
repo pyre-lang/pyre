@@ -509,14 +509,15 @@ pub(crate) fn specialize_test_lock() -> parking_lot::MutexGuard<'static, ()> {
 /// `specialize_more_blocks` mutates callee graphs in place: it
 /// registers each graph in `annotator.fixed_graphs` at its first
 /// specialized block (rtyper.py) and rewrites block operations to
-/// LL form. When the subject then fails, `AddedBlocksGuard` evicts the
-/// scope's blocks and clears their annotations — but the callee's
+/// LL form. When the subject then fails, `AddedBlocksGuard` rolls
+/// back non-fixed blocks and leaves a still-fixed callee in
+/// `annotated` / `all_blocks` with its bindings (`annrpython.py`
+/// `addpendingblock` fixed-graph arm). The callee's
 /// `FunctionDesc.cache` (and any calltable row built during the scope)
-/// still holds the fixed + LL-rewritten + annotation-cleared graph.
-/// Every later subject calling the same callee then dies at
-/// `addpendingblock`'s fixed-graph safety check (annrpython.py
-/// reads `arg.annotation`), or at `flowin`'s "unimplemented operation"
-/// on the LL ops.
+/// still holds the fixed + LL-rewritten graph. Every later subject
+/// calling the same callee then dies at `addpendingblock`'s
+/// fixed-graph safety check (annrpython.py reads `arg.annotation`),
+/// or at `flowin`'s "unimplemented operation" on the LL ops.
 ///
 /// Upstream has no counterpart: RPython's `specialize()` runs once per
 /// Translator and any failure is fatal. Pyre's per-subject dual-gate
@@ -527,6 +528,8 @@ pub(crate) fn specialize_test_lock() -> parking_lot::MutexGuard<'static, ()> {
 /// stale graph are dropped:
 ///
 /// - `annotator.fixed_graphs` row (graph identity)
+/// - `annotator.annotated` / `all_blocks` / `blocked_blocks` /
+///   `notify` rows that Drop left in place for the still-fixed graph
 /// - `rtyper.already_seen` rows for the stale graph's blocks
 /// - `translator.graphs` entry (appended on `cachedgraph` hit)
 /// - `FunctionDesc.cache` values (patched to the fresh `PyGraph`)
@@ -636,6 +639,7 @@ fn unpoison_failed_subject_callees(
             annotator.all_blocks.borrow_mut().shift_remove(&bkey);
             annotator.blocked_blocks.borrow_mut().shift_remove(&bkey);
             annotator.failed_blocks.borrow_mut().shift_remove(&bkey);
+            annotator.notify.borrow_mut().shift_remove(&bkey);
             rtyper.already_seen.borrow_mut().shift_remove(&bkey);
             // Phase A replaces the poisoned graph. Bindings stay only
             // while the graph remains in `fixed_graphs` (the
@@ -26140,6 +26144,188 @@ mod tests {
     }
 
     #[test]
+    fn failed_subject_keeps_fixed_callee_annotation_rows_until_unpoison() {
+        // Codex PR #2861 §3: uncommitted `AddedBlocksGuard` Drop must
+        // keep a newly-rtyped callee in `annotated` / `all_blocks`
+        // (`annrpython.py` `addpendingblock` fixed-graph arm;
+        // `rtyper.py` `specialize_block` already registered
+        // `fixed_graphs`). `unpoison_failed_subject_callees` is the
+        // single unfix: it drops those rows with `fixed_graphs`,
+        // `FunctionDesc.cache`, and `already_seen`.
+        let _lock = anchor_lock();
+        use crate::flowspace::model::GraphKey;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let mut callee = LegacyGraph::new("shared_callee_rows");
+        let callee_vars = mint_vars(&mut callee, 2);
+        let callee_arg = callee_vars[1].clone();
+        callee.blocks = vec![
+            Block {
+                id: callee.startblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(callee_arg.clone())],
+                    callee.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            },
+            Block {
+                id: callee.returnblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            },
+        ];
+        setbinding(&callee_arg, ValueType::Int);
+
+        let bookkeeper = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let registry = CallRegistry::new(bookkeeper);
+        let signature =
+            crate::flowspace::argument::Signature::new(vec!["arg0".to_string()], None, None);
+        let lifted = lift_callee_to_pygraph(&callee, signature.clone(), &registry)
+            .expect("shared callee must lift");
+        let stale = lifted.graph.clone();
+        let stale_blocks: Vec<_> = stale.borrow().iterblocks();
+        registry.register_callee(
+            FunctionPathKey::from_segments(["shared_callee_rows"]),
+            signature,
+            lifted,
+        );
+        let mut store = crate::codewriter::call::GraphStore::default();
+        store.insert(
+            crate::parse::CallPath::from_segments(["shared_callee_rows"]),
+            callee,
+        );
+
+        let mut poisoning = LegacyGraph::new("poisoning_caller_rows");
+        let start = poisoning.startblock;
+        let x = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        poisoning.block_mut(start).inputargs.push(x.clone());
+        setbinding(&x, ValueType::Int);
+        let call_r = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["shared_callee_rows"]),
+                    args: crate::model::call_args(vec![x.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let extra = poisoning.create_block();
+        poisoning.block_mut(extra).inputargs.push(call_r.clone());
+        poisoning.set_goto(start, extra, vec![call_r.clone()]);
+        let c128 = poisoning
+            .push_op_var(extra, crate::model::OpKind::ConstInt128(1), true)
+            .unwrap();
+        poisoning.set_return(extra, Some(c128));
+
+        let session_at_entry = SubjectSessionSnapshot::capture(&registry);
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive_subject(&poisoning, &registry, true)
+        }));
+        match &first {
+            Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(_)) => panic!("poisoning caller must fail after rtyping the callee"),
+        }
+        assert!(
+            stale.borrow().getargs().iter().any(|value| match value {
+                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                _ => false,
+            }),
+            "callee must have been rtyped before the subject failed; first={first:?}"
+        );
+
+        let (annotator, rtyper) = registry
+            .session_if_started()
+            .expect("failed subject started the session");
+        assert!(
+            annotator
+                .fixed_graphs
+                .borrow()
+                .contains_key(&GraphKey::of(&stale)),
+            "uncommitted Drop keeps fixed_graphs until unpoison"
+        );
+        assert!(
+            registry.find_entry_with_cached_graph(&stale).is_some(),
+            "uncommitted Drop keeps FunctionDesc.cache until unpoison"
+        );
+        assert!(
+            !stale_blocks.is_empty(),
+            "identity callee has reachable blocks"
+        );
+        for block in &stale_blocks {
+            let bkey = BlockKey::of(block);
+            assert!(
+                matches!(
+                    annotator.annotated.borrow().get(&bkey),
+                    Some(Some(graph)) if Rc::ptr_eq(graph, &stale)
+                ),
+                "until unpoison, rtyped callee blocks stay in annotated with their graph"
+            );
+            assert!(
+                annotator
+                    .all_blocks
+                    .borrow()
+                    .get(&bkey)
+                    .is_some_and(|current| Rc::ptr_eq(current, block)),
+                "until unpoison, rtyped callee blocks stay in all_blocks"
+            );
+            assert!(
+                rtyper.already_seen.borrow().contains_key(&bkey),
+                "until unpoison, rtyped callee blocks stay in already_seen"
+            );
+        }
+
+        unpoison_failed_subject_callees(&registry, &session_at_entry, &store, true);
+
+        assert!(
+            !annotator
+                .fixed_graphs
+                .borrow()
+                .contains_key(&GraphKey::of(&stale)),
+            "unpoison must unfix the rtyped callee"
+        );
+        assert!(
+            registry.find_entry_with_cached_graph(&stale).is_none(),
+            "unpoison must replace FunctionDesc.cache so the lowered graph is gone"
+        );
+        for block in &stale_blocks {
+            let bkey = BlockKey::of(block);
+            assert!(
+                !annotator.annotated.borrow().contains_key(&bkey),
+                "unpoison must drop annotated rows with the graph"
+            );
+            assert!(
+                !annotator.all_blocks.borrow().contains_key(&bkey),
+                "unpoison must drop all_blocks rows with the graph"
+            );
+            assert!(
+                !rtyper.already_seen.borrow().contains_key(&bkey),
+                "unpoison must clear already_seen of the lowered callee"
+            );
+        }
+    }
+
+    #[test]
     fn failed_subject_unpoison_replaces_rtyped_callee_for_later_caller() {
         // Codex PR #2861 §1: `drive_lifted_subject` returns (uncommitted
         // `AddedBlocksGuard` Drop) before `dual_gate_check_with_registry`
@@ -26343,8 +26529,9 @@ mod tests {
     fn failed_subject_on_returning_value_to_var_keeps_rtyped_callee() {
         // Codex PR #2861 §1: this entry point must not unpoison with an
         // empty GraphStore. A graph rtyped inside a failed subject stays
-        // in `fixed_graphs` (`AddedBlocksGuard` Drop) with its bindings
-        // and low-level ops. Upstream `addpendingblock`
+        // in `fixed_graphs` (`AddedBlocksGuard` Drop) with its
+        // `annotated` / `all_blocks` rows, bindings, and low-level ops.
+        // Upstream `addpendingblock`
         // (`annrpython.py` `RPythonAnnotator.addpendingblock`) keeps
         // already-rtyped graphs and validates later arguments against
         // their existing annotations. Empty-store unpoison deleted
@@ -30364,6 +30551,7 @@ mod tests {
             ("Vec<usize>", LowLevelType::Unsigned),
         ] {
             let (graph, _result) = slice_to_vec_ptr_len_call_graph(&item, spelling);
+            let session_at_entry = SubjectSessionSnapshot::capture(&registry);
             match super::drive_subject(&graph, &registry, true) {
                 Ok((flow, _, _, _, _, _)) => panic!(
                     "{spelling} (ptr, len) must not rtype, got {:?}",
@@ -30374,6 +30562,16 @@ mod tests {
                     assert!(
                         msg.contains("expected (item, self)"),
                         "{spelling} (ptr, len) rtype error: {msg}"
+                    );
+                    // Uncommitted Drop keeps still-fixed annotation rows
+                    // (`addpendingblock` fixed-graph arm). Unpoison is
+                    // the single unfix before the next subject on this
+                    // session (`dual_gate_check_with_registry`).
+                    unpoison_failed_subject_callees(
+                        &registry,
+                        &session_at_entry,
+                        &crate::codewriter::call::GraphStore::default(),
+                        true,
                     );
                 }
             }

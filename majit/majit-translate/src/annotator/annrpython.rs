@@ -397,8 +397,9 @@ fn visit_block_bound_variables(block: &Block, mut visit: impl FnMut(&Variable)) 
 /// of one helper passing different constant static addresses).
 ///
 /// Graphs in `fixed_graphs` already hold low-level operations
-/// (`annrpython.py` `addpendingblock` fixed-graph arm). Uncommitted Drop
-/// leaves those rows and skips this reset on their blocks;
+/// (`annrpython.py` `addpendingblock` fixed-graph arm;
+/// `rtyper.py` `specialize_block`). Uncommitted Drop leaves those
+/// `annotated` / `all_blocks` rows and skips this reset;
 /// `unpoison_failed_subject_callees` is the single unfix and calls this
 /// after `blocks_evicted_with_graph`.
 ///
@@ -445,10 +446,14 @@ impl Drop for DrainBlocksScope<'_> {
 /// `annotated_at_entry` snapshots the `annotated` keyset at scope open;
 /// unless [`commit`](Self::commit) marks the drive successful, the drop
 /// evicts every block this subject added from `annotated` / `all_blocks`
-/// / `blocked_blocks`.  [`RPythonAnnotator::enter_subject_scope`] parks
-/// the session `genpendingblocks` / `emulated_pbc_calls` (foreign work
-/// this subject must not drain or inherit); uncommitted drop restores
-/// those maps exactly and discards the subject's local queue, the
+/// / `blocked_blocks`, except blocks whose graph is still in
+/// `fixed_graphs` (`annrpython.py` `addpendingblock` fixed-graph arm;
+/// `rtyper.py` `specialize_block`). Those rows stay until
+/// `unpoison_failed_subject_callees` unfixes the graph.
+/// [`RPythonAnnotator::enter_subject_scope`] parks the session
+/// `genpendingblocks` / `emulated_pbc_calls` (foreign work this subject
+/// must not drain or inherit); uncommitted drop restores those maps
+/// exactly and discards the subject's local queue, the
 /// `complete_helpers` / `MixLevelHelperAnnotator.finish_annotate` shape.
 /// [`RPythonAnnotator::enter_added_blocks_scope`] leaves the parked
 /// fields `None` and still prunes `genpendingblocks` entries whose
@@ -620,8 +625,12 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 if had_new {
                     // `addpendingblock` keeps `fixed_graphs` because those
                     // graphs already hold low-level operations. Drop must
-                    // not `clear_block_bindings` on them;
-                    // `unpoison_failed_subject_callees` is the single unfix.
+                    // not `clear_block_bindings` on them and must not
+                    // drop their `annotated` / `all_blocks` /
+                    // `blocked_blocks` rows (`rtyper.py`
+                    // `specialize_block` later validates against those
+                    // annotations). `unpoison_failed_subject_callees`
+                    // is the single unfix.
                     let still_fixed: std::collections::HashSet<BlockKey> =
                         match self.ann.fixed_graphs.try_borrow() {
                             Ok(fixed) => annotated
@@ -638,15 +647,20 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                         if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
                             return true;
                         }
-                        if !still_fixed.contains(k) {
-                            clear_block_bindings(block);
+                        if still_fixed.contains(k) {
+                            return true;
                         }
+                        clear_block_bindings(block);
                         false
                     });
                     blocked_blocks.retain(|k, _| {
-                        self.annotated_at_entry.contains(k) || !annotated.contains_key(k)
+                        self.annotated_at_entry.contains(k)
+                            || !annotated.contains_key(k)
+                            || still_fixed.contains(k)
                     });
-                    annotated.retain(|k, _| self.annotated_at_entry.contains(k));
+                    annotated.retain(|k, _| {
+                        self.annotated_at_entry.contains(k) || still_fixed.contains(k)
+                    });
                     // Subject scopes restore the parked queue exactly
                     // below; this retain is only for helper scopes.
                     if self.parked_pending.is_none()
@@ -3870,10 +3884,12 @@ mod tests {
     fn uncommitted_scope_keeps_fixed_graph_until_unpoison() {
         // Dual-gate: `rtyper.py` `specialize_block` may insert the
         // graph into `fixed_graphs` during the scope. Uncommitted Drop
-        // keeps that set (`annrpython.py` `addpendingblock` fixed-graph
-        // arm). `unpoison_failed_subject_callees` is the single unfix:
-        // it drops `fixed_graphs` and `clear_block_bindings` so
-        // `annrpython.py` `bindinputargs` is the first visit.
+        // keeps that set and the `annotated` / `all_blocks` rows
+        // (`annrpython.py` `addpendingblock` fixed-graph arm).
+        // `unpoison_failed_subject_callees` is the single unfix: it
+        // drops those rows with `fixed_graphs` and
+        // `clear_block_bindings` so `annrpython.py` `bindinputargs`
+        // is the first visit.
         use super::super::model::SomeInstance;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
@@ -3905,8 +3921,18 @@ mod tests {
         }
         let bkey = BlockKey::of(&startblock);
         assert!(
-            !ann.annotated.borrow().contains_key(&bkey),
-            "uncommitted Drop evicts blocks this subject added"
+            matches!(
+                ann.annotated.borrow().get(&bkey),
+                Some(Some(g)) if Rc::ptr_eq(g, &graph)
+            ),
+            "uncommitted Drop keeps annotated rows of a graph still in fixed_graphs"
+        );
+        assert!(
+            ann.all_blocks
+                .borrow()
+                .get(&bkey)
+                .is_some_and(|b| Rc::ptr_eq(b, &startblock)),
+            "uncommitted Drop keeps all_blocks rows of a graph still in fixed_graphs"
         );
         assert!(
             ann.fixed_graphs
@@ -3927,6 +3953,8 @@ mod tests {
         ann.fixed_graphs
             .borrow_mut()
             .shift_remove(&GraphKey::of(&graph));
+        ann.annotated.borrow_mut().shift_remove(&bkey);
+        ann.all_blocks.borrow_mut().shift_remove(&bkey);
         clear_block_bindings(&startblock);
         ann.addpendingblock(&graph, &startblock, &[Some(non_null)]);
         let bound = {
