@@ -4173,27 +4173,34 @@ pub unsafe fn w_dict_setdefault_checked(
 ) -> Result<PyObjectRef, DictKeyError> {
     lock_dict_refs!(_dict_guard, obj, key, value);
     if is_module_dict(obj) {
-        // `celldict.py ModuleDictStrategy.setdefault`: for a str
-        // key, grab the cell and return its value if set, else store the
-        // default through the cell; non-str keys switch to object
-        // strategy.  `w_module_dict_*_inner_checked` carry the
-        // str-vs-object dispatch + cell write; pyre fetches the cell in
-        // the lookup and again in the store rather than reusing one cell
-        // object (`_setitem_str_cell_known`).
-        if let Some(existing) = w_module_dict_lookup_inner_checked(obj, key)? {
-            return Ok(existing);
+        if !w_module_dict_is_object_strategy(obj) {
+            // `celldict.py ModuleDictStrategy.setdefault`: a str key grabs
+            // the cell and returns its value if set, else stores the default
+            // through the cell.  pyre fetches the cell in the lookup and again
+            // in the store rather than reusing one cell object
+            // (`_setitem_str_cell_known`); a str key's hash runs no user code.
+            if try_unwrap_key(key).is_some() {
+                if let Some(existing) = w_module_dict_lookup_inner_checked(obj, key)? {
+                    return Ok(existing);
+                }
+                w_module_dict_store_inner_checked(
+                    _dict_guard.root(0),
+                    _dict_guard.root(1),
+                    _dict_guard.root(2),
+                )?;
+                return Ok(_dict_guard.root(2));
+            }
+            // `self.switch_to_object_strategy(w_dict)` then
+            // `w_dict.setdefault(w_key, w_default)`: the object-strategy
+            // helper below hashes the key once.
+            w_module_dict_switch_to_object_strategy(obj);
         }
-        // A non-str key sends the lookup above through the object strategy,
-        // which hashes it, and a `__hash__` written in Python is a collection
-        // point that moves the module dict.  Every word the store is handed
-        // comes off its root slot, and so does the result: the by-value words
-        // taken before the lookup name pre-move headers.
-        w_module_dict_store_inner_checked(
+        // The switch allocates: hand the helper the rooted words.
+        return w_dict_object_setdefault_checked(
             _dict_guard.root(0),
             _dict_guard.root(1),
             _dict_guard.root(2),
-        )?;
-        return Ok(_dict_guard.root(2));
+        );
     }
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
     let strategy = dstrategy.imp;
@@ -4225,72 +4232,7 @@ pub unsafe fn w_dict_setdefault_checked(
         return Ok(_dict_guard.root(2));
     }
     if strategy_is(dstrategy, StrategyKind::Object) {
-        // `AbstractTypedStrategy.setdefault` (`dictmultiobject.py`) runs
-        // `r_dict.setdefault`, a single bucket probe that returns the occupied
-        // value or fills the vacant slot.  Run that probe callback-free; a
-        // comparison the builtin ladder cannot settle withholds the insert and
-        // re-runs the probe over `scan_dict_key_reentrant`.
-        let (object_key, hash) = object_key_for_checked(key)?;
-        let obj = _dict_guard.root(0);
-        let value = _dict_guard.root(2);
-        let mut inserted = false;
-        if let Some(result) = callback_free_dict_op!({
-            let dict = &mut *(obj as *mut W_DictObject);
-            let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
-            let index = entries.index_of_with_hash(hash as u64, &object_key);
-            if crate::dict_eq_hook::callback_free_probe_broken() {
-                None
-            } else {
-                match index {
-                    Some(i) => Some(entries.slot_value(i)),
-                    None => {
-                        dict_entries_insert_hashed(entries, hash, object_key.0, value);
-                        // `pop_roots`: `w_dict` is a livevar across
-                        // `_ll_dict_setitem_lookup_done`.
-                        let live_obj = _dict_guard.root(0);
-                        w_dict_bump_keys_version(live_obj);
-                        dict_write_barrier(live_obj);
-                        inserted = true;
-                        Some(_dict_guard.root(2))
-                    }
-                }
-            }
-        }) {
-            // `ll_dict_setdefault`: inspect the insert result first; only
-            // then `return default`. `w_default` is `pop_roots`.
-            let existing = result?;
-            if inserted {
-                return Ok(_dict_guard.root(2));
-            }
-            if let Some(existing) = existing {
-                return Ok(existing);
-            }
-            // `Ok(None)` only arises on a broken probe (which surfaces as the
-            // outer `None`); fall through to the scan defensively.
-        }
-        let index = scan_dict_key_reentrant(obj, hash, object_key.0);
-        if take_dict_key_error() {
-            return Err(DictKeyError);
-        }
-        let obj = _dict_guard.root(0);
-        let key_obj = _dict_guard.root(1);
-        let value = _dict_guard.root(2);
-        if index >= 0 {
-            let dict = &*(obj as *const W_DictObject);
-            let entries = &*(dict.dstorage as *const ObjectDictStorage);
-            return Ok(entries.slot_value(index as usize));
-        }
-        crate::dict_eq_hook::begin_callback_free_probe();
-        let dict = &mut *(obj as *mut W_DictObject);
-        let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
-        dict_entries_insert_hashed(entries, hash, key_obj, value);
-        let _ = crate::dict_eq_hook::end_callback_free_probe();
-        // `pop_roots`: `w_dict` is a livevar across
-        // `_ll_dict_setitem_lookup_done`.
-        let live_obj = _dict_guard.root(0);
-        w_dict_bump_keys_version(live_obj);
-        dict_write_barrier(live_obj);
-        return Ok(_dict_guard.root(2));
+        return w_dict_object_setdefault_checked(obj, key, value);
     }
     if strategy_is(dstrategy, StrategyKind::Kwargs) {
         // `kwargsdict.py KwargsDictStrategy.setdefault`: exact text
@@ -4329,6 +4271,92 @@ pub unsafe fn w_dict_setdefault_checked(
     // (`dictmultiobject.py`); `setitem` is a collecting malloc, so the
     // default is `pop_roots` (`framework.py`).
     Ok(roots.get(dict_slot + 2))
+}
+
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault` for
+/// `ObjectDictStrategy`, shared by a regular dict and a module dict that has
+/// switched (`celldict.py ModuleDictStrategy.setdefault` re-dispatches through
+/// `w_dict.setdefault` after `switch_to_object_strategy`).
+/// `W_ModuleDictObject` shares the `dstorage` / `keys_version` prefix with
+/// `W_DictObject`, so the probe and the insert below reach the live table for
+/// both.
+///
+/// # Safety
+/// `obj` is an object-strategy `W_DictObject` or `W_ModuleDictObject`;
+/// `key` and `value` are valid PyObjectRef.
+unsafe fn w_dict_object_setdefault_checked(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Result<PyObjectRef, DictKeyError> {
+    lock_dict_refs!(reroot _dict_guard, obj, key, value);
+    // `AbstractTypedStrategy.setdefault` (`dictmultiobject.py`) runs
+    // `r_dict.setdefault`, a single bucket probe that returns the occupied
+    // value or fills the vacant slot.  Run that probe callback-free; a
+    // comparison the builtin ladder cannot settle withholds the insert and
+    // re-runs the probe over `scan_dict_key_reentrant`.  The key's `__hash__`
+    // can collect, so the dictionary and the default are read back after it.
+    let (object_key, hash) = object_key_for_checked(_dict_guard.root(1))?;
+    let obj = _dict_guard.root(0);
+    let value = _dict_guard.root(2);
+    let mut inserted = false;
+    if let Some(result) = callback_free_dict_op!({
+        let dict = &mut *(obj as *mut W_DictObject);
+        let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
+        let index = entries.index_of_with_hash(hash as u64, &object_key);
+        if crate::dict_eq_hook::callback_free_probe_broken() {
+            None
+        } else {
+            match index {
+                Some(i) => Some(entries.slot_value(i)),
+                None => {
+                    dict_entries_insert_hashed(entries, hash, object_key.0, value);
+                    // `pop_roots`: `w_dict` is a livevar across
+                    // `_ll_dict_setitem_lookup_done`.
+                    let live_obj = _dict_guard.root(0);
+                    w_dict_bump_keys_version(live_obj);
+                    dict_write_barrier(live_obj);
+                    inserted = true;
+                    Some(_dict_guard.root(2))
+                }
+            }
+        }
+    }) {
+        // `ll_dict_setdefault`: inspect the insert result first; only
+        // then `return default`. `w_default` is `pop_roots`.
+        let existing = result?;
+        if inserted {
+            return Ok(_dict_guard.root(2));
+        }
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        // `Ok(None)` only arises on a broken probe (which surfaces as the
+        // outer `None`); fall through to the scan defensively.
+    }
+    let index = scan_dict_key_reentrant(obj, hash, object_key.0);
+    if take_dict_key_error() {
+        return Err(DictKeyError);
+    }
+    let obj = _dict_guard.root(0);
+    let key_obj = _dict_guard.root(1);
+    let value = _dict_guard.root(2);
+    if index >= 0 {
+        let dict = &*(obj as *const W_DictObject);
+        let entries = &*(dict.dstorage as *const ObjectDictStorage);
+        return Ok(entries.slot_value(index as usize));
+    }
+    crate::dict_eq_hook::begin_callback_free_probe();
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut ObjectDictStorage);
+    dict_entries_insert_hashed(entries, hash, key_obj, value);
+    let _ = crate::dict_eq_hook::end_callback_free_probe();
+    // `pop_roots`: `w_dict` is a livevar across
+    // `_ll_dict_setitem_lookup_done`.
+    let live_obj = _dict_guard.root(0);
+    w_dict_bump_keys_version(live_obj);
+    dict_write_barrier(live_obj);
+    Ok(_dict_guard.root(2))
 }
 
 /// `dictmultiobject.py DictStrategy.pop` (base) +

@@ -40,4 +40,26 @@ finally:
     for key in keys + later:
         mapping.pop(key, None)
 
+
+class CountingHashKey:
+    calls = 0
+
+    def __hash__(self):
+        CountingHashKey.calls += 1
+        return 12345
+
+    def __eq__(self, other):
+        return self is other
+
+
+# setdefault hashes a non-str key once, both on the call that switches a fresh
+# module dict to the object strategy and on later calls after the switch.
+fresh = type(builtins)("__parity_module_setdefault").__dict__
+first, second = CountingHashKey(), CountingHashKey()
+observed = []
+for key, value in ((first, 1), (second, 2), (first, 3)):
+    CountingHashKey.calls = 0
+    observed.append((fresh.setdefault(key, value), CountingHashKey.calls))
+assert observed == [(1, 1), (2, 1), (1, 1)], observed
+
 print("OK")
