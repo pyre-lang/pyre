@@ -362,4 +362,34 @@ def function_ctype_cif_descr_is_freed():
 
 
 function_ctype_cif_descr_is_freed()
+
+
+def as_long_index_miss_survives_collection():
+    """`as_long` / `as_unsigned_long_long` convert once; the miss inspects
+    that OperationError. The operand must be re-read after that collecting
+    error (`gct_direct_call`). `__index__` allocates so the nursery moves.
+    """
+    if _cffi_backend is None:
+        return
+    ffi = _cffi_backend.FFI()
+
+    class Idx:
+        def __index__(self):
+            _ = [0] * 64
+            return 7
+
+    junk = []
+    i = 0
+    while i < 400:
+        junk.append([0] * 64)
+        obj = Idx()
+        assert int(ffi.cast("long", obj)) == 7
+        assert int(ffi.cast("unsigned long long", obj)) == 7
+        i += 1
+        if i % 50 == 0:
+            del junk[:]
+            gc.collect()
+
+
+as_long_index_miss_survives_collection()
 print("OK")

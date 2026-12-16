@@ -1406,11 +1406,11 @@ pub fn register_module(mut ns: pyre_object::PyObjectRef) -> Result<(), crate::Py
                 )))]
                 {
                     let mut spec = spec;
-                    let w_name = pyre_object::with_roots!(spec => crate::baseobjspace::getattr_str(spec, "name"))?;
-                    crate::baseobjspace::text0_wtf8_w(w_name)?;
-                    crate::baseobjspace::text0_wtf8_w(crate::baseobjspace::getattr_str(
-                        spec, "origin",
-                    )?)?;
+                    let mut w_name = pyre_object::with_roots!(spec => crate::baseobjspace::getattr_str(spec, "name"))?;
+                    pyre_object::with_roots!(spec, w_name => crate::baseobjspace::text0_wtf8_w(w_name))?;
+                    pyre_object::with_roots!(spec => crate::baseobjspace::text0_wtf8_w(
+                        crate::baseobjspace::getattr_str(spec, "origin")?,
+                    ))?;
                     Err(crate::PyError::new(
                         crate::PyErrorKind::ImportError,
                         "Not implemented".to_string(),

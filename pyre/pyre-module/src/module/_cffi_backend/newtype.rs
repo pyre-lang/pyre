@@ -256,7 +256,10 @@ pub fn new_chara_type() -> Result<PyObjectRef, PyError> {
 /// `convert_from_object` relies on to decide pointer compatibility.
 #[pyre_macros::gc_roots]
 pub fn new_pointer_type(w_ctitem: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ctitem = ctypeobj::ctype_arg(w_ctitem)?;
+    let item_roots = pyre_object::gc_roots::push_roots();
+    let item_slot0 = item_roots.base();
+    let _ = item_roots.pin_root(w_ctitem);
+    let ctitem = ctypeobj::ctype_arg(item_roots.get(item_slot0))?;
     let cached =
         unsafe { pyre_object::weakref::w_gc_weakref_box_or_strong_deref(ctitem.pointer_type) };
     if !cached.is_null() {
@@ -290,7 +293,7 @@ pub fn new_pointer_type(w_ctitem: PyObjectRef) -> Result<PyObjectRef, PyError> {
         &name,
         name_position,
         -1,
-        w_ctitem,
+        item_roots.get(item_slot0),
         -1,
         flags,
     );
@@ -298,7 +301,7 @@ pub fn new_pointer_type(w_ctitem: PyObjectRef) -> Result<PyObjectRef, PyError> {
     // land on the object the caller named.
     let roots = pyre_object::gc_roots::push_roots();
     let item_slot = roots.base();
-    let _ = roots.pin_root(w_ctitem);
+    let _ = roots.pin_root(item_roots.get(item_slot0));
     let obj_slot = item_slot + 1;
     let _ = roots.pin_root(obj);
     let weak = pyre_object::weakref::w_gc_weakref_box_new_or_strong(roots.get(obj_slot));
@@ -326,8 +329,11 @@ fn accept_str_flag(ctitem: &W_CType) -> i64 {
 
 /// `newtype.py _new_array_type`.
 #[pyre_macros::gc_roots]
-pub fn new_array_type(w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectRef, PyError> {
-    let ctptr = ctypeobj::ctype_arg(w_ctptr)?;
+pub fn new_array_type(mut w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectRef, PyError> {
+    let ptr_roots = pyre_object::gc_roots::push_roots();
+    let ptr_slot0 = ptr_roots.base();
+    let _ = ptr_roots.pin_root(w_ctptr);
+    let ctptr = ctypeobj::ctype_arg(ptr_roots.get(ptr_slot0))?;
     if ctptr.kind != ctypeobj::KIND_POINTER {
         return Err(PyError::type_error("first arg must be a pointer ctype"));
     }
@@ -358,7 +364,7 @@ pub fn new_array_type(w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectRef, 
     };
     let (name, name_position) = ctitem.insert_name(&extra, 0);
     let flags = ctypeobj::CTypeFlags::NONFUNC_POINTER_OR_ARRAY.bits() | accept_str_flag(ctitem);
-    let obj = ctypeobj::new_ctype(
+    let mut obj = ctypeobj::new_ctype(
         ctypeobj::KIND_ARRAY,
         arraysize,
         &name,
@@ -369,7 +375,13 @@ pub fn new_array_type(w_ctptr: PyObjectRef, length: i64) -> Result<PyObjectRef, 
         flags,
     );
     // `W_CTypeArray.ctptr`, re-read for the same reason as above.
-    let array = ctypeobj::ctype_arg(obj)?;
+    let conv = pyre_object::gc_roots::push_roots();
+    let obj_slot0 = conv.base();
+    let _ = conv.pin_root(obj);
+    let _ = conv.pin_root(ptr_roots.get(ptr_slot0));
+    let array = ctypeobj::ctype_arg(conv.get(obj_slot0))?;
+    obj = conv.get(obj_slot0);
+    w_ctptr = conv.get(obj_slot0 + 1);
     array.ctptr = w_ctptr;
     let roots = pyre_object::gc_roots::push_roots();
     let pointer_slot = roots.base();
@@ -561,7 +573,7 @@ struct FieldDescr {
 #[pyre_macros::gc_roots]
 pub fn complete_struct_or_union(
     mut w_ctype: PyObjectRef,
-    w_fields: PyObjectRef,
+    mut w_fields: PyObjectRef,
     totalsize: i64,
     totalalignment: i64,
     sflags: i64,
@@ -575,7 +587,13 @@ pub fn complete_struct_or_union(
     } else {
         (sflags | StructFlags::PACKED.bits(), pack)
     };
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let conv = pyre_object::gc_roots::push_roots();
+    let ctype_slot0 = conv.base();
+    let _ = conv.pin_root(w_ctype);
+    let _ = conv.pin_root(w_fields);
+    let ct = ctypeobj::ctype_arg(conv.get(ctype_slot0))?;
+    w_ctype = conv.get(ctype_slot0);
+    w_fields = conv.get(ctype_slot0 + 1);
     if !ct.is_struct_or_union() || ct.size >= 0 {
         return Err(PyError::type_error(
             "first arg must be a non-initialized struct or union ctype",
@@ -1135,7 +1153,16 @@ pub fn build_function_type(
             }
         }
     }
-    let fresult = ctypeobj::ctype_arg(w_fresult)?;
+    let roots_conv = pyre_object::gc_roots::push_roots();
+    let result_slot = roots_conv.base();
+    let _ = roots_conv.pin_root(w_fresult);
+    let fargs_base = result_slot + 1;
+    for &w_farg in fargs {
+        let _ = roots_conv.pin_root(w_farg);
+    }
+    let fresult = ctypeobj::ctype_arg(roots_conv.get(result_slot))?;
+    let mut fargs_live = vec![pyre_object::PY_NULL; fargs.len()];
+    pyre_object::gc_roots::shadow_stack_copy_range(fargs_base, &mut fargs_live);
     if (fresult.size < 0 && fresult.kind != ctypeobj::KIND_VOID)
         || fresult.kind == ctypeobj::KIND_ARRAY
     {
@@ -1148,7 +1175,7 @@ pub fn build_function_type(
         ));
     }
     // `W_CTypeFunc.__init__`.
-    let (extra, xpos) = super::ctypefunc::compute_extra_text(fargs, ellipsis, abi);
+    let (extra, xpos) = super::ctypefunc::compute_extra_text(&fargs_live, ellipsis, abi);
     let (name, name_position) = fresult.insert_name(&extra, xpos);
     let w_ctype = ctypeobj::new_ctype(
         ctypeobj::KIND_FUNC,
@@ -1156,7 +1183,7 @@ pub fn build_function_type(
         &name,
         name_position,
         -1,
-        w_fresult,
+        roots_conv.get(result_slot),
         -1,
         if ellipsis {
             ctypeobj::CTypeFlags::ELLIPSIS.bits()
@@ -1166,11 +1193,12 @@ pub fn build_function_type(
     );
     // The argument slice is published with the new ctype and the result type
     // before the tuple allocation.  Later reads rebuild it from those slots.
-    let n_fargs = fargs.len();
+    pyre_object::gc_roots::shadow_stack_copy_range(fargs_base, &mut fargs_live);
+    let n_fargs = fargs_live.len();
     let roots = pyre_object::gc_roots::push_roots();
-    let ctype_slot = pyre_object::gc_roots::publish_roots(&[w_ctype, w_fresult]);
+    let ctype_slot = pyre_object::gc_roots::publish_roots(&[w_ctype, roots_conv.get(result_slot)]);
     let fresult_slot = ctype_slot + 1;
-    let fargs_base = pyre_object::gc_roots::publish_roots(fargs);
+    let fargs_base = pyre_object::gc_roots::publish_roots(&fargs_live);
     pyre_object::gc_roots::normalize_roots(ctype_slot, 2 + n_fargs);
     let fargs_now = || -> Vec<PyObjectRef> {
         let mut reloaded = vec![pyre_object::PY_NULL; n_fargs];

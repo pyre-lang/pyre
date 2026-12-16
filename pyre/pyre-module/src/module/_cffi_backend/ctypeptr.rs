@@ -310,7 +310,13 @@ pub unsafe fn convert_array_from_object(
 /// `W_CTypePtrOrArray.cast`.
 #[pyre_macros::gc_roots]
 pub fn cast(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.base();
+    let _ = roots.pin_root(w_ctype);
+    let _ = roots.pin_root(w_ob);
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
+    w_ob = roots.get(ctype_slot + 1);
     if ct.size < 0 {
         return Err(PyError::type_error(format!(
             "cannot cast to '{}'",
@@ -352,9 +358,11 @@ pub(crate) fn pointer_newp_with_allocator(
     w_init: PyObjectRef,
     mut allocator: Option<&mut super::allocator::W_Allocator>,
 ) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let init_slot = roots.pin_roots(&[w_init, w_ctype]);
+    let ctype_slot = init_slot + 1;
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
     let item = item_of(ct)?;
-    let w_item = ct.ctitem;
     let mut datasize = item.size;
     if datasize < 0 {
         return Err(PyError::type_error(format!(
@@ -362,11 +370,9 @@ pub(crate) fn pointer_newp_with_allocator(
             ct.name()
         )));
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let init_slot = roots.pin_roots(&[w_init, w_ctype, w_item]);
-    let ctype_slot = init_slot + 1;
-    let item_slot = init_slot + 2;
-    let cdata_slot = init_slot + 3;
+    let item_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(ct.ctitem);
+    let cdata_slot = item_slot + 1;
     if item.is_struct_or_union() {
         // `newp` on a struct-or-union pointer hands back a co-owner of the
         // cdata that really holds the struct, so `p[0]` is that object.
@@ -429,9 +435,9 @@ pub fn array_newp(
     w_init: PyObjectRef,
     w_allocator: PyObjectRef,
 ) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
     let roots = pyre_object::gc_roots::push_roots();
     let init_slot = roots.pin_roots(&[w_init, w_allocator, w_ctype]);
+    let ct = ctypeobj::ctype_arg(roots.get(init_slot + 2))?;
     let allocator_slot = init_slot + 1;
     let ctype_slot = init_slot + 2;
     let (w_init, datasize, length) = if ct.size < 0 {
@@ -517,8 +523,12 @@ fn array_overflow() -> PyError {
 
 /// `W_CTypePointer.add` and `W_CTypeArray.add`.
 #[pyre_macros::gc_roots]
-pub fn add(w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+pub fn add(mut w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.base();
+    let _ = roots.pin_root(w_ctype);
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
     let item = item_of(ct)?;
     let mut item_size = item.size;
     if item_size < 0 {
@@ -809,8 +819,13 @@ unsafe fn prepare_pointer_call_argument(
         .checked_mul(itemsize)
         .filter(|&n| n >= 0)
         .ok_or_else(|| PyError::overflow_error("array size would overflow a ssize_t"))?;
+    let init_roots = pyre_object::gc_roots::push_roots();
+    let init_slot = init_roots.base();
+    let _ = init_roots.pin_root(w_init);
     let buf = cdataobj::raw_alloc(datasize, true)?;
-    if let Err(e) = unsafe { convert_array_from_object(ct, buf as *mut u8, w_init) } {
+    if let Err(e) =
+        unsafe { convert_array_from_object(ct, buf as *mut u8, init_roots.get(init_slot)) }
+    {
         cdataobj::raw_free(buf);
         return Err(e);
     }

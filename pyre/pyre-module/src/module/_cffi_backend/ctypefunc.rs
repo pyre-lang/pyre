@@ -235,6 +235,10 @@ fn complete_argtypes(
 /// function type is promoted.
 #[majit_macros::unroll_safe]
 fn do_call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+    // `ctype_arg` can collect (`oefmt`); pin `args_w` first so a miss does
+    // not leave the native slice holding stale pointers (`gct_direct_call`).
+    let args_roots = pyre_object::gc_roots::push_roots();
+    let args_slot = args_roots.pin_roots(args_w);
     let fresult = ctypeobj::ctype_arg(ct.ctitem)?;
     let cif = ct.cif_descr;
     let n = args_w.len();
@@ -253,8 +257,6 @@ fn do_call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyOb
     let mut mustfree_max_plus_1 = 0usize;
     let called = 'body: {
         if n > 1 {
-            let args_roots = pyre_object::gc_roots::push_roots();
-            let args_slot = args_roots.pin_roots(args_w);
             for i in 0..n {
                 let data = cdataobj::raw_ptradd(buffer, unsafe { exchange_arg(cif, i) });
                 let w_argtype = farg(ct.fargs, i);
@@ -279,10 +281,6 @@ fn do_call(ct: &W_CType, funcaddr: usize, args_w: &[PyObjectRef]) -> Result<PyOb
             let resultdata = cdataobj::raw_ptradd(buffer, unsafe { exchange_result(cif) });
             unsafe { ctypeobj::copy_and_convert_to_object(fresult, resultdata) }
         } else if n == 1 {
-            let args_roots = pyre_object::gc_roots::push_roots();
-            let args_slot = args_roots.base();
-            let w_arg = args_w[0];
-            let _ = args_roots.pin_root(w_arg);
             let data = cdataobj::raw_ptradd(buffer, unsafe { exchange_arg(cif, 0) });
             let w_argtype = farg(ct.fargs, 0);
             let argtype = match ctypeobj::ctype_arg(w_argtype) {
@@ -326,14 +324,16 @@ fn do_call_fargs(
     funcaddr: usize,
     args_w: &[PyObjectRef],
 ) -> Result<PyObjectRef, PyError> {
-    let fresult = ctypeobj::ctype_arg(w_fresult)?;
     let roots = pyre_object::gc_roots::push_roots();
     let fargs_slot = roots.base();
     let _ = roots.pin_root(w_fargs);
-    let args_slot = fargs_slot + 1;
+    let fresult_slot = fargs_slot + 1;
+    let _ = roots.pin_root(w_fresult);
+    let args_slot = fresult_slot + 1;
     for &w_arg in args_w {
         let _ = roots.pin_root(w_arg);
     }
+    let fresult = ctypeobj::ctype_arg(roots.get(fresult_slot))?;
     let size = unsafe { exchange_size(cif) };
     let buffer = cdataobj::raw_malloc_varsize_char(size);
     if buffer == 0 {

@@ -4695,18 +4695,28 @@ pub(crate) fn module_repr_string(mut module: PyObjectRef) -> Result<Wtf8Buf, cra
 /// module-specific AttributeError wording, so the descriptor is the direct
 /// entry point into that same implementation.
 fn module_descr_getattribute(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let module = module_require(
-        args.first().copied().unwrap_or(PY_NULL),
-        "__getattribute__",
-        false,
-    )?;
+    let module_obj = args.first().copied().unwrap_or(PY_NULL);
+    let name_obj = args.get(1).copied().unwrap_or(PY_NULL);
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[module_obj, name_obj]);
+    let module = module_require(roots.get(base), "__getattribute__", false)?;
+    let module_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(module);
     // The descriptor is reachable with any name `getattr` accepts, so it
     // takes the same WTF-8 split rather than demanding a `&str` view a
     // lone-surrogate name cannot give.
-    let name = crate::baseobjspace::text_wtf8_w(args[1])?;
+    // `text_wtf8_w` can collect (`expect_str` / `to_exc_object`);
+    // `gct_direct_call` roots the live module and name (`shadowstack.py`).
+    let name = crate::baseobjspace::text_wtf8_w(roots.get(base + 1))?;
     match name.as_str() {
-        Ok(s) => crate::baseobjspace::module_getattribute(module, s),
-        Err(_) => unsafe { crate::baseobjspace::module_getattribute_wtf8(module, args[1], name) },
+        Ok(s) => crate::baseobjspace::module_getattribute(roots.get(module_slot), s),
+        Err(_) => unsafe {
+            crate::baseobjspace::module_getattribute_wtf8(
+                roots.get(module_slot),
+                roots.get(base + 1),
+                name,
+            )
+        },
     }
 }
 

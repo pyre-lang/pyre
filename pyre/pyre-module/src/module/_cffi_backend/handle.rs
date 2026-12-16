@@ -8,14 +8,19 @@ use super::ctypeobj;
 
 /// `handle.py newp_handle`.
 pub fn newp_handle(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(args[0])?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(args);
+    let ct = ctypeobj::ctype_arg(roots.get(base))?;
     if ct.kind != ctypeobj::KIND_POINTER || !ct.has(ctypeobj::CTypeFlags::VOID_PTR) {
         return Err(PyError::type_error(format!(
             "needs 'void *', got '{}'",
             ct.name()
         )));
     }
-    Ok(cdataobj::new_cdata_handle(args[0], args[1]))
+    Ok(cdataobj::new_cdata_handle(
+        roots.get(base),
+        roots.get(base + 1),
+    ))
 }
 
 /// `handle.py from_handle` and `_reveal`.

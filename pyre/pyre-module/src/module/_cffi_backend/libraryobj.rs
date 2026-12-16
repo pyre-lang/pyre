@@ -132,44 +132,45 @@ pub(crate) fn dlsym(handle: usize, name: &str) -> Result<Option<usize>, PyError>
 
 /// `W_Library.load_function`.
 fn load_function(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-    let lib = library_arg(args[0])?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(args);
+    let lib = library_arg(roots.get(base))?;
     lib.check_closed()?;
-    let mut w_ctype = args[1];
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let ct = ctypeobj::ctype_arg(roots.get(base + 1))?;
     if !ct.is_ptr_or_array() {
         return Err(PyError::type_error(format!(
             "function or pointer or array cdata expected, got '{}'",
             ct.name()
         )));
     }
-    let name =
-        pyre_object::with_roots!(w_ctype => pyre_interpreter::baseobjspace::text_w(args[2]))?
-            .to_owned();
+    let name = pyre_interpreter::baseobjspace::text_w(roots.get(base + 2))?.to_owned();
     // `c_dlsym` releases the GIL. Own the name and library label rather than
     // borrow a GC string across that call, and reload `w_ctype` from its root.
     let handle = lib.handle as usize;
     let lib_name = lib.name().to_owned();
-    let Some(address) = pyre_object::with_roots!(w_ctype => dlsym(handle, &name)?) else {
+    let Some(address) = dlsym(handle, &name)? else {
         return Err(PyError::attribute_error(format!(
             "function/symbol '{name}' not found in library '{lib_name}'"
         )));
     };
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let ct = ctypeobj::ctype_arg(roots.get(base + 1))?;
     // An unbounded array decays to the pointer it was built from.
     let w_ctype = if ct.kind == ctypeobj::KIND_ARRAY && ct.length < 0 {
         ct.ctptr
     } else {
-        w_ctype
+        roots.get(base + 1)
     };
     Ok(cdataobj::new_cdata(address as usize, w_ctype))
 }
 
 /// `W_Library.read_variable`.
 fn read_variable(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-    let lib = library_arg(args[0])?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(args);
+    let lib = library_arg(roots.get(base))?;
     lib.check_closed()?;
-    let ct = ctypeobj::ctype_arg(args[1])?;
-    let name = pyre_interpreter::baseobjspace::text_w(args[2])?;
+    let ct = ctypeobj::ctype_arg(roots.get(base + 1))?;
+    let name = pyre_interpreter::baseobjspace::text_w(roots.get(base + 2))?;
     let address = variable_address(lib, name)?;
     unsafe { ctypeobj::convert_to_object(ct, address as usize) }
 }
