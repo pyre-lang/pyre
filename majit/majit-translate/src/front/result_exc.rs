@@ -2190,18 +2190,10 @@ fn collect_shell_region(
 /// (`FunctionGraph.iterlinks`; `mkentrymap`). A block left in storage
 /// that no reachable link leaves is not a predecessor.
 fn links_into(graph: &FunctionGraph, block: usize) -> Vec<(usize, &Link)> {
-    let mut links = Vec::new();
-    for pred in graph.iterblocks_order() {
-        let Some(body) = graph.blocks.get(pred.0) else {
-            continue;
-        };
-        for link in &body.exits {
-            if link.target.0 == block {
-                links.push((pred.0, link));
-            }
-        }
-    }
-    links
+    reachable_predecessor_exits(graph, block)
+        .into_iter()
+        .map(|(pred, ei)| (pred, &graph.blocks[pred].exits[ei]))
+        .collect()
 }
 
 /// Every incoming link of a non-root region block must pass a tracked
@@ -2938,7 +2930,7 @@ fn plan_handler_args(
             args.push(None);
             continue;
         }
-        match back_sub_arg_to(graph, handler, LinkArg::Value(input.clone()), call_block) {
+        match back_sub_arg_to_reachable(graph, handler, LinkArg::Value(input.clone()), call_block) {
             Some(arg) => {
                 if matches!(&arg, LinkArg::Value(var) if var == result) {
                     if handler_inputarg_is_live(graph, handler, input, &mut Vec::new())
@@ -3242,8 +3234,9 @@ fn plan_exception_sum_match(
     }
     let mut ok_args = Vec::new();
     for input in &graph.blocks[ok_block].inputargs {
-        let arg = back_sub_arg_to(graph, ok_block, LinkArg::Value(input.clone()), call_block)
-            .ok_or_else(|| {
+        let arg =
+            back_sub_arg_to_reachable(graph, ok_block, LinkArg::Value(input.clone()), call_block)
+                .ok_or_else(|| {
                 format!("{name}: exception sum Ok arm value is not defined at the call")
             })?;
         ok_args.push(arg);
@@ -8832,9 +8825,29 @@ fn defined_in(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
 /// constants as constants (`unsimplify.py` `split_block.get_new_name`).
 fn back_sub_arg_to(
     graph: &FunctionGraph,
+    block: usize,
+    arg: LinkArg,
+    target: usize,
+) -> Option<LinkArg> {
+    back_sub_arg_to_from(graph, block, arg, target, predecessor_exits)
+}
+
+/// [`back_sub_arg_to`] on a complete graph (`plan_exception_sum_match`).
+fn back_sub_arg_to_reachable(
+    graph: &FunctionGraph,
+    block: usize,
+    arg: LinkArg,
+    target: usize,
+) -> Option<LinkArg> {
+    back_sub_arg_to_from(graph, block, arg, target, reachable_predecessor_exits)
+}
+
+fn back_sub_arg_to_from(
+    graph: &FunctionGraph,
     mut block: usize,
     mut arg: LinkArg,
     target: usize,
+    preds_of: fn(&FunctionGraph, usize) -> Vec<(usize, usize)>,
 ) -> Option<LinkArg> {
     for _ in 0..=graph.blocks.len() {
         match arg {
@@ -8847,7 +8860,7 @@ fn back_sub_arg_to(
                     .inputargs
                     .iter()
                     .position(|v| v == &var)?;
-                let preds = predecessor_exits(graph, block);
+                let preds = preds_of(graph, block);
                 if preds.len() != 1 {
                     return None;
                 }
@@ -17667,16 +17680,44 @@ fn pending_result_vars(results: &[ResultExcCall]) -> Vec<Variable> {
 }
 
 /// Links that target `block`, as `(source block, exit index)`.
-fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+fn predecessor_exits_from(
+    graph: &FunctionGraph,
+    block: usize,
+    sources: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, usize)> {
     let mut incoming = Vec::new();
-    for (bi, source) in graph.blocks.iter().enumerate() {
-        for (ei, link) in source.exits.iter().enumerate() {
+    for pred in sources {
+        let Some(body) = graph.blocks.get(pred) else {
+            continue;
+        };
+        for (ei, link) in body.exits.iter().enumerate() {
             if link.target.0 == block {
-                incoming.push((bi, ei));
+                incoming.push((pred, ei));
             }
         }
     }
     incoming
+}
+
+/// Incoming links from every block still in storage.
+///
+/// `catch_and_rewrap` builds the Ok/Err shells and
+/// `collapse_rebuilt_shell_match` / `strip_tracked_hops` rewrite them
+/// before those blocks are startblock-reachable. `mkentrymap` runs only
+/// on a complete graph.
+fn predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+    predecessor_exits_from(graph, block, 0..graph.blocks.len())
+}
+
+/// Incoming links of startblock-reachable predecessors
+/// (`FunctionGraph.iterlinks`; `mkentrymap`). Complete graphs only
+/// (`plan_exception_sum_match`).
+fn reachable_predecessor_exits(graph: &FunctionGraph, block: usize) -> Vec<(usize, usize)> {
+    predecessor_exits_from(
+        graph,
+        block,
+        graph.iterblocks_order().into_iter().map(|id| id.0),
+    )
 }
 
 /// First block on a tail-forward whose target has another predecessor.
@@ -32052,6 +32093,58 @@ mod exception_sum_match_installer_tests {
             "{}",
             open.graph.dump()
         );
+    }
+
+    #[test]
+    fn handler_with_disconnected_stored_predecessor_lowers() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("disconnected_handler_pred");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload, "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        let extra = LinkArg::Const(Constant::new(ConstValue::Int(7)));
+        let to_handler = Link::new_mixed(
+            vec![LinkArg::Value(open.err_shell.clone()), extra.clone()],
+            handler,
+            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
+        );
+        let (dead, dead_in) = open.graph.create_block_with_arg_vars(2);
+        open.graph
+            .set_goto(dead, handler, vec![dead_in[0].clone(), dead_in[1].clone()]);
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![to_handler],
+        );
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            1,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            Some(extra.clone()),
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("disconnected stored predecessor of a handler lowers")
+                .is_some(),
+            "disconnected stored predecessor of a handler was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 2, "{}", open.graph.dump());
+        assert_eq!(exits[1].args.get(1), Some(&extra), "{}", open.graph.dump());
     }
 
     #[test]
