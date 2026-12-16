@@ -314,7 +314,7 @@ fn complete_pending_blocks(
                 follow_raise_link(
                     graph,
                     link,
-                    Incoming::Annotation(Rc::new(s_matching_exc)),
+                    Rc::new(s_matching_exc),
                     bookkeeper,
                     &mut owned_bk,
                 )?
@@ -325,7 +325,10 @@ fn complete_pending_blocks(
                 follow_raise_link(
                     graph,
                     link,
-                    Incoming::Flat(ValueType::Ref(None)),
+                    Rc::new(
+                        shell_for(&ValueType::Ref(None), bookkeeper)
+                            .expect("Ref(None) has the ref_fallback_instance shell"),
+                    ),
                     bookkeeper,
                     &mut owned_bk,
                 )?
@@ -1255,27 +1258,44 @@ fn raise_link_dest_etype(
     s_out
 }
 
+/// `annrpython.py setbinding(arg, s_value)`: the new annotation replaces the
+/// old one, which it must contain. Reports whether the binding changed.
+fn setbinding_annotation(var: &Variable, s_value: Rc<SomeValue>) -> bool {
+    let mut slot = var.annotation.borrow_mut();
+    if let Some(existing) = slot.as_ref() {
+        if existing == &s_value {
+            return false;
+        }
+        assert!(
+            s_value.contains(existing.as_ref()),
+            "legacy_annotator::setbinding: non-monotone re-binding at \
+             Variable {var:?}; new value {:?} does not contain previous \
+             value {:?}",
+            s_value,
+            existing.as_ref(),
+        );
+    }
+    *slot = Some(s_value);
+    true
+}
+
 /// `annrpython.py follow_raise_link(graph, link, s_last_exc_value)`:
 /// `setbinding(v_last_exc_value, s_last_exc_value)`, the part of the
 /// raising op's `get_exception` this link's class catches.
 fn follow_raise_link(
     graph: &FunctionGraph,
     link: &Link,
-    s_last_exc_value: Incoming,
+    s_last_exc_value: Rc<SomeValue>,
     bookkeeper: Option<&Rc<Bookkeeper>>,
     owned_bk: &mut Option<Rc<Bookkeeper>>,
 ) -> Result<bool, TyperError> {
     let mut changed = false;
     if let Some(value) = link.last_exc_value.as_ref().and_then(|a| a.as_variable()) {
-        changed |= merge_binding(value, s_last_exc_value, bookkeeper)?;
+        changed |= setbinding_annotation(value, s_last_exc_value);
     }
     if let Some(value) = link.last_exception.as_ref().and_then(|a| a.as_variable()) {
         // `setbinding(v_last_exc_type, typeof([v_last_exc_value]))`.
-        changed |= merge_binding(
-            value,
-            Incoming::Annotation(typeof_last_exc_value(link)),
-            bookkeeper,
-        )?;
+        changed |= setbinding_annotation(value, typeof_last_exc_value(link));
     }
 
     let renaming = link_renaming(graph, link);
@@ -4919,6 +4939,35 @@ mod tests {
             ValueType::Ref(Some("Exception".to_string()))
         );
         assert!(read_binding_some(&handlers[1]).is_none());
+    }
+
+    #[test]
+    fn setbinding_annotation_replaces_with_a_containing_value() {
+        // `annrpython.py setbinding`: the new annotation is assigned, not
+        // unioned, once it contains the old one.
+        let mut graph = FunctionGraph::new("setbinding_replaces");
+        let v = graph.alloc_value_var();
+        let nonneg = Rc::new(SomeValue::Integer(SomeInteger::new(true, false)));
+        let signed = Rc::new(SomeValue::Integer(SomeInteger::new(false, false)));
+        assert!(setbinding_annotation(&v, nonneg.clone()));
+        assert!(!setbinding_annotation(&v, nonneg));
+        assert!(setbinding_annotation(&v, signed.clone()));
+        assert_eq!(read_binding_some(&v), Some(signed));
+    }
+
+    #[test]
+    #[should_panic(expected = "non-monotone re-binding")]
+    fn setbinding_annotation_refuses_a_value_that_drops_the_old_one() {
+        let mut graph = FunctionGraph::new("setbinding_refuses");
+        let v = graph.alloc_value_var();
+        setbinding_annotation(
+            &v,
+            Rc::new(SomeValue::Integer(SomeInteger::new(false, false))),
+        );
+        setbinding_annotation(
+            &v,
+            Rc::new(SomeValue::Integer(SomeInteger::new(true, false))),
+        );
     }
 
     #[test]

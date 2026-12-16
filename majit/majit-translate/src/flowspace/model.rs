@@ -3695,8 +3695,13 @@ impl Hash for OpaqueConst {
     }
 }
 
+/// `tuple.__eq__` / `list.__eq__` compare items with `space.eq_w`, which is
+/// `x is y or x == y`. `is` on an immutable constant compares its value:
+/// `W_FloatObject.is_w` compares `float2longlong` bits, so two NaNs with the
+/// same bits are the same object, and structural (bitwise) equality is the
+/// `is` test.
 fn python_seq_eq(a: &[ConstValue], b: &[ConstValue]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.python_eq(y))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.python_eq(y))
 }
 
 /// `float.__eq__(int)`: a finite float with no fractional part that
@@ -7801,6 +7806,11 @@ mod tests {
             !t(vec![ConstValue::Int(1)])
                 .python_eq(&ConstValue::List(Arc::new(vec![ConstValue::Int(1)])))
         );
+        // `space.eq_w` is `x is y or x == y`: a shared NaN item keeps the
+        // sequence equal to itself, while a bare NaN is unequal to itself.
+        let nan = ConstValue::float(f64::NAN);
+        assert!(!nan.python_eq(&nan));
+        assert!(t(vec![nan.clone()]).python_eq(&t(vec![nan])));
     }
 
     #[test]
