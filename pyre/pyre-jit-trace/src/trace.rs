@@ -531,6 +531,13 @@ pub(crate) struct InlineRegisterBankGuard {
     _root: Option<crate::jitcode_dispatch::RegisterBankRoot>,
 }
 
+/// Keep a growable `RegisterList` of live frontend boxes rooted across
+/// tracing collections (`walk_register_list` -> `walk_frontend_box`),
+/// mirroring [`InlineRegisterBankGuard`].
+pub(crate) struct InlineRegisterListGuard {
+    _root: Option<crate::jitcode_dispatch::RegisterListRoot>,
+}
+
 /// Keep the frame's semantic mirrors rooted through both execution and
 /// suspension, just like the register bank owned by the same MIFrame.
 pub(crate) struct InlineFrameStateGuard {
@@ -554,6 +561,17 @@ impl InlineRegisterBankGuard {
             _root: ACTIVE_TRACE.with(|c| {
                 let active = c.get();
                 active.armed.then(|| bank.root_with(active.owner))
+            }),
+        }
+    }
+}
+
+impl InlineRegisterListGuard {
+    pub(crate) fn enter(list: &crate::jitcode_dispatch::RegisterList) -> Self {
+        Self {
+            _root: ACTIVE_TRACE.with(|c| {
+                let active = c.get();
+                active.armed.then(|| list.root_with(active.owner))
             }),
         }
     }
@@ -8517,6 +8535,54 @@ mod tests {
         assert_eq!(i_bank_op.as_const_ptr(), Some(GcRef(BASE + 0x4100)));
         drop(outer_registration);
         drop(outer_anchor);
+    }
+
+    #[test]
+    fn inline_register_list_guard_forwards_pushed_const_ptrs() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use crate::RestoreConstPtr;
+        use crate::jitcode_dispatch::RegisterList;
+        use crate::state::PyreSym;
+        use majit_ir::{GcRef, OpRef};
+        const BASE: usize = 0x5556_0000_0000;
+        let _restore = [
+            RestoreConstPtr::intern(BASE + 0x1000),
+            RestoreConstPtr::intern(BASE + 0x2000),
+        ];
+        let _runtime = crate::trace_ctx_for_test(0);
+        let ptr = |word| OpRef::const_ptr(GcRef(word));
+        let first = ptr(BASE + 0x1000);
+        let pushed = ptr(BASE + 0x2000);
+        let owner = Box::new(PyreSym::new_uninit(OpRef::NONE));
+        let list = RegisterList::from(vec![first]);
+        let _stw = majit_gc::gc_sync::quiesce_mutators();
+        let anchor = super::TraceRoots::enter(&owner);
+        let registration = super::InlineRegisterListGuard::enter(&list);
+        list.push(pushed);
+        let mut seen = Vec::new();
+        {
+            let _wave = majit_ir::const_ptr_table::Wave::enter();
+            majit_gc::shadow_stack::walk_my_extra_areas(&mut |root: &mut GcRef| {
+                if (BASE + 0x1000..BASE + 0x3000).contains(&root.0) {
+                    seen.push(root.0);
+                    root.0 += 0x80;
+                }
+            });
+            majit_ir::const_ptr_table::walk(&mut |root: &mut GcRef| {
+                if (BASE + 0x1000..BASE + 0x3000).contains(&root.0) {
+                    seen.push(root.0);
+                    root.0 += 0x80;
+                }
+            });
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [BASE + 0x1000, BASE + 0x2000]);
+        assert_eq!(list.get(0), Some(first));
+        assert_eq!(list.get(1), Some(pushed));
+        assert_eq!(first.as_const_ptr(), Some(GcRef(BASE + 0x1080)));
+        assert_eq!(pushed.as_const_ptr(), Some(GcRef(BASE + 0x2080)));
+        drop(registration);
+        drop(anchor);
     }
 
     #[test]

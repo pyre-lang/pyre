@@ -49,6 +49,9 @@ impl RegisterList {
     pub fn set(&self, index: usize, value: OpRef) {
         self.0.borrow_mut().as_mut().expect("absent register list")[index] = value;
     }
+    pub fn push(&self, value: OpRef) {
+        self.0.borrow_mut().get_or_insert_with(Vec::new).push(value);
+    }
     pub fn resize(&self, len: usize, value: OpRef) {
         self.0
             .borrow_mut()

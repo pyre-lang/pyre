@@ -9131,7 +9131,8 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         Err(error) => return Err(error),
     }
 
-    let mut callee_args = Vec::with_capacity(seeded);
+    let callee_args = crate::jitcode_dispatch::RegisterList::from(Vec::with_capacity(seeded));
+    let _callee_args_guard = crate::trace::InlineRegisterListGuard::enter(&callee_args);
     let mut callee_arg_concretes = Vec::with_capacity(seeded);
     for index in 0..seeded {
         // Binder walk / a prior iteration's `record_op_with_descr` can
@@ -9178,6 +9179,14 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         callee_args.push(item);
         callee_arg_concretes.push(concrete);
     }
+    for (index, concrete) in callee_arg_concretes.iter_mut().enumerate() {
+        if matches!(concrete, ConcreteValue::Ref(_))
+            && let Some(arg) = callee_args.get(index)
+            && let Some(live) = walker_concrete_ref_object(ctx, arg)
+        {
+            *concrete = ConcreteValue::Ref(live);
+        }
+    }
     match try_walker_inline_resolved_user_call_inner(
         ctx,
         op,
@@ -9192,7 +9201,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             resolved_callable
         },
         arg_concretes,
-        callee_args,
+        callee_args.to_vec(),
         callee_arg_concretes,
         bound_method,
         w_code,
@@ -14648,7 +14657,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     callable_guard_op: OpRef,
     callable_guard_value: pyre_object::PyObjectRef,
     arg_concretes: Vec<ConcreteValue>,
-    mut callee_args: Vec<OpRef>,
+    callee_args: Vec<OpRef>,
     mut callee_arg_concretes: Vec<ConcreteValue>,
     bound_method: Option<BoundMethodInline>,
     mut w_code: *const (),
@@ -14687,6 +14696,8 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // Defaults, the vararg pack, and the kwargs dict stay as those slots.
     scope_already_bound: bool,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    let callee_args = crate::jitcode_dispatch::RegisterList::from(callee_args);
+    let _callee_args_guard = crate::trace::InlineRegisterListGuard::enter(&callee_args);
     // Callers read these copies before guards of their own, which append to
     // `opencoder.py Trace._ops` and can minor-collect.  A box that carries its
     // object is authoritative (`history.py *FrontendOp.value`).
@@ -14704,11 +14715,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let star_placeholder = star_args.as_ref().map(|star| star.starargs_op);
     let kw_placeholder = star_kwargs.as_ref().map(|kw| kw.dict_op);
     let first_paired_arg = usize::from(bound_method.is_some() && !scope_already_bound);
-    for (&arg, concrete) in callee_args
-        .iter()
-        .zip(callee_arg_concretes.iter_mut())
+    for (idx, concrete) in callee_arg_concretes
+        .iter_mut()
+        .enumerate()
         .skip(first_paired_arg)
     {
+        let Some(arg) = callee_args.get(idx) else {
+            break;
+        };
         if star_placeholder == Some(arg) || kw_placeholder == Some(arg) {
             continue;
         }
@@ -14860,7 +14874,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         live_callable(),
         callable_guard_op,
         callable_guard_value,
-        &callee_args,
+        &callee_args.to_vec(),
         &callee_arg_concretes,
         bound_method.as_ref(),
         has_closure,
@@ -14904,7 +14918,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     // contiguous.  Only the seeding writes that sentinel, so it cannot collide
     // with a genuinely passed argument.
     let missing: Vec<usize> = (0..nparams)
-        .filter(|&i| callee_args.get(i).is_none_or(|arg| *arg == OpRef::NONE))
+        .filter(|&i| callee_args.get(i).is_none_or(|arg| arg == OpRef::NONE))
         .collect();
     let positional_defaults = if scope_already_bound || missing.is_empty() {
         None
@@ -15042,7 +15056,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         if callee_arg_concretes.len() != callee_args.len() || callee_args.len() < nparams {
             return resolved_inline_decline(op.pc, line!());
         }
-        let surplus_ops: Vec<OpRef> = callee_args[nparams..].to_vec();
+        let surplus_ops =
+            crate::jitcode_dispatch::RegisterList::from(callee_args.to_vec()[nparams..].to_vec());
+        let surplus_ops_guard = crate::trace::InlineRegisterListGuard::enter(&surplus_ops);
         let mut surplus_concretes = Vec::with_capacity(surplus_ops.len());
         for concrete in &callee_arg_concretes[nparams..] {
             let ConcreteValue::Ref(obj) = *concrete else {
@@ -15072,7 +15088,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         // refresh zips this slice with the concretes, and the vararg index
         // is about to be reused for the tuple.
         arg_root_slots.truncate(nparams);
-        Some((surplus_ops, concrete))
+        Some((surplus_ops, surplus_ops_guard, concrete))
     } else {
         None
     };
@@ -15096,7 +15112,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             );
         }
     }
-    if let Some((_, concrete)) = vararg_surplus.as_ref() {
+    if let Some((_, _, concrete)) = vararg_surplus.as_ref() {
         let index = callee_args.len();
         callee_args.push(OpRef::NONE);
         callee_arg_concretes.push(ConcreteValue::Null);
@@ -15126,7 +15142,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
     let mut arg_pins = residual_call::PinnedConcretes::new(&callee_arg_concretes);
     let vararg_pin = vararg_surplus
         .as_ref()
-        .and_then(|(_, concrete)| residual_call::owner_root_if_gc(*concrete as usize));
+        .and_then(|(_, _, concrete)| residual_call::owner_root_if_gc(*concrete as usize));
     let vararg_index = nparams + kwonly_count;
     let varkw_index = vararg_index + usize::from(vararg_slot.is_some());
     let seeded_locals = varkw_index + usize::from(varkw_slot.is_some());
@@ -15147,7 +15163,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         live_callable(),
         callable_guard_op,
         callable_guard_value,
-        &callee_args,
+        &callee_args.to_vec(),
         &callee_arg_concretes,
         bound_method.as_ref(),
         has_closure,
@@ -15239,7 +15255,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                     pinned_obj(receiver_pin, bound.receiver) as usize
                 )),
             );
-            callee_args[0] = receiver_op;
+            callee_args.set(0, receiver_op);
         }
         callable_guard_op = function_op;
         callable_guard_value = pinned_obj(function_pin, bound.function);
@@ -15288,10 +15304,13 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardTrue, &[same_len])?;
             for index in 0..star.values.len() {
                 let index_op = ctx.trace_ctx.const_int(index as i64);
-                callee_args[index] = crate::state::trace_items_block_getitem_value_pure(
-                    ctx.trace_ctx,
-                    items,
-                    index_op,
+                callee_args.set(
+                    index,
+                    crate::state::trace_items_block_getitem_value_pure(
+                        ctx.trace_ctx,
+                        items,
+                        index_op,
+                    ),
                 );
             }
         } else {
@@ -15303,7 +15322,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                         };
                         emit_pair_tuple_item(ctx, op.pc, star.starargs_op, star.repr, index, value)
                     })?;
-                callee_args[index] = elem;
+                callee_args.set(index, elem);
                 if let Some(ConcreteValue::Ref(obj)) = concrete {
                     adopt_rooted_ref(
                         &_arg_roots,
@@ -15412,7 +15431,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 Some(slot) => pyre_object::gc_roots::shadow_stack_get(slot),
                 None => value,
             };
-            callee_args[index] = value_op;
+            callee_args.set(index, value_op);
             callee_arg_concretes[index] = ConcreteValue::Ref(value);
         }
     }
@@ -15861,22 +15880,26 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                             .record_op(OpCode::IntSub, &[len_op, from_end_op]);
                         ctx.trace_ctx
                             .set_opref_concrete(index, majit_ir::Value::Int(tuple_index as i64));
-                        callee_args[param_index] =
+                        callee_args.set(
+                            param_index,
                             crate::state::trace_items_block_getitem_value_pure(
                                 ctx.trace_ctx,
                                 items,
                                 index,
-                            );
+                            ),
+                        );
                     }
                 } else {
                     for (param_index, tuple_index, _) in defaults.values {
                         let index = ctx.trace_ctx.const_int(tuple_index as i64);
-                        callee_args[param_index] =
+                        callee_args.set(
+                            param_index,
                             crate::state::trace_items_block_getitem_value_pure(
                                 ctx.trace_ctx,
                                 items,
                                 index,
-                            );
+                            ),
+                        );
                     }
                 }
             }
@@ -15896,7 +15919,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                                 value,
                             )
                         })?;
-                    callee_args[param_index] = elem;
+                    callee_args.set(param_index, elem);
                     if let Some(ConcreteValue::Ref(obj)) = concrete {
                         adopt_rooted_ref(
                             &_arg_roots,
@@ -16011,7 +16034,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 return resolved_inline_decline(op.pc, line!());
             };
             for (offset, hit) in hits.into_iter().enumerate() {
-                callee_args[nparams + offset] = hit;
+                callee_args.set(nparams + offset, hit);
             }
         } else {
             // `walker_pin_namespace_version`'s body, opened up: the resolve already
@@ -16045,14 +16068,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                     cut_declined_subwalk(ctx, kwonly_emit_pos);
                     return resolved_inline_decline(op.pc, line!());
                 };
-                callee_args[nparams + offset] = value_op;
+                callee_args.set(nparams + offset, value_op);
             }
         }
     }
 
     // `scope_w[co_argcount + co_kwonlyargcount] = space.newtuple(starargs_w)`
     // (`argument.py _match_signature`), replacing the placeholder pushed above.
-    if let Some((surplus_ops, concrete)) = vararg_surplus {
+    if let Some((surplus_ops, _surplus_ops_guard, concrete)) = vararg_surplus {
         let tuple_op = if surplus_ops.is_empty() {
             // `space.newtuple([])` hands back one process-wide object — a
             // call that passes no surplus binds the same `()` every time, and
@@ -16065,14 +16088,14 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             ctx.trace_ctx
                 .const_ref(pinned_obj(&vararg_pin, concrete) as i64)
         } else {
-            let op = crate::helpers::emit_object_tuple_inline(ctx.trace_ctx, &surplus_ops);
+            let op = crate::helpers::emit_object_tuple_inline(ctx.trace_ctx, &surplus_ops.to_vec());
             ctx.trace_ctx.set_opref_concrete(
                 op,
                 majit_ir::Value::Ref(majit_ir::GcRef(pinned_obj(&vararg_pin, concrete) as usize)),
             );
             op
         };
-        callee_args[vararg_index] = tuple_op;
+        callee_args.set(vararg_index, tuple_op);
     }
     // `w_kwds = space.newdict(kwargs=True)` and one `space.setitem(w_kwds,
     // ...)` per keyword that named no parameter (`_match_signature`),
@@ -16177,7 +16200,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 majit_ir::Value::Ref(majit_ir::GcRef(concrete_dict as usize)),
             );
         }
-        callee_args[varkw_index] = dict_op;
+        callee_args.set(varkw_index, dict_op);
         for (i, slot) in concrete_slots {
             if let ConcreteValue::Ref(obj) = &mut callee_arg_concretes[i] {
                 *obj = pyre_object::gc_roots::shadow_stack_get(pre_kw_base + slot);
@@ -16246,7 +16269,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const (),
     );
     arg_pins.refresh(&mut callee_arg_concretes);
+    refresh_rooted_refs(&mut callee_arg_concretes, &arg_root_slots);
     for i in 0..seeded_locals {
+        let arg_op = callee_args.get(i).expect("callee_args length checked");
         // RPython passes the same RefFrontendOp into the callee MIFrame, so
         // the Box keeps its recording-time pointer across the frame boundary.
         // Pyre also carries a register-local concrete shadow; mirror that
@@ -16264,11 +16289,11 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             // the copy over an already-stamped box writes the pre-move
             // address. The copy is still what fills an OpRef that has no
             // concrete yet (a vable load that returned an unstamped box).
-            if let Some(live) = walker_concrete_ref_object(ctx, callee_args[i]) {
+            if let Some(live) = walker_concrete_ref_object(ctx, arg_op) {
                 callee_arg_concretes[i] = ConcreteValue::Ref(live);
             } else {
                 ctx.trace_ctx.try_set_opref_concrete(
-                    callee_args[i],
+                    arg_op,
                     majit_ir::Value::Ref(majit_ir::GcRef(value as usize)),
                 );
             }
@@ -16285,8 +16310,8 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         if reg >= callee_regs_r.len() {
             return resolved_inline_decline(op.pc, line!());
         }
-        super::assert_ref_bank_box(callee_args[i], "setup_call");
-        callee_regs_r.set(reg, callee_args[i]);
+        super::assert_ref_bank_box(arg_op, "setup_call");
+        callee_regs_r.set(reg, arg_op);
         callee_state.borrow_mut().concrete_registers_r[reg] = callee_arg_concretes[i];
     }
 
@@ -16420,7 +16445,9 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         let w_globals_obj_const = ctx
             .trace_ctx
             .const_ref(pyre_object::gc_roots::shadow_stack_get(inline_globals_slot) as i64);
-        let param_boxes: Vec<OpRef> = (0..seeded_locals).map(|i| callee_args[i]).collect();
+        let param_boxes: Vec<OpRef> = (0..seeded_locals)
+            .map(|i| callee_args.get(i).expect("callee_args length checked"))
+            .collect();
         // `finish_for_call_with_globals_obj` fills the cell band in two
         // halves: one fresh `w_cell_new(PY_NULL, family)` per pure cellvar,
         // then the closure's existing cells.  Emit the first half as virtual
@@ -16490,9 +16517,11 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         // reads `box.getref_base()`: from the forwarded box, else from its
         // pin.
         arg_pins.refresh(&mut callee_arg_concretes);
+        refresh_rooted_refs(&mut callee_arg_concretes, &arg_root_slots);
         for i in 0..seeded_locals {
+            let arg_op = callee_args.get(i).expect("callee_args length checked");
             if matches!(callee_arg_concretes[i], ConcreteValue::Ref(value) if !value.is_null())
-                && let Some(live) = walker_concrete_ref_object(ctx, callee_args[i])
+                && let Some(live) = walker_concrete_ref_object(ctx, arg_op)
             {
                 callee_arg_concretes[i] = ConcreteValue::Ref(live);
             }
@@ -17022,17 +17051,18 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             // values. Look each box up, then seed only when every SOME
             // argument is reconstructable; otherwise decline before any
             // shadow slot is written.
+            let param_ops = callee_args.to_vec();
             let concretes: Vec<majit_ir::Value> = (0..seeded_locals)
                 .map(|i| {
                     ctx.trace_ctx
-                        .concrete_of_opref(callee_args[i])
+                        .concrete_of_opref(param_ops[i])
                         .unwrap_or(majit_ir::Value::Void)
                 })
                 .collect();
             seed_inline_param_shadows(
                 shadow,
                 concrete_callee_frame as usize,
-                &callee_args[..seeded_locals],
+                &param_ops[..seeded_locals],
                 &concretes,
                 op.pc,
             )?;

@@ -3962,3 +3962,85 @@ assert kw_hits == 6000
         "HOPELESS builtin and CALL_KW Arguments paths must survive nursery collections",
     );
 }
+
+/// Regression for two JIT/GC bugs surfaced together by `statistics`:
+/// 1. `operation_error_match_stop_iteration_mro` taking `&mut PyError` while
+///    `operation_error_match_stop_iteration_mro_jit_abi` expected a raw
+///    `*mut PyErrorObject`, causing `BlackholeInterpreter::handler_inline_call_r_i`
+///    to pass a `MutRef<PyError>` cell pointer on non-`StopIteration` raises
+///    from `zip_two_tuple_next`.
+/// 2. Unrooted `callee_args` `Vec<OpRef>` in `try_walker_descend_match_signature`
+///    and `try_walker_inline_resolved_user_call_inner` leaving dead nursery
+///    concretes on freshly emitted `GetarrayitemGcR` / default / vararg / varkw
+///    boxes before seeding an inlined callee that enters user compare ops.
+#[test]
+fn zip_stop_iteration_mro_blackhole_and_compareop_inline_survive_nursery_flip() {
+    const CHILD: &str = "PYRE_ZIP_MRO_COMPAREOP_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "zip_stop_iteration_mro_blackhole_and_compareop_inline_survive_nursery_flip",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("PYPY_GC_NURSERY", "64k")
+            .env("PYPY_GC_DEBUG", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated zip MRO blackhole and inline compareop GC regression");
+        assert!(
+            output.status.success(),
+            "zip MRO blackhole or inline compareop hit a stale/mismatched pointer:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+from itertools import repeat
+
+def gen(xs):
+    for x in xs:
+        if x < 0:
+            raise ValueError()
+        yield x
+
+def run(xs):
+    return sum(w / x if w else 0 for w, x in zip(repeat(1, len(xs)), gen(xs)))
+
+for _ in range(500):
+    assert run([1, 2, 3, 4] * 10) > 0
+
+type_errors = 0
+for _ in range(20):
+    try:
+        run([1, 2, "bad"])
+    except TypeError:
+        type_errors += 1
+assert type_errors == 20
+
+class BoxedNum:
+    def __init__(self, v):
+        self.v = v
+    def __lt__(self, other):
+        return self.v < other.v
+
+def check_bounded(a, b, limit=100, *, bias=0):
+    return (a < b) and (a < BoxedNum(limit + bias))
+
+hits = 0
+for i in range(400):
+    lhs = BoxedNum(i % 50)
+    rhs = BoxedNum((i % 50) + 1)
+    if check_bounded(lhs, rhs, bias=i & 3):
+        hits += 1
+assert hits == 400
+"#,
+        "zip_mro_compareop_nursery_flip.py",
+        "zip MRO blackhole ABI and inline callee_args rooting",
+        "zip StopIteration MRO check and compareop inlining must survive blackhole and nursery collections",
+    );
+}

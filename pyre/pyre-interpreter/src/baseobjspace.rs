@@ -20997,28 +20997,28 @@ unsafe fn tuple_exact_cursor_exhausted(it: PyObjectRef) -> bool {
 /// `@dont_look_inside` (`gc_roots.rs`) and would force that carrier.
 ///
 /// This body still enters `exception_match` (`with_roots!`, a safepoint).
-/// Pin the carrier and `w_type`, then reload the handle
-/// (`gctransform/framework.py` `expand_pop_roots`). `#[inline(never)]`
-/// so `bhimpl_inline_call_*` has a `getfunctionptr` address
-/// (`blackhole.py`); a symbolic fnaddr makes the catch of a later
-/// `space.next` a remaining-body blocker (`W_Zip.next_w`).
+/// Check whether `err.w_type` matches `StopIteration` via MRO.
+///
+/// Takes `*mut PyErrorObject` (matching `error.rs` `pyerror_normalize_exception`),
+/// not `&mut PyError`: as a look-inside `#[inline(never)]` leaf with a
+/// `getfunctionptr` word ABI (`operation_error_match_stop_iteration_mro_jit_abi`),
+/// taking `&mut PyError` would cause MIR lowering (`gc_mut_ref_param_locals`) to
+/// pass a `MutRef<PyError>` cell instead of the `PyErrorObject` word. Callers pin
+/// and reload their `PyError` handle across this call (`shadowstack.py`
+/// `push_roots` / `expand_pop_roots`).
 #[inline(never)]
-fn operation_error_match_stop_iteration_mro(err: &mut PyError) -> bool {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let handle_slot = err.pin(&_roots);
-    let w_type = err.w_type;
+fn operation_error_match_stop_iteration_mro(err: *mut crate::error::PyErrorObject) -> bool {
+    let w_type = unsafe { (*err).w_type };
     if w_type.is_null() {
-        err.reload(&_roots, handle_slot);
         return false;
     }
+    let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    let matched = exception_match(
+    exception_match(
         pyre_object::gc_roots::shadow_stack_get(type_slot),
         lookup_exc_class_for_kind(ExcKind::StopIteration),
-    );
-    err.reload(&_roots, handle_slot);
-    matched
+    )
 }
 
 /// Word ABI for [`operation_error_match_stop_iteration_mro`].
@@ -21027,15 +21027,12 @@ fn operation_error_match_stop_iteration_mro(err: &mut PyError) -> bool {
 /// The residual word is the `PyErrorObject` GC ref, the same object pointer
 /// `__majit_call_target_pyerror_to_exc_object` takes as `*mut PyErrorObject`
 /// and `from_exc_object_method_jit_abi` reconstructs with `from_raw`.
-/// Extra-indirection (`&mut *(err as *mut PyError)`) aliases `ob_header.ob_type`
-/// as the handle, so `w_type` reads `PyType.name.len` of `"OperationError"` (14)
-/// and `exception_match` loads through `0xe`
-/// (`pyerror_to_exc_object_residual_word_is_the_instance`).
-/// `error.py OperationError.match` is a method on the instance.
+/// Passing `&mut PyError` on the look-inside `operation_error_match_stop_iteration_mro`
+/// would wrap the pointer in a `MutRef<PyError>` cell while the JIT ABI passes
+/// the raw `PyErrorObject` word (`pyerror_to_exc_object_residual_word_is_the_instance`).
 pub extern "C" fn operation_error_match_stop_iteration_mro_jit_abi(err: i64) -> i64 {
     majit_ir::icf_identity!("baseobjspace::operation_error_match_stop_iteration_mro_jit_abi");
-    let mut err = PyError::from_raw(err as PyObjectRef);
-    operation_error_match_stop_iteration_mro(&mut err) as i64
+    operation_error_match_stop_iteration_mro(err as *mut crate::error::PyErrorObject) as i64
 }
 
 /// `functional.py` `W_Zip.next_w` recordable leaf. Arm selection is
@@ -21084,9 +21081,16 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                 match next(pyre_object::gc_roots::shadow_stack_get(it0_slot)) {
                     Ok(a) => pyre_object::w_tuple_new_one(a),
                     Err(mut err) => {
-                        if err.kind == PyErrorKind::StopIteration
-                            || operation_error_match_stop_iteration_mro(&mut err)
-                        {
+                        let matched = if err.kind == PyErrorKind::StopIteration {
+                            true
+                        } else {
+                            let _err_roots = pyre_object::gc_roots::push_roots();
+                            let err_slot = err.pin(&_err_roots);
+                            let matched = operation_error_match_stop_iteration_mro(err.as_raw());
+                            err.reload(&_err_roots, err_slot);
+                            matched
+                        };
+                        if matched {
                             PY_NULL
                         } else {
                             crate::runtime_ops::jit_publish_residual_error_ref(err)
@@ -21124,9 +21128,17 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                                 b,
                             ),
                             Err(mut err) => {
-                                if err.kind == PyErrorKind::StopIteration
-                                    || operation_error_match_stop_iteration_mro(&mut err)
-                                {
+                                let matched = if err.kind == PyErrorKind::StopIteration {
+                                    true
+                                } else {
+                                    let _err_roots = pyre_object::gc_roots::push_roots();
+                                    let err_slot = err.pin(&_err_roots);
+                                    let matched =
+                                        operation_error_match_stop_iteration_mro(err.as_raw());
+                                    err.reload(&_err_roots, err_slot);
+                                    matched
+                                };
+                                if matched {
                                     zip_two_tuple_second_stopped(
                                         pyre_object::gc_roots::shadow_stack_get(zip_slot),
                                     )
@@ -21137,9 +21149,16 @@ unsafe fn zip_two_tuple_next(zip_obj: PyObjectRef) -> PyObjectRef {
                         }
                     }
                     Err(mut err) => {
-                        if err.kind == PyErrorKind::StopIteration
-                            || operation_error_match_stop_iteration_mro(&mut err)
-                        {
+                        let matched = if err.kind == PyErrorKind::StopIteration {
+                            true
+                        } else {
+                            let _err_roots = pyre_object::gc_roots::push_roots();
+                            let err_slot = err.pin(&_err_roots);
+                            let matched = operation_error_match_stop_iteration_mro(err.as_raw());
+                            err.reload(&_err_roots, err_slot);
+                            matched
+                        };
+                        if matched {
                             zip_two_tuple_first_stopped(
                                 pyre_object::gc_roots::shadow_stack_get(zip_slot),
                                 pyre_object::gc_roots::shadow_stack_get(it1_slot),
@@ -21180,9 +21199,16 @@ unsafe fn zip_two_tuple_first_stopped(zip_obj: PyObjectRef, it1: PyObjectRef) ->
                     zip_strict_longer()
                 }
                 Err(mut err) => {
-                    if err.kind == PyErrorKind::StopIteration
-                        || operation_error_match_stop_iteration_mro(&mut err)
-                    {
+                    let matched = if err.kind == PyErrorKind::StopIteration {
+                        true
+                    } else {
+                        let _err_roots = pyre_object::gc_roots::push_roots();
+                        let err_slot = err.pin(&_err_roots);
+                        let matched = operation_error_match_stop_iteration_mro(err.as_raw());
+                        err.reload(&_err_roots, err_slot);
+                        matched
+                    };
+                    if matched {
                         PY_NULL
                     } else {
                         crate::runtime_ops::jit_publish_residual_error_ref(err)
