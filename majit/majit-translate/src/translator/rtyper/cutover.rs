@@ -7799,33 +7799,9 @@ pub fn specialize_legacy_graph_with_registry_returning_value_to_var(
     legacy: &LegacyGraph,
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
 ) -> Result<(LegacyToTyped, HashMap<Variable, LowLevelType>), TyperError> {
-    let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drive_subject(legacy, call_registry, true)
-    }));
-    match result {
-        Ok(Ok((_graph, value_to_var, _value_to_var_candidates, constant_concretetypes, _, _))) => {
-            Ok((value_to_var, constant_concretetypes))
-        }
-        Ok(Err(e)) => {
-            unpoison_failed_subject_callees(
-                call_registry,
-                &session_at_entry,
-                &crate::codewriter::call::GraphStore::default(),
-                true,
-            );
-            Err(e)
-        }
-        Err(payload) => {
-            unpoison_failed_subject_callees(
-                call_registry,
-                &session_at_entry,
-                &crate::codewriter::call::GraphStore::default(),
-                true,
-            );
-            std::panic::resume_unwind(payload)
-        }
-    }
+    let (_graph, value_to_var, _value_to_var_candidates, constant_concretetypes, _, _) =
+        drive_subject(legacy, call_registry, true)?;
+    Ok((value_to_var, constant_concretetypes))
 }
 
 /// Annotate one legacy subject against the shared session annotator/rtyper,
@@ -26325,6 +26301,172 @@ mod tests {
                     _ => true,
                 }),
             "the replacement graph must be annotated for the later caller"
+        );
+    }
+
+    #[test]
+    fn failed_subject_on_returning_value_to_var_keeps_rtyped_callee() {
+        // Codex PR #2861 §1: this entry point must not unpoison with an
+        // empty GraphStore. A graph rtyped inside a failed subject stays
+        // in `fixed_graphs` (`AddedBlocksGuard` Drop) with its bindings
+        // and low-level ops. Upstream `addpendingblock`
+        // (`annrpython.py` `RPythonAnnotator.addpendingblock`) keeps
+        // already-rtyped graphs and validates later arguments against
+        // their existing annotations. Empty-store unpoison deleted
+        // `FunctionDesc.cache` and recorded "callee graph poisoned …
+        // no re-lift source", so a later subject sharing the registry
+        // lost a valid callee.
+        let _lock = anchor_lock();
+        use crate::flowspace::model::GraphKey;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let mut callee = LegacyGraph::new("kept_callee");
+        let callee_vars = mint_vars(&mut callee, 2);
+        let callee_arg = callee_vars[1].clone();
+        callee.blocks = vec![
+            Block {
+                id: callee.startblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(callee_arg.clone())],
+                    callee.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            },
+            Block {
+                id: callee.returnblock,
+                inputargs: block_inputargs(&callee_vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            },
+        ];
+        setbinding(&callee_arg, ValueType::Int);
+
+        let bookkeeper = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let registry = CallRegistry::new(bookkeeper);
+        let signature =
+            crate::flowspace::argument::Signature::new(vec!["arg0".to_string()], None, None);
+        let lifted = lift_callee_to_pygraph(&callee, signature.clone(), &registry)
+            .expect("shared callee must lift");
+        let stale = lifted.graph.clone();
+        registry.register_callee(
+            FunctionPathKey::from_segments(["kept_callee"]),
+            signature,
+            lifted,
+        );
+
+        let mut poisoning = LegacyGraph::new("failing_caller");
+        let start = poisoning.startblock;
+        let x = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        poisoning.block_mut(start).inputargs.push(x.clone());
+        setbinding(&x, ValueType::Int);
+        let call_r = poisoning
+            .push_op_var(
+                start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["kept_callee"]),
+                    args: crate::model::call_args(vec![x.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let extra = poisoning.create_block();
+        poisoning.block_mut(extra).inputargs.push(call_r.clone());
+        poisoning.set_goto(start, extra, vec![call_r.clone()]);
+        let c128 = poisoning
+            .push_op_var(extra, crate::model::OpKind::ConstInt128(1), true)
+            .unwrap();
+        poisoning.set_return(extra, Some(c128));
+
+        let first =
+            specialize_legacy_graph_with_registry_returning_value_to_var(&poisoning, &registry);
+        assert!(
+            first.is_err(),
+            "failing caller must fail after rtyping the callee, got {first:?}"
+        );
+        assert!(
+            stale.borrow().getargs().iter().any(|value| match value {
+                Hlvalue::Variable(var) => var.concretetype().is_some(),
+                _ => false,
+            }),
+            "callee must have been rtyped before the subject failed; first={first:?}"
+        );
+
+        let mut later = LegacyGraph::new("later_caller_kept");
+        let later_start = later.startblock;
+        let y = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Input {
+                    name: "y".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        later.block_mut(later_start).inputargs.push(y.clone());
+        setbinding(&y, ValueType::Int);
+        let later_r = later
+            .push_op_var(
+                later_start,
+                crate::model::OpKind::Call {
+                    target: CallTarget::function_path(["kept_callee"]),
+                    args: crate::model::call_args(vec![y.clone()]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        later.set_return(later_start, Some(later_r));
+
+        specialize_legacy_graph_with_registry_returning_value_to_var(&later, &registry)
+            .unwrap_or_else(|e| {
+                panic!("later caller must succeed against the kept callee, got {e}")
+            });
+
+        let entry = registry
+            .lookup(&FunctionPathKey::from_segments(["kept_callee"]))
+            .expect("callee stays registered");
+        assert!(
+            entry.lift_error().is_none(),
+            "empty-store unpoison must not record a lift error, got {:?}",
+            entry.lift_error()
+        );
+        let fd = entry.function_desc.borrow();
+        let cache = fd.cache.borrow();
+        assert!(
+            cache.values().any(|pg| Rc::ptr_eq(&pg.graph, &stale)),
+            "FunctionDesc.cache must still hold the rtyped callee graph"
+        );
+        let (annotator, _) = registry
+            .session_if_started()
+            .expect("failed subject started the session");
+        assert!(
+            annotator
+                .fixed_graphs
+                .borrow()
+                .contains_key(&GraphKey::of(&stale)),
+            "the rtyped callee must stay in fixed_graphs"
         );
     }
 
