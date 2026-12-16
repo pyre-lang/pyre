@@ -357,7 +357,7 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
                     if !args.iter().any(is_none_arg) {
                         continue;
                     }
-                    let Some(params) = callcontrol.callee_arg_types(target) else {
+                    let Some((params, callee)) = callcontrol.callee_arg_types(target) else {
                         continue;
                     };
                     let positions: Vec<usize> =
@@ -366,6 +366,44 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
                         let Some(ty) = params.get(j) else {
                             continue;
                         };
+                        // `rnone.py` `convert_from_to` / `rpbc.py`
+                        // `FunctionsPBCRepr.convert_const(None)`: a None
+                        // argument into a function-pointer destination is
+                        // the typed null word (`nullptr(FUNC)`), the same
+                        // encoding `insert_link_conversions` uses.
+                        if matches!(ty, ValueType::Int) {
+                            let start = callee.block(callee.startblock);
+                            if let Some(v) = start.inputargs.get(j).cloned() {
+                                let root = start.operations.iter().find_map(|op| match &op.kind {
+                                    OpKind::Input { class_root, .. }
+                                        if op.result.as_ref() == Some(&v) =>
+                                    {
+                                        class_root.clone()
+                                    }
+                                    _ => None,
+                                });
+                                if v.concretetype()
+                                    .as_ref()
+                                    .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+                                    || root.as_deref().is_some_and(
+                                        crate::profilefunc_family::spelling_is_profilefunc,
+                                    )
+                                {
+                                    let var = graph.alloc_value_var_with_type(ConcreteType::Signed);
+                                    FunctionGraph::copy_fn_ptr_concretetype(&v, &var);
+                                    nulls.push(SpaceOperation {
+                                        result: Some(var.clone()),
+                                        kind: OpKind::ConstInt(0),
+                                    });
+                                    if let OpKind::Call { args, .. } =
+                                        &mut graph.blocks[idx].operations[i].kind
+                                    {
+                                        args[j] = LinkArg::Value(var);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         let Some(var) = none_constant(graph, callcontrol, ty, &mut nulls) else {
                             continue;
                         };
@@ -3778,6 +3816,175 @@ mod skip_arm_tdc_order_tests {
         graph.set_goto(entry, target, vec![x]);
         graph.set_return(target, None);
         super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
+    }
+
+    fn store_profilefunc_callee(
+        stamp: bool,
+        class_root: Option<&str>,
+    ) -> crate::model::FunctionGraph {
+        use crate::model::{OpKind, ValueType};
+        let mut callee = FunctionGraph::new("store_profilefunc");
+        let entry = callee.startblock;
+        let p0 = callee.alloc_value_var_with_type(ConcreteType::GcRef);
+        let p1 = callee.alloc_value_var_with_type(ConcreteType::Signed);
+        let p2 = callee.alloc_value_var_with_type(ConcreteType::GcRef);
+        callee.push_inputarg_var(entry, p0.clone());
+        callee.push_inputarg_var(entry, p1.clone());
+        callee.push_inputarg_var(entry, p2.clone());
+        callee.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "self".into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            p0,
+        );
+        callee.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "func".into(),
+                ty: ValueType::Int,
+                class_root: class_root.map(str::to_string),
+                param: None,
+            },
+            p1.clone(),
+        );
+        callee.push_op_with_result_var(
+            entry,
+            OpKind::Input {
+                name: "w_arg".into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            p2,
+        );
+        if stamp {
+            crate::front::mir::stamp_fn_ptr_spelling(
+                &p1,
+                "fn(i64) -> i64",
+                crate::ErrorCarrierSpec::default(),
+            );
+        }
+        callee.set_return(entry, None);
+        callee
+    }
+
+    fn caller_none_in_slot1() -> (
+        FunctionGraph,
+        crate::flowspace::model::Variable,
+        crate::flowspace::model::Variable,
+    ) {
+        use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+        let mut graph = FunctionGraph::new("trace_clear");
+        let entry = graph.startblock;
+        let a0 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let none = none_repr_var(&mut graph);
+        let a2 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.push_inputarg_var(entry, a0.clone());
+        graph.push_inputarg_var(entry, none.clone());
+        graph.push_inputarg_var(entry, a2.clone());
+        let _ = graph.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::function_path(["store_profilefunc"]),
+                args: vec![
+                    LinkArg::Value(a0.clone()),
+                    LinkArg::Value(none),
+                    LinkArg::Value(a2.clone()),
+                ],
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        (graph, a0, a2)
+    }
+
+    fn assert_slot1_is_zero_word(
+        graph: &FunctionGraph,
+        neighbor0: &crate::flowspace::model::Variable,
+        neighbor2: &crate::flowspace::model::Variable,
+        expect_fn_ptr_stamp: bool,
+    ) {
+        use crate::model::OpKind;
+        let ops = &graph.block(graph.startblock).operations;
+        let Some(OpKind::Call { args, .. }) = ops
+            .iter()
+            .map(|op| &op.kind)
+            .find(|k| matches!(k, OpKind::Call { .. }))
+        else {
+            panic!("direct Call survives");
+        };
+        assert_eq!(args[0].as_variable(), Some(neighbor0));
+        assert_eq!(args[2].as_variable(), Some(neighbor2));
+        let Some(stored) = args[1].as_variable() else {
+            panic!("slot 1 is a Value after convert_none_operands");
+        };
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstInt(0))
+                    && op.result.as_ref() == Some(stored)),
+            "fn-ptr formal converts None to ConstInt(0)"
+        );
+        let stamped = stored
+            .concretetype()
+            .as_ref()
+            .is_some_and(FunctionGraph::lltype_is_fn_ptr);
+        assert_eq!(
+            stamped, expect_fn_ptr_stamp,
+            "stamp preserved when available"
+        );
+    }
+
+    #[test]
+    fn convert_none_operands_fn_ptr_formal_is_a_zero_word() {
+        use crate::parse::CallPath;
+
+        struct RestoreFamily;
+        impl Drop for RestoreFamily {
+            fn drop(&mut self) {
+                crate::profilefunc_family::register_profilefunc_family(Vec::new(), Vec::new());
+            }
+        }
+        let _restore = RestoreFamily;
+        crate::profilefunc_family::register_profilefunc_family(
+            vec!["hook_a".into()],
+            vec!["Option<fn(i64) -> i64>".into(), "fn(i64) -> i64".into()],
+        );
+
+        let mut cc = crate::codewriter::call::CallControl::new();
+        cc.register_function_graph(
+            CallPath::from_segments(["store_profilefunc"]),
+            store_profilefunc_callee(true, None),
+        );
+        let (mut graph, a0, a2) = caller_none_in_slot1();
+        super::convert_none_operands(&mut graph, &cc);
+        assert_slot1_is_zero_word(&graph, &a0, &a2, true);
+
+        let mut cc = crate::codewriter::call::CallControl::new();
+        cc.register_function_graph(
+            CallPath::from_segments(["store_profilefunc"]),
+            store_profilefunc_callee(false, Some("option::Option<fn(i64) -> i64>")),
+        );
+        let (mut graph, a0, a2) = caller_none_in_slot1();
+        super::convert_none_operands(&mut graph, &cc);
+        assert_slot1_is_zero_word(&graph, &a0, &a2, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "TyperError: convert_const(None)")]
+    fn none_repr_into_a_numeric_direct_call_formal_is_refused() {
+        use crate::parse::CallPath;
+        let mut cc = crate::codewriter::call::CallControl::new();
+        cc.register_function_graph(
+            CallPath::from_segments(["store_profilefunc"]),
+            store_profilefunc_callee(false, None),
+        );
+        let (mut graph, _, _) = caller_none_in_slot1();
+        super::convert_none_operands(&mut graph, &cc);
     }
 
     #[test]

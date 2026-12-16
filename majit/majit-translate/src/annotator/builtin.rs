@@ -783,6 +783,12 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
         "majit_rlib.debug.check_not_access_directly",
         rlib_check_not_access_directly,
     );
+    // `rtyper/debug.py` — `Entry(_about_=ll_assert_not_none).compute_result_annotation`.
+    analyzer_for(
+        &mut reg,
+        "majit_rlib.debug.ll_assert_not_none",
+        rtyper_ll_assert_not_none,
+    );
     // Rust primitive type conversion impls — all return `SomeInteger`.
     analyzer_for(&mut reg, "u32.from", primitive_integer_conversion);
     analyzer_for(&mut reg, "i64.from", primitive_integer_conversion);
@@ -3336,6 +3342,21 @@ fn rlib_check_not_access_directly(
     Ok(s_arg.clone())
 }
 
+/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).compute_result_annotation`:
+///
+/// ```python
+/// def compute_result_annotation(self, s_x):
+///     return s_x.nonnoneify()
+/// ```
+fn rtyper_ll_assert_not_none(
+    _bk: &Rc<Bookkeeper>,
+    args_s: &[Option<SomeValue>],
+    _kwds: &HashMap<String, Option<SomeValue>>,
+) -> Result<SomeValue, AnnotatorError> {
+    let s_arg = arg_at(args_s, 0, "debug.ll_assert_not_none");
+    Ok(s_arg.nonnoneify())
+}
+
 /// Analyzer for the `majit_metainterp` crate's `pub fn -> bool` flag
 /// helpers.  Single implementation covers both `majit_log_enabled()`
 /// (logging gate) and `jit::we_are_jitted()` (JIT-context probe);
@@ -5770,6 +5791,29 @@ mod tests {
                 .expect("an unflagged argument passes"),
             plain,
             "the entry is an identity on the annotation it accepts"
+        );
+    }
+
+    /// `rtyper/debug.py Entry.compute_result_annotation` is `s_x.nonnoneify()`.
+    #[test]
+    fn rtyper_ll_assert_not_none_nonnoneifies_nullable_instance() {
+        let bk = bk();
+        let SomeValue::Instance(src) = instance_of(&bk, "PyFrame", false, &[]) else {
+            panic!("instance_of builds SomeInstance")
+        };
+        let nullable = SomeValue::Instance(SomeInstance::new(
+            src.classdef.clone(),
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let out = rtyper_ll_assert_not_none(&bk, &[Some(nullable)], &HashMap::new())
+            .expect("ll_assert_not_none annotates");
+        let SomeValue::Instance(inst) = out else {
+            panic!("nonnoneify keeps the instance shape, got {out:?}")
+        };
+        assert!(
+            !inst.can_be_none,
+            "nullable SomeInstance must come back with can_be_none == false"
         );
     }
 

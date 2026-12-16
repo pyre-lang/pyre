@@ -3350,6 +3350,66 @@ fn profilefunc_family_llbc() -> Llbc {
         1,
         vec![profilefunc_adt],
     );
+    let bool_ty = json!({"Scalar": "Bool"});
+    let none_agg = json!({"Aggregate": [{"Adt": [0, 0, null]}, []]});
+    let store_profilefunc = profilefunc_fun(
+        6,
+        "store_profilefunc",
+        vec![ec_ty.clone(), option_ty.clone(), bool_ty.clone()],
+        unit.clone(),
+        3,
+        vec![
+            local_of(0, &unit),
+            local_of(1, &ec_ty),
+            local_of(2, &option_ty),
+            local_of(3, &bool_ty),
+        ],
+        vec![bb(vec![], json!("Return"))],
+    );
+    let clear_profile = profilefunc_fun(
+        7,
+        "clear_profile",
+        vec![ec_ty.clone(), bool_ty.clone()],
+        unit.clone(),
+        2,
+        vec![
+            local_of(0, &unit),
+            local_of(1, &ec_ty),
+            local_of(2, &bool_ty),
+            local_of(3, &option_ty),
+        ],
+        vec![
+            bb(
+                vec![assign_stmt(place_of(3, &option_ty), none_agg.clone())],
+                call_term(
+                    6,
+                    vec![
+                        move_op(place_of(1, &ec_ty)),
+                        move_op(place_of(3, &option_ty)),
+                        move_op(place_of(2, &bool_ty)),
+                    ],
+                    place_of(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            bb(vec![], json!("Return")),
+            bb(vec![], json!("UnwindResume")),
+        ],
+    );
+    let other_option = option_adt_node(0, unit_fn_ptr());
+    let clear_other_fn = profilefunc_fun(
+        8,
+        "clear_other_fn",
+        vec![],
+        unit.clone(),
+        0,
+        vec![local_of(0, &unit), local_of(1, &other_option)],
+        vec![bb(
+            vec![assign_stmt(place_of(1, &other_option), none_agg)],
+            json!("Return"),
+        )],
+    );
     llbc_with_types(
         "fixture",
         types,
@@ -3360,6 +3420,9 @@ fn profilefunc_family_llbc() -> Llbc {
             setllprofile,
             setprofile,
             trace_profile,
+            store_profilefunc,
+            clear_profile,
+            clear_other_fn,
         ],
     )
 }
@@ -3537,6 +3600,111 @@ fn discover_profilefunc_graphs_ignores_unrelated_fn_pointer_fields() {
         super::discover_profilefunc_spellings(&llbc).is_empty(),
         "no ProfileFunc alias / profilefunc field ⇒ no published spelling"
     );
+}
+
+struct RestoreProfileFuncFamily;
+
+impl Drop for RestoreProfileFuncFamily {
+    fn drop(&mut self) {
+        crate::profilefunc_family::register_profilefunc_family(Vec::new(), Vec::new());
+    }
+}
+
+fn null_fn_result_and_spelling(
+    graph: &crate::model::FunctionGraph,
+) -> (crate::flowspace::model::Variable, String) {
+    use crate::model::{LinkArg, OpKind};
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if target.path_segments().as_deref() != Some(&["core", "ptr", "null_fn"][..]) {
+                continue;
+            }
+            let result = op.result.clone().expect("null_fn result");
+            let spelling = match args.first() {
+                Some(LinkArg::Const(c)) => {
+                    std::str::from_utf8(c.value.as_byte_str().expect("null_fn spelling is ByteStr"))
+                        .expect("utf8 spelling")
+                        .to_string()
+                }
+                other => panic!("null_fn spelling arg, got {other:?}"),
+            };
+            return (result, spelling);
+        }
+    }
+    panic!(
+        "expected a null_fn call; ops={:?}",
+        graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .map(|op| format!("{:?}", op.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A ProfileFunc `None` aggregate lowers to `null_fn` with the bare
+/// payload spelling (`fn_null_constant` `s_None`). An unrelated
+/// `Option<fn>` keeps the wrapped spelling and constant `SomePtr`.
+#[test]
+fn profilefunc_none_aggregate_is_bare_s_none_null_fn() {
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::annotator::model::SomeValue;
+    use crate::model::{ConcreteType, FunctionGraph};
+    use crate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper;
+    use std::rc::Rc;
+
+    let _restore = RestoreProfileFuncFamily;
+    let llbc = profilefunc_family_llbc();
+    let graphs = super::discover_profilefunc_graphs(&llbc);
+    let spellings = super::discover_profilefunc_spellings(&llbc);
+    llbc.set_profilefunc_graphs(graphs.clone());
+    llbc.set_profilefunc_spellings(spellings.clone());
+    crate::profilefunc_family::register_profilefunc_family(graphs, spellings);
+
+    let graph = crate::front::mir::lower_function(&llbc, "clear_profile")
+        .expect("lower ProfileFunc None caller");
+    let (null_var, spelling) = null_fn_result_and_spelling(&graph);
+    assert!(
+        spelling.starts_with("fn(") && !spelling.contains("Option<"),
+        "ProfileFunc None is the bare payload spelling, got {spelling}"
+    );
+    assert_eq!(
+        FunctionGraph::concretetype_of(&null_var),
+        ConcreteType::Void
+    );
+    let bk = Rc::new(Bookkeeper::new());
+    annotate_with_bookkeeper(&graph, Some(&bk));
+    assert!(
+        matches!(
+            null_var.annotation.borrow().as_deref(),
+            Some(SomeValue::None_(_))
+        ),
+        "bare ProfileFunc null_fn annotates as s_None, got {:?}",
+        null_var.annotation.borrow()
+    );
+
+    let other = crate::front::mir::lower_function(&llbc, "clear_other_fn")
+        .expect("lower unrelated Option<fn> None");
+    let (other_var, other_spelling) = null_fn_result_and_spelling(&other);
+    assert!(
+        other_spelling.contains("Option<") && other_spelling.contains("fn("),
+        "unrelated Option<fn> None keeps the wrapped spelling, got {other_spelling}"
+    );
+    annotate_with_bookkeeper(&other, Some(&bk));
+    match other_var.annotation.borrow().as_deref() {
+        Some(sv @ SomeValue::Ptr(p)) => {
+            use crate::annotator::model::SomeObjectTrait;
+            use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+            assert!(
+                matches!(p.ll_ptrtype.TO, PtrTarget::Func(_)) && sv.is_constant(),
+                "unrelated Option<fn> null_fn is constant SomePtr, got {sv:?}"
+            );
+        }
+        other => panic!("unrelated Option<fn> null_fn is SomePtr, got {other:?}"),
+    }
 }
 
 #[test]

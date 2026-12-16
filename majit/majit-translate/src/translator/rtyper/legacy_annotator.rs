@@ -6475,6 +6475,66 @@ mod tests {
         }
     }
 
+    /// Int-banked `Option<ProfileFunc>` Input stays the interned family
+    /// PBC (`executioncontext.py` `setllprofile`; `rpbc.py`
+    /// `FunctionsPBCRepr`) after `fn_ptr_annotation_incoming`.
+    #[test]
+    fn legacy_profilefunc_input_stays_nullable_pbc() {
+        use crate::annotator::description::FunctionDesc;
+        use crate::flowspace::argument::Signature;
+        use std::cell::RefCell;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let desc = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            None,
+            "hook_a",
+            Signature::new(Vec::<String>::new(), None, None),
+            None,
+            None,
+        )));
+        bk.set_profilefunc_family(
+            vec![DescEntry::function(desc)],
+            vec!["hook_a".into()],
+            vec!["Option<fn(i64) -> i64>".into(), "fn(i64) -> i64".into()],
+        );
+
+        let mut graph = FunctionGraph::new("store_profilefunc");
+        let entry = graph.startblock;
+        let kind = OpKind::Input {
+            name: "func".to_string(),
+            ty: ValueType::Int,
+            class_root: Some("option::Option<fn(i64) -> i64>".to_string()),
+            param: None,
+        };
+        let f_var = graph.push_op_var(entry, kind.clone(), true).unwrap();
+        graph.set_return(entry, Some(f_var.clone()));
+        match fn_ptr_annotation_incoming(Some(&bk), &f_var, &kind) {
+            Some(Incoming::Annotation(sv)) => match sv.as_ref() {
+                SomeValue::PBC(pbc) => {
+                    assert!(
+                        pbc.can_be_none,
+                        "ProfileFunc Input is SomePBC.noneify, can_be_None"
+                    );
+                    assert_eq!(pbc.descriptions.len(), 1);
+                }
+                other => panic!("ProfileFunc Input binds nullable family PBC, got {other:?}"),
+            },
+            Some(Incoming::Flat(ty)) => {
+                panic!("fn_ptr_annotation_incoming binds Annotation, got Flat({ty:?})")
+            }
+            None => panic!("fn_ptr_annotation_incoming binds Annotation, got None"),
+        }
+        annotate_with_bookkeeper(&graph, Some(&bk));
+        match read_binding_some(&f_var).as_deref() {
+            Some(SomeValue::PBC(pbc)) => {
+                assert!(pbc.can_be_none, "bound ProfileFunc Input stays can_be_None");
+                assert_eq!(pbc.descriptions.len(), 1);
+            }
+            other => panic!("bound ProfileFunc Input stays nullable family PBC, got {other:?}"),
+        }
+    }
+
     /// Untyped `null_fn` annotates as constant `SomePtr` (`ann_nullptr`).
     /// A spelled `fn` / `Option<fn>` null is `s_None`.
     #[test]

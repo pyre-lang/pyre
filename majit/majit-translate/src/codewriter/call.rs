@@ -14282,13 +14282,14 @@ impl CallControl {
     }
 
     /// Parameter types of `target`'s graph, the `FUNC.ARGS` that `rpbc.py`
-    /// call rtyping converts every argument into (`hop.inputargs`).
+    /// call rtyping converts every argument into (`hop.inputargs`), together
+    /// with that graph so a caller can inspect the same startblock formals.
     pub(crate) fn callee_arg_types(
         &self,
         target: &CallTarget,
-    ) -> Option<Vec<crate::model::ValueType>> {
+    ) -> Option<(Vec<crate::model::ValueType>, std::rc::Rc<FunctionGraph>)> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
-        Some(graph_arg_types(&graph))
+        Some((graph_arg_types(&graph), graph))
     }
 
     /// Parameter types shared by an indirect-call family (`rpbc.py`
@@ -21972,6 +21973,7 @@ fn effect_transduce_op(
         | "gc_identityhash"
         | "gc_fq_register"
         | "debug_assert"
+        | "debug_assert_not_none"
         | "gc_writebarrier"
         | "gc_add_memory_pressure"
         | "gc_store_indexed"
@@ -21985,7 +21987,8 @@ fn effect_transduce_op(
             // `gc_id` / `gc_identityhash`: `LLOp(sideeffects=False, canmallocgc=True)`
             // so `canraise=(MemoryError,)`.
             // `gc_fq_register`: `LLOp()` so `canraise=()`.
-            // `debug_assert`: `LLOp(tryfold=True)` so `canraise=()`.
+            // `debug_assert` / `debug_assert_not_none`: `LLOp(tryfold=True)`
+            // so `canraise=()`.
             // `gc_writebarrier`: `LLOp(canrun=True)` so `canraise=()`.
             // `gc_add_memory_pressure` / `gc_store_indexed` / `gc_load_indexed`
             // keep the same shape so `readwrite_simple_operation` can read
@@ -44200,6 +44203,36 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(converted_raise("da", graph), CanRaise::No);
+    }
+
+    /// `canraise.py analyze_simple_operation`:
+    /// `LL_OPERATIONS['debug_assert_not_none'].canraise == ()`.
+    #[test]
+    fn effect_graph_debug_assert_not_none_cannot_raise() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        use crate::translator::rtyper::rtyper::variable_with_lltype;
+        let ptr = variable_with_lltype("p", OBJECTPTR.clone());
+        let result = variable_with_lltype("v", LowLevelType::Void);
+        let graph = rtyped_one_op(
+            "dann",
+            "debug_assert_not_none",
+            vec![crate::flowspace::model::Hlvalue::Variable(ptr)],
+            result,
+        );
+        let converted = effect_graph_from_rtyped_helper(&graph);
+        assert!(
+            converted.iter_block_ops().any(|(_, op)| matches!(
+                &op.kind,
+                OpKind::LoweredBlackholeOp { opname, .. } if opname == "debug_assert_not_none"
+            )),
+            "debug_assert_not_none: {:?}",
+            converted
+                .iter_block_ops()
+                .map(|(_, op)| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(converted_raise("dann", graph), CanRaise::No);
     }
 
     #[test]

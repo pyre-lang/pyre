@@ -1487,7 +1487,8 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             let err_slot = pyre_object::gc_roots::shadow_stack_len();
             let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
             match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
-                Ok(w_value) => return w_value,
+                // `error.py OperationError.normalize_exception` leaves a wrapped `_w_value`.
+                Ok(w_value) => return materialized_w_value(w_value),
                 Err(error) => {
                     // `shadowcolor.py _gc_save_root`: overwrite the existing
                     // slot with the constructor's exception, then the HEAD
@@ -1503,12 +1504,25 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
     }
 }
 
+/// The wrapped exception a materialisation produced. A pending allocation
+/// failure is the `exceptiontransform.py` MemoryError edge: the low-level
+/// result is NULL and the caller tests the flag. The annotator folds
+/// `gc_alloc_failed_pending` to False (`gc_alloc_failed_pending_const`), so
+/// it sees only the `ll_assert_not_none` arm.
+fn materialized_w_value(w_value: PyObjectRef) -> PyObjectRef {
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return pyre_object::PY_NULL;
+    }
+    majit_rlib::debug::ll_assert_not_none(w_value)
+}
+
 /// Message / already-a-value materialisation. Separate from
 /// [`PyError::normalize_exception`] so `look_inside_graph` can accept the
 /// un-normalized raise without this body's `w_exception_new_empty` residual.
 #[inline(never)]
 fn pyerror_to_exc_object_materialize(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
-    PyError::from_raw(err as PyObjectRef).to_exc_object_materialize()
+    // `error.py OperationError.get_w_value` returns a wrapped object.
+    materialized_w_value(PyError::from_raw(err as PyObjectRef).to_exc_object_materialize())
 }
 
 /// `error.py OperationError.normalize_exception` at the residual ABI:
@@ -7638,6 +7652,32 @@ mod tests {
         );
         err.reload(&roots, err_slot);
         assert_eq!(err.to_exc_object(), roots.get(exc_slot));
+    }
+
+    #[test]
+    fn to_exc_object_with_a_pending_allocation_failure_returns_null_without_panicking() {
+        let _ctx = crate::PyExecutionContext::default();
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        fn occurred() -> bool {
+            majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get() != 0)
+        }
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                majit_gc::set_active_exception_occurred(None);
+                majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
+            }
+        }
+        let _restore = Restore;
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let mut err = PyError::type_error("x");
+        let singleton = pyre_object::interp_exceptions::memory_error_singleton();
+        majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(singleton as i64));
+        majit_gc::set_active_exception_occurred(Some(occurred));
+        let result = err.to_exc_object();
+        assert!(result.is_null());
+        assert!(pyre_object::gc_hook::gc_alloc_failed_pending());
     }
 
     #[test]

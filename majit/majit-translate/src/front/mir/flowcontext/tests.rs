@@ -26,16 +26,17 @@ use crate::front::mir::tests::{
     adt_node, boxing_cluster_ctor_new_counts, boxing_cluster_with_nested_header, c_layout,
     calls_leaf, code_struct, control_flow_enum, count_branch_calls, count_method_calls, disc_site,
     empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, graph_call_leaves, graph_ops,
-    i64_field, ident_path, interior_bb, interior_caller, interior_i64, interior_local,
-    interior_meta, interior_opaque, interior_raw_mut, interior_return, interior_struct,
-    interior_usize, leftover_fmt_message_paths, llbc_with_types, llbc_with_types_traits,
-    lower_object_fn, named_adt, ok_ctor_shape, option_adt_node, option_enum, option_int_arg,
-    option_ok_or_else_site, push_fn_const, replace_struct_ctors, result_adt_node, result_enum,
-    rows, same_as_count, some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops,
-    struct_decl, struct_news, type_decl_struct, tyref_to_attr_value_type, window_call_leafs,
-    window_empty_generics, window_graph_ops, window_llbc, window_local, window_meta,
-    window_mut_u8_ptr, window_opaque_fun, window_place, window_shared_slice, window_slice,
-    window_span, window_u8, window_unwind_and_return_blocks, window_usize,
+    i64_field, ident_path, interior_assign, interior_bb, interior_caller, interior_i64,
+    interior_local, interior_meta, interior_opaque, interior_place, interior_raw_mut,
+    interior_return, interior_struct, interior_use, interior_usize, leftover_fmt_message_paths,
+    llbc_with_types, llbc_with_types_traits, lower_object_fn, named_adt, ok_ctor_shape,
+    option_adt_node, option_enum, option_int_arg, option_ok_or_else_site, push_fn_const,
+    replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count, some_ctor_ops,
+    some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
+    type_decl_struct, tyref_to_attr_value_type, window_call_leafs, window_empty_generics,
+    window_graph_ops, window_llbc, window_local, window_meta, window_mut_u8_ptr, window_opaque_fun,
+    window_place, window_shared_slice, window_slice, window_span, window_u8,
+    window_unwind_and_return_blocks, window_usize,
 };
 
 /// Per-graph simplification after lowering — the model-layer slice of
@@ -12873,6 +12874,89 @@ fn option_of_rust_vec_none_is_int_zero_some_is_header() {
             }
         ),
         "Option<Vec>::Some is the Vec header operand, got {some:?}"
+    );
+}
+
+/// Proven-`Some` payload of `Option<Vec<i64>>` annotates `SomeRustVec`;
+/// the wrapper overlay stays Integer (`option_rust_vec_store_operand`).
+#[test]
+fn option_rust_vec_some_payload_annotates_as_rust_vec() {
+    use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let payload_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [interior_i64()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = option_adt_node(0, payload_ty.clone());
+    let vec_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["alloc", "vec", "Vec"])),
+        "kind": {"Struct": []}
+    });
+    let self_place = interior_place(1, &opt_ty);
+    let payload_place = serde_json::json!({
+        "kind": {
+            "Projection": [self_place, {"Field": [1, 0]}]
+        },
+        "ty": payload_ty
+    });
+    let take = interior_caller(
+        "take_payload",
+        1,
+        vec![opt_ty.clone()],
+        payload_ty.clone(),
+        vec![
+            interior_local(0, None, &payload_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &payload_ty),
+                interior_use(payload_place),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), vec_decl], vec![take]);
+    let graph = crate::test_support::lower_function(&llbc, "take_payload")
+        .expect("lower Option<Vec> Some.__pos_0");
+
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    let registry = CallRegistry::new(ann.bookkeeper.clone());
+    let lifted = function_graph_to_flowspace(&graph, &registry).expect("lift take_payload");
+    crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+    let start = lifted.graph.borrow().startblock.clone();
+    let n_inputs = start.borrow().inputargs.len();
+    assert!(
+        n_inputs >= 1,
+        "Option<Vec> wrapper is the function input; n_inputs={n_inputs}"
+    );
+    let cells: Vec<Option<SomeValue>> = (0..n_inputs)
+        .map(|_| Some(crate::annotator::model::s_int()))
+        .collect();
+    ann.addpendingblock(&lifted.graph, &start, &cells);
+    ann.complete_pending_blocks()
+        .expect("proven-Some Option<Vec> payload must annotate");
+    let args = lifted.graph.borrow().getargs();
+    let s_wrapper = ann.binding(&args[0]);
+    assert!(
+        matches!(s_wrapper, SomeValue::Integer(_)),
+        "Option<Vec> wrapper stays Integer, got {s_wrapper:?}"
+    );
+    let s_ret = ann.binding(&lifted.graph.borrow().getreturnvar());
+    assert!(
+        matches!(s_ret, SomeValue::RustVec(_)),
+        "Some.__pos_0 payload annotates SomeRustVec, got {s_ret:?}"
     );
 }
 

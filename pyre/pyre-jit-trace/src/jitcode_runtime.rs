@@ -7470,7 +7470,6 @@ mod tests {
         // `extension_insns()` bytes stay reserved for tracing
         // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
         let expected = [
-            "assert_not_none/r",
             "call_assembler_float_ext/P",
             "call_assembler_int_ext/P",
             "call_assembler_ref_ext/P",

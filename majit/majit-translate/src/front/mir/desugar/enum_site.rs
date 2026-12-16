@@ -2433,7 +2433,9 @@ impl<'a> Lowering<'a> {
                     .is_some_and(|node| type_node_is_fn_ptr(node, self.llbc))
             {
                 let spelling = tyref_fn_ptr_spelling(option_ty, self.llbc).map(|s| {
-                    if tyref_option_payload_is_fn_ptr(option_ty, self.llbc) {
+                    if tyref_option_payload_is_fn_ptr(option_ty, self.llbc)
+                        && !crate::profilefunc_family::spelling_is_profilefunc(&s)
+                    {
                         format!("Option<{s}>")
                     } else {
                         s

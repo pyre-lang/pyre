@@ -34878,6 +34878,108 @@ fn map_or_niche_raw_address_some_payload_is_cast_int_to_ptr() {
     }
 }
 
+/// `Some.__pos_0` of `Option<Vec<i64>>` recasts the overlay integer as
+/// `Ptr(Struct(raw) "RustVec")` then `__cast_instance_intrinsic` onto
+/// the Vec root (`option_rust_vec_store_operand` inverse).
+#[test]
+fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+
+    let payload_ty = interior_vec_of(&interior_i64());
+    let opt_ty = option_adt_node(0, payload_ty.clone());
+    let take = interior_opaque(
+        2,
+        &["fixture", "take"],
+        vec![payload_ty.clone()],
+        interior_i64(),
+    );
+    let llbc = option_map_or_typed_fn_item_llbc(
+        opt_ty,
+        payload_ty,
+        vec![option_enum(0), interior_vec_decl()],
+        take,
+        None,
+    );
+    let body = lower_map_or_core_body(&llbc);
+    let ops = graph_ops(&body);
+    let casts: Vec<&SpaceOperation> = ops
+        .iter()
+        .copied()
+        .filter(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("cast_int_to_ptr"),
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        casts.len(),
+        1,
+        "Some.__pos_0 retypes the overlay as Ptr(RustVec); ops={ops:?}"
+    );
+    let cast = casts[0];
+    let OpKind::Call {
+        args, result_ty, ..
+    } = &cast.kind
+    else {
+        panic!("cast_int_to_ptr is a Call");
+    };
+    assert_eq!(
+        args.len(),
+        2,
+        "cast_int_to_ptr(PTRTYPE, int); args={args:?}"
+    );
+    assert!(
+        matches!(
+            &args[0],
+            crate::model::LinkArg::Const(c)
+                if matches!(c.value, crate::flowspace::model::ConstValue::LowLevelType(_))
+        ),
+        "PtrT is the raw Ptr constant, got {:?}",
+        args[0]
+    );
+    assert_eq!(
+        result_ty,
+        &ValueType::Int,
+        "raw Ptr getkind is int; ops={ops:?}"
+    );
+    let ptr = cast
+        .result
+        .as_ref()
+        .expect("cast_int_to_ptr writes a result");
+    let overlay = args
+        .get(1)
+        .and_then(crate::model::LinkArg::as_variable)
+        .expect("cast_int_to_ptr int operand");
+    assert_ne!(
+        ptr.id(),
+        overlay.id(),
+        "payload is not a bare alias of the overlay integer; ops={ops:?}"
+    );
+    let ct = ptr.concretetype.borrow();
+    let Some(LowLevelType::Ptr(ptr_ty)) = ct.as_ref() else {
+        panic!("cast concretetype is Ptr(RustVec), got {ct:?}");
+    };
+    let PtrTarget::Struct(st) = &ptr_ty.TO else {
+        panic!("cast Ptr of the RustVec header, got {:?}", ptr_ty.TO);
+    };
+    assert_eq!(st._name, "RustVec");
+    assert_eq!(st._gckind, GcKind::Raw);
+    let vec_cast = ops
+        .iter()
+        .copied()
+        .find(|op| crate::model::cast_instance_of(&op.kind, ptr).is_some())
+        .unwrap_or_else(|| {
+            panic!("Vec-root __cast_instance_intrinsic of the header ptr; ops={ops:?}")
+        });
+    let root = crate::model::cast_instance_root(&vec_cast.kind).expect("Vec-root name");
+    assert!(
+        root.starts_with("Vec<"),
+        "Vec-root cast names the payload Vec, got {root}; ops={ops:?}"
+    );
+}
+
 fn generic_option_map_decl(def_id: u64, option_id: u64) -> serde_json::Value {
     let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let u = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});

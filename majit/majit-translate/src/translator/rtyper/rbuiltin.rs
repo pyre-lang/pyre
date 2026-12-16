@@ -1875,6 +1875,51 @@ pub(super) fn rtype_non_constant(
     Ok(Some(hop.inputarg(&r_result, 0)?))
 }
 
+/// `rtyper/debug.py` `Entry(_about_=ll_assert_not_none).specialize_call`:
+///
+/// ```python
+/// def specialize_call(self, hop):
+///     from rpython.annotator import model as annmodel
+///     from rpython.rtyper.error import TyperError
+///     if annmodel.s_None.contains(hop.args_s[0]):
+///         raise TyperError("ll_assert_not_none(None) detected.  This might "
+///                          "come from something that annotates as "
+///                          "'raise None'.")
+///     [v0] = hop.inputargs(hop.args_r[0])
+///     hop.exception_cannot_occur()
+///     hop.genop('debug_assert_not_none', [v0])
+///     return v0
+/// ```
+pub(super) fn rtype_ll_assert_not_none(
+    hop: &HighLevelOp,
+    _kwds_i: &HashMap<String, usize>,
+) -> RTypeResult {
+    use crate::annotator::model::s_none;
+    use crate::translator::rtyper::rtyper::GenopResult;
+
+    let s_x = hop.args_s.borrow()[0].clone();
+    if s_none().contains(&s_x) {
+        return Err(TyperError::message(
+            "ll_assert_not_none(None) detected.  This might come from something that annotates as 'raise None'.".to_string(),
+        ));
+    }
+    let r0 = hop
+        .args_r
+        .borrow()
+        .first()
+        .and_then(Clone::clone)
+        .ok_or_else(|| {
+            TyperError::message("rtype_ll_assert_not_none: missing argument repr".to_string())
+        })?;
+    let mut vlist = hop.inputargs(vec![ConvertedTo::Repr(r0.as_ref())])?;
+    let v0 = vlist.pop().ok_or_else(|| {
+        TyperError::message("rtype_ll_assert_not_none: inputargs returned no value".to_string())
+    })?;
+    hop.exception_cannot_occur()?;
+    let _ = hop.genop("debug_assert_not_none", vec![v0.clone()], GenopResult::Void);
+    Ok(Some(v0))
+}
+
 /// rlib/jit.py `Entry(_about_=hint).specialize_call`:
 ///
 /// ```python
@@ -8718,6 +8763,68 @@ mod tests {
             Hlvalue::Variable(v) => assert_eq!(v.concretetype(), Some(LowLevelType::Void)),
             other => panic!("result must be a Void Variable, got {other:?}"),
         }
+    }
+
+    /// `rtyper/debug.py Entry.specialize_call` genops void
+    /// `debug_assert_not_none` and returns the input `v0`.
+    #[test]
+    fn rtype_ll_assert_not_none_emits_debug_assert_not_none_and_returns_v0() {
+        use crate::annotator::model::SomeInteger;
+        use crate::flowspace::model::Variable;
+        use crate::translator::rtyper::rint::IntegerRepr;
+
+        let hop = dummy_hop();
+        let v0 = Variable::named("v0");
+        v0.set_concretetype(Some(LowLevelType::Signed));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v0.clone()));
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Integer(SomeInteger::new(false, false)));
+        let signed_repr: Arc<dyn Repr> =
+            Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
+        hop.args_r.borrow_mut().push(Some(signed_repr));
+
+        let result = rtype_ll_assert_not_none(&hop, &HashMap::new())
+            .unwrap()
+            .expect("specialize_call returns v0");
+        assert_eq!(result, Hlvalue::Variable(v0));
+
+        let llops = hop.llops.borrow();
+        let last = llops.ops.last().expect("debug_assert_not_none is emitted");
+        assert_eq!(last.opname, "debug_assert_not_none");
+        assert_eq!(last.args.len(), 1);
+        assert_eq!(last.args[0], result);
+        match &last.result {
+            Hlvalue::Variable(v) => assert_eq!(v.concretetype(), Some(LowLevelType::Void)),
+            other => panic!("genop result must be Void, got {other:?}"),
+        }
+        assert!(
+            llops._called_exception_is_here_or_cannot_occur,
+            "specialize_call calls hop.exception_cannot_occur()",
+        );
+    }
+
+    #[test]
+    fn rtype_ll_assert_not_none_rejects_s_none() {
+        let hop = dummy_hop();
+        hop.args_s
+            .borrow_mut()
+            .push(crate::annotator::model::s_none());
+        let err = rtype_ll_assert_not_none(&hop, &HashMap::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("ll_assert_not_none(None)"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn findbltintyper_resolves_ll_assert_not_none_from_extregistry() {
+        let host = host_bltin("majit_rlib.debug.ll_assert_not_none");
+        assert_findbltintyper(
+            host,
+            rtype_ll_assert_not_none,
+            "majit_rlib.debug.ll_assert_not_none",
+        );
     }
 
     #[test]

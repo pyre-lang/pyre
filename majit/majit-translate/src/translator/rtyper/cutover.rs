@@ -3145,6 +3145,18 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     if canonical_strip == ["nonconst", "non_constant"] {
         return Some("skip-nonconst-extregistry-entry");
     }
+    // `rtyper/debug.py ll_assert_not_none` is an `ExtRegistryEntry`, not a
+    // graph: its result annotation is `s_x.nonnoneify()`, which the lifted
+    // identity body cannot produce. With no registry entry the callsite
+    // resolves through Layer-3b to the `majit_rlib.debug` HOST_ENV callable.
+    if matches!(
+        canonical_strip,
+        [module, leaf]
+            if module == "debug"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "ll_assert_not_none"
+    ) {
+        return Some("skip-ll-assert-not-none-extregistry-entry");
+    }
     // `rlib/jit.py ConditionalCallEntry` is an ExtRegistry object
     // (`_about_ = _jit_conditional_call, _jit_conditional_call_value`),
     // not a graph. The residual `majit_rlib::jit::conditional_call*`
@@ -30550,6 +30562,146 @@ mod tests {
             )),
             "token must not residualize to an empty-asm call; ops={ops:?}"
         );
+    }
+
+    /// `rtyper/debug.py ll_assert_not_none` is an ExtRegistry identity,
+    /// not the harvested `majit-rlib` body. A GraphStore row for that
+    /// path is declined so Layer-3b reaches the HOST_ENV builtin, whose
+    /// analyzer answers `s_x.nonnoneify()`.
+    fn ll_assert_not_none_identity_body() -> LegacyGraph {
+        let mut graph = LegacyGraph::new("ll_assert_not_none");
+        let x = graph.alloc_value_var();
+        setbinding(&x, ValueType::Ref(None));
+        graph.block_mut(graph.startblock).inputargs = vec![x.clone()];
+        graph.set_return(graph.startblock, Some(x));
+        graph
+    }
+
+    fn ll_assert_not_none_caller_graph() -> LegacyGraph {
+        let mut graph = LegacyGraph::new("ll_assert_not_none_caller");
+        let x = graph.alloc_value_var();
+        setbinding(&x, ValueType::Ref(None));
+        graph.block_mut(graph.startblock).inputargs = vec![x.clone()];
+        let result = graph
+            .push_op_var(
+                graph.startblock,
+                crate::model::OpKind::Call {
+                    target: crate::model::CallTarget::function_path([
+                        "majit_rlib",
+                        "debug",
+                        "ll_assert_not_none",
+                    ]),
+                    args: crate::model::call_args(vec![x]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result));
+        graph
+    }
+
+    #[test]
+    fn ll_assert_not_none_call_resolves_to_the_builtin_and_nonnoneifies() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::{SomeInstance, SomeValue};
+        use crate::codewriter::call::GraphStore;
+        use crate::parse::CallPath;
+
+        assert_eq!(
+            registration_decline(&["debug".into(), "ll_assert_not_none".into()]),
+            Some("skip-ll-assert-not-none-extregistry-entry")
+        );
+        assert_eq!(
+            registration_decline(&["debug".into(), "ll_assert_not_none::<T>".into()]),
+            Some("skip-ll-assert-not-none-extregistry-entry")
+        );
+
+        let crate_qualified = ["majit_rlib", "debug", "ll_assert_not_none"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let host = crate::flowspace::model::host_env_callable(&crate_qualified)
+            .expect("majit_rlib.debug.ll_assert_not_none resolves in HOST_ENV");
+        assert_eq!(host.qualname(), "majit_rlib.debug.ll_assert_not_none");
+        assert!(crate::annotator::builtin::is_registered(host.qualname()));
+        let bare = crate::flowspace::model::host_env_callable(
+            &["debug", "ll_assert_not_none"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .expect("debug.ll_assert_not_none resolves in HOST_ENV");
+        assert_eq!(host, bare);
+        let generic = crate::flowspace::model::host_env_callable(
+            &["majit_rlib", "debug", "ll_assert_not_none::<T>"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .expect("generic instantiation resolves to the same HOST_ENV callable");
+        assert_eq!(host, generic);
+
+        let callee = ["majit_rlib", "debug", "ll_assert_not_none"];
+        let caller = ["ll_assert_not_none_caller"];
+        crate::local_crates::with_local_crate_root("majit_rlib", || {
+            let translator = crate::translator::translator::TranslationContext::new();
+            let ann = RPythonAnnotator::new(Some(translator), None, None, false);
+            let mut graphs = GraphStore::default();
+            graphs.insert(
+                CallPath::from_segments(callee),
+                ll_assert_not_none_identity_body(),
+            );
+            graphs.insert(
+                CallPath::from_segments(caller),
+                ll_assert_not_none_caller_graph(),
+            );
+            let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+            populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+                .unwrap();
+            assert!(
+                registry
+                    .lookup(&FunctionPathKey::from_segments(callee))
+                    .is_none(),
+                "populate must decline the identity body so HOST_ENV wins"
+            );
+
+            let caller_key = FunctionPathKey::from_segments(caller);
+            let entry = registry.lookup(&caller_key).expect("caller entry");
+            assert_eq!(
+                entry.lift_error(),
+                None,
+                "caller must lift once the builtin is HOST_ENV"
+            );
+            let pygraph = entry
+                .function_desc
+                .borrow()
+                .cachedgraph(
+                    crate::annotator::description::GraphCacheKey::None,
+                    None,
+                    None,
+                )
+                .expect("lifted caller body");
+            ann.translator
+                .graphs
+                .borrow_mut()
+                .push(std::rc::Rc::clone(&pygraph.graph));
+            let nullable = SomeValue::Instance(SomeInstance::new(
+                None,
+                true,
+                std::collections::BTreeMap::new(),
+            ));
+            let annotated = ann
+                .build_graph_types(&pygraph.graph, &[Some(nullable)], true)
+                .expect("caller annotates");
+            match annotated {
+                Some(SomeValue::Instance(inst)) => assert!(
+                    !inst.can_be_none,
+                    "ll_assert_not_none must nonnoneify, got can_be_none == true"
+                ),
+                other => panic!("expected SomeInstance, got {other:?}"),
+            }
+        });
     }
 
     #[test]

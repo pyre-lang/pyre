@@ -287,7 +287,7 @@ fn copy_interior_ptr_concretetype(src: &Variable, dst: &Variable) {
 /// `Option<fn>` is a nullable low-level pointer: `SomePtr`. A
 /// Python-level function set that can be None is
 /// `SomePBC(can_be_None=True)` (`store_profilefunc` /
-/// `profilefunc_pbc_or_none`, a prior arm). A bare `fn` stays
+/// `profilefunc_pbc_or_none`). A bare `fn` stays
 /// Impossible so callers' `pycall` unions the family
 /// (`description.py` `FunctionDesc.pycall`). A stored `Ptr(FuncType)`
 /// SomePtr (`lltype.py` `lltype_to_annotation`) is kept. Field attrs
@@ -301,6 +301,14 @@ pub(crate) fn fn_ptr_input_seed(
     bk: Option<&crate::annotator::bookkeeper::Bookkeeper>,
 ) -> Option<crate::annotator::model::SomeValue> {
     use crate::annotator::model::SomeValue;
+    // `executioncontext.py` stores a function or None in `profilefunc`: a
+    // nullable `SomePBC` of the family's FunctionDescs (`SomePBC.noneify`),
+    // lowered by `rpbc.py FunctionsPBCRepr` to a nullable function pointer.
+    if let Some(bk) = bk
+        && bk.is_profilefunc_type_spelling(root)
+    {
+        return Some(bk.profilefunc_pbc_or_none());
+    }
     let s_fn = crate::annotator::bookkeeper::fn_ptr_somevalue_for_spelling_in(root, bk)?;
     if majit_ir::descr::option_payload_spelling(root)
         .is_some_and(crate::annotator::bookkeeper::is_fn_type_spelling)
@@ -6724,19 +6732,12 @@ pub(crate) fn derive_subject_inputcells(
                 cells.push(s_vec);
                 continue;
             }
-            // `executioncontext.py` `setllprofile`: `Option<ProfileFunc>`
-            // is a nullable PBC. Seed it before the generic `fn` arm so
-            // the parameter does not union `SomePtr` with the field.
-            if let (Some(bk), Some(root)) = (bookkeeper, class_root.as_deref())
-                && bk.is_profilefunc_type_spelling(root)
-            {
-                cells.push(bk.profilefunc_pbc_or_none());
-                continue;
-            }
             // A function pointer is the same Int bank (`history.getkind` of
             // `Ptr(FuncType)`) named `fn(inputs) -> output` /
             // `Option<fn(inputs) -> output>`. `valuetype_to_someshell` would
-            // seed `SomeInteger`. [`fn_ptr_input_seed`]: `Option<fn>` is
+            // seed `SomeInteger`. [`fn_ptr_input_seed`]: `Option<ProfileFunc>`
+            // is a nullable SomePBC (`executioncontext.py` `setllprofile`,
+            // `rpbc.py` `FunctionsPBCRepr`); generic `Option<fn>` is
             // `SomePtr` (`ann_nullptr`); a bare `fn` is Impossible so
             // callers' `pycall` unions the family (`description.py`
             // `FunctionDesc.pycall`).
@@ -10064,6 +10065,49 @@ mod tests {
             other => {
                 panic!("Int + class_root Option<fn> must seed SomePtr(FuncType), got {other:?}")
             }
+        }
+    }
+
+    #[test]
+    fn fn_ptr_input_seed_profilefunc_family_is_nullable_pbc() {
+        use crate::annotator::description::{DescEntry, FunctionDesc};
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let desc = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            None,
+            "hook_a",
+            Signature::new(Vec::<String>::new(), None, None),
+            None,
+            None,
+        )));
+        bk.set_profilefunc_family(
+            vec![DescEntry::function(desc)],
+            vec!["hook_a".into()],
+            vec!["Option<fn(i64) -> i64>".into(), "fn(i64) -> i64".into()],
+        );
+
+        let seeded = fn_ptr_input_seed("option::Option<fn(i64) -> i64>", None, Some(bk.as_ref()))
+            .expect("expanded ProfileFunc Option<fn> spelling seeds");
+        let SomeValue::PBC(pbc) = seeded else {
+            panic!("ProfileFunc Option<fn> seeds SomePBC, got {seeded:?}");
+        };
+        assert!(
+            pbc.can_be_none,
+            "executioncontext.py profilefunc is SomePBC.noneify"
+        );
+        assert_eq!(pbc.descriptions.len(), 1);
+
+        let generic = fn_ptr_input_seed("Option<fn()>", None, Some(bk.as_ref()))
+            .expect("unrelated Option<fn> still seeds");
+        match generic {
+            SomeValue::Ptr(p) => assert!(
+                matches!(p.ll_ptrtype.TO, PtrTarget::Func(_)),
+                "unrelated Option<fn> stays SomePtr(FuncType), got {p:?}"
+            ),
+            other => panic!("unrelated Option<fn> stays SomePtr, got {other:?}"),
         }
     }
 

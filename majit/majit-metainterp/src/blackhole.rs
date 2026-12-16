@@ -6687,6 +6687,22 @@ mod tests {
             }
         }
 
+        /// `blackhole.py bhimpl_assert_not_none`. `jtransform.py
+        /// rewrite_op_debug_assert_not_none` emits `assert_not_none/r`;
+        /// `handler_assert_not_none` is wired in `wire_bhimpl_handlers`.
+        #[test]
+        fn inline_call_only_builder_registers_assert_not_none() {
+            let _test_gil = crate::test_gil();
+            let builder = super::build_inline_call_only_bh_builder(&[(
+                "recursive_call_v/iIRFIRF",
+                majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
+            )]);
+            assert_eq!(
+                builder._insns[majit_jitcode::insns::BC_ASSERT_NOT_NONE as usize],
+                "assert_not_none/r",
+            );
+        }
+
         /// The two `fnaddr` classifiers agree with the walker's gate.
         ///
         /// A symbolic hash carries the `SYMBOLIC_FNADDR_BASE` high-16-bit tag;
@@ -12807,6 +12823,14 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
     // insns map, so a deopt through a `switch/id` op landed on the
     // unwired-opcode placeholder. RPython's setup_insns binds every opname.
     insns.insert("switch/id".to_string(), majit_jitcode::insns::BC_SWITCH);
+    // blackhole.py bhimpl_assert_not_none. `jtransform.py
+    // rewrite_op_debug_assert_not_none` emits it for a variable
+    // `debug_assert_not_none`; `handler_assert_not_none` is wired in
+    // `wire_bhimpl_handlers`.
+    insns.insert(
+        "assert_not_none/r".to_string(),
+        majit_jitcode::insns::BC_ASSERT_NOT_NONE,
+    );
     // GC heap field load/store — `blackhole.py bhimpl_getfield_gc_i bhimpl_
     // {get,set}field_gc_{i,r,f}`.  `handler_{get,set}field_gc_*` are wired
     // in `wire_bhimpl_handlers` and the canonical bytes exist in

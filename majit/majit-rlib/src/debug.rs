@@ -31,3 +31,27 @@
 pub fn check_not_access_directly<T>(arg: T) -> T {
     arg
 }
+
+/// `rtyper/debug.py ll_assert_not_none(x)`: `assert x is not None; return x`.
+///
+/// The translator gives the result `s_x.nonnoneify()` and lowers the call
+/// to `debug_assert_not_none` (`annotator/builtin.rs`,
+/// `translator/rtyper/rbuiltin.rs`), so a caller's raw object pointer is
+/// known to be non-null past this point.
+#[inline(always)]
+pub fn ll_assert_not_none<T>(x: *mut T) -> *mut T {
+    assert!(!x.is_null(), "ll_assert_not_none(None)");
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ll_assert_not_none_returns_a_non_null_pointer_unchanged() {
+        let mut value = 7i32;
+        let ptr = &mut value as *mut i32;
+        assert_eq!(ll_assert_not_none(ptr), ptr);
+    }
+}

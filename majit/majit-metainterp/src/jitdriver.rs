@@ -18435,7 +18435,7 @@ mod tests {
     fn run_compiled_detailed_with_bridge_token_leaves_raw_values_empty_unless_bridging() {
         let _test_gil = crate::test_gil();
         let (mut driver, hash, _key) = confirm_enter_jit_hook_compiled_loop(10);
-        driver.attempt().meta.set_trace_eagerness(10);
+        driver.attempt_mut().meta.set_trace_eagerness(10);
         let token = driver
             .runnable_procedure_token(hash)
             .expect("the cell still holds a this-driver token");
@@ -18483,7 +18483,7 @@ mod tests {
 
         // Now force `should_bridge == true` by setting `trace_eagerness(1)` and
         // failing again: `raw_values` must be materialized for bridge tracing.
-        driver.attempt().meta.set_trace_eagerness(1);
+        driver.attempt_mut().meta.set_trace_eagerness(1);
         let mut bridge_state = TypedRestoreState {
             live_values: vec![1],
             ..Default::default()

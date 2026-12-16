@@ -177,6 +177,24 @@ pub enum ExtRegistryEntry {
     ///         return hop.inputarg(hop.r_result, arg=0)
     /// ```
     NonConstant,
+    /// Upstream `rpython/rtyper/debug.py Entry`:
+    ///
+    /// ```python
+    /// class Entry(ExtRegistryEntry):
+    ///     _about_ = ll_assert_not_none
+    ///
+    ///     def compute_result_annotation(self, s_x):
+    ///         return s_x.nonnoneify()
+    ///
+    ///     def specialize_call(self, hop):
+    ///         if annmodel.s_None.contains(hop.args_s[0]):
+    ///             raise TyperError("ll_assert_not_none(None) detected. ...")
+    ///         [v0] = hop.inputargs(hop.args_r[0])
+    ///         hop.exception_cannot_occur()
+    ///         hop.genop('debug_assert_not_none', [v0])
+    ///         return v0
+    /// ```
+    AssertNotNone,
     /// Upstream `rpython/rlib/jit.py Entry`:
     ///
     /// ```python
@@ -429,6 +447,9 @@ pub enum ExtRegistryEntryKey {
     /// Singleton key for the `NonConstant` `_about_` entry
     /// (rlib/nonconst.py). No per-instance identity.
     NonConstant,
+    /// Singleton key for the `ll_assert_not_none` `_about_` entry
+    /// (`rtyper/debug.py`). No per-instance identity.
+    AssertNotNone,
     HintAccessDirectly,
     HintFreshVirtualizable,
     HintNoAccessDirectly,
@@ -494,6 +515,7 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::Float2LongLong => ExtRegistryEntryKey::Float2LongLong,
             ExtRegistryEntry::LongLong2Float => ExtRegistryEntryKey::LongLong2Float,
             ExtRegistryEntry::NonConstant => ExtRegistryEntryKey::NonConstant,
+            ExtRegistryEntry::AssertNotNone => ExtRegistryEntryKey::AssertNotNone,
             ExtRegistryEntry::HintAccessDirectly => ExtRegistryEntryKey::HintAccessDirectly,
             ExtRegistryEntry::HintFreshVirtualizable => ExtRegistryEntryKey::HintFreshVirtualizable,
             ExtRegistryEntry::HintNoAccessDirectly => ExtRegistryEntryKey::HintNoAccessDirectly,
@@ -698,6 +720,15 @@ impl ExtRegistryEntry {
                 "majit_rlib.nonconst.non_constant",
                 None,
                 Some("non_constant".to_string()),
+            ))),
+            // `ll_assert_not_none` has no `compute_annotation` override
+            // upstream, so the base `SomeBuiltin(...)` applies. The
+            // call-time annotation is the `BUILTIN_ANALYZERS` entry
+            // (`rtyper_ll_assert_not_none` → `s_x.nonnoneify()`).
+            ExtRegistryEntry::AssertNotNone => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                "majit_rlib.debug.ll_assert_not_none",
+                None,
+                Some("ll_assert_not_none".to_string()),
             ))),
             // Annotation half is `BUILTIN_ANALYZERS`
             // (`jit_hint_access_directly` / `gc_root_reload_identity`).
@@ -921,6 +952,11 @@ impl ExtRegistryEntry {
             //     return hop.inputarg(hop.r_result, arg=0)
             ExtRegistryEntry::NonConstant => {
                 Ok(super::rbuiltin::rtype_non_constant as BuiltinTyperFn)
+            }
+            // rtyper/debug.py — `Entry(_about_=ll_assert_not_none).specialize_call`:
+            //     hop.genop('debug_assert_not_none', [v0]); return v0
+            ExtRegistryEntry::AssertNotNone => {
+                Ok(super::rbuiltin::rtype_ll_assert_not_none as BuiltinTyperFn)
             }
             ExtRegistryEntry::JitForceVirtualizable => {
                 Ok(super::rbuiltin::rtype_jit_force_virtualizable as BuiltinTyperFn)
@@ -1313,6 +1349,12 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     if host.qualname() == "majit_rlib.nonconst.non_constant" {
         return Some(ExtRegistryEntry::NonConstant);
     }
+    // `rtyper/debug.py class Entry(ExtRegistryEntry): _about_ =
+    // ll_assert_not_none` — keyed by the same qualname
+    // `annotator/builtin.rs` registers for `BUILTIN_ANALYZERS`.
+    if host.qualname() == "majit_rlib.debug.ll_assert_not_none" {
+        return Some(ExtRegistryEntry::AssertNotNone);
+    }
     if host.qualname() == "majit_metainterp.jit.hint_access_directly" {
         return Some(ExtRegistryEntry::HintAccessDirectly);
     }
@@ -1541,6 +1583,16 @@ mod tests {
         assert!(matches!(entry, ExtRegistryEntry::WeAreJitted));
         assert!(entry.specialize_call().is_ok());
         assert!(matches!(entry.compute_annotation(), Ok(SomeValue::Bool(_))));
+    }
+
+    #[test]
+    fn ll_assert_not_none_resolves_specialize_call() {
+        let host = HostObject::new_builtin_callable("majit_rlib.debug.ll_assert_not_none");
+        let cv = ConstValue::HostObject(host);
+        assert!(is_registered(&cv));
+        let entry = lookup(&cv).expect("ll_assert_not_none must surface an entry");
+        assert!(matches!(entry, ExtRegistryEntry::AssertNotNone));
+        assert!(entry.specialize_call().is_ok());
     }
 
     #[test]

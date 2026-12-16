@@ -26287,6 +26287,18 @@ fn async_gen_unwrap_value(async_gen: PyObjectRef, value: PyObjectRef) -> PyResul
     }
 }
 
+/// The `try` body of `generator.py AsyncGenASend.do_send`:
+/// `w_value = self.async_gen.send_ex(w_arg_or_err)` then
+/// `return self.unwrap_value(w_value)`. `send_ex` runs the generator
+/// frame, so the generator is re-read from its shadow-stack slot.
+fn async_gen_send_ex_unwrap(async_gen_slot: usize, arg: PyObjectRef) -> PyResult {
+    let w_value = generator_send_ex(pyre_object::gc_roots::shadow_stack_get(async_gen_slot), arg)?;
+    async_gen_unwrap_value(
+        pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+        w_value,
+    )
+}
+
 fn async_gen_asend_do_send(awaitable: PyObjectRef, mut arg: PyObjectRef) -> PyResult {
     use pyre_object::generator::*;
     // Same livevar set as `async_gen_athrow_do_send`: `generator_send_ex`
@@ -26340,25 +26352,22 @@ fn async_gen_asend_do_send(awaitable: PyObjectRef, mut arg: PyObjectRef) -> PyRe
     } else {
         arg = pyre_object::gc_roots::shadow_stack_get(arg_slot);
     }
-    let result = generator_send_ex(pyre_object::gc_roots::shadow_stack_get(async_gen_slot), arg)
-        .and_then(|value| {
-            async_gen_unwrap_value(
-                pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-                value,
-            )
-        });
-    if result.is_err() {
-        unsafe {
-            w_async_generator_set_running(
-                pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-                false,
-            )
-        };
-        AsyncGenASend::from_obj(pyre_object::gc_roots::shadow_stack_get(awaitable_slot))
-            .expect("validated async_generator_asend")
-            .state = ASYNC_GEN_STATE_CLOSED;
+    // `except OperationError: ag_running = False; state = ST_CLOSED; raise`.
+    match async_gen_send_ex_unwrap(async_gen_slot, arg) {
+        Ok(w_value) => Ok(w_value),
+        Err(err) => {
+            unsafe {
+                w_async_generator_set_running(
+                    pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+                    false,
+                )
+            };
+            AsyncGenASend::from_obj(pyre_object::gc_roots::shadow_stack_get(awaitable_slot))
+                .expect("validated async_generator_asend")
+                .state = ASYNC_GEN_STATE_CLOSED;
+            Err(err)
+        }
     }
-    result
 }
 
 pub(crate) fn async_gen_asend_next_method(args: &[PyObjectRef]) -> PyResult {
@@ -26424,6 +26433,18 @@ pub(crate) fn async_gen_asend_close_method(args: &[PyObjectRef]) -> PyResult {
     }
 }
 
+/// The `try` body of `generator.py AsyncGenASend.throw` / `descr_throw`:
+/// `w_value = self.async_gen.throw(...)` then
+/// `return self.unwrap_value(w_value)`. `throw` runs the generator
+/// frame, so the generator is re-read from its shadow-stack slot.
+fn async_gen_throw_unwrap(async_gen_slot: usize, forwarded: &[PyObjectRef]) -> PyResult {
+    let w_value = generator_throw_method(forwarded)?;
+    async_gen_unwrap_value(
+        pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+        w_value,
+    )
+}
+
 pub(crate) fn async_gen_asend_throw_method(args: &[PyObjectRef]) -> PyResult {
     let awaitable = args.first().copied().unwrap_or(PY_NULL);
     let _roots = pyre_object::gc_roots::push_roots();
@@ -26463,26 +26484,24 @@ pub(crate) fn async_gen_asend_throw_method(args: &[PyObjectRef]) -> PyResult {
     for i in 0..extra {
         forwarded.push(pyre_object::gc_roots::shadow_stack_get(arg_base + i));
     }
-    let result = generator_throw_method(&forwarded).and_then(|value| {
-        async_gen_unwrap_value(
-            pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-            value,
-        )
-    });
-    if result.is_err() {
-        unsafe {
-            pyre_object::generator::w_async_generator_set_running(
-                pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-                false,
+    // `except OperationError: ag_running = False; state = ST_CLOSED; raise`.
+    match async_gen_throw_unwrap(async_gen_slot, &forwarded) {
+        Ok(w_value) => Ok(w_value),
+        Err(err) => {
+            unsafe {
+                pyre_object::generator::w_async_generator_set_running(
+                    pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+                    false,
+                )
+            };
+            pyre_object::generator::AsyncGenASend::from_obj(
+                pyre_object::gc_roots::shadow_stack_get(awaitable_slot),
             )
-        };
-        pyre_object::generator::AsyncGenASend::from_obj(pyre_object::gc_roots::shadow_stack_get(
-            awaitable_slot,
-        ))
-        .expect("validated async_generator_asend")
-        .state = pyre_object::generator::ASYNC_GEN_STATE_CLOSED;
+            .expect("validated async_generator_asend")
+            .state = pyre_object::generator::ASYNC_GEN_STATE_CLOSED;
+            Err(err)
+        }
     }
-    result
 }
 
 fn async_gen_athrow_handle_error(closing: bool, err: PyError) -> PyResult {
@@ -26596,19 +26615,24 @@ fn async_gen_athrow_do_send(awaitable: PyObjectRef, arg: PyObjectRef) -> PyResul
         }
         Err(err) => async_gen_athrow_handle_error(closing, err),
     };
-    if result.is_err() {
-        unsafe {
-            w_async_generator_set_running(
-                pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-                false,
-            )
-        };
-        let awaitable = pyre_object::gc_roots::shadow_stack_get(awaitable_slot);
-        AsyncGenAThrow::from_obj(awaitable)
-            .expect("validated async_generator_athrow")
-            .state = ASYNC_GEN_STATE_CLOSED;
+    // `except OperationError:` in `generator.py AsyncGenAThrow.do_send`:
+    // `ag_running = False`; `state = ST_CLOSED`; `raise`.
+    match result {
+        Ok(w_value) => Ok(w_value),
+        Err(err) => {
+            unsafe {
+                w_async_generator_set_running(
+                    pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+                    false,
+                )
+            };
+            let awaitable = pyre_object::gc_roots::shadow_stack_get(awaitable_slot);
+            AsyncGenAThrow::from_obj(awaitable)
+                .expect("validated async_generator_athrow")
+                .state = ASYNC_GEN_STATE_CLOSED;
+            Err(err)
+        }
     }
-    result
 }
 
 pub(crate) fn async_gen_athrow_next_method(args: &[PyObjectRef]) -> PyResult {
@@ -26728,20 +26752,25 @@ pub(crate) fn async_gen_athrow_throw_method(args: &[PyObjectRef]) -> PyResult {
         ),
         Err(err) => async_gen_athrow_handle_error(closing, err),
     };
-    if result.is_err() {
-        unsafe {
-            pyre_object::generator::w_async_generator_set_running(
-                pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
-                false,
+    // `except OperationError:` in `generator.py AsyncGenAThrow.descr_throw`:
+    // `ag_running = False`; `state = ST_CLOSED`; `raise`.
+    match result {
+        Ok(w_value) => Ok(w_value),
+        Err(err) => {
+            unsafe {
+                pyre_object::generator::w_async_generator_set_running(
+                    pyre_object::gc_roots::shadow_stack_get(async_gen_slot),
+                    false,
+                )
+            };
+            pyre_object::generator::AsyncGenAThrow::from_obj(
+                pyre_object::gc_roots::shadow_stack_get(awaitable_slot),
             )
-        };
-        pyre_object::generator::AsyncGenAThrow::from_obj(
-            pyre_object::gc_roots::shadow_stack_get(awaitable_slot),
-        )
-        .expect("validated async_generator_athrow")
-        .state = pyre_object::generator::ASYNC_GEN_STATE_CLOSED;
+            .expect("validated async_generator_athrow")
+            .state = pyre_object::generator::ASYNC_GEN_STATE_CLOSED;
+            Err(err)
+        }
     }
-    result
 }
 
 /// CPython 3.14 `async_gen_asend_finalize` /

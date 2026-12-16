@@ -1376,6 +1376,21 @@ fn transduce_op(
         }
         // `jtransform.py Transformer.rewrite_op_debug_assert` returns [].
         "debug_assert" => {}
+        // `jtransform.py Transformer.rewrite_op_debug_assert_not_none`:
+        // a Variable operand becomes void `assert_not_none`; a Constant
+        // is dropped.
+        "debug_assert_not_none" => {
+            if let Hlvalue::Variable(v) = &op.args[0] {
+                out.push_op_var(
+                    block,
+                    OpKind::LoweredBlackholeOp {
+                        opname: "assert_not_none".to_string(),
+                        args: vec![v.clone().into()],
+                    },
+                    false,
+                );
+            }
+        }
         // `ForceCastEntry` (`ll2ctypes.py`) emits `force_cast`.
         // `Transformer.rewrite_op_cast_primitive` delegates to
         // `rewrite_op_force_cast`. The rich graph keeps the original
@@ -4072,6 +4087,63 @@ mod tests {
             true,
         );
         lower_graph_lowers_jit_record_exact_value_ref_const(objectptr_const(true), true);
+    }
+
+    /// `jtransform.py rewrite_op_debug_assert_not_none`: a Variable
+    /// operand becomes void `assert_not_none`.
+    #[test]
+    fn lower_graph_debug_assert_not_none_variable_emits_assert_not_none() {
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let p = variable_with_lltype("p", OBJECTPTR.clone());
+        let start = Block::shared(vec![Hlvalue::Variable(p.clone())]);
+        let graph = FlowGraph::with_return_var(
+            "ll_assert_not_none_var",
+            start.clone(),
+            Hlvalue::Variable(p.clone()),
+        );
+        let void_res = variable_with_lltype("v", LowLevelType::Void);
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "debug_assert_not_none",
+            vec![Hlvalue::Variable(p.clone())],
+            Hlvalue::Variable(void_res),
+        ));
+        close_return(&start, &graph, p.clone());
+        match startblock_kinds(&graph).as_slice() {
+            [OpKind::LoweredBlackholeOp { opname, args }] => {
+                assert_eq!(opname, "assert_not_none");
+                assert_eq!(args.len(), 1);
+                assert_eq!(args[0], p);
+            }
+            other => panic!("variable operand → assert_not_none, got {other:?}"),
+        }
+    }
+
+    /// `jtransform.py rewrite_op_debug_assert_not_none`: a Constant
+    /// operand is dropped.
+    #[test]
+    fn lower_graph_debug_assert_not_none_constant_emits_nothing() {
+        let dummy = variable_with_lltype("ret", LowLevelType::Signed);
+        let start = Block::shared(vec![]);
+        let graph = FlowGraph::with_return_var(
+            "ll_assert_not_none_const",
+            start.clone(),
+            Hlvalue::Variable(dummy.clone()),
+        );
+        let void_res = variable_with_lltype("v", LowLevelType::Void);
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "debug_assert_not_none",
+            vec![objectptr_const(false)],
+            Hlvalue::Variable(void_res),
+        ));
+        close_return(&start, &graph, dummy);
+        let kinds = startblock_kinds(&graph);
+        assert!(
+            kinds.iter().all(|k| !matches!(
+                k,
+                OpKind::LoweredBlackholeOp { opname, .. } if opname == "assert_not_none"
+            )),
+            "constant operand is dropped: {kinds:?}"
+        );
     }
 
     fn strptr_const() -> Hlvalue {

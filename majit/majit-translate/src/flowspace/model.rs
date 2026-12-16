@@ -2572,6 +2572,29 @@ impl HostEnv {
                 .module_get("non_constant")
                 .expect("majit_rlib.nonconst.non_constant bound above"),
         );
+        // `rtyper/debug.py ll_assert_not_none` is an `ExtRegistryEntry`, never a
+        // graph: its result annotation is `s_x.nonnoneify()`, which the
+        // identity body lifted from `majit-rlib` cannot produce.
+        // Registering it as a host callable lets
+        // `populate_call_registry_from_call_graphs` skip the lifted body
+        // so Layer-3b resolution reaches this entry, whose analyzer
+        // answers `s_x.nonnoneify()`.
+        let majit_rlib_debug = HostObject::new_module("majit_rlib.debug");
+        majit_rlib_debug.module_set(
+            "ll_assert_not_none",
+            HostObject::new_builtin_callable("majit_rlib.debug.ll_assert_not_none"),
+        );
+        // The callers live in `majit-rlib` itself, so the front can spell the
+        // path crate-qualified or bare. Bind the bare module to the SAME
+        // callable, not a fresh same-qualname one, the way `core.ptr` reuses
+        // `std.ptr`'s members.
+        let debug = HostObject::new_module("debug");
+        debug.module_set(
+            "ll_assert_not_none",
+            majit_rlib_debug
+                .module_get("ll_assert_not_none")
+                .expect("majit_rlib.debug.ll_assert_not_none bound above"),
+        );
 
         // Container constructors emitted as `[Type, "new"]` 2-segment
         // FunctionPath callsites by pyre-source helpers.  Same shape
@@ -3005,6 +3028,8 @@ impl HostEnv {
         mods.insert("majit_gc".into(), majit_gc);
         mods.insert("majit_rlib.nonconst".into(), majit_rlib_nonconst);
         mods.insert("nonconst".into(), nonconst);
+        mods.insert("majit_rlib.debug".into(), majit_rlib_debug);
+        mods.insert("debug".into(), debug);
         mods.insert("u32".into(), primitive_u32);
         mods.insert("i64".into(), primitive_i64);
         mods.insert("usize".into(), primitive_usize);
