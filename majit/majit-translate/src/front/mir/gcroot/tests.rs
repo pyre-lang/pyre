@@ -1009,6 +1009,183 @@ fn root_scope_drop_is_classified_and_live() {
     );
 }
 
+/// rustc drop glue of a struct with no `Drop` impl is the drop of each
+/// field. A `RootScope` field lowers as `root_scope_close_word`, the
+/// same rewind `pop_roots` emits (`shadowstack.py` /
+/// `BaseFrameworkGCTransformer`).
+#[test]
+fn drop_of_struct_with_root_scope_field_emits_close() {
+    let span = || {
+        serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        })
+    };
+    let item_meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": generics.clone()}
+    });
+    let scope_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": generics.clone()}
+    });
+    let holder_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": generics.clone()}
+    });
+    let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"transparent": transparent}
+            }
+        }])
+    };
+    let scope_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
+        "kind": {"Struct": [{
+            "name": "save_point",
+            "is_positional": false,
+            "ty": usize_ty
+        }]},
+        "layout": layout(8, vec![0], true)
+    });
+    let holder_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder"]),
+        "kind": {"Struct": [
+            {
+                "name": "scope",
+                "is_positional": false,
+                "ty": scope_ty
+            },
+            {
+                "name": "extra",
+                "is_positional": false,
+                "ty": usize_ty
+            }
+        ]},
+        "layout": layout(16, vec![0, 8], false)
+    });
+    let glue = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder", "drop_in_place"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": "Opaque"
+    });
+    let name = "drop_holder";
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["fixture", name]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span(),
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [local(0, &unit), local(1, &holder_ty)]
+                },
+                "body": [
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": {"Drop": {
+                            "place": place(1, &holder_ty),
+                            "fn_ptr": {"kind": {"Fun": 1}, "generics": generics.clone()},
+                            "target": 1,
+                            "on_unwind": 2
+                        }}}
+                    },
+                    {
+                        "statements": [{
+                            "span": span(),
+                            "kind": {"Assign": [
+                                place(0, &unit),
+                                {"Aggregate": ["Tuple", []]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "Return"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "UnwindResume"}
+                    }
+                ]
+            }
+        }
+    });
+    let llbc = llbc_with_types("fixture", vec![scope_decl, holder_decl], vec![caller, glue]);
+    let holder_local = llbc
+        .fn_by_id(0)
+        .and_then(|fd| fd.unstructured_locals())
+        .and_then(|locals| locals.locals.into_iter().nth(1))
+        .expect("holder local");
+    assert!(
+        super::tyref_contains_root_scope(&holder_local.ty, &llbc),
+        "a struct whose field is RootScope must contain that guard"
+    );
+    let body = llbc
+        .fn_by_id(0)
+        .and_then(|fd| fd.unstructured())
+        .expect("drop_holder body");
+    let moved = super::MovedOutLocals::new(&body, &llbc);
+    assert_eq!(
+        super::root_scope_drop_sites(&body, &llbc, &moved),
+        Vec::<(usize, usize)>::new(),
+        "Drop of the aggregate is field Drop of the guard, not a RootScope local site"
+    );
+    assert!(
+        super::glue_call_drop_blocks(&body, &llbc).contains(0),
+        "Drop of the aggregate reads the local"
+    );
+    let graph = crate::test_support::lower_function(&llbc, name).expect("lower drop_holder");
+    let leaves = graph_call_leaves(&graph);
+    assert!(
+        leaves
+            .iter()
+            .any(|leaf| leaf == super::ROOT_SCOPE_CLOSE || leaf == "drop_in_place"),
+        "Drop of a struct holding RootScope must emit {close} or drop_in_place: {leaves:?}",
+        close = super::ROOT_SCOPE_CLOSE,
+    );
+}
+
 #[test]
 fn a_move_operand_typed_unlike_the_local_is_not_a_move_of_it() {
     use majit_charon_reader::ullbc::Unstructured;

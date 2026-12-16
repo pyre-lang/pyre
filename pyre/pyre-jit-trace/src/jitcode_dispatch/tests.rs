@@ -16337,6 +16337,101 @@ fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
     );
 }
 
+fn jitcode_fnaddr_paths(jc: &majit_jitcode::jitcode::JitCode) -> Vec<&str> {
+    jc.reloc_consts_i
+        .iter()
+        .filter_map(|reloc| match &reloc.kind {
+            majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn path_is_root_scope_close(path: &str) -> bool {
+    path.contains("root_scope_close_word")
+        || (path.contains("drop_in_place")
+            && (path.contains("gc_roots")
+                || path.contains("RootedItems")
+                || path.contains("RootScope")))
+}
+
+/// Residual close in this body, or in an `inline_call` callee the walk
+/// enters (`drop_in_place` of the aggregate is native field Drop).
+fn jitcode_closes_root_scope(jc: &majit_jitcode::jitcode::JitCode, depth: usize) -> bool {
+    if jitcode_fnaddr_paths(jc)
+        .iter()
+        .any(|path| path_is_root_scope_close(path))
+    {
+        return true;
+    }
+    if crate::jitcode_runtime::decoded_ops(&jc.code)
+        .any(|op| op.opname.contains("root_scope_close_word"))
+    {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    crate::jitcode_runtime::decoded_ops(&jc.code).any(|op| {
+        inline_call_callee_index(&jc.code, &op)
+            .and_then(crate::jitcode_runtime::get_jitcode_ref_by_index)
+            .is_some_and(|callee| jitcode_closes_root_scope(callee, depth - 1))
+    })
+}
+
+#[test]
+fn key_error_with_key_jitcode_closes_its_root_scope() {
+    // `PyError::key_error_with_key` builds a `RootedItems` whose
+    // `RootScope` field Drop rewinds the shadow stack
+    // (`root_scope_close_word`). rustc drop glue of that aggregate is
+    // the field destructor; the jitcode must residualise the same close
+    // or `inline_call` the `drop_in_place` that does (`shadowstack.py`
+    // `pop_roots`).
+    let name = "pyre_interpreter::error::<Impl>::key_error_with_key";
+    let jc = crate::jitcode_runtime::pathed_jitcode(name)
+        .or_else(|| crate::jitcode_runtime::named_jitcode("key_error_with_key"))
+        .expect("key_error_with_key must be a discovered jitcode");
+    let _body = jc
+        .try_body()
+        .expect("key_error_with_key body must be assembled");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("{name} {} ops: {ops:?}", ops.len());
+    let relocs = jitcode_fnaddr_paths(&jc);
+    eprintln!("{name} residual fnaddrs: {relocs:?}");
+    let calls = jitcode_named_calls(&jc.code);
+    eprintln!("{name} named calls: {calls:?}");
+    assert!(
+        jitcode_closes_root_scope(&jc, 4),
+        "{name} must residualise root_scope_close_word or inline the native drop glue; relocs={relocs:?} ops={ops:?} calls={calls:?}"
+    );
+}
+
+#[test]
+fn slice_unpack_jitcode_does_not_raw_malloc_its_integer_tuple() {
+    // `slice_unpack` returns `(i64, i64, i64)`. Interned STRUCT rows
+    // spell those words `_0`/`_1`/`_2`, the same spelling as interned
+    // `RootedItems`. Flavor raw of that leftover residualizes
+    // `ll_raw_malloc_fixedsize`; the getslice subwalk then aborts
+    // (`OrthodoxSubWalkTraceUnsupported`) and `slice_hot` keeps
+    // `CallMayForceR`. A Copy integer tuple is not `pop_roots`.
+    let name = "slice_unpack";
+    let jc = crate::jitcode_runtime::named_jitcode(name)
+        .or_else(|| {
+            crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::sliceobject::slice_unpack")
+        })
+        .expect("slice_unpack must be a discovered jitcode");
+    let _body = jc.try_body().expect("slice_unpack body must be assembled");
+    let relocs = jitcode_fnaddr_paths(&jc);
+    assert!(
+        !relocs
+            .iter()
+            .any(|path| path.contains("ll_raw_malloc_fixedsize") || path.contains("raw_malloc")),
+        "{name} must not residualise raw_malloc of its integer tuple; relocs={relocs:?}"
+    );
+}
+
 #[test]
 fn w_str_from_wtf8_managed_borrowed_jitcode_is_the_newtext_leaf() {
     // `objspace.py` `newtext`: `rutf8.codepoints_in_utf8` then

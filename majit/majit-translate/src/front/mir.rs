@@ -115,7 +115,9 @@
 //!     finally body `flowspace/flowcontext.py` `FinallyBlock.handle` /
 //!     `SETUP_FINALLY` / `END_FINALLY` records on every modelled exit.
 //!     Types with no drop glue and drops `emit_place_drop` already accounts
-//!     for (root brackets, erased guards, owned `Vec`) stay `Goto`. A local
+//!     for (root brackets, erased guards, owned `Vec`) stay `Goto`. A
+//!     struct whose field type implements `Drop` and holds a root-bracket
+//!     guard lowers as that field's drop (`root_scope_close_word`). A local
 //!     aggregate of a `_virtualizable_` root is ordinary user Drop; Deref of
 //!     the portal red virtualizable stays `Goto`
 //!     (`drop_place_is_live_virtualizable`). `on_unwind` is panic cleanup
@@ -12096,6 +12098,8 @@ pub(crate) use self::desugar::rewire::{
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
+#[cfg(test)]
+pub(crate) use self::gcroot::tyref_contains_root_scope;
 pub(crate) use self::gcroot::{
     OWNER_ROOT_DECLARED_PATH, ROOT_SCOPE_CLOSE, RootStackAnalyzer,
     harvest_root_stack_touching_paths_with, harvest_scope_owning_identities_with,

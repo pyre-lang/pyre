@@ -6273,9 +6273,14 @@ impl<'a> Lowering<'a> {
             // on the normal CFG. Cleanup blocks that are normal
             // successors (`kept_block_normal_successor_is_cleanup`) are
             // modelled. Types with no drop glue and drops `emit_place_drop`
-            // already accounts for stay `Goto`. A local aggregate of a
-            // `_virtualizable_` root is ordinary user Drop. Deref of the
-            // portal red virtualizable stays `Goto`
+            // already accounts for stay `Goto`. A struct whose field type
+            // implements `Drop` and holds a root-bracket guard lowers as
+            // that field's drop (`root_scope_close_word`, the same
+            // `pop_roots` `BaseFrameworkGCTransformer.pop_roots` emits).
+            // Residual `drop_in_place` is only the fallback when the
+            // field walk cannot run. A local aggregate of a
+            // `_virtualizable_` root is ordinary user Drop.
+            // Deref of the portal red virtualizable stays `Goto`
             // (`drop_place_is_live_virtualizable`; `pyframe.py` `PyFrame`
             // has no `__del__`, `executioncontext.py`
             // `ExecutionContext.leave` is teardown).
@@ -6305,6 +6310,13 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
+                // Residual `drop_in_place` of a local whose type merely
+                // contains a root-bracket guard (a closure that captures
+                // `RootScope`) leftover-News that aggregate as GC. The
+                // field walk above already emits `root_scope_close_word`
+                // for the guard field (`pop_roots`). Glue whose body is
+                // the destructor, and a bound `Vec` header, stay the
+                // glue call.
                 if !handled
                     && (bound_vec_header || drop_glue_body_is_available(&place, &fn_ptr, self.llbc))
                 {
