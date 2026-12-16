@@ -8117,7 +8117,8 @@ fn interiorfield_bh_descr(
 /// keys one ARRAY; RPython has no second dump name. Stamp
 /// `array_type_id_of_lltype(ARRAY)` when the interned ARRAY is present
 /// (the dump spelling `get_type_flag` reads). `cache_key` is
-/// `interned_array_gccache_key` of the interned ARRAY identity.
+/// `interned_array_gccache_key_of` of the interned ARRAY
+/// (`lltype.py` `LowLevelType.__eq__` / `__hash__`).
 /// Dump-only mints still join `[i64]` / `GcArray<i64>` through
 /// `canonical_array_type_id`.
 fn bh_array_pool_type_id(
@@ -9747,12 +9748,10 @@ mod tests {
     /// Acquire stamp (`ArrayDescr::load_is_acquire`).
     #[test]
     fn arraydescrof_rebuild_keeps_acquire_from_source_descr() {
-        use crate::call::{CallControl, interned_array_gccache_identity};
+        use crate::call::{CallControl, interned_array_gccache_key_of};
         use crate::flowspace::model::ConstValue;
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Struct};
-        use majit_ir::descr::{
-            ArrayFlag, LLType, SimpleArrayDescr, gc_cache, interned_array_gccache_key,
-        };
+        use majit_ir::descr::{ArrayFlag, LLType, SimpleArrayDescr, gc_cache};
         use majit_ir::value::Type;
         use std::sync::Arc;
 
@@ -9765,7 +9764,7 @@ mod tests {
             ))),
             vec![("nolength".into(), ConstValue::Bool(true))],
         );
-        let key = interned_array_gccache_key(&interned_array_gccache_identity(&array));
+        let key = interned_array_gccache_key_of(&array);
         let mut ad = SimpleArrayDescr::with_flag(u32::MAX, 0, 8, 0, Type::Int, ArrayFlag::Unsigned)
             .with_load_is_acquire(true);
         ad.set_cache_key(key);
@@ -9791,12 +9790,12 @@ mod tests {
     /// `descr.py get_array_descr` keys one ARRAY. A dump alias of
     /// `LIST_INT_ITEMS_ARRAY` on interned `GcArray(Unsigned)` must not
     /// become the pool spelling: `cache_key` is
-    /// `interned_array_gccache_key` of the interned ARRAY identity.
+    /// `interned_array_gccache_key_of` of the interned ARRAY
+    /// (`lltype.py` `LowLevelType.__eq__` / `__hash__`).
     #[test]
     fn arraydescrof_stamps_interned_array_spelling_not_dump_alias() {
-        use crate::call::{CallControl, array_type_id_of_lltype, interned_array_gccache_identity};
+        use crate::call::{CallControl, array_type_id_of_lltype, interned_array_gccache_key_of};
         use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
-        use majit_ir::descr::interned_array_gccache_key;
         use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
 
         let cc = CallControl::new();
@@ -9819,10 +9818,7 @@ mod tests {
             } => {
                 assert_eq!(array_type_id.as_deref(), Some(interned.as_str()));
                 assert_ne!(array_type_id.as_deref(), Some(LIST_INT_ITEMS_ARRAY));
-                assert_eq!(
-                    type_id,
-                    interned_array_gccache_key(&interned_array_gccache_identity(&array))
-                );
+                assert_eq!(type_id, interned_array_gccache_key_of(&array));
                 assert_eq!(itemsize, crate::layout::target_signed_size());
             }
             other => panic!("arraydescrof must mint a BhDescr::Array, got {other:?}"),

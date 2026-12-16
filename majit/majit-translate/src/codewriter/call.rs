@@ -5568,6 +5568,8 @@ struct ArrayIntern {
     ids: rustc_hash::FxHashMap<crate::translator::rtyper::lltypesystem::lltype::Array, u64>,
     /// Index is the interned id.
     arrays: Vec<crate::translator::rtyper::lltypesystem::lltype::Array>,
+    /// `_cache_array` key per interned id (`descr.py get_array_descr`).
+    keys: Vec<u64>,
 }
 
 pub struct CallControl {
@@ -5826,8 +5828,8 @@ pub struct CallControl {
     array_intern: std::cell::RefCell<ArrayIntern>,
     /// Codewriter descr objects keyed by interned ARRAY id. Distinct
     /// ARRAYs get distinct gccache Arcs; `_cache_array` is keyed by
-    /// [`interned_array_gccache_identity`] (`descr.py get_array_descr`
-    /// `cache[ARRAY]`).
+    /// [`interned_array_gccache_key_of`] (`descr.py get_array_descr`
+    /// `cache[ARRAY]`, `lltype.py` `LowLevelType.__eq__` / `__hash__`).
     array_descrs: std::cell::RefCell<
         rustc_hash::FxHashMap<u64, std::sync::Arc<dyn majit_ir::descr::ArrayDescr>>,
     >,
@@ -8177,9 +8179,23 @@ impl CallControl {
             debug_assert_eq!(self.interned_array(id), key);
             return id;
         }
+        let cache_key = interned_array_gccache_key_of(&key);
+        for (existing, existing_key) in intern.arrays.iter().zip(intern.keys.iter()) {
+            if *existing_key == cache_key && existing != &key {
+                // `Array::gc(GCREF)` and `Array::gc(OBJECTPTR)` share
+                // `LIST_OBJ_ITEMS_ARRAY` (`state.rs` `pyobject_gcarray_descr`).
+                if !(is_canonical_list_obj_array(existing) && is_canonical_list_obj_array(&key)) {
+                    panic!(
+                        "descr.py get_array_descr: _cache_array key collision between {:?} and {:?}",
+                        existing, key
+                    );
+                }
+            }
+        }
         let id = intern.arrays.len() as u64;
         intern.ids.insert(key.clone(), id);
         intern.arrays.push(key.clone());
+        intern.keys.push(cache_key);
         drop(intern);
         debug_assert_eq!(self.interned_array(id), key);
         id
@@ -8194,9 +8210,7 @@ impl CallControl {
 
     /// `_cache_array` key for this interned ARRAY (`descr.py get_array_descr`).
     fn interned_gccache_array_key(&self, intern_id: u64) -> u64 {
-        majit_ir::descr::interned_array_gccache_key(&interned_array_gccache_identity(
-            &self.interned_array(intern_id),
-        ))
+        self.array_intern.borrow().keys[intern_id as usize]
     }
 
     /// gccache ARRAY key shared by `arraydescrof` and `interiorfielddescrof`.
@@ -8564,10 +8578,10 @@ impl CallControl {
             array_type_id
         };
         // `descr.py get_array_descr(gccache, ARRAY_OR_STRUCT)`:
-        // PyPy keys `cache[ARRAY_OR_STRUCT]` on the ARRAY lltype.
-        // After intern, that identity is
-        // `interned_array_gccache_identity` of the interned ARRAY
-        // (`cpu.arraydescrof(ARRAY)`). Dump spelling is the gccache
+        // PyPy keys `cache[ARRAY_OR_STRUCT]` on the ARRAY lltype
+        // (`lltype.py` `LowLevelType.__eq__` / `__hash__`). After intern,
+        // that identity is `interned_array_gccache_key_of` of the interned
+        // ARRAY (`cpu.arraydescrof(ARRAY)`). Dump spelling is the gccache
         // key when ARRAY is absent (legacy walker graphs). Without
         // either, skip cache publish.
         let (ad_arc, key): (
@@ -8585,7 +8599,7 @@ impl CallControl {
                 let nolength = len_offset.is_none();
                 let length_offset = len_offset.unwrap_or(0);
                 // `descr.py get_array_descr` cache-or-mint:
-                // `LLType::Array(interned_array_gccache_key)` cache hit
+                // `LLType::Array(interned_array_gccache_key_of)` cache hit
                 // returns the runtime `__majit_register_descrs`-or-prior-
                 // analyzer-minted `Arc<SimpleArrayDescr>`; a miss mints
                 // a fresh `Arc<SimpleArrayDescr>` and caches it.  Both
@@ -8604,7 +8618,7 @@ impl CallControl {
                 // wins the cache slot when both paths race.  The
                 // structural identity used for `_cache_array` lookups
                 // is `SimpleArrayDescr.cache_key`
-                // (`interned_array_gccache_key`, stamped inside
+                // (`interned_array_gccache_key_of`, stamped inside
                 // `descr.rs`'s `get_array_descr`), kept fully separate
                 // from `type_id` per the trait doc on `descr.rs`'s
                 // `ArrayDescr::cache_key`.
@@ -20906,22 +20920,6 @@ pub(crate) fn array_type_id_of_lltype(
         .unwrap_or_else(|| panic!("array_type_id_of_lltype: unsupported ARRAY.OF {:?}", arr.OF))
 }
 
-/// Printed interned-ARRAY identity hashed into `_cache_array`
-/// (`descr.py get_array_descr` `cache[ARRAY]`).
-///
-/// [`array_type_id_of_lltype`] is the dump spelling `get_type_flag` reads
-/// and can collide for distinct interned ARRAYs. This spelling keeps the
-/// well-known runtime names (`LIST_INT_ITEMS_ARRAY`,
-/// `LIST_FLOAT_ITEMS_ARRAY`, `LIST_OBJ_ITEMS_ARRAY`) so `state.rs`
-/// `path_hash` readers of those ARRAYs share the slot, and otherwise
-/// includes OF identity (struct name and field types, pointer target,
-/// `nolength`) so two interned ARRAYs never share a hash.
-pub(crate) fn interned_array_gccache_identity(
-    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
-) -> String {
-    interned_array_gccache_identity_at(arr, 0)
-}
-
 fn try_array_type_id_of_lltype(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> Option<String> {
@@ -20946,125 +20944,70 @@ fn try_array_type_id_of_lltype(
     }
 }
 
-fn interned_array_gccache_identity_at(
+/// `_cache_array` key of an interned ARRAY (`descr.py get_array_descr`
+/// `cache[ARRAY]`).
+///
+/// Canonical list-item ARRAYs that are `LowLevelType` equal
+/// (`lltype.py` `LowLevelType.__eq__`) to `Array::gc(Signed)` /
+/// `Array::gc(Float)` / `Array::gc(GCREF)` / `Array::gc(OBJECTPTR)` keep
+/// `path_hash` of `LIST_INT_ITEMS_ARRAY` / `LIST_FLOAT_ITEMS_ARRAY` /
+/// `LIST_OBJ_ITEMS_ARRAY` so `state.rs` `int_gcarray_descr` /
+/// `float_gcarray_descr` / `pyobject_gcarray_descr` share the slot.
+/// Every other ARRAY is the 64-bit `Hash` of the interned `Array`
+/// (`lltype.py` `LowLevelType.__hash__`) through `DefaultHasher::new()`,
+/// with 0 reserved (`array_identity_hash`).
+pub(crate) fn interned_array_gccache_key_of(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
-    depth: u8,
-) -> String {
-    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+) -> u64 {
+    let mut interned = arr.clone();
+    interned.OF = array_of_lltype_identity(&arr.OF);
+    interned_list_items_cache_key(&interned)
+        .unwrap_or_else(|| interned_array_lltype_hash_key(&interned))
+}
+
+fn interned_list_items_cache_key(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+) -> Option<u64> {
+    use crate::translator::rtyper::lltypesystem::lltype::{Array, GCREF, LowLevelType};
+    use crate::translator::rtyper::rclass::OBJECTPTR;
     use majit_jitcode::codewriter::jtransform::{
         LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY,
     };
-    let of = array_of_lltype_identity(&arr.OF);
-    let mut identity = if arr._gckind == GcKind::Gc {
-        match &of {
-            LowLevelType::Signed => LIST_INT_ITEMS_ARRAY.to_string(),
-            LowLevelType::Float => LIST_FLOAT_ITEMS_ARRAY.to_string(),
-            LowLevelType::Ptr(p) if is_list_obj_item_ptr(p) => LIST_OBJ_ITEMS_ARRAY.to_string(),
-            of => format!("GcArray<{}>", interned_array_item_identity(of, depth)),
-        }
+    if *arr == Array::gc(LowLevelType::Signed) {
+        Some(majit_ir::descr::interned_array_gccache_key(
+            LIST_INT_ITEMS_ARRAY,
+        ))
+    } else if *arr == Array::gc(LowLevelType::Float) {
+        Some(majit_ir::descr::interned_array_gccache_key(
+            LIST_FLOAT_ITEMS_ARRAY,
+        ))
+    } else if *arr == Array::gc(GCREF.clone()) || *arr == Array::gc(OBJECTPTR.clone()) {
+        Some(majit_ir::descr::interned_array_gccache_key(
+            LIST_OBJ_ITEMS_ARRAY,
+        ))
     } else {
-        format!("Vec<{}>", interned_array_item_identity(&of, depth))
-    };
-    if array_len_offset_from_hints(arr).is_none() {
-        identity.push_str(",nolength");
-    }
-    identity
-}
-
-fn is_list_obj_item_ptr(p: &crate::translator::rtyper::lltypesystem::lltype::Ptr) -> bool {
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
-    if !p._needsgc() {
-        return false;
-    }
-    match &p.TO {
-        PtrTarget::Opaque(opaque) if opaque.tag == "GCREF" => true,
-        PtrTarget::Struct(s) if s._name == "object" => true,
-        PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
-            Some(LowLevelType::Opaque(opaque)) if opaque.tag == "GCREF" => true,
-            Some(LowLevelType::Struct(s)) if s._name == "object" => true,
-            _ => false,
-        },
-        _ => false,
+        None
     }
 }
 
-fn interned_array_item_identity(
-    of: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
-    depth: u8,
-) -> String {
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-    if depth > 8 {
-        return "_".to_string();
-    }
-    match of {
-        LowLevelType::Struct(s) => interned_struct_gccache_identity(s, depth),
-        LowLevelType::Ptr(p) => interned_ptr_gccache_identity(p, depth),
-        LowLevelType::Array(arr) => interned_array_gccache_identity_at(arr, depth + 1),
-        LowLevelType::FixedSizeArray(arr) => format!(
-            "FixedSizeArray<{};{}>",
-            interned_array_item_identity(&array_of_lltype_identity(&arr.OF), depth + 1),
-            arr.length
-        ),
-        LowLevelType::Opaque(opaque) => {
-            format!("Opaque<{}:{}>", gckind_spelling(opaque._gckind), opaque.tag)
-        }
-        LowLevelType::ForwardReference(fwd) => match fwd.resolved() {
-            Some(LowLevelType::ForwardReference(_)) | None => "_".to_string(),
-            Some(other) => interned_array_item_identity(&other, depth + 1),
-        },
-        other => try_array_item_spelling(other).unwrap_or_else(|| "_".to_string()),
-    }
+fn is_canonical_list_obj_array(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+) -> bool {
+    interned_list_items_cache_key(arr)
+        == Some(majit_ir::descr::interned_array_gccache_key(
+            majit_jitcode::codewriter::jtransform::LIST_OBJ_ITEMS_ARRAY,
+        ))
 }
 
-fn interned_struct_gccache_identity(
-    s: &crate::translator::rtyper::lltypesystem::lltype::Struct,
-    depth: u8,
-) -> String {
-    if depth > 8 {
-        return s._name.clone();
-    }
-    let mut fields = Vec::with_capacity(s._names.len());
-    for name in &s._names {
-        let Some(ty) = s.getattr_field_type(name) else {
-            continue;
-        };
-        fields.push(format!(
-            "{name}:{}",
-            interned_array_item_identity(&ty, depth + 1)
-        ));
-    }
-    format!("{}{{{}}}", s._name, fields.join(","))
-}
-
-fn interned_ptr_gccache_identity(
-    p: &crate::translator::rtyper::lltypesystem::lltype::Ptr,
-    depth: u8,
-) -> String {
-    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
-    if is_list_obj_item_ptr(p) {
-        return "GCREF".to_string();
-    }
-    let inner = match &p.TO {
-        PtrTarget::Struct(s) => interned_struct_gccache_identity(s, depth + 1),
-        PtrTarget::Array(arr) => interned_array_gccache_identity_at(arr, depth + 1),
-        PtrTarget::FixedSizeArray(arr) => format!(
-            "FixedSizeArray<{};{}>",
-            interned_array_item_identity(&array_of_lltype_identity(&arr.OF), depth + 1),
-            arr.length
-        ),
-        PtrTarget::Opaque(opaque) => {
-            format!("Opaque<{}:{}>", gckind_spelling(opaque._gckind), opaque.tag)
-        }
-        PtrTarget::Func(func) => spell_func_identity(func, depth + 1).unwrap_or_else(|| "_".into()),
-        PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
-            Some(LowLevelType::ForwardReference(_)) | None => "_".to_string(),
-            Some(other) => interned_array_item_identity(&other, depth + 1),
-        },
-    };
-    if p._needsgc() {
-        format!("Ptr<{inner}>")
-    } else {
-        format!("*const {inner}")
+fn interned_array_lltype_hash_key(
+    arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    arr.hash(&mut hasher);
+    match hasher.finish() {
+        0 => 1,
+        h => h,
     }
 }
 
@@ -24806,22 +24749,130 @@ mod tests {
     /// `path_hash` of those names is the same `_cache_array` key
     /// (`descr.py get_array_descr`).
     #[test]
-    fn interned_array_gccache_identity_keeps_list_item_names() {
+    fn interned_array_gccache_key_keeps_list_item_names() {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, GCREF, LowLevelType};
+        use majit_ir::descr::interned_array_gccache_key;
         use majit_jitcode::codewriter::jtransform::{
             LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY,
         };
         assert_eq!(
-            interned_array_gccache_identity(&Array::gc(LowLevelType::Signed)),
-            LIST_INT_ITEMS_ARRAY
+            interned_array_gccache_key_of(&Array::gc(LowLevelType::Signed)),
+            interned_array_gccache_key(LIST_INT_ITEMS_ARRAY)
         );
         assert_eq!(
-            interned_array_gccache_identity(&Array::gc(LowLevelType::Float)),
-            LIST_FLOAT_ITEMS_ARRAY
+            interned_array_gccache_key_of(&Array::gc(LowLevelType::Float)),
+            interned_array_gccache_key(LIST_FLOAT_ITEMS_ARRAY)
         );
         assert_eq!(
-            interned_array_gccache_identity(&Array::gc(GCREF.clone())),
-            LIST_OBJ_ITEMS_ARRAY
+            interned_array_gccache_key_of(&Array::gc(GCREF.clone())),
+            interned_array_gccache_key(LIST_OBJ_ITEMS_ARRAY)
+        );
+    }
+
+    /// `_hints` participate in `LowLevelType.__eq__` / `__hash__`
+    /// (`lltype.py`); two interned ARRAYs that differ only there get
+    /// distinct `_cache_array` Arcs (`descr.py get_array_descr`).
+    #[test]
+    fn interned_arrays_differing_only_in_hints_get_distinct_gccache_arcs() {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        let cc = CallControl::new();
+        let plain = Array::gc(LowLevelType::Signed);
+        let immutable = Array::gc_with_hints(
+            LowLevelType::Signed,
+            vec![("immutable".into(), ConstValue::Bool(true))],
+        );
+        assert_ne!(
+            interned_array_gccache_key_of(&plain),
+            interned_array_gccache_key_of(&immutable)
+        );
+        let (d_plain, _) = cc.arraydescrof_keyed(0, &plain, majit_ir::value::Type::Int, Some(0));
+        let (d_imm, _) = cc.arraydescrof_keyed(1, &immutable, majit_ir::value::Type::Int, Some(0));
+        assert!(!std::sync::Arc::ptr_eq(&d_plain, &d_imm));
+        let ad_plain = d_plain.as_array_descr().expect("plain ArrayDescr");
+        let ad_imm = d_imm.as_array_descr().expect("immutable ArrayDescr");
+        assert_ne!(ad_plain.cache_key(), ad_imm.cache_key());
+    }
+
+    /// `try_array_item_spelling` maps `Char`/`Number(u8)` to `u8` and
+    /// `Address`/`Unsigned` to `usize`; `_cache_array` keys them apart
+    /// (`lltype.py` `LowLevelType.__eq__`).
+    #[test]
+    fn interned_array_gccache_key_distinguishes_spelling_aliases() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let gc_char = Array::gc(LowLevelType::Char);
+        let gc_u8 = Array::gc((*rffi::UCHAR).clone());
+        let gc_addr = Array::gc(LowLevelType::Address);
+        let gc_unsigned = Array::gc(LowLevelType::Unsigned);
+        assert_ne!(
+            interned_array_gccache_key_of(&gc_char),
+            interned_array_gccache_key_of(&gc_u8)
+        );
+        assert_ne!(
+            interned_array_gccache_key_of(&gc_addr),
+            interned_array_gccache_key_of(&gc_unsigned)
+        );
+        let raw_char = Array::new(LowLevelType::Char);
+        let raw_u8 = Array::new((*rffi::UCHAR).clone());
+        let raw_addr = Array::new(LowLevelType::Address);
+        let raw_unsigned = Array::new(LowLevelType::Unsigned);
+        assert_ne!(
+            interned_array_gccache_key_of(&raw_char),
+            interned_array_gccache_key_of(&raw_u8)
+        );
+        assert_ne!(
+            interned_array_gccache_key_of(&raw_addr),
+            interned_array_gccache_key_of(&raw_unsigned)
+        );
+    }
+
+    /// `LIST_OBJ_ITEMS_ARRAY` is `Array::gc(GCREF)` / `Array::gc(OBJECTPTR)`
+    /// by lltype equality, not by the struct name `"object"`.
+    #[test]
+    fn interned_array_gccache_key_list_obj_uses_objectptr_equality() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, GCREF, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        use majit_ir::descr::interned_array_gccache_key;
+        use majit_jitcode::codewriter::jtransform::LIST_OBJ_ITEMS_ARRAY;
+        let list_obj = interned_array_gccache_key(LIST_OBJ_ITEMS_ARRAY);
+        assert_eq!(
+            interned_array_gccache_key_of(&Array::gc(GCREF.clone())),
+            list_obj
+        );
+        assert_eq!(
+            interned_array_gccache_key_of(&Array::gc(OBJECTPTR.clone())),
+            list_obj
+        );
+        let fake_object = Array::gc(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::gc(
+                "object",
+                vec![("x".into(), LowLevelType::Signed)],
+            )),
+        })));
+        assert_ne!(interned_array_gccache_key_of(&fake_object), list_obj);
+        let cc = CallControl::new();
+        let gcref_arr = Array::gc(GCREF.clone());
+        let objectptr_arr = Array::gc(OBJECTPTR.clone());
+        let (d_gcref, _) =
+            cc.arraydescrof_keyed(0, &gcref_arr, majit_ir::value::Type::Ref, Some(0));
+        let (d_objectptr, _) =
+            cc.arraydescrof_keyed(1, &objectptr_arr, majit_ir::value::Type::Ref, Some(0));
+        assert!(std::sync::Arc::ptr_eq(&d_gcref, &d_objectptr));
+    }
+
+    /// Independently constructed equal ARRAYs hash to the same
+    /// `_cache_array` key (`lltype.py` `LowLevelType.__hash__`).
+    #[test]
+    fn interned_array_gccache_key_is_deterministic() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        let a = Array::gc(LowLevelType::Char);
+        let b = Array::gc(LowLevelType::Char);
+        assert_eq!(
+            interned_array_gccache_key_of(&a),
+            interned_array_gccache_key_of(&b)
         );
     }
 
@@ -24944,9 +24995,7 @@ mod tests {
         assert_eq!(
             key,
             Some(DescrSetMember::Array {
-                array_id: majit_ir::descr::interned_array_gccache_key(
-                    &interned_array_gccache_identity(&gcarray_char())
-                ),
+                array_id: interned_array_gccache_key_of(&gcarray_char()),
             })
         );
     }
