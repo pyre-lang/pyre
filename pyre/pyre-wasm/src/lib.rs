@@ -808,214 +808,304 @@ fn install_wasm_print_hook() {
     });
 }
 
+#[cfg(feature = "web")]
+static WEB_INIT: Once = Once::new();
+
+#[cfg(feature = "web")]
+static WEB_IMPORTLIB_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "web")]
+static WEB_JIT_WARMED: Once = Once::new();
+
+/// One-time runtime setup for the persistent `web` interpreter.
+///
+/// Unlike `wasm-host` (one-shot execution per module instance), the browser
+/// embedder keeps a single interpreter alive across `run_python` calls.
+/// Running module registration, VFS mounting, `ExecutionContext` allocation,
+/// and `sys` import once avoids ~3–5 ms of redundant work (and duplicate
+/// `sys.path` entries) on every `run_python` invocation.
+///
+/// `init_importlib_bootstrap` is tracked separately via `WEB_IMPORTLIB_READY`
+/// so a bootstrap failure is neither cleared from `ERR_BUF` nor permanently
+/// suppressed on later calls.
+#[cfg(feature = "web")]
+fn ensure_web_initialized() -> pyre_interpreter::ExecutionContextRef {
+    WEB_INIT.call_once(|| {
+        install_panic_hook();
+        pyre_module::register();
+        pyre_jit::eval::init_jit_hooks();
+        pyre_interpreter::importing::install_builtin_modules();
+        pyre_interpreter::importing::mount_embedded_stdlib(std::path::Path::new("/lib-python/3"));
+        #[cfg(target_arch = "wasm32")]
+        web_clock::install();
+        install_wasm_print_hook();
+
+        let execution_context = pyre_interpreter::alloc_execution_context();
+        pyre_interpreter::call::set_last_exec_ctx(execution_context.as_ptr());
+        unsafe {
+            let ec_ptr = execution_context.as_mut_ptr();
+            (*ec_ptr).install_user_del_action();
+            pyre_interpreter::module::signal::interp_signal::install_signal_handling(&mut *ec_ptr);
+        }
+        pyre_interpreter::call::register_build_class();
+        let (canonical, main_module) =
+            pyre_interpreter::app_main::prepare_main_module(&execution_context);
+        let ns_roots = pyre_object::gc_roots::push_roots();
+        let ns_base = ns_roots.pin_roots(&[canonical, main_module]);
+        pyre_interpreter::importing::set_sys_argv(&[std::ffi::OsString::from("")]);
+        let _ = pyre_interpreter::importing::importhook(
+            rustpython_wtf8::Wtf8::new("sys"),
+            ns_roots.get(ns_base),
+            pyre_object::PY_NULL,
+            0,
+            pyre_interpreter::call::getexecutioncontext(),
+        );
+        drop(ns_roots);
+    });
+    let ec_ptr = pyre_interpreter::call::getexecutioncontext();
+    // SAFETY: `WEB_INIT` allocated a non-moving GC `ExecutionContext` and
+    // published it in `LAST_EXEC_CTX` / `EXECUTION_CONTEXTS`.
+    unsafe { pyre_interpreter::ExecutionContextRef::from_ptr(ec_ptr as *mut _) }
+}
+
 /// Run a Python source string and return the output as a string.
 ///
 /// Host-agnostic core shared by the `web` (wasm-bindgen) and `wasm-host`
 /// (C-ABI) entry points below.
 #[cfg(any(feature = "web", feature = "wasm-host"))]
 fn run_python_impl(source: &str) -> String {
-    install_panic_hook();
-    // Published targets match the descr FUNC and take the word stub. The host
-    // hook remains for a callee with no single wasm function type, or a host
-    // import outside the guest table.
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
-    majit_backend_wasm::install_residual_host_call();
-    // Optional-module rclass aliases must be installed before the collector
-    // is built: `init_jit_hooks` / `build_gc` snapshots the alias census.
-    pyre_module::register();
-    // Eagerly install pyre-jit's hooks (pyrex real_main does the same at
-    // boot): the dict `eq_w` / `hash_w` / `hash_str` /
-    // `compares_by_identity` trampolines must be live before
-    // `install_builtin_modules` / `import` builds the first str- or
-    // object-keyed dict, not only after the first JIT-traced bytecode
-    // (`dict_eq_hook::missing_hash_hook` fails fast otherwise).
-    pyre_jit::eval::init_jit_hooks();
-    // Resolve the launcher options before the first `import sys`, as
-    // `pyrex real_main` does. There is no command line here, so every option
-    // starts at its default and only the environment the embedder handed over
-    // folds in — which is why the table has to be installed first.
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
-    {
-        use pyre_interpreter::launch_env::{self, LaunchFlags};
-        // The host installed one environment. The launcher fold still takes
-        // its snapshot through `set_launch_env`; that snapshot is this map,
-        // not a third table.
-        launch_env::set_launch_env(majit_metainterp::jit_env::entries());
-        // `-B`, because the seam this target sees a filesystem through reads
-        // and does not write.  The source loader would otherwise try to cache
-        // the bytecode of every module it compiles, and `_write_atomic` reaches
-        // for `posix.open`, which no read-only `posix` publishes.
-        let flags = LaunchFlags {
-            dont_write_bytecode: true,
-            ..LaunchFlags::default()
-        };
-        match launch_env::finalize(flags) {
-            Ok(flags) => {
-                pyre_interpreter::importing::set_no_site(flags.no_site);
-                pyre_interpreter::importing::set_runtime_flags(&flags);
-            }
-            Err(e) => {
-                // A configuration error is fatal before the interpreter
-                // exists; the guest cannot exit a process, so it reports the
-                // same banner on fd 2 and returns the same status.
-                install_wasm_print_hook();
-                OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
-                ERR_BUF.with(|buf| buf.borrow_mut().clear());
-                pyre_interpreter::host_seam::emit_stderr(e.banner().as_bytes());
-                EXIT_CODE.with(|c| c.set(1));
-                return String::new();
-            }
-        }
-    }
-    // `init_sys_path` registers the builtin modules and stages the startup
-    // `sys.path[0]` -- the script's directory, or `""` for source handed over
-    // without a name -- which `import_site` prepends once `site` has run, as
-    // `pyrex` does.
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
-    {
-        let script_dir = SCRIPT_PATH
-            .with(|p| p.borrow().clone())
-            .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
-            .unwrap_or_default();
-        pyre_interpreter::importing::init_sys_path(&script_dir, Some(script_dir.as_os_str()));
-    }
-    #[cfg(not(all(target_arch = "wasm32", feature = "wasm-host")))]
-    pyre_interpreter::importing::install_builtin_modules();
-    // Give the import machinery a source of module bytes. The browser has no
-    // filesystem, so the web build serves the embedded stdlib closure from an
-    // in-memory VFS; the native-host (`wasm-host`) build reads the host filesystem
-    // through `pyre_host.*` imports the runner satisfies.
     #[cfg(feature = "web")]
-    {
-        pyre_interpreter::importing::mount_embedded_stdlib(std::path::Path::new("/lib-python/3"));
-        #[cfg(target_arch = "wasm32")]
-        web_clock::install();
-    }
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
-    {
-        host_fs_provider::install();
-        host_clock::install();
-    }
-    install_wasm_print_hook();
-    OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
-    ERR_BUF.with(|buf| buf.borrow_mut().clear());
-    EXIT_CODE.with(|c| c.set(0));
-
-    let execution_context = pyre_interpreter::alloc_execution_context();
-    // Seed the TLS execution-context slot (pyrex real_main does the same at
-    // boot). `getexecutioncontext().gettopframe()` must be live so a residual
-    // `bh_call_fn_impl` from a blackhole resume — e.g. a `print(...)` after a
-    // JIT-compiled loop — can resolve its parent frame instead of tripping the
-    // fail-fast topframe assert.
-    pyre_interpreter::call::set_last_exec_ctx(execution_context.as_ptr());
-    // objspace.py `space.user_del_action`: the queue every registered
-    // finalizer's trigger fires into (`finalizer_queue_trigger` reads
-    // `ec.user_del_action`).  Without it the pointer stays null and the trigger
-    // returns silently, so NOTHING is ever finalized on this entry point — no
-    // `__del__`, no generator `finally`, not even under an explicit
-    // `gc.collect()`.  `pyrex::setup_exec_context` installs it at boot; this
-    // entry point is the other launcher and needs the same step.
-    unsafe {
-        let ec_ptr = execution_context.as_mut_ptr();
-        (*ec_ptr).install_user_del_action();
-        // The same step for the other periodic action: without it the ticker
-        // cell is unregistered and `CheckSignalAction` never runs, so a
-        // handler `signal.signal` recorded has nothing to deliver it -- which
-        // on this target is the only delivery there is.  It also installs the
-        // startup `SIGINT` handler, so `getsignal(SIGINT)` names
-        // `default_int_handler` here as it does natively.
-        pyre_interpreter::module::signal::interp_signal::install_signal_handling(&mut *ec_ptr);
-    }
-    // Register the __build_class__ callback. Class construction resolves the
-    // live frame from the execution-context slot seeded above.
-    pyre_interpreter::call::register_build_class();
-    // `app_main.py` creates `__main__` and registers it in `sys.modules`
-    // before anything else runs, as `pyrex run_source` does: the module
-    // aliases the globals dict the program will run in, so
-    // `__main__.__dict__`, `globals()` and `function.__globals__` share one
-    // identity, and `sys.modules['__main__']` / `import __main__` resolve.
-    let (canonical, main_module) =
-        pyre_interpreter::app_main::prepare_main_module(&execution_context);
-    // `w_module_dict_new` is `malloc_fixedsize`; the header can move.
-    // Reload both words from these slots after every collecting call
-    // (`framework.py` `pop_roots`), matching pyrex `MainNs`.
-    let ns_roots = pyre_object::gc_roots::push_roots();
-    let ns_base = ns_roots.pin_roots(&[canonical, main_module]);
-
-    let script_path = SCRIPT_PATH.with(|p| p.borrow().clone());
-    let main_file = script_path.clone();
-
-    // `sys.argv[0]` is the script, as `pymain_run_file` sets it, and `''` when
-    // the guest was handed source with no name -- which is what `Py_Initialize`
-    // leaves behind and what `unittest.main()` reads for its program name.  An
-    // empty `sys.argv` is not a shape any launcher produces.
-    //
-    // Last before `sys` is built: the list this hands over is held in a plain
-    // cell until then, and nothing roots it while it waits there, so the fewer
-    // allocations in between the better.
-    pyre_interpreter::importing::set_sys_argv(&[std::ffi::OsString::from(
-        script_path.unwrap_or_default(),
-    )]);
-
-    // Create `sys` before user code runs, as `run_script_path` does. Nothing on
-    // this entry point imports it otherwise, and the interpreter reads it
-    // directly for its own work: `_warnings.show_warning` writes through
-    // `sys.stderr` and gives up silently when the module is absent, so every
-    // warning raised before the first `import sys` disappeared.
-    let _ = pyre_interpreter::importing::importhook(
-        rustpython_wtf8::Wtf8::new("sys"),
-        ns_roots.get(ns_base),
-        pyre_object::PY_NULL,
-        0,
-        pyre_interpreter::call::getexecutioncontext(),
-    );
-
-    // pylifecycle.c init_importlib, the step `run_script_path` runs before
-    // `site`: install the importlib bootstrap so `builtins.__import__` routes
-    // imports through `sys.meta_path` / `sys.path_hooks` from the first user
-    // statement. Without it `sys.modules` holds no `_frozen_importlib` and
-    // every import on this launcher is served natively, so `sys.meta_path`
-    // stays empty and no module carries a real `__spec__`.
-    //
-    // A failure (no reachable stdlib) is non-fatal, as it is natively: the
-    // native importer keeps serving imports, the minimal-importer role.
-    if let Err(e) = pyre_interpreter::importing::init_importlib_bootstrap(
-        ns_roots.get(ns_base),
-        pyre_interpreter::call::getexecutioncontext(),
-    ) {
-        pyre_interpreter::host_seam::emit_stderr(
-            format!("pyre: importlib bootstrap failed: {}\n", e.message_text()).as_bytes(),
-        );
-    }
-
-    // `__spec__` / `__package__` / `__doc__`, and `__file__` / `__cached__`
-    // for a script run by path.
-    pyre_interpreter::app_main::seed_main_module_attrs(
-        ns_roots.get(ns_base),
-        ns_roots.get(ns_base + 1),
-        main_file.as_deref(),
-    );
-
-    // `app_main.py` binds `__main__.__loader__` and then imports `site` before
-    // the program runs, as `pyrex run_source` does.
-    #[cfg(all(target_arch = "wasm32", feature = "wasm-host"))]
-    {
-        let ec_ptr = pyre_interpreter::call::getexecutioncontext();
-        pyre_interpreter::app_main::seed_main_loader(
-            ns_roots.get(ns_base),
-            main_file.as_deref(),
-            false,
-            ec_ptr,
-        );
-        if !pyre_interpreter::app_main::import_site(
-            pyre_interpreter::importing::no_site_flag(),
-            ns_roots.get(ns_base),
-            ec_ptr,
-        ) {
-            EXIT_CODE.with(|c| c.set(1));
-            return OUTPUT_BUF.with(|buf| buf.borrow().clone());
+    let (execution_context, ns_roots, ns_base) = {
+        OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
+        ERR_BUF.with(|buf| buf.borrow_mut().clear());
+        EXIT_CODE.with(|c| c.set(0));
+        let execution_context = ensure_web_initialized();
+        let (canonical, main_module) =
+            pyre_interpreter::app_main::prepare_main_module(&execution_context);
+        let ns_roots = pyre_object::gc_roots::push_roots();
+        let ns_base = ns_roots.pin_roots(&[canonical, main_module]);
+        if !WEB_IMPORTLIB_READY.load(std::sync::atomic::Ordering::Acquire) {
+            match pyre_interpreter::importing::init_importlib_bootstrap(
+                ns_roots.get(ns_base),
+                pyre_interpreter::call::getexecutioncontext(),
+            ) {
+                Ok(()) => WEB_IMPORTLIB_READY.store(true, std::sync::atomic::Ordering::Release),
+                Err(e) => {
+                    pyre_interpreter::host_seam::emit_stderr(
+                        format!("pyre: importlib bootstrap failed: {}\n", e.message_text())
+                            .as_bytes(),
+                    );
+                }
+            }
         }
-    }
+        pyre_interpreter::app_main::seed_main_module_attrs(
+            ns_roots.get(ns_base),
+            ns_roots.get(ns_base + 1),
+            None,
+        );
+        (execution_context, ns_roots, ns_base)
+    };
+
+    #[cfg(feature = "wasm-host")]
+    let (execution_context, ns_roots, ns_base) = {
+        install_panic_hook();
+        // Published targets match the descr FUNC and take the word stub. The host
+        // hook remains for a callee with no single wasm function type, or a host
+        // import outside the guest table.
+        #[cfg(target_arch = "wasm32")]
+        majit_backend_wasm::install_residual_host_call();
+        // Optional-module rclass aliases must be installed before the collector
+        // is built: `init_jit_hooks` / `build_gc` snapshots the alias census.
+        pyre_module::register();
+        // Eagerly install pyre-jit's hooks (pyrex real_main does the same at
+        // boot): the dict `eq_w` / `hash_w` / `hash_str` /
+        // `compares_by_identity` trampolines must be live before
+        // `install_builtin_modules` / `import` builds the first str- or
+        // object-keyed dict, not only after the first JIT-traced bytecode
+        // (`dict_eq_hook::missing_hash_hook` fails fast otherwise).
+        pyre_jit::eval::init_jit_hooks();
+        // Resolve the launcher options before the first `import sys`, as
+        // `pyrex real_main` does. There is no command line here, so every option
+        // starts at its default and only the environment the embedder handed over
+        // folds in — which is why the table has to be installed first.
+        #[cfg(target_arch = "wasm32")]
+        {
+            use pyre_interpreter::launch_env::{self, LaunchFlags};
+            // The host installed one environment. The launcher fold still takes
+            // its snapshot through `set_launch_env`; that snapshot is this map,
+            // not a third table.
+            launch_env::set_launch_env(majit_metainterp::jit_env::entries());
+            // `-B`, because the seam this target sees a filesystem through reads
+            // and does not write.  The source loader would otherwise try to cache
+            // the bytecode of every module it compiles, and `_write_atomic` reaches
+            // for `posix.open`, which no read-only `posix` publishes.
+            let flags = LaunchFlags {
+                dont_write_bytecode: true,
+                ..LaunchFlags::default()
+            };
+            match launch_env::finalize(flags) {
+                Ok(flags) => {
+                    pyre_interpreter::importing::set_no_site(flags.no_site);
+                    pyre_interpreter::importing::set_runtime_flags(&flags);
+                }
+                Err(e) => {
+                    // A configuration error is fatal before the interpreter
+                    // exists; the guest cannot exit a process, so it reports the
+                    // same banner on fd 2 and returns the same status.
+                    install_wasm_print_hook();
+                    OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
+                    ERR_BUF.with(|buf| buf.borrow_mut().clear());
+                    pyre_interpreter::host_seam::emit_stderr(e.banner().as_bytes());
+                    EXIT_CODE.with(|c| c.set(1));
+                    return String::new();
+                }
+            }
+        }
+        // `init_sys_path` registers the builtin modules and stages the startup
+        // `sys.path[0]` -- the script's directory, or `""` for source handed over
+        // without a name -- which `import_site` prepends once `site` has run, as
+        // `pyrex` does.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let script_dir = SCRIPT_PATH
+                .with(|p| p.borrow().clone())
+                .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
+                .unwrap_or_default();
+            pyre_interpreter::importing::init_sys_path(&script_dir, Some(script_dir.as_os_str()));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        pyre_interpreter::importing::install_builtin_modules();
+        // Give the import machinery a source of module bytes. The native-host
+        // (`wasm-host`) build reads the host filesystem through `pyre_host.*`
+        // imports the runner satisfies.
+        #[cfg(target_arch = "wasm32")]
+        {
+            host_fs_provider::install();
+            host_clock::install();
+        }
+        install_wasm_print_hook();
+        OUTPUT_BUF.with(|buf| buf.borrow_mut().clear());
+        ERR_BUF.with(|buf| buf.borrow_mut().clear());
+        EXIT_CODE.with(|c| c.set(0));
+
+        let execution_context = pyre_interpreter::alloc_execution_context();
+        // Seed the TLS execution-context slot (pyrex real_main does the same at
+        // boot). `getexecutioncontext().gettopframe()` must be live so a residual
+        // `bh_call_fn_impl` from a blackhole resume — e.g. a `print(...)` after a
+        // JIT-compiled loop — can resolve its parent frame instead of tripping the
+        // fail-fast topframe assert.
+        pyre_interpreter::call::set_last_exec_ctx(execution_context.as_ptr());
+        // objspace.py `space.user_del_action`: the queue every registered
+        // finalizer's trigger fires into (`finalizer_queue_trigger` reads
+        // `ec.user_del_action`).  Without it the pointer stays null and the trigger
+        // returns silently, so NOTHING is ever finalized on this entry point — no
+        // `__del__`, no generator `finally`, not even under an explicit
+        // `gc.collect()`.  `pyrex::setup_exec_context` installs it at boot; this
+        // entry point is the other launcher and needs the same step.
+        unsafe {
+            let ec_ptr = execution_context.as_mut_ptr();
+            (*ec_ptr).install_user_del_action();
+            // The same step for the other periodic action: without it the ticker
+            // cell is unregistered and `CheckSignalAction` never runs, so a
+            // handler `signal.signal` recorded has nothing to deliver it -- which
+            // on this target is the only delivery there is.  It also installs the
+            // startup `SIGINT` handler, so `getsignal(SIGINT)` names
+            // `default_int_handler` here as it does natively.
+            pyre_interpreter::module::signal::interp_signal::install_signal_handling(&mut *ec_ptr);
+        }
+        // Register the __build_class__ callback. Class construction resolves the
+        // live frame from the execution-context slot seeded above.
+        pyre_interpreter::call::register_build_class();
+        // `app_main.py` creates `__main__` and registers it in `sys.modules`
+        // before anything else runs, as `pyrex run_source` does: the module
+        // aliases the globals dict the program will run in, so
+        // `__main__.__dict__`, `globals()` and `function.__globals__` share one
+        // identity, and `sys.modules['__main__']` / `import __main__` resolve.
+        let (canonical, main_module) =
+            pyre_interpreter::app_main::prepare_main_module(&execution_context);
+        // `w_module_dict_new` is `malloc_fixedsize`; the header can move.
+        // Reload both words from these slots after every collecting call
+        // (`framework.py` `pop_roots`), matching pyrex `MainNs`.
+        let ns_roots = pyre_object::gc_roots::push_roots();
+        let ns_base = ns_roots.pin_roots(&[canonical, main_module]);
+
+        let script_path = SCRIPT_PATH.with(|p| p.borrow().clone());
+        let main_file = script_path.clone();
+
+        // `sys.argv[0]` is the script, as `pymain_run_file` sets it, and `''` when
+        // the guest was handed source with no name -- which is what `Py_Initialize`
+        // leaves behind and what `unittest.main()` reads for its program name.  An
+        // empty `sys.argv` is not a shape any launcher produces.
+        //
+        // Last before `sys` is built: the list this hands over is held in a plain
+        // cell until then, and nothing roots it while it waits there, so the fewer
+        // allocations in between the better.
+        pyre_interpreter::importing::set_sys_argv(&[std::ffi::OsString::from(
+            script_path.unwrap_or_default(),
+        )]);
+
+        // Create `sys` before user code runs, as `run_script_path` does. Nothing on
+        // this entry point imports it otherwise, and the interpreter reads it
+        // directly for its own work: `_warnings.show_warning` writes through
+        // `sys.stderr` and gives up silently when the module is absent, so every
+        // warning raised before the first `import sys` disappeared.
+        let _ = pyre_interpreter::importing::importhook(
+            rustpython_wtf8::Wtf8::new("sys"),
+            ns_roots.get(ns_base),
+            pyre_object::PY_NULL,
+            0,
+            pyre_interpreter::call::getexecutioncontext(),
+        );
+
+        // pylifecycle.c init_importlib, the step `run_script_path` runs before
+        // `site`: install the importlib bootstrap so `builtins.__import__` routes
+        // imports through `sys.meta_path` / `sys.path_hooks` from the first user
+        // statement. Without it `sys.modules` holds no `_frozen_importlib` and
+        // every import on this launcher is served natively, so `sys.meta_path`
+        // stays empty and no module carries a real `__spec__`.
+        //
+        // A failure (no reachable stdlib) is non-fatal, as it is natively: the
+        // native importer keeps serving imports, the minimal-importer role.
+        if let Err(e) = pyre_interpreter::importing::init_importlib_bootstrap(
+            ns_roots.get(ns_base),
+            pyre_interpreter::call::getexecutioncontext(),
+        ) {
+            pyre_interpreter::host_seam::emit_stderr(
+                format!("pyre: importlib bootstrap failed: {}\n", e.message_text()).as_bytes(),
+            );
+        }
+
+        // `__spec__` / `__package__` / `__doc__`, and `__file__` / `__cached__`
+        // for a script run by path.
+        pyre_interpreter::app_main::seed_main_module_attrs(
+            ns_roots.get(ns_base),
+            ns_roots.get(ns_base + 1),
+            main_file.as_deref(),
+        );
+
+        // `app_main.py` binds `__main__.__loader__` and then imports `site` before
+        // the program runs, as `pyrex run_source` does.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ec_ptr = pyre_interpreter::call::getexecutioncontext();
+            pyre_interpreter::app_main::seed_main_loader(
+                ns_roots.get(ns_base),
+                main_file.as_deref(),
+                false,
+                ec_ptr,
+            );
+            if !pyre_interpreter::app_main::import_site(
+                pyre_interpreter::importing::no_site_flag(),
+                ns_roots.get(ns_base),
+                ec_ptr,
+            ) {
+                EXIT_CODE.with(|c| c.set(1));
+                return OUTPUT_BUF.with(|buf| buf.borrow().clone());
+            }
+        }
+        (execution_context, ns_roots, ns_base)
+    };
 
     let filename = SCRIPT_PATH.with(|p| p.borrow().clone());
     let filename = filename.as_deref().unwrap_or("<string>");
@@ -1121,6 +1211,17 @@ fn run_python_impl(source: &str) -> String {
 #[cfg(any(feature = "web", feature = "wasm-host"))]
 fn take_stderr() -> Vec<u8> {
     ERR_BUF.with(|buf| std::mem::take(&mut *buf.borrow_mut()))
+}
+
+/// Eagerly bootstrap the interpreter and deserialize JIT metadata so the
+/// caller's first timed `run_python` does not pay one-time startup costs.
+#[cfg(feature = "web")]
+#[wasm_bindgen]
+pub fn warmup() {
+    WEB_JIT_WARMED.call_once(|| {
+        let _ = run_python_impl("s = 0\nfor i in range(1100):\n    s += i\n");
+        let _ = take_stderr();
+    });
 }
 
 /// Browser / JS entry point: marshalled by wasm-bindgen.

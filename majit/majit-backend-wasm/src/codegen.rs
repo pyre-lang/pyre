@@ -8850,12 +8850,10 @@ fn build_function(
                     if result_ty.is_some() {
                         sink.drop();
                     }
-                } else if op.getdescr().is_some()
-                    && !cfg!(all(feature = "web", target_arch = "wasm32"))
-                {
-                    // Browser `jit_glue.js` (`web` on wasm32) reads every
-                    // argument as a low i32 and writes an i32 result.
-                    // `wasm-host` keeps i32/i64/f32/f64, so it still calls.
+                } else if op.getdescr().is_some() {
+                    // Both `wasm-host` and browser `jit_glue.js` (with
+                    // `jit_init_module_sigs`) preserve `i32`/`i64`/`f32`/`f64`
+                    // and `sret` signatures across `jit_call`.
                     let jit_call = jit_call_idx.expect("COND_CALL needs jit_call");
                     let arg_refs: Vec<OpRef> = call_args.iter().map(|arg| arg.to_opref()).collect();
                     emit_residual_trampoline_call(
@@ -8869,11 +8867,6 @@ fn build_function(
                         op,
                         None,
                     )?;
-                } else if cfg!(all(feature = "web", target_arch = "wasm32")) {
-                    return Err(BackendError::Unsupported(
-                        "wasm codegen: COND_CALL has no web trampoline that preserves its signature"
-                            .into(),
-                    ));
                 } else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: COND_CALL has no direct residual signature".into(),
@@ -8989,9 +8982,7 @@ fn build_function(
                     } else if result_ty.is_some() {
                         sink.drop();
                     }
-                } else if op.getdescr().is_some()
-                    && !cfg!(all(feature = "web", target_arch = "wasm32"))
-                {
+                } else if op.getdescr().is_some() {
                     let jit_call = jit_call_idx.expect("COND_CALL_VALUE needs jit_call");
                     let arg_refs: Vec<OpRef> = call_args.iter().map(|arg| arg.to_opref()).collect();
                     emit_residual_trampoline_call(
@@ -9005,11 +8996,6 @@ fn build_function(
                         op,
                         has_result.then_some(vi),
                     )?;
-                } else if cfg!(all(feature = "web", target_arch = "wasm32")) {
-                    return Err(BackendError::Unsupported(
-                        "wasm codegen: COND_CALL_VALUE has no web trampoline that preserves its signature"
-                            .into(),
-                    ));
                 } else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: COND_CALL_VALUE has no direct residual signature".into(),
