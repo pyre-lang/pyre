@@ -892,8 +892,8 @@ struct FrameWriteBarrier {
     type_idx: u32,
     flag_byteofs: i32,
     if_flag: u8,
-    /// Function index of the outlined body. `None` emits the body here,
-    /// which is also how that function is built.
+    /// Function index of the outlined slow path. `None` emits the slow
+    /// path at this site.
     helper: Option<u32>,
 }
 
@@ -2830,13 +2830,8 @@ fn emit_frame_write_barrier(sink: &mut PeepSink<'_, '_>) {
     let Some(wb) = sink.frame_wb else {
         return;
     };
-    // The flag test does not depend on the call site. A hot trace calls one
-    // copy of this body; local 0 is the items base on both sides.
-    if let Some(helper) = wb.helper {
-        sink.local_get(0);
-        sink.call(helper);
-        return;
-    }
+    // assembler.py `_write_barrier_fastpath`: TEST8 the flag at the site;
+    // only the NZ path is a helper (`WriteBarrierSlowPath`).
     sink.local_get(0);
     sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
     sink.i32_sub();
@@ -2846,6 +2841,16 @@ fn emit_frame_write_barrier(sink: &mut PeepSink<'_, '_>) {
     sink.i32_const(i32::from(wb.if_flag));
     sink.i32_and();
     sink.if_(BlockType::Empty);
+    if let Some(helper) = wb.helper {
+        sink.local_get(0);
+        sink.call(helper);
+    } else {
+        emit_frame_wb_slow_path(sink, wb);
+    }
+    sink.end();
+}
+
+fn emit_frame_wb_slow_path(sink: &mut PeepSink<'_, '_>, wb: FrameWriteBarrier) {
     sink.local_get(0);
     sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
     sink.i32_sub();
@@ -2853,7 +2858,6 @@ fn emit_frame_write_barrier(sink: &mut PeepSink<'_, '_>) {
     sink.i32_const(wb.fn_ptr as i32);
     sink.call_indirect(0, wb.type_idx);
     sink.drop();
-    sink.end();
 }
 
 /// Date a use at `at` unless it is an owner-defined value leaking into an
@@ -6250,18 +6254,19 @@ fn build_label_param_shim(frame: FrameGeometry, wide_func_idx: u32) -> Function 
 /// Charging it here keeps the near-break-even counts out.
 const SPILL_HELPER_FIXED_INSTRS: usize = 40;
 
-/// Operators in the inline frame-barrier body (`emit_frame_write_barrier`
-/// with no helper), and in the `local.get 0; call` site that replaces it.
-const FRAME_WB_BODY_OPS: usize = 17;
+/// Slow-path operators inside the flag test's `if`
+/// (`emit_frame_wb_slow_path`).
+const FRAME_WB_SLOW_OPS: usize = 7;
+/// `local.get 0; call helper` that replaces the slow path when outlined.
 const FRAME_WB_CALL_OPS: usize = 2;
 
-/// `_reload_frame_if_necessary` tails into `_write_barrier_fastpath` at every
-/// collecting site. The flag test and the helper `call_indirect` do not
-/// depend on which call just returned, so one `(param i32)` function can hold
-/// them. Admitted only when the copied operators pay for that function; the
-/// fixed cost is [`SPILL_HELPER_FIXED_INSTRS`].
+/// assembler.py `_write_barrier_fastpath` tests the flag at every site.
+/// The slow-path `call_indirect` does not depend on which call just
+/// returned, so one `(param i32)` function can hold it. The test stays in
+/// the caller. Admitted only when the copied slow-path operators pay for
+/// that function; the fixed cost is [`SPILL_HELPER_FIXED_INSTRS`].
 fn outline_frame_write_barrier(sites: usize) -> bool {
-    sites * (FRAME_WB_BODY_OPS - FRAME_WB_CALL_OPS) > FRAME_WB_BODY_OPS + SPILL_HELPER_FIXED_INSTRS
+    sites * (FRAME_WB_SLOW_OPS - FRAME_WB_CALL_OPS) > FRAME_WB_SLOW_OPS + SPILL_HELPER_FIXED_INSTRS
 }
 
 /// Fail-argument counts worth a shared spill function, from the guard exits
@@ -6333,14 +6338,14 @@ fn build_spill_helper(arity: usize) -> Function {
     func
 }
 
-/// The outlined `_write_barrier_fastpath` for a frame. Parameter 0 is the
-/// items base the trace passes from local 0.
+/// The outlined NZ slow path of `_write_barrier_fastpath`. Parameter 0 is
+/// the items base the trace passes from local 0. The flag test stays at
+/// the call site.
 fn build_frame_wb_helper(wb: FrameWriteBarrier) -> Function {
     let mut func = Function::new(Vec::new());
     let mut raw_sink = func.instructions();
     let mut sink = PeepSink::new(&mut raw_sink);
-    sink.frame_wb = Some(FrameWriteBarrier { helper: None, ..wb });
-    emit_frame_write_barrier(&mut sink);
+    emit_frame_wb_slow_path(&mut sink, wb);
     sink.end();
     sink.flush();
     drop(sink);

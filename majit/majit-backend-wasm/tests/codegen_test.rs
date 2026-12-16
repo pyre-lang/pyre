@@ -1599,24 +1599,37 @@ fn jitframe_barrier_checks_flags_and_reserves_arity_one_for_zero_argument_residu
 }
 
 #[test]
-fn jitframe_barrier_outlines_when_many_sites_collect() {
+fn jitframe_barrier_stays_inline_at_six_sites() {
     const WB_TARGET: i64 = 127;
-    // Past `outline_frame_write_barrier`: 6 * (17 - 2) > 17 + 40.
+    // Below `outline_frame_write_barrier`: 6 * (7 - 2) = 30, 7 + 40 = 47.
     let bytes = module_with_collecting_calls(6);
+    validate_wasm(&bytes);
+    let bodies = code_bodies(&bytes);
+    assert_eq!(bodies.len(), 1);
+    let flag = i32::from(codegen::WriteBarrierHelpers::for_current_gc(WB_TARGET, 0).if_flag);
+    assert_eq!(frame_barrier_flag_checks(&bodies[0], flag), 6);
+    assert_eq!(direct_write_barrier_call_count(&bytes, WB_TARGET as i32), 6);
+}
+
+#[test]
+fn jitframe_barrier_outlines_slow_path_when_many_sites_collect() {
+    const WB_TARGET: i64 = 127;
+    // Past `outline_frame_write_barrier`: 12 * (7 - 2) > 7 + 40.
+    let bytes = module_with_collecting_calls(12);
     validate_wasm(&bytes);
     let bodies = code_bodies(&bytes);
     assert_eq!(bodies.len(), 2);
     let flag = i32::from(codegen::WriteBarrierHelpers::for_current_gc(WB_TARGET, 0).if_flag);
-    assert_eq!(frame_barrier_flag_checks(&bodies[0], flag), 0);
-    assert_eq!(frame_barrier_flag_checks(&bodies[1], flag), 1);
-    // The helper body is `FRAME_WB_BODY_OPS` plus the function `end`.
-    assert_eq!(bodies[1].len(), 18);
+    assert_eq!(frame_barrier_flag_checks(&bodies[0], flag), 12);
+    assert_eq!(frame_barrier_flag_checks(&bodies[1], flag), 0);
+    // Helper body is the slow path plus the function `end`.
+    assert_eq!(bodies[1].len(), 8);
     assert_eq!(direct_write_barrier_call_count(&bytes, WB_TARGET as i32), 1);
     let helper_calls = bodies[0]
         .iter()
         .filter(|op| matches!(op, wasmparser::Operator::Call { function_index: 1 }))
         .count();
-    assert_eq!(helper_calls, 6);
+    assert_eq!(helper_calls, 12);
 }
 
 fn func_import_count(bytes: &[u8]) -> u32 {
