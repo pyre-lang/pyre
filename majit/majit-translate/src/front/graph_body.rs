@@ -2159,6 +2159,223 @@ mod tests {
         );
     }
 
+    /// Generic `dont_look_inside` `fn as_ptr<T>(x: T) -> *mut T`
+    /// instantiated at `u8` and `i8`. The substituted output is the
+    /// unrooted generic `*mut T` token (`ref`). `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    /// / `specialize_argtype` / `FunctionDesc.cachedgraph` /
+    /// `FunctionReprBase.call` key a copy on the argument annotations,
+    /// so each instantiation gets its own `leaf__inst_*` graph.
+    #[test]
+    fn residual_inst_unrooted_ref_output_keys_on_substituted_input_kinds() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_as_ptr_dont_look_inside_llbc(), &["as_ptr"]);
+        let caller = provider.lower_named_for_test(caller_as_ptr_llbc(), &["use_u8", "use_i8"]);
+        assert_eq!(caller.functions.len(), 2, "caller funcobjs");
+        for function in &caller.functions {
+            let _ = function.graph();
+        }
+        let expected_u8 = format!(
+            "as_ptr{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["u8"])
+        );
+        let expected_i8 = format!(
+            "as_ptr{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["i8"])
+        );
+        let mut as_ptr_calls: Vec<&str> = Vec::new();
+        for function in &caller.functions {
+            for op in function
+                .graph()
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+            {
+                let OpKind::Call { target, .. } = &op.kind else {
+                    continue;
+                };
+                let Some(leaf) = call_leaf_name(target) else {
+                    continue;
+                };
+                if leaf == "as_ptr" || leaf.starts_with("as_ptr__") {
+                    as_ptr_calls.push(leaf);
+                }
+            }
+        }
+        let declared = provider.declared_funcobjs();
+        let declared_paths: Vec<String> = declared
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            as_ptr_calls.len(),
+            2,
+            "one Call per instantiation; calls={as_ptr_calls:?} declared={declared_paths:?}"
+        );
+        assert!(
+            as_ptr_calls.contains(&expected_u8.as_str())
+                && as_ptr_calls.contains(&expected_i8.as_str()),
+            "residual Calls name each instantiation; expected={expected_u8} {expected_i8} calls={as_ptr_calls:?} declared={declared_paths:?}"
+        );
+        let spec_of = |leaf: &str| {
+            declared
+                .iter()
+                .find(|decl| decl.path.segments.last().map(String::as_str) == Some(leaf))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "defining crate declared the residual-inst copy; expected={leaf} declared={declared_paths:?}"
+                    )
+                })
+        };
+        let input_ty = |leaf: &str| -> Vec<ValueType> {
+            let spec = spec_of(leaf);
+            spec.graph
+                .header()
+                .block(spec.graph.header().startblock)
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::Input { ty, .. } => Some(ty.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            input_ty(&expected_u8),
+            vec![ValueType::Unsigned],
+            "u8 instantiation Input is the substituted argument; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            input_ty(&expected_i8),
+            vec![ValueType::Int],
+            "i8 instantiation Input is the substituted argument; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            spec_of(&expected_u8).graph.header().return_type.as_deref(),
+            Some("ref"),
+            "u8 instantiation output is unrooted *mut T; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            spec_of(&expected_i8).graph.header().return_type.as_deref(),
+            Some("ref"),
+            "i8 instantiation output is unrooted *mut T; declared={declared_paths:?}"
+        );
+    }
+
+    /// Generic `dont_look_inside` `fn get_fn<T>() -> fn() -> T`
+    /// instantiated at `u8` and `i8`. There is no input, so the
+    /// substituted signature is only the function-pointer output.
+    /// `LowLevelAnnotatorPolicy.lowlevelspecialize` / `specialize_argtype`
+    /// / `FunctionDesc.cachedgraph` / `FunctionReprBase.call` key a copy
+    /// per concrete type-argument tuple, so each instantiation gets its
+    /// own `leaf__inst_*` graph.
+    #[test]
+    fn residual_inst_fn_ptr_output_keys_on_substituted_signature() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_get_fn_dont_look_inside_llbc(), &["get_fn"]);
+        let caller = provider.lower_named_for_test(caller_get_fn_llbc(), &["use_u8", "use_i8"]);
+        assert_eq!(caller.functions.len(), 2, "caller funcobjs");
+        for function in &caller.functions {
+            let _ = function.graph();
+        }
+        let expected_u8 = format!(
+            "get_fn{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["u8"])
+        );
+        let expected_i8 = format!(
+            "get_fn{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["i8"])
+        );
+        let mut get_fn_calls: Vec<&str> = Vec::new();
+        for function in &caller.functions {
+            for op in function
+                .graph()
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+            {
+                let OpKind::Call { target, .. } = &op.kind else {
+                    continue;
+                };
+                let Some(leaf) = call_leaf_name(target) else {
+                    continue;
+                };
+                if leaf == "get_fn" || leaf.starts_with("get_fn__") {
+                    get_fn_calls.push(leaf);
+                }
+            }
+        }
+        let declared = provider.declared_funcobjs();
+        let declared_paths: Vec<String> = declared
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            get_fn_calls.len(),
+            2,
+            "one Call per instantiation; calls={get_fn_calls:?} declared={declared_paths:?}"
+        );
+        assert!(
+            get_fn_calls.contains(&expected_u8.as_str())
+                && get_fn_calls.contains(&expected_i8.as_str()),
+            "residual Calls name each instantiation; expected={expected_u8} {expected_i8} calls={get_fn_calls:?} declared={declared_paths:?}"
+        );
+        let spec_of = |leaf: &str| {
+            declared
+                .iter()
+                .find(|decl| decl.path.segments.last().map(String::as_str) == Some(leaf))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "defining crate declared the residual-inst copy; expected={leaf} declared={declared_paths:?}"
+                    )
+                })
+        };
+        let input_ty = |leaf: &str| -> Vec<ValueType> {
+            let spec = spec_of(leaf);
+            spec.graph
+                .header()
+                .block(spec.graph.header().startblock)
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::Input { ty, .. } => Some(ty.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            input_ty(&expected_u8),
+            Vec::<ValueType>::new(),
+            "u8 instantiation has no Input; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            input_ty(&expected_i8),
+            Vec::<ValueType>::new(),
+            "i8 instantiation has no Input; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            spec_of(&expected_u8).graph.header().return_type.as_deref(),
+            Some("fn:fn() -> u8"),
+            "u8 instantiation output is the substituted function pointer; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            spec_of(&expected_i8).graph.header().return_type.as_deref(),
+            Some("fn:fn() -> i8"),
+            "i8 instantiation output is the substituted function pointer; declared={declared_paths:?}"
+        );
+    }
+
     /// Opaque import of `alloc<T>() -> *mut T` instantiated at a nominal
     /// type that exists only in the caller crate: `remap_generics_to_llbc`
     /// is `remap-adt-foreign-nominal`, a lowering error
@@ -3447,6 +3664,314 @@ mod tests {
                     },
                     call_count(1, "use_i64", &i64_ty),
                     call_count(2, "use_f64", &f64_ty)
+                ],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn defining_as_ptr_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(as_ptr_defining_json().as_bytes())
+            .expect("defining as_ptr dont_look_inside llbc")
+    }
+
+    fn caller_as_ptr_llbc() -> Llbc {
+        Llbc::from_slice(as_ptr_caller_json().as_bytes()).expect("caller as_ptr llbc")
+    }
+
+    fn as_ptr_defining_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "as_ptr"], true),
+                    "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": star_mut_t.clone()},
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 1,
+                            "locals": [local(0, None, &star_mut_t), local(1, Some("x"), &tvar)]
+                        },
+                        "body": [{
+                            "statements": [],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "_jit_look_inside_as_ptr"], true),
+                    "global_kind": "NamedConst",
+                    "ty": {"Scalar": "Bool"},
+                    "value": [{"Bool": false}, {"Scalar": "Bool"}]
+                }],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn as_ptr_caller_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
+        let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+        let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let call_as_ptr = |id: u64, name: &str, arg_ty: &serde_json::Value| {
+            let dest_ty = json!({"RawPtr": [arg_ty.clone(), "Mut"]});
+            json!({
+                "def_id": id,
+                "item_meta": meta(&["caller", name], true),
+                "signature": {"is_unsafe": false, "inputs": [arg_ty], "output": dest_ty.clone()},
+                "body": {"Unstructured": {
+                    "span": span,
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [local(0, None, &dest_ty), local(1, Some("v"), arg_ty)]
+                    },
+                    "body": [
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 0},
+                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
+                                }},
+                                "args": [{"Read": place(1, arg_ty)}]
+                            },
+                            "dest": place(0, &dest_ty),
+                            "target": 2,
+                            "on_unwind": 1
+                        }}}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                    ]
+                }}
+            })
+        };
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "as_ptr"], false),
+                        "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": star_mut_t.clone()},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "T"}],
+                            "const_generics": [],
+                            "trait_clauses": []
+                        },
+                        "body": "Opaque"
+                    },
+                    call_as_ptr(1, "use_u8", &u8_ty),
+                    call_as_ptr(2, "use_i8", &i8_ty)
+                ],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn defining_get_fn_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(get_fn_defining_json().as_bytes())
+            .expect("defining get_fn dont_look_inside llbc")
+    }
+
+    fn caller_get_fn_llbc() -> Llbc {
+        Llbc::from_slice(get_fn_caller_json().as_bytes()).expect("caller get_fn llbc")
+    }
+
+    fn get_fn_defining_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let fn_ptr_t = json!({"FnPtr": {"skip_binder": {
+            "inputs": [],
+            "output": tvar.clone(),
+            "is_unsafe": false
+        }}});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "get_fn"], true),
+                    "signature": {"is_unsafe": false, "inputs": [], "output": fn_ptr_t.clone()},
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 0,
+                            "locals": [local(0, None, &fn_ptr_t)]
+                        },
+                        "body": [{
+                            "statements": [],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "_jit_look_inside_get_fn"], true),
+                    "global_kind": "NamedConst",
+                    "ty": {"Scalar": "Bool"},
+                    "value": [{"Bool": false}, {"Scalar": "Bool"}]
+                }],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn get_fn_caller_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let fn_ptr_t = json!({"FnPtr": {"skip_binder": {
+            "inputs": [],
+            "output": tvar.clone(),
+            "is_unsafe": false
+        }}});
+        let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+        let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let call_get_fn = |id: u64, name: &str, arg_ty: &serde_json::Value| {
+            let dest_ty = json!({"FnPtr": {"skip_binder": {
+                "inputs": [],
+                "output": arg_ty.clone(),
+                "is_unsafe": false
+            }}});
+            json!({
+                "def_id": id,
+                "item_meta": meta(&["caller", name], true),
+                "signature": {"is_unsafe": false, "inputs": [], "output": dest_ty.clone()},
+                "body": {"Unstructured": {
+                    "span": span,
+                    "locals": {
+                        "arg_count": 0,
+                        "locals": [local(0, None, &dest_ty)]
+                    },
+                    "body": [
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 0},
+                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
+                                }},
+                                "args": []
+                            },
+                            "dest": place(0, &dest_ty),
+                            "target": 2,
+                            "on_unwind": 1
+                        }}}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                    ]
+                }}
+            })
+        };
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "get_fn"], false),
+                        "signature": {"is_unsafe": false, "inputs": [], "output": fn_ptr_t.clone()},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "T"}],
+                            "const_generics": [],
+                            "trait_clauses": []
+                        },
+                        "body": "Opaque"
+                    },
+                    call_get_fn(1, "use_u8", &u8_ty),
+                    call_get_fn(2, "use_i8", &i8_ty)
                 ],
                 "global_decls": [],
                 "type_decls": [],
