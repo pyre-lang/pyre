@@ -6939,10 +6939,7 @@ fn parse_single_required(
         &[],
         PY_NULL,
     )?;
-    Ok(
-        crate::argument::scope_array_as_slice(pyre_object::gc_roots::shadow_stack_get(scope_slot))
-            [0],
-    )
+    Ok(crate::argument::scope_load!(scope_slot, 0))
 }
 
 /// Reject `f(x, name=...)` when `name` already arrived positionally.

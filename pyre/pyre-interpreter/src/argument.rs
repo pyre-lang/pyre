@@ -24,6 +24,8 @@ use rustpython_wtf8::{Wtf8, Wtf8Buf};
 /// `FixedObjectArray` used for `locals_cells_stack_w`, so `_parse` and
 /// `parse_into_scope` share the arraydescr. `ll_new_items_array` is the
 /// list-items `ItemsBlock` twin and is crate-private to pyre-object.
+/// A refused allocation is `allocated_or_raise`: MemoryError is pending
+/// and the helper returns null with no host fallback.
 pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
     let arr = unsafe { crate::pyframe::alloc_frame_locals_array_clear(scopelen as i64) };
     if pyre_object::gc_hook::gc_alloc_failed_pending() && arr.is_null() {
@@ -31,39 +33,6 @@ pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray
     } else {
         Ok(arr)
     }
-}
-
-/// Item copy of a `_parse` / `parse_obj` `scope_w` array. Take the
-/// resulting host slice only at the call that consumes it; do not hold
-/// it across an allocation.
-///
-/// Returns a `Vec` (rtyper List) rather than a raw view of the GC
-/// array: a function that yields `from_raw_parts` of `FixedObjectArray`
-/// is rtype-skipped. `#[inline(never)]` plus the copy loop keep this
-/// off AccessDirect `call_with_kwargs_in_ctx_impl`.
-#[inline(never)]
-pub fn scope_array_as_slice(scope_w: PyObjectRef) -> Vec<PyObjectRef> {
-    let roots = pyre_object::gc_roots::push_roots();
-    let slot = roots.publish(&[scope_w]);
-    roots.normalize(slot, 1);
-    let n = {
-        let w = roots.get(slot);
-        if w.is_null() {
-            0
-        } else {
-            unsafe { (*(w as *const FixedObjectArray)).len() }
-        }
-    };
-    let mut out = Vec::with_capacity(n);
-    let w = roots.get(slot);
-    if w.is_null() {
-        return out;
-    }
-    let items = unsafe { (*(w as *const FixedObjectArray)).items_ptr() };
-    for i in 0..n {
-        out.push(unsafe { *items.add(i) });
-    }
-    out
 }
 
 /// The `%T` conversion `oefmt` applies, for the `*args` / `**kwargs` parity
@@ -892,6 +861,10 @@ macro_rules! scope_store {
 }
 
 /// `getarrayitem` of the `_parse` / `parse_into_scope` `scope_w` array.
+///
+/// `rlist.py` `ll_fixed_getitem_fast` / `UnwrapSpec_EmitRun.scopenext`
+/// (`scope_w[n]`). Expanded at the load site so the Get stays in that
+/// body (`reload_gc_twins`).
 macro_rules! scope_load {
     ($scope_slot:expr, $index:expr) => {{
         let arr = pyre_object::gc_roots::shadow_stack_get($scope_slot)
@@ -899,6 +872,7 @@ macro_rules! scope_load {
         unsafe { (*arr).as_slice()[$index] }
     }};
 }
+pub(crate) use scope_load;
 
 /// `make_sure_not_resized` list stored as a raw pointer on this non-GC
 /// `Arguments` struct. Empty is PyPy's `None` / `_ll_prebuilt_empty_array`.
@@ -1918,13 +1892,17 @@ impl Arguments {
             }
 
             // argument.py:302-338 — fill defaults + collect missing names.
-            // `ArgErrMissing.__init__(missing, positional)` takes the name
-            // list `_match_signature` appends here (`signature.argnames[i]`
-            // when `scope_w[i] is None`). `argname_at` is the one-word
-            // form of that name; the residual receives the collection so
-            // `scope_w` does not escape. A host `Vec` here is rvec raw
-            // malloc (`conditional_call`) and is unrewindable; the
-            // collection is a `newlist_clear` GcArray of the boxed names.
+            // `argument.py` `Arguments._match_signature` appends
+            // `signature.argnames[i]` onto a list of the missing count,
+            // then `raise ArgErrMissing(missing_positional, True)` /
+            // `ArgErrMissing(missing, False)`. pyre's `Signature.argnames`
+            // is host `Cow<str>`, so the look-inside body boxes each name
+            // (`w_str_from_storage(signature.argname_at(i))`) into a
+            // `newlist_clear` array of length `missing_pos_n` /
+            // `missing_kw_n`. A refused box is MemoryError
+            // (`gc_alloc_failed_pending`), like an rstr allocation
+            // failure. The residual takes that collection so `scope_w`
+            // does not escape (`ArgErrMissing.__init__`).
             if more_filling {
                 let mut missing_pos_n = 0usize;
                 // argument.py:306-315 — posonly defaults.
@@ -1995,7 +1973,7 @@ impl Arguments {
                         Err(e) => break 'done MatchOutcome::Py(e),
                     };
                     let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
-                    let mut k = 0usize;
+                    let mut n = 0usize;
                     for i in input_argcount..co_argcount {
                         if !scope_load!(scope_slot, i).is_null() {
                             continue;
@@ -2005,10 +1983,13 @@ impl Arguments {
                             continue;
                         }
                         let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() && w_name.is_null() {
+                            break 'done MatchOutcome::Py(crate::runtime_ops::fetch_memory_error());
+                        }
                         let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray;
-                        unsafe { (*arr).set_ref(k, w_name) };
-                        k += 1;
+                        unsafe { (*arr).set_ref(n, w_name) };
+                        n += 1;
                     }
                     break 'done match_signature_missing_err(
                         pyre_object::gc_roots::shadow_stack_get(names_slot)
@@ -2022,16 +2003,19 @@ impl Arguments {
                         Err(e) => break 'done MatchOutcome::Py(e),
                     };
                     let names_slot = pyre_object::gc_roots::pin_roots(&[names_w as PyObjectRef]);
-                    let mut k = 0usize;
+                    let mut n = 0usize;
                     for i in co_argcount..(co_argcount + co_kwonlyargcount) {
                         if !scope_load!(scope_slot, i).is_null() {
                             continue;
                         }
                         let w_name = pyre_object::w_str_from_storage(signature.argname_at(i));
+                        if pyre_object::gc_hook::gc_alloc_failed_pending() && w_name.is_null() {
+                            break 'done MatchOutcome::Py(crate::runtime_ops::fetch_memory_error());
+                        }
                         let arr = pyre_object::gc_roots::shadow_stack_get(names_slot)
                             as *mut FixedObjectArray;
-                        unsafe { (*arr).set_ref(k, w_name) };
-                        k += 1;
+                        unsafe { (*arr).set_ref(n, w_name) };
+                        n += 1;
                     }
                     break 'done match_signature_missing_err(
                         pyre_object::gc_roots::shadow_stack_get(names_slot)
@@ -3122,9 +3106,10 @@ fn too_many_args_err(
 }
 
 /// Residual `ArgErrMissing` builder.
-/// `argument.py` `ArgErrMissing.__init__(missing, positional)`: the
-/// look-inside body already appended `signature.argnames[i]`
-/// (`argname_at` boxed as unicode) for every missing slot.
+/// `argument.py` `Arguments._match_signature` appends boxed
+/// `signature.argnames[i]` then raises `ArgErrMissing(missing, positional)`.
+/// This residual converts each boxed name (`w_str_get_value_opt` /
+/// `w_str_get_wtf8`) for `ArgErrMissing.__init__`.
 #[majit_macros::dont_look_inside]
 fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool) -> MatchOutcome {
     let n = if names_w.is_null() {
@@ -3135,15 +3120,15 @@ fn match_signature_missing_err(names_w: *mut FixedObjectArray, positional: bool)
     let mut missing: Vec<String> = Vec::new();
     for i in 0..n {
         let w_name = unsafe { (*names_w).as_slice()[i] };
-        let name = if w_name.is_null() {
-            String::new()
+        debug_assert!(!w_name.is_null(), "missing-name slot is boxed");
+        if w_name.is_null() {
+            continue;
+        }
+        if let Some(s) = unsafe { pyre_object::w_str_get_value_opt(w_name) } {
+            missing.push(s.to_string());
         } else {
-            match unsafe { pyre_object::w_str_get_value_opt(w_name) } {
-                Some(s) => s.to_string(),
-                None => unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_string(),
-            }
-        };
-        missing.push(name);
+            missing.push(unsafe { pyre_object::w_str_get_wtf8(w_name) }.to_string());
+        }
     }
     MatchOutcome::Shape(ArgErr::Missing {
         missing,
@@ -3264,7 +3249,7 @@ pub const _exception_class_ArgErr: &str = "TooManyMethod(TooMany)";
 #[derive(Debug, Clone)]
 pub enum ArgErr {
     /// argument.py `ArgErrMissing(missing, positional)`.
-    /// Names are copied from the signature's `Cow` argnames; getmsg reads them.
+    /// Names are the boxed missing argnames; getmsg reads them.
     Missing {
         missing: Vec<String>,
         positional: bool,
@@ -4747,5 +4732,103 @@ mod tests {
                 "jit_trace_fnaddrs binding for {suffix} must be nonzero"
             );
         }
+    }
+
+    /// `_parse` with empty positionals, refusing nursery mallocs of
+    /// `refused_type_id`. Other type ids get a headered host block so
+    /// `fetch_memory_error` can still build the `PyError` wrapper.
+    fn parse_err_with_refused_type(
+        refused_type_id: u32,
+        sig: &crate::gateway::Signature,
+    ) -> crate::PyError {
+        use std::cell::Cell;
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        crate::typedef::init_typeobjects();
+        let _ctx = crate::PyExecutionContext::default();
+        thread_local! {
+            static PENDING: Cell<bool> = const { Cell::new(false) };
+            static REFUSED: Cell<u32> = const { Cell::new(0) };
+        }
+        fn raise() {
+            PENDING.with(|p| p.set(true));
+        }
+        fn occurred() -> bool {
+            PENDING.with(Cell::get)
+        }
+        fn refuse(type_id: u32, payload_size: usize) -> pyre_object::gc_hook::GCREF {
+            if type_id == REFUSED.with(Cell::get) {
+                return std::ptr::null_mut();
+            }
+            let header = majit_gc::header::GcHeader::SIZE;
+            let total = header.saturating_add(payload_size.max(1));
+            let layout =
+                std::alloc::Layout::from_size_align(total, majit_gc::header::GcHeader::ALIGN)
+                    .expect("refuse-hook host layout");
+            unsafe {
+                let raw = std::alloc::alloc_zeroed(layout);
+                if raw.is_null() {
+                    std::alloc::handle_alloc_error(layout);
+                }
+                *(raw as *mut majit_gc::header::GcHeader) =
+                    majit_gc::header::GcHeader::new(type_id);
+                raw.add(header) as pyre_object::gc_hook::GCREF
+            }
+        }
+        struct ClearRaise;
+        impl Drop for ClearRaise {
+            fn drop(&mut self) {
+                majit_gc::set_active_raise_memory_error(None);
+                majit_gc::set_active_exception_occurred(None);
+            }
+        }
+        let arguments = Arguments::positional_only(&[]).unwrap();
+        REFUSED.with(|c| c.set(refused_type_id));
+        PENDING.with(|p| p.set(false));
+        majit_gc::set_active_raise_memory_error(Some(raise));
+        majit_gc::set_active_exception_occurred(Some(occurred));
+        let _clear_raise = ClearRaise;
+        pyre_object::gc_hook::register_gc_alloc_stable_hook(refuse);
+        pyre_object::gc_hook::register_gc_alloc_hook(refuse);
+        let err = match arguments._parse(pyre_object::PY_NULL, sig, &[], pyre_object::PY_NULL, 0) {
+            Err(MatchSignatureError::Py(err)) => err,
+            Err(MatchSignatureError::Shape(e)) => {
+                panic!("malloc must fail with MemoryError, got shape {e:?}")
+            }
+            Ok(_) => panic!("malloc must fail with MemoryError"),
+        };
+        pyre_object::gc_hook::clear_gc_alloc_stable_hook();
+        pyre_object::gc_hook::clear_gc_alloc_hook();
+        PENDING.with(|p| p.set(false));
+        REFUSED.with(|c| c.set(0));
+        majit_gc::set_active_raise_memory_error(None);
+        majit_gc::set_active_exception_occurred(None);
+        err
+    }
+
+    /// `_parse` `scope_w = [None] * scopelen` is `_ll_malloc_varsize`
+    /// (`allocated_or_raise`). A refused nursery array leaves MemoryError
+    /// pending and returns that `PyError` instead of aborting.
+    #[test]
+    fn parse_scope_alloc_returns_memory_error_when_gc_array_malloc_fails() {
+        let names = leaked_arg_names("p", 128);
+        let sig = crate::gateway::Signature::new(names, None, None, 0, 0);
+        let err = parse_err_with_refused_type(
+            pyre_object::object_array::PY_OBJECT_ARRAY_GC_TYPE_ID,
+            &sig,
+        );
+        assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
+    }
+
+    /// `_match_signature` boxes each missing name with `w_str_from_storage`.
+    /// A refused `W_UnicodeObject` malloc leaves MemoryError pending and
+    /// returns that `PyError` instead of an empty name. The hook refuses
+    /// only `W_UNICODE_GC_TYPE_ID`; object-array scope/names allocations
+    /// still succeed.
+    #[test]
+    fn match_signature_missing_name_boxing_returns_memory_error_when_str_alloc_fails() {
+        let sig = crate::gateway::Signature::new(vec!["a"], None, None, 0, 0);
+        let err =
+            parse_err_with_refused_type(pyre_object::unicodeobject::W_UNICODE_GC_TYPE_ID, &sig);
+        assert_eq!(err.kind, crate::PyErrorKind::MemoryError);
     }
 }

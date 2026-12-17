@@ -7704,10 +7704,14 @@ pub fn dict_init_or_update_args(
         pyre_object::PY_NULL,
         0,
     )?;
-    // `parse_obj` returns the `_parse` `scope_w` array. Take the slice
-    // ABI only for the two `init_or_update` slots (`w_src`, `w_kwds`).
-    let scope = crate::argument::scope_array_as_slice(scope);
-    let scope_base = pyre_object::gc_roots::pin_roots(&scope);
+    // `parse_obj` returns the `_parse` `scope_w` array.
+    // `init_or_update`: `w_src, w_kwds = __args__.parse_obj(...)` is
+    // `scope_w[0]`, `scope_w[1]` (`UnwrapSpec_EmitRun.scopenext`).
+    let scope_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(scope);
+    let w_src = crate::argument::scope_load!(scope_slot, 0);
+    let w_kwds = crate::argument::scope_load!(scope_slot, 1);
+    let scope_base = pyre_object::gc_roots::pin_roots(&[w_src, w_kwds]);
     let w_src = pyre_object::gc_roots::shadow_stack_get(scope_base);
     if !w_src.is_null() {
         dict_update1(pyre_object::gc_roots::shadow_stack_get(self_slot), w_src)?;
@@ -7998,6 +8002,134 @@ mod dict_method_tests {
             .expect_err("missing key should raise KeyError");
         assert_eq!(err.kind, crate::PyErrorKind::KeyError);
         assert_eq!(unsafe { w_dict_len(without_default) }, 0);
+    }
+
+    /// `init_or_update` binds `w_src, w_kwds = parse_obj(...)` as
+    /// `scope_w[0]` / `scope_w[1]`, then `update1`. A collecting
+    /// allocation between those loads and `update1` must forward the
+    /// bound words (`dict(a=…)` / `d.update({…}, b=…)`).
+    mod collect_on_alloc {
+        use super::*;
+
+        #[test]
+        fn dict_init_or_update_args_keyword_value_survives_collection() {
+            let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+            let _signal_lock =
+                crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+            init_dict_test_runtime();
+            crate::test_hooks::collect_on_alloc::install_collecting_heap();
+            let _roots = pyre_object::gc_roots::push_roots();
+            let dest_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict_new());
+            let name_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_str_new("a"));
+            let value_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(10_000));
+            let args = crate::argument::Arguments::with_kw(
+                &[],
+                &[pyre_object::gc_roots::shadow_stack_get(name_slot)],
+                &[pyre_object::gc_roots::shadow_stack_get(value_slot)],
+            )
+            .expect("arguments");
+            let (probe_roots, probe_slot) =
+                crate::test_hooks::collect_on_alloc::young_probe_in_a_tight_nursery();
+            let before_probe = probe_roots.get(probe_slot);
+            let _clear = crate::test_hooks::collect_on_alloc::arm();
+            dict_init_or_update_args(
+                pyre_object::gc_roots::shadow_stack_get(dest_slot),
+                &args,
+                "dict",
+            )
+            .expect("dict(a=…) should bind");
+            drop(_clear);
+            let after_probe = probe_roots.get(probe_slot);
+            assert_ne!(
+                before_probe, after_probe,
+                "the dict_update1 allocation did not collect, so the test did not run"
+            );
+            let live_value = pyre_object::gc_roots::shadow_stack_get(value_slot);
+            let found = unsafe {
+                w_dict_lookup(
+                    pyre_object::gc_roots::shadow_stack_get(dest_slot),
+                    pyre_object::gc_roots::shadow_stack_get(name_slot),
+                )
+            };
+            assert_eq!(found, Some(live_value));
+            assert_eq!(unsafe { w_int_get_value(live_value) }, 10_000);
+        }
+
+        #[test]
+        fn dict_init_or_update_args_src_and_kwargs_survive_collection() {
+            let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+            let _signal_lock =
+                crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+            init_dict_test_runtime();
+            crate::test_hooks::collect_on_alloc::install_collecting_heap();
+            let _roots = pyre_object::gc_roots::push_roots();
+            let dest_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict_new());
+            let src_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_dict_new());
+            let src_key_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_str_new("x"));
+            let src_val_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(11_000));
+            crate::baseobjspace::setitem(
+                pyre_object::gc_roots::shadow_stack_get(src_slot),
+                pyre_object::gc_roots::shadow_stack_get(src_key_slot),
+                pyre_object::gc_roots::shadow_stack_get(src_val_slot),
+            )
+            .expect("seed src");
+            let kw_name_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_str_new("b"));
+            let kw_val_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_int_new(12_000));
+            let args = crate::argument::Arguments::with_kw(
+                &[pyre_object::gc_roots::shadow_stack_get(src_slot)],
+                &[pyre_object::gc_roots::shadow_stack_get(kw_name_slot)],
+                &[pyre_object::gc_roots::shadow_stack_get(kw_val_slot)],
+            )
+            .expect("arguments");
+            let (probe_roots, probe_slot) =
+                crate::test_hooks::collect_on_alloc::young_probe_in_a_tight_nursery();
+            let before_probe = probe_roots.get(probe_slot);
+            let _clear = crate::test_hooks::collect_on_alloc::arm();
+            dict_init_or_update_args(
+                pyre_object::gc_roots::shadow_stack_get(dest_slot),
+                &args,
+                "update",
+            )
+            .expect("d.update({…}, b=…) should bind");
+            drop(_clear);
+            let after_probe = probe_roots.get(probe_slot);
+            assert_ne!(
+                before_probe, after_probe,
+                "the dict_update1 allocation did not collect, so the test did not run"
+            );
+            let dest = pyre_object::gc_roots::shadow_stack_get(dest_slot);
+            let found_x = unsafe {
+                w_dict_lookup(dest, pyre_object::gc_roots::shadow_stack_get(src_key_slot))
+            };
+            let found_b = unsafe {
+                w_dict_lookup(dest, pyre_object::gc_roots::shadow_stack_get(kw_name_slot))
+            };
+            assert_eq!(
+                found_x,
+                Some(pyre_object::gc_roots::shadow_stack_get(src_val_slot))
+            );
+            assert_eq!(
+                found_b,
+                Some(pyre_object::gc_roots::shadow_stack_get(kw_val_slot))
+            );
+            assert_eq!(
+                unsafe { w_int_get_value(pyre_object::gc_roots::shadow_stack_get(src_val_slot)) },
+                11_000
+            );
+            assert_eq!(
+                unsafe { w_int_get_value(pyre_object::gc_roots::shadow_stack_get(kw_val_slot)) },
+                12_000
+            );
+        }
     }
 }
 
