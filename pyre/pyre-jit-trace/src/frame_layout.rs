@@ -116,8 +116,10 @@ unsafe extern "C" fn pyre_clear_vable_token(obj_ptr: i64) {
         // virtualizable.py `clear_vable_token` — `assert not virtualizable.vable_token`.
         // The force is what clears the slot; do not overwrite a live token
         // after a force that failed to write back.
+        let live = majit_gc::gc_current_object_address(ptr as usize) as *mut u8;
+        let live_token_ptr = live.add(PYFRAME_VABLE_TOKEN_OFFSET) as *const usize;
         debug_assert_eq!(
-            *token_ptr, 0,
+            *live_token_ptr, 0,
             "virtualizable.py clear_vable_token must leave TOKEN_NONE behind"
         );
     }

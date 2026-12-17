@@ -11612,7 +11612,6 @@ impl<S: JitState> JitDriver<S> {
         // Same retained buffers as `execute_assembler`: a function-entry
         // portal fills two reds on every call (`interp_jit.py` `frame`, `ec`).
         let mut scratch = self.take_entry_scratch();
-        let filled_without_meta = state.fill_entry_reds_without_meta(&mut scratch.live_values);
         // `warmstate.py execute_assembler` keeps no stored meta. Build it
         // lazily only when a cold descriptor lookup, fallback red extraction,
         // or active recording needs it.
@@ -11630,25 +11629,6 @@ impl<S: JitState> JitDriver<S> {
         // Resolved here with the descriptor and carried to both ends of
         // the run; see `sync_before` for why it is not asked for twice.
         let vable = descriptor.and_then(JitDriverStaticData::virtualizable);
-        // warmstate.py maybe_compile_and_run enters execute_token when the
-        // procedure token exists. `is_compatible` runs only for a frontend
-        // whose fill declined, so `is_compatible` can still run.
-        if !filled_without_meta {
-            let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
-            if !state.is_compatible(meta) {
-                if crate::majit_log_enabled() {
-                    eprintln!(
-                        "[jit][run-compiled-skip] key={} reason=incompatible-state target_pc={}",
-                        green_key, target_pc
-                    );
-                }
-                self.entry_scratch_out(scratch);
-                return DetailedDriverRunOutcome::Abort {
-                    restored: false,
-                    via_blackhole: false,
-                };
-            }
-        }
         let recording = self.recording_attempt_ptr();
         let saved_vable_root = Self::save_trace_vable_ptr_at(recording);
         let saved_vable_ptr = &saved_vable_root;
@@ -11690,8 +11670,29 @@ impl<S: JitState> JitDriver<S> {
                 via_blackhole: false,
             };
         }
+        // `warmstate.py execute_assembler`: clear/force any live virtualizable
+        // token BEFORE packing `execute_token` arguments so any forwarding
+        // during forcing is already reflected in `state`.
+        let filled_without_meta = state.fill_entry_reds_without_meta(&mut scratch.live_values);
+        // warmstate.py maybe_compile_and_run enters execute_token when the
+        // procedure token exists. `is_compatible` runs only for a frontend
+        // whose fill declined, so `is_compatible` can still run.
         if !filled_without_meta {
             let meta = live_meta.get_or_insert_with(|| state.build_meta(target_pc, env));
+            if !state.is_compatible(meta) {
+                if crate::majit_log_enabled() {
+                    eprintln!(
+                        "[jit][run-compiled-skip] key={} reason=incompatible-state target_pc={}",
+                        green_key, target_pc
+                    );
+                }
+                Self::restore_trace_vable_ptr_at(recording, saved_vable_ptr);
+                self.entry_scratch_out(scratch);
+                return DetailedDriverRunOutcome::Abort {
+                    restored: false,
+                    via_blackhole: false,
+                };
+            }
             scratch.live_values.clear();
             state.extract_live_values_into(
                 meta,

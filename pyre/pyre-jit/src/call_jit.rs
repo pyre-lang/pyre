@@ -634,6 +634,9 @@ fn alloc_callee_frame(
 /// frame itself is not freed — `executioncontext.py leave` frees
 /// nothing either; the collector reclaims it once nothing reaches it.
 fn unroot_callee_frame(ptr: *mut PyFrame) {
+    if ptr.is_null() {
+        return;
+    }
     // This list is what makes a minor collection scan the frame's slots.
     // Once it stops, a young ref stored since the last minor — argument
     // boxing, for one — is reachable only through the old-gen locals
@@ -711,10 +714,8 @@ pub unsafe fn walk_jit_callee_frame_roots_area(
     for slot in live_frames.iter_mut() {
         // Mark the frame object itself — this list is its only root
         // until the call returns. The slot is handed over as a mutable
-        // `GcRef` so a relocation would be written back, as upstream's
-        // slot-address roots are (`shadowstack.py:43-46`); it stays
-        // unwritten only because `FrameBox::new` allocates frames
-        // non-moving.
+        // `GcRef` so the collector updates it in place when a nursery frame
+        // moves (`shadowstack.py`).
         visitor(unsafe { &mut *(slot as *mut *mut PyFrame as *mut GcRef) });
         unsafe { visit_callee_frame_roots(*slot, visitor) };
     }
@@ -2292,9 +2293,21 @@ pub extern "C" fn jit_force_recursive_call_1(
             caller_arg0, callee_arg0
         );
     }
+    let caller_roots = pyre_object::gc_roots::push_roots();
+    let caller_slot = caller_roots.pin_roots(&[caller_frame as PyObjectRef]);
     let frame_ptr = create_callee_frame_impl(caller_frame, callable, &[boxed_arg]);
-    let result = jit_force_callee_frame(frame_ptr);
-    jit_drop_callee_frame(frame_ptr);
+    if frame_ptr == 0 {
+        return 0;
+    }
+    let result = {
+        let frame_roots = pyre_object::gc_roots::push_roots();
+        let frame_slot = frame_roots.pin_roots(&[frame_ptr as PyObjectRef]);
+        let result = jit_force_callee_frame(frame_ptr);
+        let live_frame_ptr = frame_roots.get(frame_slot) as i64;
+        jit_drop_callee_frame(live_frame_ptr);
+        result
+    };
+    let caller_frame = caller_roots.get(caller_slot) as i64;
     if majit_metainterp::majit_log_enabled() {
         let caller = unsafe { &*(caller_frame as *const PyFrame) };
         let caller_arg0 = if locals_w!(caller).len() > 0
@@ -2325,8 +2338,12 @@ pub extern "C" fn jit_force_recursive_call_argraw_boxed_1(
     callable: i64,
     raw_int_arg: i64,
 ) -> i64 {
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[caller_frame as PyObjectRef, callable as PyObjectRef]);
     // result_type=REF: box the int arg, dispatch as boxed Ref
     let boxed = pyre_object::intobject::w_int_new(raw_int_arg);
+    let caller_frame = roots.get(base) as i64;
+    let callable = roots.get(base + 1) as i64;
     jit_force_recursive_call_1(caller_frame, callable, boxed)
 }
 
@@ -2347,6 +2364,11 @@ pub extern "C" fn jit_force_self_recursive_call_1(
     }
     // result_type=REF: arg is already boxed Ref
     let frame_ptr = create_self_recursive_callee_frame_impl_1_boxed(caller_frame, boxed_arg);
+    if frame_ptr == 0 {
+        return PY_NULL;
+    }
+    let frame_roots = pyre_object::gc_roots::push_roots();
+    let frame_slot = frame_roots.pin_roots(&[frame_ptr as PyObjectRef]);
     // blackhole.py bhimpl_recursive_call_r: calls
     // cpu.bh_call_r(portal_runner_adr, ...) which re-enters JIT.
     // warmspot.py ll_portal_runner: maybe_compile_and_run + portal_ptr.
@@ -2354,7 +2376,8 @@ pub extern "C" fn jit_force_self_recursive_call_1(
         let frame = unsafe { &mut *(frame_ptr as *mut PyFrame) };
         crate::eval::portal_runner(frame)
     };
-    jit_drop_callee_frame(frame_ptr);
+    let live_frame_ptr = frame_roots.get(frame_slot) as i64;
+    jit_drop_callee_frame(live_frame_ptr);
     result
 }
 
@@ -2368,8 +2391,11 @@ pub extern "C" fn jit_force_self_recursive_call_argraw_boxed_1(
     caller_frame: i64,
     raw_int_arg: i64,
 ) -> i64 {
+    let roots = pyre_object::gc_roots::push_roots();
+    let caller_slot = roots.pin_roots(&[caller_frame as PyObjectRef]);
     // result_type=REF: box the int arg, dispatch as boxed Ref
     let boxed = pyre_object::intobject::w_int_new(raw_int_arg);
+    let caller_frame = roots.get(caller_slot) as i64;
     jit_force_self_recursive_call_1(caller_frame, boxed) as i64
 }
 
@@ -2386,8 +2412,17 @@ pub extern "C" fn jit_force_recursive_call_raw_1(
     callable_ref: PyObjectRef,
     raw_int_arg: i64,
 ) -> i64 {
+    let caller_roots = pyre_object::gc_roots::push_roots();
+    let base = caller_roots.pin_roots(&[caller_frame as PyObjectRef, callable_ref]);
     let boxed = pyre_object::intobject::w_int_new(raw_int_arg);
+    let caller_frame = caller_roots.get(base) as i64;
+    let callable_ref = caller_roots.get(base + 1);
     let frame_ptr = create_callee_frame_impl_1_boxed(caller_frame, callable_ref, boxed);
+    if frame_ptr == 0 {
+        return 0;
+    }
+    let frame_roots = pyre_object::gc_roots::push_roots();
+    let frame_slot = frame_roots.pin_roots(&[frame_ptr as PyObjectRef]);
     // blackhole.py bhimpl_recursive_call_r: a recursive call
     // from compiled assembler is `cpu.bh_call_r(portal_runner_adr, ...)`
     // — i.e. it always re-enters through the portal runner. The portal
@@ -2400,7 +2435,8 @@ pub extern "C" fn jit_force_recursive_call_raw_1(
         // warmspot.py:449 result_type=REF: always boxed Ref
         crate::eval::portal_runner(frame) as i64
     };
-    jit_drop_callee_frame(frame_ptr);
+    let live_frame_ptr = frame_roots.get(frame_slot) as i64;
+    jit_drop_callee_frame(live_frame_ptr);
     result
 }
 
@@ -2422,13 +2458,21 @@ pub extern "C" fn jit_force_self_recursive_call_raw_1(caller_frame: i64, raw_int
     if majit_metainterp::majit_log_enabled() && raw_int_arg <= 4 {
         eprintln!("[jit][force-self-recursive] enter arg={}", raw_int_arg);
     }
+    let caller_roots = pyre_object::gc_roots::push_roots();
+    let caller_slot = caller_roots.pin_roots(&[caller_frame as PyObjectRef]);
     let caller = unsafe { &*(caller_frame as *const PyFrame) };
     let w_code = caller.pycode;
     let green_key = crate::eval::make_green_key(w_code, 0, caller.get_is_being_profiled());
     let _ = self_recursive_dispatch(green_key);
 
     let boxed = pyre_object::intobject::w_int_new(raw_int_arg);
+    let caller_frame = caller_roots.get(caller_slot) as i64;
     let frame_ptr = create_self_recursive_callee_frame_impl_1_boxed(caller_frame, boxed);
+    if frame_ptr == 0 {
+        return 0;
+    }
+    let frame_roots = pyre_object::gc_roots::push_roots();
+    let frame_slot = frame_roots.pin_roots(&[frame_ptr as PyObjectRef]);
     // blackhole.py bhimpl_recursive_call_r: calls
     // cpu.bh_call_r(portal_runner_adr, ...) which invokes
     // warmspot.py ll_portal_runner. portal_runner re-enters
@@ -2438,7 +2482,8 @@ pub extern "C" fn jit_force_self_recursive_call_raw_1(caller_frame: i64, raw_int
         // warmspot.py:449 result_type=REF: always boxed Ref
         crate::eval::portal_runner(frame) as i64
     };
-    jit_drop_callee_frame(frame_ptr);
+    let live_frame_ptr = frame_roots.get(frame_slot) as i64;
+    jit_drop_callee_frame(live_frame_ptr);
     if majit_metainterp::majit_log_enabled() && raw_int_arg <= 4 {
         eprintln!(
             "[jit][force-self-recursive] exit arg={} result={}",
@@ -8002,13 +8047,19 @@ fn bh_call_self_recursive_portal(
     // Python CALL helper back to that shape for self-recursive portal
     // calls; non-recursive residual calls below remain opaque plain calls.
     let frame_ptr = create_callee_frame_in_ctx(ec, callable, args);
+    if frame_ptr == 0 {
+        return Some(0);
+    }
+    let frame_roots = pyre_object::gc_roots::push_roots();
+    let frame_slot = frame_roots.pin_roots(&[frame_ptr as PyObjectRef]);
     let result = {
         let frame = unsafe { &mut *(frame_ptr as *mut PyFrame) };
         // The frame was built on the line above, so this entry is the callee's
         // activation and owes `execute_frame`'s hook bracket.
         crate::eval::portal_activation_result(frame)
     };
-    jit_drop_callee_frame(frame_ptr);
+    let live_frame_ptr = frame_roots.get(frame_slot) as i64;
+    jit_drop_callee_frame(live_frame_ptr);
     Some(match result {
         Ok(result) => result as i64,
         Err(err) => {
