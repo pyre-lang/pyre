@@ -8325,7 +8325,10 @@ impl CallControl {
 
     /// `cpu.arraydescrof(ARRAY)` for an `OpKind` that already carries the
     /// ARRAY lltype. Layout comes from the ARRAY (`arr._hints`, `arr.OF`)
-    /// when it is present; otherwise the dump key.
+    /// when it is present; a dump alloc `Vec<T>` with Raw `_gckind`
+    /// reconstructs `jtransform.rs` `rust_vec_item_array` so emit
+    /// (`rewrite_op_getarrayitem`) and `writeanalyze.py` share one descr.
+    /// Otherwise the dump key.
     pub fn arraydescrof_for_op(
         &self,
         item_ty: &crate::model::ValueType,
@@ -8334,7 +8337,15 @@ impl CallControl {
         ir_type: majit_ir::value::Type,
         len_offset: Option<usize>,
     ) -> majit_ir::descr::DescrRef {
-        if let Some(arr) = array {
+        let interned = array.clone().or_else(|| {
+            array_type_id.as_deref().and_then(|id| {
+                rust_vec_item_array_from_dump_id(
+                    id,
+                    crate::front::typestr::gckind_from_array_type_id(Some(id)),
+                )
+            })
+        });
+        if let Some(arr) = interned.as_ref() {
             let id = self.intern_array(arr);
             let idx = self.descr_indices.array_index(id);
             let len_offset = array_len_offset_from_hints(arr);
@@ -18159,6 +18170,7 @@ impl CallControl {
                 array_type_id,
                 array,
                 nolength,
+                gckind,
                 ..
             } => self.readwrite_array_result(
                 RwTag::ReadArray,
@@ -18167,6 +18179,7 @@ impl CallControl {
                 array_type_id,
                 array,
                 *nolength,
+                *gckind,
                 graphinfo,
             ),
             OpKind::ArrayWrite {
@@ -18175,6 +18188,7 @@ impl CallControl {
                 array_type_id,
                 array,
                 nolength,
+                gckind,
                 ..
             } => self.readwrite_array_result(
                 RwTag::Array,
@@ -18183,6 +18197,7 @@ impl CallControl {
                 array_type_id,
                 array,
                 *nolength,
+                *gckind,
                 graphinfo,
             ),
             // `getinteriorfield` / `setinteriorfield`.
@@ -18542,9 +18557,10 @@ impl CallControl {
         array_type_id: &Option<String>,
         array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
         nolength: bool,
+        gckind: crate::model::ArrayGcKind,
         graphinfo: &ReadWriteGraphInfo,
     ) -> ReadWriteEffects {
-        if let Some(arr) = self.resolve_rw_array(array, array_type_id, base) {
+        if let Some(arr) = self.resolve_rw_array(array, array_type_id, base, gckind) {
             let consider = consider_array(&arr);
             let len_offset = array_len_offset_from_hints(&arr);
             return ReadWriteEffects::singleton(
@@ -18616,7 +18632,12 @@ impl CallControl {
         graphinfo: &ReadWriteGraphInfo,
     ) -> ReadWriteEffects {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        if let Some(arr) = self.resolve_rw_array(array, array_type_id, base) {
+        if let Some(arr) = self.resolve_rw_array(
+            array,
+            array_type_id,
+            base,
+            crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref()),
+        ) {
             let consider = consider_array(&arr);
             let leaf_type =
                 field_name
@@ -18721,14 +18742,17 @@ impl CallControl {
 
     /// ARRAY of a writeanalyze tuple: `OpKind.array` or
     /// `op.args[0].concretetype.TO` (`jtransform.py rewrite_op_getarrayitem`).
-    /// A dump `Vec<u8>` identity is the interned item buffer
-    /// `jtransform.rs` `rust_vec_item_array(Char)` (`descr.py`
-    /// `get_array_descr`). Dump `Vec<char>` keeps the dump fallback.
+    /// A dump alloc `Vec<T>` whose op `_gckind` is Raw reconstructs
+    /// `jtransform.rs` `rust_vec_item_array` of the item lltype
+    /// (`try_array_item_spelling`); `effectinfo.py` `consider_array` is
+    /// then false (`writeanalyze.py` `_array_result`). A Gc dump op
+    /// keeps the dump fallback.
     fn resolve_rw_array(
         &self,
         array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
         array_type_id: &Option<String>,
         base: &crate::flowspace::model::Variable,
+        gckind: crate::model::ArrayGcKind,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
         if let Some(arr) = array {
             return Some(arr.clone());
@@ -18738,25 +18762,29 @@ impl CallControl {
         }
         array_type_id
             .as_deref()
-            .and_then(rust_vec_item_array_from_dump_id)
+            .and_then(|id| rust_vec_item_array_from_dump_id(id, gckind))
     }
 }
 
-/// Reconstruct `rffi.CArray(Char)` for a dump `Vec<u8>` identity.
+/// Reconstruct `rffi.CArray(ITEM)` for a dump alloc `Vec<T>` whose op
+/// `_gckind` is Raw.
 ///
-/// Assembler emit of interned `jtransform.rs` `rust_vec_item_array(Char)`
-/// is `getarrayitem_raw_i` (`CCHARP` / `_handle_raw_resizable_list_call`).
-/// `effectinfo.py` `consider_array` is then false for that raw ARRAY.
-/// Dump `Vec<char>` stays on the dump fallback: assembler emits
-/// `getarrayitem_gc_i` keyed by the dump descr (`rewrite_op_getarrayitem`
-/// `ARRAY._gckind`), and `heap.py` `optimize_GETARRAYITEM_GC_I` /
-/// `force_from_effectinfo` invalidates by that one descr. `ValueType` on
-/// the op is not an item lltype (`Unsigned` spans `u8` through `usize`);
-/// the interned OF is `Char` (`try_array_item_spelling`).
+/// `writeanalyze.py` `_array_result` and `jtransform.py`
+/// `rewrite_op_getarrayitem` both take `ARRAY = op.args[0].concretetype.TO`.
+/// `jtransform.rs` `_handle_raw_resizable_list_call` lowers that buffer as
+/// `rust_vec_item_array(item)` (`getarrayitem_raw_*`); `effectinfo.py`
+/// `consider_array` is false for `rffi.CArray`. A Gc dump op keeps the
+/// dump fallback so `consider_array` still publishes that dump descr.
+/// Item lltype is the inverse of `try_array_item_spelling` (the OF
+/// `rust_vec_item_array` interned); `ValueType` on the op is not an item
+/// lltype (`Unsigned` spans `u8` through `usize`).
 fn rust_vec_item_array_from_dump_id(
     id: &str,
+    gckind: crate::model::ArrayGcKind,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    if gckind.is_gc() {
+        return None;
+    }
     let mut inner = id.trim();
     while let Some(rest) = crate::front::typestr::peel_pointer_prefix(inner) {
         inner = rest;
@@ -18765,12 +18793,8 @@ fn rust_vec_item_array_from_dump_id(
         return None;
     }
     let dump_item = extract_element_type_from_str(inner)?;
-    if dump_item != "u8" {
-        return None;
-    }
-    Some(crate::codewriter::jtransform::rust_vec_item_array(
-        &LowLevelType::Char,
-    ))
+    let item = lltype_from_array_item_spelling(&dump_item)?;
+    Some(crate::codewriter::jtransform::rust_vec_item_array(&item))
 }
 
 /// Dump ARRAY identity for graphs with no lowtype (`call.py`).
@@ -22048,6 +22072,32 @@ fn try_array_item_spelling(
         },
         _ => return None,
     })
+}
+
+/// Inverse of [`try_array_item_spelling`] for a dump `Vec<T>` item.
+///
+/// `jtransform.rs` `rust_vec_item_array` interned OF is the lltype that
+/// function spells; `Char` is tried first so `u8` is `rffi.CCHARP`
+/// (`CArray(Char)`), not `Unsigned`. `Address` is omitted so `usize`
+/// stays `Unsigned`.
+fn lltype_from_array_item_spelling(
+    spelling: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    [
+        LowLevelType::Char,
+        LowLevelType::UniChar,
+        LowLevelType::Bool,
+        LowLevelType::Signed,
+        LowLevelType::Unsigned,
+        LowLevelType::Float,
+        LowLevelType::SingleFloat,
+        LowLevelType::SignedLongLong,
+        LowLevelType::UnsignedLongLong,
+        LowLevelType::Void,
+    ]
+    .into_iter()
+    .find(|ty| try_array_item_spelling(ty).as_deref() == Some(spelling))
 }
 
 /// Spelling [`try_array_item_spelling`] gives `ARRAY.OF`. A scalar field
@@ -25785,7 +25835,7 @@ mod tests {
         assert!(descrs.is_empty(), "add_array publishes no descr");
     }
 
-    /// Legacy dump `ArrayWrite` of `Vec<u8>` reconstructs
+    /// Dump `ArrayWrite` of `Vec<u8>` with Raw `_gckind` reconstructs
     /// `rust_vec_item_array(Char)` (`rffi.CArray`). `consider_array`
     /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
     /// publishes no descr.
@@ -25812,7 +25862,7 @@ mod tests {
                 array_type_id: Some("Vec<u8>".to_string()),
                 array: None,
                 nolength: true,
-                gckind: crate::model::ArrayGcKind::Gc,
+                gckind: crate::model::ArrayGcKind::Raw,
             },
             false,
         );
@@ -25923,13 +25973,84 @@ mod tests {
         );
     }
 
-    /// Legacy dump `ArrayWrite` of `Vec<char>` stays `consider_array`
-    /// under the dump key. Assembler emits `getarrayitem_gc_i` keyed by
-    /// that dump descr (`rewrite_op_getarrayitem` `ARRAY._gckind`);
-    /// `heap.py` `force_from_effectinfo` invalidates by the same descr
-    /// (`descr.py` `get_array_descr`).
+    /// A dump `Vec<u8>` op whose `_gckind` is still Gc keeps the dump
+    /// fallback: `consider_array` publishes that dump descr
+    /// (`rewrite_op_getarrayitem` `ARRAY._gckind`).
     #[test]
-    fn readwrite_dump_vec_char_stays_considered_under_dump_key() {
+    fn readwrite_dump_vec_u8_with_gc_gckind_stays_considered_under_dump_key() {
+        let mut g = FunctionGraph::new("vec_u8_gc_setitem");
+        let start = g.startblock;
+        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        g.push_inputarg_var(start, base.clone());
+        g.push_inputarg_var(start, index.clone());
+        g.push_inputarg_var(start, value.clone());
+        g.push_op_var(
+            start,
+            OpKind::ArrayWrite {
+                base,
+                index,
+                value: LinkArg::Value(value),
+                item_ty: ValueType::Unsigned,
+                array_type_id: Some("Vec<u8>".to_string()),
+                array: None,
+                nolength: true,
+                gckind: crate::model::ArrayGcKind::Gc,
+            },
+            false,
+        );
+        g.set_return(start, None);
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["vec_u8_gc_setitem"]);
+        cc.register_function_graph(path.clone(), g);
+        let effects = cc.analyze_readwrite(
+            &path,
+            &mut ReadWriteTracker::new(),
+            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+        );
+        let ReadWriteEffects::Set(set) = &effects else {
+            panic!("dump Vec<u8> Gc ArrayWrite is not top");
+        };
+        assert_eq!(set.len(), 1);
+        let (key, operand) = set.first().unwrap();
+        assert_eq!(key.tag, RwTag::Array);
+        assert!(
+            matches!(
+                &**operand,
+                RwOperand::Array {
+                    array: None,
+                    consider: true,
+                    array_type_id: Some(id),
+                    ..
+                } if id == "Vec<u8>"
+            ),
+            "dump Vec<u8> with Gc gckind stays considered under the dump spelling, got {operand:?}"
+        );
+        let mut indices = Vec::new();
+        let mut descrs = Vec::new();
+        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
+        assert_eq!(indices.len(), 1, "add_array publishes the dump index");
+        assert_eq!(descrs.len(), 1, "add_array publishes the dump descr");
+        let dump_ad = descrs[0]
+            .0
+            .as_array_descr()
+            .expect("dump Vec<u8> Gc ArrayDescr");
+        assert_eq!(
+            dump_ad.cache_key(),
+            majit_ir::descr::interned_array_gccache_key("Vec<u8>")
+        );
+    }
+
+    /// Dump `ArrayWrite` of `Vec<char>` with Raw `_gckind` reconstructs
+    /// `rust_vec_item_array(UniChar)` (`rffi.CArray`). `consider_array`
+    /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
+    /// publishes no descr.
+    #[test]
+    fn readwrite_dump_vec_char_matches_rust_vec_item_array_and_is_not_considered() {
+        use crate::codewriter::jtransform::rust_vec_item_array;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let expected = rust_vec_item_array(&LowLevelType::UniChar);
         let mut g = FunctionGraph::new("vec_char_setitem");
         let start = g.startblock;
         let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -25948,7 +26069,7 @@ mod tests {
                 array_type_id: Some("Vec<char>".to_string()),
                 array: None,
                 nolength: true,
-                gckind: crate::model::ArrayGcKind::Gc,
+                gckind: crate::model::ArrayGcKind::Raw,
             },
             false,
         );
@@ -25971,27 +26092,18 @@ mod tests {
             matches!(
                 &**operand,
                 RwOperand::Array {
-                    array: None,
-                    consider: true,
-                    array_type_id: Some(id),
+                    array: Some(arr),
+                    consider: false,
                     ..
-                } if id == "Vec<char>"
+                } if arr == &expected
             ),
-            "dump Vec<char> stays considered under the dump spelling, got {operand:?}"
+            "dump Vec<char> is rust_vec_item_array(UniChar) and not consider_array, got {operand:?}"
         );
         let mut indices = Vec::new();
         let mut descrs = Vec::new();
         add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
-        assert_eq!(indices.len(), 1, "add_array publishes the dump index");
-        assert_eq!(descrs.len(), 1, "add_array publishes the dump descr");
-        let dump_ad = descrs[0]
-            .0
-            .as_array_descr()
-            .expect("dump Vec<char> ArrayDescr");
-        assert_eq!(
-            dump_ad.cache_key(),
-            majit_ir::descr::interned_array_gccache_key("Vec<char>")
-        );
+        assert!(indices.is_empty(), "add_array publishes no index");
+        assert!(descrs.is_empty(), "add_array publishes no descr");
     }
 
     /// `cpu.arraydescrof(ARRAY)` / `get_array_descr(gccache, ARRAY)`:

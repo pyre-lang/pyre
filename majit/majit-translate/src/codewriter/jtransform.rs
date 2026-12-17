@@ -21658,8 +21658,11 @@ fn raw_list_produced_const(
 /// item is stored as an untraced word, so `ITEM` is `Unsigned`.
 ///
 /// `CallControl::resolve_rw_array` reconstructs this ARRAY from a dump
-/// `Vec<u8>` identity so writeanalyze shares `descr.py` `get_array_descr`
-/// and `effectinfo.py` `consider_array` with the interned emit path.
+/// alloc `Vec<T>` whose op `_gckind` is Raw (`writeanalyze.py`
+/// `_array_result`, `jtransform.py` `rewrite_op_getarrayitem`
+/// `ARRAY = op.args[0].concretetype.TO`) so writeanalyze shares
+/// `descr.py` `get_array_descr` and `effectinfo.py` `consider_array`
+/// with the interned emit path.
 pub(crate) fn rust_vec_item_array(
     item: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> crate::translator::rtyper::lltypesystem::lltype::Array {

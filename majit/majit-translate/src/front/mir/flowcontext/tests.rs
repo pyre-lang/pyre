@@ -11259,7 +11259,7 @@ fn shared_inline_vec_len_and_index_keep_the_field_read() {
         component_bases,
         vec![
             (Some(VecFieldPart::Len), ValueType::Int),
-            (Some(VecFieldPart::Buf), ValueType::Ref(None)),
+            (Some(VecFieldPart::Buf), ValueType::Int),
         ]
     );
 }
