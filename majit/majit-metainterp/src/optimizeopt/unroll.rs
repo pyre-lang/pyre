@@ -6798,6 +6798,7 @@ mod tests {
 
     #[test]
     fn test_exported_state_walks_inline_const_ptr_slots() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         use crate::optimizeopt::info::{OpInfo, PtrInfo};
         use crate::optimizeopt::shortpreamble::{
             PreambleOp, PreambleOpKind, ProducedShortOp, ShortPreamble, ShortPreambleOp,
