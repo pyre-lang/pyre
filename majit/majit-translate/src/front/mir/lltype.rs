@@ -17348,36 +17348,143 @@ fn place_invalidates_args_tuple(place: &Place) -> Option<usize> {
     None
 }
 
-pub(in crate::front::mir) fn local_has_direct_write(
+fn stmt_writes_local(stmt: &majit_charon_reader::ullbc::Statement, target_local: usize) -> bool {
+    matches!(
+        stmt.stmt_kind_ref(),
+        Ok(StmtKind::Assign(place, _)) if place_direct_root_local(&place) == Some(target_local)
+    )
+}
+
+fn term_writes_local(bb: &BasicBlock, llbc: &Llbc, target_local: usize) -> bool {
+    matches!(
+        bb.term_ref(llbc),
+        Ok(TermKind::Call { call, .. }) if place_direct_root_local(&call.dest) == Some(target_local)
+    )
+}
+
+/// True when `target_local` can be written along a CFG execution path strictly
+/// after `def_stmt_idx` in `def_bb` and reaching the terminator of `call_bb`
+/// without re-executing `def_stmt_idx`. Assignments before `def_bb:def_stmt_idx`,
+/// after the call, or on unrelated branches return `false` (`rtuple.py`
+/// `TupleRepr.newtuple` captures construction-time values).
+pub(in crate::front::mir) fn local_written_between_tuple_def_and_call(
     body: &Unstructured,
     llbc: &Llbc,
+    def_bb: usize,
+    def_stmt_idx: usize,
+    call_bb: usize,
     target_local: usize,
 ) -> bool {
-    for block in body.body() {
-        for stmt in &block.statements {
-            if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
-                && place_direct_root_local(&place) == Some(target_local)
-            {
-                return true;
+    use crate::front::mir::desugar::callee::mir_successor_ids;
+
+    let blocks = body.body();
+    let n = blocks.len();
+    if def_bb >= n || call_bb >= n {
+        return false;
+    }
+    if def_bb == call_bb {
+        return blocks[def_bb]
+            .statements
+            .iter()
+            .skip(def_stmt_idx + 1)
+            .any(|stmt| stmt_writes_local(stmt, target_local));
+    }
+
+    let mut preds = vec![Vec::<usize>::new(); n];
+    for (b, block) in blocks.iter().enumerate() {
+        for succ in mir_successor_ids(llbc, block) {
+            if succ < n {
+                preds[succ].push(b);
             }
         }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && place_direct_root_local(&call.dest) == Some(target_local)
+    }
+
+    let mut reaches_call = vec![false; n];
+    reaches_call[call_bb] = true;
+    let mut work = vec![call_bb];
+    while let Some(u) = work.pop() {
+        for &p in &preds[u] {
+            if p != def_bb && !reaches_call[p] {
+                reaches_call[p] = true;
+                work.push(p);
+            }
+        }
+    }
+
+    let def_succs: Vec<usize> = mir_successor_ids(llbc, &blocks[def_bb])
+        .into_iter()
+        .filter(|&s| s < n)
+        .collect();
+    if !def_succs.iter().any(|&s| reaches_call[s]) {
+        return false;
+    }
+
+    if blocks[def_bb]
+        .statements
+        .iter()
+        .skip(def_stmt_idx + 1)
+        .any(|stmt| stmt_writes_local(stmt, target_local))
+        || term_writes_local(&blocks[def_bb], llbc, target_local)
+    {
+        return true;
+    }
+
+    let mut reachable_from_def = vec![false; n];
+    let mut fwd = Vec::new();
+    for s in def_succs {
+        if s != def_bb && !reachable_from_def[s] {
+            reachable_from_def[s] = true;
+            fwd.push(s);
+        }
+    }
+    while let Some(u) = fwd.pop() {
+        for s in mir_successor_ids(llbc, &blocks[u]) {
+            if s < n && s != def_bb && !reachable_from_def[s] {
+                reachable_from_def[s] = true;
+                fwd.push(s);
+            }
+        }
+    }
+
+    let call_bb_in_cycle = mir_successor_ids(llbc, &blocks[call_bb])
+        .into_iter()
+        .any(|s| s < n && reaches_call[s]);
+
+    for (b, block) in blocks.iter().enumerate() {
+        if !(reachable_from_def[b] && reaches_call[b]) {
+            continue;
+        }
+        if block
+            .statements
+            .iter()
+            .any(|stmt| stmt_writes_local(stmt, target_local))
         {
+            return true;
+        }
+        if (b != call_bb || call_bb_in_cycle) && term_writes_local(block, llbc, target_local) {
             return true;
         }
     }
     false
 }
 
-/// Dense, per-local copy of the operands used to build a tuple that is passed
-/// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
+/// Unique defining site and operands of a tuple local passed as argument 1 of
+/// `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
+#[derive(Clone)]
+pub(in crate::front::mir) struct FnFamilyArgsTupleDef {
+    pub(in crate::front::mir) def_bb: usize,
+    pub(in crate::front::mir) def_stmt_idx: usize,
+    pub(in crate::front::mir) operands: Vec<Operand>,
+}
+
+/// Dense, per-local definition site and operands of a tuple that is passed as
+/// argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
 /// A non-Args local is `None`. Multiple assignments, projected field writes,
 /// or call destinations directly overwriting the tuple local fail closed to `None`.
-pub(in crate::front::mir) fn fn_family_args_tuple_operands(
+pub(in crate::front::mir) fn fn_family_args_tuple_defs(
     body: &Unstructured,
     llbc: &Llbc,
-) -> Vec<Option<Vec<Operand>>> {
+) -> Vec<Option<FnFamilyArgsTupleDef>> {
     let mut args_locals = std::collections::HashSet::new();
     for block in body.body() {
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
@@ -17394,10 +17501,10 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
         }
     }
 
-    let mut found = vec![None; body.locals.locals.len()];
+    let mut found: Vec<Option<FnFamilyArgsTupleDef>> = vec![None; body.locals.locals.len()];
     let mut conflicted = vec![false; body.locals.locals.len()];
-    for block in body.body() {
-        for stmt in &block.statements {
+    for (bb_idx, block) in body.body().iter().enumerate() {
+        for (stmt_idx, stmt) in block.statements.iter().enumerate() {
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
@@ -17425,7 +17532,11 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
                 continue;
             };
             if aggregate_kind_is_tuple(kind) {
-                found[local] = Some(operands.clone());
+                found[local] = Some(FnFamilyArgsTupleDef {
+                    def_bb: bb_idx,
+                    def_stmt_idx: stmt_idx,
+                    operands: operands.clone(),
+                });
             } else {
                 conflicted[local] = true;
             }
@@ -17439,6 +17550,20 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
         }
     }
     found
+}
+
+/// Dense, per-local copy of the operands used to build a tuple that is passed
+/// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
+/// A non-Args local is `None`. Multiple assignments, projected field writes,
+/// or call destinations directly overwriting the tuple local fail closed to `None`.
+pub(in crate::front::mir) fn fn_family_args_tuple_operands(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> Vec<Option<Vec<Operand>>> {
+    fn_family_args_tuple_defs(body, llbc)
+        .into_iter()
+        .map(|def| def.map(|d| d.operands))
+        .collect()
 }
 
 /// The positional `Args` parameter of a closure body implementing one of the
@@ -18209,19 +18334,7 @@ pub(in crate::front::mir) fn tyref_generic_trait_bound_root(
     None
 }
 
-/// True when `ty` is a non-unit tuple `(A, B, ...)` — Charon's
-/// synthetic `Tuple` Adt with a non-empty type-argument list.  A local
-/// of this type that is not a scalar `*Checked` `BinOp` result is a
-/// genuine Ref tuple whose `.N` reads extract element N via a typed
-/// `FieldRead`.  The inverse-emptiness check of [`is_unit_type`]: a
-/// `()` (empty `types`) is the void unit, never a field-projectable
-/// tuple.
-pub(in crate::front::mir) fn tyref_is_tuple(ty: &TyRef, llbc: &Llbc) -> bool {
-    // Peel Deduplicated / Value / HashConsedValue only. A `&(A, B)`
-    // stays a reference; `strip_ty_wrappers` would call that a tuple.
-    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
-        return false;
-    };
+fn json_node_is_non_empty_tuple(node: &serde_json::Value, llbc: &Llbc) -> bool {
     let Some(adt) = node
         .as_object()
         .and_then(|m| m.get("Adt"))
@@ -18236,6 +18349,55 @@ pub(in crate::front::mir) fn tyref_is_tuple(ty: &TyRef, llbc: &Llbc) -> bool {
         .and_then(|t| t.as_array())
         .is_some_and(|t| !t.is_empty());
     is_tuple && non_empty
+}
+
+/// True when `ty` is a non-unit tuple `(A, B, ...)` — Charon's
+/// synthetic `Tuple` Adt with a non-empty type-argument list.  A local
+/// of this type that is not a scalar `*Checked` `BinOp` result is a
+/// genuine Ref tuple whose `.N` reads extract element N via a typed
+/// `FieldRead`.  The inverse-emptiness check of [`is_unit_type`]: a
+/// `()` (empty `types`) is the void unit, never a field-projectable
+/// tuple.
+pub(in crate::front::mir) fn tyref_is_tuple(ty: &TyRef, llbc: &Llbc) -> bool {
+    // Peel Deduplicated / Value / HashConsedValue only. A `&(A, B)`
+    // stays a reference; `strip_ty_wrappers` would call that a tuple.
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    json_node_is_non_empty_tuple(node, llbc)
+}
+
+/// True when `ty` is one or more `Ref`/`RawPtr` layers pointing to a non-unit tuple.
+pub(in crate::front::mir) fn tyref_ref_to_tuple(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(mut node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let mut peeled = false;
+    for _ in 0..8 {
+        let Some(stripped) = strip_ty_indirections(node, llbc) else {
+            return false;
+        };
+        let Some(obj) = stripped.as_object() else {
+            return false;
+        };
+        if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array)
+            && let Some(inner) = arr.get(1)
+        {
+            peeled = true;
+            node = inner;
+        } else if let Some(arr) = obj.get("RawPtr").and_then(serde_json::Value::as_array)
+            && let Some(inner) = arr.first()
+        {
+            peeled = true;
+            node = inner;
+        } else {
+            node = stripped;
+            break;
+        }
+    }
+    peeled
+        && strip_ty_indirections(node, llbc)
+            .is_some_and(|inner| json_node_is_non_empty_tuple(inner, llbc))
 }
 
 /// The numeric `.0` type of Charon's checked-arithmetic `(numeric, bool)`
@@ -21598,6 +21760,60 @@ impl TupleCellFields {
                 words[word] |= 1u64 << (index % 64);
             }
         }
+    }
+}
+
+/// Flow-carried provenance of a tuple value or reference/raw-pointer chain to a
+/// tuple carrying `MutRef` cell fields (`rpython/annotator/binaryop.py`
+/// `SomeTuple.union`, `rpython/rtyper/rtuple.py` `TupleRepr.getitem_internal`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::front::mir) struct TupleCellProvenance {
+    /// `0` for a tuple value itself; `>= 1` for a `borrow_depth`-deep
+    /// reference or raw pointer to a tuple carrying `fields`.
+    pub(in crate::front::mir) borrow_depth: u8,
+    pub(in crate::front::mir) fields: TupleCellFields,
+}
+
+impl TupleCellProvenance {
+    pub(in crate::front::mir) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::front::mir) fn direct(fields: TupleCellFields) -> Self {
+        if fields.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                borrow_depth: 0,
+                fields,
+            }
+        }
+    }
+
+    pub(in crate::front::mir) fn borrow(self) -> Self {
+        if self.fields.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                borrow_depth: self.borrow_depth.saturating_add(1),
+                fields: self.fields,
+            }
+        }
+    }
+
+    pub(in crate::front::mir) fn deref_by(self, count: u8) -> Self {
+        if self.fields.is_empty() || count > self.borrow_depth {
+            Self::empty()
+        } else {
+            Self {
+                borrow_depth: self.borrow_depth - count,
+                fields: self.fields,
+            }
+        }
+    }
+
+    pub(in crate::front::mir) fn is_empty(&self) -> bool {
+        self.fields.is_empty()
     }
 }
 

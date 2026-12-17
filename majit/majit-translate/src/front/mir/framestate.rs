@@ -25,6 +25,10 @@ pub(in crate::front::mir) struct FieldInteriorRepr {
 /// (`InteriorPtrRepr` / a raw scalar address / a seen non-interior).
 type InteriorColumn = Vec<(u32, SlotRepr)>;
 
+/// Sparse tuple-cell provenance column (`SomeTuple.union`): missing = Empty
+/// when `reprs_complete`, else Unseen (loop-header seed).
+type TupleCellColumn = Vec<(u32, TupleCellProvenance)>;
+
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
 /// or a `cast_ptr_to_adr` / exposed-interior address riding the same
 /// binding).
@@ -133,6 +137,24 @@ fn snapshot_interiors(
                 Some(LocalValue::Impossible(_)) => Some((i as u32, SlotRepr::Impossible)),
                 _ => None,
             }
+        })
+        .collect()
+}
+
+fn snapshot_tuple_cells(
+    tuple_fields: &[Option<TupleCellProvenance>],
+    entries: &[Option<crate::flowspace::model::Variable>],
+) -> TupleCellColumn {
+    tuple_fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            if entries.get(i).cloned().flatten().is_none() {
+                return None;
+            }
+            slot.as_ref()
+                .filter(|prov| !prov.is_empty())
+                .map(|prov| (i as u32, prov.clone()))
         })
         .collect()
 }
@@ -483,6 +505,9 @@ pub(in crate::front::mir) struct PackedFrameState {
     /// [`InteriorMerge::NonInterior`] when [`Self::reprs_complete`],
     /// else [`InteriorMerge::Unseen`] (loop-header seed).
     pub(in crate::front::mir) interiors: InteriorColumn,
+    /// Flow-carried `MutRef` cell provenance per bound tuple or
+    /// tuple-borrow slot (`rpython/annotator/binaryop.py` `SomeTuple.union`).
+    pub(in crate::front::mir) tuple_cells: TupleCellColumn,
     pub(in crate::front::mir) reprs_complete: bool,
 }
 
@@ -509,7 +534,12 @@ fn locals_w_matches_entries(
 }
 
 impl PackedFrameState {
-    fn pack_parts(mut fs: FrameState, interiors: InteriorColumn, reprs_complete: bool) -> Self {
+    fn pack_parts(
+        mut fs: FrameState,
+        interiors: InteriorColumn,
+        tuple_cells: TupleCellColumn,
+        reprs_complete: bool,
+    ) -> Self {
         let entries_len = fs.entries.len();
         let mut locals_w_len = fs.locals_w.len();
         let entries: Vec<(u32, crate::flowspace::model::Variable)> =
@@ -535,12 +565,13 @@ impl PackedFrameState {
             locals_w_len,
             locals_w,
             interiors,
+            tuple_cells,
             reprs_complete,
         }
     }
 
     pub(in crate::front::mir) fn pack(fs: FrameState) -> Self {
-        Self::pack_parts(fs, Vec::new(), true)
+        Self::pack_parts(fs, Vec::new(), Vec::new(), true)
     }
 
     /// Exit snapshot: Variables plus the Repr on each still-defined slot.
@@ -548,13 +579,23 @@ impl PackedFrameState {
         fs: FrameState,
         local_var: &[Option<LocalValue>],
     ) -> Self {
+        Self::pack_exit_with_tuple_cells(fs, local_var, &[])
+    }
+
+    /// Exit snapshot including flow-carried tuple cell provenance per slot.
+    pub(in crate::front::mir) fn pack_exit_with_tuple_cells(
+        fs: FrameState,
+        local_var: &[Option<LocalValue>],
+        tuple_fields: &[Option<TupleCellProvenance>],
+    ) -> Self {
         let interiors = snapshot_interiors(local_var, &fs.entries);
-        Self::pack_parts(fs, interiors, true)
+        let tuple_cells = snapshot_tuple_cells(tuple_fields, &fs.entries);
+        Self::pack_parts(fs, interiors, tuple_cells, true)
     }
 
     /// Loop-header seed: live-in Variables, Reprs still unseen.
     pub(in crate::front::mir) fn pack_seed(fs: FrameState) -> Self {
-        Self::pack_parts(fs, Vec::new(), false)
+        Self::pack_parts(fs, Vec::new(), Vec::new(), false)
     }
 
     pub(in crate::front::mir) fn unpack(&self) -> FrameState {
@@ -579,9 +620,27 @@ impl PackedFrameState {
         slot_merge_from(&self.interiors, slot, absence)
     }
 
+    pub(in crate::front::mir) fn tuple_cell_merge(
+        &self,
+        slot: usize,
+    ) -> Option<TupleCellProvenance> {
+        match self
+            .tuple_cells
+            .binary_search_by_key(&(slot as u32), |(i, _)| *i)
+        {
+            Ok(at) => Some(self.tuple_cells[at].1.clone()),
+            Err(_) => self.reprs_complete.then(TupleCellProvenance::empty),
+        }
+    }
+
     /// Copy the Repr column onto a `FrameState.copy` of this snapshot.
     pub(in crate::front::mir) fn with_copied_reprs(&self, copied: FrameState) -> Self {
-        let mut packed = Self::pack_parts(copied, self.interiors.clone(), true);
+        let mut packed = Self::pack_parts(
+            copied,
+            self.interiors.clone(),
+            self.tuple_cells.clone(),
+            true,
+        );
         packed.reprs_complete = true;
         packed
     }
@@ -640,6 +699,68 @@ impl PackedFrameState {
             }
         }
         self.interiors = out;
+        Ok(())
+    }
+
+    /// Union tuple cell provenance (`FrameState.union` / `SomeTuple.union`).
+    /// Conflicting plain-vs-cell or mismatched cell layouts return `Err((slot, left, right))`.
+    pub(in crate::front::mir) fn union_tuple_cells_for_entries(
+        &self,
+        other: &Self,
+        merged_entries: &[Option<crate::flowspace::model::Variable>],
+    ) -> Result<TupleCellColumn, (usize, TupleCellProvenance, TupleCellProvenance)> {
+        let mut out = Vec::new();
+        for (slot, entry) in merged_entries.iter().enumerate() {
+            if entry.is_none() {
+                continue;
+            }
+            match (self.tuple_cell_merge(slot), other.tuple_cell_merge(slot)) {
+                (Some(a), Some(b)) if a == b => {
+                    if !a.is_empty() {
+                        out.push((slot as u32, a));
+                    }
+                }
+                (Some(a), Some(b)) => return Err((slot, a, b)),
+                (Some(a), None) | (None, Some(a)) => {
+                    if !a.is_empty() {
+                        out.push((slot as u32, a));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merge incoming tuple cell provenance into a loop-header seed (`None` is Unseen).
+    pub(in crate::front::mir) fn merge_tuple_cells_from(
+        &mut self,
+        incoming: &Self,
+    ) -> Result<(), (usize, TupleCellProvenance, TupleCellProvenance)> {
+        let mut out = Vec::new();
+        for (slot, _) in &self.entries {
+            let slot = *slot as usize;
+            match (self.tuple_cell_merge(slot), incoming.tuple_cell_merge(slot)) {
+                (None, Some(b)) => {
+                    if !b.is_empty() || !self.reprs_complete {
+                        out.push((slot as u32, b));
+                    }
+                }
+                (Some(a), Some(b)) if a == b => {
+                    if !a.is_empty() || !self.reprs_complete {
+                        out.push((slot as u32, a));
+                    }
+                }
+                (Some(a), Some(b)) => return Err((slot, a, b)),
+                (Some(a), None) => {
+                    if !a.is_empty() || !self.reprs_complete {
+                        out.push((slot as u32, a));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        self.tuple_cells = out;
         Ok(())
     }
 }

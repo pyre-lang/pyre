@@ -320,3 +320,67 @@ fn array_index_mut_captured_operands_do_not_keep_source_locals_live() {
         }
     }
 }
+
+#[test]
+fn packed_framestate_tuple_cells_union_and_loop_merge() {
+    use super::{LocalValue, PackedFrameState};
+    use crate::flowspace::model::Variable;
+    use crate::front::mir::lltype::{TupleCellFields, TupleCellProvenance};
+    use crate::model::FrameState;
+
+    let mut cell0 = TupleCellFields::Empty;
+    cell0.insert(0);
+    let cell_prov = TupleCellProvenance::direct(cell0);
+
+    let v1 = Variable::new();
+    let v2 = Variable::new();
+    let v3 = Variable::new();
+
+    let fs_cell = PackedFrameState::pack_exit_with_tuple_cells(
+        FrameState {
+            entries: vec![Some(v1.clone()), None],
+            ..Default::default()
+        },
+        &[Some(LocalValue::One(v1)), None],
+        &[Some(cell_prov.clone()), None],
+    );
+    let fs_cell_same = PackedFrameState::pack_exit_with_tuple_cells(
+        FrameState {
+            entries: vec![Some(v2.clone()), None],
+            ..Default::default()
+        },
+        &[Some(LocalValue::One(v2)), None],
+        &[Some(cell_prov.clone()), None],
+    );
+    let fs_plain = PackedFrameState::pack_exit_with_tuple_cells(
+        FrameState {
+            entries: vec![Some(v3.clone()), None],
+            ..Default::default()
+        },
+        &[Some(LocalValue::One(v3.clone())), None],
+        &[None, None],
+    );
+
+    let merged_entries = vec![Some(Variable::new()), None];
+    let agreed = fs_cell
+        .union_tuple_cells_for_entries(&fs_cell_same, &merged_entries)
+        .expect("matching tuple cell provenance merges cleanly");
+    assert_eq!(agreed, vec![(0, cell_prov.clone())]);
+
+    let conflict = fs_plain
+        .union_tuple_cells_for_entries(&fs_cell, &merged_entries)
+        .expect_err("plain vs cell-bearing tuple provenance must conflict");
+    assert_eq!(conflict.0, 0);
+
+    let mut loop_header = PackedFrameState::pack_seed(FrameState {
+        entries: vec![Some(v3), None],
+        ..Default::default()
+    });
+    loop_header
+        .merge_tuple_cells_from(&fs_plain)
+        .expect("forward plain edge establishes plain layout");
+    let loop_conflict = loop_header
+        .merge_tuple_cells_from(&fs_cell)
+        .expect_err("cell-bearing latch against plain forward edge must conflict");
+    assert_eq!(loop_conflict.0, 0);
+}

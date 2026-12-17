@@ -501,10 +501,13 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
     pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
-    /// Unbounded per-field mask of tuple fields (`__pos_i`) that store an
-    /// existing `MutRef` cell rather than a peeled payload word. `None`
-    /// before the tuple local is initialized (`SomeTuple.union`).
-    pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<Option<TupleCellFields>>,
+    /// Flow-carried `MutRef` cell provenance per tuple or tuple-borrow slot
+    /// (`SomeTuple.union`). `None` before initialization or when empty in
+    /// framestate mode.
+    pub(in crate::front::mir) gc_mut_ref_tuple_fields: Vec<Option<TupleCellProvenance>>,
+    /// True while [`Self::lower_framestate`] is lowering per-block flowstates
+    /// (overwrites rather than monotonic exact-mask merges on reassignment).
+    pub(in crate::front::mir) in_framestate: bool,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -1989,18 +1992,7 @@ impl<'a> Lowering<'a> {
                 }
             }
             if args_local < gc_mut_ref_tuple_fields.len() {
-                gc_mut_ref_tuple_fields[args_local] = Some(fields);
-            }
-        }
-        // Every other parameter arrives with plain representation (no incoming
-        // MutRef cell fields), so a partial reassignment to a cell-bearing
-        // tuple fails closed instead of misreading the entry path.
-        for idx in 1..=(body.locals.arg_count as usize) {
-            if !self_dont_look_inside && closure_args_tuple_param == Some(idx) {
-                continue;
-            }
-            if idx < gc_mut_ref_tuple_fields.len() && gc_mut_ref_tuple_fields[idx].is_none() {
-                gc_mut_ref_tuple_fields[idx] = Some(TupleCellFields::Empty);
+                gc_mut_ref_tuple_fields[args_local] = Some(TupleCellProvenance::direct(fields));
             }
         }
         let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
@@ -2577,6 +2569,27 @@ impl<'a> Lowering<'a> {
                 .enumerate()
                 .filter(|(mir_bb, _)| lowered.get(*mir_bb).copied().unwrap_or(false))
                 .collect();
+        // Seed live-in ordinary parameters with empty tuple provenance
+        // (`SomeTuple.union`): an unused parameter whose entry value is
+        // unconditionally overwritten before any read stays `None` so replacing
+        // it with a cell-bearing tuple succeeds, while a partial reassignment
+        // that can keep the entry path conflicts (`conflicting MutRef cell
+        // layouts`).
+        let bb0_live_in = block_live_in
+            .iter()
+            .find(|(mir_bb, _)| *mir_bb == 0)
+            .map(|(_, live)| live);
+        for idx in 1..=(body.locals.arg_count as usize) {
+            if !self_dont_look_inside && closure_args_tuple_param == Some(idx) {
+                continue;
+            }
+            if idx < gc_mut_ref_tuple_fields.len()
+                && gc_mut_ref_tuple_fields[idx].is_none()
+                && bb0_live_in.is_some_and(|live| live.contains(idx))
+            {
+                gc_mut_ref_tuple_fields[idx] = Some(TupleCellProvenance::empty());
+            }
+        }
         // The erased guard, its borrows, its `base()` results, the
         // `base + k` and `shadow_stack_len` indices, the `pin_roots`
         // argument temporaries and the closure-capture temporaries bind no
@@ -2905,6 +2918,7 @@ impl<'a> Lowering<'a> {
             gc_mut_ref_option_params,
             closure_args_tuple_param,
             gc_mut_ref_tuple_fields,
+            in_framestate: false,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -3692,6 +3706,13 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn restore_packed(&mut self, packed: &PackedFrameState) {
         self.setstate(&packed.unpack());
         overlay_interiors(&mut self.local_var, &packed.interiors);
+        self.gc_mut_ref_tuple_fields.fill(None);
+        for (slot, prov) in &packed.tuple_cells {
+            let slot = *slot as usize;
+            if !prov.is_empty() && slot < self.gc_mut_ref_tuple_fields.len() {
+                self.gc_mut_ref_tuple_fields[slot] = Some(prov.clone());
+            }
+        }
     }
 
     /// `Ptr(STR)` on every bound one-word local whose declared type is a
@@ -3998,6 +4019,13 @@ impl<'a> Lowering<'a> {
         &mut self,
         loop_headers: &[bool],
     ) -> Result<(), LowerError> {
+        self.in_framestate = true;
+        let res = self.lower_framestate_inner(loop_headers);
+        self.in_framestate = false;
+        res
+    }
+
+    fn lower_framestate_inner(&mut self, loop_headers: &[bool]) -> Result<(), LowerError> {
         let n = self.body.body().len();
         if n == 0 {
             return Ok(());
@@ -4030,9 +4058,10 @@ impl<'a> Lowering<'a> {
         let mut entry_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         let mut exit_state: Vec<Option<PackedFrameState>> = vec![None; nrows];
         // bb0 enters with the parameter bindings established in `new`.
-        entry_state[0] = Some(PackedFrameState::pack_exit(
+        entry_state[0] = Some(PackedFrameState::pack_exit_with_tuple_cells(
             self.getstate(),
             &self.local_var,
+            &self.gc_mut_ref_tuple_fields,
         ));
 
         // Pass 0 (cyclic only) — pre-seed each loop header's entry
@@ -4141,7 +4170,11 @@ impl<'a> Lowering<'a> {
                     *slot = None;
                 }
             }
-            let packed_ex = PackedFrameState::pack_exit(ex.clone(), &self.local_var);
+            let packed_ex = PackedFrameState::pack_exit_with_tuple_cells(
+                ex.clone(),
+                &self.local_var,
+                &self.gc_mut_ref_tuple_fields,
+            );
             exit_state[row] = Some(packed_ex.clone());
             // Union this exit into each model successor's entry state.
             // Successors are the just-closed exits, plus the MIR arms an
@@ -4174,6 +4207,13 @@ impl<'a> Lowering<'a> {
                         header
                             .merge_reprs_from(&packed_ex)
                             .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        header
+                            .merge_tuple_cells_from(&packed_ex)
+                            .map_err(|(slot, left, right)| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
+                                ))
+                            })?;
                         let seed = header.unpack();
                         let incoming = packed_ex.unpack();
                         let allow_new_stamp = !header_lowered.get(tmir).copied().unwrap_or(true);
@@ -4221,8 +4261,16 @@ impl<'a> Lowering<'a> {
                         let interiors =
                             prev.union_reprs_for_entries(&packed_ex, &merged.entries)
                                 .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let tuple_cells = prev
+                            .union_tuple_cells_for_entries(&packed_ex, &merged.entries)
+                            .map_err(|(slot, left, right)| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
+                                ))
+                            })?;
                         let mut packed = PackedFrameState::pack(merged);
                         packed.interiors = interiors;
+                        packed.tuple_cells = tuple_cells;
                         packed.reprs_complete = true;
                         packed
                     }
@@ -4558,35 +4606,103 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    pub(in crate::front::mir) fn tuple_local_cell_fields(&self, local: usize) -> TupleCellFields {
+    pub(in crate::front::mir) fn tuple_local_cell_provenance(
+        &self,
+        local: usize,
+    ) -> TupleCellProvenance {
         self.gc_mut_ref_tuple_fields
             .get(local)
             .and_then(Clone::clone)
             .unwrap_or_default()
     }
 
-    pub(in crate::front::mir) fn record_tuple_local_cell_fields(
+    pub(in crate::front::mir) fn tuple_local_cell_fields(&self, local: usize) -> TupleCellFields {
+        let prov = self.tuple_local_cell_provenance(local);
+        if prov.borrow_depth == 0 {
+            prov.fields
+        } else {
+            TupleCellFields::Empty
+        }
+    }
+
+    pub(in crate::front::mir) fn record_tuple_local_cell_provenance(
         &mut self,
         mir_bb: usize,
         dest_local: usize,
-        fields: TupleCellFields,
+        prov: TupleCellProvenance,
     ) -> Result<(), LowerError> {
         let Some(slot) = self.gc_mut_ref_tuple_fields.get_mut(dest_local) else {
             return Ok(());
         };
+        if self.in_framestate {
+            *slot = (!prov.is_empty()).then_some(prov);
+            return Ok(());
+        }
         match slot {
-            None => *slot = Some(fields),
+            None => *slot = Some(prov),
             // `rpython/annotator/binaryop.py` `SomeTuple.union`: compatible
             // control-flow merges preserve the shared field representation;
             // conflicting layouts fail closed.
-            Some(existing) if *existing == fields => {}
+            Some(existing) if *existing == prov => {}
             Some(existing) => {
                 return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: conflicting MutRef cell layouts on tuple local {dest_local}: {existing:?} vs {fields:?}"
+                    "bb{mir_bb}: conflicting MutRef cell layouts on tuple local {dest_local}: {existing:?} vs {prov:?}"
                 )));
             }
         }
         Ok(())
+    }
+
+    pub(in crate::front::mir) fn place_tuple_cell_provenance(
+        &self,
+        place: &Place,
+    ) -> TupleCellProvenance {
+        let mut cur = self.concrete_borrow_place(clone_place(place));
+        let mut derefs: u8 = 0;
+        while let PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) = &cur.kind
+            && atom == "Deref"
+        {
+            derefs = derefs.saturating_add(1);
+            cur = self.concrete_borrow_place(inner.as_ref().clone());
+        }
+        let PlaceKind::Local(local) = cur.kind else {
+            return TupleCellProvenance::empty();
+        };
+        let direct = self.tuple_local_cell_provenance(local as usize);
+        if !direct.is_empty() {
+            return direct.deref_by(derefs);
+        }
+        if derefs == 0 {
+            let mut ref_local = local as usize;
+            for hops in 1..=8u8 {
+                let Some(next) = self.atomic_ref_place.get(&ref_local).cloned() else {
+                    break;
+                };
+                let next = self.concrete_borrow_place(next);
+                let PlaceKind::Local(next_local) = next.kind else {
+                    break;
+                };
+                let prov = self.tuple_local_cell_provenance(next_local as usize);
+                if !prov.is_empty() {
+                    return TupleCellProvenance {
+                        borrow_depth: prov.borrow_depth.saturating_add(hops),
+                        fields: prov.fields,
+                    };
+                }
+                ref_local = next_local as usize;
+            }
+        }
+        TupleCellProvenance::empty()
+    }
+
+    pub(in crate::front::mir) fn operand_tuple_cell_provenance(
+        &self,
+        op: &Operand,
+    ) -> TupleCellProvenance {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.place_tuple_cell_provenance(place),
+            Operand::Const(_) => TupleCellProvenance::empty(),
+        }
     }
 
     pub(in crate::front::mir) fn operand_tuple_cell_fields(&self, op: &Operand) -> TupleCellFields {
@@ -4600,25 +4716,7 @@ impl<'a> Lowering<'a> {
         &self,
         place: &Place,
     ) -> TupleCellFields {
-        let direct = self.tuple_place_cell_fields(place);
-        if !direct.is_empty() {
-            return direct;
-        }
-        let mut cur = self.concrete_borrow_place(clone_place(place));
-        for _ in 0..8 {
-            let PlaceKind::Local(local) = cur.kind else {
-                break;
-            };
-            let Some(next) = self.atomic_ref_place.get(&(local as usize)).cloned() else {
-                break;
-            };
-            let fields = self.tuple_place_cell_fields(&next);
-            if !fields.is_empty() {
-                return fields;
-            }
-            cur = self.concrete_borrow_place(next);
-        }
-        TupleCellFields::Empty
+        self.place_tuple_cell_provenance(place).fields
     }
 
     pub(in crate::front::mir) fn operand_or_borrow_tuple_cell_fields(
@@ -5822,49 +5920,40 @@ impl<'a> Lowering<'a> {
                 // cell (`&mut *p`) inherit the same set; `_trace` unwraps
                 // `operr` that way (`executioncontext.py` `_trace`).
                 self.inherit_gc_mut_ref_provenance(dest_local, &rvalue);
-                let use_src_fields = match &rvalue {
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
-                        self.tuple_place_cell_fields(src)
+                let new_prov = match &rvalue {
+                    Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
+                        TupleCellProvenance::direct(self.aggregate_tuple_cell_fields(operands))
                     }
-                    _ => TupleCellFields::Empty,
+                    Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+                        self.operand_tuple_cell_provenance(op)
+                    }
+                    Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => {
+                        self.operand_tuple_cell_provenance(op)
+                    }
+                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                        self.place_tuple_cell_provenance(place).borrow()
+                    }
+                    _ => TupleCellProvenance::empty(),
                 };
-                let dest_tracks_tuple = tyref_is_tuple(&dest_ty, self.llbc)
+                if dest_local == 0 && !new_prov.is_empty() {
+                    let msg = if new_prov.borrow_depth == 0 {
+                        "returning a tuple with GC MutRef cell fields is unsupported"
+                    } else {
+                        "returning a reference to a tuple with GC MutRef cell fields is unsupported"
+                    };
+                    return Err(LowerError::Unsupported(format!("bb{mir_bb}: {msg}")));
+                }
+                let dest_tracks_tuple = self.in_framestate
+                    || tyref_is_tuple(&dest_ty, self.llbc)
+                    || tyref_ref_to_tuple(&dest_ty, self.llbc)
                     || matches!(&rvalue, Rvalue::Aggregate(kind, _) if aggregate_kind_is_tuple(kind))
-                    || !use_src_fields.is_empty()
+                    || !new_prov.is_empty()
                     || self
                         .gc_mut_ref_tuple_fields
                         .get(dest_local)
-                        .is_some_and(|slot| slot.as_ref().is_some_and(|f| !f.is_empty()));
+                        .is_some_and(|slot| slot.as_ref().is_some_and(|p| !p.is_empty()));
                 if dest_tracks_tuple {
-                    let fields = match &rvalue {
-                        Rvalue::Use(Operand::Copy(_) | Operand::Move(_), _) => use_src_fields,
-                        Rvalue::Aggregate(kind, operands) if aggregate_kind_is_tuple(kind) => {
-                            self.aggregate_tuple_cell_fields(operands)
-                        }
-                        _ => TupleCellFields::Empty,
-                    };
-                    if dest_local == 0 && !fields.is_empty() {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: returning a tuple with GC MutRef cell fields is unsupported"
-                        )));
-                    }
-                    self.record_tuple_local_cell_fields(mir_bb, dest_local, fields)?;
-                }
-                if dest_local == 0 {
-                    let borrowed_escape = match &rvalue {
-                        Rvalue::Use(op, _) => {
-                            !self.operand_or_borrow_tuple_cell_fields(op).is_empty()
-                        }
-                        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
-                            !self.place_or_borrow_tuple_cell_fields(place).is_empty()
-                        }
-                        _ => false,
-                    };
-                    if borrowed_escape {
-                        return Err(LowerError::Unsupported(format!(
-                            "bb{mir_bb}: returning a reference to a tuple with GC MutRef cell fields is unsupported"
-                        )));
-                    }
+                    self.record_tuple_local_cell_provenance(mir_bb, dest_local, new_prov)?;
                 }
                 if positional_owner.is_some() && tyref_is_tuple(&dest_ty, self.llbc) {
                     let fields = self.tuple_local_cell_fields(dest_local);

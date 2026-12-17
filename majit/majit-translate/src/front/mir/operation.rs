@@ -16096,10 +16096,11 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn tuple_place_cell_fields(&self, place: &Place) -> TupleCellFields {
-        let followed = self.concrete_borrow_place(clone_place(place));
-        match followed.kind {
-            PlaceKind::Local(local) => self.tuple_local_cell_fields(local as usize),
-            _ => TupleCellFields::Empty,
+        let prov = self.place_tuple_cell_provenance(place);
+        if prov.borrow_depth == 0 {
+            prov.fields
+        } else {
+            TupleCellFields::Empty
         }
     }
 

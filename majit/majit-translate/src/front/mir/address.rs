@@ -2547,17 +2547,17 @@ impl<'a> Lowering<'a> {
         // callees require a harvested Args tuple so ordinary 2-arg calls
         // stay untouched; for Fn-family callees fall through so the
         // `src_cell_mask` / fail-closed check below still governs.
-        let mut cached_tuple_operands: Option<Option<Vec<Operand>>> = None;
+        let mut cached_tuple_def: Option<Option<FnFamilyArgsTupleDef>> = None;
         if let CallFunc::Regular(reg) = func
             && !regular_call_is_fn_family(reg, self.llbc)
         {
             let harvested = tuple_local.and_then(|local| {
-                fn_family_args_tuple_operands(self.body, self.llbc)
+                fn_family_args_tuple_defs(self.body, self.llbc)
                     .get(local)
                     .cloned()
                     .flatten()
             });
-            cached_tuple_operands = Some(harvested);
+            cached_tuple_def = Some(harvested);
         }
         let OpKind::Call { args, .. } = op_kind else {
             return Ok(Vec::new());
@@ -2584,9 +2584,9 @@ impl<'a> Lowering<'a> {
         if suffix == src_suffix {
             return Ok(Vec::new());
         }
-        let Some(tuple_operands) = cached_tuple_operands.unwrap_or_else(|| {
+        let Some(tuple_def) = cached_tuple_def.unwrap_or_else(|| {
             tuple_local.and_then(|local| {
-                fn_family_args_tuple_operands(self.body, self.llbc)
+                fn_family_args_tuple_defs(self.body, self.llbc)
                     .get(local)
                     .cloned()
                     .flatten()
@@ -2609,7 +2609,7 @@ impl<'a> Lowering<'a> {
         });
         let mut copies = Vec::new();
 
-        for (index, operand) in tuple_operands.iter().enumerate() {
+        for (index, operand) in tuple_def.operands.iter().enumerate() {
             let Some(item_ty) = tyref_tuple_element(tuple_ty, index, self.llbc) else {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: Fn-family Args tuple has no item {index}"
@@ -2683,10 +2683,14 @@ impl<'a> Lowering<'a> {
             } else {
                 let arg_local = operand_local(Some(operand));
                 if let Some(local) = arg_local
-                    && (self.multi_assigned_locals.contains(&local)
-                        || (local >= 1
-                            && local <= self.body.locals.arg_count as usize
-                            && local_has_direct_write(self.body, self.llbc, local)))
+                    && local_written_between_tuple_def_and_call(
+                        self.body,
+                        self.llbc,
+                        tuple_def.def_bb,
+                        tuple_def.def_stmt_idx,
+                        mir_bb,
+                        local,
+                    )
                 {
                     return Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
@@ -2694,6 +2698,20 @@ impl<'a> Lowering<'a> {
                 }
                 match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
                     GcMutRefArg::WholeLocal(local) => {
+                        if Some(local) != arg_local
+                            && local_written_between_tuple_def_and_call(
+                                self.body,
+                                self.llbc,
+                                tuple_def.def_bb,
+                                tuple_def.def_stmt_idx,
+                                mir_bb,
+                                local,
+                            )
+                        {
+                            return Err(LowerError::Unsupported(format!(
+                                "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
+                            )));
+                        }
                         let current = self
                             .local_var
                             .get(local)

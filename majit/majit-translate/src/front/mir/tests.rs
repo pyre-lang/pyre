@@ -22562,6 +22562,164 @@ fn borrowed_cell_tuple_non_fn_family_call_is_unsupported() {
 }
 
 #[test]
+fn copied_borrowed_cell_tuple_non_fn_family_call_is_unsupported() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty, "Mut"]});
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone(), i64_ty.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let ref_tuple_ty = serde_json::json!({"Ref": ["Erased", tuple_ty.clone(), "Shared"]});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let p_place = place(serde_json::json!({"Local": 1}), &mut_ref);
+    let pair_place = place(serde_json::json!({"Local": 2}), &tuple_ty);
+    let r_place = place(serde_json::json!({"Local": 3}), &ref_tuple_ty);
+    let r2_place = place(serde_json::json!({"Local": 4}), &ref_tuple_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "escape_copied_borrowed_tuple_call"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mut_ref.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("p"), &mut_ref),
+                        local(2, Some("pair"), &tuple_ty),
+                        local(3, Some("r"), &ref_tuple_ty),
+                        local(4, Some("r2"), &ref_tuple_ty)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    pair_place.clone(),
+                                    {"Aggregate": ["Tuple", [
+                                        {"Read": p_place},
+                                        {"Const": [{"Integer": {"Signed": ["I64", "1"]}}, i64_ty]}
+                                    ]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r_place.clone(),
+                                    {"Ref": {"place": pair_place, "kind": "Shared", "ptr_metadata": null}}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    r2_place.clone(),
+                                    {"Use": [{"Read": r_place}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Fun": 1},
+                                                "generics": generics
+                                            }
+                                        },
+                                        "args": [{"Read": r2_place}]
+                                    },
+                                    "dest": place(serde_json::json!({"Local": 0}), &unit),
+                                    "target": 1,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let callee = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "take_tuple_ref"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [ref_tuple_ty],
+            "output": unit
+        },
+        "body": null
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), pyerror, payload],
+            "fun_decls": [caller, callee],
+            "global_decls": [],
+            "trait_decls": [fixture_gctype_trait_decl()],
+            "trait_impls": [fixture_gctype_impl_for(1)]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("copied borrowed non-Fn-family call escape fixture Llbc parses");
+    let err = crate::test_support::lower_function(&llbc, "escape_copied_borrowed_tuple_call")
+        .expect_err(
+            "passing copied borrowed cell-bearing tuple to non-Fn-family call must fail closed",
+        );
+    assert!(
+        matches!(err, super::LowerError::Unsupported(ref msg) if msg.contains("non-Fn-family call")),
+        "expected non-Fn-family call error, got {err:?}"
+    );
+}
+
+#[test]
 fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
     let span = fixture_span();
     let generics = empty_generics();
@@ -22821,6 +22979,273 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
     assert!(
         discovered_b.get(5).and_then(Option::as_ref).is_none(),
         "bare (*args.0) = b must invalidate args tuple operands; got {discovered_b:?}"
+    );
+}
+
+#[test]
+fn fn_family_args_source_reassignment_respects_execution_order() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(
+        3,
+        ident_path(&["fixture", "Env"]),
+        serde_json::json!([{
+            "name": "_pad",
+            "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+            "attr_info": null
+        }]),
+        false,
+    );
+    let handle_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let a_place = place(serde_json::json!({"Local": 1}), &handle_ty);
+    let b_place = place(serde_json::json!({"Local": 2}), &handle_ty);
+    let env_place = place(serde_json::json!({"Local": 3}), &env_ty);
+    let cond_place = place(serde_json::json!({"Local": 4}), &bool_ty);
+    let r_place = place(serde_json::json!({"Local": 5}), &mut_ref);
+    let args_place = place(serde_json::json!({"Local": 6}), &tuple_ty);
+    let call_once_term = |target: u64| {
+        serde_json::json!({
+            "span": span,
+            "kind": {
+                "Call": {
+                    "call": {
+                        "func": {
+                            "Regular": {
+                                "kind": {"Trait": [
+                                    {
+                                        "kind": "Unknown",
+                                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                    },
+                                    0
+                                ]},
+                                "generics": generics.clone()
+                            }
+                        },
+                        "args": [
+                            {"Read": env_place.clone()},
+                            {"Read": args_place.clone()}
+                        ]
+                    },
+                    "dest": place(serde_json::json!({"Local": 0}), &unit),
+                    "target": target,
+                    "on_unwind": target
+                }
+            }
+        })
+    };
+    let mk_fn = |def_id: u64, name: &str, body_blocks: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(&["fixture", name])),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [handle_ty.clone(), handle_ty.clone(), env_ty.clone(), bool_ty.clone()],
+                "output": unit.clone()
+            },
+            "body": {
+                "Unstructured": {
+                    "span": span,
+                    "locals": {
+                        "arg_count": 4,
+                        "locals": [
+                            local(0, None, &unit),
+                            local(1, Some("a"), &handle_ty),
+                            local(2, Some("b"), &handle_ty),
+                            local(3, Some("env"), &env_ty),
+                            local(4, Some("cond"), &bool_ty),
+                            local(5, Some("r"), &mut_ref),
+                            local(6, Some("args"), &tuple_ty)
+                        ]
+                    },
+                    "body": body_blocks
+                }
+            }
+        })
+    };
+    let assign_r = |src: &serde_json::Value| {
+        serde_json::json!({
+            "span": span,
+            "kind": {"Assign": [
+                r_place.clone(),
+                {"Ref": {"place": src, "kind": "Mut", "ptr_metadata": null}}
+            ]}
+        })
+    };
+    let assign_args = serde_json::json!({
+        "span": span,
+        "kind": {"Assign": [
+            args_place.clone(),
+            {"Aggregate": ["Tuple", [{"Move": r_place.clone()}]]}
+        ]}
+    });
+
+    // 1. Reassignment strictly before tuple construction.
+    let before_fn = mk_fn(
+        0,
+        "reassign_before_tuple_construction",
+        serde_json::json!([
+            {
+                "statements": [assign_r(&a_place), assign_r(&b_place), assign_args.clone()],
+                "kind": "Regular",
+                "terminator": call_once_term(1)
+            },
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+        ]),
+    );
+    // 2. Reassignment strictly after the call.
+    let after_fn = mk_fn(
+        1,
+        "reassign_after_call_once",
+        serde_json::json!([
+            {
+                "statements": [assign_r(&a_place), assign_args.clone()],
+                "kind": "Regular",
+                "terminator": call_once_term(1)
+            },
+            {
+                "statements": [assign_r(&b_place)],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }
+        ]),
+    );
+    let assign_unit_ret = serde_json::json!({
+        "span": span,
+        "kind": {"Assign": [
+            place(serde_json::json!({"Local": 0}), &unit),
+            {"Aggregate": ["Tuple", []]}
+        ]}
+    });
+    // 3. Reassignment on an unrelated CFG sibling branch.
+    let sibling_fn = mk_fn(
+        2,
+        "reassign_on_unrelated_branch",
+        serde_json::json!([
+            {
+                "statements": [assign_unit_ret, assign_r(&a_place)],
+                "kind": "Regular",
+                "terminator": {
+                    "span": span,
+                    "kind": {"Switch": {
+                        "discr": {"Read": cond_place},
+                        "targets": {"If": [1, 2]}
+                    }}
+                }
+            },
+            {
+                "statements": [assign_args.clone()],
+                "kind": "Regular",
+                "terminator": call_once_term(3)
+            },
+            {
+                "statements": [assign_r(&b_place)],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": {"Goto": {"target": 3}}}
+            },
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+        ]),
+    );
+    // 4. Cross-block reassignment along a path between tuple construction and call.
+    let between_fn = mk_fn(
+        3,
+        "reassign_cross_block_between_def_and_call",
+        serde_json::json!([
+            {
+                "statements": [assign_r(&a_place), assign_args],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": {"Goto": {"target": 1}}}
+            },
+            {
+                "statements": [assign_r(&b_place)],
+                "kind": "Regular",
+                "terminator": call_once_term(2)
+            },
+            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+        ]),
+    );
+
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, payload, env],
+            "fun_decls": [before_fn, after_fn, sibling_fn, between_fn],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("CFG execution-order Args reassignment fixture Llbc parses");
+
+    crate::test_support::lower_function(&llbc, "reassign_before_tuple_construction")
+        .expect("reassignment before tuple construction must lower");
+    crate::test_support::lower_function(&llbc, "reassign_after_call_once")
+        .expect("reassignment after call must lower");
+    crate::test_support::lower_function(&llbc, "reassign_on_unrelated_branch")
+        .expect("reassignment on unrelated branch must lower");
+    let err =
+        crate::test_support::lower_function(&llbc, "reassign_cross_block_between_def_and_call")
+            .expect_err("cross-block reassignment between def and call must fail closed");
+    assert!(
+        matches!(err, super::LowerError::Unsupported(ref msg) if msg.contains("is reassigned before the call")),
+        "expected reassigned before call error, got {err:?}"
     );
 }
 

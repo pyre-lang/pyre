@@ -11258,8 +11258,15 @@ impl<'a> Lowering<'a> {
                 )));
             }
         }
-        if tyref_is_tuple(&call.dest.ty, self.llbc) {
-            self.record_tuple_local_cell_fields(mir_bb, dest_local, TupleCellFields::Empty)?;
+        if self.in_framestate
+            || tyref_is_tuple(&call.dest.ty, self.llbc)
+            || tyref_ref_to_tuple(&call.dest.ty, self.llbc)
+        {
+            self.record_tuple_local_cell_provenance(
+                mir_bb,
+                dest_local,
+                TupleCellProvenance::empty(),
+            )?;
         }
         let raw_scalar_reloads = self.install_raw_scalar_address_call(
             mir_bb,
