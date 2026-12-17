@@ -27,23 +27,26 @@ print(random.Random(0).sample(range(10), 3))</textarea>
   <pre id="output"></pre>
 
   <script type="module">
-    import init, { run_python } from './pyre_wasm.js';
+    import init, { run_python, warmup } from './pyre_wasm.js';
 
     const btn = document.getElementById('run');
     const status = document.getElementById('status');
 
-    const wasm = await init();
+    const wasmBytes = await (await fetch(new URL('./pyre_wasm_bg.wasm', import.meta.url))).arrayBuffer();
+    const wasm = await init({ module_or_path: wasmBytes });
 
     // Set up JIT glue if available
     try {
-      const { jit_set_memory, jit_set_table } = await import('./jit_glue.js');
+      const { jit_set_memory, jit_set_table, jit_init_module_sigs } = await import('./jit_glue.js');
       jit_set_memory(wasm.memory);
       if (wasm.__indirect_function_table) jit_set_table(wasm.__indirect_function_table);
+      jit_init_module_sigs(wasmBytes);
+      status.textContent = 'Warming up interpreter and JIT...';
+      warmup();
       status.textContent = 'Ready (JIT enabled)!';
     } catch {
       status.textContent = 'Ready (interpreter only)';
     }
-    btn.disabled = false;
     btn.disabled = false;
 
     btn.addEventListener('click', () => {

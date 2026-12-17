@@ -45,9 +45,26 @@ RUSTFLAGS='-C link-arg=--export-table -C link-arg=--growable-table -C link-arg=-
 # pyre_wasm.js / pyre_wasm_bg.wasm names index.html imports, regardless of the
 # snapshot's filename. `--keep-lld-exports` keeps the linker-synthesized
 # `__indirect_function_table` export, which wasm-bindgen otherwise strips, so
-# the JIT glue can receive the table.
+# the JIT glue can receive the table. `--remove-name-section` drops ~4 MB of
+# debug symbol names not needed in the browser.
 cp "$raw_wasm" "$web_wasm"
-wasm-bindgen --target web --keep-lld-exports --out-dir "$www_dir" --out-name pyre_wasm "$web_wasm"
+wasm-bindgen --target web --keep-lld-exports --remove-name-section --out-dir "$www_dir" --out-name pyre_wasm "$web_wasm"
+
+# Run wasm-opt when installed (binaryen) to shrink code size and improve V8
+# baseline/TurboFan throughput. Keep all features rustc emits for wasm32.
+if command -v wasm-opt >/dev/null 2>&1; then
+    bg_wasm="$www_dir/pyre_wasm_bg.wasm"
+    before_bytes="$(wc -c < "$bg_wasm")"
+    wasm-opt -O3 \
+        --enable-bulk-memory \
+        --enable-sign-ext \
+        --enable-nontrapping-float-to-int \
+        --enable-mutable-globals \
+        "$bg_wasm" -o "$bg_wasm.opt"
+    mv "$bg_wasm.opt" "$bg_wasm"
+    after_bytes="$(wc -c < "$bg_wasm")"
+    echo "wasm-opt -O3: ${before_bytes} -> ${after_bytes} bytes"
+fi
 
 # The JIT glue module the page imports alongside the bindgen output.
 cp "$glue_src" "$www_dir/jit_glue.js"

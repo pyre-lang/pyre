@@ -8782,6 +8782,9 @@ fn stack_almost_full() -> bool {
 /// `executioncontext.py:296-298 jit.set_param(None, name, value)` calls
 /// from `ExecutionContext::settrace` into the live `WarmState`.
 fn set_jit_param_via_warmstate(name: &str, value: i64) {
+    if majit_gc::rgil::gil_disabled() {
+        return;
+    }
     let (driver, _) = driver_pair();
     driver.meta_interp_mut().set_param_all_drivers(name, value);
 }
@@ -8791,6 +8794,9 @@ fn set_jit_param_via_warmstate(name: &str, value: i64) {
 /// authoritative parser, so the positional-string form shares one code path
 /// with the `PYRE_JIT` env lever regardless of backend.
 fn set_jit_param_string_via_warmstate(text: &str) -> Result<(), ()> {
+    if majit_gc::rgil::gil_disabled() {
+        return Ok(());
+    }
     let (driver, _) = driver_pair();
     driver.meta_interp_mut().set_user_param_all_drivers(text)
 }
@@ -8798,6 +8804,9 @@ fn set_jit_param_string_via_warmstate(text: &str) -> Result<(), ()> {
 /// `interp_jit.py` keyword `enable_opts`. `set_param_enable_opts` receives
 /// the keyword string unchanged.
 fn set_jit_param_enable_opts_via_warmstate(value: &str) {
+    if majit_gc::rgil::gil_disabled() {
+        return;
+    }
     let (driver, _) = driver_pair();
     driver
         .meta_interp_mut()
@@ -8840,13 +8849,7 @@ fn jd1_experiment_enabled() -> bool {
 /// maybe_compile_and_run` returns before hashing when
 /// `increment_threshold == 0`); upstream has no per-driver gate.
 fn driver_jit_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if env_var_os("PYRE_NO_JIT").is_some() || env_var("PYRE_JIT").as_deref() == Some("0") {
-            return false;
-        }
-        true
-    })
+    !pyre_jit_env_disabled() && !jit_is_off()
 }
 
 /// Legend for [`PORTAL_DIAG`], positionally.

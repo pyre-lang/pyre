@@ -415,6 +415,35 @@ fn pyre_gil_zero_compiles_no_loop() {
 }
 
 #[test]
+fn pyre_gil_zero_novable_drivers_and_settrace_skip_jit_driver() {
+    let source = r#"
+import sys
+import threading
+
+t = threading.Thread(target=lambda: None)
+t.start()
+t.join()
+
+items = []
+items.extend(iter(range(10)))
+evens = list(filter(lambda x: x % 2 == 0, items))
+unpacked = list(x * 2 for x in evens)
+sys.settrace(lambda f, e, a: None)
+sys.settrace(None)
+print(len(items), evens, unpacked)
+"#;
+    assert_eq!(
+        stdout_of_source_timeout(
+            "gil_env_switch_novable_and_settrace.py",
+            source,
+            &[("PYRE_GIL", "0")],
+            60,
+        ),
+        "10 [0, 2, 4, 6, 8] [0, 4, 8, 12, 16]"
+    );
+}
+
+#[test]
 fn default_gil_jit_runs_hot_loops_on_python_threads() {
     let source = r#"
 import threading
