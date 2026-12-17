@@ -3316,7 +3316,13 @@ impl<'a> Lowering<'a> {
                 LowerError::Schema(format!("bb{mir_bb}: pair slice item write of a constant"))
             })?;
             let index = self.emit_const_uint(mir_bb, 0);
-            self.emit_slice_setitem(mir_bb, addr, index, kind, value, &item_ty);
+            if let Some(one_word) = tyref_one_word_copy_struct_item(dest_ty, self.llbc) {
+                let store_ty = one_word.word_value_type();
+                let value = self.unwrap_one_word_struct_item(mir_bb, value, &one_word);
+                self.emit_slice_setitem(mir_bb, addr, index, kind, value, &store_ty);
+            } else {
+                self.emit_slice_setitem(mir_bb, addr, index, kind, value, &item_ty);
+            }
             return Ok(());
         }
         // `*slot = v` of an index-only interior (`InteriorPtrRepr` offsets
@@ -3519,6 +3525,18 @@ impl<'a> Lowering<'a> {
                         arr = self.emit_string_array_items_read(bb_id, arr, owner);
                     }
                     if let Some(kind) = alias.rust_vec {
+                        let stored = if let Some(item) =
+                            tyref_one_word_copy_struct_item(dest_ty, self.llbc)
+                        {
+                            let v = value.as_variable().cloned().ok_or_else(|| {
+                                LowerError::Schema(format!(
+                                    "bb{mir_bb}: IndexMut slot write of a constant"
+                                ))
+                            })?;
+                            LinkArg::from(self.unwrap_one_word_struct_item(mir_bb, v, &item))
+                        } else {
+                            value.clone()
+                        };
                         let op = OpKind::Call {
                             target: CallTarget::FunctionPath {
                                 segments: rust_vec_helper_segments(
@@ -3530,7 +3548,7 @@ impl<'a> Lowering<'a> {
                                 specialization: crate::parse::GraphSpecialization::Regular,
                                 is_closure_body: false,
                             },
-                            args: vec![LinkArg::from(arr), LinkArg::from(idx), value.clone()],
+                            args: vec![LinkArg::from(arr), LinkArg::from(idx), stored],
                             result_ty: ValueType::Void,
                         };
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -14079,6 +14097,14 @@ impl<'a> Lowering<'a> {
                 vec![addr, zero],
                 helper_ty.clone(),
             );
+            let item_tyref = if by_ref {
+                ref_pointee_ty(&place_ty, self.llbc).unwrap_or_else(|| clone_tyref(&place_ty))
+            } else {
+                clone_tyref(&place_ty)
+            };
+            if let Some(one_word) = tyref_one_word_copy_struct_item(&item_tyref, self.llbc) {
+                return self.wrap_one_word_struct_item(mir_bb, item, &one_word, &item_tyref);
+            }
             return Ok(self.retype_word(mir_bb, item, &helper_ty, &item_ty));
         }
         // `(*f)[i]` over a pair slice an aggregate field holds reads through
@@ -14109,6 +14135,11 @@ impl<'a> Lowering<'a> {
                 vec![ptr, index],
                 helper_ty.clone(),
             );
+            if let Some(one_word) = pair_slice_one_word_copy_struct_item(&slice.ty, self.llbc) {
+                let item_tyref = pair_slice_item_tyref(&slice.ty, self.llbc)
+                    .unwrap_or_else(|| clone_tyref(&place_ty));
+                return self.wrap_one_word_struct_item(mir_bb, item, &one_word, &item_tyref);
+            }
             return Ok(self.retype_word(mir_bb, item, &helper_ty, &item_ty));
         }
         // `(*s)[i]` over a pair slice, or `a[i]` over a raw-buffer array,
@@ -15238,6 +15269,12 @@ impl<'a> Lowering<'a> {
                             vec![addr, index],
                             helper_ty.clone(),
                         );
+                        if let Some(one_word) =
+                            tyref_one_word_copy_struct_item(&place_ty, self.llbc)
+                        {
+                            return self
+                                .wrap_one_word_struct_item(mir_bb, item, &one_word, &place_ty);
+                        }
                         return Ok(self.retype_word(mir_bb, item, &helper_ty, &item_ty));
                     }
                     // `let p = &mut *(*env).flag; let r = *p;`: `p` is the
@@ -16001,7 +16038,18 @@ impl<'a> Lowering<'a> {
                     .or_else(|| co_fast_flags_const(&segments))
                     .or_else(|| encoding_name_const(&segments))
                     .or_else(|| gc_ref_null_const(&segments))
-                    .or_else(|| bitflags_trait_empty_const(&segments));
+                    .or_else(|| bitflags_trait_empty_const(&segments))
+                    .or_else(|| {
+                        self.eval_named_const_prebuilt_global(id).map(|value| {
+                            OpKind::ConstPrebuilt {
+                                key: PrebuiltGlobalKey {
+                                    crate_name: self.llbc.crate_name().to_string(),
+                                    def_id: id,
+                                },
+                                value,
+                            }
+                        })
+                    });
                 // No lane produced a value for this static.  The synthetic
                 // nullary call below targets the static's own path, which is
                 // not a function, so the failure only becomes visible two

@@ -150,6 +150,23 @@ fn rust_vec_std_leaf_accepts_both_callee_spellings() {
         assert_eq!(super::rust_vec_std_leaf(&p), Some("new"), "{p:?}");
     }
     assert_eq!(
+        super::rust_vec_std_leaf(&path(&[
+            "alloc",
+            "vec",
+            "<Impl>",
+            "clone_from__spec_deadbeef",
+        ])),
+        Some("clone_from")
+    );
+    assert_eq!(
+        super::rust_vec_std_leaf(&path(&["alloc", "vec", "<Impl>", "resize__spec_1"])),
+        Some("resize")
+    );
+    assert_eq!(
+        super::rust_vec_std_leaf(&path(&["vec", "Vec", "clear__spec_2"])),
+        Some("clear")
+    );
+    assert_eq!(
         super::rust_vec_std_leaf(&path(&["vec", "Vec", "try_reserve_exact"])),
         Some("try_reserve_exact")
     );
@@ -290,32 +307,76 @@ fn rust_vec_clone_path_accepts_inherent_and_trait_impl_spellings() {
 }
 
 #[test]
-fn rust_vec_clone_path_accepts_immutable_copy_instance_item() {
-    use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
-        trait_clone_call_fixture_ext, type_decl_struct, usize_ty, vec_of,
-    };
-    let item = named_adt(1, vec![usize_ty()]);
-    let vec_ty = vec_of(item);
-    let decls = vec![
+fn rust_vec_clone_from_path_accepts_inherent_and_trait_impl_spellings() {
+    for path in [
+        "alloc::vec::<Impl>::clone_from",
+        "alloc::vec::Vec::clone_from",
+        "vec::Vec::clone_from",
+        "vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
+        "alloc::vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
+        "alloc::vec::<Impl>::clone_from__spec_deadbeef",
+    ] {
+        assert!(super::rust_vec_clone_from_path(path), "{path}");
+    }
+    assert!(!super::rust_vec_clone_from_path(
+        "alloc::vec::<Impl>::clone"
+    ));
+    assert!(!super::rust_vec_clone_from_path(
+        "core::clone::impls::<Impl>::clone_from"
+    ));
+}
+
+fn one_word_item_ty() -> serde_json::Value {
+    use crate::front::mir::tests::{named_adt, usize_ty};
+    named_adt(1, vec![usize_ty()])
+}
+
+fn one_word_item_decls() -> Vec<serde_json::Value> {
+    use crate::front::mir::tests::{struct_field_json, type_decl_struct, usize_ty};
+    vec![
         type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
         type_decl_struct(
             1,
-            &["fixture", "CopyStruct"],
+            &["fixture", "Item"],
             vec![struct_field_json("value", usize_ty())],
         ),
-    ];
-    let llbc = trait_clone_call_fixture_ext(
-        "clone_copy_struct_vec",
+    ]
+}
+
+fn one_word_item_vec_llbc(
+    caller: &str,
+    extra_funs: Vec<serde_json::Value>,
+) -> (serde_json::Value, Llbc) {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, trait_clone_call_fixture_full, vec_of,
+    };
+    let vec_ty = vec_of(one_word_item_ty());
+    let llbc = trait_clone_call_fixture_full(
+        caller,
         vec_ty.clone(),
-        decls,
+        one_word_item_decls(),
         vec![marker_copy_trait_decl()],
         vec![copy_impl_json(named_adt(1, vec![]))],
+        extra_funs,
     );
+    (vec_ty, llbc)
+}
+
+/// `Vec<Item { value: usize }>` is the Int `ll_copy`. A field write and an
+/// opaque `fn(&mut Vec<Item>)` elsewhere are not a proof.
+#[test]
+fn rust_vec_clone_path_accepts_one_word_copy_struct_item() {
+    use crate::front::mir::tests::{
+        field_write_fun_decl, opaque_mut_take_fun_decls, usize_ty, vec_of,
+    };
+    let item = one_word_item_ty();
+    let mut extra = opaque_mut_take_fun_decls(vec_of(item.clone()));
+    extra.push(field_write_fun_decl(3, item, usize_ty()));
+    let (vec_ty, llbc) = one_word_item_vec_llbc("clone_one_word_item_vec", extra);
     let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
     assert!(
         super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
-        "Vec of an immutable Copy instance is ll_copy"
+        "Vec of a named one-word Copy struct is ll_copy"
     );
 }
 
@@ -326,38 +387,36 @@ fn rust_vec_clone_path_accepts_index_mut_slot_write_item() {
     let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
     assert!(
         super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
-        "Vec of a Copy instance whose IndexMut slot write is a list item store is ll_copy"
+        "Vec of a one-word Copy struct is ll_copy with an IndexMut slot write in the artefact"
     );
 }
 
+/// Projection of `Vec<Item { value: usize }>` is `VecItemKind::Int` with
+/// physical spelling `usize` / Unsigned header. `&[Item]` is the same Int pair.
 #[test]
-fn rust_vec_clone_path_rejects_opaque_mut_callee_item() {
-    use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_mut_take_fun_decls,
-        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty, vec_of,
-    };
-    let item = named_adt(1, vec![usize_ty()]);
-    let vec_ty = vec_of(item.clone());
-    let decls = vec![
-        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
-        type_decl_struct(
-            1,
-            &["fixture", "CopyStruct"],
-            vec![struct_field_json("value", usize_ty())],
-        ),
-    ];
-    let llbc = trait_clone_call_fixture_full(
-        "clone_opaque_mut_copy_struct_vec",
-        vec_ty.clone(),
-        decls,
-        vec![marker_copy_trait_decl()],
-        vec![copy_impl_json(named_adt(1, vec![]))],
-        opaque_mut_take_fun_decls(item),
-    );
+fn one_word_copy_struct_vec_projection_is_unsigned_int() {
+    use majit_ir::rvec::VecItemKind;
+    let (vec_ty, llbc) = one_word_item_vec_llbc("clone_one_word_item_vec", Vec::new());
     let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
-    assert!(
-        !super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
-        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+    let proj = super::tyref_rust_vec_projection(&ty, &llbc)
+        .expect("Vec of a one-word Copy struct is a RustVec");
+    assert_eq!(proj.kind, VecItemKind::Int);
+    assert_eq!(proj.annotation_item, "usize");
+    assert_eq!(
+        super::tyref_one_word_vec_ast(&ty, &llbc).as_deref(),
+        Some("Vec<usize>")
+    );
+    assert_eq!(
+        super::rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item)),
+        super::rust_vec_header_lltype(VecItemKind::Int, Some("usize")),
+    );
+    let slice = serde_json::json!({
+        "Ref": ["'_", { "Slice": [one_word_item_ty(), null] }, "Shared"]
+    });
+    let slice_ty = serde_json::from_value::<TyRef>(slice).expect("slice TyRef");
+    assert_eq!(
+        super::tyref_pair_slice_item_kind(&slice_ty, &llbc),
+        Some(VecItemKind::Int)
     );
 }
 

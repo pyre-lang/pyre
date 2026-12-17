@@ -1204,10 +1204,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
                     .or_else(|| tyref_char_class_root(&local.ty, llbc))
                     .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
-                    .or_else(|| {
-                        tyref_rust_vec_item_kind(&local.ty, llbc)
-                            .map(|_| tyref_to_ast_string(&local.ty, llbc))
-                    })
+                    .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
                     .or_else(|| tyref_fieldless_enum_class_root(&local.ty, llbc))
                     .or_else(|| {
                         niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)
@@ -1834,7 +1831,7 @@ fn exception_transformed_formal_class_root(
         .or_else(|| tyref_ref_param_class_root(ty, llbc, tombstoned, None, struct_fields))
         .or_else(|| tyref_char_class_root(ty, llbc))
         .or_else(|| tyref_fn_ptr_input_class_root(ty, llbc))
-        .or_else(|| tyref_rust_vec_item_kind(ty, llbc).map(|_| tyref_to_ast_string(ty, llbc)))
+        .or_else(|| tyref_rust_vec_class_root(ty, llbc))
         .or_else(|| tyref_fieldless_enum_class_root(ty, llbc))
         .or_else(|| niche_option_storage_raw_struct_root(ty, llbc, tombstoned))
         .or_else(|| {
@@ -2299,10 +2296,7 @@ impl<'a> Lowering<'a> {
                         .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
                         .or_else(|| tyref_char_class_root(&local.ty, llbc))
                         .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
-                        .or_else(|| {
-                            tyref_rust_vec_item_kind(&local.ty, llbc)
-                                .map(|_| tyref_to_ast_string(&local.ty, llbc))
-                        })
+                        .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
                         .or_else(|| tyref_fieldless_enum_class_root(&local.ty, llbc))
                         .or_else(|| {
                             niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)

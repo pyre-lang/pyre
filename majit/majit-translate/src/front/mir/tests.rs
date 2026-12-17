@@ -16382,7 +16382,7 @@ fn lower_trait_clone_ext(
     (llbc, graph)
 }
 
-fn field_write_fun_decl(
+pub(in crate::front::mir) fn field_write_fun_decl(
     fn_id: u64,
     adt_ty: serde_json::Value,
     field_ty: serde_json::Value,
@@ -16458,7 +16458,7 @@ fn call_opaque_mut_fun_decl(
 }
 
 /// Opaque `&mut T` callee with no unstructured body, plus a caller that
-/// passes that borrow. Harvest treats `T` as field-written.
+/// passes that borrow.
 pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
     adt_ty: serde_json::Value,
 ) -> Vec<serde_json::Value> {
@@ -16469,8 +16469,7 @@ pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
     ]
 }
 
-/// `core::ptr::from_mut(&mut T) -> *mut T`: a known non-mutating
-/// intrinsic, so `T` stays immutable for `ll_copy`.
+/// `core::ptr::from_mut(&mut T) -> *mut T`.
 pub(in crate::front::mir) fn opaque_from_mut_fun_decls(
     adt_ty: serde_json::Value,
 ) -> Vec<serde_json::Value> {
@@ -16558,6 +16557,150 @@ pub(in crate::front::mir) fn copy_struct_index_mut_slot_write_fixture()
     (llbc, adt, vec_ty)
 }
 
+fn copy_struct_copy_impls() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    (
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    )
+}
+
+fn copy_struct_unit_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+/// `fn f(v: &Vec<Item>, i: usize) -> Item { v[i] }`
+fn copy_struct_index_read_fixture() -> Llbc {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let vec_ref = interior_shared(vec_ty.clone());
+    let elem_ref = interior_shared(adt.clone());
+    let caller = interior_caller(
+        "read_copy_struct_index",
+        2,
+        vec![vec_ref.clone(), usize_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("v"), &vec_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &vec_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &elem_ref),
+                    2,
+                    1,
+                    vec![adt.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &adt),
+                    interior_use(interior_deref(3, &elem_ref, &adt)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let index = interior_index_opaque(1, &vec_ty, &vec_ref, &usize_ty, &elem_ref);
+    let (traits, impls) = copy_struct_copy_impls();
+    llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, index],
+        traits,
+        impls,
+    )
+}
+
+fn helper_leaf_calls<'a>(ops: &'a [&SpaceOperation], leaf: &str) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some(leaf),
+            _ => false,
+        })
+        .collect()
+}
+
+fn assert_one_word_getitem_wraps_fresh_instance(
+    ops: &[&SpaceOperation],
+    getitem_leaf: &str,
+    field: &str,
+) {
+    let gets = helper_leaf_calls(ops, getitem_leaf);
+    assert!(!gets.is_empty(), "must call {getitem_leaf}; ops={ops:?}");
+    for op in &gets {
+        let OpKind::Call { result_ty, .. } = &op.kind else {
+            unreachable!()
+        };
+        assert!(
+            matches!(result_ty, ValueType::Unsigned | ValueType::Int),
+            "{getitem_leaf} must return the field word, not an instance; result_ty={result_ty:?} ops={ops:?}"
+        );
+    }
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "must construct a fresh instance; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field: f, ty: ValueType::Unsigned | ValueType::Int, .. }
+                if f.name == field
+        )),
+        "must FieldWrite the loaded word into {field}; ops={ops:?}"
+    );
+}
+
+fn assert_one_word_store_unwraps_field_word(
+    ops: &[&SpaceOperation],
+    store_leaf: &str,
+    field: &str,
+) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field: f, ty: ValueType::Unsigned | ValueType::Int, .. }
+                if f.name == field
+        )),
+        "must FieldRead {field} before the Int store; ops={ops:?}"
+    );
+    assert!(
+        !helper_leaf_calls(ops, store_leaf).is_empty(),
+        "must call {store_leaf}; ops={ops:?}"
+    );
+}
+
 fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
     assert!(
         !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
@@ -16587,11 +16730,10 @@ fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
 }
 
 /// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a named one-field `Copy`
-/// struct. A body assigns through `Wrap.value`, so the instance is
-/// mutated in place (`classdesc.py` `_immutable_fields_`). `ll_copy`
-/// would alias those writes and the tuple stays the residual `Clone::clone`.
+/// struct. The Vec item is the physical `usize` word, so clone is `ll_copy`
+/// plus a tuple constructor. A field write of `Wrap.value` is not a proof.
 #[test]
-fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
+fn trait_clone_of_one_word_copy_struct_vec_pair_is_list_and_tuple() {
     let wrap = named_adt(1, vec![usize_ty()]);
     let vec_ty = vec_of(wrap.clone());
     let tuple = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
@@ -16614,30 +16756,19 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
     let graph = crate::test_support::lower_function(&llbc, "clone_wrap_vec_pair")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a field-written Copy wrapper is an instance pointer, not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a named one-word Copy struct is ll_copy"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "named Copy wrapper vec pair must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "(Vec<Wrap<usize>>, isize)");
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::SyntheticTransparentCtor { .. },
-                ..
-            }
-        )),
-        "named Copy wrapper vec pair must not build a tuple; ops={ops:?}"
-    );
+    assert_list_copies(&ops, 1, "(Vec<Wrap<usize>>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<Wrap<usize>>, isize)");
+    assert_tuple_ctor(&ops, "(Vec<Wrap<usize>>, isize)");
 }
 
-/// `Vec<CopyStruct { value: usize }>` whose instance fields are never
-/// written. `rlist.py` `ll_copy` copies the pointers.
+/// `Vec<CopyStruct { value: usize }>` clones as the Int RustVec copy
+/// (`rlist.py` `ll_copy` / `rgc.ll_arraycopy` `copy_struct_item`).
 #[test]
 fn trait_clone_of_copy_struct_vec_is_list_builtin() {
     let vec_ty = vec_of(copy_struct_ty());
@@ -16652,7 +16783,7 @@ fn trait_clone_of_copy_struct_vec_is_list_builtin() {
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .map(|(path, _)| path),
         Some(vec!["list".to_string()]),
-        "Vec of an immutable Copy instance is ll_copy"
+        "Vec of a named one-word Copy struct is ll_copy"
     );
     assert_list_copies(&ops, 1, "Vec<CopyStruct>");
     assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
@@ -16676,9 +16807,9 @@ fn trait_clone_of_copy_struct_vec_pair_is_list_and_tuple() {
     assert_tuple_ctor(&ops, "(Vec<CopyStruct>, isize)");
 }
 
-/// The same `CopyStruct` with a field write in some body stays residual.
+/// A field write of the item ADT does not block the Int Vec copy.
 #[test]
-fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
+fn trait_clone_of_field_written_one_word_copy_struct_vec_is_list_builtin() {
     let vec_ty = vec_of(copy_struct_ty());
     let llbc = trait_clone_call_fixture_full(
         "clone_written_copy_struct_vec",
@@ -16691,22 +16822,19 @@ fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
     let graph = crate::test_support::lower_function(&llbc, "clone_written_copy_struct_vec")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a field-written Copy instance is not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "field write of a one-word Copy struct is not a clone proof"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "field-written CopyStruct vec must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "field-written CopyStruct vec");
+    assert_list_copies(&ops, 1, "field-written CopyStruct vec");
+    assert_no_clone_leaf(&ops, "field-written CopyStruct vec");
 }
 
-/// An Opaque `&mut CopyStruct` callee with no body may write fields
-/// (`mem::replace` inside `take`). `ll_copy` would alias those writes.
+/// An opaque `fn(&mut CopyStruct)` elsewhere is not a clone proof.
 #[test]
-fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
+fn trait_clone_of_one_word_copy_struct_vec_is_list_builtin_with_opaque_mut_callee() {
     let vec_ty = vec_of(copy_struct_ty());
     let llbc = trait_clone_call_fixture_full(
         "clone_opaque_mut_copy_struct_vec",
@@ -16719,16 +16847,14 @@ fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
     let graph = crate::test_support::lower_function(&llbc, "clone_opaque_mut_copy_struct_vec")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "opaque &mut callee is not a clone proof"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "opaque-mut CopyStruct vec must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "opaque-mut CopyStruct vec");
+    assert_list_copies(&ops, 1, "opaque-mut CopyStruct vec");
+    assert_no_clone_leaf(&ops, "opaque-mut CopyStruct vec");
 }
 
 /// `from_mut` takes `&mut T` and only converts the pointer.
@@ -16750,7 +16876,7 @@ fn trait_clone_of_copy_struct_vec_is_list_builtin_with_from_mut() {
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .map(|(path, _)| path),
         Some(vec!["list".to_string()]),
-        "Vec of a Copy instance only borrowed by from_mut is ll_copy"
+        "Vec of a one-word Copy struct is ll_copy with from_mut in the artefact"
     );
     assert_list_copies(&ops, 1, "from_mut CopyStruct vec");
     assert_no_clone_leaf(&ops, "from_mut CopyStruct vec");
@@ -64858,12 +64984,33 @@ fn interior_vec_of(elem: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+fn interior_index_opaque(
+    def_id: u64,
+    vec_ty: &serde_json::Value,
+    vec_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    interior_vec_index_opaque(def_id, vec_ty, vec_ref, usize_ty, elem_ref, "index")
+}
+
 fn interior_index_mut_opaque(
     def_id: u64,
     vec_ty: &serde_json::Value,
     vec_ref: &serde_json::Value,
     usize_ty: &serde_json::Value,
     elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    interior_vec_index_opaque(def_id, vec_ty, vec_ref, usize_ty, elem_ref, "index_mut")
+}
+
+fn interior_vec_index_opaque(
+    def_id: u64,
+    vec_ty: &serde_json::Value,
+    vec_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+    leaf: &str,
 ) -> serde_json::Value {
     let impl_seg = serde_json::json!({"Impl": {"Ty": {
         "skip_binder": {"Value": [1, vec_ty]},
@@ -64877,7 +65024,7 @@ fn interior_index_mut_opaque(
                 {"Ident": ["vec", 0]},
                 {"Ident": ["Vec", 0]},
                 impl_seg,
-                {"Ident": ["index_mut", 0]}
+                {"Ident": [leaf, 0]}
             ],
             "span": interior_span(),
             "source_text": null,
@@ -68350,72 +68497,61 @@ fn interior_field_write_of_vec_index_mut() {
     );
 }
 
-fn index_mut_slot_write_is_item_store(ops: &[&SpaceOperation]) -> bool {
-    ops.iter().any(|op| match &op.kind {
-        OpKind::ArrayWrite { .. } => true,
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } => segments.iter().any(|seg| seg.contains("setitem")),
-        _ => false,
-    })
-}
-
-/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast`) when
-/// the element is addressable. A Copy instance item that is not yet
-/// addressable declines rather than field-writing the old instance.
+/// `(*p) = v` after `index_mut` is an Int slot store of the field word
+/// (`ll_vec_setitem_fast_i`) after a `FieldRead` of that word.
 fn assert_index_mut_slot_write_is_item_store(
     result: Result<FunctionGraph, super::LowerError>,
     what: &str,
     forbid_field_writes: bool,
 ) {
-    match result {
-        Ok(graph) => {
-            let ops = graph_ops(&graph);
-            assert!(
-                index_mut_slot_write_is_item_store(&ops),
-                "{what}: IndexMut slot write must store the item pointer; ops={ops:?}"
-            );
-            if forbid_field_writes {
-                let field_writes: Vec<&str> = ops
-                    .iter()
-                    .filter_map(|op| match &op.kind {
-                        OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
-                        OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(
-                    field_writes.is_empty(),
-                    "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
-                );
-            } else {
-                assert!(
-                    !ops.iter()
-                        .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
-                    "{what}: slot write must not field-write the instance; ops={ops:?}"
-                );
+    let graph = result.unwrap_or_else(|err| {
+        panic!("{what}: IndexMut slot write must store the Int field word; {err:?}")
+    });
+    let ops = graph_ops(&graph);
+    assert!(
+        !helper_leaf_calls(&ops, "ll_vec_setitem_fast_i").is_empty(),
+        "{what}: IndexMut slot write must call ll_vec_setitem_fast_i; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead {
+                ty: ValueType::Unsigned | ValueType::Int,
+                ..
             }
-            assert!(
-                !call_leafs(&ops)
-                    .iter()
-                    .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
-                "{what}: ops={ops:?}"
-            );
-        }
-        Err(super::LowerError::Unsupported(msg)) => {
-            assert!(
-                msg.contains("deref store is not a field, array element, or raw word"),
-                "{what}: IndexMut slot write must store the item pointer or decline; {msg}"
-            );
-        }
-        Err(err) => panic!("{what}: {err:?}"),
+        )),
+        "{what}: IndexMut slot write must FieldRead the field word; ops={ops:?}"
+    );
+    if forbid_field_writes {
+        let field_writes: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_writes.is_empty(),
+            "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
+        );
+    } else {
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
+            "{what}: slot write must not field-write the instance; ops={ops:?}"
+        );
     }
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
+        "{what}: ops={ops:?}"
+    );
 }
 
-/// `storage[i] = v` through `Vec::index_mut` stores a new item pointer
-/// (`rlist.py` `ll_setitem_fast` / `ll_vec_setitem_fast`). It does not
-/// field-write the instance the old slot pointed at.
+/// `storage[i] = v` through `Vec::index_mut` stores `v.value` through
+/// Int `ll_vec_setitem_fast_i`.
 #[test]
 fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
     let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
@@ -68427,8 +68563,8 @@ fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
 }
 
 /// `engine::<Impl>::set` is `marks[i] = Optioned::some(x)`: IndexMut then
-/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast`)
-/// or declines; it does not field-write the instance.
+/// `*p = v`. The front stores the field word through Int
+/// `ll_vec_setitem_fast_i`.
 #[test]
 fn engine_set_index_mut_slot_write_is_item_store() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
@@ -68477,6 +68613,818 @@ fn engine_set_index_mut_slot_write_is_item_store() {
         seen += 1;
     }
     assert!(seen > 0, "no engine::<Impl>::set body");
+}
+
+/// `fn f(v: &Vec<Item>, i: usize) -> Item { v[i] }` loads the Int word
+/// then constructs a fresh instance.
+#[test]
+fn one_word_struct_vec_index_read_builds_fresh_instance() {
+    let llbc = copy_struct_index_read_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "read_copy_struct_index")
+        .expect("lower Vec index of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_vec_getitem_fast_i", "value");
+}
+
+/// `v[i] = x` stores `x.value` through Int `ll_vec_setitem_fast_i`.
+#[test]
+fn one_word_struct_vec_index_mut_store_writes_field_word() {
+    let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "write_copy_struct_slot")
+        .expect("lower Vec index_mut store of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_setitem_fast_i", "value");
+}
+
+/// `v.push(x)` appends `x.value`.
+#[test]
+fn one_word_struct_vec_push_writes_field_word() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "push_copy_struct",
+        &["alloc", "vec", "<Impl>", "push"],
+        &[vec_ty, adt],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "push_copy_struct")
+        .expect("lower Vec::push of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_append_i", "value");
+}
+
+/// `s.get(i)` on `&[Item]` loads the Int word then constructs a fresh instance.
+#[test]
+fn one_word_struct_slice_get_builds_fresh_instance() {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let slice_ty = interior_slice_shared(adt.clone());
+    let caller = interior_caller(
+        "get_copy_struct_slice",
+        2,
+        vec![slice_ty.clone(), usize_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("s"), &slice_ty),
+            interior_local(2, Some("i"), &usize_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                slice_get_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &slice_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(0, &adt),
+                    2,
+                    1,
+                    &adt,
+                    &usize_ty,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let get = interior_opaque(
+        1,
+        &["core", "slice", "<Impl>", "get"],
+        vec![slice_ty, usize_ty],
+        adt,
+    );
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, get],
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "get_copy_struct_slice")
+        .expect("lower slice get of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_slice_getitem_fast_i", "value");
+}
+
+/// Clone of `Vec<Item>` is the Int copy with no per-item FieldRead/FieldWrite.
+#[test]
+fn one_word_struct_vec_clone_has_no_per_item_conversion() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec_no_item_conv",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a named one-word Copy struct is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "Vec<CopyStruct>");
+    assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clone must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
+/// `for x in s.iter()` over `&[Item]` wraps each loaded word.
+#[test]
+fn one_word_struct_slice_iter_builds_fresh_instance() {
+    let adt = copy_struct_ty();
+    let slice_ty = interior_slice_shared(adt.clone());
+    let iter_ty = named_adt(2, vec![adt.clone()]);
+    let elem_ref = interior_shared(adt.clone());
+    let opt_ty = named_adt(3, vec![elem_ref.clone()]);
+    let iter_mut = serde_json::json!({"Ref": [null, iter_ty.clone(), "Mut"]});
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [interior_place(3, &opt_ty), {"Field": [1, 0]}]},
+        "ty": elem_ref
+    });
+    let caller = interior_caller(
+        "iter_copy_struct_slice",
+        1,
+        vec![slice_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("s"), &slice_ty),
+            interior_local(2, Some("iter"), &iter_ty),
+            interior_local(3, Some("opt"), &opt_ty),
+            interior_local(4, Some("iter_ref"), &iter_mut),
+            interior_local(5, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &slice_ty))],
+                    interior_place(2, &iter_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &iter_mut),
+                    interior_mut_ref_rvalue(interior_place(2, &iter_ty)),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(4, &iter_mut))],
+                    interior_place(3, &opt_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(interior_place(5, &elem_ref), interior_use(payload_field)),
+                    interior_assign(
+                        interior_place(0, &adt),
+                        interior_use(interior_deref(5, &elem_ref, &adt)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let slice_iter = interior_opaque(
+        1,
+        &["core", "slice", "<Impl>", "iter"],
+        vec![slice_ty],
+        iter_ty,
+    );
+    let next = interior_opaque(
+        2,
+        &["core", "slice", "iter", "<Impl>", "next"],
+        vec![iter_mut],
+        opt_ty,
+    );
+    let mut decls = copy_struct_decls();
+    decls.push(type_decl_struct(
+        2,
+        &["core", "slice", "iter", "Iter"],
+        vec![],
+    ));
+    decls.push(option_enum(3));
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        decls,
+        vec![caller, slice_iter, next],
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "iter_copy_struct_slice")
+        .expect("lower slice iter of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_slice_getitem_fast_i", "value");
+}
+
+/// `v.remove(i)` wraps the popped Int word as a fresh instance.
+#[test]
+fn one_word_struct_vec_remove_builds_fresh_instance() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "remove_copy_struct",
+        &["alloc", "vec", "<Impl>", "remove"],
+        &[vec_ty, usize_ty()],
+        adt,
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "remove_copy_struct")
+        .expect("lower Vec::remove of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_vec_pop_nonneg_i", "value");
+}
+
+/// `v.resize(n, x)` stores `x.value` through the Int resize helper.
+#[test]
+fn one_word_struct_vec_resize_writes_fill_word() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "resize_copy_struct",
+        &["alloc", "vec", "<Impl>", "resize"],
+        &[vec_ty, usize_ty(), adt],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "resize_copy_struct")
+        .expect("lower Vec::resize of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_resize_i", "value");
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("resize")
+        )),
+        "Vec::resize must not remain residual; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "resize fill is the field word, not an instance; ops={ops:?}"
+    );
+}
+
+/// `dst.clone_from(&src)` copies Int words; no residual clone_from, no
+/// per-item FieldRead/FieldWrite.
+#[test]
+fn one_word_struct_vec_clone_from_copies_words() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "clone_from_copy_struct",
+        &["alloc", "vec", "<Impl>", "clone_from"],
+        &[vec_ty.clone(), vec_ty],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_from_copy_struct")
+        .expect("lower Vec::clone_from of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert!(
+        !helper_leaf_calls(&ops, "ll_vec_clone_from_i").is_empty(),
+        "must call ll_vec_clone_from_i; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| *leaf == "clone_from" || *leaf == "clone"),
+        "clone_from must not residualize Clone; ops={ops:?}"
+    );
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clone_from must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
+/// `v.clear()` is the Int truncate-to-zero path.
+#[test]
+fn one_word_struct_vec_clear_truncates() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "clear_copy_struct",
+        &["alloc", "vec", "<Impl>", "clear"],
+        &[vec_ty],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clear_copy_struct")
+        .expect("lower Vec::clear of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.as_slice()
+                == ["vec".to_string(), "Vec".to_string(), "truncate".to_string()]
+                    .as_slice()
+        )),
+        "Vec::clear must rewrite to vec::Vec::truncate; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(0))),
+        "Vec::clear must truncate to 0; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("clear")
+        )),
+        "Vec::clear must not remain residual; ops={ops:?}"
+    );
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clear must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
+fn sre_engine_impl_funs<'a>(llbc: &'a Llbc, leaf: &str) -> Vec<&'a majit_charon_reader::FunDecl> {
+    let path = format!("rustpython_sre_engine::engine::<Impl>::{leaf}");
+    let mut fds: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| fd.has_unstructured_body() && fd.item_meta.name_path_str() == path)
+        .collect();
+    fds.sort_by_key(|fd| fd.def_id);
+    fds
+}
+
+fn describe_place(place: &majit_charon_reader::ullbc::Place) -> String {
+    use majit_charon_reader::ullbc::PlaceKind;
+    match &place.kind {
+        PlaceKind::Local(i) => format!("_{i}"),
+        PlaceKind::Projection(inner, elem) => {
+            format!("{}[{}]", describe_place(inner), elem.label())
+        }
+        PlaceKind::Global { id, .. } => format!("global{id}"),
+        PlaceKind::Unknown => "_?".into(),
+    }
+}
+
+fn place_has_field(place: &majit_charon_reader::ullbc::Place) -> bool {
+    use majit_charon_reader::ullbc::PlaceKind;
+    match &place.kind {
+        PlaceKind::Projection(inner, elem) => {
+            elem.field_payload().is_some() || place_has_field(inner)
+        }
+        _ => false,
+    }
+}
+
+fn describe_sre_marks_call_sites(llbc: &Llbc, fd: &majit_charon_reader::FunDecl) -> String {
+    use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, Operand, TermKind};
+    let Some(body) = fd.unstructured() else {
+        return "no body".into();
+    };
+    let mut lines = Vec::new();
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        let nargs = call.args.len();
+        let first = call.args.first();
+        let (place_s, ty_s, kind_s, field_place) = match first {
+            Some(Operand::Copy(p) | Operand::Move(p)) => (
+                describe_place(p),
+                super::tyref_to_ast_string(&p.ty, llbc),
+                format!("{:?}", super::tyref_rust_vec_item_kind(&p.ty, llbc)),
+                place_has_field(p),
+            ),
+            Some(Operand::Const(_)) => ("const".into(), "-".into(), "-".into(), false),
+            None => ("-".into(), "-".into(), "-".into(), false),
+        };
+        let dest_ty = &call.dest.ty;
+        let first_ty = first.and_then(super::operand_tyref);
+        let callee = match &call.func {
+            CallFunc::Regular(reg) => match &reg.kind {
+                CallKind::Fun(FunId::Regular { id }) => {
+                    let Some(callee) = llbc.fn_by_id(*id) else {
+                        lines.push(format!(
+                            "bb{bb_idx}: nargs={nargs} recv={place_s} field={field_place} ty={ty_s} kind={kind_s} callee=Fun(id={id} missing)"
+                        ));
+                        continue;
+                    };
+                    let path = callee.item_meta.name_path_str().to_string();
+                    let segs = super::path_segments_respecting_angles(&path);
+                    let template_leaf = path.rsplit("::").next().unwrap_or("fn");
+                    let spec = super::spec_segments(llbc, callee, template_leaf);
+                    let inst = callee.item_meta.instantiation().is_some();
+                    let classified =
+                        super::rust_vec_std_call(&segs, nargs, dest_ty, first_ty, llbc);
+                    let spec_classified =
+                        super::rust_vec_std_call(&spec, nargs, dest_ty, first_ty, llbc);
+                    format!(
+                        "Fun id={id} path={path} inst={inst} std_leaf={:?} spec={} spec_leaf={:?} call={classified:?} spec_call={spec_classified:?}",
+                        super::rust_vec_std_leaf(&segs),
+                        spec.join("::"),
+                        super::rust_vec_std_leaf(&spec),
+                    )
+                }
+                CallKind::Trait(v) => {
+                    let tm = super::trait_payload_path_and_method(v, llbc);
+                    let resolved = super::trait_method_on_known_receiver(first_ty, v, llbc)
+                        .map(|(id, segs, _)| format!("id={id} {}", segs.join("::")));
+                    let segs = tm
+                        .as_ref()
+                        .map(|(trait_path, leaf)| {
+                            let mut s = super::path_segments_respecting_angles(trait_path);
+                            s.push(leaf.clone());
+                            s
+                        })
+                        .unwrap_or_default();
+                    let classified =
+                        super::rust_vec_std_call(&segs, nargs, dest_ty, first_ty, llbc);
+                    format!(
+                        "Trait {tm:?} resolved={resolved:?} std_leaf={:?} call={classified:?}",
+                        super::rust_vec_std_leaf(&segs),
+                    )
+                }
+                other => format!("{other:?}"),
+            },
+            CallFunc::Dynamic(..) => "Dynamic".into(),
+            CallFunc::Unknown => "Unknown".into(),
+        };
+        lines.push(format!(
+            "bb{bb_idx}: nargs={nargs} recv={place_s} field={field_place} ty={ty_s} kind={kind_s} callee={callee}"
+        ));
+    }
+    if lines.is_empty() {
+        "no Call terminators".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn describe_lowered_calls(ops: &[&SpaceOperation]) -> String {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(format!("path {}", segments.join("::"))),
+            OpKind::Call {
+                target:
+                    CallTarget::Method {
+                        name,
+                        receiver_root,
+                        ..
+                    },
+                ..
+            } => Some(format!("getattr({receiver_root:?}, {name})")),
+            OpKind::FieldRead { field, ty, .. } => Some(format!("FieldRead {} {ty:?}", field.name)),
+            OpKind::FieldWrite { field, ty, .. } => {
+                Some(format!("FieldWrite {} {ty:?}", field.name))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn lower_sre_engine_impl_funs(
+    llbc: &Llbc,
+    leaf: &str,
+) -> Vec<(String, crate::model::FunctionGraph, String)> {
+    let fds = sre_engine_impl_funs(llbc, leaf);
+    assert!(
+        !fds.is_empty(),
+        "no rustpython_sre_engine::engine::<Impl>::{leaf} body"
+    );
+    fds.into_iter()
+        .map(|fd| {
+            let name = crate::front::mir::graph_name_of(llbc, fd);
+            let dump = describe_sre_marks_call_sites(llbc, fd);
+            let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+                llbc,
+                fd.def_id,
+                crate::HostStaticAddrs::default(),
+            )
+            .unwrap_or_else(|err| panic!("lower {name} def_id={}: {err}\n{dump}", fd.def_id));
+            (name, graph, dump)
+        })
+        .collect()
+}
+
+fn graph_has_helper_path(ops: &[&SpaceOperation], path: &str) -> bool {
+    let want: Vec<String> = path.split("::").map(str::to_string).collect();
+    ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments == &want
+        )
+    })
+}
+
+fn graph_method_names(ops: &[&SpaceOperation]) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Real `Marks::pop_keep`: `self.marks.clone_from(marks)` of
+/// `Vec<Optioned<usize>>` is the Int `CloneFrom` helper.
+#[test]
+fn sre_engine_marks_pop_keep_lowers_int_clone_from() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let clone_from = majit_ir::rvec::vec_helper_path(
+        majit_ir::rvec::VecOp::CloneFrom,
+        majit_ir::rvec::VecItemKind::Int,
+    );
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "pop_keep") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            graph_has_helper_path(&ops, clone_from),
+            "{name}: must call {clone_from}\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !graph_method_names(&ops).iter().any(|n| *n == "clone_from"),
+            "{name}: clone_from must not getattr\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("clone_from")
+            )),
+            "{name}: clone_from must not residualize Clone::clone_from\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
+/// Real `Marks::set`: `marks.resize(n, Optioned::none())` then
+/// `marks[mark_nr] = Optioned::some(position)`.
+#[test]
+fn sre_engine_marks_set_lowers_int_resize_and_setitem() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let resize = majit_ir::rvec::vec_helper_path(
+        majit_ir::rvec::VecOp::Resize,
+        majit_ir::rvec::VecItemKind::Int,
+    );
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "set") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            graph_has_helper_path(&ops, resize),
+            "{name}: must call {resize}\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, ty: ValueType::Unsigned | ValueType::Int, .. }
+                    if field.name == "value"
+            )),
+            "{name}: resize fill is the unwrapped field word\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !helper_leaf_calls(&ops, "ll_vec_setitem_fast_i").is_empty(),
+            "{name}: must Int setitem marks[mark_nr]\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("resize")
+            )),
+            "{name}: resize must not remain residual\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
+/// Real `Marks::clear`: `marks.clear()` is Int truncate-to-zero;
+/// `marks_stack.clear()` must not getattr `clear`.
+#[test]
+fn sre_engine_marks_clear_truncates_int_marks() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "clear") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice()
+                    == ["vec".to_string(), "Vec".to_string(), "truncate".to_string()].as_slice()
+            )),
+            "{name}: marks.clear must rewrite to vec::Vec::truncate\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstUInt(0))),
+            "{name}: marks.clear must truncate to 0\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !graph_method_names(&ops).iter().any(|n| *n == "clear"),
+            "{name}: clear must not getattr\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
+/// `S { v: Vec<Item>, st: Vec<(Vec<Item>, isize)> }` with
+/// `let (v, _) = self.st.pop().unwrap(); self.v = v` annotates `v` as
+/// the Int RustVec from both the field and the tuple item
+/// (`classdesc.py` `ClassDef.generalize_attr`).
+#[test]
+fn one_word_struct_vec_in_tuple_field_is_rust_vec() {
+    use crate::annotator::classdesc::{ClassDef, ClassDesc};
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::model::HostObject;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let item = copy_struct_ty();
+    let vec_ty = vec_of(item.clone());
+    let pair = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
+    let stack = vec_of(pair.clone());
+    let mut decls = copy_struct_decls();
+    decls.push(type_decl_struct(
+        2,
+        &["fixture", "S"],
+        vec![
+            struct_field_json("v", vec_ty.clone()),
+            struct_field_json("st", stack),
+        ],
+    ));
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits("fixture", decls, vec![], traits, impls);
+
+    let vec_ref = serde_json::from_value::<TyRef>(vec_ty.clone()).expect("Vec TyRef");
+    let pair_ref = serde_json::from_value::<TyRef>(pair).expect("tuple TyRef");
+    let mut_vec = serde_json::from_value::<TyRef>(serde_json::json!({
+        "Ref": [null, vec_ty, "Mut"]
+    }))
+    .expect("&mut Vec TyRef");
+
+    assert_eq!(
+        super::tyref_one_word_vec_ast(&vec_ref, &llbc).as_deref(),
+        Some("Vec<usize>")
+    );
+    assert_eq!(
+        super::tyref_to_ast_string(&vec_ref, &llbc),
+        "Vec<usize>",
+        "printer of Vec of a one-word Copy struct is the physical item"
+    );
+    assert_eq!(
+        super::tyref_shaped_tuple_root(&pair_ref, &llbc).as_deref(),
+        Some("Tuple<Vec<usize>,isize>")
+    );
+    assert_eq!(
+        super::annotation_struct_field_type(
+            &vec_ref,
+            &llbc,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            super::no_tombstoned_leaves(),
+            None,
+        ),
+        "*mut Vec<usize>"
+    );
+    assert_eq!(
+        super::tyref_ref_param_class_root(
+            &mut_vec,
+            &llbc,
+            super::no_tombstoned_leaves(),
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("Vec<usize>")
+    );
+
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    let s_field = bk.project_struct_field_type("*mut Vec<usize>");
+    assert!(
+        matches!(s_field, SomeValue::RustVec(_)),
+        "field v is SomeRustVec, got {s_field:?}"
+    );
+    let s_from_printer = bk.project_struct_field_type(&super::tyref_to_ast_string(&vec_ref, &llbc));
+    assert!(
+        matches!(s_from_printer, SomeValue::RustVec(_)),
+        "printed Vec of a one-word Copy struct is SomeRustVec, got {s_from_printer:?}"
+    );
+    let tuple_root = super::tyref_shaped_tuple_root(&pair_ref, &llbc)
+        .expect("shaped tuple of (Vec<Item>, isize)");
+    let s_tuple = bk.project_shaped_tuple(&tuple_root);
+    let SomeValue::Tuple(t) = &s_tuple else {
+        panic!("tuple field is SomeTuple, got {s_tuple:?}");
+    };
+    assert!(
+        matches!(t.items.first(), Some(SomeValue::RustVec(_))),
+        "tuple Vec item is SomeRustVec, got {:?}",
+        t.items.first()
+    );
+
+    let desc = Rc::new(RefCell::new(ClassDesc::new_shell(
+        &bk,
+        HostObject::new_class("S", vec![]),
+        "S".into(),
+    )));
+    let cd = ClassDef::new(&bk, &desc);
+    ClassDef::generalize_attr(&cd, "v", Some(s_field)).expect("setattr of harvested RustVec");
+    ClassDef::generalize_attr(&cd, "v", Some(t.items[0].clone()))
+        .expect("tuple-field Vec of a one-word Copy struct must not List ∪ RustVec");
 }
 
 fn interior_u8_array16() -> serde_json::Value {

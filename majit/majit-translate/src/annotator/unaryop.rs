@@ -3102,6 +3102,8 @@ pub(crate) fn find_method(s_self: &SomeValue, name: &str) -> Option<SomeBuiltinM
             "extend" => "rustvec_method_extend",
             "insert" => "rustvec_method_insert",
             "pop" => "rustvec_method_pop",
+            "resize" => "rustvec_method_resize",
+            "clone_from" => "rustvec_method_clone_from",
             _ => return None,
         },
         // rstring.py — the `UnicodeBuilder` surface the rtyper
@@ -3944,23 +3946,29 @@ pub(crate) fn call_builtin_method(
             someiterator_next(ann, s_self)
         }
         // The item annotation is fixed by the Rust item type, so the
-        // methods neither mutate nor generalize it; all three are void.
+        // methods neither mutate nor generalize it; they are void.
         "rustvec_method_append"
         | "rustvec_method_reverse"
         | "rustvec_method_free"
         | "rustvec_method_extend_from_slice"
         | "rustvec_method_extend"
-        | "rustvec_method_insert" => {
+        | "rustvec_method_insert"
+        | "rustvec_method_resize"
+        | "rustvec_method_clone_from" => {
             let SomeValue::RustVec(_) = &*method.s_self else {
                 return Err(builtin_method_receiver_error(method));
             };
             let params: &[&str] = match method.analyser_name.as_str() {
                 "rustvec_method_append" => &["s_item"],
                 "rustvec_method_insert" => &["s_index", "s_item"],
+                // `v.resize(n, fill)`: count then the item word.
+                "rustvec_method_resize" => &["s_n", "s_item"],
                 // The `(items, length)` words of the source slice.
                 "rustvec_method_extend_from_slice" => &["s_items", "s_length"],
                 // `rlist.ll_extend(l1, l2)`: `l2` is the GcArray word.
                 "rustvec_method_extend" => &["s_l2"],
+                // `dst.clone_from(&src)`: `src` is the same RustVec.
+                "rustvec_method_clone_from" => &["s_src"],
                 _ => &[],
             };
             bind_builtin_method_args(args_s, kwds, params, None, &method.analyser_name)?;
@@ -7617,6 +7625,8 @@ mod tests {
                     ("extend", "rustvec_method_extend"),
                     ("insert", "rustvec_method_insert"),
                     ("pop", "rustvec_method_pop"),
+                    ("resize", "rustvec_method_resize"),
+                    ("clone_from", "rustvec_method_clone_from"),
                 ] {
                     let SomeValue::BuiltinMethod(bound) = s_self.find_method(name).unwrap() else {
                         panic!("Vec.{name} must be recognized");
@@ -7736,19 +7746,27 @@ mod tests {
         let got = hl_get.consider(&ann).expect("getattr len").unwrap();
         assert!(matches!(got, SomeValue::Integer(_)), "got {got:?}");
 
-        let hl_append = HLOperation::new(
-            OpKind::GetAttr,
-            vec![
-                Hlvalue::Variable(v_vec),
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str("append"))),
-            ],
-        );
-        let SomeValue::BuiltinMethod(bound) =
-            hl_append.consider(&ann).expect("getattr append").unwrap()
-        else {
-            panic!("Vec.append must still resolve through find_method");
-        };
-        assert_eq!(bound.analyser_name, "rustvec_method_append");
+        for (name, analyser) in [
+            ("append", "rustvec_method_append"),
+            ("resize", "rustvec_method_resize"),
+            ("clone_from", "rustvec_method_clone_from"),
+        ] {
+            let hl = HLOperation::new(
+                OpKind::GetAttr,
+                vec![
+                    Hlvalue::Variable(v_vec.clone()),
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(name))),
+                ],
+            );
+            let SomeValue::BuiltinMethod(bound) = hl
+                .consider(&ann)
+                .unwrap_or_else(|_| panic!("getattr {name}"))
+                .unwrap()
+            else {
+                panic!("Vec.{name} must still resolve through find_method");
+            };
+            assert_eq!(bound.analyser_name, analyser);
+        }
     }
 
     #[test]

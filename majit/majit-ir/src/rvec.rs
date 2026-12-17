@@ -287,10 +287,17 @@ pub enum VecOp {
     /// `v.pop(i)` / `v.remove(i)` with `i` proven non-negative —
     /// `rlist.py ll_pop_nonneg`.
     PopNonneg,
+    /// `v.resize(n, fill)` — `n <= len` truncates (`ll_listdelslice_startonly`);
+    /// `n > len` grows (`_ll_list_resize_ge`) then stores `fill` into `[len, n)`
+    /// (`ll_setitem_fast`).
+    Resize,
+    /// `dst.clone_from(&src)` — resize dst to `len(src)` and `rgc.ll_arraycopy`
+    /// the item words. By-value copy; never share src's buffer.
+    CloneFrom,
 }
 
 impl VecOp {
-    pub const ALL: [VecOp; 17] = [
+    pub const ALL: [VecOp; 19] = [
         VecOp::NewEmpty,
         VecOp::NewHint,
         VecOp::Length,
@@ -308,6 +315,8 @@ impl VecOp {
         VecOp::NewFixed,
         VecOp::PopZero,
         VecOp::PopNonneg,
+        VecOp::Resize,
+        VecOp::CloneFrom,
     ];
 
     fn row(self) -> usize {
@@ -329,6 +338,8 @@ impl VecOp {
             VecOp::NewFixed => 14,
             VecOp::PopZero => 15,
             VecOp::PopNonneg => 16,
+            VecOp::Resize => 17,
+            VecOp::CloneFrom => 18,
         }
     }
 }
@@ -458,7 +469,7 @@ pub const VEC_BUF_ALLOC_CLEAR: &str = "majit_rlib::lltypesystem::rvec::vec_buf_a
 
 /// `(operation, item kind)` → helper path, rows in [`VecOp::ALL`] order and
 /// columns in [`VecItemKind::ALL`] order. Every path is spelled here once.
-const VEC_HELPERS: [[&str; 3]; 17] = [
+const VEC_HELPERS: [[&str; 3]; 19] = [
     [
         "majit_rlib::lltypesystem::rvec::ll_vec_newemptylist_i",
         "majit_rlib::lltypesystem::rvec::ll_vec_newemptylist_r",
@@ -547,6 +558,16 @@ const VEC_HELPERS: [[&str; 3]; 17] = [
         "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_i",
         "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_r",
         "majit_rlib::lltypesystem::rvec::ll_vec_pop_nonneg_f",
+    ],
+    [
+        "majit_rlib::lltypesystem::rvec::ll_vec_resize_i",
+        "majit_rlib::lltypesystem::rvec::ll_vec_resize_r",
+        "majit_rlib::lltypesystem::rvec::ll_vec_resize_f",
+    ],
+    [
+        "majit_rlib::lltypesystem::rvec::ll_vec_clone_from_i",
+        "majit_rlib::lltypesystem::rvec::ll_vec_clone_from_r",
+        "majit_rlib::lltypesystem::rvec::ll_vec_clone_from_f",
     ],
 ];
 
@@ -995,6 +1016,27 @@ mod tests {
             );
             assert_eq!(vec_helper_for_path(path), Some((VecOp::NewFixed, kind)));
             assert_ne!(path, vec_helper_path(VecOp::NewHint, kind));
+        }
+    }
+
+    #[test]
+    fn resize_and_clone_from_rows_name_the_helpers() {
+        for kind in VecItemKind::ALL {
+            let resize = vec_helper_path(VecOp::Resize, kind);
+            assert!(
+                resize.ends_with(&format!("::ll_vec_resize_{}", kind.kind_char())),
+                "{resize}"
+            );
+            assert_eq!(vec_helper_for_path(resize), Some((VecOp::Resize, kind)));
+            let clone_from = vec_helper_path(VecOp::CloneFrom, kind);
+            assert!(
+                clone_from.ends_with(&format!("::ll_vec_clone_from_{}", kind.kind_char())),
+                "{clone_from}"
+            );
+            assert_eq!(
+                vec_helper_for_path(clone_from),
+                Some((VecOp::CloneFrom, kind))
+            );
         }
     }
 }

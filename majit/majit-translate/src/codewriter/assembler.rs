@@ -4214,6 +4214,7 @@ impl AssemblerEncode for Assembler {
                 OpKind::ConstStr(_) => "ConstStr",
                 OpKind::ConstInternedStr(_) => "ConstInternedStr",
                 OpKind::ConstRef(_) => "ConstRef",
+                OpKind::ConstPrebuilt { .. } => "ConstPrebuilt",
                 OpKind::ConstRefNull => "ConstRefNull",
                 OpKind::ConstNone => "ConstNone",
                 OpKind::ConstRefAddr(_) => "ConstRefAddr",
@@ -8436,6 +8437,7 @@ fn op_kind_to_opname(kind: &crate::model::OpKind) -> String {
         OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstRefAddr(_) => "ref_copy".into(),
         // `ConstNone` (Void `None`) is const-inlined by the flowspace

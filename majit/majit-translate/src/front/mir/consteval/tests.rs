@@ -5,9 +5,12 @@ use super::{
 
 use crate::flowspace::model::ConstValue;
 
-use crate::model::{CallTarget, OpKind};
+use crate::model::{CallTarget, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 
-use majit_charon_reader::{Llbc, ullbc::NameSeg};
+use majit_charon_reader::{
+    Llbc,
+    ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind},
+};
 
 use crate::front::mir::tests::{
     const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, interior_adt,
@@ -6961,5 +6964,550 @@ fn generic_repr_c_index_pair_field_offset() {
     assert_eq!(
         super::repr_c_struct_field_offset(&llbc, decl, &[interior_adt(1)], 2),
         Some(32)
+    );
+}
+
+fn item_meta_idents(segs: &[(&str, u64)], source_text: &str, is_local: bool) -> serde_json::Value {
+    serde_json::json!({
+        "name": segs.iter().map(|(ident, n)| serde_json::json!({"Ident": [ident, n]})).collect::<Vec<_>>(),
+        "span": span_json(),
+        "source_text": source_text,
+        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+        "is_local": is_local
+    })
+}
+
+fn named_field(name: &str, ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "is_positional": false,
+        "ty": ty,
+        "attr_info": null
+    })
+}
+
+fn pair_adt(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "builtin": null,
+            "generics": empty_generics()
+        }
+    })
+}
+
+fn pair_slice_ty(pair_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": ["Erased", {"Slice": [pair_ty, null]}, "Shared"]})
+}
+
+fn pair_new_fun(
+    def_id: u64,
+    pair_ty: &serde_json::Value,
+    bits_ty: &serde_json::Value,
+    bits_adt_id: u64,
+    pair_adt_id: u64,
+    with_body: bool,
+) -> serde_json::Value {
+    let name_ty = str_ref_ty();
+    let bits_word = u32_ty();
+    let body = if with_body {
+        serde_json::json!({"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": pair_ty, "mutable": true},
+                {"index": 1, "name": "name", "span": span_json(), "ty": name_ty, "mutable": false},
+                {"index": 2, "name": "value", "span": span_json(), "ty": bits_word, "mutable": false},
+                {"index": 3, "name": null, "span": span_json(), "ty": bits_ty, "mutable": true}
+            ]},
+            "body": [{
+                "statements": [
+                    {"span": span_json(), "kind": {"StorageLive": 0}},
+                    {"span": span_json(), "kind": {"StorageLive": 3}},
+                    {"span": span_json(), "kind": {"Assign": [
+                        {"kind": {"Local": 3}, "ty": bits_ty},
+                        {"Aggregate": [
+                            {"Adt": [bits_adt_id, null, null]},
+                            [{"Read": {"kind": {"Local": 2}, "ty": bits_word}}]
+                        ]}
+                    ]}},
+                    {"span": span_json(), "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": pair_ty},
+                        {"Aggregate": [
+                            {"Adt": [pair_adt_id, null, null]},
+                            [
+                                {"Read": {"kind": {"Local": 1}, "ty": name_ty}},
+                                {"Move": {"kind": {"Local": 3}, "ty": bits_ty}}
+                            ]
+                        ]}
+                    ]}}
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }})
+    } else {
+        serde_json::json!("Opaque")
+    };
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(&["fixture", "pair", "Pair", "new"], "", false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [name_ty, bits_word],
+            "output": pair_ty
+        },
+        "src": {"InherentImpl": {"self_ty": pair_ty}},
+        "body": body
+    })
+}
+
+fn pair_slice_init_fun(
+    def_id: u64,
+    pair_ty: &serde_json::Value,
+    slice_ty: &serde_json::Value,
+    new_id: u64,
+) -> serde_json::Value {
+    let array_ty = serde_json::json!({"Array": [pair_ty, 3, null]});
+    let array_ref_ty = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let name_ty = str_ref_ty();
+    let call_new = |name: &str, bits: &str, dest: u64, target: u64| {
+        serde_json::json!({
+            "statements": [{"span": span_json(), "kind": {"StorageLive": dest}}],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {
+                        "kind": {"Fun": new_id},
+                        "generics": empty_generics()
+                    }},
+                    "args": [
+                        {"Const": [{"Str": name}, name_ty.clone()]},
+                        {"Const": unsigned_const("U32", bits)}
+                    ],
+                    "safety": "Inherit"
+                },
+                "dest": {"kind": {"Local": dest}, "ty": pair_ty},
+                "target": target,
+                "on_unwind": 4
+            }}}
+        })
+    };
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(&["fixture", "pair", "<Impl>", "PAIRS"], "", false),
+        "signature": {"is_unsafe": false, "inputs": [], "output": slice_ty},
+        "src": {"GlobalInitializer": {"id": 1}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": slice_ty, "mutable": true},
+                {"index": 1, "name": null, "span": span_json(), "ty": pair_ty, "mutable": true},
+                {"index": 2, "name": null, "span": span_json(), "ty": pair_ty, "mutable": true},
+                {"index": 3, "name": null, "span": span_json(), "ty": pair_ty, "mutable": true},
+                {"index": 4, "name": null, "span": span_json(), "ty": array_ty, "mutable": true},
+                {"index": 5, "name": null, "span": span_json(), "ty": array_ref_ty, "mutable": true}
+            ]},
+            "body": [
+                call_new("a", "1", 1, 1),
+                call_new("b", "2", 2, 2),
+                call_new("c", "4", 3, 3),
+                {
+                    "statements": [
+                        {"span": span_json(), "kind": {"Assign": [
+                            {"kind": {"Local": 4}, "ty": array_ty},
+                            {"Aggregate": [
+                                {"Array": [pair_ty, 3, null]},
+                                [
+                                    {"Move": {"kind": {"Local": 1}, "ty": pair_ty}},
+                                    {"Move": {"kind": {"Local": 2}, "ty": pair_ty}},
+                                    {"Move": {"kind": {"Local": 3}, "ty": pair_ty}}
+                                ]
+                            ]}
+                        ]}},
+                        {"span": span_json(), "kind": {"Assign": [
+                            {"kind": {"Local": 5}, "ty": array_ref_ty},
+                            {"Ref": {
+                                "place": {"kind": {"Local": 4}, "ty": array_ty},
+                                "kind": "Shared",
+                                "ptr_metadata": "None"
+                            }}
+                        ]}},
+                        {"span": span_json(), "kind": {"Assign": [
+                            {"kind": {"Local": 0}, "ty": slice_ty},
+                            {"UnaryOp": [
+                                {"Cast": {"Unsize": [slice_ty, {"Length": 3}, []]}},
+                                {"Move": {"kind": {"Local": 5}, "ty": array_ref_ty}}
+                            ]}
+                        ]}}
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Cleanup",
+                    "terminator": {"span": span_json(), "kind": "UnwindResume"}
+                }
+            ]
+        }}
+    })
+}
+
+fn pair_slice_reader_fun(slice_ty: &serde_json::Value, sink_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "read_pairs"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": slice_ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 1, "name": null, "span": span_json(), "ty": slice_ty},
+                {"index": 2, "name": null, "span": span_json(), "ty": slice_ty}
+            ]},
+            "body": [{
+                "statements": [
+                    {"span": span_json(), "kind": {"Assign": [
+                        {"kind": {"Local": 1}, "ty": slice_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": 1}},
+                            "ty": slice_ty
+                        }}, "No"]}
+                    ]}},
+                    {"span": span_json(), "kind": {"Assign": [
+                        {"kind": {"Local": 2}, "ty": slice_ty},
+                        {"Use": [{"Read": {
+                            "kind": {"Global": {"generics": empty_generics(), "id": 1}},
+                            "ty": slice_ty
+                        }}, "No"]}
+                    ]}}
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": {"Call": {
+                    "call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": sink_id},
+                            "generics": empty_generics()
+                        }},
+                        "args": [
+                            {"Move": {"kind": {"Local": 1}, "ty": slice_ty}},
+                            {"Move": {"kind": {"Local": 2}, "ty": slice_ty}}
+                        ],
+                        "safety": "Inherit"
+                    },
+                    "dest": {"kind": {"Local": 0}, "ty": slice_ty},
+                    "target": 1,
+                    "on_unwind": 2
+                }}}
+            }, {
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }, {
+                "statements": [],
+                "kind": "Cleanup",
+                "terminator": {"span": span_json(), "kind": "UnwindResume"}
+            }]
+        }}
+    })
+}
+
+fn pair_slice_sink_fun(slice_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(&["fixture", "take_two"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [slice_ty, slice_ty],
+            "output": slice_ty
+        },
+        "body": "Opaque"
+    })
+}
+
+fn pair_slice_global(kind: serde_json::Value, slice_ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_idents(
+            &[("fixture", 0), ("_", 1), ("<Impl>", 0), ("PAIRS", 0)],
+            "",
+            false
+        ),
+        "global_kind": kind,
+        "ty": slice_ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": 2}, "generics": empty_generics()}, []]}, slice_ty]]}
+    })
+}
+
+fn pair_slice_llbc(global_kind: serde_json::Value, new_has_body: bool) -> Llbc {
+    let bits_ty = pair_adt(0);
+    let pair_ty = pair_adt(1);
+    let slice_ty = pair_slice_ty(&pair_ty);
+    let bits = bitflags_struct(0, &["fixture", "pair", "Bits"], u32_ty(), true);
+    let pair = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "pair", "Pair"], "", false),
+        "kind": {"Struct": [
+            named_field("name", str_ref_ty()),
+            named_field("value", bits_ty.clone())
+        ]},
+        "layout": bitflags_layout(false)
+    });
+    let reader = pair_slice_reader_fun(&slice_ty, 3);
+    let pair_new = pair_new_fun(1, &pair_ty, &bits_ty, 0, 1, new_has_body);
+    let init = pair_slice_init_fun(2, &pair_ty, &slice_ty, 1);
+    let sink = pair_slice_sink_fun(&slice_ty);
+    let named = pair_slice_global(global_kind, &slice_ty);
+    llbc_with_types_funs_globals(
+        "fixture",
+        vec![bits, pair],
+        vec![reader, pair_new, init, sink],
+        vec![serde_json::Value::Null, named],
+    )
+}
+
+fn prebuilt_pair_fields(value: &PrebuiltConst) -> Option<(&str, u64)> {
+    let PrebuiltConst::Struct { fields, .. } = value else {
+        return None;
+    };
+    let mut name = None;
+    let mut bits = None;
+    for (field, inner) in fields {
+        match (field.as_str(), inner) {
+            ("name", PrebuiltConst::ByteStr(bytes)) => {
+                name = std::str::from_utf8(bytes).ok();
+            }
+            ("value", PrebuiltConst::UInt(n)) => bits = Some(*n),
+            _ => return None,
+        }
+    }
+    Some((name?, bits?))
+}
+
+#[test]
+fn named_const_struct_slice_evaluates_prebuilt_list() {
+    let llbc = pair_slice_llbc(serde_json::json!("NamedConst"), true);
+    let value = super::eval_named_const_prebuilt_on_llbc(&llbc, 1)
+        .expect("NamedConst slice of Pair evaluates");
+    let PrebuiltConst::List(items) = value.as_ref() else {
+        panic!("expected List, got {value:?}");
+    };
+    assert_eq!(items.len(), 3, "three Pair entries: {items:?}");
+    assert_eq!(prebuilt_pair_fields(&items[0]), Some(("a", 1)));
+    assert_eq!(prebuilt_pair_fields(&items[1]), Some(("b", 2)));
+    assert_eq!(prebuilt_pair_fields(&items[2]), Some(("c", 4)));
+    for item in items {
+        let PrebuiltConst::Struct { class_root, fields } = item else {
+            panic!("expected Struct, got {item:?}");
+        };
+        assert!(
+            !class_root.is_empty(),
+            "class_root from tyref_class_root_with"
+        );
+        assert_eq!(fields.len(), 2, "name and value: {fields:?}");
+    }
+}
+
+#[test]
+fn prebuilt_global_reads_share_one_key() {
+    let llbc = pair_slice_llbc(serde_json::json!("NamedConst"), true);
+    let gd = llbc.global_by_id(1).expect("PAIRS global");
+    let segs = super::static_key_segments(&gd.item_meta.name);
+    assert!(
+        segs.iter().any(|seg| seg == "_#1"),
+        "_#1 segment is kept: {segs:?}"
+    );
+    let graph = super::lower_function(&llbc, "read_pairs").expect("two global reads lower");
+    let keys: Vec<&PrebuiltGlobalKey> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::ConstPrebuilt { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "two ConstPrebuilt defines: {graph:?}");
+    assert_eq!(keys[0], keys[1], "reads share one key: {keys:?}");
+    assert_eq!(keys[0].crate_name, "fixture");
+    assert_eq!(keys[0].def_id, 1);
+    assert_eq!(
+        nullary_calls_ending(&graph, "PAIRS"),
+        0,
+        "no FunctionPath fallback on the global name: {graph:?}"
+    );
+}
+
+#[test]
+fn static_global_is_not_prebuilt() {
+    let llbc = pair_slice_llbc(
+        serde_json::json!({"Static": {
+            "is_mut": false,
+            "is_safe": true,
+            "is_thread_local": false
+        }}),
+        true,
+    );
+    assert!(
+        super::eval_named_const_prebuilt_on_llbc(&llbc, 1).is_none(),
+        "Static must not become a prebuilt constant"
+    );
+    let graph = super::lower_function(&llbc, "read_pairs").expect("Static global still lowers");
+    let prebuilt = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::ConstPrebuilt { .. }));
+    assert!(!prebuilt, "Static must not emit ConstPrebuilt: {graph:?}");
+}
+
+#[test]
+fn named_const_calling_bodiless_fn_is_not_prebuilt() {
+    let llbc = pair_slice_llbc(serde_json::json!("NamedConst"), false);
+    assert!(
+        super::eval_named_const_prebuilt_on_llbc(&llbc, 1).is_none(),
+        "a bodiless callee must fail closed"
+    );
+    let graph = super::lower_function(&llbc, "read_pairs").expect("bodiless init still lowers");
+    let prebuilt = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::ConstPrebuilt { .. }));
+    assert!(
+        !prebuilt,
+        "bodiless constructor must not emit ConstPrebuilt: {graph:?}"
+    );
+}
+
+fn sre_info_flags_global(llbc: &Llbc) -> Option<&majit_charon_reader::ullbc::GlobalDecl> {
+    llbc.iter_global_decls().find(|gd| {
+        static_key_segments(&gd.item_meta.name)
+            .join("::")
+            .ends_with("constants::_#1::<Impl>::FLAGS")
+    })
+}
+
+fn sre_info_all_fun(llbc: &Llbc) -> Option<&majit_charon_reader::FunDecl> {
+    llbc.iter_fun_decls().find(|fd| {
+        static_key_segments(&fd.item_meta.name)
+            .join("::")
+            .ends_with("constants::_#1::<Impl>::all")
+    })
+}
+
+fn count_flag_new_calls(llbc: &Llbc, init_id: u64) -> usize {
+    let Some(body) = llbc.fn_by_id(init_id).and_then(|fd| fd.unstructured()) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for block in body.body() {
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let CallFunc::Regular(reg) = &call.func
+            && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && let Some(fd) = llbc.fn_by_id(*id)
+            && fd.item_meta.name_path_str().ends_with("::new")
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn graph_has_function_path_leaf(graph: &crate::model::FunctionGraph, leaf: &str) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some(leaf)
+            )
+        })
+}
+
+/// `Flag<B>` associated const `FLAGS: &[Flag<SreInfo>]`. The TypeDecl
+/// stores `value: B` as `TypeVar`; the use-site Adt supplies `SreInfo`.
+#[test]
+fn sre_flags_named_const_evaluates_to_prebuilt_list() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let Some(gd) = sre_info_flags_global(llbc) else {
+        panic!("no constants::_#1::<Impl>::FLAGS global in interpreter artefact");
+    };
+    let value = super::eval_named_const_prebuilt_on_llbc(llbc, gd.def_id).unwrap_or_else(|| {
+        panic!(
+            "eval_named_const_prebuilt_on_llbc returned None for {}",
+            static_key_segments(&gd.item_meta.name).join("::")
+        )
+    });
+    let PrebuiltConst::List(items) = value.as_ref() else {
+        panic!("expected List, got {value:?}");
+    };
+    let expected = gd
+        .init_fun_id()
+        .map(|id| count_flag_new_calls(llbc, id))
+        .unwrap_or(0);
+    assert!(
+        expected > 0,
+        "FLAGS initializer must call Flag::new: {items:?}"
+    );
+    assert_eq!(
+        items.len(),
+        expected,
+        "one list item per Flag::new: {items:?}"
+    );
+    for item in items {
+        let PrebuiltConst::Struct { fields, .. } = item else {
+            panic!("expected Struct, got {item:?}");
+        };
+        let has_name = fields
+            .iter()
+            .any(|(name, value)| name == "name" && matches!(value, PrebuiltConst::ByteStr(_)));
+        let has_int = fields.iter().any(|(name, value)| {
+            name == "value" && matches!(value, PrebuiltConst::Int(_) | PrebuiltConst::UInt(_))
+        });
+        assert!(
+            has_name && has_int,
+            "Flag fields name:ByteStr and an integer value, got {fields:?}"
+        );
+    }
+}
+
+/// `constants::_::<Impl>::all` reads FLAGS as `Place::Global`; the
+/// prebuilt list must be a `ConstPrebuilt` define, not a residual
+/// FunctionPath on that associated const.
+#[test]
+fn sre_info_all_lowers_flags_named_const_to_const_prebuilt() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let Some(fd) = sre_info_all_fun(llbc) else {
+        panic!("no constants::_#1::<Impl>::all in interpreter artefact");
+    };
+    let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+        llbc,
+        fd.def_id,
+        crate::HostStaticAddrs::default(),
+    )
+    .unwrap_or_else(|err| panic!("lower constants::_::<Impl>::all: {err}"));
+    let prebuilt = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::ConstPrebuilt { .. }));
+    assert!(prebuilt, "all must emit ConstPrebuilt for FLAGS: {graph:?}");
+    assert!(
+        !graph_has_function_path_leaf(&graph, "FLAGS"),
+        "all must not residualize FLAGS as FunctionPath: {graph:?}"
     );
 }

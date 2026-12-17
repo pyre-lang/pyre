@@ -1715,6 +1715,22 @@ mod tests {
             panic!("append must resolve through find_method");
         };
         assert_eq!(bound.analyser_name, "rustvec_method_append");
+        for (name, analyser) in [
+            ("resize", "rustvec_method_resize"),
+            ("clone_from", "rustvec_method_clone_from"),
+        ] {
+            let SomeValue::BuiltinMethod(bound) = s_vec
+                .getattr(&{
+                    let mut s = crate::annotator::model::SomeString::new(false, false);
+                    s.inner.base.const_box = Some(Constant::new(ConstValue::byte_str(name)));
+                    SomeValue::String(s)
+                })
+                .unwrap()
+            else {
+                panic!("{name} must resolve through find_method");
+            };
+            assert_eq!(bound.analyser_name, analyser);
+        }
     }
 
     #[test]

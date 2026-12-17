@@ -63,6 +63,7 @@ use indexmap::IndexMap;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::annotator::bookkeeper::Bookkeeper;
 use crate::annotator::classdesc::{AttrSource, ClassDef, InstanceSource};
@@ -72,7 +73,9 @@ use crate::annotator::signature::{ParamType, TypeMarker};
 use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, Constant, GraphFunc, GraphKey, HostCall, HostObject};
 use crate::flowspace::pygraph::PyGraph;
+use crate::model::{PrebuiltConst, PrebuiltGlobalKey};
 use crate::parse::{CallPath, GraphSpecialization};
+use crate::translator::rtyper::error::TyperError;
 
 /// Stable hashable key for a function path.
 ///
@@ -665,6 +668,10 @@ pub struct CallRegistry {
     /// `GraphKey` (`bookkeeper.py Bookkeeper.getdesc`), not a recorded
     /// spelling. Empty until populate threads the store.
     graphs: RefCell<Option<crate::codewriter::call::GraphStore>>,
+    /// One host `Constant` per immutable `NamedConst` global
+    /// (`find_global` → `const(value)`). Keyed by artefact identity so
+    /// the bookkeeper and reprs share that object.
+    prebuilt_globals: RefCell<IndexMap<PrebuiltGlobalKey, ConstValue>>,
 }
 
 /// [`CallRegistry::set_getdesc`]'s callback: the entry for a path the
@@ -809,6 +816,64 @@ impl CallRegistry {
             fnptr_field_families: RefCell::new(Vec::new()),
             memo_host_call: RefCell::new(None),
             graphs: RefCell::new(None),
+            prebuilt_globals: RefCell::new(IndexMap::new()),
+        }
+    }
+
+    /// One host object per `NamedConst` global (`find_global` → `const(value)`).
+    pub(crate) fn materialize_prebuilt_global(
+        &self,
+        key: &PrebuiltGlobalKey,
+        value: &PrebuiltConst,
+    ) -> Result<ConstValue, TyperError> {
+        if let Some(cached) = self.prebuilt_globals.borrow().get(key).cloned() {
+            return Ok(cached);
+        }
+        let materialized = self.materialize_prebuilt_value(value)?;
+        self.prebuilt_globals
+            .borrow_mut()
+            .insert(key.clone(), materialized.clone());
+        Ok(materialized)
+    }
+
+    /// Map a prebuilt carrier onto a flowspace `ConstValue`.
+    ///
+    /// A `Struct` uses `intern_class_by_qualname` — the same class
+    /// `objectmodel.instantiate` uses for a `SyntheticTransparentCtor`
+    /// of that root — then `HostObject::new_instance` / `instance_set`
+    /// so `ClassDef.see_instance` observes every field.
+    fn materialize_prebuilt_value(&self, value: &PrebuiltConst) -> Result<ConstValue, TyperError> {
+        match value {
+            PrebuiltConst::Int(n) => Ok(ConstValue::Int(*n)),
+            PrebuiltConst::UInt(n) => Ok(ConstValue::UInt(*n)),
+            PrebuiltConst::Bool(b) => Ok(ConstValue::Bool(*b)),
+            PrebuiltConst::Float(bits) => Ok(ConstValue::Float(*bits)),
+            PrebuiltConst::ByteStr(bytes) => Ok(ConstValue::ByteStr(bytes.clone())),
+            PrebuiltConst::List(items) => {
+                let mapped = items
+                    .iter()
+                    .map(|item| self.materialize_prebuilt_value(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ConstValue::List(Arc::new(mapped)))
+            }
+            PrebuiltConst::Struct { class_root, fields } => {
+                let class = self.bookkeeper.intern_class_by_qualname(class_root);
+                if self.bookkeeper.is_known_struct_root(class.qualname()) {
+                    let _ = self
+                        .bookkeeper
+                        .getuniqueclassdef_for_struct_root(class.qualname());
+                }
+                let instance = HostObject::new_instance(class, Vec::new());
+                for (name, field_value) in fields {
+                    let field = self.materialize_prebuilt_value(field_value)?;
+                    instance.instance_set(name.clone(), field).map_err(|err| {
+                        TyperError::message(format!(
+                            "materialize_prebuilt_value: instance_set({name:?}) failed: {err:?}"
+                        ))
+                    })?;
+                }
+                Ok(ConstValue::HostObject(instance))
+            }
         }
     }
 

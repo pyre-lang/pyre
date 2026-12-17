@@ -3435,6 +3435,12 @@ impl<'a> Lowering<'a> {
                     || element_node
                         .is_some_and(|elem| json_ty_is_thin_pointer_element(elem, self.llbc))
                     || element_is_niche_option;
+                let one_word_vec_item = first_arg_ty
+                    .as_ref()
+                    .and_then(|ty| rust_vec_one_word_copy_struct_item(ty, self.llbc));
+                let one_word_vec_item_ty = first_arg_ty
+                    .as_ref()
+                    .and_then(|ty| rust_vec_item_tyref(ty, self.llbc));
                 // A translated `Vec<String>` / `Vec<Wtf8Buf>` is `ListRepr` of
                 // `SomeString` (`project_struct_field_type` maps the
                 // string-family element to `s_str0`, then `Vec<` to
@@ -3659,7 +3665,10 @@ impl<'a> Lowering<'a> {
                 // its `pyre_` fence admits exactly the three element banks
                 // named above, all of them one word.
                 if let Some((item_ty, array_type_id)) = index_element
-                    && (workspace_index || array_type_id.is_some() || element_is_addressable)
+                    && (workspace_index
+                        || array_type_id.is_some()
+                        || element_is_addressable
+                        || one_word_vec_item.is_some())
                 {
                     let mut array_type_id = array_type_id;
                     // `Box<[u8]>[i]` addresses the data word. The `[u8]`
@@ -3787,7 +3796,7 @@ impl<'a> Lowering<'a> {
                         && add_dest_used_only_as_single_write_deref(
                             self.llbc, self.body, dest_local,
                         );
-                    let res = self
+                    let mut res = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                     let element_is_pointer_word = string_index_owner.is_none()
@@ -3800,6 +3809,10 @@ impl<'a> Lowering<'a> {
                     } else {
                         item_ty
                     };
+                    let getitem_result_ty = one_word_vec_item
+                        .as_ref()
+                        .map(|item| item.word_value_type())
+                        .unwrap_or_else(|| item_ty.clone());
                     let (array_base, item_ty, array_type_id) = if let Some(owner) =
                         string_index_owner
                     {
@@ -3829,12 +3842,12 @@ impl<'a> Lowering<'a> {
                                     array_base.clone(),
                                     args[1].clone(),
                                 ]),
-                                result_ty: item_ty.clone(),
+                                result_ty: getitem_result_ty.clone(),
                             },
                             None => OpKind::ArrayRead {
                                 base: array_base.clone(),
                                 index: args[1].clone(),
-                                item_ty: item_ty.clone(),
+                                item_ty: getitem_result_ty.clone(),
                                 array_type_id: array_type_id.clone(),
                                 array: None,
                                 nolength: crate::front::typestr::nolength_from_array_type_id(
@@ -3850,6 +3863,11 @@ impl<'a> Lowering<'a> {
                             result: Some(res.clone()),
                             kind: read,
                         });
+                        if let (Some(item), Some(item_tyref)) =
+                            (one_word_vec_item.as_ref(), one_word_vec_item_ty.as_ref())
+                        {
+                            res = self.wrap_one_word_struct_item(mir_bb, res, item, item_tyref)?;
+                        }
                     }
                     self.index_elem_alias.insert(
                         dest_local,
@@ -3874,6 +3892,8 @@ impl<'a> Lowering<'a> {
                     if write_only {
                         self.local_var[dest_local] = Some(LocalValue::One(res));
                         self.drop_unvalued_index_local(dest_local);
+                    } else if one_word_vec_item.is_some() {
+                        self.local_var[dest_local] = Some(LocalValue::One(res));
                     } else if let Some(root) = item_narrow_root {
                         let narrowed = self
                             .graph
@@ -6885,15 +6905,25 @@ impl<'a> Lowering<'a> {
                     self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref(), &spec_bindings)?;
                 let original_segments = segments.clone();
                 let original_method_hint = method_hint.clone();
+                // FunDecl identity is the std `Vec` impl
+                // (`FlowContext.call_function` keeps `w_function`). A
+                // specialized instance leaf is `leaf__spec_<hash>` on
+                // `original_segments`; `name_path` is still the template
+                // (`alloc::vec::<Impl>::resize` / `clone_from` / `clear`).
+                let name_path_segments = regular_call_name_path(&reg, self.llbc)
+                    .map(|p| path_segments_respecting_angles(&p));
+                let rust_vec_leaf = rust_vec_std_leaf(&original_segments).or_else(|| {
+                    name_path_segments
+                        .as_ref()
+                        .and_then(|segs| rust_vec_std_leaf(segs))
+                });
                 // `extend_from_slice` of a `STR` onto `Vec<u8>` is the same
                 // copy: convert the source first, then the existing
                 // `list.extend` rewrite sees unsigned items.
-                // FunDecl identity is the std `Vec` impl
-                // (`FlowContext.call_function` keeps `w_function`).
                 let std_extend_from_slice = is_std_vec_extend_from_slice(&segments)
-                    || regular_call_name_path(&reg, self.llbc)
-                        .as_deref()
-                        .is_some_and(is_std_vec_extend_from_slice_name);
+                    || name_path_segments
+                        .as_ref()
+                        .is_some_and(|segs| is_std_vec_extend_from_slice(segs));
                 if args.len() == 2 && second_arg_is_string_byte_view && std_extend_from_slice {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
@@ -6992,8 +7022,29 @@ impl<'a> Lowering<'a> {
                 // would mint `len.len` with no parent SizeDescr
                 // (`get_field_descr`). The codewriter stores the word
                 // (`vec_set_header_word`).
+                if args.len() == 1
+                    && rust_vec_leaf == Some("clear")
+                    && first_arg_ty
+                        .as_ref()
+                        .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
+                        .is_some()
+                {
+                    // `Vec::clear` is `Vec::truncate(0)` (`ll_listdelslice_startonly`).
+                    let zero = self.emit_const_uint(mir_bb, 0);
+                    let _ = self.emit_path_call(
+                        mir_bb,
+                        "vec::Vec::truncate",
+                        vec![args[0].clone(), zero],
+                        ValueType::Void,
+                    );
+                    self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
                 if args.len() == 2
-                    && rust_vec_std_leaf(&original_segments) == Some("set_len")
+                    && rust_vec_leaf == Some("set_len")
                     && first_arg_ty
                         .as_ref()
                         .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
@@ -7024,7 +7075,7 @@ impl<'a> Lowering<'a> {
                 // is `drain(self, Range)` (two args). A used Drain, or a
                 // 2-arg call whose range is not that aggregate, stays
                 // residual — the leaf name alone is not a rewrite.
-                if rust_vec_std_leaf(&original_segments) == Some("drain")
+                if rust_vec_leaf == Some("drain")
                     && self.mir_successor_is_immediate_drop_of_local(target, dest_local)
                 {
                     let bounds =
@@ -7114,10 +7165,7 @@ impl<'a> Lowering<'a> {
                 // (CCHARP). Any other `Vec<T>` still reads the header pointer
                 // word (`rlist.py` `ll_items` / `ll_vec_as_ptr`).
                 if args.len() == 1
-                    && matches!(
-                        rust_vec_std_leaf(&original_segments),
-                        Some("as_ptr" | "as_mut_ptr")
-                    )
+                    && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr"))
                     && (first_arg_is_list_view
                         || first_arg_ty
                             .as_ref()
@@ -7130,26 +7178,98 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                let (segments, method_hint) = match rust_vec_std_call(
+                let rust_vec_op = rust_vec_std_call(
                     &original_segments,
                     args.len(),
                     &call.dest.ty,
                     first_arg_ty.as_ref(),
                     self.llbc,
-                ) {
+                )
+                .or_else(|| {
+                    name_path_segments.as_ref().and_then(|segs| {
+                        rust_vec_std_call(
+                            segs,
+                            args.len(),
+                            &call.dest.ty,
+                            first_arg_ty.as_ref(),
+                            self.llbc,
+                        )
+                    })
+                });
+                let (segments, method_hint) = match rust_vec_op {
                     Some((op, kind)) => {
                         // `alloc::vec::from_elem(elem, n)` — the helper is
                         // `ll_alloc_and_set(count, item)`.
                         if op == majit_ir::rvec::VecOp::AllocAndSet && args.len() == 2 {
                             args.swap(0, 1);
                         }
+                        let one_word = first_arg_ty
+                            .as_ref()
+                            .and_then(|ty| rust_vec_one_word_copy_struct_item(ty, self.llbc))
+                            .or_else(|| {
+                                rust_vec_one_word_copy_struct_item(&call.dest.ty, self.llbc)
+                            })
+                            .or_else(|| {
+                                first_arg_ty
+                                    .as_ref()
+                                    .and_then(|ty| tyref_one_word_copy_struct_item(ty, self.llbc))
+                            });
+                        if let Some(item) = one_word {
+                            match op {
+                                majit_ir::rvec::VecOp::Append if args.len() >= 2 => {
+                                    args[1] = self.unwrap_one_word_struct_item(
+                                        mir_bb,
+                                        args[1].clone(),
+                                        &item,
+                                    );
+                                }
+                                majit_ir::rvec::VecOp::InsertNonneg if args.len() >= 3 => {
+                                    args[2] = self.unwrap_one_word_struct_item(
+                                        mir_bb,
+                                        args[2].clone(),
+                                        &item,
+                                    );
+                                }
+                                majit_ir::rvec::VecOp::AllocAndSet if args.len() >= 2 => {
+                                    args[1] = self.unwrap_one_word_struct_item(
+                                        mir_bb,
+                                        args[1].clone(),
+                                        &item,
+                                    );
+                                }
+                                majit_ir::rvec::VecOp::Resize if args.len() >= 3 => {
+                                    args[2] = self.unwrap_one_word_struct_item(
+                                        mir_bb,
+                                        args[2].clone(),
+                                        &item,
+                                    );
+                                }
+                                majit_ir::rvec::VecOp::PopNonneg => {
+                                    let word = self.emit_path_call(
+                                        mir_bb,
+                                        &rust_vec_helper_segments(op, kind).join("::"),
+                                        args.clone(),
+                                        item.word_value_type(),
+                                    );
+                                    let inst = self.wrap_one_word_struct_item(
+                                        mir_bb,
+                                        word,
+                                        &item,
+                                        &call.dest.ty,
+                                    )?;
+                                    self.local_var[dest_local] = Some(LocalValue::One(inst));
+                                    let target_bb = self.block_id[target];
+                                    let link_args = self.edge_args(mir_bb, target)?;
+                                    self.graph.set_goto(bb_id, target_bb, link_args);
+                                    return Ok(());
+                                }
+                                _ => {}
+                            }
+                        }
                         (rust_vec_helper_segments(op, kind), None)
                     }
                     None if args.len() == 1
-                        && matches!(
-                            rust_vec_std_leaf(&original_segments),
-                            Some("as_ptr" | "as_mut_ptr")
-                        ) =>
+                        && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr")) =>
                     {
                         // `ll_vec_as_ptr(header: usize)` reads `VEC_PTR_WORD`
                         // (`rvec.rs`). One-word `as_ptr` is `ll_vec_items_*`
@@ -13391,9 +13511,15 @@ impl Lowering<'_> {
             ValueType::Int,
         );
         stamp_rust_vec_header(&v, dest_ty, self.llbc);
+        let one_word = rust_vec_one_word_copy_struct_item(dest_ty, self.llbc);
         for (i, op) in operands.into_iter().enumerate() {
             let idx = self.emit_const_uint(mir_bb, i as u64);
             let elem = self.resolve_operand(mir_bb, op)?;
+            let elem = if let Some(item) = &one_word {
+                self.unwrap_one_word_struct_item(mir_bb, elem, item)
+            } else {
+                elem
+            };
             let bb_id = self.emit_bb(mir_bb);
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: None,

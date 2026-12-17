@@ -20847,6 +20847,7 @@ fn op_can_raise(op: &OpKind, cc: &CallControl) -> RaiseClass {
         | OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstNone
         | OpKind::ConstRefAddr(_) => RaiseClass::No,

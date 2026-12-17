@@ -20930,6 +20930,7 @@ fn remap_op_renamings(
         | OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstNone
         | OpKind::ConstRefAddr(_)

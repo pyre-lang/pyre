@@ -356,6 +356,18 @@ CHARON_ARGS = [
     # as `core::num::_::div_ceil` (subitems of the module, then the leaf).
     "--include",
     "bitflags::traits::_::EMPTY",
+    # `Flags::all` / `iter` read `Self::FLAGS`, a `&[Flag<Self>]` built by
+    # `Flag::new(name, value)`. `Flag` and its inherent `new` / `name` /
+    # `value` stay Opaque unless included, so the initializer cannot be
+    # evaluated and `flag.value()` cannot lower.
+    "--include",
+    "bitflags::traits::Flag",
+    "--include",
+    "bitflags::traits::_::new",
+    "--include",
+    "bitflags::traits::_::name",
+    "--include",
+    "bitflags::traits::_::value",
     *CHARON_CORE_INCLUDE,
 ]
 

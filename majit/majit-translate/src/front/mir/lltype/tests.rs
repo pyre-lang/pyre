@@ -18487,115 +18487,36 @@ fn trait_clone_of_vec_gcref_is_list_builtin() {
     assert_trait_clone_is_list("clone_vec_gcref", vec_ty, vec_gcref_type_decls());
 }
 
-#[test]
-fn copy_element_bitwise_to_vec_admits_immutable_copy_instance() {
-    use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
-        trait_clone_call_fixture_ext, type_decl_struct, usize_ty,
-    };
-    let item = named_adt(0, vec![usize_ty()]);
-    let decls = vec![type_decl_struct(
-        0,
-        &["fixture", "CopyStruct"],
-        vec![struct_field_json("value", usize_ty())],
-    )];
-    let llbc = trait_clone_call_fixture_ext(
-        "copy_struct_item",
-        item.clone(),
-        decls,
-        vec![marker_copy_trait_decl()],
-        vec![copy_impl_json(named_adt(0, vec![]))],
-    );
-    assert!(
-        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
-        "an immutable Copy instance copies as a list item pointer"
-    );
+fn one_word_item_ty() -> serde_json::Value {
+    named_adt(1, vec![usize_ty()])
 }
 
-#[test]
-fn copy_element_bitwise_to_vec_rejects_opaque_mut_callee() {
-    use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_mut_take_fun_decls,
-        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty,
-    };
-    let item = named_adt(0, vec![usize_ty()]);
-    let decls = vec![type_decl_struct(
-        0,
-        &["fixture", "CopyStruct"],
-        vec![struct_field_json("value", usize_ty())],
-    )];
-    let llbc = trait_clone_call_fixture_full(
-        "copy_struct_opaque_mut",
-        item.clone(),
-        decls,
-        vec![marker_copy_trait_decl()],
-        vec![copy_impl_json(named_adt(0, vec![]))],
-        opaque_mut_take_fun_decls(item.clone()),
-    );
-    assert!(
-        !super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
-        "a Copy instance passed as &mut to an Opaque callee is not a list item pointer"
-    );
+fn one_word_item_decls() -> Vec<serde_json::Value> {
+    vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Item"],
+            vec![crate::front::mir::tests::struct_field_json(
+                "value",
+                usize_ty(),
+            )],
+        ),
+    ]
 }
 
-#[test]
-fn copy_element_bitwise_to_vec_admits_index_mut_slot_write() {
-    use crate::front::mir::tests::copy_struct_index_mut_slot_write_fixture;
-    let (llbc, item, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
-    assert!(
-        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
-        "IndexMut slot write is a list item store; the instance stays immutable for ll_copy"
-    );
-}
-
-#[test]
-fn copy_element_bitwise_to_vec_admits_from_mut_intrinsic() {
-    use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_from_mut_fun_decls,
-        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty,
-    };
-    let item = named_adt(0, vec![usize_ty()]);
-    let decls = vec![type_decl_struct(
-        0,
-        &["fixture", "CopyStruct"],
-        vec![struct_field_json("value", usize_ty())],
-    )];
-    let llbc = trait_clone_call_fixture_full(
-        "copy_struct_from_mut",
-        item.clone(),
-        decls,
-        vec![marker_copy_trait_decl()],
-        vec![copy_impl_json(named_adt(0, vec![]))],
-        opaque_from_mut_fun_decls(item.clone()),
-    );
-    assert!(
-        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
-        "from_mut of an immutable Copy instance does not write fields"
-    );
-}
-
-fn copy_struct_vec_clone_llbc(
+fn one_word_item_llbc(
     caller: &str,
     extra_funs: Vec<serde_json::Value>,
 ) -> (serde_json::Value, Llbc) {
     use crate::front::mir::tests::{
-        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
-        trait_clone_call_fixture_full, type_decl_struct, usize_ty, vec_of,
+        copy_impl_json, marker_copy_trait_decl, named_adt, trait_clone_call_fixture_full, vec_of,
     };
-    let item = named_adt(1, vec![usize_ty()]);
-    let vec_ty = vec_of(item);
-    let decls = vec![
-        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
-        type_decl_struct(
-            1,
-            &["fixture", "CopyStruct"],
-            vec![struct_field_json("value", usize_ty())],
-        ),
-    ];
+    let vec_ty = vec_of(one_word_item_ty());
     let llbc = trait_clone_call_fixture_full(
         caller,
         vec_ty.clone(),
-        decls,
+        one_word_item_decls(),
         vec![marker_copy_trait_decl()],
         vec![copy_impl_json(named_adt(1, vec![]))],
         extra_funs,
@@ -18603,7 +18524,7 @@ fn copy_struct_vec_clone_llbc(
     (vec_ty, llbc)
 }
 
-fn assert_copy_struct_vec_clone_stays_residual(
+fn assert_one_word_copy_struct_vec_is_int_vec_copy(
     caller: &str,
     vec_ty: serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
@@ -18612,231 +18533,108 @@ fn assert_copy_struct_vec_clone_stays_residual(
     let graph = crate::test_support::lower_function(llbc, caller).expect("lower trait clone");
     let ops = graph_ops(&graph);
     assert!(
-        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), llbc)
-            .is_none(),
-        "{why} is not ll_copy"
-    );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "{why} must stay residual; ops={ops:?}"
-    );
-    let list_calls = call_leafs(&ops)
-        .iter()
-        .filter(|leaf| **leaf == "list")
-        .count();
-    assert_eq!(list_calls, 0, "{why} list copies; ops={ops:?}");
-}
-
-fn assert_copy_struct_vec_clone_is_list_builtin(
-    caller: &str,
-    vec_ty: serde_json::Value,
-    llbc: &majit_charon_reader::Llbc,
-    why: &str,
-) {
-    let graph = crate::test_support::lower_function(llbc, caller).expect("lower trait clone");
-    let ops = graph_ops(&graph);
-    assert!(
-        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), llbc)
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty.clone()), llbc)
             .is_some(),
         "{why} is ll_copy"
+    );
+    let item = super::one_word_copy_struct_item(&one_word_item_ty(), llbc)
+        .expect("{why}: one-word Copy struct");
+    assert_eq!(item.physical, "usize");
+    assert!(!item.signed);
+    assert_eq!(item.field_name, "value");
+    assert!(
+        super::json_ty_is_copy_element_bitwise_to_vec(&one_word_item_ty(), llbc),
+        "{why}: copies bitwise as the physical word"
     );
     let leaves = call_leafs(&ops);
     assert!(
         leaves.iter().any(|leaf| *leaf == "list"),
-        "{why} must become the list builtin; ops={ops:?}"
+        "{why} must become the Int RustVec copy; ops={ops:?}"
     );
     assert!(
         !leaves.iter().any(|leaf| *leaf == "clone"),
-        "{why} must not residualize; ops={ops:?}"
+        "{why} must not residualize Clone::clone; ops={ops:?}"
     );
 }
 
-/// Caller takes `pointee` by value, passes `&mut pointee` to an Opaque
-/// callee whose declared input is `&mut declared_pointee`.
-fn opaque_callee_declared_mut_pointee(
-    caller_pointee: serde_json::Value,
-    declared_pointee: serde_json::Value,
-    callee_path: &[&str],
-) -> Vec<serde_json::Value> {
-    use crate::front::mir::tests::unit_ty;
-    let unit = unit_ty();
-    let caller_mut = serde_json::json!({"Ref": [null, caller_pointee.clone(), "Mut"]});
-    let declared_mut = serde_json::json!({"Ref": [null, declared_pointee, "Mut"]});
-    vec![
-        interior_fun(
+/// `Vec<Item { value: usize }>` clones as the Int RustVec copy. Field
+/// writes and an opaque `fn(&mut Vec<Item>)` elsewhere are not a proof.
+#[test]
+fn trait_clone_of_one_word_copy_struct_vec_is_int_vec_copy() {
+    use crate::front::mir::tests::{
+        field_write_fun_decl, opaque_mut_take_fun_decls, usize_ty, vec_of,
+    };
+    let item = one_word_item_ty();
+    let mut extra = opaque_mut_take_fun_decls(vec_of(item.clone()));
+    extra.push(field_write_fun_decl(3, item, usize_ty()));
+    let (clone_ty, llbc) = one_word_item_llbc("clone_one_word_item_vec", extra);
+    assert_one_word_copy_struct_vec_is_int_vec_copy(
+        "clone_one_word_item_vec",
+        clone_ty,
+        &llbc,
+        "Vec of a named one-word Copy struct",
+    );
+}
+
+#[test]
+fn two_field_copy_struct_vec_is_not_one_word_item() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
+        trait_clone_call_fixture_ext, type_decl_struct, usize_ty, vec_of,
+    };
+    let item = named_adt(1, vec![]);
+    let vec_ty = vec_of(item.clone());
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
             1,
-            "call_opaque_mut",
-            1,
-            vec![caller_pointee.clone()],
-            unit.clone(),
+            &["fixture", "Item"],
             vec![
-                interior_local(0, None, &unit),
-                interior_local(1, Some("obj"), &caller_pointee),
-                interior_local(2, Some("slot"), &caller_mut),
-            ],
-            vec![
-                interior_bb(
-                    vec![interior_assign(
-                        interior_place(2, &caller_mut),
-                        serde_json::json!({
-                            "Ref": {
-                                "place": interior_place(1, &caller_pointee),
-                                "kind": "Mut",
-                                "ptr_metadata": null
-                            }
-                        }),
-                    )],
-                    interior_call_with_types(
-                        2,
-                        vec![interior_copy(interior_place(2, &caller_mut))],
-                        interior_place(0, &unit),
-                        2,
-                        1,
-                        vec![],
-                    ),
-                ),
-                interior_bb(vec![], interior_unwind()),
-                interior_bb(vec![], interior_return()),
+                struct_field_json("a", usize_ty()),
+                struct_field_json("b", usize_ty()),
             ],
         ),
-        crate::front::mir::tests::interior_opaque(2, callee_path, vec![declared_mut], unit),
-    ]
-}
-
-/// A non-generic Opaque `&mut Vec<Item>` callee can write `Item` fields
-/// through the vector. `ll_copy` would alias those writes.
-#[test]
-fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_callee_takes_mut_vec() {
-    use crate::front::mir::tests::{named_adt, opaque_mut_take_fun_decls, usize_ty, vec_of};
-    let vec_ty = vec_of(named_adt(1, vec![usize_ty()]));
-    let (clone_ty, llbc) =
-        copy_struct_vec_clone_llbc("clone_opaque_mut_vec", opaque_mut_take_fun_decls(vec_ty));
-    assert_copy_struct_vec_clone_stays_residual(
-        "clone_opaque_mut_vec",
-        clone_ty,
-        &llbc,
-        "Vec of a Copy instance passed as &mut Vec<Item> to a non-generic Opaque callee",
+    ];
+    let llbc = trait_clone_call_fixture_ext(
+        "clone_two_field_item_vec",
+        vec_ty,
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    );
+    assert!(
+        super::one_word_copy_struct_item(&item, &llbc).is_none(),
+        "two non-ZST fields are not a one-word item"
+    );
+    assert!(
+        !super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "two-field Copy struct is not a bitwise vec item"
     );
 }
 
-/// A non-generic Opaque `&mut [Item]` callee can write `Item` fields
-/// through the slice. `ll_copy` would alias those writes.
 #[test]
-fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_callee_takes_mut_slice() {
-    use crate::front::mir::tests::{named_adt, opaque_mut_take_fun_decls, usize_ty};
-    let item = named_adt(1, vec![usize_ty()]);
-    let slice_ty = serde_json::json!({"Slice": [item, null]});
-    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
-        "clone_opaque_mut_slice",
-        opaque_mut_take_fun_decls(slice_ty),
-    );
-    assert_copy_struct_vec_clone_stays_residual(
-        "clone_opaque_mut_slice",
-        clone_ty,
-        &llbc,
-        "Vec of a Copy instance passed as &mut [Item] to a non-generic Opaque callee",
-    );
-}
-
-/// `app::ptr::from_mut` is not the core intrinsic; an Opaque callee
-/// with that path may write fields.
-#[test]
-fn trait_clone_of_copy_struct_vec_stays_residual_when_user_fn_named_ptr_from_mut() {
+fn non_copy_one_word_struct_vec_is_not_admitted() {
     use crate::front::mir::tests::{
-        interior_assign, interior_bb, interior_call_with_types, interior_copy, interior_fun,
-        interior_local, interior_opaque, interior_place, interior_return, interior_unwind,
-        named_adt, unit_ty, usize_ty,
+        named_adt, struct_field_json, trait_clone_call_fixture, type_decl_struct, usize_ty, vec_of,
     };
     let item = named_adt(1, vec![usize_ty()]);
-    let unit = unit_ty();
-    let mut_ref = serde_json::json!({"Ref": [null, item.clone(), "Mut"]});
-    let extra = vec![
-        interior_fun(
+    let vec_ty = vec_of(item.clone());
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
             1,
-            "call_opaque_mut",
-            1,
-            vec![item.clone()],
-            unit.clone(),
-            vec![
-                interior_local(0, None, &unit),
-                interior_local(1, Some("obj"), &item),
-                interior_local(2, Some("slot"), &mut_ref),
-            ],
-            vec![
-                interior_bb(
-                    vec![interior_assign(
-                        interior_place(2, &mut_ref),
-                        serde_json::json!({
-                            "Ref": {
-                                "place": interior_place(1, &item),
-                                "kind": "Mut",
-                                "ptr_metadata": null
-                            }
-                        }),
-                    )],
-                    interior_call_with_types(
-                        2,
-                        vec![interior_copy(interior_place(2, &mut_ref))],
-                        interior_place(0, &unit),
-                        2,
-                        1,
-                        vec![],
-                    ),
-                ),
-                interior_bb(vec![], interior_unwind()),
-                interior_bb(vec![], interior_return()),
-            ],
+            &["fixture", "Item"],
+            vec![struct_field_json("value", usize_ty())],
         ),
-        interior_opaque(2, &["app", "ptr", "from_mut"], vec![mut_ref], unit),
     ];
-    let (clone_ty, llbc) = copy_struct_vec_clone_llbc("clone_user_ptr_from_mut", extra);
-    assert_copy_struct_vec_clone_stays_residual(
-        "clone_user_ptr_from_mut",
-        clone_ty,
-        &llbc,
-        "Vec of a Copy instance passed as &mut to app::ptr::from_mut",
+    let llbc = trait_clone_call_fixture("clone_non_copy_item_vec", vec_ty, decls);
+    assert!(
+        super::one_word_copy_struct_item(&item, &llbc).is_none(),
+        "no Copy impl is not admitted"
     );
-}
-
-/// `fn g<T>(&mut T)` cannot project a field of `T`. The caller's `&mut Item`
-/// does not make `Item` field-written.
-#[test]
-fn trait_clone_of_copy_struct_vec_is_list_builtin_when_generic_opaque_callee_takes_mut_type_param()
-{
-    use crate::front::mir::tests::{named_adt, usize_ty};
-    let item = named_adt(1, vec![usize_ty()]);
-    let type_param = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
-    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
-        "clone_opaque_mut_type_param",
-        opaque_callee_declared_mut_pointee(item, type_param, &["fixture", "take"]),
-    );
-    assert_copy_struct_vec_clone_is_list_builtin(
-        "clone_opaque_mut_type_param",
-        clone_ty,
-        &llbc,
-        "Vec of a Copy instance while a generic Opaque callee takes &mut T",
-    );
-}
-
-/// `Vec::<T>::push(&mut Vec<T>, T)` cannot project a field of `T`.
-#[test]
-fn trait_clone_of_copy_struct_vec_is_list_builtin_when_generic_vec_method_takes_mut_vec() {
-    use crate::front::mir::tests::{named_adt, usize_ty, vec_of};
-    let item = named_adt(1, vec![usize_ty()]);
-    let type_param = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
-    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
-        "clone_opaque_generic_vec_push",
-        opaque_callee_declared_mut_pointee(
-            vec_of(item),
-            vec_of(type_param),
-            &["alloc", "vec", "Vec", "push"],
-        ),
-    );
-    assert_copy_struct_vec_clone_is_list_builtin(
-        "clone_opaque_generic_vec_push",
-        clone_ty,
-        &llbc,
-        "Vec of a Copy instance while a generic Opaque Vec::push takes &mut Vec<T>",
+    assert!(
+        !super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "non-Copy one-word struct is not a bitwise vec item"
     );
 }
 

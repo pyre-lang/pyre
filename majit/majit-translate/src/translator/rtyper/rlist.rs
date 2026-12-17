@@ -15,8 +15,11 @@
 //! follow-on slices. For `FixedSizeListRepr` only the data shape
 //! `Ptr(GcArray(ITEM))` and the `ll_fixed_length` lowering land.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+use indexmap::IndexMap;
 
 use crate::flowspace::model::{
     Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
@@ -28,7 +31,8 @@ use crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::llmemory::{itemoffsetof, sizeof};
 use crate::translator::rtyper::lltypesystem::lltype::{
-    Array, FuncType, LowLevelType, Ptr, PtrTarget, Struct, functionptr, signed_long_long,
+    _ptr, Array, FuncType, LowLevelType, LowLevelValue, MallocFlavor, Ptr, PtrTarget, Struct,
+    functionptr, malloc, signed_long_long,
 };
 use crate::translator::rtyper::lltypesystem::rbuilder::close_ovfcheck_block;
 use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
@@ -81,6 +85,11 @@ pub struct FixedSizeListRepr {
     /// as `GCRefRepr`, so `item_repr` is `GCREF` and `external_item_repr`
     /// stays the concrete repr.
     external_item_repr: Arc<dyn Repr>,
+    /// `self.list_cache = {}` (`BaseListRepr.__init__`). Identity cache of
+    /// prebuilt list constants (`AbstractBaseListRepr.convert_const`). The
+    /// `usize` key is `Arc::as_ptr` of the host `ConstValue::List` items;
+    /// the stored `Arc` keeps that address live while the entry exists.
+    list_cache: RefCell<IndexMap<usize, (Arc<Vec<ConstValue>>, _ptr)>>,
 }
 
 impl FixedSizeListRepr {
@@ -99,11 +108,25 @@ impl FixedSizeListRepr {
             lltype,
             item_repr: internal,
             external_item_repr,
+            list_cache: RefCell::new(IndexMap::new()),
         })
     }
 
     pub(crate) fn item_lowleveltype(&self) -> LowLevelType {
         self.item_repr.lowleveltype().clone()
+    }
+
+    /// RPython `FixedSizeListRepr.prepare_const` (`lltypesystem/rlist.py`):
+    /// `return malloc(self.LIST, n, immortal=True)`.
+    fn prepare_const(&self, n: usize) -> Result<_ptr, TyperError> {
+        let LowLevelType::Ptr(ptr) = &self.lltype else {
+            return Err(TyperError::message(format!(
+                "FixedSizeListRepr.prepare_const: lowleveltype is not Ptr, got {:?}",
+                self.lltype
+            )));
+        };
+        let list_t = LowLevelType::from(ptr.TO.clone());
+        malloc(list_t, Some(n), MallocFlavor::Gc, true).map_err(TyperError::message)
     }
 }
 
@@ -168,6 +191,99 @@ fn list_null_const(lltype: &LowLevelType, value: &ConstValue) -> Result<Constant
     Err(TyperError::message(format!("expected a list: {value:?}")))
 }
 
+/// RPython `AbstractBaseListRepr.convert_const` (`rlist.py`):
+///
+/// ```python
+/// def convert_const(self, listobj):
+///     if listobj is None:
+///         return self.null_const()
+///     if not isinstance(listobj, list):
+///         raise TyperError("expected a list: %r" % (listobj,))
+///     try:
+///         key = Constant(listobj)
+///         return self.list_cache[key]
+///     except KeyError:
+///         self.setup()
+///         n = len(listobj)
+///         result = self.prepare_const(n)
+///         self.list_cache[key] = result
+///         r_item = self.item_repr
+///         if r_item.lowleveltype is not Void:
+///             for i in range(n):
+///                 x = listobj[i]
+///                 result.ll_setitem_fast(i, r_item.convert_const(x))
+///         return result
+/// ```
+///
+/// The cache is keyed on host-list identity (`Arc::as_ptr` of
+/// `ConstValue::List`), matching `Constant(listobj)` identity hashing.
+/// `prepare_const` is [`FixedSizeListRepr::prepare_const`] or
+/// [`ListRepr::prepare_const`]. The returned `Constant` is stamped with
+/// the repr's `lowleveltype`.
+fn convert_prebuilt_list_const(
+    repr: &dyn Repr,
+    list_cache: &RefCell<IndexMap<usize, (Arc<Vec<ConstValue>>, _ptr)>>,
+    item_repr: &Arc<dyn Repr>,
+    prepare_const: impl FnOnce(usize) -> Result<_ptr, TyperError>,
+    value: &ConstValue,
+) -> Result<Constant, TyperError> {
+    let ConstValue::List(items) = value else {
+        return list_null_const(repr.lowleveltype(), value);
+    };
+    let key = Arc::as_ptr(items) as usize;
+    if let Some(cached) = list_cache.borrow().get(&key).map(|(_, p)| p.clone()) {
+        return Ok(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(cached)),
+            repr.lowleveltype().clone(),
+        ));
+    }
+    Repr::setup(repr)?;
+    let n = items.len();
+    let mut result = prepare_const(n)?;
+    list_cache
+        .borrow_mut()
+        .insert(key, (items.clone(), result.clone()));
+    if !matches!(item_repr.lowleveltype(), LowLevelType::Void) {
+        for (i, x) in items.iter().enumerate() {
+            let item_const = item_repr.convert_const(x)?;
+            let llval = crate::translator::rtyper::rclass::constant_to_lowlevel_value(&item_const)?;
+            list_ll_setitem_fast(&mut result, i, llval)?;
+        }
+    }
+    Ok(Constant::with_concretetype(
+        ConstValue::LLPtr(Box::new(result)),
+        repr.lowleveltype().clone(),
+    ))
+}
+
+/// `result.ll_setitem_fast(i, item)` analogue used by
+/// `AbstractBaseListRepr.convert_const`. `FixedSizeListRepr` is
+/// `Ptr(GcArray)` so the write is array `setitem`; `ListRepr` writes
+/// `items[i]` (`lltypesystem/rlist.py` `ll_setitem_fast`).
+fn list_ll_setitem_fast(
+    result: &mut _ptr,
+    index: usize,
+    val: LowLevelValue,
+) -> Result<(), TyperError> {
+    match &result._TYPE.TO {
+        PtrTarget::Array(_) | PtrTarget::FixedSizeArray(_) => {
+            result.setitem(index, val).map_err(TyperError::message)
+        }
+        PtrTarget::Struct(_) => {
+            let items_val = result.getattr("items").map_err(TyperError::message)?;
+            let LowLevelValue::Ptr(mut items_ptr) = items_val else {
+                return Err(TyperError::message(format!(
+                    "list convert_const: items field is not a pointer, got {items_val:?}"
+                )));
+            };
+            items_ptr.setitem(index, val).map_err(TyperError::message)
+        }
+        other => Err(TyperError::message(format!(
+            "list convert_const: ll_setitem_fast on unexpected pointer target {other:?}"
+        ))),
+    }
+}
+
 impl Repr for FixedSizeListRepr {
     fn lowleveltype(&self) -> &LowLevelType {
         &self.lltype
@@ -185,12 +301,15 @@ impl Repr for FixedSizeListRepr {
         super::pairtype::ReprClassId::FixedSizeListRepr
     }
 
-    /// RPython `AbstractBaseListRepr.convert_const` (`rlist.py`):
-    /// `if listobj is None: return self.null_const()`.
-    /// `lltypesystem/rlist.py` `BaseListRepr.null_const` is
-    /// `nullptr(self.LIST)`.
+    /// RPython `AbstractBaseListRepr.convert_const` (`rlist.py`).
     fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
-        list_null_const(&self.lltype, value)
+        convert_prebuilt_list_const(
+            self,
+            &self.list_cache,
+            &self.item_repr,
+            |n| self.prepare_const(n),
+            value,
+        )
     }
 
     /// RPython `AbstractBaseListRepr.rtype_len(self, hop)`
@@ -1423,6 +1542,11 @@ pub struct ListRepr {
     /// gc `Ptr` item as `GCRefRepr`, so a classed instance and a
     /// classdef-less instance both store `GCREF` internally.
     external_item_repr: Arc<dyn Repr>,
+    /// `self.list_cache = {}` (`BaseListRepr.__init__`). Identity cache of
+    /// prebuilt list constants (`AbstractBaseListRepr.convert_const`). The
+    /// `usize` key is `Arc::as_ptr` of the host `ConstValue::List` items;
+    /// the stored `Arc` keeps that address live while the entry exists.
+    list_cache: RefCell<IndexMap<usize, (Arc<Vec<ConstValue>>, _ptr)>>,
 }
 
 impl ListRepr {
@@ -1468,11 +1592,50 @@ impl ListRepr {
             lltype,
             item_repr: internal,
             external_item_repr,
+            list_cache: RefCell::new(IndexMap::new()),
         }
     }
 
     pub(crate) fn item_lowleveltype(&self) -> LowLevelType {
         self.item_repr.lowleveltype().clone()
+    }
+
+    /// RPython `ListRepr.prepare_const` (`lltypesystem/rlist.py`):
+    /// `malloc(self.LIST, immortal=True)`, then `result.length = n` and
+    /// `result.items = malloc(self.LIST.items.TO, n)`.
+    fn prepare_const(&self, n: usize) -> Result<_ptr, TyperError> {
+        let LowLevelType::Ptr(ptr) = &self.lltype else {
+            return Err(TyperError::message(format!(
+                "ListRepr.prepare_const: lowleveltype is not Ptr, got {:?}",
+                self.lltype
+            )));
+        };
+        let list_t = LowLevelType::from(ptr.TO.clone());
+        let mut result =
+            malloc(list_t, None, MallocFlavor::Gc, true).map_err(TyperError::message)?;
+        result
+            .setattr("length", LowLevelValue::Signed(n as i64))
+            .map_err(TyperError::message)?;
+        let items_field = match &ptr.TO {
+            PtrTarget::Struct(st) => st.getattr_field_type("items"),
+            other => {
+                return Err(TyperError::message(format!(
+                    "ListRepr.prepare_const: LIST must be a Struct, got {other:?}"
+                )));
+            }
+        };
+        let Some(LowLevelType::Ptr(items_ptr_t)) = items_field else {
+            return Err(TyperError::message(format!(
+                "ListRepr.prepare_const: items field is not a Ptr, got {items_field:?}"
+            )));
+        };
+        let items_t = LowLevelType::from(items_ptr_t.TO.clone());
+        let items =
+            malloc(items_t, Some(n), MallocFlavor::Gc, false).map_err(TyperError::message)?;
+        result
+            .setattr("items", LowLevelValue::Ptr(Box::new(items)))
+            .map_err(TyperError::message)?;
+        Ok(result)
     }
 }
 
@@ -1493,12 +1656,15 @@ impl Repr for ListRepr {
         super::pairtype::ReprClassId::ListRepr
     }
 
-    /// RPython `AbstractBaseListRepr.convert_const` (`rlist.py`):
-    /// `if listobj is None: return self.null_const()`.
-    /// `lltypesystem/rlist.py` `BaseListRepr.null_const` is
-    /// `nullptr(self.LIST)`.
+    /// RPython `AbstractBaseListRepr.convert_const` (`rlist.py`).
     fn convert_const(&self, value: &ConstValue) -> Result<Constant, TyperError> {
-        list_null_const(&self.lltype, value)
+        convert_prebuilt_list_const(
+            self,
+            &self.list_cache,
+            &self.item_repr,
+            |n| self.prepare_const(n),
+            value,
+        )
     }
 
     /// RPython `AbstractBaseListRepr.rtype_len(self, hop)`
@@ -13456,6 +13622,101 @@ mod tests {
         let c_fixed = inputconst(&fixed, &ConstValue::None).expect("None is a null fixed list");
         assert!(matches!(c_fixed.value, ConstValue::LLPtr(_)));
         assert!(fixed.lowleveltype().contains_value(&c_fixed.value));
+    }
+
+    #[test]
+    fn fixed_size_list_convert_const_prebuilds_items() {
+        // `AbstractBaseListRepr.convert_const` + `FixedSizeListRepr.prepare_const`.
+        let rtyper = fresh_rtyper();
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let repr = FixedSizeListRepr::new(&rtyper, r_int).expect("FixedSizeListRepr::new");
+        let value = ConstValue::List(Arc::new(vec![
+            ConstValue::Int(1),
+            ConstValue::Int(2),
+            ConstValue::Int(3),
+        ]));
+        let c = repr
+            .convert_const(&value)
+            .expect("prebuilt fixed list convert_const");
+        assert_eq!(c.concretetype.as_ref(), Some(repr.lowleveltype()));
+        assert!(repr.lowleveltype().contains_value(&c.value));
+        let ConstValue::LLPtr(p) = &c.value else {
+            panic!("expected LLPtr, got {:?}", c.value);
+        };
+        assert!(p.nonzero(), "prebuilt list must be non-null");
+        assert_eq!(p.len().expect("array length"), 3);
+        assert_eq!(p.getitem(0).expect("item 0"), LowLevelValue::Signed(1));
+        assert_eq!(p.getitem(1).expect("item 1"), LowLevelValue::Signed(2));
+        assert_eq!(p.getitem(2).expect("item 2"), LowLevelValue::Signed(3));
+    }
+
+    #[test]
+    fn fixed_size_list_convert_const_is_identity_cached() {
+        // `AbstractBaseListRepr.convert_const` caches on `Constant(listobj)`
+        // identity (`BaseListRepr.list_cache`).
+        let rtyper = fresh_rtyper();
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let repr = FixedSizeListRepr::new(&rtyper, r_int).expect("FixedSizeListRepr::new");
+        let items = Arc::new(vec![ConstValue::Int(1), ConstValue::Int(2)]);
+        let value = ConstValue::List(items);
+        let a = repr.convert_const(&value).expect("first convert_const");
+        let b = repr
+            .convert_const(&value.clone())
+            .expect("cloned ConstValue convert_const");
+        let (ConstValue::LLPtr(pa), ConstValue::LLPtr(pb)) = (&a.value, &b.value) else {
+            panic!("expected LLPtr from both identity-cached calls");
+        };
+        assert_eq!(pa._hashable_identity(), pb._hashable_identity());
+        let other = ConstValue::List(Arc::new(vec![ConstValue::Int(1), ConstValue::Int(2)]));
+        let c = repr
+            .convert_const(&other)
+            .expect("equal-but-distinct list convert_const");
+        let ConstValue::LLPtr(pc) = &c.value else {
+            panic!("expected LLPtr from distinct list, got {:?}", c.value);
+        };
+        assert_ne!(pa._hashable_identity(), pc._hashable_identity());
+    }
+
+    #[test]
+    fn resized_list_convert_const_sets_length_and_items() {
+        // `ListRepr.prepare_const`: header `length` plus `items[i]`.
+        let rtyper = fresh_rtyper();
+        let r_int: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int_")));
+        let repr = ListRepr::new(&rtyper, r_int).expect("ListRepr::new");
+        let value = ConstValue::List(Arc::new(vec![
+            ConstValue::Int(1),
+            ConstValue::Int(2),
+            ConstValue::Int(3),
+        ]));
+        let c = repr
+            .convert_const(&value)
+            .expect("prebuilt resized list convert_const");
+        assert_eq!(c.concretetype.as_ref(), Some(repr.lowleveltype()));
+        let ConstValue::LLPtr(p) = &c.value else {
+            panic!("expected LLPtr, got {:?}", c.value);
+        };
+        assert!(p.nonzero(), "prebuilt resized list must be non-null");
+        assert_eq!(
+            p.getattr("length").expect("length field"),
+            LowLevelValue::Signed(3)
+        );
+        let items_val = p.getattr("items").expect("items field");
+        let LowLevelValue::Ptr(items_ptr) = items_val else {
+            panic!("items must be a pointer, got {items_val:?}");
+        };
+        assert_eq!(items_ptr.len().expect("items array length"), 3);
+        assert_eq!(
+            items_ptr.getitem(0).expect("item 0"),
+            LowLevelValue::Signed(1)
+        );
+        assert_eq!(
+            items_ptr.getitem(1).expect("item 1"),
+            LowLevelValue::Signed(2)
+        );
+        assert_eq!(
+            items_ptr.getitem(2).expect("item 2"),
+            LowLevelValue::Signed(3)
+        );
     }
 
     #[test]

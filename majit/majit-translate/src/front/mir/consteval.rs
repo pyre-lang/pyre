@@ -362,6 +362,14 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// Immutable aggregate `NamedConst` (`find_global` → `const(value)`).
+    pub(in crate::front::mir) fn eval_named_const_prebuilt_global(
+        &self,
+        def_id: u64,
+    ) -> Option<std::sync::Arc<PrebuiltConst>> {
+        eval_named_const_prebuilt_on_llbc(self.llbc, def_id)
+    }
+
     /// Fold a `NamedConst` global whose initializer is a fixed-size array
     /// of string literals (`SRE_FLAG_NAMES: [&str; 9] = ["re.TEMPLATE", …]`)
     /// into `__const_str_array`. `interp_sre.py FLAG_NAMES` is a prebuilt
@@ -925,6 +933,405 @@ impl<'a> Lowering<'a> {
             }
             i64::try_from(primitive_size_align(want_align, body.get("Scalar")?)?).ok()
         })())
+    }
+}
+
+const PREBUILT_EVAL_DEPTH: usize = 8;
+const PREBUILT_CFG_STEPS: usize = 64;
+
+/// Immutable aggregate `NamedConst` (`find_global` → `const(value)`).
+pub(in crate::front::mir) fn eval_named_const_prebuilt_on_llbc(
+    llbc: &Llbc,
+    def_id: u64,
+) -> Option<std::sync::Arc<PrebuiltConst>> {
+    eval_named_const_prebuilt_at(llbc, def_id, 0)
+}
+
+fn eval_named_const_prebuilt_at(
+    llbc: &Llbc,
+    def_id: u64,
+    depth: usize,
+) -> Option<std::sync::Arc<PrebuiltConst>> {
+    if depth >= PREBUILT_EVAL_DEPTH {
+        return None;
+    }
+    let gd = llbc.global_by_id(def_id)?;
+    if gd.global_kind_str() != Some("NamedConst") {
+        return None;
+    }
+    let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
+    let init = llbc.fn_by_id(init_id)?;
+    let body = init.unstructured()?;
+    if !tyref_is_known_immutable_const(&init.signature.output, llbc, 0) {
+        return None;
+    }
+    if let Some(ret) = body.locals.locals.iter().find(|local| local.index == 0)
+        && !tyref_is_known_immutable_const(&ret.ty, llbc, 0)
+    {
+        return None;
+    }
+    let value = eval_prebuilt_const_body(llbc, &body, prebuilt_locals_buf(&body), depth)?;
+    Some(std::sync::Arc::new(value))
+}
+
+fn eval_prebuilt_const_body(
+    llbc: &Llbc,
+    body: &Unstructured,
+    mut locals: Vec<Option<PrebuiltConst>>,
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    if depth >= PREBUILT_EVAL_DEPTH {
+        return None;
+    }
+    let mut bb = 0usize;
+    for _ in 0..PREBUILT_CFG_STEPS {
+        let block = body.body().get(bb)?;
+        for stmt in &block.statements {
+            match stmt.stmt_kind_ref() {
+                Ok(StmtKind::StorageLive(_))
+                | Ok(StmtKind::StorageDead(_))
+                | Ok(StmtKind::PlaceMention(_))
+                | Ok(StmtKind::Borrowck(_)) => {}
+                Ok(StmtKind::Assign(place, rvalue)) => {
+                    let PlaceKind::Local(dst) = place.kind else {
+                        return None;
+                    };
+                    let value = eval_prebuilt_rvalue(llbc, &locals, place, rvalue, depth)?;
+                    *prebuilt_local_slot(&mut locals, dst)? = Some(value);
+                }
+                _ => return None,
+            }
+        }
+        match block.term_ref(llbc) {
+            Ok(TermKind::Goto { target }) => bb = *target as usize,
+            Ok(TermKind::Return) => return locals.get(0)?.clone(),
+            Ok(TermKind::Call { call, target, .. }) => {
+                let value = eval_prebuilt_call(llbc, call, &locals, depth)?;
+                let PlaceKind::Local(dst) = call.dest.kind else {
+                    return None;
+                };
+                *prebuilt_local_slot(&mut locals, dst)? = Some(value);
+                bb = *target as usize;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn eval_prebuilt_call(
+    llbc: &Llbc,
+    call: &CallPayload,
+    caller_locals: &[Option<PrebuiltConst>],
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    let CallFunc::Regular(reg) = &call.func else {
+        return None;
+    };
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return None;
+    };
+    let callee = llbc.fn_by_id(*id)?;
+    let body = callee.unstructured()?;
+    let arg_count = usize::try_from(body.locals.arg_count).ok()?;
+    if call.args.len() != arg_count {
+        return None;
+    }
+    let mut callee_locals = prebuilt_locals_buf(&body);
+    for (i, arg) in call.args.iter().enumerate() {
+        let value = eval_prebuilt_operand(llbc, caller_locals, arg, depth)?;
+        let index = u64::try_from(i + 1).ok()?;
+        *prebuilt_local_slot(&mut callee_locals, index)? = Some(value);
+    }
+    eval_prebuilt_const_body(llbc, &body, callee_locals, depth + 1)
+}
+
+fn eval_prebuilt_rvalue(
+    llbc: &Llbc,
+    locals: &[Option<PrebuiltConst>],
+    dest: &Place,
+    rvalue: &Rvalue,
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    if let Some(op) = rvalue_unsize_operand(rvalue) {
+        return eval_prebuilt_operand(llbc, locals, op, depth);
+    }
+    match rvalue {
+        Rvalue::Use(op, _) => eval_prebuilt_operand(llbc, locals, op, depth),
+        Rvalue::Ref { place, .. } => {
+            let n = place_alias_local(place)?;
+            locals.get(n as usize)?.clone()
+        }
+        Rvalue::RawPtr { .. } => None,
+        Rvalue::Aggregate(kind, operands) => {
+            if aggregate_ctor_name(kind) == "Array" {
+                let mut items = Vec::with_capacity(operands.len());
+                for op in operands {
+                    items.push(eval_prebuilt_operand(llbc, locals, op, depth)?);
+                }
+                return Some(PrebuiltConst::List(items));
+            }
+            eval_prebuilt_adt_aggregate(llbc, dest, kind, operands, locals, depth)
+        }
+        _ => None,
+    }
+}
+
+fn eval_prebuilt_adt_aggregate(
+    llbc: &Llbc,
+    dest: &Place,
+    kind: &serde_json::Value,
+    operands: &[Operand],
+    locals: &[Option<PrebuiltConst>],
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    let decl = const_adt_aggregate_decl(llbc, kind)?;
+    if type_decl_is_closure_env(decl) {
+        return None;
+    }
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
+    if operands.len() != fields.len() {
+        return None;
+    }
+    if integer_newtype_inner_field_structural(decl, fields, llbc).is_some() {
+        let index = unique_positional_nonzst_field_index(fields, llbc)?;
+        return eval_prebuilt_operand(llbc, locals, operands.get(index)?, depth);
+    }
+    let class_root = tyref_class_root_with(&dest.ty, llbc, tombstoned_leaves_of(llbc))
+        .unwrap_or_else(|| {
+            class_identity_spelling(decl.item_meta.name_path_str(), tombstoned_leaves_of(llbc))
+        });
+    let mut out = Vec::with_capacity(fields.len());
+    for (i, (field, op)) in fields.iter().zip(operands.iter()).enumerate() {
+        if field_is_zst(&field.ty, llbc) {
+            continue;
+        }
+        let name = field
+            .name
+            .clone()
+            .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
+        out.push((name, eval_prebuilt_operand(llbc, locals, op, depth)?));
+    }
+    Some(PrebuiltConst::Struct {
+        class_root,
+        fields: out,
+    })
+}
+
+fn eval_prebuilt_operand(
+    llbc: &Llbc,
+    locals: &[Option<PrebuiltConst>],
+    operand: &Operand,
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    match operand {
+        Operand::Const(value) => prebuilt_from_const_expr(llbc, value),
+        Operand::Copy(place) | Operand::Move(place) => {
+            eval_prebuilt_place(llbc, locals, place, depth)
+        }
+    }
+}
+
+fn eval_prebuilt_place(
+    llbc: &Llbc,
+    locals: &[Option<PrebuiltConst>],
+    place: &Place,
+    depth: usize,
+) -> Option<PrebuiltConst> {
+    match &place.kind {
+        PlaceKind::Local(n) => locals.get(*n as usize)?.clone(),
+        PlaceKind::Projection(inner, elem) if elem.label() == "Deref" => {
+            eval_prebuilt_place(llbc, locals, inner, depth)
+        }
+        PlaceKind::Global { id, .. } => eval_global_const_lit(llbc, *id, depth + 1)
+            .and_then(prebuilt_from_const_lit)
+            .or_else(|| {
+                eval_named_const_prebuilt_at(llbc, *id, depth + 1).map(|value| (*value).clone())
+            }),
+        _ => None,
+    }
+}
+
+fn prebuilt_from_const_expr(llbc: &Llbc, value: &serde_json::Value) -> Option<PrebuiltConst> {
+    if let Some(kind) = llbc.const_expr_kind(value)
+        && let Some(obj) = kind.as_object()
+        && (obj.contains_key("Opaque")
+            || obj.contains_key("VTableRef")
+            || obj.contains_key("TraitConst")
+            || obj.contains_key("FnDef")
+            || obj.contains_key("Ptr")
+            || obj.contains_key("Ref"))
+    {
+        return None;
+    }
+    prebuilt_from_decoded(decode_constant(llbc, value).ok()?)
+}
+
+fn prebuilt_from_decoded(decoded: DecodedConst) -> Option<PrebuiltConst> {
+    match decoded {
+        DecodedConst::Int(n) => Some(PrebuiltConst::Int(n)),
+        DecodedConst::UInt(n) => Some(PrebuiltConst::UInt(n)),
+        DecodedConst::Bool(b) => Some(PrebuiltConst::Bool(b)),
+        DecodedConst::Float(bits) => Some(PrebuiltConst::Float(bits)),
+        DecodedConst::Str(s) => Some(PrebuiltConst::ByteStr(s.into_bytes())),
+        _ => None,
+    }
+}
+
+fn prebuilt_from_const_lit(lit: ConstLit) -> Option<PrebuiltConst> {
+    match lit {
+        ConstLit::Int(n) => Some(PrebuiltConst::Int(n)),
+        ConstLit::UInt(n) => Some(PrebuiltConst::UInt(n)),
+        ConstLit::Bool(b) => Some(PrebuiltConst::Bool(b)),
+        ConstLit::Float(bits) => Some(PrebuiltConst::Float(bits)),
+        ConstLit::Str(s) => Some(PrebuiltConst::ByteStr(s.into_bytes())),
+        _ => None,
+    }
+}
+
+fn rvalue_unsize_operand(rvalue: &Rvalue) -> Option<&Operand> {
+    match rvalue {
+        Rvalue::UnaryOp(kind, op) if operator_name(kind) == Some("Cast") => {
+            let payload = kind.as_object()?.get("Cast")?;
+            if payload.get("Unsize").is_some() || payload.as_str() == Some("Unsize") {
+                Some(op)
+            } else {
+                None
+            }
+        }
+        Rvalue::Cast(kind, op, _)
+            if kind.get("Unsize").is_some() || kind.as_str() == Some("Unsize") =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
+}
+
+fn place_alias_local(place: &Place) -> Option<u64> {
+    match &place.kind {
+        PlaceKind::Local(n) => Some(*n),
+        PlaceKind::Projection(inner, elem) if elem.label() == "Deref" => place_alias_local(inner),
+        _ => None,
+    }
+}
+
+fn prebuilt_locals_buf(body: &Unstructured) -> Vec<Option<PrebuiltConst>> {
+    let n = body
+        .locals
+        .locals
+        .iter()
+        .map(|local| local.index as usize)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0)
+        .max(body.locals.locals.len());
+    vec![None; n]
+}
+
+fn prebuilt_local_slot(
+    locals: &mut Vec<Option<PrebuiltConst>>,
+    index: u64,
+) -> Option<&mut Option<PrebuiltConst>> {
+    let i = usize::try_from(index).ok()?;
+    if i >= locals.len() {
+        locals.resize(i + 1, None);
+    }
+    locals.get_mut(i)
+}
+
+fn tyref_is_known_immutable_const(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
+    tyref_node(ty, llbc).is_some_and(|node| json_ty_is_known_immutable_const(node, llbc, depth))
+}
+
+fn json_ty_is_known_immutable_const(node: &serde_json::Value, llbc: &Llbc, depth: usize) -> bool {
+    if depth > PREBUILT_EVAL_DEPTH {
+        return false;
+    }
+    let Some(peeled) = type_node_peel_aliases_subst(node, llbc) else {
+        return false;
+    };
+    let node = peeled.as_ref();
+    if json_ty_is_copy_scalar(node, llbc) {
+        return true;
+    }
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    if let Some(inner) = obj
+        .get("Ref")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.get(1))
+    {
+        return json_ty_is_known_immutable_const(inner, llbc, depth + 1);
+    }
+    if let Some(inner) = obj
+        .get("RawPtr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        return json_ty_is_known_immutable_const(inner, llbc, depth + 1);
+    }
+    if let Some(inner) = obj
+        .get("Slice")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        return json_ty_is_known_immutable_const(inner, llbc, depth + 1);
+    }
+    if let Some(inner) = obj
+        .get("Array")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        return json_ty_is_known_immutable_const(inner, llbc, depth + 1);
+    }
+    let builtin = obj
+        .get("Adt")
+        .and_then(|adt| adt.get("builtin"))
+        .and_then(serde_json::Value::as_str);
+    if builtin == Some("Str") {
+        return true;
+    }
+    if builtin == Some("Tuple") {
+        let Some(types) = obj
+            .get("Adt")
+            .and_then(|adt| adt.get("generics"))
+            .and_then(|g| g.get("types"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return false;
+        };
+        return types
+            .iter()
+            .all(|ty| json_ty_is_known_immutable_const(ty, llbc, depth + 1));
+    }
+    let Some(id) = adt_node_def_id(node) else {
+        return false;
+    };
+    let Some(td) = llbc.type_by_id(id) else {
+        return false;
+    };
+    if adt_path_is_interior_mutable(td.item_meta.name_path_str()) {
+        return false;
+    }
+    // A generic TypeDecl stores field types as TypeVar. The use-site
+    // `Adt.generics.types` is the concrete argument.
+    let use_types = adt_use_site_arg_slice(node, "types");
+    let use_consts = adt_use_site_arg_slice(node, "const_generics");
+    let field_ok = |ty: &TyRef| {
+        let substituted = crate::front::clause_spec::subst_tyref(ty, llbc, use_types, use_consts);
+        tyref_is_known_immutable_const(&substituted, llbc, depth + 1)
+    };
+    match &td.kind {
+        TypeDeclKind::Struct(fields) => fields.iter().all(|field| field_ok(&field.ty)),
+        TypeDeclKind::Enum(variants) => variants
+            .iter()
+            .all(|variant| variant.fields.iter().all(|field| field_ok(&field.ty))),
+        TypeDeclKind::Alias(_) | TypeDeclKind::Opaque | TypeDeclKind::Union(_) => false,
+        TypeDeclKind::Unknown => false,
     }
 }
 

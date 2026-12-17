@@ -3223,6 +3223,7 @@ fn infer_op_type(kind: &OpKind) -> ValueType {
         // class identity stays in the `HostObject` carrier itself.
         OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstRefAddr(_) => {
             ValueType::Ref(None)

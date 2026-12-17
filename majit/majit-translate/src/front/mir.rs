@@ -163,6 +163,7 @@ use crate::model::{
     InlineLeaf, Link, LinkArg, OpKind, RawWordDescr, SpaceOperation, ValueType,
     container_leaf_descriptor, nest_inline_leaf,
 };
+pub(in crate::front::mir) use crate::model::{PrebuiltConst, PrebuiltGlobalKey};
 use serde_json::Value;
 
 /// Opaque non-null value for a prebuilt JIT-driver `NamedConst`.

@@ -626,6 +626,10 @@ pub(crate) fn remap_op_kind(
         OpKind::ConstStr(bytes) => OpKind::ConstStr(bytes.clone()),
         OpKind::ConstInternedStr(bytes) => OpKind::ConstInternedStr(bytes.clone()),
         OpKind::ConstRef(obj) => OpKind::ConstRef(obj.clone()),
+        OpKind::ConstPrebuilt { key, value } => OpKind::ConstPrebuilt {
+            key: key.clone(),
+            value: value.clone(),
+        },
         OpKind::ConstRefNull => OpKind::ConstRefNull,
         OpKind::ConstNone => OpKind::ConstNone,
         OpKind::ConstRefAddr(addr) => OpKind::ConstRefAddr(*addr),
@@ -1211,6 +1215,7 @@ pub fn op_variable_refs(kind: &OpKind) -> Vec<crate::flowspace::model::Variable>
         | OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstNone
         | OpKind::ConstRefAddr(_)
@@ -1541,6 +1546,7 @@ pub fn is_pure_op(kind: &OpKind) -> bool {
         | OpKind::ConstStr(_)
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRef(_)
+        | OpKind::ConstPrebuilt { .. }
         | OpKind::ConstRefNull
         | OpKind::ConstNone
         | OpKind::ConstRefAddr(_)

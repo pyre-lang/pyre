@@ -142,8 +142,9 @@ fn rust_vec_helper_ops(
         | VecOp::AllocAndSet
         | VecOp::Extend
         | VecOp::Prepend
-        | VecOp::PopNonneg => 2,
-        VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
+        | VecOp::PopNonneg
+        | VecOp::CloneFrom => 2,
+        VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg | VecOp::Resize => 3,
     };
     if arg_hls.len() != arity {
         return Err(TyperError::message(format!(
@@ -177,6 +178,8 @@ fn rust_vec_helper_ops(
         VecOp::Extend => ("simple_call", Some("extend")),
         VecOp::InsertNonneg | VecOp::Prepend => ("simple_call", Some("insert")),
         VecOp::PopZero | VecOp::PopNonneg => ("simple_call", Some("pop")),
+        VecOp::Resize => ("simple_call", Some("resize")),
+        VecOp::CloneFrom => ("simple_call", Some("clone_from")),
     };
     let Some(method) = method else {
         return Ok(vec![FlowspaceOp::new(opname, arg_hls, result)]);
@@ -2081,6 +2084,19 @@ fn is_vec_truncate_segments(segments: &[String]) -> bool {
     }
 }
 
+/// `Vec::clear(l)` is `Vec::truncate(l, 0)` (`ll_listdelslice_startonly`).
+fn is_vec_clear_segments(segments: &[String]) -> bool {
+    match segments {
+        [a, b, c, leaf]
+            if a == "alloc" && b == "vec" && (c == "<Impl>" || c == "Vec") && leaf == "clear" =>
+        {
+            true
+        }
+        [a, b, leaf] if a == "vec" && b == "Vec" && leaf == "clear" => true,
+        _ => false,
+    }
+}
+
 /// Synthetic marker the MIR drain rewrite plants for a dropped
 /// `Vec::drain(v, a..b)` (`__delslice_range`, same channel as `__getslice_range`).
 fn is_delslice_range_marker(segments: &[String]) -> bool {
@@ -2198,6 +2214,8 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
         // and emits no op — a Constant raises nothing.  Matched before the
         // general `Call` arm, same as the string-literal elision.
         kind if is_const_prebuilt_array_define(kind) => false,
+        // A ConstPrebuilt define-op pre-folds to `Constant` and emits no op.
+        OpKind::ConstPrebuilt { .. } => false,
         // `rlib/jit.py Entry.specialize_call` is
         // `exception_cannot_occur`; promote kinds lower to `same_as`.
         OpKind::Hint { .. } => false,
@@ -2275,7 +2293,12 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
         OpKind::Call {
             target: crate::model::CallTarget::FunctionPath { segments, .. },
             ..
-        } if is_vec_truncate_segments(segments) || is_delslice_range_marker(segments) => false,
+        } if is_vec_truncate_segments(segments)
+            || is_vec_clear_segments(segments)
+            || is_delslice_range_marker(segments) =>
+        {
+            false
+        }
         // `Vec::index` / residual `Vec::index_mut` lower (in `translate_op`)
         // to `getitem`, whose `canraise` is `[IndexError, KeyError, Exception]`
         // (`operation.py`). `RustVecRepr.rtype_getitem` then
@@ -3117,6 +3140,7 @@ enum FunctionPathHighLevel<'a> {
     VecPop,
     VecSetLen,
     VecTruncate,
+    VecClear,
     DelsliceRange,
     VecIndex,
     VecExtendFromSlice,
@@ -3348,6 +3372,9 @@ fn function_path_high_level_kind<'a>(
     }
     if is_vec_truncate_segments(segments) && nargs == 2 {
         return Some(FunctionPathHighLevel::VecTruncate);
+    }
+    if is_vec_clear_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::VecClear);
     }
     if is_delslice_range_marker(segments) && nargs == 3 {
         return Some(FunctionPathHighLevel::DelsliceRange);
@@ -3829,6 +3856,22 @@ fn emit_function_path_high_level_op(
             })?;
             vec_truncate_delslice(receiver, new_len, result)
         }
+        FunctionPathHighLevel::VecClear => {
+            if arg_hls.len() != 1 {
+                return Err(TyperError::message(format!(
+                    "Vec::clear requires exactly one arg (receiver), got {}",
+                    arg_hls.len()
+                )));
+            }
+            let receiver = arg_hls.into_iter().next().ok_or_else(|| {
+                TyperError::message("Vec::clear requires a receiver arg".to_string())
+            })?;
+            vec_truncate_delslice(
+                receiver,
+                Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
+                result,
+            )
+        }
         FunctionPathHighLevel::DelsliceRange => {
             if arg_hls.len() != 3 {
                 return Err(TyperError::message(format!(
@@ -3966,7 +4009,8 @@ pub fn translate_op(
         | OpKind::ConstInternedStr(_)
         | OpKind::ConstRefNull
         | OpKind::ConstNone
-        | OpKind::ConstRefAddr(_) => Ok(Vec::new()),
+        | OpKind::ConstRefAddr(_)
+        | OpKind::ConstPrebuilt { .. } => Ok(Vec::new()),
         // Class tokens are constants (`legacy_const_define_hlvalue`).
         // Emitting them again would look up a result the define already owns.
         OpKind::ConstRef(obj) if obj.is_class() => Ok(Vec::new()),
@@ -5894,6 +5938,7 @@ fn opkind_variant_name(kind: &OpKind) -> &'static str {
         OpKind::ConstSingleFloat(_) => "ConstSingleFloat",
         OpKind::ConstStr(_) => "ConstStr",
         OpKind::ConstRef(_) => "ConstRef",
+        OpKind::ConstPrebuilt { .. } => "ConstPrebuilt",
         OpKind::ConstRefNull => "ConstRefNull",
         OpKind::ConstNone => "ConstNone",
         OpKind::ConstRefAddr(_) => "ConstRefAddr",
@@ -6433,6 +6478,16 @@ pub(crate) fn legacy_const_define_hlvalue(
             Ok(Some(Hlvalue::Constant(Constant::new(
                 ConstValue::HostObject(host),
             ))))
+        }
+        OpKind::ConstPrebuilt { key, value } => {
+            let call_registry = call_registry.ok_or_else(|| {
+                TyperError::message(format!(
+                    "ConstPrebuilt global key crate={} def_id={} requires a CallRegistry",
+                    key.crate_name, key.def_id
+                ))
+            })?;
+            let v = call_registry.materialize_prebuilt_global(key, value)?;
+            Ok(Some(Hlvalue::Constant(Constant::new(v))))
         }
         _ => Ok(None),
     }
@@ -8626,7 +8681,8 @@ mod tests {
     use crate::annotator::bookkeeper::Bookkeeper;
     use crate::annotator::model::{KnownType, SomeObjectTrait, SomeValue};
     use crate::model::{
-        Block, BlockId, FunctionGraph as LegacyGraph, OpKind, SpaceOperation, ValueType,
+        Block, BlockId, FunctionGraph as LegacyGraph, OpKind, PrebuiltConst, PrebuiltGlobalKey,
+        SpaceOperation, ValueType,
     };
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::legacy_annotator::setbinding;
@@ -16361,8 +16417,12 @@ mod tests {
                     | VecOp::AllocAndSet
                     | VecOp::Extend
                     | VecOp::Prepend
-                    | VecOp::PopNonneg => 2,
-                    VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
+                    | VecOp::PopNonneg
+                    | VecOp::CloneFrom => 2,
+                    VecOp::SetItem
+                    | VecOp::ExtendFromSlice
+                    | VecOp::InsertNonneg
+                    | VecOp::Resize => 3,
                 };
                 let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
                 let mut graph = LegacyGraph::new("translate_op_fixture");
@@ -16448,7 +16508,9 @@ mod tests {
                     | VecOp::InsertNonneg
                     | VecOp::Prepend
                     | VecOp::PopZero
-                    | VecOp::PopNonneg => {
+                    | VecOp::PopNonneg
+                    | VecOp::Resize
+                    | VecOp::CloneFrom => {
                         let method = match op {
                             VecOp::Append => "append",
                             VecOp::Reverse => "reverse",
@@ -16457,6 +16519,8 @@ mod tests {
                             VecOp::Extend => "extend",
                             VecOp::InsertNonneg | VecOp::Prepend => "insert",
                             VecOp::PopZero | VecOp::PopNonneg => "pop",
+                            VecOp::Resize => "resize",
+                            VecOp::CloneFrom => "clone_from",
                             _ => "free",
                         };
                         assert_eq!(translated.len(), 2);
@@ -21991,6 +22055,248 @@ mod tests {
         let none = super::legacy_const_define_hlvalue(&instance, Some(&registry))
             .expect("instance ConstRef");
         assert!(none.is_none());
+    }
+
+    fn flag_item(name: &[u8], bits: u64) -> PrebuiltConst {
+        PrebuiltConst::Struct {
+            class_root: "bitflags::traits::Flag".to_string(),
+            fields: vec![
+                ("name".to_string(), PrebuiltConst::ByteStr(name.to_vec())),
+                ("value".to_string(), PrebuiltConst::UInt(bits)),
+            ],
+        }
+    }
+
+    fn flag_list_value() -> PrebuiltConst {
+        PrebuiltConst::List(vec![
+            flag_item(b"PREFIX", 1),
+            flag_item(b"LITERAL", 2),
+            flag_item(b"CHARSET", 4),
+        ])
+    }
+
+    fn const_prebuilt_op(key: PrebuiltGlobalKey, value: PrebuiltConst) -> SpaceOperation {
+        SpaceOperation {
+            result: Some(Variable::new()),
+            kind: OpKind::ConstPrebuilt {
+                key,
+                value: Arc::new(value),
+            },
+        }
+    }
+
+    fn hlvalue_const(hl: Option<Hlvalue>) -> Constant {
+        match hl {
+            Some(Hlvalue::Constant(c)) => c,
+            other => panic!("expected Constant, got {other:?}"),
+        }
+    }
+
+    fn list_arc(value: &ConstValue) -> &Arc<Vec<ConstValue>> {
+        match value {
+            ConstValue::List(items) => items,
+            other => panic!("expected List, got {other:?}"),
+        }
+    }
+
+    fn host_object(value: &ConstValue) -> &HostObject {
+        match value {
+            ConstValue::HostObject(host) => host,
+            other => panic!("expected HostObject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prebuilt_global_materializes_once_per_key() {
+        let registry = empty_call_registry();
+        let key = PrebuiltGlobalKey {
+            crate_name: "sre_engine".to_string(),
+            def_id: 24413,
+        };
+        let other_key = PrebuiltGlobalKey {
+            crate_name: "sre_engine".to_string(),
+            def_id: 24414,
+        };
+        let op_a = const_prebuilt_op(key.clone(), flag_list_value());
+        let op_b = const_prebuilt_op(key.clone(), flag_list_value());
+        let op_c = const_prebuilt_op(other_key, flag_list_value());
+
+        assert_eq!(opkind_variant_name(&op_a.kind), "ConstPrebuilt");
+        assert!(!op_canraise(&op_a.kind));
+        assert!(
+            translate_op(&op_a, &HashMap::new(), &registry)
+                .expect("ConstPrebuilt define translates")
+                .is_empty()
+        );
+
+        let missing = legacy_const_define_hlvalue(&op_a, None).expect_err("registry required");
+        let missing_msg = format!("{missing}");
+        assert!(
+            missing_msg.contains("sre_engine") && missing_msg.contains("24413"),
+            "missing registry names the global key, got: {missing_msg}"
+        );
+
+        let a = hlvalue_const(
+            legacy_const_define_hlvalue(&op_a, Some(&registry)).expect("first materialize"),
+        );
+        let b = hlvalue_const(
+            legacy_const_define_hlvalue(&op_b, Some(&registry)).expect("second materialize"),
+        );
+        let c = hlvalue_const(
+            legacy_const_define_hlvalue(&op_c, Some(&registry)).expect("other-key materialize"),
+        );
+        let list_a = list_arc(&a.value);
+        let list_b = list_arc(&b.value);
+        let list_c = list_arc(&c.value);
+        assert!(
+            Arc::ptr_eq(list_a, list_b),
+            "same key keeps the List Arc identity"
+        );
+        assert!(
+            !Arc::ptr_eq(list_a, list_c),
+            "a different key allocates a distinct List Arc"
+        );
+        assert_eq!(list_a.len(), 3);
+        assert_eq!(
+            host_object(&list_a[0]),
+            host_object(&list_b[0]),
+            "same key keeps element HostObject identity"
+        );
+        assert_ne!(
+            host_object(&list_a[0]),
+            host_object(&list_c[0]),
+            "a different key allocates distinct element HostObjects"
+        );
+    }
+
+    #[test]
+    fn prebuilt_struct_list_annotates_as_list_of_instances() {
+        let registry = empty_call_registry();
+        let key = PrebuiltGlobalKey {
+            crate_name: "sre_engine".to_string(),
+            def_id: 24413,
+        };
+        let op = const_prebuilt_op(key, flag_list_value());
+        let constant =
+            hlvalue_const(legacy_const_define_hlvalue(&op, Some(&registry)).expect("materialize"));
+        let s = registry
+            .bookkeeper()
+            .immutableconstant(&constant)
+            .expect("immutableconstant");
+        let SomeValue::List(list) = s else {
+            panic!("expected SomeList, got {s:?}");
+        };
+        let item = list.listdef.s_value();
+        let SomeValue::Instance(inst) = &item else {
+            panic!("list item is SomeInstance, got {item:?}");
+        };
+        let classdef = inst
+            .classdef
+            .as_ref()
+            .unwrap_or_else(|| panic!("SomeInstance classdef"));
+        let interned = registry
+            .bookkeeper()
+            .intern_class_by_qualname("bitflags::traits::Flag");
+        assert_eq!(
+            classdef.borrow().classdesc.borrow().pyobj,
+            interned,
+            "struct class is intern_class_by_qualname of the class root"
+        );
+        // `see_instance` records instance fields in `attr_sources`;
+        // `find_attribute` (`locate_attribute`) generalizes them into
+        // `ClassDef.attrs` — the same path InstanceRepr later reads.
+        let name_s = crate::annotator::classdesc::ClassDef::find_attribute(classdef, "name")
+            .expect("name field");
+        let value_s = crate::annotator::classdesc::ClassDef::find_attribute(classdef, "value")
+            .expect("value field");
+        assert!(
+            matches!(name_s, SomeValue::String(_)),
+            "name annotates as SomeString, got {name_s:?}"
+        );
+        assert!(
+            matches!(value_s, SomeValue::Integer(_)),
+            "value annotates as SomeInteger, got {value_s:?}"
+        );
+        let attrs = classdef.borrow();
+        assert!(
+            attrs.attrs.contains_key("name"),
+            "classdef has name: {:?}",
+            attrs.attrs.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            attrs.attrs.contains_key("value"),
+            "classdef has value: {:?}",
+            attrs.attrs.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn prebuilt_scalar_fields_convert() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::translator::rtyper::rclass::{Flavor, getinstancerepr};
+        use crate::translator::rtyper::rlist::FixedSizeListRepr;
+        use crate::translator::rtyper::rmodel::Repr;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+
+        let registry = empty_call_registry();
+        let key = PrebuiltGlobalKey {
+            crate_name: "sre_engine".to_string(),
+            def_id: 1,
+        };
+        let op = const_prebuilt_op(
+            key,
+            PrebuiltConst::List(vec![flag_item(b"PREFIX", 1), flag_item(b"LITERAL", 2)]),
+        );
+        let constant =
+            hlvalue_const(legacy_const_define_hlvalue(&op, Some(&registry)).expect("materialize"));
+        let s = registry
+            .bookkeeper()
+            .immutableconstant(&constant)
+            .expect("immutableconstant");
+        let SomeValue::List(list) = s else {
+            panic!("expected SomeList, got {s:?}");
+        };
+        let item = list.listdef.s_value();
+        let SomeValue::Instance(inst) = &item else {
+            panic!("list item is SomeInstance, got {item:?}");
+        };
+        let classdef = inst
+            .classdef
+            .as_ref()
+            .unwrap_or_else(|| panic!("SomeInstance classdef"))
+            .clone();
+
+        let ann = RPythonAnnotator::new(None, None, Some(registry.bookkeeper().clone()), false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let inst_repr =
+            getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
+        Repr::setup(inst_repr.as_ref() as &dyn Repr).expect("setup InstanceRepr");
+        rtyper.call_all_setups().expect("call_all_setups");
+        crate::translator::rtyper::normalizecalls::assign_inheritance_ids(&ann);
+
+        let items = list_arc(&constant.value);
+        let converted = (inst_repr.as_ref() as &dyn Repr)
+            .convert_const(&items[0])
+            .expect("instance convert_const");
+        let ConstValue::LLPtr(p) = &converted.value else {
+            panic!("instance convert_const is LLPtr, got {:?}", converted.value);
+        };
+        assert!(p.nonzero(), "instance convert_const is a non-null pointer");
+
+        let item_repr: Arc<dyn Repr> = inst_repr.clone();
+        let list_repr = FixedSizeListRepr::new(&rtyper, item_repr).expect("FixedSizeListRepr");
+        let list_c = list_repr
+            .convert_const(&constant.value)
+            .expect("FixedSizeListRepr::convert_const");
+        let ConstValue::LLPtr(arr) = &list_c.value else {
+            panic!("list convert_const is LLPtr, got {:?}", list_c.value);
+        };
+        assert!(arr.nonzero(), "list convert_const is a non-null array");
+        assert_eq!(arr.len().expect("array length"), items.len());
+        let _keep = ann;
     }
 
     #[test]

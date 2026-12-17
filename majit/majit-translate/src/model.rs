@@ -1367,6 +1367,35 @@ impl Eq for VableArrayDescr {}
 /// MIR parameter local an `Input` was built from, and which word of an
 /// expanded fat parameter it is. `HighLevelOp.inputarg` (`rtyper.py`)
 /// reads `args_v[arg]` / `args_r[arg]` by position, not by name.
+/// Identity of one evaluated immutable `NamedConst` global.
+///
+/// `def_id` is artefact-local, so the LLBC crate name is part of the key
+/// (`find_global` → `const(value)`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PrebuiltGlobalKey {
+    pub crate_name: String,
+    pub def_id: u64,
+}
+
+/// Translation-time value of an immutable aggregate `NamedConst`.
+///
+/// A GC-reference define; later materialization maps this onto a
+/// `Constant` (`find_global` / `const`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PrebuiltConst {
+    Int(i64),
+    UInt(u64),
+    Bool(bool),
+    /// `f64` bits.
+    Float(u64),
+    ByteStr(Vec<u8>),
+    Struct {
+        class_root: String,
+        fields: Vec<(String, PrebuiltConst)>,
+    },
+    List(Vec<PrebuiltConst>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputParam {
     /// The whole value of MIR parameter local `n`.
@@ -1494,6 +1523,12 @@ pub enum OpKind {
     /// args: [] }` matching `is_synthetic_unit_variant_path`
     /// into this variant.
     ConstRef(crate::flowspace::model::HostObject),
+    /// Evaluated immutable `NamedConst` aggregate (`find_global` →
+    /// `const(value)`). Result is a GC reference. Identity is `key`.
+    ConstPrebuilt {
+        key: PrebuiltGlobalKey,
+        value: std::sync::Arc<PrebuiltConst>,
+    },
     /// RPython `lltype.nullptr(T)` / null GC ref constant. Pyre spells
     /// the common sentinel as `PY_NULL`; it materialises in the ref bank
     /// as address 0, not as an integer register.

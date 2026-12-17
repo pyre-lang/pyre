@@ -20,11 +20,16 @@
 use std::sync::Arc;
 
 use majit_ir::rvec::{
-    VEC_CAP_WORD, VEC_LEN_WORD, VEC_PTR_WORD, VecItemKind, VecOp, vec_helper_path,
+    SliceOp, VEC_CAP_WORD, VEC_LEN_WORD, VEC_PTR_WORD, VecItemKind, VecOp, slice_helper_path,
+    vec_helper_path,
 };
 
 use crate::annotator::model::{SomeObjectTrait, SomeValue};
-use crate::flowspace::model::{ConstValue, Hlvalue};
+use crate::flowspace::model::{
+    Block, BlockRef, BlockRefExt, ConstValue, Constant, FunctionGraph, GraphFunc, Hlvalue, Link,
+    LinkRef, SpaceOperation, Variable,
+};
+use crate::flowspace::pygraph::PyGraph;
 use crate::model::ConcreteType;
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
@@ -39,7 +44,8 @@ use crate::translator::rtyper::rmodel::{
     RTypeResult, Repr, ReprState, hop_arg_const_string, inputconst_from_lltype,
 };
 use crate::translator::rtyper::rtyper::{
-    ConvertedTo, GenopResult, HighLevelOp, LowLevelOpList, void_field_const,
+    ConvertedTo, GenopResult, HighLevelOp, LowLevelOpList, helper_pygraph_from_graph,
+    variable_with_lltype, void_field_const,
 };
 
 /// Struct hint marking the `RustVec` header lltype.
@@ -248,6 +254,8 @@ fn vec_op_name(op: VecOp) -> &'static str {
         VecOp::NewFixed => "newlist",
         VecOp::PopZero => "pop_zero",
         VecOp::PopNonneg => "pop_nonneg",
+        VecOp::Resize => "resize",
+        VecOp::CloneFrom => "clone_from",
     }
 }
 
@@ -355,6 +363,495 @@ pub(crate) fn genop_helper_call(
     call_args.push(Hlvalue::Constant(c_func));
     call_args.extend(args_v);
     Ok(hop.genop("direct_call", call_args, GenopResult::LLType(result)))
+}
+
+fn signed_const(n: i64) -> Hlvalue {
+    Hlvalue::Constant(Constant::with_concretetype(
+        ConstValue::Int(n),
+        LowLevelType::Signed,
+    ))
+}
+
+fn bool_const(b: bool) -> Hlvalue {
+    Hlvalue::Constant(Constant::with_concretetype(
+        ConstValue::Bool(b),
+        LowLevelType::Bool,
+    ))
+}
+
+fn none_void_const() -> Hlvalue {
+    Hlvalue::Constant(Constant::with_concretetype(
+        ConstValue::None,
+        LowLevelType::Void,
+    ))
+}
+
+fn rlib_funcptr(
+    path: &'static str,
+    args: Vec<LowLevelType>,
+    result: LowLevelType,
+) -> Result<Constant, TyperError> {
+    let fptr = functionptr(
+        FuncType { args, result },
+        path,
+        None,
+        Some(path.to_string()),
+    );
+    let fptr_type = LowLevelType::Ptr(Box::new(fptr._TYPE.clone()));
+    inputconst_from_lltype(&fptr_type, &ConstValue::LLPtr(Box::new(fptr)))
+}
+
+fn vec_resize_ge_path(kind: VecItemKind) -> &'static str {
+    match kind {
+        VecItemKind::Int => "majit_rlib::lltypesystem::rvec::ll_vec_resize_ge_i",
+        VecItemKind::Ref => "majit_rlib::lltypesystem::rvec::ll_vec_resize_ge_r",
+        VecItemKind::Float => "majit_rlib::lltypesystem::rvec::ll_vec_resize_ge_f",
+    }
+}
+
+fn vec_resize_le_path(kind: VecItemKind) -> &'static str {
+    match kind {
+        VecItemKind::Int => "majit_rlib::lltypesystem::rvec::ll_vec_resize_le_i",
+        VecItemKind::Ref => "majit_rlib::lltypesystem::rvec::ll_vec_resize_le_r",
+        VecItemKind::Float => "majit_rlib::lltypesystem::rvec::ll_vec_resize_le_f",
+    }
+}
+
+fn push_direct_call(block: &BlockRef, fptr: Constant, args: Vec<Hlvalue>, result: Variable) {
+    let mut call_args = Vec::with_capacity(args.len() + 1);
+    call_args.push(Hlvalue::Constant(fptr));
+    call_args.extend(args);
+    block.borrow_mut().operations.push(SpaceOperation::new(
+        "direct_call",
+        call_args,
+        Hlvalue::Variable(result),
+    ));
+}
+
+fn push_direct_call_void(block: &BlockRef, fptr: Constant, args: Vec<Hlvalue>) {
+    push_direct_call(
+        block,
+        fptr,
+        args,
+        variable_with_lltype("v", LowLevelType::Void),
+    );
+}
+
+fn resize_len_funcptr(
+    kind: VecItemKind,
+    ptr_lltype: LowLevelType,
+    ge: bool,
+) -> Result<Constant, TyperError> {
+    rlib_funcptr(
+        if ge {
+            vec_resize_ge_path(kind)
+        } else {
+            vec_resize_le_path(kind)
+        },
+        vec![ptr_lltype, LowLevelType::Signed],
+        LowLevelType::Void,
+    )
+}
+
+fn return_void_link(graph: &FunctionGraph) -> LinkRef {
+    Link::new(
+        vec![none_void_const()],
+        Some(graph.returnblock.clone()),
+        None,
+    )
+    .into_ref()
+}
+
+/// `v.resize(n, fill)` (`rlist.py`):
+/// `n <= len` → `_ll_list_resize_le` / `ll_listdelslice_startonly`;
+/// `n > len` → `_ll_list_resize_ge` then `ll_setitem_fast` for `[len, n)`.
+fn build_ll_vec_resize_helper_graph(
+    name: &str,
+    kind: VecItemKind,
+    ptr_lltype: LowLevelType,
+    item_lltype: LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    let l_arg = variable_with_lltype("l", ptr_lltype.clone());
+    let n_arg = variable_with_lltype("n", LowLevelType::Signed);
+    let fill_arg = variable_with_lltype("fill", item_lltype.clone());
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(l_arg.clone()),
+        Hlvalue::Variable(n_arg.clone()),
+        Hlvalue::Variable(fill_arg.clone()),
+    ]);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(variable_with_lltype("result", LowLevelType::Void)),
+    );
+
+    let old_len = variable_with_lltype("old_len", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(l_arg.clone()), void_field_const("len")],
+        Hlvalue::Variable(old_len.clone()),
+    ));
+    let shrink = variable_with_lltype("shrink", LowLevelType::Bool);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_le",
+        vec![
+            Hlvalue::Variable(n_arg.clone()),
+            Hlvalue::Variable(old_len.clone()),
+        ],
+        Hlvalue::Variable(shrink.clone()),
+    ));
+
+    let l_shrink = variable_with_lltype("l", ptr_lltype.clone());
+    let n_shrink = variable_with_lltype("n", LowLevelType::Signed);
+    let shrink_block = Block::shared(vec![
+        Hlvalue::Variable(l_shrink.clone()),
+        Hlvalue::Variable(n_shrink.clone()),
+    ]);
+    let l_grow = variable_with_lltype("l", ptr_lltype.clone());
+    let n_grow = variable_with_lltype("n", LowLevelType::Signed);
+    let fill_grow = variable_with_lltype("fill", item_lltype.clone());
+    let old_len_grow = variable_with_lltype("old_len", LowLevelType::Signed);
+    let grow_block = Block::shared(vec![
+        Hlvalue::Variable(l_grow.clone()),
+        Hlvalue::Variable(n_grow.clone()),
+        Hlvalue::Variable(fill_grow.clone()),
+        Hlvalue::Variable(old_len_grow.clone()),
+    ]);
+    let l_loop = variable_with_lltype("l", ptr_lltype.clone());
+    let n_loop = variable_with_lltype("n", LowLevelType::Signed);
+    let fill_loop = variable_with_lltype("fill", item_lltype.clone());
+    let i_loop = variable_with_lltype("i", LowLevelType::Signed);
+    let loop_block = Block::shared(vec![
+        Hlvalue::Variable(l_loop.clone()),
+        Hlvalue::Variable(n_loop.clone()),
+        Hlvalue::Variable(fill_loop.clone()),
+        Hlvalue::Variable(i_loop.clone()),
+    ]);
+    let l_fill = variable_with_lltype("l", ptr_lltype.clone());
+    let n_fill = variable_with_lltype("n", LowLevelType::Signed);
+    let fill_item = variable_with_lltype("fill", item_lltype.clone());
+    let i_fill = variable_with_lltype("i", LowLevelType::Signed);
+    let fill_block = Block::shared(vec![
+        Hlvalue::Variable(l_fill.clone()),
+        Hlvalue::Variable(n_fill.clone()),
+        Hlvalue::Variable(fill_item.clone()),
+        Hlvalue::Variable(i_fill.clone()),
+    ]);
+
+    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(shrink));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_arg.clone()),
+                Hlvalue::Variable(n_arg.clone()),
+            ],
+            Some(shrink_block.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_arg),
+                Hlvalue::Variable(n_arg),
+                Hlvalue::Variable(fill_arg),
+                Hlvalue::Variable(old_len),
+            ],
+            Some(grow_block.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    push_direct_call_void(
+        &shrink_block,
+        resize_len_funcptr(kind, ptr_lltype.clone(), false)?,
+        vec![Hlvalue::Variable(l_shrink), Hlvalue::Variable(n_shrink)],
+    );
+    shrink_block.closeblock(vec![return_void_link(&graph)]);
+
+    push_direct_call_void(
+        &grow_block,
+        resize_len_funcptr(kind, ptr_lltype.clone(), true)?,
+        vec![
+            Hlvalue::Variable(l_grow.clone()),
+            Hlvalue::Variable(n_grow.clone()),
+        ],
+    );
+    grow_block.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_grow),
+                Hlvalue::Variable(n_grow),
+                Hlvalue::Variable(fill_grow),
+                Hlvalue::Variable(old_len_grow),
+            ],
+            Some(loop_block.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let cont = variable_with_lltype("cont", LowLevelType::Bool);
+    loop_block.borrow_mut().operations.push(SpaceOperation::new(
+        "int_lt",
+        vec![
+            Hlvalue::Variable(i_loop.clone()),
+            Hlvalue::Variable(n_loop.clone()),
+        ],
+        Hlvalue::Variable(cont.clone()),
+    ));
+    loop_block.borrow_mut().exitswitch = Some(Hlvalue::Variable(cont));
+    loop_block.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_loop.clone()),
+                Hlvalue::Variable(n_loop.clone()),
+                Hlvalue::Variable(fill_loop.clone()),
+                Hlvalue::Variable(i_loop),
+            ],
+            Some(fill_block.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![none_void_const()],
+            Some(graph.returnblock.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    let setitem_fn = rlib_funcptr(
+        vec_helper_path(VecOp::SetItem, kind),
+        vec![ptr_lltype, LowLevelType::Signed, item_lltype],
+        LowLevelType::Void,
+    )?;
+    push_direct_call_void(
+        &fill_block,
+        setitem_fn,
+        vec![
+            Hlvalue::Variable(l_fill.clone()),
+            Hlvalue::Variable(i_fill.clone()),
+            Hlvalue::Variable(fill_item.clone()),
+        ],
+    );
+    let next_i = variable_with_lltype("i", LowLevelType::Signed);
+    fill_block.borrow_mut().operations.push(SpaceOperation::new(
+        "int_add",
+        vec![Hlvalue::Variable(i_fill), signed_const(1)],
+        Hlvalue::Variable(next_i.clone()),
+    ));
+    fill_block.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(l_fill),
+                Hlvalue::Variable(n_fill),
+                Hlvalue::Variable(fill_item),
+                Hlvalue::Variable(next_i),
+            ],
+            Some(loop_block),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec!["l".to_string(), "n".to_string(), "fill".to_string()],
+        func,
+    ))
+}
+
+/// `dst.clone_from(&src)`: resize dst to `len(src)` (`_ll_list_resize_le`
+/// or `_ll_list_resize_ge`) then `rgc.ll_arraycopy(src.items, dst.items, 0, 0, n)`.
+fn build_ll_vec_clone_from_helper_graph(
+    name: &str,
+    kind: VecItemKind,
+    ptr_lltype: LowLevelType,
+) -> Result<PyGraph, TyperError> {
+    let dst = variable_with_lltype("dst", ptr_lltype.clone());
+    let src = variable_with_lltype("src", ptr_lltype.clone());
+    let startblock = Block::shared(vec![
+        Hlvalue::Variable(dst.clone()),
+        Hlvalue::Variable(src.clone()),
+    ]);
+    let mut graph = FunctionGraph::with_return_var(
+        name.to_string(),
+        startblock.clone(),
+        Hlvalue::Variable(variable_with_lltype("result", LowLevelType::Void)),
+    );
+
+    let src_len = variable_with_lltype("src_len", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(src.clone()), void_field_const("len")],
+        Hlvalue::Variable(src_len.clone()),
+    ));
+    let dst_len = variable_with_lltype("dst_len", LowLevelType::Signed);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "getfield",
+        vec![Hlvalue::Variable(dst.clone()), void_field_const("len")],
+        Hlvalue::Variable(dst_len.clone()),
+    ));
+    let shrink = variable_with_lltype("shrink", LowLevelType::Bool);
+    startblock.borrow_mut().operations.push(SpaceOperation::new(
+        "int_le",
+        vec![
+            Hlvalue::Variable(src_len.clone()),
+            Hlvalue::Variable(dst_len),
+        ],
+        Hlvalue::Variable(shrink.clone()),
+    ));
+
+    let dst_shrink = variable_with_lltype("dst", ptr_lltype.clone());
+    let src_shrink = variable_with_lltype("src", ptr_lltype.clone());
+    let n_shrink = variable_with_lltype("n", LowLevelType::Signed);
+    let shrink_block = Block::shared(vec![
+        Hlvalue::Variable(dst_shrink.clone()),
+        Hlvalue::Variable(src_shrink.clone()),
+        Hlvalue::Variable(n_shrink.clone()),
+    ]);
+    let dst_grow = variable_with_lltype("dst", ptr_lltype.clone());
+    let src_grow = variable_with_lltype("src", ptr_lltype.clone());
+    let n_grow = variable_with_lltype("n", LowLevelType::Signed);
+    let grow_block = Block::shared(vec![
+        Hlvalue::Variable(dst_grow.clone()),
+        Hlvalue::Variable(src_grow.clone()),
+        Hlvalue::Variable(n_grow.clone()),
+    ]);
+    let dst_copy = variable_with_lltype("dst", ptr_lltype.clone());
+    let src_copy = variable_with_lltype("src", ptr_lltype.clone());
+    let n_copy = variable_with_lltype("n", LowLevelType::Signed);
+    let copy_block = Block::shared(vec![
+        Hlvalue::Variable(dst_copy.clone()),
+        Hlvalue::Variable(src_copy.clone()),
+        Hlvalue::Variable(n_copy.clone()),
+    ]);
+
+    startblock.borrow_mut().exitswitch = Some(Hlvalue::Variable(shrink));
+    startblock.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(dst.clone()),
+                Hlvalue::Variable(src.clone()),
+                Hlvalue::Variable(src_len.clone()),
+            ],
+            Some(shrink_block.clone()),
+            Some(bool_const(true)),
+        )
+        .into_ref(),
+        Link::new(
+            vec![
+                Hlvalue::Variable(dst),
+                Hlvalue::Variable(src),
+                Hlvalue::Variable(src_len),
+            ],
+            Some(grow_block.clone()),
+            Some(bool_const(false)),
+        )
+        .into_ref(),
+    ]);
+
+    push_direct_call_void(
+        &shrink_block,
+        resize_len_funcptr(kind, ptr_lltype.clone(), false)?,
+        vec![
+            Hlvalue::Variable(dst_shrink.clone()),
+            Hlvalue::Variable(n_shrink.clone()),
+        ],
+    );
+    shrink_block.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(dst_shrink),
+                Hlvalue::Variable(src_shrink),
+                Hlvalue::Variable(n_shrink),
+            ],
+            Some(copy_block.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    push_direct_call_void(
+        &grow_block,
+        resize_len_funcptr(kind, ptr_lltype.clone(), true)?,
+        vec![
+            Hlvalue::Variable(dst_grow.clone()),
+            Hlvalue::Variable(n_grow.clone()),
+        ],
+    );
+    grow_block.closeblock(vec![
+        Link::new(
+            vec![
+                Hlvalue::Variable(dst_grow),
+                Hlvalue::Variable(src_grow),
+                Hlvalue::Variable(n_grow),
+            ],
+            Some(copy_block.clone()),
+            None,
+        )
+        .into_ref(),
+    ]);
+
+    let items_fn = rlib_funcptr(
+        vec_helper_path(VecOp::Items, kind),
+        vec![ptr_lltype],
+        LowLevelType::Unsigned,
+    )?;
+    let src_items = variable_with_lltype("src_items", LowLevelType::Unsigned);
+    push_direct_call(
+        &copy_block,
+        items_fn.clone(),
+        vec![Hlvalue::Variable(src_copy)],
+        src_items.clone(),
+    );
+    let dst_items = variable_with_lltype("dst_items", LowLevelType::Unsigned);
+    push_direct_call(
+        &copy_block,
+        items_fn,
+        vec![Hlvalue::Variable(dst_copy)],
+        dst_items.clone(),
+    );
+    let copy_fn = rlib_funcptr(
+        slice_helper_path(SliceOp::ArrayCopy, kind),
+        vec![
+            LowLevelType::Unsigned,
+            LowLevelType::Unsigned,
+            LowLevelType::Signed,
+            LowLevelType::Signed,
+            LowLevelType::Signed,
+        ],
+        LowLevelType::Void,
+    )?;
+    push_direct_call_void(
+        &copy_block,
+        copy_fn,
+        vec![
+            Hlvalue::Variable(src_items),
+            Hlvalue::Variable(dst_items),
+            signed_const(0),
+            signed_const(0),
+            Hlvalue::Variable(n_copy),
+        ],
+    );
+    copy_block.closeblock(vec![return_void_link(&graph)]);
+
+    let func = GraphFunc::new(
+        name.to_string(),
+        Constant::new(ConstValue::Dict(Default::default())),
+    );
+    graph.func = Some(func.clone());
+    Ok(helper_pygraph_from_graph(
+        graph,
+        vec!["dst".to_string(), "src".to_string()],
+        func,
+    ))
 }
 
 impl Repr for RustVecRepr {
@@ -730,6 +1227,52 @@ impl Repr for RustVecRepr {
                 }
                 hop.exception_is_here()?;
                 self.call_helper(hop, op, args_v, arg_lltypes, self.item_lltype().clone())
+            }
+            // `v.resize(n, fill)`: `n <= len` is `_ll_list_resize_le` /
+            // `ll_listdelslice_startonly`; `n > len` is `_ll_list_resize_ge`
+            // then `ll_setitem_fast` for `[len, n)`.
+            "resize" => {
+                let kind = self.require_kind("resize")?;
+                let v = hop.inputargs(vec![
+                    ConvertedTo::Repr(self),
+                    ConvertedTo::LowLevelType(&LowLevelType::Signed),
+                    ConvertedTo::Repr(self.item_repr.as_ref()),
+                ])?;
+                hop.exception_cannot_occur()?;
+                let ptr_lltype = self.lltype.clone();
+                let item_lltype = self.item_lltype().clone();
+                let path = vec_helper_path(VecOp::Resize, kind);
+                let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+                    path.to_string(),
+                    vec![
+                        ptr_lltype.clone(),
+                        LowLevelType::Signed,
+                        item_lltype.clone(),
+                    ],
+                    LowLevelType::Void,
+                    move |_rtyper, _args, _result| {
+                        build_ll_vec_resize_helper_graph(path, kind, ptr_lltype, item_lltype)
+                    },
+                )?;
+                hop.gendirectcall(&helper, v)
+            }
+            // `dst.clone_from(&src)`: resize dst to `len(src)` then
+            // `rgc.ll_arraycopy(src.items, dst.items, 0, 0, n)`.
+            "clone_from" => {
+                let kind = self.require_kind("clone_from")?;
+                let v = hop.inputargs(vec![ConvertedTo::Repr(self), ConvertedTo::Repr(self)])?;
+                hop.exception_cannot_occur()?;
+                let ptr_lltype = self.lltype.clone();
+                let path = vec_helper_path(VecOp::CloneFrom, kind);
+                let helper = hop.rtyper.lowlevel_helper_function_with_builder(
+                    path.to_string(),
+                    vec![ptr_lltype.clone(), ptr_lltype.clone()],
+                    LowLevelType::Void,
+                    move |_rtyper, _args, _result| {
+                        build_ll_vec_clone_from_helper_graph(path, kind, ptr_lltype)
+                    },
+                )?;
+                hop.gendirectcall(&helper, v)
             }
             _ => Err(self.missing_rtype_operation(&format!("method_{method_name}"))),
         }
@@ -2526,6 +3069,107 @@ mod tests {
         assert_only_direct_call_to(&llops, vec_helper_path(VecOp::PopNonneg, VecItemKind::Ref));
     }
 
+    /// `resize` / `clone_from` mint the Int helper graphs named by the table.
+    #[test]
+    fn rtype_method_resize_and_clone_from_call_the_helpers() {
+        use crate::annotator::model::{SomeInteger, SomeRustVec, SomeValue};
+        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::translator::rtyper::rint::signed_repr;
+
+        let (_ann, rtyper) = setup_rtyper();
+        let s_item = *SomeRustVec::for_kind(VecItemKind::Int).s_item;
+        let r = Arc::new(
+            RustVecRepr::new(rtyper.getrepr(&s_item).expect("item repr")).expect("RustVecRepr"),
+        );
+        let r_int: Arc<dyn Repr> = signed_repr();
+        let r_item = r.item_repr().clone();
+
+        let hop_resize = {
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let v_vec = Variable::new();
+            v_vec.set_concretetype(Some(r.lowleveltype().clone()));
+            let v_n = Variable::new();
+            v_n.set_concretetype(Some(LowLevelType::Signed));
+            let v_fill = Variable::new();
+            v_fill.set_concretetype(Some(r_item.lowleveltype().clone()));
+            let v_result = Variable::new();
+            v_result.set_concretetype(Some(LowLevelType::Void));
+            let hop = HighLevelOp::new(
+                rtyper.clone(),
+                SpaceOperation::new(
+                    "simple_call".to_string(),
+                    vec![
+                        Hlvalue::Variable(v_vec.clone()),
+                        Hlvalue::Variable(v_n),
+                        Hlvalue::Variable(v_fill),
+                    ],
+                    Hlvalue::Variable(v_result),
+                ),
+                Vec::new(),
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
+                SomeValue::Integer(SomeInteger::new(true, false)),
+                s_item.clone(),
+            ]);
+            hop.args_r.borrow_mut().extend([
+                Some(r.clone() as Arc<dyn Repr>),
+                Some(r_int.clone()),
+                Some(r_item.clone()),
+            ]);
+            *hop.r_result.borrow_mut() =
+                Some(Arc::new(crate::translator::rtyper::rmodel::VoidRepr::new()) as Arc<dyn Repr>);
+            (hop, llops)
+        };
+        let (hop, llops) = hop_resize;
+        r.rtype_method("resize", &hop).expect("resize rtypes");
+        assert_only_direct_call_to(&llops, vec_helper_path(VecOp::Resize, VecItemKind::Int));
+
+        let hop_clone_from = {
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let v_dst = Variable::new();
+            v_dst.set_concretetype(Some(r.lowleveltype().clone()));
+            let v_src = Variable::new();
+            v_src.set_concretetype(Some(r.lowleveltype().clone()));
+            let v_result = Variable::new();
+            v_result.set_concretetype(Some(LowLevelType::Void));
+            let hop = HighLevelOp::new(
+                rtyper.clone(),
+                SpaceOperation::new(
+                    "simple_call".to_string(),
+                    vec![Hlvalue::Variable(v_dst), Hlvalue::Variable(v_src)],
+                    Hlvalue::Variable(v_result),
+                ),
+                Vec::new(),
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
+                SomeValue::RustVec(SomeRustVec::for_kind(VecItemKind::Int)),
+            ]);
+            hop.args_r.borrow_mut().extend([
+                Some(r.clone() as Arc<dyn Repr>),
+                Some(r.clone() as Arc<dyn Repr>),
+            ]);
+            *hop.r_result.borrow_mut() =
+                Some(Arc::new(crate::translator::rtyper::rmodel::VoidRepr::new()) as Arc<dyn Repr>);
+            (hop, llops)
+        };
+        let (hop, llops) = hop_clone_from;
+        r.rtype_method("clone_from", &hop)
+            .expect("clone_from rtypes");
+        assert_only_direct_call_to(&llops, vec_helper_path(VecOp::CloneFrom, VecItemKind::Int));
+    }
+
     /// Stride-dependent ops on a Char Vec raise at the op. `len` rtypes.
     #[test]
     fn narrow_item_ops_error_at_the_op_and_len_rtypes() {
@@ -2576,6 +3220,24 @@ mod tests {
             .rtype_method("pop", &hop)
             .expect_err("Char pop has no leaf");
         assert_no_leaf(&err, "pop");
+
+        let (hop, _llops, r) = hop_on_char_vec(
+            &rtyper,
+            "simple_call",
+            &[LowLevelType::Signed, LowLevelType::Char],
+            &[r_int.clone(), r_char.clone()],
+            &[s_int.clone(), s_char.clone()],
+        );
+        let err = r
+            .rtype_method("resize", &hop)
+            .expect_err("Char resize has no leaf");
+        assert_no_leaf(&err, "resize");
+
+        let (hop, _llops, r) = hop_on_char_vec(&rtyper, "simple_call", &[], &[], &[]);
+        let err = r
+            .rtype_method("clone_from", &hop)
+            .expect_err("Char clone_from has no leaf");
+        assert_no_leaf(&err, "clone_from");
 
         let (hop, _llops, r) = hop_on_char_vec(&rtyper, "simple_call", &[], &[], &[]);
         let err = r
