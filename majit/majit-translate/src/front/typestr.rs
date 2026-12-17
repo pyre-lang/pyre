@@ -245,28 +245,20 @@ pub fn nolength_from_array_type_id(array_type_id: Option<&str>) -> bool {
 /// `rewrite_op_getarrayitem` branches on `ARRAY._gckind`, independent of
 /// the `nolength` hint: `lltype.GcArray` is `'gc'` even with
 /// `_hints['nolength']`; `lltype.Array` / `rffi.CArray` is `'raw'`.
-/// A `Vec<T>` identity is the GC item-buffer of a `Box<[T]>` fat data
-/// word (`getfield_gc_r` then `getarrayitem_gc_*`). Classify with the
-/// same `spelling_is_alloc_vec` predicate as `nolength_from_array_type_id`:
-/// a qualified type argument (`Vec<module::T>`) is still this ADT.
-/// A headerless `*const T` / `[T; N]` / `[u32]` item-run is `'raw'`.
-/// Missing identity keeps the `getattr(ARRAY, '_gckind', 'gc')` default.
+/// An alloc `Vec<T>` identity is the malloc'd item buffer
+/// (`jtransform.rs` `rust_vec_item_array` = `rffi.CArray(ITEM)`);
+/// `writeanalyze.py` / `effectinfo.py` `consider_array` and
+/// `rewrite_op_getarrayitem` both read that ARRAY's `_gckind`. Classify
+/// with the same `spelling_is_alloc_vec` predicate as
+/// `nolength_from_array_type_id`: a qualified type argument
+/// (`Vec<module::T>`) is still this ADT. A headerless `*const T` /
+/// `[T; N]` / `[u32]` item-run is `'raw'` as well. Missing identity
+/// keeps the `getattr(ARRAY, '_gckind', 'gc')` default.
 pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::ArrayGcKind {
     if !nolength_from_array_type_id(array_type_id) {
         return crate::model::ArrayGcKind::Gc;
     }
-    let Some(s) = array_type_id else {
-        return crate::model::ArrayGcKind::Gc;
-    };
-    let mut inner = s.trim();
-    while let Some(rest) = peel_pointer_prefix(inner) {
-        inner = rest;
-    }
-    if crate::vec_layout::spelling_is_alloc_vec(inner) {
-        crate::model::ArrayGcKind::Gc
-    } else {
-        crate::model::ArrayGcKind::Raw
-    }
+    crate::model::ArrayGcKind::Raw
 }
 
 #[cfg(test)]
@@ -325,7 +317,7 @@ mod tests {
         assert_eq!(fat_box_scalar_array_id("[[u8]]"), None);
         assert!(nolength_from_array_type_id(Some("Vec<u8>")));
         assert!(!nolength_from_array_type_id(Some("[u8]")));
-        assert_eq!(gckind_from_array_type_id(Some("Vec<u8>")), ArrayGcKind::Gc);
+        assert_eq!(gckind_from_array_type_id(Some("Vec<u8>")), ArrayGcKind::Raw);
         assert_eq!(gckind_from_array_type_id(Some("[u8]")), ArrayGcKind::Gc);
         assert_eq!(
             gckind_from_array_type_id(Some("*const i64")),
@@ -373,8 +365,8 @@ mod tests {
             );
             assert_eq!(
                 gckind_from_array_type_id(Some(id)),
-                ArrayGcKind::Gc,
-                "{id} is lltype.GcArray with _hints['nolength']"
+                ArrayGcKind::Raw,
+                "{id} is rffi.CArray (malloc item buffer, no GC header)"
             );
         }
     }

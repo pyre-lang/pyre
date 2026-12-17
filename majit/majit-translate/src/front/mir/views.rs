@@ -6337,6 +6337,12 @@ pub(in crate::front::mir) fn inline_vec_field_part(
     Some(res)
 }
 
+/// `v[i]` / `v.len()` on a `Vec<T>`, wherever the `Vec` was reached:
+/// an inline field, a `&mut Vec` local, or a pointer already loaded
+/// from `Box<Vec<_>>`. An inline field is retargeted in place. Every
+/// other receiver is a getfield of the buffer or length word from that
+/// pointer. The buffer word is the `rffi.CArray` item buffer address
+/// (`jtransform.py` `_handle_raw_resizable_list_call`, `VEC_PTR_WORD`).
 pub(in crate::front::mir) fn retarget_vec_operand(
     graph: &mut FunctionGraph,
     bb_id: BlockId,
@@ -6346,7 +6352,7 @@ pub(in crate::front::mir) fn retarget_vec_operand(
     if reaches_declared_vable_array(graph, vec_var) {
         return vec_var.clone();
     }
-    let buf_ty = ValueType::Ref(None);
+    let buf_ty = ValueType::Int;
     if let Some(res) = inline_vec_field_part(graph, bb_id, vec_var, part, buf_ty) {
         return res;
     }
@@ -6364,15 +6370,20 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         }
     };
     let ty = match part {
-        crate::model::VecFieldPart::Buf
-        | crate::model::VecFieldPart::FatData
-        | crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
+        crate::model::VecFieldPart::Buf => ValueType::Int,
+        crate::model::VecFieldPart::FatData | crate::model::VecFieldPart::FatVtable => {
+            ValueType::Ref(None)
+        }
         crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
         | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
     };
-    let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let res = graph.alloc_value_var_with_type(if part == crate::model::VecFieldPart::Buf {
+        crate::model::ConcreteType::Signed
+    } else {
+        crate::model::ConcreteType::Unknown
+    });
     graph.block_mut(bb_id).operations.push(SpaceOperation {
         result: Some(res.clone()),
         kind: OpKind::FieldRead {

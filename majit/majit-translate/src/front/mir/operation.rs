@@ -10883,7 +10883,8 @@ impl<'a> Lowering<'a> {
     /// an inline field, a `&mut Vec` local, or a pointer already loaded
     /// from `Box<Vec<_>>`. An inline field is retargeted in place. Every
     /// other receiver is a getfield of the buffer or length word from that
-    /// pointer (`rlist.ll_items` / `ll_length`).
+    /// pointer. The buffer word is the `rffi.CArray` item buffer address
+    /// (`jtransform.py` `_handle_raw_resizable_list_call`, `VEC_PTR_WORD`).
     pub(in crate::front::mir) fn retarget_vec_part(
         &mut self,
         bb_id: BlockId,

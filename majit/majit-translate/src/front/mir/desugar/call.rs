@@ -3733,15 +3733,17 @@ impl<'a> Lowering<'a> {
                                 .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
                         })
                         .flatten();
-                    let rust_vec_field_buf = rust_vec_kind.and_then(|_| {
-                        inline_vec_field_part(
-                            &mut self.graph,
-                            bb_id,
-                            &args[0],
-                            crate::model::VecFieldPart::Buf,
-                            ValueType::Int,
-                        )
-                    });
+                    let rust_vec_field_buf = plain_vec_index
+                        .then(|| {
+                            inline_vec_field_part(
+                                &mut self.graph,
+                                bb_id,
+                                &args[0],
+                                crate::model::VecFieldPart::Buf,
+                                ValueType::Int,
+                            )
+                        })
+                        .flatten();
                     let rust_vec_header = rust_vec_kind.filter(|_| rust_vec_field_buf.is_none());
                     let array_base = if let Some(data) = fat_data {
                         data
