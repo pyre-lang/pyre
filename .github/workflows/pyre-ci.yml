@@ -620,6 +620,12 @@ jobs:
     # raise.
     env:
       PYRE_PREPASS_PEAK_RSS_BUDGET_MIB: "7000"
+      # Use `mold` on Linux `cargo test --all` (~100+ test ELF binaries) to
+      # cut single-threaded GNU `ld` link wall time and peak link RSS so
+      # Phase 2 can use all 4 vCPUs safely without OOM. Scoped to
+      # `cargo-test-linux` (`X64-cargo-test` cache) so release product links
+      # and the shared `X64-check` cache stay untouched.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     # `actions: write` for the last step of `cargo-test-steps`, which cancels
     # the run when this job fails.
     permissions:
@@ -646,6 +652,10 @@ jobs:
       shell: bash
       run: git config --global core.longpaths true
     - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+    - name: Install mold linker (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold
     - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
       with:
         cache-bin: false
@@ -788,13 +798,16 @@ jobs:
           # `prepass-module` fallback runs alone on the 16 GiB runner without
           # duplicating target compiles of `pyre-object`, `pyre-interpreter`,
           # `pyre-module`, and `pyre-jit-trace` under a non-workspace dev-dep
-          # feature hash). Once Phase 1 succeeds, `target/pyre-jit-trace-cache`
-          # holds the exact `pyre-module` entry for this host/target, so Phase 2
-          # always builds the full workspace once in `cache-restore` mode.
+          # feature hash). Phase 1 has no competing test-harness links and
+          # Phase 2 runs after the 6.7 GiB prepass process has exited using
+          # `mold` instead of GNU `ld`, so both phases can use all 4 vCPUs.
+          # Once Phase 1 succeeds, `target/pyre-jit-trace-cache` holds the exact
+          # `pyre-module` entry for this host/target, so Phase 2 always builds
+          # the full workspace once in `cache-restore` mode.
           cache_ready=0
           if [ "${{ steps.jit-trace-cache.outputs.cache-hit }}" = "true" ]; then
             log="$(mktemp)"
-            if cargo check -j 2 -p pyre-jit-trace --lib --no-default-features \
+            if cargo check -p pyre-jit-trace --lib --no-default-features \
               --features "dynasm,pyre-module,cache-restore" 2>&1 | tee "$log"; then
               cache_ready=1
             elif grep -Eq "no cached prepass entry exists for key|cache-restore mode cannot run while" "$log"; then
@@ -806,11 +819,11 @@ jobs:
             rm -f "$log"
           fi
           if [ "$cache_ready" -eq 0 ]; then
-            cargo check -j 2 -p pyre-jit-trace --lib --no-default-features \
+            cargo check -p pyre-jit-trace --lib --no-default-features \
               --features "dynasm,pyre-module,prepass-module"
           fi
           prepass_feature="cache-restore"
-          cargo test --all --no-run -j 2 --no-default-features \
+          cargo test --all --no-run --no-default-features \
             --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
         else

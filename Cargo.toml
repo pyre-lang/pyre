@@ -407,5 +407,14 @@ codegen-units = 16
 opt-level = 3
 codegen-units = 16
 
+# Build scripts and build-dependencies (notably `pyre-jit-trace/build.rs` and
+# its host copies of `majit-translate`, `majit-charon-reader`, `serde_json`,
+# `pyre-interpreter`, and `pyre-module`) run the full translation prepass
+# during `cargo test`. Cargo merges profile settings per-field, so disabling
+# `debug-assertions` and `overflow-checks` here strips check overhead from the
+# build-dep prepass while keeping both enabled on every target crate and test
+# binary.
 [profile.dev.build-override]
 opt-level = 1
+debug-assertions = false
+overflow-checks = false
