@@ -1219,6 +1219,27 @@ pub struct MixLevelHelperAnnotator {
     pub newgraphs: RefCell<Vec<GraphRef>>,
 }
 
+/// MixLevelHelperAnnotator.finish_annotate: after `complete_helpers`,
+/// `s_real_result = ann.binding(graph.getreturnvar())` must equal the
+/// declared `s_result` (`SomeValue` equality, not `contains`).
+pub(crate) fn check_forced_result_annotation(
+    ann: &RPythonAnnotator,
+    graph: &GraphRef,
+    s_result: &SomeValue,
+) -> Result<(), TyperError> {
+    let s_real_result = ann.binding(&graph.borrow().getreturnvar());
+    if &s_real_result != s_result {
+        Err(TyperError::message(format!(
+            "wrong annotation for the result of {:?}:\noriginally specified: {:?}\n found by annotating: {:?}",
+            graph.borrow().name,
+            s_result,
+            s_real_result,
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 impl MixLevelHelperAnnotator {
     /// RPython `MixLevelHelperAnnotator.__init__(self, rtyper)`
     /// (annlowlevel.py).
@@ -1687,15 +1708,7 @@ impl MixLevelHelperAnnotator {
             s_result,
         } in &pending
         {
-            let s_real_result = ann.binding(&graph.graph.borrow().getreturnvar());
-            if &s_real_result != s_result {
-                return Err(TyperError::message(format!(
-                    "wrong annotation for the result of {:?}:\noriginally specified: {:?}\n found by annotating: {:?}",
-                    graph.graph.borrow().name,
-                    s_result,
-                    s_real_result,
-                )));
-            }
+            check_forced_result_annotation(&ann, &graph.graph, s_result)?;
         }
         self.pending.borrow_mut().clear();
         let fresh_graphs: Vec<GraphRef> = translator
@@ -2392,6 +2405,27 @@ mod tests {
                 .borrow()
                 .iter()
                 .any(|newgraph| std::rc::Rc::ptr_eq(newgraph, &graph.graph))
+        );
+    }
+
+    #[test]
+    fn mix_level_helper_annotator_finish_annotate_rejects_widened_result() {
+        let (_annotator, rtyper) = make_rtyper();
+        let h = MixLevelHelperAnnotator::new(&rtyper);
+        let ll_function = compiled_host_function("def ll_identity(x):\n    return x\n");
+        h.getgraph(
+            &ll_function,
+            vec![SomeValue::Integer(SomeInteger::default())],
+            SomeValue::Integer(SomeInteger::new(true, false)),
+        )
+        .expect("graph");
+        let err = h
+            .finish_annotate()
+            .expect_err("a body wider than declared s_result must fail");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("wrong annotation for the result of"),
+            "{text}"
         );
     }
 

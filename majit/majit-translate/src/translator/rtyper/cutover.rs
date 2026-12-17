@@ -7951,6 +7951,10 @@ fn drive_lifted_subject(
     bind_rust_vec_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
     bind_unit_return_annotation(legacy, &graph, call_registry.bookkeeper().as_ref());
     bind_classed_ref_return_annotation(legacy, &graph, call_registry.bookkeeper());
+    // MixLevelHelperAnnotator.getgraph stores this declared `s_result`;
+    // MixLevelHelperAnnotator.finish_annotate compares it after
+    // complete_helpers.
+    let s_result = annotator.annotation(&graph.borrow().getreturnvar());
     // Queue `graph.startblock` onto the orthodox `addpendingblock`
     // queue, mirroring how callees enter through
     // `pycall -> recursivecall -> addpendingblock`
@@ -8094,6 +8098,11 @@ fn drive_lifted_subject(
         .bookkeeper()
         .compute_at_fixpoint()
         .map_err(|err| TyperError::message(format!("compute_at_fixpoint failed: {err}")))?;
+    if let Some(s_result) = s_result.as_ref() {
+        crate::translator::rtyper::annlowlevel::check_forced_result_annotation(
+            &annotator, &graph, s_result,
+        )?;
+    }
 
     // ── Step 3 — incremental rtyper drive ──────────────────────────
     //
@@ -26909,6 +26918,54 @@ mod tests {
             ),
             "MixLevelHelperAnnotator.finish_annotate marks returnblock"
         );
+    }
+
+    #[test]
+    fn drive_forced_result_rejects_widened_annotation() {
+        let _lock = anchor_lock();
+        let mut graph = LegacyGraph::new("forced_result_wider");
+        graph.return_type = Some("()".into());
+        let vars = mint_vars(&mut graph, 2);
+        let v1_var = vars[1].clone();
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![link_to_returnblock(
+                vec![LinkArg::Value(v1_var.clone())],
+                graph.returnblock,
+            )],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[1]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock];
+        setbinding(&v1_var, ValueType::Str);
+        let err = specialize_legacy_graph(&graph)
+            .expect_err("a body wider than declared s_None must fail");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("wrong annotation for the result of"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn drive_forced_result_accepts_exact_annotation() {
+        let _lock = anchor_lock();
+        let mut graph = LegacyGraph::new("forced_result_exact");
+        graph.return_type = Some("()".into());
+        graph.set_return(graph.startblock, None);
+        specialize_legacy_graph(&graph).expect("declared s_None matching the body must pass");
     }
 
     #[test]
