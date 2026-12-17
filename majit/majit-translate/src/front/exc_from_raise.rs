@@ -87,9 +87,7 @@
 use crate::flowspace::model::Variable;
 #[cfg(test)]
 use crate::flowspace::model::{ConstValue, HOST_ENV};
-#[cfg(test)]
-use crate::model::LinkArg;
-use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, ValueType};
+use crate::model::{BlockId, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
 
 /// `op.type(w_value)` (`flowcontext.py exc_from_raise`).  The result
 /// is class/vtable-shaped (`SomeTypeOf` / `RootClassRepr`), which
@@ -109,9 +107,79 @@ pub(crate) fn push_type_of(graph: &mut FunctionGraph, block: BlockId, value: Var
 }
 
 /// Close `block` with `FSException(type(evalue), evalue)`.
+///
+/// Instance-raise is the `exc_from_raise` `check_not_none` arm:
+/// `w_value = op.simple_call(const(ll_assert_not_none), w_value)` then
+/// `w_type = op.type(w_value)`.
 pub(crate) fn set_raise_from_instance(graph: &mut FunctionGraph, block: BlockId, evalue: Variable) {
+    // One `check_not_none` per instance (`exc_from_raise`). Drop leftover
+    // void `debug_assert_not_none` of this value (`rtype_ll_assert_not_none`)
+    // so this site emits the remaining check.
+    graph
+        .block_mut(block)
+        .operations
+        .retain(|op| op.result.is_some() || ll_assert_not_none_arg(&op.kind) != Some(&evalue));
+    let evalue = push_ll_assert_not_none(graph, block, evalue);
     let etype = push_type_of(graph, block, evalue.clone());
     graph.set_raise_values(block, etype, evalue);
+}
+
+/// `op.simple_call(const(ll_assert_not_none), w_value)` (`exc_from_raise`).
+fn push_ll_assert_not_none(graph: &mut FunctionGraph, block: BlockId, value: Variable) -> Variable {
+    graph
+        .push_op_var(
+            block,
+            OpKind::Call {
+                target: CallTarget::function_path(["majit_rlib", "debug", "ll_assert_not_none"]),
+                args: crate::model::call_args(vec![value]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        )
+        .expect("ll_assert_not_none must produce the non-None instance")
+}
+
+/// Same callee identity as `registration_decline`
+/// `skip-ll-assert-not-none-extregistry-entry` (`cutover.rs`):
+/// canonical `["debug", leaf]` with
+/// `template_callable_leaf(leaf) == "ll_assert_not_none"`.
+/// Front emits `["majit_rlib", "debug", "ll_assert_not_none"]`
+/// (`rlib/debug.py` `Entry(_about_=ll_assert_not_none)`).
+pub(crate) fn is_ll_assert_not_none_target(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    match segments.as_slice() {
+        [module, leaf] if module == "debug" => {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "ll_assert_not_none"
+        }
+        [root, module, leaf] if root == "majit_rlib" && module == "debug" => {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "ll_assert_not_none"
+        }
+        _ => false,
+    }
+}
+
+/// Operand of `ll_assert_not_none` (`debug.py`). Identity at the value:
+/// the result is the argument, proven non-None.
+///
+/// `Entry.specialize_call` (`debug.py`) / `rtype_ll_assert_not_none`
+/// emits void `debug_assert_not_none` and returns v0; `jtransform.py`
+/// `rewrite_op_debug_assert_not_none` turns a Variable operand into
+/// void `assert_not_none`. Those are the same `check_not_none` as the
+/// Call [`is_ll_assert_not_none_target`] matches.
+pub(crate) fn ll_assert_not_none_arg(kind: &OpKind) -> Option<&Variable> {
+    match kind {
+        OpKind::Call { target, args, .. } if is_ll_assert_not_none_target(target) => {
+            args.first().and_then(LinkArg::as_variable)
+        }
+        OpKind::LoweredBlackholeOp { opname, args }
+            if opname == "assert_not_none" || opname == "debug_assert_not_none" =>
+        {
+            args.first().and_then(LinkArg::as_variable)
+        }
+        _ => None,
+    }
 }
 
 /// Close `block` with an `(etype, evalue)` Link to `exceptblock`
@@ -158,11 +226,12 @@ pub(crate) fn lower_exc_from_raise(
             true,
         )
         .expect("op.simple_call(exc_class, ...) must produce a Ref exception instance");
-    // `w_type = op.type(w_value)` then `FSException(w_type, w_value)`
-    // (`flowcontext.py exc_from_raise`).  Slot 0 must be class-shaped
-    // so `_convert_link` / `setup_block_entry` can assign
-    // `ExceptionData.r_exception_type` (`RootClassRepr`).
-    set_raise_from_instance(graph, block, evalue_var);
+    // Class-construction arm of `exc_from_raise`: `simple_call` already
+    // built a fresh instance, so `check_not_none` is false.  `op.type`
+    // then `set_raise_values` — `ll_assert_not_none` is the instance-raise
+    // arm (`set_raise_from_instance`).
+    let etype = push_type_of(graph, block, evalue_var.clone());
+    graph.set_raise_values(block, etype, evalue_var);
 }
 
 #[cfg(test)]
@@ -241,5 +310,79 @@ mod tests {
             "etype must be type(evalue), not the instance"
         );
         assert_eq!(raise_link.args[1].as_variable(), Some(&evalue));
+    }
+
+    #[test]
+    fn set_raise_from_instance_emits_ll_assert_not_none() {
+        // Instance-raise arm of `exc_from_raise`: `check_not_none` is
+        // true, so `op.simple_call(const(ll_assert_not_none), w_value)`
+        // then `op.type(w_value)`.
+        let mut graph = FunctionGraph::new("raise_from_instance");
+        let start = graph.startblock;
+        let inst = graph.alloc_value_var();
+        set_raise_from_instance(&mut graph, start, inst.clone());
+        let asserted = graph.blocks[start.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.as_slice() == ["majit_rlib", "debug", "ll_assert_not_none"] => {
+                    assert_eq!(args.as_slice(), &[LinkArg::from(inst.clone())]);
+                    op.result.clone()
+                }
+                _ => None,
+            })
+            .expect("ll_assert_not_none (exc_from_raise check_not_none)");
+        let type_op = graph.blocks[start.0]
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.as_slice() == ["type"] => Some((op.result.clone(), args.clone())),
+                _ => None,
+            })
+            .expect("op.type after ll_assert_not_none");
+        let (etype, type_args) = type_op;
+        assert_eq!(type_args.as_slice(), &[LinkArg::from(asserted.clone())]);
+        let raise_link = graph.blocks[start.0]
+            .exits
+            .iter()
+            .find(|l| l.target == graph.exceptblock)
+            .expect("raise link");
+        assert_eq!(raise_link.args[0].as_variable(), etype.as_ref());
+        assert_eq!(raise_link.args[1].as_variable(), Some(&asserted));
+    }
+
+    #[test]
+    fn ll_assert_not_none_arg_reads_the_instance() {
+        let inst = Variable::new();
+        let call = OpKind::Call {
+            target: CallTarget::function_path(["majit_rlib", "debug", "ll_assert_not_none"]),
+            args: crate::model::call_args(vec![inst.clone()]),
+            result_ty: ValueType::Ref(None),
+        };
+        assert_eq!(ll_assert_not_none_arg(&call), Some(&inst));
+        let debug_leaf = OpKind::Call {
+            target: CallTarget::function_path(["debug", "ll_assert_not_none"]),
+            args: crate::model::call_args(vec![inst.clone()]),
+            result_ty: ValueType::Ref(None),
+        };
+        assert_eq!(ll_assert_not_none_arg(&debug_leaf), Some(&inst));
+        let rtyped = OpKind::LoweredBlackholeOp {
+            opname: "assert_not_none".into(),
+            args: vec![inst.clone().into()],
+        };
+        assert_eq!(ll_assert_not_none_arg(&rtyped), Some(&inst));
+        let debug_llop = OpKind::LoweredBlackholeOp {
+            opname: "debug_assert_not_none".into(),
+            args: vec![inst.clone().into()],
+        };
+        assert_eq!(ll_assert_not_none_arg(&debug_llop), Some(&inst));
     }
 }

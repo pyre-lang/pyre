@@ -397,8 +397,9 @@ fn visit_block_bound_variables(block: &Block, mut visit: impl FnMut(&Variable)) 
 /// of one helper passing different constant static addresses).
 ///
 /// Graphs in `fixed_graphs` already hold low-level operations
-/// (`annrpython.py` `addpendingblock` fixed-graph arm). Uncommitted Drop
-/// leaves those rows and skips this reset on their blocks;
+/// (`annrpython.py` `addpendingblock` fixed-graph arm;
+/// `rtyper.py` `specialize_block`). Uncommitted Drop leaves those
+/// `annotated` / `all_blocks` rows and skips this reset;
 /// `unpoison_failed_subject_callees` is the single unfix and calls this
 /// after `blocks_evicted_with_graph`.
 ///
@@ -445,10 +446,14 @@ impl Drop for DrainBlocksScope<'_> {
 /// `annotated_at_entry` snapshots the `annotated` keyset at scope open;
 /// unless [`commit`](Self::commit) marks the drive successful, the drop
 /// evicts every block this subject added from `annotated` / `all_blocks`
-/// / `blocked_blocks`.  [`RPythonAnnotator::enter_subject_scope`] parks
-/// the session `genpendingblocks` / `emulated_pbc_calls` (foreign work
-/// this subject must not drain or inherit); uncommitted drop restores
-/// those maps exactly and discards the subject's local queue, the
+/// / `blocked_blocks`, except blocks whose graph is still in
+/// `fixed_graphs` (`annrpython.py` `addpendingblock` fixed-graph arm;
+/// `rtyper.py` `specialize_block`). Those rows stay until
+/// `unpoison_failed_subject_callees` unfixes the graph.
+/// [`RPythonAnnotator::enter_subject_scope`] parks the session
+/// `genpendingblocks` / `emulated_pbc_calls` (foreign work this subject
+/// must not drain or inherit); uncommitted drop restores those maps
+/// exactly and discards the subject's local queue, the
 /// `complete_helpers` / `MixLevelHelperAnnotator.finish_annotate` shape.
 /// [`RPythonAnnotator::enter_added_blocks_scope`] leaves the parked
 /// fields `None` and still prunes `genpendingblocks` entries whose
@@ -620,8 +625,12 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                 if had_new {
                     // `addpendingblock` keeps `fixed_graphs` because those
                     // graphs already hold low-level operations. Drop must
-                    // not `clear_block_bindings` on them;
-                    // `unpoison_failed_subject_callees` is the single unfix.
+                    // not `clear_block_bindings` on them and must not
+                    // drop their `annotated` / `all_blocks` /
+                    // `blocked_blocks` rows (`rtyper.py`
+                    // `specialize_block` later validates against those
+                    // annotations). `unpoison_failed_subject_callees`
+                    // is the single unfix.
                     let still_fixed: std::collections::HashSet<BlockKey> =
                         match self.ann.fixed_graphs.try_borrow() {
                             Ok(fixed) => annotated
@@ -638,15 +647,20 @@ impl<'a> Drop for AddedBlocksGuard<'a> {
                         if self.annotated_at_entry.contains(k) || !annotated.contains_key(k) {
                             return true;
                         }
-                        if !still_fixed.contains(k) {
-                            clear_block_bindings(block);
+                        if still_fixed.contains(k) {
+                            return true;
                         }
+                        clear_block_bindings(block);
                         false
                     });
                     blocked_blocks.retain(|k, _| {
-                        self.annotated_at_entry.contains(k) || !annotated.contains_key(k)
+                        self.annotated_at_entry.contains(k)
+                            || !annotated.contains_key(k)
+                            || still_fixed.contains(k)
                     });
-                    annotated.retain(|k, _| self.annotated_at_entry.contains(k));
+                    annotated.retain(|k, _| {
+                        self.annotated_at_entry.contains(k) || still_fixed.contains(k)
+                    });
                     // Subject scopes restore the parked queue exactly
                     // below; this retain is only for helper scopes.
                     if self.parked_pending.is_none()
@@ -935,89 +949,20 @@ impl RPythonAnnotator {
     /// driver passes owned `Variable` references while processing a
     /// block, so this is called with `&mut v` there.
     pub fn setbinding(&self, arg: &mut Variable, s_value: SomeValue) {
-        let stored = {
+        {
             let annotation_ref = arg.annotation.borrow();
             if let Some(s_old) = annotation_ref.as_ref()
                 && !s_value.contains(s_old)
             {
-                // Dual-gate eviction still leaves some inputargs bound
-                // when the block is missing from `annotated`.
-                // `bindinputargs` (`annrpython.py`) then
-                // `setbinding`s a non-null cell over a nullable
-                // leftover. Store the join until those paths clear.
-                // A union that fails, or a join that still does not
-                // contain the old value, is the upstream assert.
-                let _guard = super::listdef::SideEffectFreeGuard::enter();
-                let widened = super::model::union(&s_value, s_old)
-                    .ok()
-                    .filter(|u| u.contains(s_old));
-                drop(_guard);
-                if let Some(widened) = widened {
-                    widened
-                } else {
-                    let where_ = self.bookkeeper.current_position_key().map(|pk| {
-                        let gname = pk
-                            .graph()
-                            .map(|g| g.borrow().name.clone())
-                            .unwrap_or_default();
-                        let op_txt = pk
-                            .block()
-                            .map(|b| {
-                                let block = b.borrow();
-                                let fmt_op = |op: &crate::flowspace::model::SpaceOperation| {
-                                    let args = op
-                                        .args
-                                        .iter()
-                                        .map(|a| {
-                                            let s = a.to_string();
-                                            if s.len() > 96 {
-                                                format!("{}…", &s[..96])
-                                            } else {
-                                                s
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!("{}({}) -> {}", op.opname, args, op.result)
-                                };
-                                let n = block.operations.len();
-                                let mut parts = vec![format!(" nops={n}")];
-                                match block.operations.get(pk.op_index) {
-                                    Some(cur) => {
-                                        parts.push(format!(" op={}", fmt_op(cur)));
-                                        if let Some(prev) = pk
-                                            .op_index
-                                            .checked_sub(1)
-                                            .and_then(|i| block.operations.get(i))
-                                        {
-                                            parts.push(format!(" prev={}", fmt_op(prev)));
-                                        }
-                                    }
-                                    None => parts.push(" op=<oob>".to_string()),
-                                }
-                                let start = pk.op_index.saturating_sub(2);
-                                let end = (pk.op_index.saturating_add(3)).min(n);
-                                for i in start..end {
-                                    parts.push(format!(" [{i}]={}", fmt_op(&block.operations[i])));
-                                }
-                                parts.join("")
-                            })
-                            .unwrap_or_else(|| " block=<none>".to_string());
-                        format!(" graph={gname} op_index={}{op_txt}", pk.op_index)
-                    });
-                    panic!(
-                        "setbinding: new value does not contain old ({:?} ⊄ {:?}) var={}{}",
-                        s_value,
-                        **s_old,
-                        arg.name(),
-                        where_.unwrap_or_default()
-                    );
-                }
-            } else {
-                s_value
+                panic!(
+                    "setbinding: new value does not contain old ({:?} ⊄ {:?}) var={}",
+                    s_value,
+                    **s_old,
+                    arg.name(),
+                );
             }
-        };
-        *arg.annotation.borrow_mut() = Some(Rc::new(stored));
+        }
+        *arg.annotation.borrow_mut() = Some(Rc::new(s_value));
     }
 
     /// RPython `warning(self, msg, pos=None)` (annrpython.py-...).
@@ -3858,100 +3803,27 @@ mod tests {
     }
 
     #[test]
-    fn setbinding_widens_incompatible_discriminant_arms() {
-        use super::super::model::{ExitCaseKey, SomeInstance, add_knowntypedata};
+    #[should_panic(expected = "setbinding: new value does not contain old")]
+    fn setbinding_rejects_can_be_none_narrowing() {
+        use super::super::model::SomeInstance;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
-        let left = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Left"))
-            .expect("Left");
-        let right = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Right"))
-            .expect("Right");
-        let recv = Rc::new(Variable::named("recv"));
-        let arm = |classdef| {
-            let mut ktd = super::super::model::KnownTypeData::new();
-            add_knowntypedata(
-                &mut ktd,
-                ExitCaseKey::Int(0),
-                std::slice::from_ref(&recv),
-                SomeValue::Instance(SomeInstance::new(
-                    Some(classdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                )),
-            );
-            let mut si = SomeInteger::new(true, false);
-            si.set_knowntypedata(ktd);
-            SomeValue::Integer(si)
-        };
-        let mut v = Variable::named("disc");
-        ann.setbinding(&mut v, arm(left));
-        ann.setbinding(&mut v, arm(right));
-        let bound = v.annotation.borrow().as_ref().map(|rc| (**rc).clone());
-        match bound {
-            Some(SomeValue::Integer(si)) => {
-                assert!(
-                    si.knowntypedata.is_none(),
-                    "incompatible variant arms drop out of the join"
-                );
-            }
-            other => panic!("expected an integer binding, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn setbinding_keeps_instantiated_variant_over_template() {
-        use super::super::model::{ExitCaseKey, SomeInstance, add_knowntypedata};
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let bk = ann.bookkeeper.clone();
-        let template = bk
-            .getuniqueclassdef(&bk.intern_class_by_qualname("Result::Ok"))
-            .expect("template");
-        let inst = bk
-            .getuniqueclassdef(
-                &bk.intern_class_by_qualname("result::Result<StepResult,PyError>::Ok"),
-            )
-            .expect("inst");
-        let recv = Rc::new(Variable::named("recv"));
-        let arm = |classdef| {
-            let mut ktd = super::super::model::KnownTypeData::new();
-            add_knowntypedata(
-                &mut ktd,
-                ExitCaseKey::Int(0),
-                std::slice::from_ref(&recv),
-                SomeValue::Instance(SomeInstance::new(
-                    Some(classdef),
-                    false,
-                    std::collections::BTreeMap::new(),
-                )),
-            );
-            let mut si = SomeInteger::new(true, false);
-            si.set_knowntypedata(ktd);
-            SomeValue::Integer(si)
-        };
-        let mut v = Variable::named("disc");
-        ann.setbinding(&mut v, arm(inst.clone()));
-        ann.setbinding(&mut v, arm(template));
-        let name = {
-            let bound = v.annotation.borrow();
-            let Some(SomeValue::Integer(si)) = bound.as_ref().map(|rc| rc.as_ref()) else {
-                panic!("expected integer");
-            };
-            let ktd = si.knowntypedata.as_ref().expect("refinement kept");
-            let inner = ktd.get(&ExitCaseKey::Int(0)).expect("case 0");
-            let s = inner.get(&recv).expect("receiver");
-            match s {
-                SomeValue::Instance(inst) => {
-                    inst.classdef.as_ref().expect("class").borrow().name.clone()
-                }
-                other => panic!("expected instance, got {other:?}"),
-            }
-        };
-        assert!(
-            name.contains('<'),
-            "join keeps the instantiated variant, got {name}"
-        );
+        let classdef = bk
+            .getuniqueclassdef(&bk.intern_class_by_qualname("Cls"))
+            .expect("Cls");
+        let nullable = SomeValue::Instance(SomeInstance::new(
+            Some(classdef.clone()),
+            true,
+            std::collections::BTreeMap::new(),
+        ));
+        let non_null = SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            std::collections::BTreeMap::new(),
+        ));
+        let mut v = Variable::named("evalue");
+        ann.setbinding(&mut v, nullable);
+        ann.setbinding(&mut v, non_null);
     }
 
     #[test]
@@ -4012,10 +3884,12 @@ mod tests {
     fn uncommitted_scope_keeps_fixed_graph_until_unpoison() {
         // Dual-gate: `rtyper.py` `specialize_block` may insert the
         // graph into `fixed_graphs` during the scope. Uncommitted Drop
-        // keeps that set (`annrpython.py` `addpendingblock` fixed-graph
-        // arm). `unpoison_failed_subject_callees` is the single unfix:
-        // it drops `fixed_graphs` and `clear_block_bindings` so
-        // `annrpython.py` `bindinputargs` is the first visit.
+        // keeps that set and the `annotated` / `all_blocks` rows
+        // (`annrpython.py` `addpendingblock` fixed-graph arm).
+        // `unpoison_failed_subject_callees` is the single unfix: it
+        // drops those rows with `fixed_graphs` and
+        // `clear_block_bindings` so `annrpython.py` `bindinputargs`
+        // is the first visit.
         use super::super::model::SomeInstance;
         let ann = RPythonAnnotator::new(None, None, None, false);
         let bk = ann.bookkeeper.clone();
@@ -4047,8 +3921,18 @@ mod tests {
         }
         let bkey = BlockKey::of(&startblock);
         assert!(
-            !ann.annotated.borrow().contains_key(&bkey),
-            "uncommitted Drop evicts blocks this subject added"
+            matches!(
+                ann.annotated.borrow().get(&bkey),
+                Some(Some(g)) if Rc::ptr_eq(g, &graph)
+            ),
+            "uncommitted Drop keeps annotated rows of a graph still in fixed_graphs"
+        );
+        assert!(
+            ann.all_blocks
+                .borrow()
+                .get(&bkey)
+                .is_some_and(|b| Rc::ptr_eq(b, &startblock)),
+            "uncommitted Drop keeps all_blocks rows of a graph still in fixed_graphs"
         );
         assert!(
             ann.fixed_graphs
@@ -4069,6 +3953,8 @@ mod tests {
         ann.fixed_graphs
             .borrow_mut()
             .shift_remove(&GraphKey::of(&graph));
+        ann.annotated.borrow_mut().shift_remove(&bkey);
+        ann.all_blocks.borrow_mut().shift_remove(&bkey);
         clear_block_bindings(&startblock);
         ann.addpendingblock(&graph, &startblock, &[Some(non_null)]);
         let bound = {
@@ -4094,6 +3980,46 @@ mod tests {
         let mut v = Variable::named("v");
         ann.setbinding(&mut v, SomeValue::Integer(SomeInteger::default()));
         ann.setbinding(&mut v, super::super::model::s_str0());
+    }
+
+    #[test]
+    fn setbinding_accepts_structurally_equal_funcptr_constants() {
+        // `bookkeeper.py` `immutablevalue` `result.const = x` stores the
+        // raw `_ptr`. `SomeObject.__eq__` (`model.py`) then uses
+        // `_ptr.__eq__` (`lltype.py`): two nulls of the same TYPE are
+        // equal, so `SomeObject.contains` short-circuits and
+        // `setbinding` accepts the second constant.
+        use crate::annotator::model::SomePtr;
+        use crate::flowspace::model::Constant;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            _ptr, FuncType, LowLevelType, Ptr, PtrTarget,
+        };
+        let ll_ptrtype = Ptr {
+            TO: PtrTarget::Func(FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Void,
+            }),
+        };
+        let p1 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        let p2 = _ptr::new(ll_ptrtype.clone(), Ok(None));
+        assert_ne!(
+            p1._hashable_identity(),
+            p2._hashable_identity(),
+            "two _ptr::__init__ mint distinct identities"
+        );
+        assert_eq!(p1, p2, "_ptr.__eq__ null-null of the same TYPE");
+        let mut s1 = SomeValue::Ptr(SomePtr::new(ll_ptrtype.clone()));
+        let mut s2 = SomeValue::Ptr(SomePtr::new(ll_ptrtype));
+        s1.set_const_box(Constant::new(ConstValue::LLPtr(Box::new(p1))));
+        s2.set_const_box(Constant::new(ConstValue::LLPtr(Box::new(p2))));
+        assert!(
+            s2.contains(&s1),
+            "structurally equal funcptr constants contain each other"
+        );
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let mut v = Variable::named("fn");
+        ann.setbinding(&mut v, s1);
+        ann.setbinding(&mut v, s2);
     }
 
     #[test]

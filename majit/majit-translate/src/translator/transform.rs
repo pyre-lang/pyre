@@ -1328,6 +1328,56 @@ mod tests {
         }
     }
 
+    /// `Raise.nomoreblocks`: a regular Link to exceptblock, no extras.
+    /// `follow_link` copies the RAISE evalue annotation onto
+    /// exceptblock.inputargs[1]. After annotation that cell must be
+    /// non-null (`exc_from_raise` / `ll_assert_not_none`).
+    #[test]
+    fn raise_link_exceptblock_evalue_is_non_null() {
+        use crate::front::exc_from_raise::set_raise_from_instance;
+        use crate::model::FunctionGraph as LegacyGraph;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+        let mut graph = LegacyGraph::new("raise_nullable_instance");
+        let start = graph.startblock;
+        let evalue = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs.push(evalue.clone());
+        set_raise_from_instance(&mut graph, start, evalue);
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let lifted =
+            function_graph_to_flowspace(&graph, &registry).expect("lift raise_nullable_instance");
+        let start = lifted.graph.borrow().startblock.clone();
+        let exceptblock = lifted.graph.borrow().exceptblock.clone();
+        let exc_class = HOST_ENV
+            .lookup_builtin("Exception")
+            .expect("HOST_ENV missing Exception");
+        let exc_cd = ann
+            .bookkeeper
+            .getuniqueclassdef(&exc_class)
+            .expect("Exception classdef");
+        let s_nullable =
+            SomeValue::Instance(SomeInstance::new(Some(exc_cd), true, Default::default()));
+        let n = start.borrow().inputargs.len();
+        let cells: Vec<Option<SomeValue>> = (0..n).map(|_| Some(s_nullable.clone())).collect();
+        ann.addpendingblock(&lifted.graph, &start, &cells);
+        ann.complete_pending_blocks()
+            .expect("annotate raise_nullable_instance");
+        let evalue = match &exceptblock.borrow().inputargs[1] {
+            Hlvalue::Variable(v) => v.clone(),
+            _ => panic!("exceptblock.inputargs[1]"),
+        };
+        match evalue.annotation.borrow().as_ref().map(|rc| (**rc).clone()) {
+            Some(SomeValue::Instance(inst)) => assert!(
+                !inst.can_be_none,
+                "exceptblock evalue must be non-null after annotation"
+            ),
+            other => panic!("expected Exception instance, got {other:?}"),
+        }
+    }
+
     /// transform.py::cutoff_alwaysraising_block requires an operation whose
     /// result was never annotated. A fully annotated block with no exits is
     /// broken flow/followed-link bookkeeping, not a successful cutoff.
