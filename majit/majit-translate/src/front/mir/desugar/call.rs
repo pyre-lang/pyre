@@ -86,6 +86,71 @@ impl<'a> Lowering<'a> {
         wrapped
     }
 
+    /// Residual / looked-inside callee formal is by-value `Vec` of object
+    /// pointers (`w_tuple_new`, `w_list_new`, …). Jitcode intern of that
+    /// list is a length-prefixed object GcArray (`rlist.py` `ll_copy`
+    /// source). Native ABI is a `RustVecRepr` header (`ptr::read` then
+    /// `raw_free` in `helper_arg_from_i64`). Copy once here, the same
+    /// adapter `<[T]>::to_vec` of an object GcArray already uses.
+    ///
+    /// A native header already produced (`note_object_vec_header` of
+    /// a marshal helper / `ll_copy`) is left alone. Skip is that
+    /// note, not the rust `Vec` type: a Vec-typed interned list-row
+    /// is still a Ref operand. An Int-bank actual that is not noted
+    /// is a residual `Vec` word (`Box::into_raw`); repack it to a
+    /// `write_raw_owned_header` CHAR header. A Ref actual is the
+    /// GcArray intern.
+    ///
+    /// The copy writes GC pointers into malloc the collector does not
+    /// scan. The collecting callee (`w_tuple_new` allocates) runs as the
+    /// next residual, so the source GcArray would otherwise be dead at
+    /// that call (`liveness.py` `compute_liveness`). Returned owners are
+    /// `keepalive_until_here` after the callee (`rbuiltin.py`
+    /// `rtype_keepalive_until_here`; `get_raw_address_of_string` uses
+    /// the same keep across a raw window). That holds for every by-value
+    /// object Vec formal: a Ref actual is always that GcArray intern.
+    /// An Int actual has no GcArray owner.
+    fn marshal_by_value_object_vec_args(
+        &mut self,
+        mir_bb: usize,
+        fun_decl_id: Option<u64>,
+        args: &mut [Variable],
+    ) -> Vec<Variable> {
+        let Some(id) = fun_decl_id else {
+            return Vec::new();
+        };
+        let Some(fd) = self.llbc.fn_by_id(id) else {
+            return Vec::new();
+        };
+        let inputs = &fd.signature.inputs;
+        if inputs.len() != args.len() {
+            return Vec::new();
+        }
+        let mut keep = Vec::new();
+        for i in 0..args.len() {
+            if !tyref_is_by_value_object_pointer_vec(&inputs[i], self.llbc) {
+                continue;
+            }
+            if self.var_is_object_vec_header(&args[i]) {
+                continue;
+            }
+            let is_int = var_jitcode_kind_is_int(&args[i]);
+            if !is_int {
+                keep.push(args[i].clone());
+            }
+            let helper = if is_int {
+                "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned"
+            } else {
+                "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+            };
+            let copied = self.emit_path_call(mir_bb, helper, vec![args[i].clone()], ValueType::Int);
+            stamp_rust_vec_header(&copied, &inputs[i], self.llbc);
+            self.note_object_vec_header(&copied);
+            args[i] = copied;
+        }
+        keep
+    }
+
     /// `TO.OF` of `<*T>::add` (`lltype.py` `direct_ptradd`). A GcArray-item
     /// STRUCT (`rordereddict.py` `get_ll_dict` `DICTENTRY`) whose
     /// `llmemory.sizeof` matches the pointee is that named item.
@@ -549,6 +614,7 @@ impl<'a> Lowering<'a> {
                 other => other,
             }
         };
+        let result_ty_for_vec_stamp = result_ty.clone();
         // A typed `Ref(Some(root))` already carries the intern key
         // (`tyref_to_value_type` paints a payload-carrying enum this way).
         // `__cast_instance_intrinsic` then intern's that root through
@@ -1637,11 +1703,12 @@ impl<'a> Lowering<'a> {
                 // `Transformer.handle_residual_call` supplies its fnaddr.
                 let result = self.emit_path_call(
                     mir_bb,
-                    "pyre_interpreter::argument::copy_object_slice",
+                    "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header",
                     vec![src],
                     self.value_type_of(&call.dest.ty),
                 );
                 stamp_rust_vec_header(&result, &call.dest.ty, self.llbc);
+                self.note_object_vec_header(&result);
                 let bb_id = self.emit_bb(mir_bb);
                 self.local_var[dest_local] = Some(LocalValue::One(result));
                 let target_bb = self.block_id[target];
@@ -3565,10 +3632,10 @@ impl<'a> Lowering<'a> {
                 }
                 // `Option::as_ref` / `Option::as_mut` / `Option::<&T>::copied` /
                 // `Option::<T>::cloned` on an `Option` receiver are identities
-                // in the lifted value model: `T` and `&T` / `&mut T` are the
-                // same value word and the Option tag is unchanged.  Alias the
-                // destination instead of emitting a method call the rtyper
-                // cannot route on the foreign Option receiver.
+                // in the lifted value model: `T` and `&T` / `&mut T` are the same
+                // value word and the Option tag is unchanged.  Alias the destination
+                // instead of emitting a method call the rtyper cannot route on
+                // the foreign Option receiver.
                 if args.len() == 1
                     && self.is_option_value_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty)
                 {
@@ -9811,6 +9878,11 @@ impl<'a> Lowering<'a> {
                         {
                             self.keep_dyn_call_receiver(mir_bb, &mut args);
                         }
+                        converted_window_owners.extend(self.marshal_by_value_object_vec_args(
+                            mir_bb,
+                            fun_decl_id,
+                            &mut args,
+                        ));
                         if !pair_lens.is_empty() {
                             let name = regular_call_name_path(&reg, self.llbc).unwrap_or_default();
                             self.pair_callee_decl(
@@ -11099,26 +11171,26 @@ impl<'a> Lowering<'a> {
                 )),
             );
         }
-        // `*mut TypedItemsBlock` is `GcArray(Signed)` storage. Keep that
-        // ARRAY layout on the call result so `do_fixed_newlist` reads
-        // `op.result.concretetype.TO` instead of the callee's leaf name.
-        if result_narrow_root
-            .as_deref()
-            .is_some_and(|root| root.rsplit("::").next() == Some("TypedItemsBlock"))
-        {
+        // `lltype.py` `GcArray`: dest identity is `GcArray<i64>` /
+        // `GcArray<f64>` (or the rust header leaf, recovered before the
+        // intern-narrow). Stamp `Ptr(GcArray)` so Dual-gate Skip cannot
+        // leave `FUNC.RESULT` as interned `object { typeptr }`.
+        // `do_fixed_newlist` then reads `op.result.concretetype.TO`.
+        if result_narrow_root.as_deref().is_some_and(|root| {
+            root == LIST_INT_ITEMS_ARRAY
+                || root == LIST_FLOAT_ITEMS_ARRAY
+                || root.rsplit("::").next() == Some("TypedItemsBlock")
+        }) {
             use crate::translator::rtyper::lltypesystem::lltype::{
-                Array, LowLevelType, Ptr, PtrTarget, Struct,
+                Array, LowLevelType, Ptr, PtrTarget,
             };
-            let items = LowLevelType::Array(Box::new(Array::new(LowLevelType::Signed)));
-            let block = Struct::gc(
-                "TypedItemsBlock",
-                vec![
-                    ("capacity".to_string(), LowLevelType::Unsigned),
-                    ("items".to_string(), items),
-                ],
-            );
+            let item = if result_narrow_root.as_deref() == Some(LIST_FLOAT_ITEMS_ARRAY) {
+                LowLevelType::Float
+            } else {
+                LowLevelType::Signed
+            };
             result_var.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
-                TO: PtrTarget::Struct(block),
+                TO: PtrTarget::Array(Array::gc(item)),
             }))));
         }
         // `newlist_clear` forks on `op.result.concretetype`
@@ -11130,8 +11202,13 @@ impl<'a> Lowering<'a> {
         // the FunDecl output): `annlowlevel.py`
         // `MixLevelHelperAnnotator.getgraph` annotates the helper
         // from that signature, not the dest place.
-        stamp_rust_vec_header(&result_var, dest_class_ty, self.llbc);
-        stamp_rust_vec_header(&result_var, &call.dest.ty, self.llbc);
+        stamp_by_value_object_vec_call_dest(
+            &result_var,
+            dest_class_ty,
+            &call.dest.ty,
+            &result_ty_for_vec_stamp,
+            self.llbc,
+        );
         // A Ref-banked items-block result (`rlist.py` `ll_items`) keeps
         // the `tyref_to_value_type_with` record; CCHARP is Int-banked.
         // Result-of-carrier dest is the Ok payload after rewire
@@ -12222,7 +12299,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && call_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
+            && fmt_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
             && (self
                 .tyref_literal_uint_atom(&call.dest.ty)
                 .is_some_and(crate::front::checked_arith_uint::is_word_sized_uint_atom)
@@ -12790,8 +12867,13 @@ impl<'a> Lowering<'a> {
         // `set_concretetype_of_inline` preserves a richer header when
         // `getkind` already matches; a collapsed `Signed` rewrite is
         // replaced from `FUNC.RESULT` again.
-        stamp_rust_vec_header(&result_var, dest_class_ty, self.llbc);
-        stamp_rust_vec_header(&result_var, &call.dest.ty, self.llbc);
+        stamp_by_value_object_vec_call_dest(
+            &result_var,
+            dest_class_ty,
+            &call.dest.ty,
+            &result_ty_for_vec_stamp,
+            self.llbc,
+        );
         // `hint` is `same_as` of its value (`jtransform.py`
         // `rewrite_op_hint`). `Function.getcode` is
         // `promote(self.code as usize) as PyObject`: the promote

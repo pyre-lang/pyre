@@ -8462,6 +8462,7 @@ impl CallControl {
         let layout = if mut_ref {
             std::rc::Rc::new(StructLayout::mut_ref_cell())
         } else {
+            let is_ll_tuple = ll_tuple.is_some();
             let pairs: Vec<(String, String)> = if let Some(rows) = ll_tuple {
                 rows
             } else {
@@ -8470,8 +8471,10 @@ impl CallControl {
                     .map(|row| (row.name.clone(), row.ty.clone()))
                     .collect()
             };
-            // `rtuple.py TupleRepr`: a non-empty tuple of GCREF items is
-            // `malloc(GcStruct)`. A host `(Vec, Vec)` is two inline
+            // `rtuple.py TUPLE_TYPE`: every rtyper tuple `tuple{n}<...>` is a
+            // `lltype.GcStruct`, even when all items are scalars. A
+            // positional `Tuple<...>` is one when it holds a GCREF item; a
+            // scalar-only one stays Raw. A host `(Vec, Vec)` is two inline
             // three-word headers (`rewrite_op_getsubstruct`), Raw, the
             // same layout `from_type_strings` already classified.
             // None of these has a TypeDecl; the fact lives on this layout
@@ -8485,7 +8488,7 @@ impl CallControl {
                 &self.raw_alloc_flavor_structs,
                 &HashMap::new(),
             );
-            if layout.holds_gc_pointer() {
+            if is_ll_tuple || layout.holds_gc_pointer() {
                 layout.gckind = crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc;
             }
             std::rc::Rc::new(layout)

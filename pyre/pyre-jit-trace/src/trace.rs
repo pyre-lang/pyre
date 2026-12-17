@@ -433,7 +433,7 @@ thread_local! {
 
 /// Consolidated root bundle for one tracing attempt: the four PyreSym
 /// register lists, the two exception cells, and the dynamic stacks of
-/// inline-subwalk register banks and frame states.
+/// inline-subwalk register banks, register lists and frame states.
 ///
 /// Registering ONE `MutatorExtraAreaGuard` per tracing attempt avoids 6
 /// mutator-registry locks on every trace entry and 4 locks + 2 Box allocs
@@ -443,6 +443,7 @@ struct TraceRootBundle {
     register_lists: [crate::jitcode_dispatch::RegisterList; 4],
     exception_slots: [std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>; 2],
     inline_banks: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::RegisterBank>>>,
+    inline_lists: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::RegisterList>>>,
     inline_states: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::WalkFrameState>>>,
 }
 
@@ -456,6 +457,9 @@ unsafe fn walk_trace_root_bundle(data: *const (), visitor: &mut dyn FnMut(&mut m
     }
     for bank in bundle.inline_banks.borrow().iter().flatten() {
         bank.walk_gc_roots(bundle.owner, visitor);
+    }
+    for list in bundle.inline_lists.borrow().iter().flatten() {
+        list.walk_gc_roots(bundle.owner, visitor);
     }
     for state in bundle.inline_states.borrow().iter().flatten() {
         state.walk_gc_roots(bundle.owner, visitor);
@@ -497,6 +501,7 @@ impl TraceRoots {
                 owner.current_exc_value.clone(),
             ],
             inline_banks: std::cell::RefCell::new(Vec::with_capacity(4)),
+            inline_lists: std::cell::RefCell::new(Vec::with_capacity(4)),
             inline_states: std::cell::RefCell::new(Vec::with_capacity(4)),
         });
         let bundle_ptr: *const TraceRootBundle = std::rc::Rc::as_ptr(&bundle);
@@ -643,10 +648,11 @@ pub(crate) struct InlineRegisterBankGuard {
 }
 
 /// Keep a growable `RegisterList` of live frontend boxes rooted across
-/// tracing collections (`walk_register_list` -> `walk_frontend_box`),
+/// tracing collections (`walk_trace_root_bundle` -> `walk_frontend_box`),
 /// mirroring [`InlineRegisterBankGuard`].
 pub(crate) struct InlineRegisterListGuard {
-    _root: Option<crate::jitcode_dispatch::RegisterListRoot>,
+    bundle: Option<std::rc::Rc<TraceRootBundle>>,
+    slot: usize,
 }
 
 /// Keep the frame's semantic mirrors rooted through both execution and
@@ -744,11 +750,43 @@ impl Drop for InlineRegisterBankGuard {
 
 impl InlineRegisterListGuard {
     pub(crate) fn enter(list: &crate::jitcode_dispatch::RegisterList) -> Self {
+        let bundle_ptr = ACTIVE_TRACE.with(|c| c.get().bundle);
+        if bundle_ptr.is_null() {
+            return Self {
+                bundle: None,
+                slot: 0,
+            };
+        }
+        // SAFETY: `bundle_ptr` came from `Rc::as_ptr` of the enclosing
+        // `TraceRoots._bundle`, which is live while `ACTIVE_TRACE` names it.
+        let bundle = unsafe {
+            std::rc::Rc::increment_strong_count(bundle_ptr);
+            std::rc::Rc::from_raw(bundle_ptr)
+        };
+        let slot = {
+            let mut lists = bundle.inline_lists.borrow_mut();
+            let slot = lists.len();
+            lists.push(Some(list.clone()));
+            slot
+        };
         Self {
-            _root: ACTIVE_TRACE.with(|c| {
-                let active = c.get();
-                active.armed.then(|| list.root_with(active.owner))
-            }),
+            bundle: Some(bundle),
+            slot,
+        }
+    }
+}
+
+impl Drop for InlineRegisterListGuard {
+    fn drop(&mut self) {
+        let Some(bundle) = self.bundle.as_ref() else {
+            return;
+        };
+        let mut lists = bundle.inline_lists.borrow_mut();
+        if let Some(entry) = lists.get_mut(self.slot) {
+            *entry = None;
+        }
+        while lists.last().is_some_and(Option::is_none) {
+            lists.pop();
         }
     }
 }
@@ -4363,6 +4401,13 @@ fn cash_multi_frame_blackhole(
         majit_gc::shadow_stack::get(saved_root).0 as *mut pyre_interpreter::PyFrame;
     // The authoritative post-drive identity of the frame the chain ran on.
     let root_addr = majit_gc::shadow_stack::get(live_root).0;
+    // A bail stops the chain without returning through the remaining levels,
+    // so their recursion units are still charged.  Each guard owns a
+    // shadow-stack slot above `saved_root`: release them innermost first,
+    // before that root is popped.
+    while let Some(level) = level_recursion.borrow_mut().pop() {
+        drop(level);
+    }
     majit_gc::shadow_stack::pop_to(saved_root);
     unsafe {
         (*ec).set_topframeref(saved_topframeref);

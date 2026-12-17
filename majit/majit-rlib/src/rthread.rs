@@ -128,10 +128,8 @@ pub struct RpyOpaqueThreadLock {
 /// `rthread.py TLOCKP` — `COpaquePtr('struct RPyOpaque_ThreadLock')`.
 pub type TLOCKP = *mut RpyOpaqueThreadLock;
 
-/// `rthread.py Lock`: one raw `TLOCKP` word. Its methods hand that pointer
-/// by value to the llexternals (`c_thread_releaselock(self._lock)`).
-/// `_lock` is set once at allocation (`Lock._immutable_fields_`).
-#[majit_macros::jit_immutable_fields("_lock")]
+/// `rthread.py Lock`: one raw `TLOCKP` word. Operations take that pointer
+/// by value (`c_thread_releaselock(self._lock)`), not `&self`.
 pub struct ThreadLock {
     pub _lock: TLOCKP,
 }
@@ -146,27 +144,6 @@ impl Default for ThreadLock {
         Self {
             _lock: allocate_ll_lock(),
         }
-    }
-}
-
-impl ThreadLock {
-    /// `rthread.py Lock.acquire_timed`:
-    /// `c_thread_acquirelock_timed(self._lock, timeout, 1)`.
-    pub fn acquire_timed(&self, microseconds: i64, intr_flag: bool) -> i64 {
-        c_thread_acquirelock_timed(self._lock, microseconds, intr_flag)
-    }
-
-    /// `rthread.py Lock.release`: `c_thread_releaselock(self._lock)`.
-    pub fn release(&self) -> i64 {
-        c_thread_releaselock(self._lock)
-    }
-
-    pub fn is_locked(&self) -> bool {
-        is_locked(self._lock)
-    }
-
-    pub fn reinit(&self) {
-        reinit(self._lock)
     }
 }
 

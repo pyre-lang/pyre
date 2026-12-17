@@ -40840,6 +40840,133 @@ fn named_integer_field_struct_func_result_stays_ref() {
     );
 }
 
+/// Declared-Gc `{integer, scalar [T; 0]}` is `lltype.py` `GcArray`, not
+/// `InstanceRepr`. A named unique integer with no array tail stays interned.
+#[test]
+fn declared_gc_scalar_gcarray_header_is_not_an_instance() {
+    use crate::front::mir::{
+        LIST_INT_ITEMS_ARRAY, harvest_declared_gc_facts, no_raw_alloc_flavor, no_tombstoned_leaves,
+        tyref_interned_as_gc_instance, tyref_to_value_type_with,
+    };
+    use crate::model::ValueType;
+    use majit_charon_reader::ullbc::TyRef;
+
+    fn adt_ty(def_id: u64) -> TyRef {
+        TyRef::Other(serde_json::json!({"Adt": {"id": def_id, "builtin": null}}).into())
+    }
+    fn ptr_ty(def_id: u64) -> TyRef {
+        TyRef::Other(
+            serde_json::json!({"RawPtr": [{"Adt": {"id": def_id, "builtin": null}}, "Mut"]}).into(),
+        )
+    }
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span.clone(), "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": true
+        })
+    };
+    let field = |name: Option<&str>, ty: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "ty": ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+        })
+    };
+    let layout = |size: u64, align: u64, offsets: Vec<u64>| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size, "align": align,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }])
+    };
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let array0 = |elem: serde_json::Value| {
+        serde_json::json!({"Array": [elem, [
+            {"Integer": {"Unsigned": ["Usize", "0"]}},
+            {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+        ], null]})
+    };
+    let file = serde_json::json!({
+        "charon_version": "0.1.201", "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": meta(&["lltypesystem", "rlist", "ItemsHeader"]),
+                    "kind": {"Struct": [
+                        field(Some("capacity"), usize_ty.clone()),
+                        field(Some("items"), array0(u64_ty))
+                    ]},
+                    "layout": layout(8, 8, vec![0, 8])
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": meta(&["fixture", "NamedWord"]),
+                    "kind": {"Struct": [field(Some("value"), usize_ty.clone())]},
+                    "layout": layout(8, 8, vec![0])
+                },
+                {
+                    "def_id": 2,
+                    "item_meta": meta(&["rstr", "STR"]),
+                    "kind": {"Struct": [
+                        field(Some("hash"), usize_ty),
+                        field(Some("chars"), array0(u8_ty))
+                    ]},
+                    "layout": layout(8, 8, vec![0, 8])
+                }
+            ],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": meta(&["majit_gc", "header", "GcType"])
+            }],
+            "trait_impls": [
+                {"impl_trait": {"id": 0, "generics": {"types": [{
+                    "Value": [0, {"Adt": {"id": 0, "builtin": null}}]
+                }]}}},
+                {"impl_trait": {"id": 0, "generics": {"types": [{
+                    "Value": [2, {"Adt": {"id": 2, "builtin": null}}]
+                }]}}}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let gc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = no_raw_alloc_flavor();
+    let tomb = no_tombstoned_leaves();
+    let header = adt_ty(0);
+    let named = adt_ty(1);
+    let str_hdr = adt_ty(2);
+
+    assert!(
+        !tyref_interned_as_gc_instance(&header, &llbc, &gc, flavors),
+        "declared-Gc scalar GcArray header is not InstanceRepr"
+    );
+    assert_eq!(
+        tyref_to_value_type_with(&ptr_ty(0), &llbc, tomb, &gc, flavors, None),
+        ValueType::Ref(Some(LIST_INT_ITEMS_ARRAY.to_string())),
+        "pointer dest is GcArray<i64>"
+    );
+    assert!(
+        tyref_interned_as_gc_instance(&named, &llbc, &gc, flavors),
+        "named unique integer field intern's as InstanceRepr"
+    );
+    assert!(
+        tyref_interned_as_gc_instance(&str_hdr, &llbc, &gc, flavors),
+        "erased-byte [u8; 0] tail stays an interned instance"
+    );
+}
+
 /// Stamp getkind and intern (`InstanceRepr.lowleveltype`) are one fact.
 /// A class intern cannot be FUNC.RESULT int while construction New's.
 #[test]

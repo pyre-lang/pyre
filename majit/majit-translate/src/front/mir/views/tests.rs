@@ -2108,3 +2108,23 @@ fn f1_field_fat_data_value_type_list_ref_is_ref_else_unsigned() {
         super::fat_part_value_type(VecFieldPart::FatData, None)
     );
 }
+
+/// Residual object-Vec dest: intern may have written a GC pointer; the
+/// native formal still needs the raw header.
+#[test]
+fn stamp_rust_vec_header_force_replaces_gc_pointer() {
+    use crate::flowspace::model::Variable;
+    use crate::model::{ConcreteType, getkind};
+    use crate::translator::rtyper::rclass::OBJECTPTR;
+    use crate::translator::rtyper::rrustvec::rust_vec_item_kind;
+    use majit_ir::rvec::VecItemKind;
+
+    let llbc = rust_vec_stamp_llbc();
+    let ty = TyRef::Other(crate::front::mir::tests::vec_usize_ty_json().into());
+    let var = Variable::new();
+    var.set_concretetype(Some((*OBJECTPTR).clone()));
+    super::stamp_rust_vec_header_force(&var, &ty, &llbc);
+    let ct = var.concretetype().expect("RustVec header");
+    assert_eq!(getkind(&ct), ConcreteType::Signed);
+    assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));
+}

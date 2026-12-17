@@ -12004,11 +12004,10 @@ impl<'a> Lowering<'a> {
     /// payload is borrowed or read through that borrow.  In the lifted value
     /// model a `&T` / `&mut T` and a pointer-shaped `T` are the same one GC
     /// pointer word (`slice_first`'s payload note: the front has no
-    /// pointer-to-slot op, so a `.first()` payload is already the element
-    /// VALUE, and `Option<&T>` / `Option<T>` share the niche discriminant +
-    /// one-word representation), so all four are identities on the receiver.
-    /// `as_mut` sits beside `as_ref` for the same reason: `&mut T` and `T`
-    /// are one word and the Option tag is unchanged.  All four are gated to a
+    /// pointer-to-slot op, so a `.first()` payload is already the element VALUE,
+    /// and `Option<&T>` / `Option<T>` share the niche discriminant + one-word
+    /// representation), so all four are identities on the receiver.  All four
+    /// are gated to a
     /// pointer-niche receiver and destination: an arbitrary `Option<T>` can be
     /// wider than `Option<&T>` and must keep its real projection.  A nominal
     /// `Copy`/`Clone` struct is what separates the two for `copied` / `cloned`
@@ -12016,9 +12015,9 @@ impl<'a> Lowering<'a> {
     /// discriminant plus the fields, so aliasing the destination to the
     /// receiver would have later projections read the payload at the wrong
     /// representation.  Without the intercept the call keeps a
-    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the
-    /// rtyper cannot route on the classdef-less `Option` receiver (the
-    /// `getattr (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
+    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the rtyper
+    /// cannot route on the classdef-less `Option` receiver (the `getattr
+    /// (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
     /// `args.first().copied()`).  Bind the destination to the receiver
     /// instead, the same alias shape as `NonNull::as_ptr`.
     ///
@@ -12028,9 +12027,10 @@ impl<'a> Lowering<'a> {
     /// first line, and keeps its ordinary lowering.  (`Option::clone` on a
     /// `Copy` payload is itself an identity, so the `cloned` arm is sound for
     /// the `Option` family.)  The receiver is peeled first because `as_ref` /
-    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` /
-    /// `cloned` take the `Option<&T>` by value;
-    /// [`Self::tyref_peel_ref_to_pointee`] returns a non-reference unchanged.
+    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` / `cloned`
+    /// take the `Option<&T>` by value; [`Self::tyref_peel_ref_to_pointee`]
+    /// returns a non-reference unchanged.  `as_mut` is the same nullable
+    /// word as `as_ref` (`PtrRepr.rtype_method` / `InstanceRepr.rtype_method`).
     pub(in crate::front::mir) fn is_option_value_identity(
         &self,
         reg: &RegularCall,

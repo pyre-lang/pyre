@@ -9395,6 +9395,60 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     )));
 }
 
+/// Same stamp as [`stamp_rust_vec_header`], replacing a GC pointer as well.
+///
+/// A residual `Vec` dest is an Int-bank header (`RustVecRepr`). Intern may
+/// have written a list-row GCREF onto the same cell; that layout is the
+/// Dual a by-value native formal cannot consume. `_handle_list_call` still
+/// uses [`stamp_rust_vec_header`], which leaves an existing GC pointer.
+pub(in crate::front::mir) fn stamp_rust_vec_header_force(
+    var: &crate::flowspace::model::Variable,
+    ty: &TyRef,
+    llbc: &Llbc,
+) {
+    let Some(kind) = tyref_rust_vec_item_kind(ty, llbc) else {
+        return;
+    };
+    let spelling = tyref_rust_vec_item_spelling(ty, llbc);
+    var.set_concretetype(Some(rust_vec_header_lltype(kind, spelling.as_deref())));
+}
+
+/// RegularCall dest of a by-value object `Vec`: force the raw header when
+/// `FUNC.RESULT` is already the Int bank. A dest intern recast to Ref keeps
+/// the list-row GCREF [`stamp_rust_vec_header`] leaves alone.
+pub(in crate::front::mir) fn stamp_by_value_object_vec_call_dest(
+    var: &crate::flowspace::model::Variable,
+    dest_class_ty: &TyRef,
+    dest_ty: &TyRef,
+    result_ty: &crate::model::ValueType,
+    llbc: &Llbc,
+) {
+    let object_vec = tyref_is_by_value_object_pointer_vec(dest_class_ty, llbc)
+        || tyref_is_by_value_object_pointer_vec(dest_ty, llbc);
+    if object_vec
+        && matches!(
+            result_ty,
+            crate::model::ValueType::Int | crate::model::ValueType::Unsigned
+        )
+    {
+        stamp_rust_vec_header_force(var, dest_class_ty, llbc);
+        stamp_rust_vec_header_force(var, dest_ty, llbc);
+    } else {
+        stamp_rust_vec_header(var, dest_class_ty, llbc);
+        stamp_rust_vec_header(var, dest_ty, llbc);
+    }
+}
+
+/// Jitcode register bank of `var` is `'int'` (`history.py` `getkind`).
+pub(in crate::front::mir) fn var_jitcode_kind_is_int(
+    var: &crate::flowspace::model::Variable,
+) -> bool {
+    matches!(
+        crate::model::FunctionGraph::concretetype_of(var),
+        crate::model::ConcreteType::Signed
+    )
+}
+
 /// Kind-collapsed `Signed` / `Unsigned` is the `alloc_value_var_with_type`
 /// seed (`concrete_to_canonical_lltype`). `FUNC.RESULT` of a `Vec` is the
 /// richer raw header of the same `'int'` kind.
@@ -9917,6 +9971,19 @@ pub(in crate::front::mir) fn tyref_is_object_pointer_rust_vec(ty: &TyRef, llbc: 
     };
     json_ty_is_objectptr(item, llbc)
         || object_pointer_item_spelling(&charon_type_value_to_ast_string(item, llbc, 0))
+}
+
+/// By-value `Vec<PyObjectRef>` / `Vec<*mut PyObject>` formal.
+///
+/// `RustVecLayout::ByValue` is the native `{ptr,len,cap}` header
+/// (`rrustvec.rs` `RustVecRepr`). A borrow or raw pointer of that Vec is
+/// `HeaderPtr` and stays the address word. Slice formals (`&[T]`) are
+/// not Vec.
+pub(in crate::front::mir) fn tyref_is_by_value_object_pointer_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    matches!(
+        tyref_rust_vec_adt_node_and_layout(ty, llbc),
+        Some((_, RustVecLayout::ByValue))
+    ) && tyref_is_object_pointer_rust_vec(ty, llbc)
 }
 
 /// Call arguments with each pair slice's length right after its pointer.

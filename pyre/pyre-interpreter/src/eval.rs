@@ -2956,7 +2956,13 @@ pub(crate) fn eval_frame_plain_with_resume(
     // `FrameRoot`, and this interpreter entry does the same with `FrameAnchor`
     // (`shadowstack.py` `push_roots` / `pop_roots`).
     let frame_anchor = FrameAnchor::new(frame);
-    let (recursion_home, saved_depth, accounted) = crate::call::recursion_charge_snapshot();
+    // Snapshot the heap budget, then re-fetch the displaced claim through
+    // `FrameAnchor` (`from_raw` / `live`). The raw snapshot word is the
+    // abandoned copy after `enter_recursive_frame`'s write barrier.
+    let (recursion_home, saved_depth, accounted_anchor) = {
+        let (home, depth, accounted) = crate::call::recursion_charge_snapshot();
+        (home, depth, unsafe { FrameAnchor::from_raw(accounted) })
+    };
     let _recursion_depth = crate::call::enter_recursive_frame(frame_anchor.live());
     let frame = unsafe { &mut *frame_anchor.live() };
     frame.fix_array_ptrs();
@@ -3166,10 +3172,10 @@ pub(crate) fn eval_frame_plain_with_resume(
     }
     // `pyframe.py execute_frame` `finally: ec.leave(...)`. The heap budget
     // `enter_recursive_frame` charged is restored here as ordinary stores
-    // (`FinallyBlock.handle`), matching `leave`. The values are the locals
-    // the snapshot captured, not `RecursionDepthGuard`: that guard is the
-    // paired leftover whose Drop is `pop_to`. Host `?` edges still run Drop.
-    crate::call::leave_recursive_frame(recursion_home, saved_depth, accounted);
+    // (`FinallyBlock.handle`), matching `leave`. The displaced claim is
+    // re-read from its `FrameAnchor` (`shadowstack.py` `pop_roots`). Host
+    // `?` edges still run [`RecursionDepthGuard`] Drop.
+    crate::call::leave_recursive_frame(recursion_home, saved_depth, accounted_anchor.live());
     match operr {
         Some(err) => Err(err),
         None => Ok(w_exitvalue),

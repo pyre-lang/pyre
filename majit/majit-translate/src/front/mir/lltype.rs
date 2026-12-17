@@ -4617,7 +4617,75 @@ pub(in crate::front::mir) fn tyref_interned_as_gc_instance(
     if tyref_payload_enum_class_root_with(ty, llbc, no_tombstoned_leaves()).is_some() {
         return true;
     }
+    // `lltype.py` `GcArray`: two-field `{integer, scalar [T; 0]}` declared
+    // Gc. `getuniqueclassdef` does not intern that header (`bookkeeper.rs`
+    // `struct_root_is_gcarray_ptr_wrapper`). A named unique integer with
+    // no array tail (`CodePoint`) stays an instance.
+    if tyref_node(ty, llbc)
+        .and_then(|n| strip_ty_indirections(n, llbc))
+        .and_then(|n| {
+            adt_node_scalar_flexible_gcarray_array_type_id(
+                n,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
+        })
+        .is_some()
+    {
+        return false;
+    }
     tyref_class_root_with(ty, llbc, no_tombstoned_leaves()).is_some()
+}
+
+/// ARRAY identity of a declared-Gc two-field `{integer, scalar [T; 0]}`
+/// wrapper (`lltype.py` `GcArray`). Same shape
+/// [`Lowering::tyref_scalar_flexible_gcarray_item`] uses at field-write.
+/// `[u8; 0]` / `[i8; 0]` is rstr `STR` / erased `GcTypedArray`, not this ARRAY.
+fn type_decl_scalar_flexible_gcarray_array_type_id(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    _raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if !super::struct_id_is_declared_gc(
+        gc_struct_ids,
+        super::struct_id_for_type_decl(td),
+        td.item_meta.name_path_stripped(),
+    ) {
+        return None;
+    }
+    let fields = type_decl_struct_fields(td, llbc)?;
+    if fields.len() != 2 {
+        return None;
+    }
+    if !tyref_is_integer_scalar(&fields[0].ty, llbc) {
+        return None;
+    }
+    let last_spelling = tyref_to_ast_string(&fields[1].ty, llbc);
+    let (item, 0) = super::shaped_array_parts(&last_spelling)? else {
+        return None;
+    };
+    if matches!(item, "u8" | "i8") {
+        return None;
+    }
+    crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)?;
+    Some(super::flexible_gcarray_array_type_id(item))
+}
+
+fn adt_node_scalar_flexible_gcarray_array_type_id(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let td = llbc.type_by_id(adt_node_def_id(node)?)?;
+    type_decl_scalar_flexible_gcarray_array_type_id(
+        td,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    )
 }
 
 /// Peeled integer / address word: `RootScope`, a transparent scalar, or
@@ -14869,6 +14937,14 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         if !gc_struct_ids.contains(&sid) {
             return None;
         }
+        if let Some(array_id) = adt_node_scalar_flexible_gcarray_array_type_id(
+            pointee,
+            llbc,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+        ) {
+            return Some(array_id);
+        }
         return Some(root);
     }
     let pointee = one_level_pointer_pointee(node, llbc)?;
@@ -14880,6 +14956,14 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         .unwrap_or("");
     if !struct_id_is_declared_gc(gc_struct_ids, sid, name) {
         return None;
+    }
+    if let Some(array_id) = adt_node_scalar_flexible_gcarray_array_type_id(
+        pointee,
+        llbc,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    ) {
+        return Some(array_id);
     }
     let root = adt_node_class_root_with(pointee, llbc, tombstoned)?;
     if crate::annotator::bookkeeper::is_gcref_type_spelling(&root) {

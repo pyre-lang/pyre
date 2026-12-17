@@ -1597,6 +1597,10 @@ fn into_word_expr(rust_ty: &str, class: char, value: &str) -> String {
         _ => {
             if is_residual_int_word_ty(rust_ty) {
                 residual_into_i64_expr(rust_ty, value)
+            } else if rust_ty_is_rbigint_pair(rust_ty) {
+                residual_rbigint_pair_to_word_expr(value)
+            } else if rust_ty_is_by_value_vec(rust_ty) {
+                format!("::majit_rlib::lltypesystem::rffi::write_raw_owned_header({value})")
             } else if let Some(null) = option_pointer_none_null(rust_ty) {
                 format!(
                     "::majit_ir::helper_fnaddr::residual_value_to_word({value}.unwrap_or({null}))"
@@ -1619,8 +1623,28 @@ fn is_residual_int_word_ty(ty: &str) -> bool {
     )
 }
 
+/// Two interned `rbigint` values. Identity is `tyref_is_rbigint` on each
+/// tuple element (`rtuple.py` `newtuple`).
+fn rust_ty_is_rbigint(ty: &str) -> bool {
+    let ty = ty.trim();
+    ty == "rbigint::RBigInt" || ty.ends_with("::rbigint::RBigInt")
+}
+
+fn rust_ty_is_rbigint_pair(ty: &str) -> bool {
+    let ty = ty.trim();
+    let Some(inner) = ty.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let elems = split_top_level_generic_args(inner);
+    elems.len() == 2 && elems.iter().all(|elem| rust_ty_is_rbigint(elem))
+}
+
 fn residual_into_i64_expr(rust_ty: &str, value: &str) -> String {
     format!("<{rust_ty} as ::majit_ir::helper_fnaddr::ResidualIntoI64>::into_residual_i64({value})")
+}
+
+fn residual_rbigint_pair_to_word_expr(value: &str) -> String {
+    format!("::majit_rlib::rbigint::residual_rbigint_pair_to_word({value})")
 }
 
 fn map_residual_int_ok(packed: String, rust_ty: &str) -> String {
@@ -1628,6 +1652,11 @@ fn map_residual_int_ok(packed: String, rust_ty: &str) -> String {
         format!(
             "{packed}.map(|__ok| {})",
             residual_into_i64_expr(rust_ty, "__ok")
+        )
+    } else if rust_ty_is_rbigint_pair(rust_ty) {
+        format!(
+            "{packed}.map(|__ok| {})",
+            residual_rbigint_pair_to_word_expr("__ok")
         )
     } else {
         packed
@@ -1996,8 +2025,10 @@ fn rust_ty_convertible(ty: &str) -> bool {
             || inner.starts_with("*const ")
             || is_object_pointer_item(inner);
     }
-    if let Some(inner) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-        return is_object_pointer_item(inner) || rust_ty_convertible(inner);
+    if rust_ty_vec_item(ty)
+        .is_some_and(|inner| is_object_pointer_item(inner) || rust_ty_convertible(inner))
+    {
+        return true;
     }
     let last = ty.rsplit("::").next();
     if last == Some("GcRef") || last == Some("PyObjectRef") {
@@ -2006,6 +2037,18 @@ fn rust_ty_convertible(ty: &str) -> bool {
     // Named ADTs reach here after [`shim_adt`]: one ABI word, either the
     // value itself or the address of a larger by-value argument.
     !ty.is_empty() && !ty.contains('<') && !ty.contains('[') && !ty.contains('(')
+}
+
+fn rust_ty_vec_item(ty: &str) -> Option<&str> {
+    let ty = ty.trim();
+    ty.strip_prefix("Vec<")
+        .or_else(|| ty.strip_prefix("alloc::vec::Vec<"))
+        .and_then(|s| s.strip_suffix('>'))
+}
+
+fn rust_ty_is_by_value_vec(ty: &str) -> bool {
+    rust_ty_vec_item(ty)
+        .is_some_and(|inner| is_object_pointer_item(inner) || rust_ty_convertible(inner))
 }
 
 fn is_object_pointer_item(ty: &str) -> bool {
@@ -2874,6 +2917,27 @@ mod tests {
         assert!(
             src.contains(".map(|__ok|"),
             "Ok payload is mapped before residual_result_i64: {src}"
+        );
+    }
+
+    #[test]
+    fn generate_interns_an_rbigint_pair_result_as_tuple2() {
+        let mut target = sample_target();
+        target.ret_rust_type =
+            "(majit_rlib::rbigint::RBigInt, majit_rlib::rbigint::RBigInt)".into();
+        target.result_is_exc = true;
+        let src = generate_residual_shim_source(&[&target]);
+        assert!(
+            src.contains("::majit_rlib::rbigint::residual_rbigint_pair_to_word(__ok)"),
+            "Result<(RBigInt, RBigInt), _> Ok payload interns as tuple2: {src}"
+        );
+        assert!(
+            src.contains("residual_result_i64"),
+            "Result<(RBigInt, RBigInt), _> still goes through residual_result_i64: {src}"
+        );
+        assert!(
+            !src.contains("residual_value_to_word"),
+            "native pair must not be boxed: {src}"
         );
     }
 
