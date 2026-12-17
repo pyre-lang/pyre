@@ -236,6 +236,7 @@ fn extension_load_lock() -> ExtensionLoadGuard {
 /// The GC types cpyext owns, in `build_gc` registration order.
 pub(crate) fn gc_types(types: &mut Vec<crate::importing::ModuleGcType>) {
     methodobject::gc_types(types);
+    typeobject::gc_types(types);
 }
 
 pub fn after_fork_child() {

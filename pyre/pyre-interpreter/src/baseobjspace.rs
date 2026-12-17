@@ -15209,13 +15209,14 @@ pub(crate) unsafe fn is_data_descr(descr: PyObjectRef) -> bool {
     if pyre_object::typedef::is_getset_property(descr) {
         return true;
     }
-    // Check if the descriptor's class has __set__ or __delete__
-    if is_instance(descr) {
-        let w_type = instance_getclass(descr);
-        if !w_type.is_null() && is_type(w_type) {
-            return lookup_in_type_where(w_type, "__set__").is_some()
-                || lookup_in_type_where(w_type, "__delete__").is_some();
-        }
+    // descroperation.py is_data_descr: space.lookup(w_obj, '__set__') or
+    // space.lookup(w_obj, '__delete__') for every object.  Resolve the type
+    // the way `user_call_slot` does, so a typed payload whose typedef
+    // installs `__set__` is seen even when it is not INSTANCE_TYPE.
+    if let Some(w_type) = crate::typedef::r#type(descr) {
+        let w_type = w_type.as_ptr();
+        return lookup_in_type_where(w_type, "__set__").is_some()
+            || lookup_in_type_where(w_type, "__delete__").is_some();
     }
     false
 }

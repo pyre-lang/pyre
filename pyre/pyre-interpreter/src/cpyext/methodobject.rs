@@ -1,8 +1,9 @@
 //! The `PyCFunction` carrier -- PyPy `cpyext/methodobject.py`.
 //!
 //! `W_PyCFunctionObject` is the interp-level class holding the `PyMethodDef`
-//! pointer, the bound `self` and the defining module.  `W_PyCMethodObject`
-//! adds the defining class a `METH_METHOD` row is handed.
+//! pointer, the bound `self` and the defining module.  `W_PyCBuiltinMethodObject`
+//! is the bound `builtin_method` a `METH_METHOD` row is handed; `W_PyCMethodObject`
+//! / `W_PyCClassMethodObject` are the unbound `tp_methods` descriptors.
 
 use super::pyobject::{self, CPyObject};
 use pyre_object::lltype::PyreClassPyTypeOf;
@@ -68,11 +69,11 @@ pub struct W_PyCFunctionObject {
     pub w_module: PyObjectRef,
 }
 
-/// `methodobject.py W_PyCMethodObject` — the CPython `builtin_method` carrier
-/// a `METH_METHOD` row is bound as, with the defining class beside the
-/// function fields.  The `tp_methods` descriptor remains in `typeobject.rs`.
+/// The `builtin_method` carrier `PyCMethod_New` returns; upstream returns
+/// `W_PyCMethodObject` itself, split here because the bound object's type is
+/// `builtin_method`.
 #[crate::pyre_class("builtin_method")]
-pub struct W_PyCMethodObject {
+pub struct W_PyCBuiltinMethodObject {
     /// `W_PyCFunctionObject.ml`
     pub ml: *mut CPyMethodDef,
     /// `W_PyCFunctionObject.flags`
@@ -85,7 +86,55 @@ pub struct W_PyCMethodObject {
     pub w_objclass: PyObjectRef,
 }
 
+/// `methodobject.py W_PyCMethodObject` — the `method_descriptor` a `tp_methods`
+/// row becomes.  The function-carrier prefix is stored so a bind can copy it.
+#[crate::pyre_class("method_descriptor")]
+pub struct W_PyCMethodObject {
+    /// `W_PyCFunctionObject.ml`
+    pub ml: *mut CPyMethodDef,
+    /// `W_PyCFunctionObject.flags`
+    pub flags: MethFlags,
+    /// `W_PyCFunctionObject.w_self` — null on an unbound descriptor.
+    pub w_self: PyObjectRef,
+    /// `W_PyCFunctionObject.w_module` — null on an unbound descriptor.
+    pub w_module: PyObjectRef,
+    /// `W_PyCMethodObject.w_objclass`
+    pub w_objclass: PyObjectRef,
+}
+
+/// `methodobject.py W_PyCClassMethodObject` — the `classmethod_descriptor` a
+/// `METH_CLASS` row becomes.
+#[crate::pyre_class("classmethod_descriptor")]
+pub struct W_PyCClassMethodObject {
+    /// `W_PyCFunctionObject.ml`
+    pub ml: *mut CPyMethodDef,
+    /// `W_PyCFunctionObject.flags`
+    pub flags: MethFlags,
+    /// `W_PyCFunctionObject.w_self` — null on an unbound descriptor.
+    pub w_self: PyObjectRef,
+    /// `W_PyCFunctionObject.w_module` — null on an unbound descriptor.
+    pub w_module: PyObjectRef,
+    /// `W_PyCClassMethodObject.w_objclass`
+    pub w_objclass: PyObjectRef,
+}
+
 const _: () = {
+    assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, ml)
+            == std::mem::offset_of!(W_PyCFunctionObject, ml)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, flags)
+            == std::mem::offset_of!(W_PyCFunctionObject, flags)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, w_self)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_self)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, w_module)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_module)
+    );
     assert!(
         std::mem::offset_of!(W_PyCMethodObject, ml)
             == std::mem::offset_of!(W_PyCFunctionObject, ml)
@@ -102,89 +151,64 @@ const _: () = {
         std::mem::offset_of!(W_PyCMethodObject, w_module)
             == std::mem::offset_of!(W_PyCFunctionObject, w_module)
     );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, ml)
+            == std::mem::offset_of!(W_PyCFunctionObject, ml)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, flags)
+            == std::mem::offset_of!(W_PyCFunctionObject, flags)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, w_self)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_self)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, w_module)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_module)
+    );
 };
 
-/// The carrier keys a store from Python must not reach on a `typeobject`
-/// descriptor.  Function carriers expose these through typedef getsets and
-/// no longer keep them in an instance dict.
-const NAME_KEY: &str = "__name__";
-const QUALNAME_KEY: &str = "__qualname__";
-const DOC_KEY: &str = "__doc__";
+impl W_PyCMethodObject {
+    /// Unbound `method_descriptor` for a `tp_methods` row.  The type must
+    /// already have been minted so `allocate` can read `get_instantiate`.
+    pub(super) fn new_unbound(ml: *mut CPyMethodDef, w_objclass: PyObjectRef) -> PyObjectRef {
+        let flags = unsafe { (*ml).ml_flags };
+        let _roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        Self::allocate(Self {
+            ob: PyObject::EMPTY,
+            ml,
+            flags,
+            w_self: pyre_object::PY_NULL,
+            w_module: pyre_object::PY_NULL,
+            w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
+        })
+    }
+}
 
-const RESERVED_KEYS: &[&str] = &[
-    NAME_KEY,
-    QUALNAME_KEY,
-    DOC_KEY,
-    "__pyre_def__",
-    "__objclass__",
-];
+impl W_PyCClassMethodObject {
+    /// Unbound `classmethod_descriptor` for a `METH_CLASS` row.  The type must
+    /// already have been minted so `allocate` can read `get_instantiate`.
+    pub(super) fn new_unbound(ml: *mut CPyMethodDef, w_objclass: PyObjectRef) -> PyObjectRef {
+        let flags = unsafe { (*ml).ml_flags };
+        let _roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        Self::allocate(Self {
+            ob: PyObject::EMPTY,
+            ml,
+            flags,
+            w_self: pyre_object::PY_NULL,
+            w_module: pyre_object::PY_NULL,
+            w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
+        })
+    }
+}
 
 static PYCFUNCTION_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 static PYCMETHOD_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
-
-/// `__setattr__` / `__delattr__` for a descriptor carrier type.
-///
-/// `value` is `None` for the delete spelling.  Function carriers do not
-/// install this fence: their writable slot is the `__module__` getset.
-fn store_attribute(
-    carrier: PyObjectRef,
-    name: PyObjectRef,
-    _value: Option<PyObjectRef>,
-) -> Result<PyObjectRef, crate::PyError> {
-    if !unsafe { pyre_object::unicodeobject::is_str(name) } {
-        return Err(crate::PyError::type_error("attribute name must be string"));
-    }
-    let attribute = unsafe { pyre_object::w_str_get_wtf8(name) }.to_string();
-    let type_name = unsafe {
-        pyre_object::w_type_get_name(crate::objspace::std::mapdict::instance_getclass(carrier))
-    };
-    let message = if RESERVED_KEYS.contains(&attribute.as_str()) {
-        format!("attribute '{attribute}' of '{type_name}' objects is not writable")
-    } else {
-        format!(
-            "'{type_name}' object has no attribute '{attribute}' \
-             and no __dict__ for setting new attributes"
-        )
-    };
-    Err(crate::PyError::attribute_error(message))
-}
-
-fn descr_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() < 3 {
-        return Err(crate::PyError::type_error(
-            "__setattr__ requires name and value",
-        ));
-    }
-    store_attribute(args[0], args[1], Some(args[2]))
-}
-
-fn descr_delattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    if args.len() < 2 {
-        return Err(crate::PyError::type_error("__delattr__ requires a name"));
-    }
-    store_attribute(args[0], args[1], None)
-}
-
-/// Install the stores every descriptor carrier type refuses.
-pub(super) fn install_attribute_fence(ns: PyObjectRef) {
-    let _root_scope = pyre_object::gc_roots::push_roots();
-    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(ns);
-    unsafe {
-        crate::__pyre_put_new!(
-            ns_slot,
-            "__setattr__",
-            crate::make_builtin_function_with_arity("__setattr__", descr_setattr, 3)
-        );
-        crate::__pyre_put_new!(
-            ns_slot,
-            "__delattr__",
-            crate::make_builtin_function_with_arity("__delattr__", descr_delattr, 2)
-        );
-    }
-}
 
 /// `typeobject.py SIGNATURE_MARKER`.
 const SIGNATURE_MARKER: &str = ")\n--\n\n";
@@ -194,7 +218,7 @@ fn undotted_name(name: &str) -> &str {
 }
 
 /// `typeobject.py extract_doc`.
-fn extract_doc<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn extract_doc<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
     let name = undotted_name(name);
     let mut doc = raw_doc;
     let prefix = format!("{name}(");
@@ -208,7 +232,7 @@ fn extract_doc<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// `typeobject.py extract_txtsig`.
-fn extract_txtsig<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn extract_txtsig<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
     let name = undotted_name(name);
     let prefix = format!("{name}(");
     if raw_doc.starts_with(&prefix)
@@ -238,7 +262,7 @@ fn cfunction_view(obj: PyObjectRef) -> Option<CFunctionView> {
             w_objclass: None,
         });
     }
-    let method = W_PyCMethodObject::from_obj(obj)?;
+    let method = W_PyCBuiltinMethodObject::from_obj(obj)?;
     let class = method.w_objclass;
     let w_objclass = if !class.is_null() && unsafe { pyre_object::is_type(class) } {
         Some(class)
@@ -273,7 +297,7 @@ fn module_or_none(w_module: PyObjectRef) -> PyObjectRef {
 fn set_w_module(obj: PyObjectRef, w_module: PyObjectRef) {
     if let Some(function) = W_PyCFunctionObject::from_obj(obj) {
         function.w_module = w_module;
-    } else if let Some(method) = W_PyCMethodObject::from_obj(obj) {
+    } else if let Some(method) = W_PyCBuiltinMethodObject::from_obj(obj) {
         method.w_module = w_module;
     } else {
         return;
@@ -396,7 +420,7 @@ fn fdel_module(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     Ok(pyre_object::w_none())
 }
 
-fn install_named_getset(
+pub(super) fn install_named_getset(
     ns_slot: usize,
     name: &'static str,
     getter: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
@@ -499,9 +523,8 @@ pub fn pycfunction_type() -> PyObjectRef {
     })
 }
 
-/// `methodobject.py W_PyCMethodObject` — the carrier a `METH_METHOD` row
-/// gets, which is everything `pycfunction_type` carries plus the class the
-/// definition was declared in.
+/// The carrier a `METH_METHOD` row gets, which is everything `pycfunction_type`
+/// carries plus the class the definition was declared in.
 ///
 /// This is what `PyCMethod_Type` names, and it derives from
 /// `PyCFunction_Type`, so `PyCFunction_Check` answers yes for one.
@@ -512,10 +535,10 @@ pub fn pycmethod_type() -> PyObjectRef {
                 "builtin_method",
                 |_ns| {},
                 pycfunction_type(),
-                <W_PyCMethodObject as PyreClassPyTypeOf>::PYTYPE,
+                <W_PyCBuiltinMethodObject as PyreClassPyTypeOf>::PYTYPE,
             ),
         );
-        pyre_object::pyobject::set_instantiate(&PYCMETHODOBJECT_TYPE, tp);
+        pyre_object::pyobject::set_instantiate(&PYCBUILTINMETHODOBJECT_TYPE, tp);
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
         tp
     })
@@ -524,7 +547,7 @@ pub fn pycmethod_type() -> PyObjectRef {
 /// Whether `carrier` is one of this module's own typed payloads.
 fn is_carrier(carrier: PyObjectRef) -> bool {
     W_PyCFunctionObject::from_obj(carrier).is_some()
-        || W_PyCMethodObject::from_obj(carrier).is_some()
+        || W_PyCBuiltinMethodObject::from_obj(carrier).is_some()
 }
 
 /// The `PyMethodDef` behind `object`, or NULL with a `SystemError` when
@@ -849,14 +872,16 @@ pub fn new_pycfunction_in_class(
     let w_module = pyre_object::gc_roots::shadow_stack_get(slot + 1);
     let w_objclass = pyre_object::gc_roots::shadow_stack_get(slot + 2);
     if w_class.is_some() {
-        Ok(W_PyCMethodObject::allocate(W_PyCMethodObject {
-            ob: PyObject::EMPTY,
-            ml: method,
-            flags,
-            w_self,
-            w_module,
-            w_objclass,
-        }))
+        Ok(W_PyCBuiltinMethodObject::allocate(
+            W_PyCBuiltinMethodObject {
+                ob: PyObject::EMPTY,
+                ml: method,
+                flags,
+                w_self,
+                w_module,
+                w_objclass,
+            },
+        ))
     } else {
         Ok(W_PyCFunctionObject::allocate(W_PyCFunctionObject {
             ob: PyObject::EMPTY,
@@ -940,7 +965,7 @@ pub(super) fn basicsize(w_type: PyObjectRef) -> isize {
     let derived_from = |carrier: PyObjectRef| {
         !carrier.is_null() && unsafe { crate::baseobjspace::issubtype_w(w_type, carrier) }
     };
-    if derived_from(built_carrier_type(&PYCMETHODOBJECT_TYPE)) {
+    if derived_from(built_carrier_type(&PYCBUILTINMETHODOBJECT_TYPE)) {
         return size_of::<CPyCMethodObject>() as isize;
     }
     match derived_from(built_carrier_type(&PYCFUNCTIONOBJECT_TYPE)) {
@@ -1000,7 +1025,7 @@ pub(super) fn forget_block(raw: *mut CPyObject) {
     // words itself.
     let carrier = |tp| pyobject::as_pyobj_existing(built_carrier_type(tp)) as usize;
     let function = carrier(&PYCFUNCTIONOBJECT_TYPE);
-    let method = carrier(&PYCMETHODOBJECT_TYPE);
+    let method = carrier(&PYCBUILTINMETHODOBJECT_TYPE);
     if tp == 0 || (tp != function && tp != method) {
         return;
     }
@@ -1036,7 +1061,7 @@ pub(super) fn mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
     // `rrc_minor_collection_trace` only walks mirrors that already exist.
     let carrier = |tp| pyobject::as_pyobj_existing(built_carrier_type(tp)) as usize;
     let function = carrier(&PYCFUNCTIONOBJECT_TYPE);
-    let method = carrier(&PYCMETHODOBJECT_TYPE);
+    let method = carrier(&PYCBUILTINMETHODOBJECT_TYPE);
     if function == 0 && method == 0 {
         return;
     }
@@ -1181,7 +1206,7 @@ fn descr_call_method(
     if let Some(function) = W_PyCFunctionObject::from_obj(carrier) {
         return function.call(positional, kwargs);
     }
-    if let Some(method) = W_PyCMethodObject::from_obj(carrier) {
+    if let Some(method) = W_PyCBuiltinMethodObject::from_obj(carrier) {
         return method.call(positional, kwargs);
     }
     Err(crate::PyError::new(
@@ -1317,7 +1342,7 @@ impl W_PyCFunctionObject {
     }
 }
 
-impl W_PyCMethodObject {
+impl W_PyCBuiltinMethodObject {
     /// `methodobject.py W_PyCFunctionObject.call` with `w_objclass`.
     fn call(
         &self,
@@ -1385,10 +1410,9 @@ pub(super) fn ensure_linked() {
 
 /// The GC types this module owns, in `build_gc` registration order.
 ///
-/// `methodobject.py W_PyCFunctionObject` / `W_PyCMethodObject` carry
-/// `w_self` / `w_module` / `w_objclass` as inline `PyObjectRef` fields;
-/// `module_gc_types` registers them after the interpreter classes so those
-/// ids do not move.
+/// Function carriers stay first so their tids do not move; the two unbound
+/// descriptors append after them.  `module_gc_types` registers the list after
+/// the interpreter classes.
 pub(super) fn gc_types(types: &mut Vec<crate::importing::ModuleGcType>) {
     use crate::importing::{ModuleGcLayout, ModuleGcType};
     types.push(ModuleGcType {
@@ -1399,7 +1423,21 @@ pub(super) fn gc_types(types: &mut Vec<crate::importing::ModuleGcType>) {
         destructor: None,
     });
     types.push(ModuleGcType {
+        descriptor: <W_PyCBuiltinMethodObject as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
+        destructor: None,
+    });
+    types.push(ModuleGcType {
         descriptor: <W_PyCMethodObject as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <W_PyCClassMethodObject as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::PyreClass {
             memory_pressure_offset: None,
         },
