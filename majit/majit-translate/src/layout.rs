@@ -294,24 +294,23 @@ impl HeuristicLayoutProvider {
             .keys()
             .map(|name| (name.clone(), 1))
             .collect();
+        let empty_known_structs = HashSet::new();
         loop {
             let mut changed = false;
             for (struct_name, fields) in fields_by_struct {
-                let imm_ranks = immutable.get(struct_name).cloned().unwrap_or_default();
-                let layout = StructLayout::from_type_strings(
+                let (size, align) = StructLayout::size_and_align_from_type_strings(
                     fields,
-                    &HashSet::new(),
+                    &empty_known_structs,
                     &known_sizes,
                     &known_aligns,
-                    &imm_ranks,
+                    immutable.get(struct_name),
                     raw_alloc_flavor_structs,
-                    fields_by_struct,
                 );
-                if known_sizes.get(struct_name) != Some(&layout.size)
-                    || known_aligns.get(struct_name) != Some(&layout.align)
+                if known_sizes.get(struct_name) != Some(&size)
+                    || known_aligns.get(struct_name) != Some(&align)
                 {
-                    known_sizes.insert(struct_name.clone(), layout.size);
-                    known_aligns.insert(struct_name.clone(), layout.align);
+                    known_sizes.insert(struct_name.clone(), size);
+                    known_aligns.insert(struct_name.clone(), align);
                     changed = true;
                 }
             }

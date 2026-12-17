@@ -4753,6 +4753,7 @@ fn analyze_pipeline_from_module_paths(
                 .mark_canonical_path(&harvest);
         }
     }
+    prof.mark("  trait-impl + unique + canonical aliases");
     // Residual FunDecls collected as signature-only stubs. Each
     // producer has the FunDecl: bind identity onto its own harvest
     // when harvest is free. A harvest occupant is another funcobj
@@ -4789,6 +4790,7 @@ fn analyze_pipeline_from_module_paths(
     majit_ir::helper_fnaddr::for_each_helper_fnaddr(|desc| {
         call_control.attach_helper_fnaddr_abi(desc.get() as i64, desc.abi);
     });
+    prof.mark("  residual identities + fnaddr bindings");
     // RPython: GC transformer sets _gctransformer_hint_close_stack_,
     // _gctransformer_hint_cannot_collect_ on functions, and
     // random_effects_on_gcobjs on external function objects.
@@ -4849,6 +4851,7 @@ fn analyze_pipeline_from_module_paths(
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
     drop(std::mem::take(&mut program.functions));
+    prof.mark("  decorator + harvested hints");
 
     // RPython: setup_jitdriver(jitdriver_sd) — register every explicit
     // portal and its green/red layout. Portal binding and graph discovery
@@ -4861,6 +4864,7 @@ fn analyze_pipeline_from_module_paths(
             &config.pipeline.transform.jitdriver_receiver_roots,
         );
     }
+    prof.mark("  register_configured_jitdrivers");
     // call.py seeds inline_calls_to helper graphs so residual opcode
     // callees join the BFS; a helper-only pipeline still accepts them.
     for path in &config.pipeline.helper_graphs {
@@ -5091,6 +5095,7 @@ fn analyze_pipeline_from_module_paths(
     ] {
         call_control.mark_canmallocgc(parse::CallPath::from_segments(["majit_gc", gc_entry]));
     }
+    prof.mark("  virtualizable infos + oopspecs");
     // warmspot.py `WarmRunnerDesc.__init__`: `if policy is None: policy =
     // JitPolicy()`.
     let mut default_policy;

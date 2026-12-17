@@ -6642,6 +6642,95 @@ impl StructLayout {
     /// same spelling `field_metadata` uses. Empty when the nested layout
     /// is not in hand; generic arguments of the nested type string still
     /// classify with [`field_metadata`].
+    /// Compute `(size, align)` only, without building `StructFieldLayout` rows
+    /// or checking `nested_holds_gc_pointer`. Used by the convergence loop in
+    /// [`crate::layout::HeuristicLayoutProvider::from_struct_fields`], which
+    /// immediately discards everything except `size` and `align`.
+    pub fn size_and_align_from_type_strings(
+        fields: &[(String, String)],
+        known_structs: &std::collections::HashSet<String>,
+        known_struct_sizes: &std::collections::HashMap<String, usize>,
+        known_struct_aligns: &std::collections::HashMap<String, usize>,
+        immutable_field_ranks: Option<
+            &std::collections::HashMap<String, crate::model::ImmutableRank>,
+        >,
+        raw_alloc_flavor_structs: &HashSet<String>,
+    ) -> (usize, usize) {
+        let mut offset: usize = 0;
+        let word = crate::layout::target_word_size();
+        for (name, type_str) in fields {
+            if name == "typeptr" || name.starts_with("c__pad") {
+                let sz = if is_known_by_value_struct(known_structs, type_str) {
+                    known_struct_sizes
+                        .get(type_str.as_str())
+                        .copied()
+                        .unwrap_or(word)
+                } else {
+                    get_type_flag(type_str, raw_alloc_flavor_structs).2
+                };
+                if sz > 0 {
+                    let align = sz.min(word);
+                    offset = (offset + align - 1) & !(align - 1);
+                    offset += sz;
+                }
+                continue;
+            }
+            let (flag, field_type, field_size) = field_metadata(
+                type_str,
+                known_structs,
+                known_struct_sizes,
+                raw_alloc_flavor_structs,
+            );
+            let _ = flag;
+            let (field_type, field_size) = if is_mutate_word(
+                |q| immutable_field_ranks.and_then(|m| m.get(q).copied()),
+                name,
+            ) {
+                (majit_ir::value::Type::Ref, word)
+            } else {
+                (field_type, field_size)
+            };
+            if field_type == majit_ir::value::Type::Void || field_size == 0 {
+                continue;
+            }
+            let align = field_size.min(word);
+            offset = (offset + align - 1) & !(align - 1);
+            offset += field_size;
+        }
+        let max_align = fields
+            .iter()
+            .map(|(_, ty)| {
+                if is_known_by_value_struct(known_structs, ty) {
+                    if let Some(&align) = known_struct_aligns.get(ty.as_str()) {
+                        align
+                    } else {
+                        match known_struct_sizes.get(ty.as_str()).copied() {
+                            Some(size) if size == 0 || size.is_power_of_two() => size,
+                            Some(size) => {
+                                panic!("type `{ty}` has size {size} but no field alignment")
+                            }
+                            None => type_align(ty, raw_alloc_flavor_structs),
+                        }
+                    }
+                } else {
+                    type_align(ty, raw_alloc_flavor_structs)
+                }
+            })
+            .filter(|s| *s > 0)
+            .max();
+        let align = match max_align {
+            Some(align) => align,
+            None if offset == 0 => 0,
+            None => panic!("struct has no layout and no fields"),
+        };
+        let size = if offset > 0 {
+            (offset + align - 1) & !(align - 1)
+        } else {
+            0
+        };
+        (size, align)
+    }
+
     pub fn from_type_strings(
         fields: &[(String, String)],
         known_structs: &std::collections::HashSet<String>,
@@ -11487,7 +11576,9 @@ impl CallControl {
             "find_all_graphs requires at least one portal target; \
              use find_all_graphs_for_tests() if no portal is available"
         );
+        let mut prof = crate::PhaseProfiler::new();
         self.materialize_deferred_indirect_families();
+        prof.mark("    find_all_graphs: materialize_deferred_indirect_families");
         self.find_all_graphs_bfs(policy, &[]);
     }
 
@@ -12789,6 +12880,7 @@ impl CallControl {
     }
 
     fn find_all_graphs_bfs(&mut self, policy: &mut dyn JitPolicy, helper_roots: &[CallPath]) {
+        let mut prof = crate::PhaseProfiler::new();
         // Late-minted helpers reuse these flags and `look_inside_function`
         // in `look_inside_graph` (`policy.py look_inside_graph`).
         self.bfs_policy_state = policy.state().clone();
@@ -12951,6 +13043,7 @@ impl CallControl {
         // `call.py find_all_graphs`, which follows the specialized
         // `direct_call` targets as two paths.
         self.annotate_access_directly(&todo);
+        prof.mark("    find_all_graphs: annotate_access_directly");
         while let Some(path) = todo.pop() {
             // Seeded helper / wrapper spelling of a `specialize:memo`
             // funcobj: drop it from the candidate set rather than
@@ -13065,7 +13158,9 @@ impl CallControl {
                 }
             }
         }
+        prof.mark("    find_all_graphs: bfs");
         self.poison_unbound_closure_residuals();
+        prof.mark("    find_all_graphs: poison_unbound_closure_residuals");
     }
 
     /// Drop candidate graphs whose DirectCall residual cannot bind a
@@ -33204,6 +33299,101 @@ mod tests {
         assert_eq!(layout.fields[1].size, 3 * word);
         assert_eq!(layout.fields[1].flag, ArrayFlag::Struct);
         assert_eq!(layout.size, 6 * word);
+    }
+
+    #[test]
+    fn size_and_align_from_type_strings_matches_from_type_strings() {
+        let known_structs = HashSet::from([
+            "NestedInner".to_string(),
+            "RawHandle".to_string(),
+            "EmptyZst".to_string(),
+        ]);
+        let known_sizes = HashMap::from([
+            ("NestedInner".to_string(), 16usize),
+            ("EmptyZst".to_string(), 0usize),
+        ]);
+        let known_aligns = HashMap::from([
+            ("NestedInner".to_string(), 8usize),
+            ("EmptyZst".to_string(), 1usize),
+        ]);
+        let raw_alloc = HashSet::from(["RawHandle".to_string()]);
+        let ranks = HashMap::from([("cell".to_string(), crate::model::ImmutableRank::Immutable)]);
+        let nested_fields = HashMap::from([(
+            "NestedInner".to_string(),
+            vec![("a".into(), "i64".into()), ("b".into(), "i64".into())],
+        )]);
+
+        let cases: Vec<Vec<(String, String)>> = vec![
+            vec![],
+            vec![
+                ("flag".into(), "bool".into()),
+                ("count".into(), "i64".into()),
+            ],
+            vec![
+                ("typeptr".into(), "*const TypePtr".into()),
+                ("c__pad0".into(), "u32".into()),
+                ("zst".into(), "()".into()),
+                ("val".into(), "i64".into()),
+            ],
+            vec![
+                ("cell".into(), "u64".into()),
+                ("inner".into(), "NestedInner".into()),
+                ("raw".into(), "*mut RawHandle".into()),
+                ("tail".into(), "u8".into()),
+            ],
+            vec![
+                ("typeptr".into(), "NestedInner".into()),
+                ("empty".into(), "EmptyZst".into()),
+                ("x".into(), "u16".into()),
+            ],
+        ];
+        for fields in &cases {
+            let full = StructLayout::from_type_strings(
+                fields,
+                &known_structs,
+                &known_sizes,
+                &known_aligns,
+                &ranks,
+                &raw_alloc,
+                &nested_fields,
+            );
+            assert_eq!(
+                StructLayout::size_and_align_from_type_strings(
+                    fields,
+                    &known_structs,
+                    &known_sizes,
+                    &known_aligns,
+                    Some(&ranks),
+                    &raw_alloc,
+                ),
+                (full.size, full.align),
+                "mismatch for fields={fields:?}"
+            );
+            assert_eq!(
+                StructLayout::size_and_align_from_type_strings(
+                    fields,
+                    &known_structs,
+                    &known_sizes,
+                    &known_aligns,
+                    None,
+                    &raw_alloc,
+                ),
+                {
+                    let empty_ranks = HashMap::new();
+                    let full_none = StructLayout::from_type_strings(
+                        fields,
+                        &known_structs,
+                        &known_sizes,
+                        &known_aligns,
+                        &empty_ranks,
+                        &raw_alloc,
+                        &nested_fields,
+                    );
+                    (full_none.size, full_none.align)
+                },
+                "mismatch (no ranks) for fields={fields:?}"
+            );
+        }
     }
 
     /// Inlined nested Struct: Gc only when a FLAG_POINTER field is
