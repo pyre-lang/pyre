@@ -1258,8 +1258,9 @@ impl VirtualizableInfo {
         unsafe {
             if !matches!(self.read_token(obj_ptr), VableToken::None) {
                 self.force_now(obj_ptr, force_fn);
+                let live_ptr = majit_gc::gc_current_object_address(obj_ptr as usize) as *mut u8;
                 assert!(
-                    matches!(self.read_token(obj_ptr), VableToken::None),
+                    matches!(self.read_token(live_ptr), VableToken::None),
                     "virtualizable.py clear_vable_token must leave TOKEN_NONE"
                 );
             }
@@ -4213,14 +4214,9 @@ pub unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) 
             return obj_ptr;
         }
         vinfo.clear_vable_token(obj_ptr, |_token| {
-            let Some(clear_vable_ptr) = vinfo.clear_vable_ptr else {
-                // A machine that registered no force helper has no compiled
-                // activation to write back. `force_now`'s else arm must still
-                // leave TOKEN_NONE.
-                let token_ptr = obj_ptr.add(vinfo.token_offset) as *mut usize;
-                *token_ptr = 0;
-                return;
-            };
+            let clear_vable_ptr = vinfo.clear_vable_ptr.expect(
+                "virtualizable.py force_now: clear_vable_ptr not set for active compiled token",
+            );
             // `make_clear_vable_descr` declares `[Ref] -> Void` and
             // `frame_layout.rs` registers a function taking that word as `i64`;
             // spelling the pointee any other way mismatches the wasm32 signature
@@ -4229,11 +4225,7 @@ pub unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) 
             force(obj_ptr as i64);
         });
     }
-    if vinfo.clear_vable_ptr.is_some() {
-        unsafe { follow_forwarded_vable(obj_ptr) }
-    } else {
-        obj_ptr
-    }
+    unsafe { follow_forwarded_vable(obj_ptr) }
 }
 
 #[cfg(test)]
@@ -4277,23 +4269,64 @@ mod bh_clear_vable_token_inert_token_protocol {
     }
 
     // A real GC virtualizable keeps `token_offset > 0` (offset 0 is its type
-    // pointer). Its live token IS cleared, and the non-inert path is unchanged.
+    // pointer). A `TOKEN_TRACING_RESCALL` marker clears directly, while an
+    // active compiled-frame token invokes the registered `clear_vable_ptr`.
     #[test]
     fn clear_zeroes_a_real_heap_token_at_nonzero_offset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FORCED_PTR: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn clear_probe(obj_ptr: i64) {
+            FORCED_PTR.store(obj_ptr as usize, Ordering::SeqCst);
+            let probe = unsafe { &mut *(obj_ptr as usize as *mut TokenProbe) };
+            probe.token = 0;
+        }
+
+        let _test_gil = crate::test_gil();
+        let mut probe = TokenProbe {
+            first: 0xDEAD_BEEF,
+            token: token_tracing_rescall() as usize,
+        };
+        let token_off = std::mem::offset_of!(TokenProbe, token);
+        assert_ne!(token_off, 0, "a real vable_token never lands at offset 0");
+        let mut info = VirtualizableInfo::new(token_off);
+        let p = (&mut probe as *mut TokenProbe) as *mut u8;
+        unsafe { bh_clear_vable_token(&info, p) };
+        assert_eq!(probe.token, 0, "rescall token must be cleared");
+        assert_eq!(
+            probe.first, 0xDEAD_BEEF,
+            "the type-pointer word is untouched"
+        );
+
+        FORCED_PTR.store(0, Ordering::SeqCst);
+        probe.token = 0x1234;
+        info.set_clear_vable(
+            clear_probe as *const (),
+            VirtualizableInfo::make_clear_vable_descr(),
+        );
+        unsafe { bh_clear_vable_token(&info, p) };
+        assert_eq!(FORCED_PTR.load(Ordering::SeqCst), p as usize);
+        assert_eq!(
+            probe.token, 0,
+            "a nonzero heap token must be forced and cleared"
+        );
+        assert_eq!(
+            probe.first, 0xDEAD_BEEF,
+            "the type-pointer word is untouched"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "clear_vable_ptr")]
+    fn clear_panics_on_active_compiled_token_without_helper() {
         let _test_gil = crate::test_gil();
         let mut probe = TokenProbe {
             first: 0xDEAD_BEEF,
             token: 0x1234,
         };
         let token_off = std::mem::offset_of!(TokenProbe, token);
-        assert_ne!(token_off, 0, "a real vable_token never lands at offset 0");
         let info = VirtualizableInfo::new(token_off);
         let p = (&mut probe as *mut TokenProbe) as *mut u8;
         unsafe { bh_clear_vable_token(&info, p) };
-        assert_eq!(probe.token, 0, "a nonzero heap token must be cleared");
-        assert_eq!(
-            probe.first, 0xDEAD_BEEF,
-            "the type-pointer word is untouched"
-        );
     }
 }

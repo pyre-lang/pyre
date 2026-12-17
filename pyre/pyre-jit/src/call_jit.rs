@@ -7745,7 +7745,7 @@ fn create_self_recursive_callee_frame_impl_1_boxed(
     let boxed_arg = roots.get(base + 2);
     let frame_ptr =
         alloc_matched_self_recursive_frame(func_code, w_globals, &[boxed_arg], execution_context);
-    if majit_metainterp::majit_log_enabled() {
+    if !frame_ptr.is_null() && majit_metainterp::majit_log_enabled() {
         let f = unsafe { &*frame_ptr };
         eprintln!(
             "[jit][ca-frame] ptr={frame_ptr:p} locals=0x{:x} vsd={} boxed_arg=0x{passed_arg:x}",
