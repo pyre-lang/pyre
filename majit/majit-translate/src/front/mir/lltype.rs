@@ -6989,17 +6989,57 @@ pub(in crate::front::mir) fn fieldless_enum_raw_store_descr(
 pub(in crate::front::mir) fn discr_int_ty_raw_store(
     int_ty: &str,
 ) -> Option<(ValueType, usize, bool)> {
+    discr_int_ty_raw_store_for(int_ty, crate::layout::target_word_size())
+}
+
+pub(in crate::front::mir) fn discr_int_ty_raw_store_for(
+    int_ty: &str,
+    word: usize,
+) -> Option<(ValueType, usize, bool)> {
     Some(match int_ty {
         "i8" => (ValueType::Int, 1, true),
         "i16" => (ValueType::Int, 2, true),
         "i32" => (ValueType::Int, 4, true),
-        "i64" | "isize" => (ValueType::Int, 8, true),
+        "i64" => (ValueType::Int, 8, true),
+        "isize" => (ValueType::Int, word, true),
         "u8" => (ValueType::Unsigned, 1, false),
         "u16" => (ValueType::Unsigned, 2, false),
         "u32" => (ValueType::Unsigned, 4, false),
-        "u64" | "usize" => (ValueType::Unsigned, 8, false),
+        "u64" => (ValueType::Unsigned, 8, false),
+        "usize" => (ValueType::Unsigned, word, false),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod discr_int_ty_raw_store_tests {
+    use super::{ValueType, discr_int_ty_raw_store_for};
+
+    #[test]
+    fn discr_int_ty_raw_store_usize_is_the_target_word() {
+        for word in [4usize, 8] {
+            assert_eq!(
+                discr_int_ty_raw_store_for("usize", word),
+                Some((ValueType::Unsigned, word, false))
+            );
+            assert_eq!(
+                discr_int_ty_raw_store_for("isize", word),
+                Some((ValueType::Int, word, true))
+            );
+            assert_eq!(
+                discr_int_ty_raw_store_for("u64", word),
+                Some((ValueType::Unsigned, 8, false))
+            );
+            assert_eq!(
+                discr_int_ty_raw_store_for("i64", word),
+                Some((ValueType::Int, 8, true))
+            );
+            assert_eq!(
+                discr_int_ty_raw_store_for("i32", word),
+                Some((ValueType::Int, 4, true))
+            );
+        }
+    }
 }
 
 /// The crate-stripped `module::Enum` spelling of a fieldless enum `ty`,
