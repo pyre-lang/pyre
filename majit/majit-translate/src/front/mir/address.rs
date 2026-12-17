@@ -2667,6 +2667,16 @@ impl<'a> Lowering<'a> {
                 captured
             } else {
                 let arg_local = operand_local(Some(operand));
+                if let Some(local) = arg_local
+                    && (self.multi_assigned_locals.contains(&local)
+                        || (local >= 1
+                            && local <= self.body.locals.arg_count as usize
+                            && local_has_direct_write(self.body, self.llbc, local)))
+                {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
+                    )));
+                }
                 match self.classify_gc_mut_ref_arg(arg_local, Some(operand))? {
                     GcMutRefArg::WholeLocal(local) => {
                         let current = self

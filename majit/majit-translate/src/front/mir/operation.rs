@@ -7586,7 +7586,7 @@ impl<'a> Lowering<'a> {
                         // format interpolant stays the rust-heap header.
                         let mut operand_is_cell_addr = Vec::with_capacity(operands.len());
                         for op in &operands {
-                            if !self.operand_tuple_cell_fields(op).is_empty() {
+                            if !self.operand_or_borrow_tuple_cell_fields(op).is_empty() {
                                 return Err(LowerError::Unsupported(format!(
                                     "bb{mir_bb}: nesting a tuple with GC MutRef cell fields inside an aggregate is unsupported"
                                 )));
