@@ -6146,23 +6146,14 @@ impl OptContext {
             self.last_guard_idx = None;
         }
 
-        // optimizer.py `emit_guard_operation`: `self._last_guard_op and guard_op.getdescr() is
-        // None` — the whole test.  A recorded guard also has no descr until
-        // `invent_fail_descr_for_op` mints one, so it shares too: the shared
-        // guard resumes at the donor's position and the operations between
-        // them re-execute.  `_emit_operation` only keeps the chain across
-        // side-effect-free / guard / jit_debug / ovf operations, which is
-        // what makes that sound.  A cloned `rd_resume_position` of its own is
-        // then simply unused and must not gate the test.
+        // optimizer.py `emit_guard_operation` shares on `_last_guard_op and
+        // getdescr() is None` alone.  A copied leftover resumes through
+        // `prev` (`compile.py handle_fail` / `get_resumestorage(): return
+        // prev`) at the donor's start-of-opcode pc.
         // compile.py:925-926: GUARD_NOT_FORCED* must never share —
         // invent_fail_descr_for_op asserts copied_from_descr is None.
-        // `op.rd_resume_position() < 0`: see the same conjunct in
-        // `Optimizer::emit_guard_operation` — a guard that owns a recorded
-        // snapshot cannot inherit another's without replaying the recorded
-        // bytecode range, and its committed side effects with it.
         let can_share = self.last_guard_idx.is_some()
             && !op.has_descr()
-            && op.rd_resume_position() < 0
             && opnum != OpCode::GuardNotForced
             && opnum != OpCode::GuardNotForced2;
 

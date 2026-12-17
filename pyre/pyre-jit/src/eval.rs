@@ -17127,9 +17127,11 @@ fn handle_fail(
     // compile.py: must_compile() AND not stack_almost_full()
     if !should_bridge || stack_almost_full() {
         // compile.py `AbstractResumeGuardDescr.handle_fail` else-arm:
-        // `resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)`.
-        // No bridge tracing runs here, so there are no collecting bridge
-        // calls that need `savedata` or `raw_values` rooted up front.
+        // leftover `ResumeGuardCopiedDescr` passes `self.prev` into
+        // `resume_in_blackhole`; a unique `ResumeGuardDescr` passes `self`.
+        // `get_resumestorage()` hops copied → prev for numbering; `rd_locs`
+        // stay on the failing descr (`store_info_on_descr` /
+        // `get_latest_descr(deadframe)`).
         return (HandleFailOutcome::ResumeInBlackhole, savedata);
     }
 
@@ -17425,7 +17427,6 @@ pub(crate) fn resume_in_blackhole(
             fd.rd_numb().map_or(0, <[_]>::len)
         );
     }
-
     // `compile.py resume_in_blackhole` / `blackhole.py
     // _prepare_resume_from_failure` take the exception off this fail
     // descr (`cpu.grab_exc_value`). Pyre's residual helpers also write

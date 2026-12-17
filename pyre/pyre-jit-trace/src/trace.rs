@@ -705,6 +705,35 @@ fn abort_too_long_action() -> TraceAction {
     })
 }
 
+/// A reconstructed middle that crossed `trace_limit` still has to raise
+/// `SwitchToBlackhole(ABORT_TOO_LONG)`. `drive_middle_frame_and_thread`
+/// drops `DispatchError::TraceTooLong` as `P2Drain::MiddleDriveErr`; a
+/// helper middle's `transparent_helper_subwalk` path builds that error
+/// via `helper_too_long_result` without setting `WalkSession::trace_too_long`.
+/// Stamp the session here so the carrier drain's adopt uses
+/// [`WalkEndCommitLeg::TraceTooLong`] (`aborted_tracing(ABORT_TOO_LONG)`)
+/// instead of [`WalkEndCommitLeg::CarrierAbort`] (`ABORT_BRIDGE`).
+fn note_middle_drive_trace_too_long(
+    ctx: &TraceCtx,
+    session: &std::cell::RefCell<crate::jitcode_dispatch::WalkSession>,
+    error: &crate::jitcode_dispatch::DispatchError,
+) {
+    if !matches!(
+        error,
+        crate::jitcode_dispatch::DispatchError::TraceTooLong { .. }
+    ) {
+        return;
+    }
+    if session.borrow().trace_too_long {
+        return;
+    }
+    crate::state::note_root_trace_too_long(
+        ctx.current_merge_points_first_green_key_pair(),
+        ctx.resumekey_original_loop_token().cloned(),
+    );
+    session.borrow_mut().trace_too_long = true;
+}
+
 /// `pyjitpl.py` `opimpl_jit_force_quasi_immutable` raises
 /// `SwitchToBlackhole(ABORT_FORCE_QUASIIMMUT)` after the force ran.
 fn abort_force_quasi_immut_action() -> TraceAction {
@@ -1678,13 +1707,17 @@ pub(crate) fn pending_call_result_semantic_slot(
 ///
 /// An Int or Float dest is a typed register (`registers_i` / `registers_f`),
 /// not an operand-stack slot: `_setup_return_value_i` / `_setup_return_value_f`
-/// write only that bank. The post-call valuestackdepth is still published,
-/// because the residual consumed its arguments. There is no separate concrete
-/// register image on the bridge sym; the injected `OpRef` is the box, matching
-/// the Ref arm which stores the result box without a companion concrete write.
+/// write only that bank. Post-call valuestackdepth is the after-residual
+/// twin keyed at the CALL (`pyjitpl.py` `capture_resumedata` /
+/// `get_list_of_active_boxes(in_a_call=True)`). There is no separate
+/// concrete register image on the bridge sym; the injected `OpRef` is the
+/// box, matching the Ref arm which stores the result box without a
+/// companion concrete write.
 ///
-/// Returns `false` (caller declines the compile) when the register or the
-/// post-call depth is unresolved.
+/// Returns `false` (caller declines the compile) when the destination
+/// register is unresolved. `MIFrame.make_result_of_lastop` writes dest
+/// only; a missing after-residual twin keeps the snapshot valuestackdepth
+/// already captured at the trailing `-live-`.
 fn inject_root_call_result<Sym: WalkSym>(
     sym: &mut Sym,
     root_pc: usize,
@@ -1720,38 +1753,38 @@ fn inject_root_call_result<Sym: WalkSym>(
                         }
                         bridge_regs.set(result_reg, result);
                     }
-                    let Some(post_call_depth) = payload
+                    // One source: the after-residual twin at the CALL
+                    // (`capture_resumedata` after the CALL). A miss keeps the
+                    // snapshot depth (`make_result_of_lastop` writes dest only).
+                    if let Some(post_call_depth) = payload
                         .depth_after_residual_for_jitcode_pc(call_pc)
                         .map(usize::from)
-                    else {
-                        return false;
-                    };
-                    // An empty post-call operand stack means the Python operation discards
-                    // the result: only the register holds it.
-                    match pending_call_result_semantic_slot(nlocals, post_call_depth) {
-                        None => {}
-                        Some(semantic_result_slot) if semantic_result_slot < nlocals => {
-                            if let Some(locals) = sym.bridge_local_oprefs_mut().as_mut() {
-                                if locals.len() <= semantic_result_slot {
-                                    locals.resize(semantic_result_slot + 1, majit_ir::OpRef::NONE);
+                    {
+                        match pending_call_result_semantic_slot(nlocals, post_call_depth) {
+                            None => {}
+                            Some(semantic_result_slot) if semantic_result_slot < nlocals => {
+                                if let Some(locals) = sym.bridge_local_oprefs_mut().as_mut() {
+                                    if locals.len() <= semantic_result_slot {
+                                        locals.resize(
+                                            semantic_result_slot + 1,
+                                            majit_ir::OpRef::NONE,
+                                        );
+                                    }
+                                    locals.set(semantic_result_slot, result);
                                 }
-                                locals.set(semantic_result_slot, result);
+                            }
+                            Some(semantic_result_slot) => {
+                                let slot = semantic_result_slot - nlocals;
+                                let bridge =
+                                    sym.bridge_stack_oprefs_mut().get_or_insert_with(Vec::new);
+                                if bridge.len() <= slot {
+                                    bridge.resize(slot + 1, majit_ir::OpRef::NONE);
+                                }
+                                bridge.set(slot, result);
                             }
                         }
-                        Some(semantic_result_slot) => {
-                            let slot = semantic_result_slot - nlocals;
-                            let bridge = sym.bridge_stack_oprefs_mut().get_or_insert_with(Vec::new);
-                            if bridge.len() <= slot {
-                                bridge.resize(slot + 1, majit_ir::OpRef::NONE);
-                            }
-                            bridge.set(slot, result);
-                        }
+                        sym.set_valuestackdepth(nlocals + post_call_depth);
                     }
-                    // `MIFrame.make_result_of_lastop` both stores the value and advances the
-                    // caller's stack pointer.  Without the matching depth update,
-                    // `init_symbolic` sizes its resumed stack from the pre-call depth and
-                    // truncates the just-injected top slot.
-                    sym.set_valuestackdepth(nlocals + post_call_depth);
                     true
                 }
                 crate::jitcode_dispatch::CallResultRegister::Reg(
@@ -1760,9 +1793,8 @@ fn inject_root_call_result<Sym: WalkSym>(
                 ) => {
                     // `_setup_return_value_i` / `_setup_return_value_f`: the dest is a
                     // typed register color, not a Python operand-stack slot, so skip the
-                    // Ref semantic-slot write into locals/stack. Still publish post-call
-                    // valuestackdepth: the residual consumed its args and `init_symbolic`
-                    // sizes the resumed stack from this depth.
+                    // Ref semantic-slot write into locals/stack. Post-call
+                    // valuestackdepth is the after-residual twin at this CALL.
                     let regs = if bank == 'i' {
                         sym.registers_i_mut()
                     } else {
@@ -1781,25 +1813,23 @@ fn inject_root_call_result<Sym: WalkSym>(
     }
 }
 
-// Post-call operand-stack depth for a root inject whose dest is not a Ref
-// operand-stack slot (`'i'` / `'f'` / `'v'`).
+/// Post-call operand-stack depth for a root inject whose dest is not a Ref
+/// operand-stack slot (`'i'` / `'f'` / `'v'`).
+///
+/// `MIFrame.make_result_of_lastop` (`blackhole.py`) writes dest only.
+/// Post-call valuestackdepth is the after-residual twin keyed at the CALL
+/// (`pyjitpl.py` `capture_resumedata` /
+/// `get_list_of_active_boxes(in_a_call=True)`). A miss keeps the snapshot
+/// depth already captured at the trailing `-live-`.
 fn publish_root_post_call_depth<Sym: WalkSym>(
     sym: &mut Sym,
     payload: &crate::PyJitCode,
     call_pc: usize,
 ) -> bool {
-    let Some(post_call_depth) = payload
-        .depth_after_residual_for_jitcode_pc(call_pc)
-        .map(usize::from)
-        .map(|depth| depth.max(1))
-    else {
-        return false;
-    };
-    let nlocals = sym.nlocals();
-    // `_setup_return_value_i` / `_setup_return_value_f` already stored the
-    // typed result register. `MIFrame.make_result_of_lastop` also advances
-    // the caller stack pointer, including a zero pre-push depth.
-    sym.set_valuestackdepth(nlocals + post_call_depth);
+    if let Some(depth) = payload.depth_after_residual_for_jitcode_pc(call_pc) {
+        let nlocals = sym.nlocals();
+        sym.set_valuestackdepth(nlocals + usize::from(depth));
+    }
     true
 }
 
@@ -2356,13 +2386,29 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
     // leaving whatever the adopt installs intact.
     crate::jitcode_dispatch::fbw_finish_payload_reset();
     let crossed_inline_subwalk = session.borrow().crossed_inline_subwalk;
+    // Re-read before adopt: a middle walked after the deepest return can be
+    // the frame that crossed `trace_limit`. Adopt with `TraceTooLong` so
+    // `aborted_tracing` counts `ABORT_TOO_LONG` (`blackhole_if_trace_too_long`);
+    // `CarrierAbort` is `ABORT_BRIDGE` and would mis-count that raise.
+    let trace_too_long = session.borrow().trace_too_long
+        || matches!(
+            walk,
+            Some(Err(
+                crate::jitcode_dispatch::DispatchError::TraceTooLong { .. }
+            ))
+        );
+    let commit_leg = if trace_too_long {
+        WalkEndCommitLeg::TraceTooLong
+    } else {
+        WalkEndCommitLeg::CarrierAbort
+    };
     let adopted = crate::jitcode_dispatch::fbw_executed_effect_count() != effects_at_entry
         && try_adopt_blackhole(
             flush_committed,
             meta,
             live_root_addr,
             live_root_addr,
-            WalkEndCommitLeg::CarrierAbort,
+            commit_leg,
             crossed_inline_subwalk,
         );
     if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
@@ -2371,17 +2417,6 @@ fn drive_bridge_carrier_walk<Sym: WalkSym>(
             crate::jitcode_dispatch::fbw_executed_effect_count() - effects_at_entry,
         );
     }
-    // Re-read: a middle walked after the deepest return can be the frame
-    // that crossed `trace_limit`. Its raise must not record another leave,
-    // and a failed adopt replays from the guard, so the concrete chain this
-    // walk entered has to be back where `enter` found it.
-    let trace_too_long = session.borrow().trace_too_long
-        || matches!(
-            walk,
-            Some(Err(
-                crate::jitcode_dispatch::DispatchError::TraceTooLong { .. }
-            ))
-        );
     if adopted {
         // `try_adopt_blackhole` mirrors `convert_and_run_from_pyjitpl` and can
         // finish the root frame with `DoneWithThisFrame*`; it records that
@@ -3024,6 +3059,7 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
                     "P2Drain::MiddleCatchDriveFailed/SegmentTrace"
                 }
                 Some(Err(error)) => {
+                    note_middle_drive_trace_too_long(ctx, session, error);
                     if crate::jitcode_dispatch::fbw_debug_abort_enabled() {
                         eprintln!(
                             "[p2-drain] MiddleCatchDriveFailed/Err variant={} pc={}",
@@ -3301,6 +3337,9 @@ fn walk_transparent_helper_middle<Sym: WalkSym>(
             _,
         ))) => Some(Err((raised, raised_concrete))),
         _ => {
+            if let Some(Err(error)) = &middle_walk {
+                note_middle_drive_trace_too_long(ctx, session, error);
+            }
             crate::jitcode_dispatch::census_record("P2Drain::HelperMiddleWalkFailed");
             None
         }
@@ -3370,6 +3409,9 @@ fn walk_transparent_helper_middle_from_handler<Sym: WalkSym>(
             _,
         ))) => Some(Err((raised, raised_concrete))),
         _ => {
+            if let Some(Err(error)) = &middle_walk {
+                note_middle_drive_trace_too_long(ctx, session, error);
+            }
             crate::jitcode_dispatch::census_record("P2Drain::HelperMiddleCatchDriveFailed");
             None
         }
@@ -3556,7 +3598,8 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
             crate::jitcode_dispatch::census_record("P2Drain::MiddleDriveVoid");
             None
         }
-        Some(Err(_)) => {
+        Some(Err(error)) => {
+            note_middle_drive_trace_too_long(ctx, session, &error);
             crate::jitcode_dispatch::census_record("P2Drain::MiddleDriveErr");
             None
         }
@@ -8820,7 +8863,10 @@ mod tests {
         vec![byte, 0, 0, 0, 0, dest]
     }
 
-    fn inject_root_fixture(code: Vec<u8>) -> (Box<crate::state::JitCode>, crate::state::PyreSym) {
+    fn inject_root_fixture_with_depth(
+        code: Vec<u8>,
+        depth_twin: Vec<(usize, Option<u16>)>,
+    ) -> (Box<crate::state::JitCode>, crate::state::PyreSym) {
         let runtime_jc = majit_metainterp::jitcode::JitCode::new("inject_root_call_result");
         runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
             code,
@@ -8828,7 +8874,7 @@ mod tests {
             ..Default::default()
         });
         let mut metadata = crate::PyJitCodeMetadata::degenerate();
-        metadata.depth_after_residual_marker_by_jit_pc = vec![(0, Some(1))];
+        metadata.depth_after_residual_marker_by_jit_pc = depth_twin;
         let pyjit = crate::PyJitCode::from_parts(
             std::sync::Arc::new(runtime_jc),
             metadata,
@@ -8843,6 +8889,10 @@ mod tests {
         let mut sym = crate::state::PyreSym::new_uninit(majit_ir::OpRef::NONE);
         sym.jitcode = &*wrapper as *const crate::state::JitCode;
         (wrapper, sym)
+    }
+
+    fn inject_root_fixture(code: Vec<u8>) -> (Box<crate::state::JitCode>, crate::state::PyreSym) {
+        inject_root_fixture_with_depth(code, vec![(0, Some(1))])
     }
 
     #[test]
@@ -8866,6 +8916,40 @@ mod tests {
         assert!(
             sym.bridge_stack_oprefs.is_none(),
             "an int dest is a typed register, not an operand-stack slot"
+        );
+    }
+
+    #[test]
+    fn inject_root_call_result_uses_depth_twin_at_inline_call_pc() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // The after-residual twin is keyed at the `inline_call` pc
+        // (`capture_resumedata` after the CALL). A block-head key at 0 is
+        // not this CALL.
+        let dest = 0_u8;
+        let live = crate::state::op_live();
+        let inline = *crate::jitcode_runtime::insns_opname_to_byte()
+            .get("inline_call_r_i/dR>i")
+            .expect("inline_call_r_i/dR>i must be in the insns table");
+        // live/ (3) + inline_call descr=0 R=[] dest (5) + live/ (3)
+        let code = vec![live, 0, 0, inline, 0, 0, 0, dest, live, 0, 0];
+        let root_pc = 8usize;
+        let call_pc = 3usize;
+        let (_wrapper, mut sym) =
+            inject_root_fixture_with_depth(code, vec![(0, Some(1)), (call_pc, Some(4))]);
+        sym.valuestackdepth = 2;
+        let result = majit_ir::OpRef::const_int(1);
+        assert!(
+            super::inject_root_call_result(&mut sym, root_pc, result),
+            "int dest at the trailing -live- writes dest and the CALL twin"
+        );
+        assert_eq!(
+            sym.registers_i.get(dest as usize).copied(),
+            Some(result),
+            "make_result_of_lastop writes registers_i[color]"
+        );
+        assert_eq!(
+            sym.valuestackdepth, 4,
+            "post-call depth is the exact twin at the inline_call pc"
         );
     }
 
