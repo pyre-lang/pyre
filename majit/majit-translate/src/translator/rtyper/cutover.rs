@@ -21665,6 +21665,7 @@ mod tests {
                 fun_decl_id: None,
                 generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );
@@ -21697,6 +21698,7 @@ mod tests {
                 fun_decl_id: None,
                 generic_rust_args: Vec::new(),
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );

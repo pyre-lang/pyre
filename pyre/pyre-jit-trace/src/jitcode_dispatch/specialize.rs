@@ -1619,6 +1619,41 @@ pub(crate) fn walker_apparent_super_class(
     })
 }
 
+/// [`ApparentSuperClass`] with its GC words boxed as `history.py` `ConstPtr`s.
+/// A guard recorded between the lookup and the proof can minor-collect; the
+/// box is forwarded, the copy is not.
+#[derive(Clone, Copy)]
+pub(crate) struct ApparentSuperClassBox {
+    objtype: OpRef,
+    receiver_type: OpRef,
+    receiver_map: OpRef,
+}
+
+impl ApparentSuperClassBox {
+    pub(crate) fn new<Sym: WalkSym>(
+        ctx: &mut WalkContext<'_, '_, Sym>,
+        apparent: ApparentSuperClass,
+    ) -> Self {
+        Self {
+            objtype: ctx.trace_ctx.const_ref(apparent.objtype as i64),
+            receiver_type: ctx.trace_ctx.const_ref(apparent.receiver_type as i64),
+            receiver_map: ctx.trace_ctx.const_ref(apparent.receiver_map as i64),
+        }
+    }
+
+    pub(crate) fn reload<Sym: WalkSym>(
+        self,
+        ctx: &mut WalkContext<'_, '_, Sym>,
+    ) -> ApparentSuperClass {
+        ApparentSuperClass {
+            objtype: walker_const_ref_object(ctx, self.objtype),
+            receiver_type: walker_const_ref_object(ctx, self.receiver_type),
+            receiver_map: walker_const_ref_object(ctx, self.receiver_map)
+                as pyre_interpreter::objspace::std::mapdict::MapRef,
+        }
+    }
+}
+
 /// Emit the proof corresponding to an ordinary traced
 /// `obj.__class__` class-attribute read and return the promoted apparent type.
 pub(crate) fn walker_guard_apparent_super_class<Sym: WalkSym>(
@@ -3879,13 +3914,22 @@ pub(crate) fn try_walker_specialize_load_super_attr<Sym: WalkSym>(
         } else {
             return Ok(None);
         };
-    let Some(binding) = super_attr_binding(w_descr, concrete_self, class_mode) else {
+    let Some(mut binding) = super_attr_binding(w_descr, concrete_self, class_mode) else {
         return Ok(None);
     };
 
     // Which callable `super` names and which class the walk starts after are
-    // both baked into the emitted body, so both are pinned.
+    // both baked into the emitted body, so both are pinned.  The guard can
+    // minor-collect, so every later operand is re-read from its box.
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let binding_box = SuperAttrBindingBox::new(ctx, w_descr, &binding);
+    let apparent_box = apparent.map(|apparent| ApparentSuperClassBox::new(ctx, apparent));
     walker_guard_stamped_ref_unless_const(ctx, op_pc, global_super, concrete_super)?;
+    let concrete_cls = live_box_ref(ctx, cls, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let w_descr = binding_box.reload(ctx, &mut binding);
+    let apparent = apparent_box.map(|apparent| apparent.reload(ctx));
     let value_op = if let Some(apparent) = apparent {
         walker_emit_apparent_super_attr_result(
             ctx,
@@ -3931,6 +3975,57 @@ enum SuperAttrBinding {
         bind_to_class: bool,
         slot_pin: Option<majit_ir::DescrRef>,
     },
+}
+
+/// The GC words of a `super` lookup answer boxed as `history.py` `ConstPtr`s.
+/// The guards between the lookup and the bind can minor-collect; the boxes are
+/// forwarded, the copies inside [`SuperAttrBinding`] are not.
+struct SuperAttrBindingBox {
+    w_descr: OpRef,
+    value: OpRef,
+    header: Option<OpRef>,
+}
+
+impl SuperAttrBindingBox {
+    fn new<Sym: WalkSym>(
+        ctx: &mut WalkContext<'_, '_, Sym>,
+        w_descr: pyre_object::PyObjectRef,
+        binding: &SuperAttrBinding,
+    ) -> Self {
+        let (value, header) = match binding {
+            SuperAttrBinding::Constant { value, .. } => (*value, None),
+            SuperAttrBinding::Method {
+                w_function, header, ..
+            } => (*w_function, Some(header.1)),
+        };
+        Self {
+            w_descr: ctx.trace_ctx.const_ref(w_descr as i64),
+            value: ctx.trace_ctx.const_ref(value as i64),
+            header: header.map(|header| ctx.trace_ctx.const_ref(header as i64)),
+        }
+    }
+
+    /// Write the forwarded words back into `binding` and answer the live
+    /// descriptor.
+    fn reload<Sym: WalkSym>(
+        &self,
+        ctx: &mut WalkContext<'_, '_, Sym>,
+        binding: &mut SuperAttrBinding,
+    ) -> pyre_object::PyObjectRef {
+        let live = walker_const_ref_object(ctx, self.value);
+        match binding {
+            SuperAttrBinding::Constant { value, .. } => *value = live,
+            SuperAttrBinding::Method {
+                w_function, header, ..
+            } => {
+                *w_function = live;
+                if let Some(header_const) = self.header {
+                    header.1 = walker_const_ref_object(ctx, header_const);
+                }
+            }
+        }
+        walker_const_ref_object(ctx, self.w_descr)
+    }
 }
 
 /// Classify the exact descriptor shapes for which PyPy's
@@ -4069,8 +4164,9 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
     objtype: pyre_object::PyObjectRef,
     w_descr: pyre_object::PyObjectRef,
     class_mode: bool,
-    binding: SuperAttrBinding,
+    mut binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
+    let binding_box = SuperAttrBindingBox::new(ctx, w_descr, &binding);
     let objtype_const = walker_emit_super_attr_lookup_guards(
         ctx,
         op_pc,
@@ -4081,6 +4177,9 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
         objtype,
         class_mode,
     )?;
+    let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let w_descr = binding_box.reload(ctx, &mut binding);
 
     walker_emit_super_attr_binding(
         ctx,
@@ -4104,21 +4203,22 @@ fn walker_emit_super_attr_binding<Sym: WalkSym>(
     objtype: pyre_object::PyObjectRef,
     objtype_const: OpRef,
     w_descr: pyre_object::PyObjectRef,
-    binding: SuperAttrBinding,
+    mut binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
     let slot_pin = match &binding {
         SuperAttrBinding::Constant { slot_pin, .. } | SuperAttrBinding::Method { slot_pin, .. } => {
             slot_pin.clone()
         }
     };
+    // The slot pin can minor-collect: box the binding's words before it.
+    let binding_box = SuperAttrBindingBox::new(ctx, w_descr, &binding);
     if let Some(field) = slot_pin {
         walker_pin_descriptor_slot(ctx, op_pc, w_descr, field)?;
     }
+    binding_box.reload(ctx, &mut binding);
 
     let (w_function, method_header, bind_to_class) = match binding {
-        SuperAttrBinding::Constant { value, .. } => {
-            return Ok(ctx.trace_ctx.const_ref(value as i64));
-        }
+        SuperAttrBinding::Constant { .. } => return Ok(binding_box.value),
         SuperAttrBinding::Method {
             w_function,
             header,
@@ -4217,17 +4317,24 @@ fn walker_emit_apparent_super_attr_result<Sym: WalkSym>(
     concrete_cls: pyre_object::PyObjectRef,
     apparent: ApparentSuperClass,
     w_descr: pyre_object::PyObjectRef,
-    binding: SuperAttrBinding,
+    mut binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
+    let apparent_box = ApparentSuperClassBox::new(ctx, apparent);
+    let binding_box = SuperAttrBindingBox::new(ctx, w_descr, &binding);
     walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
+    let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
+    let apparent = apparent_box.reload(ctx);
     let objtype_const =
         walker_guard_apparent_super_class(ctx, op_pc, self_obj, concrete_self, apparent)?;
+    let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let w_descr = binding_box.reload(ctx, &mut binding);
     walker_emit_super_attr_binding(
         ctx,
         op_pc,
         self_obj,
         concrete_self,
-        apparent.objtype,
+        objtype,
         objtype_const,
         w_descr,
         binding,
@@ -4251,9 +4358,13 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
     // The class the walk starts after is baked into the emitted body.
     // A virtual proxy's `super_type` field is already that constant; a
     // second GUARD_VALUE of the GETFIELD box is a tautology.
-    walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
-
+    //
+    // Intern `objtype` before that guard, which can minor-collect
+    // (`history.py` `ConstPtr`), and re-read both copies after it.
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
     if class_mode {
         // `_super_check`'s first arm: the receiver is the class whose MRO is
         // walked.  Pin that class object itself; its `w_class` is a metaclass
@@ -4358,10 +4469,12 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
     }) else {
         return Ok(None);
     };
-    let Some(binding) = super_attr_binding(w_descr, concrete_self, class_mode) else {
+    let Some(mut binding) = super_attr_binding(w_descr, concrete_self, class_mode) else {
         return Ok(None);
     };
 
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let binding_box = SuperAttrBindingBox::new(ctx, w_descr, &binding);
     let (self_op, cls_op) = walker_guard_and_read_super_proxy(
         ctx,
         op_pc,
@@ -4371,6 +4484,11 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
+    // The proxy guards and reads can minor-collect.
+    let concrete_self = live_box_ref(ctx, self_op, concrete_self);
+    let concrete_cls = live_box_ref(ctx, cls_op, concrete_cls);
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let w_descr = binding_box.reload(ctx, &mut binding);
     let value_op = walker_emit_super_attr_result(
         ctx,
         op_pc,
@@ -4408,15 +4526,18 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     concrete_objtype: pyre_object::PyObjectRef,
 ) -> Result<(OpRef, OpRef), DispatchError> {
     let super_type_addr = &pyre_object::descriptor::SUPER_TYPE as *const _ as i64;
+    // Each guard and field read below can minor-collect: box the operands
+    // first and re-read each one where it is used.
+    let proxy_w_class_const = ctx.trace_ctx.const_ref(proxy_w_class as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let objtype_const = ctx.trace_ctx.const_ref(concrete_objtype as i64);
     walker_guard_stamped_class(ctx, op_pc, obj, super_type_addr)?;
+    let proxy_w_class = walker_const_ref_object(ctx, proxy_w_class_const);
     walker_guard_exact_w_class(ctx, op_pc, obj, proxy_w_class)?;
-    let cls_op = walker_read_super_field(
-        ctx,
-        obj,
-        crate::descr::super_start_type_descr(),
-        concrete_cls,
-    );
-    let self_op = walker_read_super_field(ctx, obj, crate::descr::super_obj_descr(), concrete_self);
+    let cls_op =
+        walker_read_super_field(ctx, obj, crate::descr::super_start_type_descr(), cls_const);
+    let self_op = walker_read_super_field(ctx, obj, crate::descr::super_obj_descr(), self_const);
     // `w_objtype` is the class the suffix walk answers with, and on a proxy it
     // is a stored word rather than something derived from the receiver, so it
     // is pinned where it is read.  This is the whole of the proof for the
@@ -4426,12 +4547,13 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
         ctx,
         obj,
         crate::descr::super_obj_type_descr(),
-        concrete_objtype,
+        objtype_const,
     );
     // A virtual proxy answers this field from its own SetfieldGc cache as
     // the constant `emit_super_proxy` stored.  A second GUARD_VALUE of that
     // word is a tautology; `walker_ref_box_is` sees the forwarded constant
     // even when the opref itself is still the GETFIELD box.
+    let concrete_objtype = walker_const_ref_object(ctx, objtype_const);
     walker_guard_stamped_ref_unless_is(ctx, op_pc, objtype_op, concrete_objtype)?;
     Ok((self_op, cls_op))
 }
@@ -4442,14 +4564,16 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
 /// A virtual proxy answers out of its own `SetfieldGc` cache and the operand
 /// comes back already concrete; a materialised one records a `GETFIELD_GC_R`
 /// whose live load may be absent, and the walk cannot continue on a box with
-/// no concrete half.
+/// no concrete half.  The value arrives as a `ConstPtr` because recording the
+/// `GETFIELD_GC_R` can minor-collect.
 fn walker_read_super_field<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     proxy: OpRef,
     descr: majit_ir::DescrRef,
-    concrete: pyre_object::PyObjectRef,
+    concrete_const: OpRef,
 ) -> OpRef {
     let op = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, proxy, descr);
+    let concrete = walker_const_ref_object(ctx, concrete_const);
     if !matches!(
         ctx.trace_ctx.box_value(op),
         Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE
@@ -4545,8 +4669,15 @@ pub(crate) fn try_walker_specialize_two_arg_super_call<Sym: WalkSym>(
 
     let cls_op = r_args[2];
     let obj_op = r_args[3];
-    // Which callable `super` names is baked into the emitted body.
+    // Which callable `super` names is baked into the emitted body.  The guard
+    // can minor-collect, so every later operand is re-read from its box.
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let apparent_box = apparent.map(|apparent| ApparentSuperClassBox::new(ctx, apparent));
     walker_guard_stamped_ref(ctx, op.pc, r_args[0], concrete_callable)?;
+    let concrete_cls = live_box_ref(ctx, cls_op, concrete_cls);
+    let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let apparent = apparent_box.map(|apparent| apparent.reload(ctx));
     let proxy_op = if let Some(apparent) = apparent {
         walker_emit_apparent_super_proxy(
             ctx,
@@ -4594,8 +4725,12 @@ fn walker_emit_super_proxy<Sym: WalkSym>(
     objtype: pyre_object::PyObjectRef,
     class_mode: bool,
 ) -> Result<OpRef, DispatchError> {
-    let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
+    // Intern `objtype` before the first guard, which can minor-collect, and
+    // re-read both copies after it.
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
+    let objtype = walker_const_ref_object(ctx, objtype_const);
+    let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
     if class_mode {
         // descriptor.py `_super_check`'s first arm returns `w_obj_or_type`
         // itself.  Pin that class object: guarding its physical TYPE_TYPE
@@ -4615,6 +4750,7 @@ fn walker_emit_super_proxy<Sym: WalkSym>(
         // Cached: the following `load_attr_on_super` lookup re-reads this
         // slot, and an uncached GETFIELD made that a second per-iteration
         // GUARD_VALUE of the same word.
+        let objtype = walker_const_ref_object(ctx, objtype_const);
         walker_pin_instance_w_class(ctx, op_pc, obj_op, objtype)?;
     }
     // A `__bases__` reassignment anywhere in the selected class's ancestry
@@ -4645,7 +4781,10 @@ fn walker_emit_apparent_super_proxy<Sym: WalkSym>(
     concrete_obj: pyre_object::PyObjectRef,
     apparent: ApparentSuperClass,
 ) -> Result<OpRef, DispatchError> {
+    let apparent_box = ApparentSuperClassBox::new(ctx, apparent);
     let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
+    let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
+    let apparent = apparent_box.reload(ctx);
     let objtype_const =
         walker_guard_apparent_super_class(ctx, op_pc, obj_op, concrete_obj, apparent)?;
     walker_emit_super_proxy_storage(
@@ -17430,7 +17569,7 @@ fn run_codewriter_helper_inline_call_body<Sym: WalkSym>(
 /// is the box the minor collector updates; this local is not.
 /// `history.py` `ConstPtr.value` of a box `const_ref` minted: the word the
 /// collector forwarded, where a raw copy taken before a guard is stale.
-fn walker_const_ref_object<Sym: WalkSym>(
+pub(crate) fn walker_const_ref_object<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op: OpRef,
 ) -> pyre_object::PyObjectRef {

@@ -22253,8 +22253,15 @@ mod tests {
         let decline_before = crate::mc_diag(84);
         let no_handoff_before = crate::mc_diag(79);
         let mut state = SeededDeclineState;
-        let resume =
-            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
         assert!(
             crate::mc_diag(84) > decline_before,
             "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"

@@ -11323,8 +11323,9 @@ mod tests {
         assert!(
             super::ll_dict_lookup_trampoline_word(
                 &d,
+                present,
                 super::ll_dict_hash_of_word(&d, present),
-                present
+                pyre_object::rordereddict::FLAG_LOOKUP
             ) >= 0
         );
         assert!(!super::ll_dict_contains_trampoline_word(
