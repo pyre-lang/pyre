@@ -390,12 +390,22 @@ opt-level = 1
 # optimisation even as build dependencies; a named package outranks
 # `build-override`. Measured on the pinned LLBC set: 7.52e11 -> 6.34e11
 # instructions retired for one prepass run.
+#
+# `codegen-units = 16` on these build/test-only crates (never linked into the
+# runtime `pyre-dynasm`, `pyre-cranelift`, or `pyre-wasm` binaries) avoids
+# inheriting `[profile.release]`'s `codegen-units = 1`: measured on Apple
+# Silicon, `majit-translate --release` drops from 5m 05s (350s CPU) to
+# 1m 06s (159s CPU), a 4.6x wall speedup for `dispatcher-graph-linux` (which
+# dropped 25m 38s -> 21m 05s in CI) and local release translator tests.
 [profile.release.package.majit-translate]
 opt-level = 3
+codegen-units = 16
 [profile.release.package.majit-charon-reader]
 opt-level = 3
+codegen-units = 16
 [profile.release.package.serde_json]
 opt-level = 3
+codegen-units = 16
 
 [profile.dev.build-override]
 opt-level = 1
