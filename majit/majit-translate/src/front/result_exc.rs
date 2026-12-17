@@ -3351,8 +3351,6 @@ fn install_exception_sum_match(
     if let Some(pos) = plan.ok_pos {
         collapse_pos0_read(graph, plan.ok_target, pos, &name)?;
     }
-    let exc_type = graph.alloc_value_var();
-    let exc_value = graph.alloc_value_var();
     rewrite_match_shell_union(
         graph,
         &union,
@@ -3373,7 +3371,12 @@ fn install_exception_sum_match(
         None,
     )];
     for handler in plan.handlers {
-        let (target, args, exitcase) = if handler.reraise {
+        // `BlockRecorder.guessexception`: each case mints its own
+        // `last_exc_value`; `last_exception` is `Constant(case)` unless
+        // `case is Exception`.
+        let exc_value = graph.alloc_value_var();
+        let (target, args, exitcase, last_exception) = if handler.reraise {
+            let exc_type = graph.alloc_value_var();
             (
                 graph.exceptblock,
                 vec![
@@ -3381,15 +3384,17 @@ fn install_exception_sum_match(
                     LinkArg::Value(exc_value.clone()),
                 ],
                 Some(crate::model::exception_exitcase()),
+                LinkArg::Value(exc_type),
             )
         } else if let Some(host) = handler.class_host {
-            // `Constant(cls)`: the harvested class object, not a fresh
-            // `ClassDef`. `Link::new_mixed` leaves `llexitcase` unset.
+            // Harvested class object, not a fresh `ClassDef`.
+            // `Link::new_mixed` leaves `llexitcase` unset.
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
             (
                 handler.target,
                 args,
-                Some(ExitCase::Const(ConstValue::HostObject(host))),
+                Some(ExitCase::Const(ConstValue::HostObject(host.clone()))),
+                LinkArg::Const(Constant::new(ConstValue::HostObject(host))),
             )
         } else {
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
@@ -3397,11 +3402,12 @@ fn install_exception_sum_match(
                 handler.target,
                 args,
                 Some(crate::model::error_carrier_exitcase()),
+                LinkArg::Value(graph.alloc_value_var()),
             )
         };
         let mut link = Link::new_mixed(args, target, exitcase);
-        link.last_exception = Some(LinkArg::Value(exc_type.clone()));
-        link.last_exc_value = Some(LinkArg::Value(exc_value.clone()));
+        link.last_exception = Some(last_exception);
+        link.last_exc_value = Some(LinkArg::Value(exc_value));
         exits.push(link);
     }
     graph.set_control_flow_metadata(BlockId(call_block), Some(ExitSwitch::LastException), exits);
@@ -9256,8 +9262,8 @@ fn defined_in(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
             .any(|op| op.result.as_ref() == Some(var))
 }
 
-/// Walk a unique-pred chain from `block` towards `target`, keeping
-/// constants as constants (`unsimplify.py` `split_block.get_new_name`).
+/// [`back_sub_arg_to_from`] using every stored predecessor
+/// (`predecessor_exits`).
 fn back_sub_arg_to(
     graph: &FunctionGraph,
     block: usize,
@@ -9277,35 +9283,72 @@ fn back_sub_arg_to_reachable(
     back_sub_arg_to_from(graph, block, arg, target, reachable_predecessor_exits)
 }
 
+/// Iterative worklist from `block` towards `target`, keeping constants
+/// as constants (`unsimplify.py` `split_block.get_new_name`). Several
+/// predecessors merge like `FrameState.union` / `union`: the value
+/// every incoming path agrees on is kept; a real phi is rejected.
+/// Pending `(block, Variable)` nodes are a worklist like
+/// `FlowContext.build_flow`; a node already seen is skipped the way
+/// `mergeblock` reuses a matching state. Every non-leaf is an inputarg
+/// rename, so the start value is the union of the leaves; a cycle of
+/// renames adds none, and an op result fails the inputarg check.
 fn back_sub_arg_to_from(
     graph: &FunctionGraph,
-    mut block: usize,
-    mut arg: LinkArg,
+    block: usize,
+    arg: LinkArg,
     target: usize,
     preds_of: fn(&FunctionGraph, usize) -> Vec<(usize, usize)>,
 ) -> Option<LinkArg> {
-    for _ in 0..=graph.blocks.len() {
-        match arg {
-            c @ LinkArg::Const(_) => return Some(c),
-            LinkArg::Value(var) => {
-                if block == target {
-                    return defined_in(graph, block, &var).then_some(LinkArg::Value(var));
+    let LinkArg::Value(start) = arg else {
+        return Some(arg);
+    };
+    let mut visited: Vec<Vec<Variable>> = vec![Vec::new(); graph.blocks.len()];
+    visited[block].push(start.clone());
+    let mut work = vec![(block, start)];
+    let mut agreed: Option<LinkArg> = None;
+    fn keep_leaf(agreed: &mut Option<LinkArg>, leaf: LinkArg) -> bool {
+        match agreed {
+            None => {
+                *agreed = Some(leaf);
+                true
+            }
+            Some(prev) if prev == &leaf => true,
+            Some(_) => false,
+        }
+    }
+    while let Some((b, v)) = work.pop() {
+        if b == target {
+            if !defined_in(graph, b, &v) {
+                return None;
+            }
+            if !keep_leaf(&mut agreed, LinkArg::Value(v)) {
+                return None;
+            }
+            continue;
+        }
+        let pos = graph.blocks[b].inputargs.iter().position(|a| a == &v)?;
+        let preds = preds_of(graph, b);
+        if preds.is_empty() {
+            return None;
+        }
+        for (pred, ei) in preds {
+            match graph.blocks[pred].exits[ei].args.get(pos).cloned()? {
+                c @ LinkArg::Const(_) => {
+                    if !keep_leaf(&mut agreed, c) {
+                        return None;
+                    }
                 }
-                let pos = graph.blocks[block]
-                    .inputargs
-                    .iter()
-                    .position(|v| v == &var)?;
-                let preds = preds_of(graph, block);
-                if preds.len() != 1 {
-                    return None;
+                LinkArg::Value(w) => {
+                    if visited[pred].iter().any(|have| have == &w) {
+                        continue;
+                    }
+                    visited[pred].push(w.clone());
+                    work.push((pred, w));
                 }
-                let (pred, ei) = preds[0];
-                arg = graph.blocks[pred].exits[ei].args.get(pos)?.clone();
-                block = pred;
             }
         }
     }
-    None
+    agreed
 }
 
 /// Continuation inputarg position → source at `at_block`.  Built once
@@ -32751,6 +32794,61 @@ mod exception_sum_match_installer_tests {
         graph.set_goto(ok, other, vec![]);
     }
 
+    /// Extras defined at the call, forwarded through `switch` and `err`
+    /// (`FrameState.union` / `union` keep one value every predecessor
+    /// agrees on).
+    fn thread_call_extras(
+        open: &mut OpenMatch,
+        n: usize,
+    ) -> (
+        Vec<crate::flowspace::model::Variable>,
+        Vec<crate::flowspace::model::Variable>,
+    ) {
+        let mut at_call = Vec::new();
+        let mut at_switch = Vec::new();
+        let mut at_err = Vec::new();
+        for i in 0..n {
+            let call = open
+                .graph
+                .push_op_var(open.graph.startblock, OpKind::ConstInt(7 + i as i64), true)
+                .expect("extra");
+            let switch = open.graph.alloc_value_var();
+            open.graph.blocks[open.switch.0]
+                .inputargs
+                .push(switch.clone());
+            let err = open.graph.alloc_value_var();
+            open.graph.blocks[open.err.0].inputargs.push(err.clone());
+            at_call.push(call);
+            at_switch.push(switch);
+            at_err.push(err);
+        }
+        let mut start_args = vec![open.result.clone()];
+        start_args.extend(at_call.iter().cloned());
+        open.graph
+            .set_goto(open.graph.startblock, open.switch, start_args);
+        let disc = match &open.graph.blocks[open.switch.0].exitswitch {
+            Some(ExitSwitch::Value(v)) => v.clone(),
+            other => panic!("expected value switch, got {other:?}"),
+        };
+        let ok = open.graph.blocks[open.switch.0].exits[0].target;
+        let mut err_args = vec![open.shell.clone()];
+        err_args.extend(at_switch);
+        open.graph.set_control_flow_metadata(
+            open.switch,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                Link::from_variables(
+                    &open.graph,
+                    vec![],
+                    ok,
+                    Some(ExitCase::Const(ConstValue::Int(0))),
+                ),
+                default_link(&open.graph, err_args, open.err),
+            ],
+        );
+        (at_call, at_err)
+    }
+
     #[test]
     fn live_result_thread_is_rejected() {
         let (_hint, sum) = one_marked("synth::E", &["A"]);
@@ -34006,5 +34104,454 @@ mod exception_sum_match_installer_tests {
         assert_eq!(exits[1].target, exits[2].target);
         assert!(exits[1].args.is_empty());
         assert!(exits[2].args.is_empty());
+    }
+
+    fn extra_variables(link: &Link) -> Vec<crate::flowspace::model::Variable> {
+        [&link.last_exception, &link.last_exc_value]
+            .into_iter()
+            .flatten()
+            .filter_map(LinkArg::as_variable)
+            .cloned()
+            .collect()
+    }
+
+    fn assert_pairwise_distinct(vars: &[crate::flowspace::model::Variable], what: &str) {
+        for (i, a) in vars.iter().enumerate() {
+            for b in vars.iter().skip(i + 1) {
+                assert_ne!(a, b, "{what}: {a:?} appears twice");
+            }
+        }
+    }
+
+    /// `checkgraph` `definevar(..., only_in_link=link)`: an extra
+    /// Variable belongs to one exception exit of the call block.
+    fn assert_call_exception_extras_are_link_local(open: &OpenMatch) {
+        let exits = call_exits(open);
+        let mut seen = Vec::new();
+        for (index, link) in exits.iter().enumerate().skip(1) {
+            assert!(
+                link.last_exception.is_some() && link.last_exc_value.is_some(),
+                "exception exit {index} missing last_exception / last_exc_value"
+            );
+            let extras = extra_variables(link);
+            for extra in &extras {
+                assert!(
+                    !seen.iter().any(|have| have == extra),
+                    "exception extra {extra:?} appears on two exits of the call block"
+                );
+                seen.push(extra.clone());
+            }
+        }
+        assert_pairwise_distinct(&seen, "call-block exception extras");
+    }
+
+    #[test]
+    fn each_exception_link_owns_its_last_exception_pair() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+            ExceptionSumVariant {
+                name: "Carrier".into(),
+                discriminant: 2,
+                payload: ExceptionSumPayload::Carrier,
+            },
+        ]);
+        let mut open = open_match("per_link_extras");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler_e, _) = open.graph.create_block_with_arg_vars(0);
+        let (handler_f, _) = open.graph.create_block_with_arg_vars(0);
+        seal(&mut open.graph, handler_e, 1);
+        seal(&mut open.graph, handler_f, 2);
+        let (arm, inputs) = open.graph.create_block_with_arg_vars(1);
+        let converted = open
+            .graph
+            .push_op_var(
+                arm,
+                OpKind::Call {
+                    target: CallTarget::method("into", None),
+                    args: vec![LinkArg::Value(inputs[0].clone())],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("into");
+        open.graph.set_return(arm, Some(converted));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![], handler_e, 0),
+                int_link(&open.graph, vec![], handler_f, 1),
+                int_link(&open.graph, vec![payload], arm, 2),
+            ],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("two handlers plus reraise lower")
+                .is_some(),
+            "two handlers plus reraise was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 4, "{}", open.graph.dump());
+        assert_call_exception_extras_are_link_local(&open);
+        for link in exits.iter().skip(1) {
+            // `exception_exitcase` is `Constant(Exception)`, also a
+            // HostObject; `guessexception` still mints a Variable there.
+            if link.exitcase == Some(crate::model::exception_exitcase()) {
+                continue;
+            }
+            if let Some(host) = exit_host(&link.exitcase) {
+                match &link.last_exception {
+                    Some(LinkArg::Const(c)) => {
+                        assert_eq!(c.value, ConstValue::HostObject(host));
+                    }
+                    other => panic!("class_host last_exception is Constant(case), got {other:?}"),
+                }
+            }
+        }
+        let reraise = exits
+            .iter()
+            .find(|link| link.exitcase == Some(crate::model::exception_exitcase()))
+            .expect("reraise");
+        assert_eq!(reraise.target, open.graph.exceptblock);
+        assert_eq!(reraise.args.len(), 2);
+        let reraise_vars: Vec<_> = reraise
+            .args
+            .iter()
+            .filter_map(LinkArg::as_variable)
+            .cloned()
+            .collect();
+        assert_eq!(reraise_vars.len(), 2);
+        assert_pairwise_distinct(&reraise_vars, "reraise args");
+        assert_eq!(
+            reraise.args[0],
+            reraise
+                .last_exception
+                .clone()
+                .expect("reraise last_exception")
+        );
+        assert_eq!(
+            reraise.args[1],
+            reraise
+                .last_exc_value
+                .clone()
+                .expect("reraise last_exc_value")
+        );
+    }
+
+    #[test]
+    fn handler_extra_agreeing_join_lowers() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("handler_extra_agreeing_join");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let err_extra = at_err[0].clone();
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(
+                    &open.graph,
+                    vec![payload.clone(), err_extra.clone()],
+                    handler,
+                    0,
+                ),
+                int_link(&open.graph, vec![payload, err_extra], handler, 1),
+            ],
+        );
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            2,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            Some(LinkArg::Value(extra.clone())),
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("agreeing join lowers")
+                .is_some(),
+            "agreeing join was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 3, "{}", open.graph.dump());
+        assert_eq!(
+            exits[1].args.get(1),
+            Some(&LinkArg::Value(extra.clone())),
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            exits[2].args.get(1),
+            Some(&LinkArg::Value(extra)),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn handler_extra_disagreeing_join_is_rejected() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let hint_f = hint_for("synth::F", &["B"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "F".into(),
+                discriminant: 1,
+                payload: marked_payload("synth::F", &hint_f),
+            },
+        ]);
+        let mut open = open_match("handler_extra_disagreeing_join");
+        let (_at_call, at_err) = thread_call_extras(&mut open, 2);
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(
+                    &open.graph,
+                    vec![payload.clone(), at_err[0].clone()],
+                    handler,
+                    0,
+                ),
+                int_link(&open.graph, vec![payload, at_err[1].clone()], handler, 1),
+            ],
+        );
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            2,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            None,
+        );
+        assert_refused(&mut open, &sum, "not the caught exception");
+    }
+
+    #[test]
+    fn handler_extra_join_loop_keeps_non_loop_value() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("handler_extra_join_loop");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let err_extra = at_err[0].clone();
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let _ = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("const");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![int_link(&open.graph, vec![payload, err_extra], handler, 0)],
+        );
+        // Loop-invariant extra: the back edge passes the handler's own
+        // inputarg (`union` keeps `w1 == w2`).
+        let invariant = inputs[1].clone();
+        let loop_link = Link::from_variables(
+            &open.graph,
+            vec![inputs[0].clone(), invariant],
+            handler,
+            None,
+        );
+        open.graph.blocks[handler.0].exits.push(loop_link);
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            2,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            Some(LinkArg::Value(extra.clone())),
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("join loop lowers")
+                .is_some(),
+            "join loop was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(
+            exits[1].args.get(1),
+            Some(&LinkArg::Value(extra)),
+            "{}",
+            open.graph.dump()
+        );
+    }
+
+    #[test]
+    fn handler_extra_join_loop_phi_is_rejected() {
+        let (_hint, sum) = one_marked("synth::E", &["A"]);
+        let mut open = open_match("handler_extra_join_loop_phi");
+        let (_at_call, at_err) = thread_call_extras(&mut open, 1);
+        let err_extra = at_err[0].clone();
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler, inputs) = open.graph.create_block_with_arg_vars(2);
+        let mutated = open
+            .graph
+            .push_op_var(handler, OpKind::ConstInt(99), true)
+            .expect("mutated extra");
+        open.graph.set_return(handler, Some(inputs[1].clone()));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![int_link(&open.graph, vec![payload, err_extra], handler, 0)],
+        );
+        let loop_link =
+            Link::from_variables(&open.graph, vec![inputs[0].clone(), mutated], handler, None);
+        open.graph.blocks[handler.0].exits.push(loop_link);
+        assert_eq!(
+            super::reachable_predecessor_exits(&open.graph, handler.0).len(),
+            2,
+            "{}",
+            open.graph.dump()
+        );
+        assert_eq!(
+            super::back_sub_arg_to_reachable(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(inputs[1].clone()),
+                open.graph.startblock.0,
+            ),
+            None,
+        );
+        assert_refused(&mut open, &sum, "not the caught exception");
+    }
+
+    /// A chain of agreeing diamonds is one `(block, Variable)` per
+    /// node (`FlowContext.build_flow` / `mergeblock`); 24 diamonds is
+    /// 2^24 paths for a recursive walk without a visited set.
+    #[test]
+    fn handler_extra_agreeing_diamond_chain_back_subs() {
+        const DIAMONDS: usize = 24;
+        let mut open = open_match("handler_extra_agreeing_diamond_chain");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let mut cur = open.err;
+        let mut cur_var = at_err[0].clone();
+        for i in 0..DIAMONDS {
+            let (left, left_in) = open.graph.create_block_with_arg_vars(1);
+            let (right, right_in) = open.graph.create_block_with_arg_vars(1);
+            let (join, join_in) = open.graph.create_block_with_arg_vars(1);
+            open.graph.set_goto(left, join, vec![left_in[0].clone()]);
+            open.graph.set_goto(right, join, vec![right_in[0].clone()]);
+            let disc = open
+                .graph
+                .push_op_var(cur, OpKind::ConstInt(i as i64), true)
+                .expect("disc");
+            let next = join_in[0].clone();
+            open.graph.set_control_flow_metadata(
+                cur,
+                Some(ExitSwitch::Value(disc)),
+                vec![
+                    int_link(&open.graph, vec![cur_var.clone()], left, 0),
+                    int_link(&open.graph, vec![cur_var], right, 1),
+                ],
+            );
+            cur = join;
+            cur_var = next;
+        }
+        assert_eq!(
+            super::back_sub_arg_to_from(
+                &open.graph,
+                cur.0,
+                LinkArg::Value(cur_var),
+                open.graph.startblock.0,
+                super::reachable_predecessor_exits,
+            ),
+            Some(LinkArg::Value(extra)),
+        );
+    }
+
+    /// `H -> T -> H` is a cycle of inputarg renames: `T` forwards `H`'s
+    /// extra unchanged (`FrameState.union` / `union` keep `w1 == w2`).
+    #[test]
+    fn handler_extra_two_block_rename_cycle_keeps_entry() {
+        let mut open = open_match("handler_extra_two_block_rename_cycle");
+        let (at_call, at_err) = thread_call_extras(&mut open, 1);
+        let extra = at_call[0].clone();
+        let (handler, h_in) = open.graph.create_block_with_arg_vars(1);
+        let (tail, t_in) = open.graph.create_block_with_arg_vars(1);
+        open.graph
+            .set_goto(open.err, handler, vec![at_err[0].clone()]);
+        open.graph.set_goto(handler, tail, vec![h_in[0].clone()]);
+        open.graph.set_goto(tail, handler, vec![t_in[0].clone()]);
+        assert_eq!(
+            super::back_sub_arg_to_from(
+                &open.graph,
+                handler.0,
+                LinkArg::Value(h_in[0].clone()),
+                open.graph.startblock.0,
+                super::reachable_predecessor_exits,
+            ),
+            Some(LinkArg::Value(extra)),
+        );
     }
 }
