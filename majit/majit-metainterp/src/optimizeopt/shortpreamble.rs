@@ -5014,6 +5014,7 @@ mod tests {
 
     #[test]
     fn extended_short_preamble_builder_walks_box_fields() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         let old_input = GcRef(0x6400);
         let new_input = GcRef(0x7400);
         let old_label = GcRef(0x6500);

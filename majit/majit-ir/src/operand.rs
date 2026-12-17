@@ -1985,6 +1985,7 @@ mod tests {
 
     #[test]
     fn arena_const_ref_survives_moving_visitor() {
+        let _serial = crate::const_ptr_table::test_serial();
         let arena = CompileArena::new();
         let original = GcRef(0xABC0);
         let moved = GcRef(0xDEF0);

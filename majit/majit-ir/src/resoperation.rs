@@ -8720,6 +8720,7 @@ mod tests {
 
     #[test]
     fn walk_const_ptr_refs_mut_visits_fail_descr_rd_consts_pool() {
+        let _serial = crate::const_ptr_table::test_serial();
         use crate::descr::{Descr, FailDescr};
         use crate::value::{Const, SharedConstPool};
 

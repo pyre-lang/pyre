@@ -3342,6 +3342,7 @@ mod tests {
     #[test]
     fn const_ptr_operands_share_the_trace_ref_pool_and_rekey_after_gc() {
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
+        let _serial = majit_ir::const_ptr_table::test_serial();
         let mut rec = Trace::new();
         rec.record_input_arg(Type::Ref);
         let (old, _restore) = intern_const_ptr(GcRef(0x98_0000_1000));
@@ -3373,6 +3374,7 @@ mod tests {
     #[test]
     fn ref_pool_gc_visits_each_box_once_and_rekeys_overlapping_addresses() {
         let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
+        let _serial = majit_ir::const_ptr_table::test_serial();
         let mut rec = Trace::new();
         rec.record_input_arg(Type::Ref);
         let base = 0x99_0000_0000usize;
@@ -4084,6 +4086,7 @@ mod tests {
 
     #[test]
     fn walk_forwards_quasiimmut_constantfieldbox() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         #[derive(Debug)]
         struct Handle;
         impl majit_ir::QuasiImmutHandle for Handle {
@@ -4222,6 +4225,7 @@ mod tests {
 
     #[test]
     fn walk_forwards_pending_quasiimmut_before_slot() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         #[derive(Debug)]
         struct Handle;
         impl majit_ir::QuasiImmutHandle for Handle {

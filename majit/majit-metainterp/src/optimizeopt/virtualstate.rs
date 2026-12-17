@@ -3604,6 +3604,7 @@ mod tests {
 
     #[test]
     fn test_guard_requirement_walks_box_and_expected_ref() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         let old_box = GcRef(0x1000);
         let old_expected = GcRef(0x2000);
         let new_box = GcRef(0x3000);
@@ -3970,6 +3971,7 @@ mod tests {
     /// state, including a nested field, and leaves a vtable integer alone.
     #[test]
     fn retained_walk_forwards_constant_refs_in_the_state() {
+        let _serial = majit_ir::const_ptr_table::test_serial();
         let descr = test_descr(3);
         let mut state = VirtualState::new(vec![
             VirtualStateInfo::Constant(Value::Ref(GcRef(0x1000))),
