@@ -258,6 +258,15 @@ impl<'a> Lowering<'a> {
         if self.try_lower_array_from_fn(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }
+        if self.try_lower_as_chunks(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
+        if self.try_lower_slice_iter_enumerate_alias(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
+        if self.try_lower_iterator_fold(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
         self.refuse_residual_owner_root_guard(mir_bb, &call)?;
         self.refuse_residual_frame_anchor(mir_bb, &call)?;
         self.refuse_residual_rbigint_gc_root(mir_bb, &call)?;

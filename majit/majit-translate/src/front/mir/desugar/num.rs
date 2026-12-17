@@ -2474,9 +2474,13 @@ impl<'a> Lowering<'a> {
     /// `i64::from_le_bytes([u8; 8])` / `u64::from_le_bytes` is the
     /// little-endian integer load `rstruct` / `rffi.cast` emit for a
     /// packed buffer. Core integer method bodies are Opaque, so a
-    /// residual FunctionPath blocks `unpack_simple_int`. Assemble the
-    /// unsigned sibling with `getarrayitem` + `lshift` + `or`, then
-    /// retype signed destinations (`rarithmetic.py` `intmask`).
+    /// residual FunctionPath blocks `unpack_simple_int`. A CCHARP /
+    /// int-kind base is a window pointer (`*(&[u8; N])` after the
+    /// window recast): `raw_load` of each byte, the same load a window
+    /// index uses. `getitem` of CCHARP is `SomeChar` and `lshift` of
+    /// that char is blocked. A GC / raw array base keeps
+    /// `getarrayitem` + `lshift` + `or`. Signed destinations then
+    /// retype (`rarithmetic.py` `intmask`).
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython translation routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and ownership"
@@ -2548,22 +2552,33 @@ impl<'a> Lowering<'a> {
             });
             result
         };
+        let load_raw = self.var_already_ccharp(bytes) || self.var_is_int_kind(bytes);
+        let base = if load_raw {
+            self.ensure_window_ccharp(mir_bb, bytes.clone())
+        } else {
+            bytes.clone()
+        };
         let mut byte_vars = Vec::with_capacity(width as usize);
         for i in 0..width {
             let idx = push_op(&mut self.graph, OpKind::ConstUInt(u64::from(i)));
-            byte_vars.push(push_op(
-                &mut self.graph,
-                OpKind::ArrayRead {
-                    base: bytes.clone(),
-                    index: idx,
-                    item_ty: ValueType::Unsigned,
-                    array_type_id: None,
-                    array: None,
-                    nolength,
-                    gckind,
-                    pure: true,
-                },
-            ));
+            let byte = if load_raw {
+                self.emit_window_raw_load(mir_bb, base.clone(), idx)
+            } else {
+                push_op(
+                    &mut self.graph,
+                    OpKind::ArrayRead {
+                        base: base.clone(),
+                        index: idx,
+                        item_ty: ValueType::Unsigned,
+                        array_type_id: None,
+                        array: None,
+                        nolength,
+                        gckind,
+                        pure: true,
+                    },
+                )
+            };
+            byte_vars.push(byte);
         }
         let Some(res) = accumulate_from_le_bytes(
             &mut self.graph,

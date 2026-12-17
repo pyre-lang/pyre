@@ -2574,16 +2574,23 @@ fn unique_mut_integer_newtype_arg_local(
     found
 }
 
-/// Payload index of a by-value one-integer tuple struct (`unique_nonzst_field`).
-/// A leading ZST (`PhantomData`) is not the word.
+/// Payload index of a by-value one-integer tuple struct.
+/// A leading ZST (`PhantomData`) is not the word. Named fields are not
+/// a newtype wrap (`RangeFrom.start`). A published copy of a
+/// non-transparent IntegerRepr hasher still has that field
+/// (`apply_published_structs`); `unique_nonzst_field` refuses those
+/// copies for GC unique-field collapse and is not this index.
 pub(in crate::front::mir) fn integer_newtype_payload_index(
     decl: &TypeDecl,
     llbc: &Llbc,
 ) -> Option<usize> {
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
     if !type_decl_is_by_value_integer_newtype(decl, llbc) {
         return None;
     }
-    unique_nonzst_field(decl, llbc).map(|(index, _)| index)
+    unique_positional_nonzst_field_index(fields, llbc)
 }
 
 /// Call-site index of the unique `&mut` one-integer-tuple-struct
@@ -11826,6 +11833,29 @@ pub(in crate::front::mir) fn tyref_is_primitive_word(
     )
 }
 
+/// Unique non-ZST positional field of a struct. Charon drops `_0` to
+/// `name: None` (`ullbc.rs FieldDecl`). A named payload is a real field
+/// (`RangeFrom.start`), not IntegerRepr. This walk does not consult
+/// `unique_nonzst_field`: that helper refuses published copies that are
+/// not `repr(transparent)`, which would miss `StrKeyHasher(u64)` when
+/// another crate's copy is the decl `finish(&self)` classifies.
+fn unique_positional_nonzst_field_index(fields: &[FieldDecl], llbc: &Llbc) -> Option<usize> {
+    let mut found = None;
+    for (index, field) in fields.iter().enumerate() {
+        if field_is_zst(&field.ty, llbc) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        if field.name.is_some() {
+            return None;
+        }
+        found = Some(index);
+    }
+    found
+}
+
 fn integer_newtype_inner_field_structural<'a>(
     decl: &TypeDecl,
     fields: &'a [FieldDecl],
@@ -11839,17 +11869,8 @@ fn integer_newtype_inner_field_structural<'a>(
     if !carrier.is_empty() && path == carrier {
         return None;
     }
-    let (index, _) = unique_nonzst_field(decl, llbc)?;
+    let index = unique_positional_nonzst_field_index(fields, llbc)?;
     let field = fields.get(index)?;
-    // Charon drops a positional `_0` to `name: None`
-    // (`ullbc.rs FieldDecl`). A named payload is a real field, not a
-    // newtype wrap of the integer (`RangeFrom.start`).
-    if field.name.is_some() {
-        return None;
-    }
-    if field_is_zst(&field.ty, llbc) {
-        return None;
-    }
     Some(&field.ty)
 }
 
@@ -17715,15 +17736,12 @@ pub(in crate::front::mir) fn tyref_generic_trait_bound_root(
 /// `()` (empty `types`) is the void unit, never a field-projectable
 /// tuple.
 pub(in crate::front::mir) fn tyref_is_tuple(ty: &TyRef, llbc: &Llbc) -> bool {
-    let value = match ty {
-        TyRef::Inline { value: (_, v) } => v,
-        TyRef::Other(v) => v,
-        TyRef::Dedup { id } => match llbc.dedup_body(*id) {
-            Some(v) => v,
-            None => return false,
-        },
+    // Peel Deduplicated / Value / HashConsedValue only. A `&(A, B)`
+    // stays a reference; `strip_ty_wrappers` would call that a tuple.
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
     };
-    let Some(adt) = value
+    let Some(adt) = node
         .as_object()
         .and_then(|m| m.get("Adt"))
         .and_then(|a| a.as_object())

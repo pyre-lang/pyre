@@ -2616,12 +2616,11 @@ impl<'a> Lowering<'a> {
         }
         // A one-integer tuple struct is IntegerRepr (`rint.py`): the unique
         // non-ZST field is the word whether or not Charon marked
-        // `repr(transparent)`. A leading ZST is not that word.
-        if let Some(node) =
-            tyref_node(&inner.ty, self.llbc).and_then(|node| strip_ty_wrappers(node, self.llbc))
-            && let Some(decl) = self
-                .llbc
-                .type_by_id(adt_node_def_id(node).unwrap_or(u64::MAX))
+        // `repr(transparent)`. A leading ZST is not that word. The decl is
+        // taken from the place type or from the `&H` / `&mut H` local under
+        // Deref (`hasher_is_integer_repr`): `(*self).0` of `finish(&self)`
+        // is that word.
+        if let Some(decl) = self.integer_newtype_decl_of_place(inner)
             && let Some(payload) = integer_newtype_payload_index(decl, self.llbc)
         {
             return index == payload;
@@ -2928,17 +2927,71 @@ impl<'a> Lowering<'a> {
             .is_some_and(|result| self.pointer_word_arrays.contains(result))
     }
 
+    /// TypeDecl of a one-integer tuple struct named by `place`, including
+    /// through Deref of `&H` / `&mut H`. Same ADT test as
+    /// `hasher_is_integer_repr` (`type_decl_is_by_value_integer_newtype`).
+    fn integer_newtype_decl_of_place(&self, place: &Place) -> Option<&TypeDecl> {
+        if let Some(node) =
+            tyref_node(&place.ty, self.llbc).and_then(|node| strip_ty_wrappers(node, self.llbc))
+            && let Some(decl) = self
+                .llbc
+                .type_by_id(adt_node_def_id(node).unwrap_or(u64::MAX))
+            && type_decl_is_by_value_integer_newtype(decl, self.llbc)
+        {
+            return Some(decl);
+        }
+        self.borrowed_integer_newtype_decl(place)
+    }
+
+    fn borrowed_integer_newtype_decl(&self, place: &Place) -> Option<&TypeDecl> {
+        match &place.kind {
+            PlaceKind::Local(i) => tyref_borrowed_integer_newtype_def(
+                &self.body.locals.locals.get(*i as usize)?.ty,
+                self.llbc,
+            ),
+            PlaceKind::Projection(inner, _) => self.borrowed_integer_newtype_decl(inner),
+            _ => None,
+        }
+    }
+
+    /// Word a place aliases when it names borrowed IntegerRepr storage
+    /// (`rint.py` `IntegerRepr` has no field). `&H` and `&mut H` are that
+    /// word; Deref / field reborrows keep it (`mut_integer_newtype_alias_word`).
+    fn borrowed_integer_newtype_place_word(&self, place: &Place) -> Option<Variable> {
+        match &place.kind {
+            PlaceKind::Local(i) => {
+                let i = *i as usize;
+                if self.is_cell_local(i) {
+                    return None;
+                }
+                let loc = self.body.locals.locals.get(i)?;
+                if !tyref_is_borrowed_integer_newtype(&loc.ty, self.llbc)
+                    && self.mut_integer_newtype_alias_word(i).is_none()
+                {
+                    return None;
+                }
+                Some(self.local_var.get(i).and_then(Option::as_ref)?.link_word())
+            }
+            PlaceKind::Projection(inner, _) => self.borrowed_integer_newtype_place_word(inner),
+            _ => None,
+        }
+    }
+
     /// Payload of a one-integer tuple struct. A `Ref` of this place
     /// aliases storage (`PtrRepr.rtype_setattr`); a Copy/Move of the
     /// payload of `&mut` IntegerRepr storage snapshots in
     /// `resolve_operand` (`rint.py` `IntegerRepr`). A shared or by-value
-    /// field read is the word itself.
+    /// field read is the word itself: Deref of `&H` must not load through
+    /// the flattened word as an address (`SomeNone` on that load).
     fn resolve_integer_newtype_payload(
         &mut self,
         mir_bb: usize,
         inner: Place,
         _dest_ty: &TyRef,
     ) -> Result<Variable, LowerError> {
+        if let Some(word) = self.borrowed_integer_newtype_place_word(&inner) {
+            return Ok(word);
+        }
         self.resolve_place(mir_bb, inner)
     }
 
@@ -7818,6 +7871,7 @@ impl<'a> Lowering<'a> {
                             &ctor,
                             &arg_vars,
                             &pair_lens,
+                            tuple_carries_nested_byte_pairs(dest_ty, self.llbc),
                         )?;
                         // Capture an exclusive int `Range` aggregate
                         // (`for _ in a..b`) so `front::range_iter`
@@ -14223,6 +14277,19 @@ impl<'a> Lowering<'a> {
                     // payload is `rffi.py` `CCHARP`, not `Ref(None)`.
                     let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
                     let place_ty = tyref_subst_bound_typevar(&place_ty, &inner.ty, self.llbc);
+                    // `IntegerRepr` has no field (`rint.py`). Field 0 of
+                    // `&H` / `&mut H` is the hasher word (`hasher_is_integer_repr`),
+                    // including `(*self).0` of `finish(&self)`.
+                    if let Some(word) = self.borrowed_integer_newtype_place_word(&inner)
+                        && let Some(decl) = self.borrowed_integer_newtype_decl(&inner)
+                        && integer_newtype_payload_index(decl, self.llbc).is_some_and(|payload| {
+                            indexed_field_parts(field_payload).is_some_and(|(variant, index)| {
+                                variant.is_none() && index == payload
+                            })
+                        })
+                    {
+                        return Ok(word);
+                    }
                     // Whether this read projects an enum variant's payload,
                     // read off the container before a base resolve consumes
                     // a clone of `inner`.
@@ -14976,7 +15043,6 @@ impl<'a> Lowering<'a> {
                 // no lowering: fail loud rather than silently alias the
                 // overflow bool to the arithmetic value.
                 if let ProjectionElem::Tagged(v) = &elem
-                    && self.place_is_tuple(&inner)
                     && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                     && let Some(idx) = self.positional_field_index(field_payload)
                 {
@@ -15074,6 +15140,16 @@ impl<'a> Lowering<'a> {
                         );
                         return Ok(res);
                     }
+                }
+                // `*(&[u8; N])` is the array's address: `from_le_bytes`
+                // ArrayReads that pointer. A value copy of the array is
+                // not a scalar load.
+                if let ProjectionElem::Atom(name) = &elem
+                    && name == "Deref"
+                    && tyref_is_u8_array(&place_ty, self.llbc)
+                    && tyref_ref_or_ptr_to_u8_array(&inner.ty, self.llbc)
+                {
+                    return self.resolve_place(mir_bb, *inner);
                 }
                 // `*_r` of a whole-local / cell alias reads the place
                 // recorded when `_r` was bound, the same place a later

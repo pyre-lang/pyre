@@ -153,6 +153,13 @@ fn integer_hasher_write_leaf(ty: &TyRef, llbc: &Llbc) -> Option<&'static str> {
     None
 }
 
+/// `Hash::hash` of a string-family key with no specializable body is
+/// `Hasher::write` of those bytes then `write_u8(0xff)` (`str` / `Wtf8`).
+/// IntegerRepr `&mut H` is in-out of that word: those hasher methods run.
+fn integer_repr_hash_writes_str_bytes(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_strips_to_str(ty, llbc) || tyref_is_string_value(ty, llbc)
+}
+
 fn format_memo_operand(op: &Operand) -> String {
     match op {
         Operand::Copy(place) => format!("Copy({})", format_memo_place(&place.kind)),
@@ -8609,7 +8616,7 @@ impl<'a> Lowering<'a> {
         args: &[Variable],
         hasher_op: Option<&Operand>,
         target: usize,
-        spec_bindings: &crate::front::repr_binding::BindingKey,
+        _spec_bindings: &crate::front::repr_binding::BindingKey,
     ) -> Result<bool, LowerError> {
         if args.len() != 2 || !self.is_core_hash_hash_call(reg) {
             return Ok(false);
@@ -8668,14 +8675,28 @@ impl<'a> Lowering<'a> {
         if !inout {
             return Ok(false);
         }
+        // A specialized Hash impl returns the hasher word (`rint.py`
+        // `ll_hash_int`). An Opaque import has no such graph
+        // (`FunctionDesc.cachedgraph`); residualizing it as Signed and
+        // copy-backing the Call paints the hasher SomeNone, so
+        // `finish(&self)` rshifts None. The hasher is a flattened word:
+        // a residual callee would need its address, so that call cannot
+        // stay. String-family keys still contribute through the hasher's
+        // `write` / `write_u8` (`str` / `Wtf8`). Any other missing body
+        // declines the enclosing graph.
+        let Some(segments) =
+            self.integer_repr_hash_hash_spec_segments(reg, first_arg_ty, hasher_ty)
+        else {
+            if integer_repr_hash_writes_str_bytes(key_ty, self.llbc) {
+                return self.emit_integer_repr_str_hash(
+                    mir_bb, dest_local, args, hasher_op, hasher_ty, key_ty, target,
+                );
+            }
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: Hash::hash with IntegerRepr hasher has no specializable body"
+            )));
+        };
         let bb_id = self.emit_bb(mir_bb);
-        let segments = self
-            .integer_repr_hash_hash_spec_segments(reg, first_arg_ty, hasher_ty)
-            .map(Ok)
-            .unwrap_or_else(|| {
-                self.call_target_segments(mir_bb, reg, first_arg_ty, spec_bindings)
-                    .map(|(segments, _)| segments)
-            })?;
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
@@ -8694,6 +8715,83 @@ impl<'a> Lowering<'a> {
             && let Some(root) = self.mut_integer_newtype_operand_root_local(op)
         {
             self.rebind_mut_integer_newtype_local(root, res);
+        }
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `Hash::hash` of a string-family key: `write` the bytes, then
+    /// `write_u8(0xff)` (`str` / `Wtf8`). Each Hasher method is in-out of
+    /// the IntegerRepr word. `write(&[u8])` is the window pair
+    /// (`pair_or_window_fun_inputs`): hasher word plus `{data, len}`.
+    /// A one-word STR owner is split the same way other `&[u8]` callees
+    /// are (`get_raw_address_of_string` / `__strlen`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors the other try_lower_* call intercepts"
+    )]
+    fn emit_integer_repr_str_hash(
+        &mut self,
+        mir_bb: usize,
+        dest_local: usize,
+        args: &[Variable],
+        hasher_op: Option<&Operand>,
+        hasher_ty: &TyRef,
+        key_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let bb_id = self.emit_bb(mir_bb);
+        let Some((write_id, write_segments)) = self.hasher_method_target(hasher_ty, "write") else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: IntegerRepr hasher has no write"
+            )));
+        };
+        let Some((write_u8_id, write_u8_segments)) =
+            self.hasher_method_target(hasher_ty, "write_u8")
+        else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: IntegerRepr hasher has no write_u8"
+            )));
+        };
+        let (ptr, len) = self.owner_to_window(mir_bb, args[0].clone(), Some(key_ty))?;
+        let after_write = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(after_write.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(write_segments).with_fun_decl_id(write_id),
+                args: crate::model::call_args(vec![args[1].clone(), ptr, len]),
+                result_ty: ValueType::Int,
+            },
+        });
+        let terminator = self.emit_const_uint(mir_bb, 0xff);
+        let after_term = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(after_term.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(write_u8_segments).with_fun_decl_id(write_u8_id),
+                args: crate::model::call_args(vec![after_write, terminator]),
+                result_ty: ValueType::Int,
+            },
+        });
+        self.emit_converted_window_owner_keepalives(mir_bb, [args[0].clone()]);
+        self.copy_back_mut_integer_newtype_operand(
+            mir_bb,
+            hasher_op,
+            &args[1],
+            after_term.clone(),
+        )?;
+        let unit = self.emit_unit(bb_id);
+        self.local_var[dest_local] = Some(LocalValue::One(unit));
+        if let Some(op) = hasher_op
+            && let Some(root) = self.mut_integer_newtype_operand_root_local(op)
+        {
+            self.rebind_mut_integer_newtype_local(root, after_term);
         }
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -9015,6 +9113,9 @@ impl<'a> Lowering<'a> {
             _ => return None,
         };
         let fd = self.llbc.fn_by_id(fn_id)?;
+        if !crate::front::clause_spec::decl_has_unstructured_body(fd) {
+            return None;
+        }
         // `fn hash<H: Hasher>(...)`: bind `H` to the hasher ADT the
         // call already resolved (`tyref_adt_id_after_assoc`). Call
         // generics may list `Self` first; the FunDecl's type argument
@@ -9026,11 +9127,21 @@ impl<'a> Lowering<'a> {
             "const_generics": [],
             "trait_refs": [],
         });
-        self.enqueue_spec(
+        if let Some(specialized) = self.enqueue_spec(
             fd,
             &generics,
             crate::front::repr_binding::BindingKey::all_one(),
-        )
+        ) {
+            return Some(specialized);
+        }
+        if !crate::front::clause_spec::decl_is_generic(fd) {
+            return Some(spec_segments(
+                self.llbc,
+                fd,
+                &registered_leaf(self.llbc, fd),
+            ));
+        }
+        None
     }
 
     /// Hasher word a unit-return unique `&mut` IntegerRepr argument
@@ -9321,6 +9432,382 @@ impl<'a> Lowering<'a> {
             args,
             dest: call.dest.clone(),
         })
+    }
+
+    /// `[u8]::as_chunks::<N>()` is `(chunks, rest)`: `chunks` is
+    /// `&[[u8; N]]` of `len / N` arrays, `rest` is the leftover `&[u8]`.
+    /// The helper is Opaque; residualizing it leaves an unregistered
+    /// FunctionPath in `Hasher::write`.
+    pub(in crate::front::mir) fn try_lower_as_chunks(
+        &mut self,
+        mir_bb: usize,
+        call: &CallPayload,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(false);
+        };
+        let Some(path) = regular_call_name_path(reg, self.llbc) else {
+            return Ok(false);
+        };
+        if core_slice_inherent_leaf(&path) != Some("as_chunks") {
+            return Ok(false);
+        }
+        if call.args.len() != 1 {
+            return Ok(false);
+        }
+        let Some(n) = n_from_const_generics(&reg.generics, self.llbc) else {
+            return Ok(false);
+        };
+        if n == 0 {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: as_chunks of zero-sized chunks"
+            )));
+        }
+        if tyref_tuple_arity(&call.dest.ty, self.llbc) != 2 {
+            return Ok(false);
+        }
+        let Some((ptr, len)) = self.pair_or_window_operand(mir_bb, &call.args[0])? else {
+            return Ok(false);
+        };
+        let ptr = self.ensure_window_ccharp(mir_bb, ptr);
+        let n_word = self.emit_const_uint(mir_bb, n);
+        let chunks_len = self.emit_uint_binop(mir_bb, "floordiv", len.clone(), n_word.clone());
+        let rest_len = self.emit_uint_binop(mir_bb, "mod", len, n_word.clone());
+        let rest_off = self.emit_uint_binop(mir_bb, "mul", chunks_len.clone(), n_word);
+        let rest_ptr = self.window_ptr_add(mir_bb, ptr.clone(), rest_off);
+        // `TupleRepr` of a `&[u8]` item is the address as `r_uint`
+        // (`rtuple.py`). `direct_ptradd` leaves a `SomePtr`; setattr of
+        // that pointer onto the interned integer field is Ptr ∪ Integer.
+        let rest_ptr = if tyref_tuple_element(&call.dest.ty, 1, self.llbc)
+            .as_ref()
+            .is_some_and(|ty| tyref_is_u8_window(ty, self.llbc))
+        {
+            let bb_id = self.emit_bb(mir_bb);
+            let (retype, word) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, rest_ptr);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(word.clone()),
+                kind: retype,
+            });
+            word
+        } else {
+            rest_ptr
+        };
+        let tuple_kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let shape = self.aggregate_shape(&tuple_kind, &call.dest.ty, 2)?;
+        let AggregateShape::Ctor(mut ctor) = shape else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: as_chunks dest is not a tuple"
+            )));
+        };
+        // Each slice is a nested `(ptr, len)` 2-tuple. A window field
+        // on the parent would store FatData/FatLen, which the adapter
+        // cannot rebuild as `newtuple`.
+        for field in &mut ctor.fields {
+            field.window = false;
+            field.dyn_fat = false;
+            field.pair_slice = false;
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let tuple = emit_aggregate_ctor_with_pairs(
+            &mut self.graph,
+            bb_id,
+            &ctor,
+            &[ptr, rest_ptr],
+            &[Some(chunks_len), Some(rest_len)],
+            tuple_carries_nested_byte_pairs(&call.dest.ty, self.llbc),
+        )?;
+        self.local_var[dest_local] = Some(LocalValue::One(tuple));
+        // Owner of the ctor just emitted: later `.0` / `.1` reads are
+        // `FieldRead __pos_N` of this class, including in the successor
+        // block of the `as_chunks` Call.
+        self.positional_aggregate_locals
+            .insert(dest_local, ctor.result_owner.clone());
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `it.enumerate()` of a slice iterator is the same `{index, items}`
+    /// words. The adapter has no body; residualizing it leaves an
+    /// unregistered FunctionPath in front of `fold`.
+    pub(in crate::front::mir) fn try_lower_slice_iter_enumerate_alias(
+        &mut self,
+        mir_bb: usize,
+        call: &CallPayload,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(false);
+        };
+        let leaf = if let CallKind::Trait(v) = &reg.kind {
+            trait_payload_path_and_method(v, self.llbc).map(|(_, method)| method)
+        } else {
+            regular_call_name_path(reg, self.llbc)
+                .and_then(|p| p.rsplit("::").next().map(str::to_string))
+        };
+        if leaf.as_deref() != Some("enumerate") {
+            return Ok(false);
+        }
+        if call.args.len() != 1 {
+            return Ok(false);
+        }
+        let Some(recv) = operand_deref_or_local(call.args.first()) else {
+            return Ok(false);
+        };
+        let Some((index, items)) = self.slice_iter_words_of_local(recv) else {
+            return Ok(false);
+        };
+        if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+            self.bind_slice_iter(dest_local, index, items, self.pair_start_of_local(recv));
+        } else {
+            self.local_var[dest_local] = Some(LocalValue::SliceIter { index, items });
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// Length word of the pair window whose data pointer is `items`.
+    fn pair_len_of_items(&self, items: &Variable) -> Option<Variable> {
+        for slot in &self.local_var {
+            if let Some(LocalValue::Pair(ptr, len, _, _)) = slot.as_ref()
+                && ptr == items
+            {
+                return Some(len.clone());
+            }
+        }
+        None
+    }
+
+    /// `it.fold(init, f)` of a slice iterator is a counted loop over the
+    /// window: `f(acc, (i, byte))` for `i` in `0..len`. The adapter
+    /// `fold` is Opaque. The closure pattern `(i, &byte)` uses the
+    /// loaded window byte as item.1; the address would leave
+    /// `byte as u64` as an `lshift` of a pointer.
+    pub(in crate::front::mir) fn try_lower_iterator_fold(
+        &mut self,
+        mir_bb: usize,
+        call: &CallPayload,
+        dest_local: usize,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let CallFunc::Regular(reg) = &call.func else {
+            return Ok(false);
+        };
+        let leaf = if let CallKind::Trait(v) = &reg.kind {
+            trait_payload_path_and_method(v, self.llbc).map(|(_, method)| method)
+        } else {
+            regular_call_name_path(reg, self.llbc)
+                .and_then(|p| p.rsplit("::").next().map(str::to_string))
+        };
+        if leaf.as_deref() != Some("fold") {
+            return Ok(false);
+        }
+        if call.args.len() != 3 {
+            return Ok(false);
+        }
+        let Some(recv) = operand_deref_or_local(call.args.first()) else {
+            return Ok(false);
+        };
+        let Some((_, items)) = self.slice_iter_words_of_local(recv) else {
+            return Ok(false);
+        };
+        // The source window pair is often dead at this block; the
+        // iterator carries the window length in `start_shadow`.
+        let Some(len) = self
+            .u8_window_iter_len_of_local(recv)
+            .or_else(|| self.pair_len_of_items(&items))
+        else {
+            return Ok(false);
+        };
+        let Some(env_td) = closure_env_of_operand(&call.args[2], self.llbc) else {
+            return Ok(false);
+        };
+        let Some(call_fn_id) = closure_call_fn_id(env_td, self.llbc) else {
+            return Ok(false);
+        };
+        let Some(call_fd) = self.llbc.fn_by_id(call_fn_id) else {
+            return Ok(false);
+        };
+        let Some(args_ty) = call_fd.signature.inputs.get(1).map(clone_tyref) else {
+            return Ok(false);
+        };
+        let Some(acc_ty) = tyref_tuple_element(&args_ty, 0, self.llbc) else {
+            return Ok(false);
+        };
+        let Some(item_ty) = tyref_tuple_element(&args_ty, 1, self.llbc) else {
+            return Ok(false);
+        };
+        let Some(idx_ty) = tyref_tuple_element(&item_ty, 0, self.llbc) else {
+            return Ok(false);
+        };
+        let Some(byte_ref_ty) = tyref_tuple_element(&item_ty, 1, self.llbc) else {
+            return Ok(false);
+        };
+        let acc = self.resolve_operand(mir_bb, call.args[1].clone())?;
+        let env = self.resolve_operand(mir_bb, call.args[2].clone())?;
+        let ptr = self.ensure_window_ccharp(mir_bb, items);
+        let i = self.emit_const_uint(mir_bb, 0);
+        let call_target = self.assoc_fn_call_target(call_fd);
+        let result_ty = self.value_type_of(&call.dest.ty);
+        let placeholder = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.local_var[dest_local] = Some(LocalValue::One(placeholder.clone()));
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        let mut header_sources = vec![
+            acc.clone(),
+            i.clone(),
+            ptr.clone(),
+            len.clone(),
+            env.clone(),
+        ];
+        for v in &link_args {
+            if *v != placeholder && !header_sources.contains(v) {
+                header_sources.push(v.clone());
+            }
+        }
+        let head = self.emit_bb(mir_bb);
+        let (header, header_inputs) = self.graph.create_block_with_arg_vars(header_sources.len());
+        for (src, dst) in header_sources.iter().zip(header_inputs.iter()) {
+            copy_concretetype(src, dst);
+        }
+        self.graph.set_goto(head, header, header_sources.clone());
+        let acc_h = header_inputs[0].clone();
+        let i_h = header_inputs[1].clone();
+        let len_h = header_inputs[3].clone();
+        self.emit_block.set(mir_bb, header);
+        let cond = self.emit_uint_binop(mir_bb, "lt", i_h.clone(), len_h.clone());
+        let (body, body_inputs) = self.graph.create_block_with_arg_vars(header_inputs.len());
+        for (src, dst) in header_inputs.iter().zip(body_inputs.iter()) {
+            copy_concretetype(src, dst);
+        }
+        let done_sources: Vec<Variable> = link_args
+            .iter()
+            .map(|v| {
+                if *v == placeholder {
+                    acc_h.clone()
+                } else {
+                    let idx = header_sources
+                        .iter()
+                        .position(|s| s == v)
+                        .expect("fold continuation value is a header source");
+                    header_inputs[idx].clone()
+                }
+            })
+            .collect();
+        let (done, done_inputs) = self.graph.create_block_with_arg_vars(link_args.len());
+        for (src, dst) in done_sources.iter().zip(done_inputs.iter()) {
+            copy_concretetype(src, dst);
+        }
+        self.graph.set_branch(
+            header,
+            cond,
+            body,
+            header_inputs.clone(),
+            done,
+            done_sources,
+        );
+        self.emit_block.set(mir_bb, body);
+        let acc_b = body_inputs[0].clone();
+        let i_b = body_inputs[1].clone();
+        let ptr_b = body_inputs[2].clone();
+        let env_b = body_inputs[4].clone();
+        let loaded = self.emit_window_raw_load(mir_bb, ptr_b, i_b.clone());
+        let stored_ty = self
+            .tyref_peel_ref_to_pointee(&byte_ref_ty)
+            .unwrap_or(byte_ref_ty);
+        let tuple_kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let item_shape = self.aggregate_shape(&tuple_kind, &item_ty, 2)?;
+        let AggregateShape::Ctor(mut item_ctor) = item_shape else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: fold item is not a tuple"
+            )));
+        };
+        let item_owner = format!(
+            "Tuple{}",
+            tyref_closure_args_tuple_suffix(&item_ty, self.llbc)
+        );
+        item_ctor.target = CallTarget::synthetic_transparent_ctor(&item_owner);
+        item_ctor.result_owner = item_owner;
+        let body_bb = self.emit_bb(mir_bb);
+        let item_tuple = self.emit_tuple_ctor_with_typed_fields(
+            body_bb,
+            &item_ctor,
+            &[i_b.clone(), loaded],
+            &[idx_ty, stored_ty],
+        );
+        let args_shape = self.aggregate_shape(&tuple_kind, &args_ty, 2)?;
+        let AggregateShape::Ctor(mut args_ctor) = args_shape else {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: fold Args is not a tuple"
+            )));
+        };
+        let args_owner = format!(
+            "Tuple{}",
+            tyref_closure_args_tuple_suffix(&args_ty, self.llbc)
+        );
+        args_ctor.target = CallTarget::synthetic_transparent_ctor(&args_owner);
+        args_ctor.result_owner = args_owner;
+        let args_tuple = self.emit_tuple_ctor_with_typed_fields(
+            body_bb,
+            &args_ctor,
+            &[acc_b, item_tuple],
+            &[acc_ty, item_ty],
+        );
+        let env_borrow = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph
+            .block_mut(body_bb)
+            .operations
+            .push(SpaceOperation {
+                result: Some(env_borrow.clone()),
+                kind: OpKind::UnaryOp {
+                    op: "same_as".to_string(),
+                    operand: env_b,
+                    result_ty: ValueType::Ref(None),
+                },
+            });
+        let acc_next = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph
+            .block_mut(body_bb)
+            .operations
+            .push(SpaceOperation {
+                result: Some(acc_next.clone()),
+                kind: OpKind::Call {
+                    target: call_target,
+                    args: crate::model::call_args(vec![env_borrow, args_tuple]),
+                    result_ty: result_ty.clone(),
+                },
+            });
+        let one = self.emit_const_uint(mir_bb, 1);
+        let i_next = self.emit_uint_binop(mir_bb, "add", i_b, one);
+        let mut back_args = body_inputs.clone();
+        back_args[0] = acc_next;
+        back_args[1] = i_next;
+        self.graph.set_goto(body_bb, header, back_args);
+        let mut remap: std::collections::HashMap<u64, Variable> = std::collections::HashMap::new();
+        for (src, dst) in link_args.iter().zip(done_inputs.iter()) {
+            remap.insert(src.id(), dst.clone());
+        }
+        for value in self.local_var.iter_mut().flatten() {
+            value.remap_words(&remap);
+        }
+        self.remap_forwarded_provenance(&remap);
+        self.emit_block.set(mir_bb, done);
+        let join_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(done, target_bb, join_args);
+        Ok(true)
     }
 
     /// `core::array::from_fn::<T, N, F>(f)` is `[f(0), …, f(N-1)]`. Each

@@ -6323,13 +6323,17 @@ impl SemanticFunctionHeader {
         // no longer looks like the empty-tuple ADT; the FunDecl's own
         // output is still unit. Either one is `FUNC.RESULT = void`.
         // A unit-return function whose unique `&mut` IntegerRepr argument
-        // is in-out of that word (`rint.py` `IntegerRepr`): skip the unit
-        // stamp so FUNC.RESULT follows the CFG Int.
+        // is in-out of that word (`rint.py` `IntegerRepr`): FUNC.RESULT is
+        // that word. Residual stays the unit token so a body that does
+        // not lower still residualizes as Void. `declared_graph_result_type`
+        // prefers `return_type`, so residual `"()"` does not paint Void
+        // over a looked-inside graph (and `bind_unit_return_annotation`
+        // does not bind s_None over the hasher word).
         let mut_integer_newtype_inout =
             sig_mut_integer_newtype_inout(llbc, &signature.output, &signature.inputs)
                 || sig_mut_integer_newtype_inout(llbc, &fd.signature.output, &fd.signature.inputs);
         let return_type = if mut_integer_newtype_inout {
-            None
+            Some("i64".to_string())
         } else if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc)
         {
             Some("()".to_string())

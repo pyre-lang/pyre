@@ -21066,6 +21066,1138 @@ fn integer_newtype_nonzero_default_and_non_identity_hasher_ops() {
     );
 }
 
+/// `finish(&self)` of a one-integer tuple hasher reads `(*self).0`
+/// then shifts it (`rint.py` `IntegerRepr` has no field). The field
+/// is the hasher word; a FieldRead of Int would mint SomeNone.
+#[test]
+fn integer_newtype_shared_ref_finish_field_read_is_the_word() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let mix_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let mix_ref = serde_json::json!({"Ref": ["Erased", mix_adt, "Shared"]});
+    let u64_field = serde_json::json!([{
+        "name": null,
+        "ty": u64_ty,
+        "attr_info": null
+    }]);
+    let mix_decl = struct_decl(0, ident_path(&["fixture", "Mix"]), u64_field, false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_of = |local: u64, recv: &serde_json::Value| {
+        place(
+            serde_json::json!({"Projection": [
+                place(
+                    serde_json::json!({"Projection": [
+                        place(serde_json::json!({"Local": local}), recv),
+                        "Deref"
+                    ]}),
+                    &mix_adt
+                ),
+                {"Field": [null, 0]}
+            ]}),
+            &u64_ty,
+        )
+    };
+    let shift_const = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", "29"]}},
+        u64_ty
+    ]});
+    let mix_finish = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "mix_finish"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mix_ref],
+            "output": u64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": u64_ty},
+                    {"index": 1, "name": "self", "span": span, "ty": mix_ref},
+                    {"index": 2, "name": "h", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 2}), &u64_ty),
+                            {"Use": [{"Read": field_of(1, &mix_ref)}, "No"]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 0}), &u64_ty),
+                            {"BinaryOp": [
+                                {"Shr": "Wrap"},
+                                {"Read": place(serde_json::json!({"Local": 2}), &u64_ty)},
+                                shift_const
+                            ]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [mix_decl],
+            "fun_decls": [mix_finish],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "mix_finish").expect("lower mix_finish");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+        "(*self).0 of &Mix is the hasher word; graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(op.kind, OpKind::ConstNone)),
+        "(*self).0 of &Mix must not mint None; graph={}",
+        graph.dump()
+    );
+    let rshift = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "rshift"));
+    let Some(rshift) = rshift else {
+        panic!("mix_finish runs wrapping rshift; graph={}", graph.dump());
+    };
+    let OpKind::BinOp { lhs, .. } = &rshift.kind else {
+        unreachable!("matched rshift");
+    };
+    let mut word = lhs.clone();
+    for _ in 0..8 {
+        let Some(op) = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&word))
+        else {
+            break;
+        };
+        match &op.kind {
+            OpKind::UnaryOp { op, operand, .. } if op == "same_as" => word = operand.clone(),
+            _ => break,
+        }
+    }
+    let inputs = graph_input_results(&graph);
+    assert_eq!(
+        Some(&word),
+        inputs.first(),
+        "rshift reads the hasher word, not a FieldRead of Int; graph={}",
+        graph.dump()
+    );
+}
+
+/// A forwarding `Hash` impl (`self.0.hash(state)`) of a str-like key
+/// into an IntegerRepr hasher keeps `Hasher::write` / `write_u8`: the
+/// key contributes to the word. An Opaque `Hash` body cannot be an
+/// identity on the hasher.
+#[test]
+fn forwarding_hash_of_str_key_keeps_hasher_write_calls() {
+    use crate::model::OpKind;
+
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let mix_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let key_adt = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
+    });
+    let str_ty = serde_json::json!({
+        "Adt": {"id": 2, "builtin": "Str", "generics": empty_generics}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let slice_u8 = serde_json::json!({"Slice": [u8_ty]});
+    let slice_u8_ref = serde_json::json!({"Ref": ["Erased", slice_u8, "Shared"]});
+    let mix_mut = serde_json::json!({"Ref": ["Erased", mix_adt, "Mut"]});
+    let key_ref = serde_json::json!({"Ref": ["Erased", key_adt, "Shared"]});
+    let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let u64_field = serde_json::json!([{
+        "name": null,
+        "ty": u64_ty,
+        "attr_info": null
+    }]);
+    let str_field = serde_json::json!([{
+        "name": null,
+        "ty": str_ref,
+        "attr_info": null
+    }]);
+    let mix_decl = struct_decl(0, ident_path(&["fixture", "Mix"]), u64_field, false);
+    let key_decl = struct_decl(1, ident_path(&["fixture", "Key"]), str_field, false);
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_of = |local: u64,
+                    recv: &serde_json::Value,
+                    owner: &serde_json::Value,
+                    field_ty: &serde_json::Value| {
+        place(
+            serde_json::json!({"Projection": [
+                place(
+                    serde_json::json!({"Projection": [
+                        place(serde_json::json!({"Local": local}), recv),
+                        "Deref"
+                    ]}),
+                    owner
+                ),
+                {"Field": [null, 0]}
+            ]}),
+            field_ty,
+        )
+    };
+    let one_const = serde_json::json!({"Const": [
+        {"Integer": {"Unsigned": ["U64", "1"]}},
+        u64_ty
+    ]});
+    let mix_write = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "write"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mix_mut, slice_u8_ref],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": mix_mut},
+                    {"index": 2, "name": "bytes", "span": span, "ty": slice_u8_ref},
+                    {"index": 3, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &u64_ty),
+                            {"BinaryOp": [
+                                "Add",
+                                {"Read": field_of(1, &mix_mut, &mix_adt, &u64_ty)},
+                                one_const
+                            ]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_of(1, &mix_mut, &mix_adt, &u64_ty),
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 3}), &u64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let mix_write_u8 = serde_json::json!({
+        "def_id": 2,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Mix", "write_u8"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mix_mut, u8_ty],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": mix_mut},
+                    {"index": 2, "name": "value", "span": span, "ty": u8_ty},
+                    {"index": 3, "name": "tmp", "span": span, "ty": u64_ty}
+                ]
+            },
+            "body": [{
+                "statements": [
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &u64_ty),
+                            {"BinaryOp": [
+                                "Add",
+                                {"Read": field_of(1, &mix_mut, &mix_adt, &u64_ty)},
+                                {"Use": [{"Read": place(serde_json::json!({"Local": 2}), &u8_ty)}, "No"]}
+                            ]}
+                        ]}
+                    },
+                    {
+                        "span": span,
+                        "kind": {"Assign": [
+                            field_of(1, &mix_mut, &mix_adt, &u64_ty),
+                            {"Use": [{"Move": place(serde_json::json!({"Local": 3}), &u64_ty)}, "No"]}
+                        ]}
+                    }
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let hash_trait_ref = serde_json::json!({
+        "kind": {"Unknown": null},
+        "trait_decl_ref": {
+            "skip_binder": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [str_ty],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let key_hash = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Key", "hash"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [key_ref, mix_mut],
+            "output": unit
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 2,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": unit},
+                    {"index": 1, "name": "self", "span": span, "ty": key_ref},
+                    {"index": 2, "name": "state", "span": span, "ty": mix_mut},
+                    {"index": 3, "name": "inner", "span": span, "ty": str_ref}
+                ]
+            },
+            "body": [
+                {
+                    "statements": [{
+                        "span": span,
+                        "kind": {"Assign": [
+                            place(serde_json::json!({"Local": 3}), &str_ref),
+                            {"Use": [{"Read": field_of(1, &key_ref, &key_adt, &str_ref)}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {
+                        "span": span,
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": {
+                                        "Regular": {
+                                            "kind": {"Trait": [hash_trait_ref, 0]},
+                                            "generics": empty_generics
+                                        }
+                                    },
+                                    "args": [
+                                        {"Move": place(serde_json::json!({"Local": 3}), &str_ref)},
+                                        {"Move": place(serde_json::json!({"Local": 2}), &mix_mut)}
+                                    ]
+                                },
+                                "dest": place(serde_json::json!({"Local": 0}), &unit),
+                                "target": 2,
+                                "on_unwind": 1
+                            }
+                        }
+                    }
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "UnwindResume"}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let hash_trait = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["core", "hash", "Hash"])),
+        "methods": [{"skip_binder": {"name": "hash"}}]
+    });
+    let hasher_trait = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["core", "hash", "Hasher"])),
+        "methods": [
+            {"skip_binder": {"name": "write"}},
+            {"skip_binder": {"name": "write_u8"}}
+        ]
+    });
+    let hasher_impl = serde_json::json!({
+        "impl_trait": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [mix_adt],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        },
+        "generics": empty_generics,
+        "methods": [
+            {"kind": {"TraitMethod": [1, 0]}, "skip_binder": {"id": 1}},
+            {"kind": {"TraitMethod": [1, 1]}, "skip_binder": {"id": 2}}
+        ]
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [mix_decl, key_decl],
+            "fun_decls": [key_hash, mix_write, mix_write_u8],
+            "global_decls": [],
+            "trait_decls": [hash_trait, hasher_trait],
+            "assoc_item_names": [
+                {"types": [], "methods": ["hash"], "consts": []},
+                {"types": [], "methods": ["write", "write_u8"], "consts": []}
+            ],
+            "trait_impls": [hasher_impl]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let graph = super::lower_function(&llbc, "hash").expect("lower Key::hash");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    let leafs = call_leafs(&ops);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "write"),
+        "forwarding Hash writes the str bytes; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "write_u8"),
+        "forwarding Hash writes the str terminator; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs
+            .iter()
+            .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
+        "str key data word is GET_RAW_ADDRESS_OF_STRING; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "__strlen"),
+        "str key length word is __strlen; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let has_ff = ops.iter().any(|op| match &op.kind {
+        OpKind::ConstUInt(n) => *n == 0xff,
+        OpKind::ConstInt(n) => *n == 0xff,
+        _ => false,
+    });
+    assert!(
+        has_ff,
+        "str Hash terminator is 0xff; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().all(|op| !matches!(op.kind, OpKind::ConstNone)),
+        "Hash::hash of a str key must not mint None; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    assert_ne!(
+        ret.as_ref(),
+        inputs.get(1),
+        "hasher Input is not the in-out return after write; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// Production `StrKeyHasher::finish` (`(*self).0` then `h >> 29`). The
+/// Deduplicated intern `&H` must classify as IntegerRepr the same way
+/// the Mix fixture does, or the field read mints SomeNone.
+#[test]
+fn str_key_hasher_finish_shared_ref_field_read_is_the_word() {
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let hasher = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("dictmultiobject::StrKeyHasher")
+        })
+        .expect("StrKeyHasher type decl");
+    assert!(
+        super::type_decl_is_by_value_integer_newtype(hasher, &llbc),
+        "StrKeyHasher is IntegerRepr; path={} fields={:?}",
+        hasher.item_meta.name_path_str(),
+        match &hasher.kind {
+            majit_charon_reader::ullbc::TypeDeclKind::Struct(fields) => fields
+                .iter()
+                .map(|f| format!("name={:?} ty={:?}", f.name, f.ty.label()))
+                .collect::<Vec<_>>(),
+            other => vec![format!("{other:?}")],
+        }
+    );
+    let mut finish_ids = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let path = fd.item_meta.name_path_str();
+        if !path.contains("dictmultiobject") || !path.ends_with("::finish") {
+            continue;
+        }
+        let Some(self_ty) = fd.signature.inputs.first() else {
+            continue;
+        };
+        if super::tyref_is_borrowed_integer_newtype(self_ty, &llbc)
+            && super::tyref_borrowed_integer_newtype_def(self_ty, &llbc)
+                .is_some_and(|td| td.def_id == hasher.def_id)
+        {
+            finish_ids.push((fd.def_id, path, self_ty.label()));
+        }
+    }
+    let intern56 = llbc
+        .dedup_body(56)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "<missing>".to_string());
+    let intern84 = llbc
+        .dedup_body(84)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "<missing>".to_string());
+    let intern11048 = llbc
+        .dedup_body(11048)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "<missing>".to_string());
+    if finish_ids.is_empty() {
+        let nearby: Vec<_> = llbc
+            .iter_fun_decls()
+            .filter(|fd| {
+                let path = fd.item_meta.name_path_str();
+                path.contains("dictmultiobject") && path.ends_with("::finish")
+            })
+            .map(|fd| {
+                let ty = fd
+                    .signature
+                    .inputs
+                    .first()
+                    .map(|t| {
+                        format!(
+                            "ty={} borrowed={} def={:?}",
+                            t.label(),
+                            super::tyref_is_borrowed_integer_newtype(t, &llbc),
+                            super::tyref_borrowed_integer_newtype_def(t, &llbc)
+                                .map(|td| td.item_meta.name_path_str())
+                        )
+                    })
+                    .unwrap_or_else(|| "<no input>".to_string());
+                format!("id={} body={} {ty}", fd.def_id, fd.has_unstructured_body())
+            })
+            .collect();
+        panic!(
+            "StrKeyHasher finish not classified as borrowed IntegerRepr; \
+             nearby={nearby:?} intern56={intern56} intern84={intern84} intern11048={intern11048}"
+        );
+    }
+    for (id, path, self_ty) in finish_ids {
+        let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+            &llbc,
+            id,
+            crate::HostStaticAddrs::default(),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "lower {path} def_id={id} self={self_ty}: {err}; \
+                 intern56={intern56} intern84={intern84} intern11048={intern11048}"
+            )
+        });
+        let ops: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .collect();
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+            "{path} (*self).0 is the hasher word; intern56={intern56} \
+             intern84={intern84} intern11048={intern11048} graph={}",
+            graph.dump()
+        );
+        assert!(
+            ops.iter().all(|op| !matches!(op.kind, OpKind::ConstNone)),
+            "{path} (*self).0 must not mint None; intern56={intern56} \
+             intern84={intern84} intern11048={intern11048} graph={}",
+            graph.dump()
+        );
+        let links = graph
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.exits.iter().map(move |link| {
+                    format!(
+                        "b{}→b{} args=[{}]",
+                        block.id.0,
+                        link.target.0,
+                        link.args
+                            .iter()
+                            .map(|a| match a {
+                                crate::model::LinkArg::Value(v) => v.name(),
+                                crate::model::LinkArg::Const(c) => format!("{c:?}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let rshift = ops
+            .iter()
+            .find(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "rshift"));
+        let Some(rshift) = rshift else {
+            panic!(
+                "{path} runs wrapping rshift; intern56={intern56} links={links} graph={}",
+                graph.dump()
+            );
+        };
+        let OpKind::BinOp { lhs, .. } = &rshift.kind else {
+            unreachable!("matched rshift");
+        };
+        let mut word = lhs.clone();
+        for _ in 0..8 {
+            let Some(op) = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .find(|op| op.result.as_ref() == Some(&word))
+            else {
+                break;
+            };
+            match &op.kind {
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => word = operand.clone(),
+                _ => break,
+            }
+        }
+        let inputs = graph_input_results(&graph);
+        let word_is_input = inputs.first() == Some(&word);
+        let word_is_linked_input = graph.blocks.iter().any(|block| {
+            block.inputargs.contains(&word)
+                && graph.blocks.iter().any(|pred| {
+                    pred.exits.iter().any(|link| {
+                        link.target == block.id
+                            && link.args.iter().any(|arg| {
+                                matches!(arg, crate::model::LinkArg::Value(v) if inputs.contains(v))
+                            })
+                    })
+                })
+        });
+        assert!(
+            word_is_input || word_is_linked_input,
+            "{path} rshift reads the hasher word; intern56={intern56} \
+             intern84={intern84} intern11048={intern11048} links={links} graph={}",
+            graph.dump()
+        );
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::flowspace_adapter::{
+            derive_subject_inputcells, function_graph_to_flowspace,
+        };
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let lifted = function_graph_to_flowspace(&graph, &registry).unwrap_or_else(|e| {
+            panic!(
+                "{path} lift: {e:?}; intern56={intern56} links={links} graph={}",
+                graph.dump()
+            )
+        });
+        crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).unwrap_or_else(|e| {
+            panic!(
+                "{path} inputcells: {e}; intern56={intern56} links={links} graph={}",
+                graph.dump()
+            )
+        });
+        let start = lifted.graph.borrow().startblock.clone();
+        let opt_cells: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+        ann.addpendingblock(&lifted.graph, &start, &opt_cells);
+        ann.complete_pending_blocks().unwrap_or_else(|e| {
+            panic!(
+                "{path} annotate: {e}; intern56={intern56} intern84={intern84} \
+                 intern11048={intern11048} links={links} graph={}",
+                graph.dump()
+            )
+        });
+    }
+}
+
+/// Production `StrKeyHasher::mix` (`self.0 = (self.0 ^ word).wrapping_mul(PRIME)`).
+/// The hasher word is in-out (`ll_hash_int`); xor must not see None.
+#[test]
+fn str_key_hasher_mix_hasher_word_annotates() {
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let hasher = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("dictmultiobject::StrKeyHasher")
+        })
+        .expect("StrKeyHasher type decl");
+    let mut mix_ids = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let path = fd.item_meta.name_path_str();
+        if !path.contains("dictmultiobject") || !path.ends_with("::mix") {
+            continue;
+        }
+        let Some(self_ty) = fd.signature.inputs.first() else {
+            continue;
+        };
+        if super::tyref_is_borrowed_mut_integer_newtype(self_ty, &llbc)
+            && super::tyref_borrowed_integer_newtype_def(self_ty, &llbc)
+                .is_some_and(|td| td.def_id == hasher.def_id)
+        {
+            mix_ids.push((fd.def_id, path, self_ty.label()));
+        }
+    }
+    assert!(
+        !mix_ids.is_empty(),
+        "StrKeyHasher mix not classified as borrowed mut IntegerRepr"
+    );
+    for (id, path, self_ty) in mix_ids {
+        let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+            &llbc,
+            id,
+            crate::HostStaticAddrs::default(),
+        )
+        .unwrap_or_else(|err| panic!("lower {path} def_id={id} self={self_ty}: {err}"));
+        let links = graph
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.exits.iter().map(move |link| {
+                    format!(
+                        "b{}→b{} args=[{}]",
+                        block.id.0,
+                        link.target.0,
+                        link.args
+                            .iter()
+                            .map(|a| match a {
+                                crate::model::LinkArg::Value(v) => v.name(),
+                                crate::model::LinkArg::Const(c) => format!("{c:?}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let ops: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .collect();
+        assert!(
+            ops.iter().any(
+                |op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "xor" || op == "bitxor")
+            ),
+            "{path} runs xor; links={links} graph={}",
+            graph.dump()
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "mul")),
+            "{path} runs wrapping mul; links={links} graph={}",
+            graph.dump()
+        );
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::flowspace_adapter::{
+            derive_subject_inputcells, function_graph_to_flowspace,
+        };
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let lifted = function_graph_to_flowspace(&graph, &registry)
+            .unwrap_or_else(|e| panic!("{path} lift: {e:?}; links={links} graph={}", graph.dump()));
+        crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).unwrap_or_else(|e| {
+            panic!(
+                "{path} inputcells: {e}; links={links} graph={}",
+                graph.dump()
+            )
+        });
+        let start = lifted.graph.borrow().startblock.clone();
+        let opt_cells: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+        ann.addpendingblock(&lifted.graph, &start, &opt_cells);
+        ann.complete_pending_blocks().unwrap_or_else(|e| {
+            panic!(
+                "{path} annotate: {e}; cells={opt_cells:?} links={links} graph={}",
+                graph.dump()
+            )
+        });
+    }
+}
+
+/// Production `StrKeyHasher::write`: mix Calls are in-out of the hasher
+/// word, and Return is that word (`ll_hash_int`). A unit Return would
+/// paint Hash::hash's write result None and mix would see NoneType.
+#[test]
+fn str_key_hasher_write_returns_the_hasher_word() {
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let hasher = llbc
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("dictmultiobject::StrKeyHasher")
+        })
+        .expect("StrKeyHasher type decl");
+    let mut write_ids = Vec::new();
+    let mut mix_ids = Vec::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let path = fd.item_meta.name_path_str();
+        if !path.contains("dictmultiobject") {
+            continue;
+        }
+        let Some(self_ty) = fd.signature.inputs.first() else {
+            continue;
+        };
+        if !super::tyref_is_borrowed_mut_integer_newtype(self_ty, &llbc)
+            || !super::tyref_borrowed_integer_newtype_def(self_ty, &llbc)
+                .is_some_and(|td| td.def_id == hasher.def_id)
+        {
+            continue;
+        }
+        if path.ends_with("::write") {
+            write_ids.push((fd.def_id, path, fd.signature.inputs.len()));
+        } else if path.ends_with("::mix") {
+            mix_ids.push(fd.def_id);
+        }
+    }
+    assert!(
+        !write_ids.is_empty(),
+        "StrKeyHasher write not classified as borrowed mut IntegerRepr"
+    );
+    for (id, path, n_inputs) in write_ids {
+        let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+            &llbc,
+            id,
+            crate::HostStaticAddrs::default(),
+        )
+        .unwrap_or_else(|err| {
+            let fd = llbc.fn_by_id(id).expect("write FunDecl");
+            let body = fd.unstructured().expect("write body");
+            let locals = body
+                .locals
+                .locals
+                .iter()
+                .map(|loc| format!("_{} name={:?} ty={}", loc.index, loc.name, loc.ty.label()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let blocks = body
+                .body()
+                .iter()
+                .enumerate()
+                .map(|(i, bb)| {
+                    format!(
+                        "bb{i} stmts={} term={:?}",
+                        bb.statements.len(),
+                        bb.term(&llbc)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let bb5 = body
+                .body()
+                .get(5)
+                .map(|bb| {
+                    let stmts = bb
+                        .statements
+                        .iter()
+                        .map(|s| format!("{:?}", s.stmt_kind_ref()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("term={:?}\n{stmts}", bb.term(&llbc))
+                })
+                .unwrap_or_default();
+            panic!(
+                "lower {path} def_id={id}: {err}\nLOCALS\n{locals}\nBLOCKS\n{blocks}\nBB5\n{bb5}"
+            )
+        });
+        let mix_calls: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    args,
+                    result_ty,
+                } if segments.last().map(String::as_str) == Some("mix") => Some(format!(
+                    "result={:?} result_ty={result_ty:?} nargs={} args={:?}",
+                    op.result.as_ref().map(|v| v.name()),
+                    args.len(),
+                    args.iter()
+                        .map(|a| match a {
+                            crate::model::LinkArg::Value(v) => v.name(),
+                            crate::model::LinkArg::Const(c) => format!("{c:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                )),
+                _ => None,
+            })
+            .collect();
+        let ret = graph_returned_var(&graph);
+        let inputs = graph_input_results(&graph);
+        let returns: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.exits.iter().filter_map(|link| {
+                    (link.target == graph.returnblock).then(|| {
+                        format!(
+                            "b{} args=[{}]",
+                            block.id.0,
+                            link.args
+                                .iter()
+                                .map(|a| match a {
+                                    crate::model::LinkArg::Value(v) => v.name(),
+                                    crate::model::LinkArg::Const(c) => format!("{c:?}"),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                })
+            })
+            .collect();
+        assert!(
+            ret.is_some(),
+            "{path} must return the hasher word; n_inputs={n_inputs} mix={mix_calls:?} \
+             returns={returns:?} return_type={:?} graph={}",
+            graph.return_type,
+            graph.dump()
+        );
+        assert_ne!(
+            ret.as_ref(),
+            inputs.first(),
+            "{path} in-out return is not the hasher Input after mix; n_inputs={n_inputs} \
+             mix={mix_calls:?} returns={returns:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !mix_calls.is_empty(),
+            "{path} calls mix; n_inputs={n_inputs} returns={returns:?} graph={}",
+            graph.dump()
+        );
+        assert_eq!(
+            graph.return_type.as_deref(),
+            Some("i64"),
+            "{path} FUNC.RESULT is the hasher word; n_inputs={n_inputs} mix={mix_calls:?} \
+             returns={returns:?} graph={}",
+            graph.dump()
+        );
+        let residual_paths: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => Some(segments.join("::")),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !residual_paths.iter().any(|p| p.ends_with("::fold")
+                || p.contains("::fold::")
+                || p.rsplit("::").next() == Some("fold")),
+            "{path} must not residualize Enumerate::fold; calls={residual_paths:?} graph={}",
+            graph.dump()
+        );
+        let pos_fields: Vec<String> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, .. } => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            pos_fields.iter().any(|n| n == "__pos_0") && pos_fields.iter().any(|n| n == "__pos_1"),
+            "{path} reads as_chunks dest via __pos_N, not getitem; fields={pos_fields:?} graph={}",
+            graph.dump()
+        );
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::model::SomeValue;
+        use crate::flowspace::argument::Signature;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+        use crate::translator::rtyper::cutover::lift_callee_to_pygraph;
+        use crate::translator::rtyper::flowspace_adapter::{
+            derive_subject_inputcells, function_graph_to_flowspace,
+        };
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        for mix_id in &mix_ids {
+            let mix_graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+                &llbc,
+                *mix_id,
+                crate::HostStaticAddrs::default(),
+            )
+            .unwrap_or_else(|err| panic!("lower mix def_id={mix_id}: {err}"));
+            let mix_sig = Signature::new(vec!["self".into(), "word".into()], None, None);
+            let mix_py = lift_callee_to_pygraph(&mix_graph, mix_sig.clone(), &registry)
+                .unwrap_or_else(|e| panic!("lift mix def_id={mix_id}: {e:?}"));
+            let mix_key =
+                FunctionPathKey::from_segments(["dictmultiobject", "StrKeyHasher", "mix"]);
+            registry.register_callee(mix_key.clone(), mix_sig, mix_py);
+            let mix_alias = FunctionPathKey::from_segments([
+                "pyre_object",
+                "dictmultiobject",
+                "StrKeyHasher",
+                "mix",
+            ]);
+            if registry.lookup(&mix_alias).is_none() {
+                registry.alias(mix_alias, &mix_key);
+            }
+        }
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target:
+                    crate::model::CallTarget::FunctionPath {
+                        segments,
+                        resolved_path,
+                        fun_decl_id,
+                        ..
+                    },
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if segments.first().map(String::as_str) == Some("rpython")
+                || segments.first().is_some_and(|s| s.starts_with("__"))
+            {
+                continue;
+            }
+            let sig = Signature::new(
+                (0..args.len()).map(|i| format!("a{i}")).collect(),
+                None,
+                None,
+            );
+            let mut paths = vec![segments.clone()];
+            if let Some(resolved) = resolved_path {
+                paths.push(resolved.segments.clone());
+            }
+            let mut lifted_body = None;
+            if let Some(id) = *fun_decl_id
+                && llbc
+                    .fn_by_id(id)
+                    .is_some_and(|fd| fd.has_unstructured_body())
+                && let Ok(callee_graph) = crate::test_support::lower_fun_decl_id_with_static_addrs(
+                    &llbc,
+                    id,
+                    crate::HostStaticAddrs::default(),
+                )
+            {
+                lifted_body = Some(callee_graph);
+            }
+            for segs in paths {
+                let key = FunctionPathKey::from_segments(segs);
+                if registry.lookup(&key).is_some() {
+                    continue;
+                }
+                if let Some(callee_graph) = lifted_body.as_ref()
+                    && let Ok(py) = lift_callee_to_pygraph(callee_graph, sig.clone(), &registry)
+                {
+                    registry.register_callee(key, sig.clone(), py);
+                } else {
+                    registry.get_or_register(key, sig.clone());
+                }
+            }
+        }
+        let lifted = function_graph_to_flowspace(&graph, &registry).unwrap_or_else(|e| {
+            panic!(
+                "{path} lift: {e:?}; fields={pos_fields:?} graph={}",
+                graph.dump()
+            )
+        });
+        crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).unwrap_or_else(|e| {
+            panic!(
+                "{path} inputcells: {e}; fields={pos_fields:?} graph={}",
+                graph.dump()
+            )
+        });
+        let start = lifted.graph.borrow().startblock.clone();
+        let opt_cells: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+        ann.addpendingblock(&lifted.graph, &start, &opt_cells);
+        ann.complete_pending_blocks().unwrap_or_else(|e| {
+            panic!(
+                "{path} annotate: {e}; cells={opt_cells:?} fields={pos_fields:?} graph={}",
+                graph.dump()
+            )
+        });
+    }
+}
+
 /// A by-value one-integer Copy newtype is that integer. Its inherent
 /// `fn get(self)` is a direct FunDecl call (`description.py`
 /// `FunctionDesc`), not `getattr` of `"get"` on the integer
