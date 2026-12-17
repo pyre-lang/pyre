@@ -4249,6 +4249,30 @@ pub unsafe fn w_dict_setdefault_checked(
         let obj = _dict_guard.root(0);
         return w_dict_setdefault_checked(obj, key, value);
     }
+    // `dictmultiobject.py AbstractTypedStrategy.setdefault` and
+    // `mapdict.py MapDictStrategy.setdefault`: a key the strategy does not
+    // hold switches the dictionary to the object strategy and re-dispatches
+    // to `w_dict.setdefault`, which hashes the key once.
+    // Unicode storage already is object storage, so its switch only retags
+    // the strategy, as in `w_dict_store_checked`.
+    if strategy_is(dstrategy, StrategyKind::Unicode) {
+        if !crate::is_exact_type(key, &crate::STR_TYPE) {
+            w_dict_set_strategy(obj, crate::dictmultiobject::object_dict_strategy_ref());
+            return w_dict_object_setdefault_checked(obj, key, value);
+        }
+    } else if strategy_is(dstrategy, StrategyKind::Bytes) && !crate::is_bytes(key)
+        || strategy_is(dstrategy, StrategyKind::Int) && !crate::listobject::is_plain_int1(key)
+        || strategy_is(dstrategy, StrategyKind::Identity) && !key_compares_by_identity(key)
+        || strategy.strategy_kind() == StrategyKind::Map
+            && !crate::is_exact_type(key, &crate::STR_TYPE)
+    {
+        switch_or_dict_key_error(strategy, obj)?;
+        return w_dict_object_setdefault_checked(
+            _dict_guard.root(0),
+            _dict_guard.root(1),
+            _dict_guard.root(2),
+        );
+    }
     // `dictmultiobject.py DictStrategy.setdefault` is `getitem`
     // followed by `setitem`.  Both of those are the infallible spellings here,
     // and a typed strategy answering either for a key of another type reaches

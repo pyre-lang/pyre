@@ -52,14 +52,29 @@ class CountingHashKey:
         return self is other
 
 
-# setdefault hashes a non-str key once, both on the call that switches a fresh
-# module dict to the object strategy and on later calls after the switch.
-fresh = type(builtins)("__parity_module_setdefault").__dict__
-first, second = CountingHashKey(), CountingHashKey()
-observed = []
-for key, value in ((first, 1), (second, 2), (first, 3)):
-    CountingHashKey.calls = 0
-    observed.append((fresh.setdefault(key, value), CountingHashKey.calls))
-assert observed == [(1, 1), (2, 1), (1, 1)], observed
+class Instance:
+    pass
+
+
+instance = Instance()
+instance.attr = 1
+
+# setdefault hashes a key its strategy does not hold once, both on the call
+# that switches the dict to the object strategy and on later calls after the
+# switch: a fresh module dict, the typed strategies, and an instance __dict__.
+for label, target in (
+    ("module", type(builtins)("__parity_module_setdefault").__dict__),
+    ("str", {"a": 1}),
+    ("int", {1: 1}),
+    ("bytes", {b"a": 1}),
+    ("identity", {Instance(): 1}),
+    ("instance", instance.__dict__),
+):
+    first, second = CountingHashKey(), CountingHashKey()
+    observed = []
+    for key, value in ((first, 1), (second, 2), (first, 3)):
+        CountingHashKey.calls = 0
+        observed.append((target.setdefault(key, value), CountingHashKey.calls))
+    assert observed == [(1, 1), (2, 1), (1, 1)], (label, observed)
 
 print("OK")
