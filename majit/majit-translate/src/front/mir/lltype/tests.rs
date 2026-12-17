@@ -18343,6 +18343,272 @@ fn copy_element_bitwise_to_vec_admits_from_mut_intrinsic() {
     );
 }
 
+fn copy_struct_vec_clone_llbc(
+    caller: &str,
+    extra_funs: Vec<serde_json::Value>,
+) -> (serde_json::Value, Llbc) {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
+        trait_clone_call_fixture_full, type_decl_struct, usize_ty, vec_of,
+    };
+    let item = named_adt(1, vec![usize_ty()]);
+    let vec_ty = vec_of(item);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "CopyStruct"],
+            vec![struct_field_json("value", usize_ty())],
+        ),
+    ];
+    let llbc = trait_clone_call_fixture_full(
+        caller,
+        vec_ty.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        extra_funs,
+    );
+    (vec_ty, llbc)
+}
+
+fn assert_copy_struct_vec_clone_stays_residual(
+    caller: &str,
+    vec_ty: serde_json::Value,
+    llbc: &majit_charon_reader::Llbc,
+    why: &str,
+) {
+    let graph = crate::test_support::lower_function(llbc, caller).expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), llbc)
+            .is_none(),
+        "{why} is not ll_copy"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "{why} must stay residual; ops={ops:?}"
+    );
+    let list_calls = call_leafs(&ops)
+        .iter()
+        .filter(|leaf| **leaf == "list")
+        .count();
+    assert_eq!(list_calls, 0, "{why} list copies; ops={ops:?}");
+}
+
+fn assert_copy_struct_vec_clone_is_list_builtin(
+    caller: &str,
+    vec_ty: serde_json::Value,
+    llbc: &majit_charon_reader::Llbc,
+    why: &str,
+) {
+    let graph = crate::test_support::lower_function(llbc, caller).expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), llbc)
+            .is_some(),
+        "{why} is ll_copy"
+    );
+    let leaves = call_leafs(&ops);
+    assert!(
+        leaves.iter().any(|leaf| *leaf == "list"),
+        "{why} must become the list builtin; ops={ops:?}"
+    );
+    assert!(
+        !leaves.iter().any(|leaf| *leaf == "clone"),
+        "{why} must not residualize; ops={ops:?}"
+    );
+}
+
+/// Caller takes `pointee` by value, passes `&mut pointee` to an Opaque
+/// callee whose declared input is `&mut declared_pointee`.
+fn opaque_callee_declared_mut_pointee(
+    caller_pointee: serde_json::Value,
+    declared_pointee: serde_json::Value,
+    callee_path: &[&str],
+) -> Vec<serde_json::Value> {
+    use crate::front::mir::tests::unit_ty;
+    let unit = unit_ty();
+    let caller_mut = serde_json::json!({"Ref": [null, caller_pointee.clone(), "Mut"]});
+    let declared_mut = serde_json::json!({"Ref": [null, declared_pointee, "Mut"]});
+    vec![
+        interior_fun(
+            1,
+            "call_opaque_mut",
+            1,
+            vec![caller_pointee.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("obj"), &caller_pointee),
+                interior_local(2, Some("slot"), &caller_mut),
+            ],
+            vec![
+                interior_bb(
+                    vec![interior_assign(
+                        interior_place(2, &caller_mut),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_place(1, &caller_pointee),
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    )],
+                    interior_call_with_types(
+                        2,
+                        vec![interior_copy(interior_place(2, &caller_mut))],
+                        interior_place(0, &unit),
+                        2,
+                        1,
+                        vec![],
+                    ),
+                ),
+                interior_bb(vec![], interior_unwind()),
+                interior_bb(vec![], interior_return()),
+            ],
+        ),
+        crate::front::mir::tests::interior_opaque(2, callee_path, vec![declared_mut], unit),
+    ]
+}
+
+/// A non-generic Opaque `&mut Vec<Item>` callee can write `Item` fields
+/// through the vector. `ll_copy` would alias those writes.
+#[test]
+fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_callee_takes_mut_vec() {
+    use crate::front::mir::tests::{named_adt, opaque_mut_take_fun_decls, usize_ty, vec_of};
+    let vec_ty = vec_of(named_adt(1, vec![usize_ty()]));
+    let (clone_ty, llbc) =
+        copy_struct_vec_clone_llbc("clone_opaque_mut_vec", opaque_mut_take_fun_decls(vec_ty));
+    assert_copy_struct_vec_clone_stays_residual(
+        "clone_opaque_mut_vec",
+        clone_ty,
+        &llbc,
+        "Vec of a Copy instance passed as &mut Vec<Item> to a non-generic Opaque callee",
+    );
+}
+
+/// A non-generic Opaque `&mut [Item]` callee can write `Item` fields
+/// through the slice. `ll_copy` would alias those writes.
+#[test]
+fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_callee_takes_mut_slice() {
+    use crate::front::mir::tests::{named_adt, opaque_mut_take_fun_decls, usize_ty};
+    let item = named_adt(1, vec![usize_ty()]);
+    let slice_ty = serde_json::json!({"Slice": [item, null]});
+    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
+        "clone_opaque_mut_slice",
+        opaque_mut_take_fun_decls(slice_ty),
+    );
+    assert_copy_struct_vec_clone_stays_residual(
+        "clone_opaque_mut_slice",
+        clone_ty,
+        &llbc,
+        "Vec of a Copy instance passed as &mut [Item] to a non-generic Opaque callee",
+    );
+}
+
+/// `app::ptr::from_mut` is not the core intrinsic; an Opaque callee
+/// with that path may write fields.
+#[test]
+fn trait_clone_of_copy_struct_vec_stays_residual_when_user_fn_named_ptr_from_mut() {
+    use crate::front::mir::tests::{
+        interior_assign, interior_bb, interior_call_with_types, interior_copy, interior_fun,
+        interior_local, interior_opaque, interior_place, interior_return, interior_unwind,
+        named_adt, unit_ty, usize_ty,
+    };
+    let item = named_adt(1, vec![usize_ty()]);
+    let unit = unit_ty();
+    let mut_ref = serde_json::json!({"Ref": [null, item.clone(), "Mut"]});
+    let extra = vec![
+        interior_fun(
+            1,
+            "call_opaque_mut",
+            1,
+            vec![item.clone()],
+            unit.clone(),
+            vec![
+                interior_local(0, None, &unit),
+                interior_local(1, Some("obj"), &item),
+                interior_local(2, Some("slot"), &mut_ref),
+            ],
+            vec![
+                interior_bb(
+                    vec![interior_assign(
+                        interior_place(2, &mut_ref),
+                        serde_json::json!({
+                            "Ref": {
+                                "place": interior_place(1, &item),
+                                "kind": "Mut",
+                                "ptr_metadata": null
+                            }
+                        }),
+                    )],
+                    interior_call_with_types(
+                        2,
+                        vec![interior_copy(interior_place(2, &mut_ref))],
+                        interior_place(0, &unit),
+                        2,
+                        1,
+                        vec![],
+                    ),
+                ),
+                interior_bb(vec![], interior_unwind()),
+                interior_bb(vec![], interior_return()),
+            ],
+        ),
+        interior_opaque(2, &["app", "ptr", "from_mut"], vec![mut_ref], unit),
+    ];
+    let (clone_ty, llbc) = copy_struct_vec_clone_llbc("clone_user_ptr_from_mut", extra);
+    assert_copy_struct_vec_clone_stays_residual(
+        "clone_user_ptr_from_mut",
+        clone_ty,
+        &llbc,
+        "Vec of a Copy instance passed as &mut to app::ptr::from_mut",
+    );
+}
+
+/// `fn g<T>(&mut T)` cannot project a field of `T`. The caller's `&mut Item`
+/// does not make `Item` field-written.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin_when_generic_opaque_callee_takes_mut_type_param()
+{
+    use crate::front::mir::tests::{named_adt, usize_ty};
+    let item = named_adt(1, vec![usize_ty()]);
+    let type_param = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
+        "clone_opaque_mut_type_param",
+        opaque_callee_declared_mut_pointee(item, type_param, &["fixture", "take"]),
+    );
+    assert_copy_struct_vec_clone_is_list_builtin(
+        "clone_opaque_mut_type_param",
+        clone_ty,
+        &llbc,
+        "Vec of a Copy instance while a generic Opaque callee takes &mut T",
+    );
+}
+
+/// `Vec::<T>::push(&mut Vec<T>, T)` cannot project a field of `T`.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin_when_generic_vec_method_takes_mut_vec() {
+    use crate::front::mir::tests::{named_adt, usize_ty, vec_of};
+    let item = named_adt(1, vec![usize_ty()]);
+    let type_param = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let (clone_ty, llbc) = copy_struct_vec_clone_llbc(
+        "clone_opaque_generic_vec_push",
+        opaque_callee_declared_mut_pointee(
+            vec_of(item),
+            vec_of(type_param),
+            &["alloc", "vec", "Vec", "push"],
+        ),
+    );
+    assert_copy_struct_vec_clone_is_list_builtin(
+        "clone_opaque_generic_vec_push",
+        clone_ty,
+        &llbc,
+        "Vec of a Copy instance while a generic Opaque Vec::push takes &mut Vec<T>",
+    );
+}
+
 #[test]
 fn transparent_scalar_struct_uses_inner_register_bank() {
     let type_decl = serde_json::json!({
