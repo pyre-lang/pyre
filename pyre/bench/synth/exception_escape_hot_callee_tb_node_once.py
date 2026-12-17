@@ -35,6 +35,15 @@
 # caught object by name is the one shape whose frame legitimately owns two
 # adjacent nodes, so a screen that dropped every repeat of an already-recorded
 # frame instead of only the ones that follow it would lose the outer node here.
+#
+# `_age_out_of_nursery` promotes live W_Code (GUARD_VALUE /
+# make_a_counter_per_value, keyed by address) before the measured loops.
+# Combined, the remaining nursery drift of `guard_failures` is
+# JitCounter.decay_all_counters after every 32 minors: each iteration
+# allocates a KeyError, so the shared timetable follows the nursery even
+# after W_Code is old. `pypyjit.set_param("decay=0")` pins that timetable
+# (same as `exception_const_operand_resume`). The import is skipped where
+# pypyjit is absent, so CPython still prints the same chains.
 N = 38096
 
 
@@ -187,6 +196,12 @@ def _age_out_of_nursery():
         dropped = (None,) * 2000
         i += 1
 
+
+try:
+    import pypyjit
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
 
 _age_out_of_nursery()
 for driver in (
