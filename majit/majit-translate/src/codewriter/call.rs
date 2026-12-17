@@ -18101,18 +18101,56 @@ impl CallControl {
 
     /// ARRAY of a writeanalyze tuple: `OpKind.array` or
     /// `op.args[0].concretetype.TO` (`jtransform.py rewrite_op_getarrayitem`).
-    /// Dump spelling is not an ARRAY.
+    /// A dump `Vec<u8>` identity is the interned item buffer
+    /// `jtransform.rs` `rust_vec_item_array(Char)` (`descr.py`
+    /// `get_array_descr`). Dump `Vec<char>` keeps the dump fallback.
     fn resolve_rw_array(
         &self,
         array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
-        _array_type_id: &Option<String>,
+        array_type_id: &Option<String>,
         base: &crate::flowspace::model::Variable,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
         if let Some(arr) = array {
             return Some(arr.clone());
         }
-        array_from_concretetype(base.concretetype().as_ref())
+        if let Some(arr) = array_from_concretetype(base.concretetype().as_ref()) {
+            return Some(arr);
+        }
+        array_type_id
+            .as_deref()
+            .and_then(rust_vec_item_array_from_dump_id)
     }
+}
+
+/// Reconstruct `rffi.CArray(Char)` for a dump `Vec<u8>` identity.
+///
+/// Assembler emit of interned `jtransform.rs` `rust_vec_item_array(Char)`
+/// is `getarrayitem_raw_i` (`CCHARP` / `_handle_raw_resizable_list_call`).
+/// `effectinfo.py` `consider_array` is then false for that raw ARRAY.
+/// Dump `Vec<char>` stays on the dump fallback: assembler emits
+/// `getarrayitem_gc_i` keyed by the dump descr (`rewrite_op_getarrayitem`
+/// `ARRAY._gckind`), and `heap.py` `optimize_GETARRAYITEM_GC_I` /
+/// `force_from_effectinfo` invalidates by that one descr. `ValueType` on
+/// the op is not an item lltype (`Unsigned` spans `u8` through `usize`);
+/// the interned OF is `Char` (`try_array_item_spelling`).
+fn rust_vec_item_array_from_dump_id(
+    id: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let mut inner = id.trim();
+    while let Some(rest) = crate::front::typestr::peel_pointer_prefix(inner) {
+        inner = rest;
+    }
+    if !crate::vec_layout::spelling_is_alloc_vec(inner) {
+        return None;
+    }
+    let dump_item = extract_element_type_from_str(inner)?;
+    if dump_item != "u8" {
+        return None;
+    }
+    Some(crate::codewriter::jtransform::rust_vec_item_array(
+        &LowLevelType::Char,
+    ))
 }
 
 /// Dump ARRAY identity for graphs with no lowtype (`call.py`).
@@ -25124,6 +25162,215 @@ mod tests {
         }
         assert!(indices.is_empty(), "add_array publishes no index");
         assert!(descrs.is_empty(), "add_array publishes no descr");
+    }
+
+    /// Legacy dump `ArrayWrite` of `Vec<u8>` reconstructs
+    /// `rust_vec_item_array(Char)` (`rffi.CArray`). `consider_array`
+    /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
+    /// publishes no descr.
+    #[test]
+    fn readwrite_dump_vec_u8_matches_rust_vec_item_array_and_is_not_considered() {
+        use crate::codewriter::jtransform::rust_vec_item_array;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let expected = rust_vec_item_array(&LowLevelType::Char);
+        let mut g = FunctionGraph::new("vec_u8_setitem");
+        let start = g.startblock;
+        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        g.push_inputarg_var(start, base.clone());
+        g.push_inputarg_var(start, index.clone());
+        g.push_inputarg_var(start, value.clone());
+        g.push_op_var(
+            start,
+            OpKind::ArrayWrite {
+                base,
+                index,
+                value: LinkArg::Value(value),
+                item_ty: ValueType::Unsigned,
+                array_type_id: Some("Vec<u8>".to_string()),
+                array: None,
+                nolength: true,
+                gckind: crate::model::ArrayGcKind::Gc,
+            },
+            false,
+        );
+        g.set_return(start, None);
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["vec_u8_setitem"]);
+        cc.register_function_graph(path.clone(), g);
+        let effects = cc.analyze_readwrite(
+            &path,
+            &mut ReadWriteTracker::new(),
+            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+        );
+        let ReadWriteEffects::Set(set) = &effects else {
+            panic!("dump Vec<u8> ArrayWrite is not top");
+        };
+        assert_eq!(set.len(), 1);
+        let (key, operand) = set.first().unwrap();
+        assert_eq!(key.tag, RwTag::Array);
+        assert!(
+            matches!(
+                &**operand,
+                RwOperand::Array {
+                    array: Some(arr),
+                    consider: false,
+                    ..
+                } if arr == &expected
+            ),
+            "dump Vec<u8> is rust_vec_item_array(Char) and not consider_array, got {operand:?}"
+        );
+        let mut indices = Vec::new();
+        let mut descrs = Vec::new();
+        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
+        assert!(indices.is_empty(), "add_array publishes no index");
+        assert!(descrs.is_empty(), "add_array publishes no descr");
+    }
+
+    /// Legacy dump `GcArray<i64>` write is still `consider_array` and
+    /// still keys `LIST_INT_ITEMS_ARRAY` (`descr.py` `get_array_descr`).
+    #[test]
+    fn readwrite_dump_gcarray_i64_is_considered_list_int_items() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        use majit_jitcode::codewriter::jtransform::LIST_INT_ITEMS_ARRAY;
+        let mut g = FunctionGraph::new("gcarray_i64_setitem");
+        let start = g.startblock;
+        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        g.push_inputarg_var(start, base.clone());
+        g.push_inputarg_var(start, index.clone());
+        g.push_inputarg_var(start, value.clone());
+        g.push_op_var(
+            start,
+            OpKind::ArrayWrite {
+                base,
+                index,
+                value: LinkArg::Value(value),
+                item_ty: ValueType::Int,
+                array_type_id: Some("GcArray<i64>".to_string()),
+                array: None,
+                nolength: false,
+                gckind: crate::model::ArrayGcKind::Gc,
+            },
+            false,
+        );
+        g.set_return(start, None);
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["gcarray_i64_setitem"]);
+        cc.register_function_graph(path.clone(), g);
+        let effects = cc.analyze_readwrite(
+            &path,
+            &mut ReadWriteTracker::new(),
+            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+        );
+        let ReadWriteEffects::Set(set) = &effects else {
+            panic!("dump GcArray<i64> ArrayWrite is not top");
+        };
+        assert_eq!(set.len(), 1);
+        let (key, operand) = set.first().unwrap();
+        assert_eq!(key.tag, RwTag::Array);
+        assert!(
+            matches!(
+                &**operand,
+                RwOperand::Array {
+                    consider: true,
+                    array_type_id: Some(id),
+                    ..
+                } if id == "GcArray<i64>"
+            ),
+            "dump GcArray<i64> stays considered, got {operand:?}"
+        );
+        let mut indices = Vec::new();
+        let mut descrs = Vec::new();
+        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
+        assert_eq!(indices.len(), 1, "add_array publishes the dump index");
+        assert_eq!(descrs.len(), 1, "add_array publishes the dump descr");
+        let dump_ad = descrs[0]
+            .0
+            .as_array_descr()
+            .expect("dump GcArray<i64> ArrayDescr");
+        let interned = cc.arraydescrof_array(&Array::gc(LowLevelType::Signed));
+        let interned_ad = interned
+            .as_array_descr()
+            .expect("LIST_INT_ITEMS_ARRAY ArrayDescr");
+        assert_eq!(dump_ad.cache_key(), interned_ad.cache_key());
+        assert_eq!(
+            dump_ad.cache_key(),
+            majit_ir::descr::interned_array_gccache_key(LIST_INT_ITEMS_ARRAY)
+        );
+    }
+
+    /// Legacy dump `ArrayWrite` of `Vec<char>` stays `consider_array`
+    /// under the dump key. Assembler emits `getarrayitem_gc_i` keyed by
+    /// that dump descr (`rewrite_op_getarrayitem` `ARRAY._gckind`);
+    /// `heap.py` `force_from_effectinfo` invalidates by the same descr
+    /// (`descr.py` `get_array_descr`).
+    #[test]
+    fn readwrite_dump_vec_char_stays_considered_under_dump_key() {
+        let mut g = FunctionGraph::new("vec_char_setitem");
+        let start = g.startblock;
+        let base = g.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let index = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let value = g.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        g.push_inputarg_var(start, base.clone());
+        g.push_inputarg_var(start, index.clone());
+        g.push_inputarg_var(start, value.clone());
+        g.push_op_var(
+            start,
+            OpKind::ArrayWrite {
+                base,
+                index,
+                value: LinkArg::Value(value),
+                item_ty: ValueType::Int,
+                array_type_id: Some("Vec<char>".to_string()),
+                array: None,
+                nolength: true,
+                gckind: crate::model::ArrayGcKind::Gc,
+            },
+            false,
+        );
+        g.set_return(start, None);
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["vec_char_setitem"]);
+        cc.register_function_graph(path.clone(), g);
+        let effects = cc.analyze_readwrite(
+            &path,
+            &mut ReadWriteTracker::new(),
+            &mut UnionFind::new(|_| Dependency::new(ReadWriteEffects::bottom_result())),
+        );
+        let ReadWriteEffects::Set(set) = &effects else {
+            panic!("dump Vec<char> ArrayWrite is not top");
+        };
+        assert_eq!(set.len(), 1);
+        let (key, operand) = set.first().unwrap();
+        assert_eq!(key.tag, RwTag::Array);
+        assert!(
+            matches!(
+                &**operand,
+                RwOperand::Array {
+                    array: None,
+                    consider: true,
+                    array_type_id: Some(id),
+                    ..
+                } if id == "Vec<char>"
+            ),
+            "dump Vec<char> stays considered under the dump spelling, got {operand:?}"
+        );
+        let mut indices = Vec::new();
+        let mut descrs = Vec::new();
+        add_array(&mut indices, &mut descrs, key.index, &**operand, &cc);
+        assert_eq!(indices.len(), 1, "add_array publishes the dump index");
+        assert_eq!(descrs.len(), 1, "add_array publishes the dump descr");
+        let dump_ad = descrs[0]
+            .0
+            .as_array_descr()
+            .expect("dump Vec<char> ArrayDescr");
+        assert_eq!(
+            dump_ad.cache_key(),
+            majit_ir::descr::interned_array_gccache_key("Vec<char>")
+        );
     }
 
     /// `cpu.arraydescrof(ARRAY)` / `get_array_descr(gccache, ARRAY)`:

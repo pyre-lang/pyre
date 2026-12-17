@@ -21485,7 +21485,11 @@ fn raw_list_produced_const(
 /// eight bytes wide.
 /// The ARRAY is `rffi.CArray(ITEM)` (`rewrite_op_raw_store`); a GC-pointer
 /// item is stored as an untraced word, so `ITEM` is `Unsigned`.
-fn rust_vec_item_array(
+///
+/// `CallControl::resolve_rw_array` reconstructs this ARRAY from a dump
+/// `Vec<u8>` identity so writeanalyze shares `descr.py` `get_array_descr`
+/// and `effectinfo.py` `consider_array` with the interned emit path.
+pub(crate) fn rust_vec_item_array(
     item: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> crate::translator::rtyper::lltypesystem::lltype::Array {
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
