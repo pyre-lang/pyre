@@ -23233,35 +23233,19 @@ pub fn make_call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> Desc
             translated_id,
         )
     } else {
-        // descr.py get_call_descr: cache-or-create in gccache._cache_call.
-        // get_call_descr derives result_class via result_class_of and would
-        // collapse 'S' onto 'i' and 'L' onto 'f'; intern through func_key
-        // so the raw class stays in the key (make_call_descr_sized_with_cell).
         let effect = majit_ir::effectinfo::intern_effect_info(bh.extra_info.clone());
-        let key = majit_ir::descr::LLType::func_key(
-            &bh.arg_classes,
-            result_type,
-            bh.result_type,
-            bh.result_signed,
-            result_size,
-            bh.result_erased,
-            &effect,
-        );
         majit_ir::descr::gc_cache()
             .lock()
-            .intern_call_descr_with(key, || {
-                majit_ir::descr::make_call_descr_full_with_classes_and_cell(
-                    majit_ir::descr::next_call_descr_heapcache_index(),
-                    bh.arg_classes.clone(),
-                    arg_types,
-                    result_type,
-                    bh.result_type,
-                    bh.result_signed,
-                    result_size,
-                    bh.result_erased,
-                    effect.clone(),
-                )
-            })
+            .get_call_descr_with_classes(
+                &bh.arg_classes,
+                arg_types,
+                result_type,
+                bh.result_type,
+                bh.result_signed,
+                result_size,
+                bh.result_erased,
+                effect,
+            )
     }
 }
 

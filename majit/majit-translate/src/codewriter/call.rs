@@ -1955,37 +1955,20 @@ impl CallDescriptor {
     }
 
     /// `llmodel.py` `calldescrof` → `descr.py` `get_call_descr`.
-    ///
-    /// Interns through `GcCache._cache_call` with `LLType::func_key`, the
-    /// same path as `make_call_descr_sized_with_cell`. Plain
-    /// `get_call_descr` derives `result_class` via `result_class_of` and
-    /// would collapse `'S'` onto `'i'` and `'L'` onto `'f'`.
     pub fn to_descr_ref(&self) -> majit_ir::descr::DescrRef {
         let effect = majit_ir::effectinfo::intern_effect_info(self.extra_info.clone());
-        let key = majit_ir::descr::LLType::func_key(
-            &self.arg_classes,
-            self.result_ir_type(),
-            self.result_type,
-            self.result_signed,
-            self.result_size,
-            self.result_erased,
-            &effect,
-        );
         majit_ir::descr::gc_cache()
             .lock()
-            .intern_call_descr_with(key, || {
-                majit_ir::descr::make_call_descr_full_with_classes_and_cell(
-                    majit_ir::descr::next_call_descr_heapcache_index(),
-                    self.arg_classes.clone(),
-                    self.arg_types(),
-                    self.result_ir_type(),
-                    self.result_type,
-                    self.result_signed,
-                    self.result_size,
-                    self.result_erased,
-                    effect.clone(),
-                )
-            })
+            .get_call_descr_with_classes(
+                &self.arg_classes,
+                self.arg_types(),
+                self.result_ir_type(),
+                self.result_type,
+                self.result_signed,
+                self.result_size,
+                self.result_erased,
+                effect,
+            )
     }
 }
 
