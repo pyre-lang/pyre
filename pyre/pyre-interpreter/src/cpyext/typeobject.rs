@@ -2671,20 +2671,24 @@ fn text_or_none(pointer: *const c_char) -> PyObjectRef {
 }
 
 fn pin_name_doc_type(name: *const c_char, doc: *const c_char, w_type: PyObjectRef) -> usize {
+    let type_slot = pyre_object::gc_roots::pin_roots(&[w_type]);
     let w_name = text_or_none(name);
-    let base = pyre_object::gc_roots::pin_roots(&[w_name, w_type]);
+    let named = pyre_object::gc_roots::pin_roots(&[
+        w_name,
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+    ]);
     let w_doc = text_or_none(doc);
     pyre_object::gc_roots::pin_roots(&[
-        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(named),
         w_doc,
-        pyre_object::gc_roots::shadow_stack_get(base + 1),
+        pyre_object::gc_roots::shadow_stack_get(named + 1),
     ])
 }
 
 fn new_member_descr(member: *mut CPyMemberDef, w_type: PyObjectRef) -> PyObjectRef {
-    let _ = member_descriptor_type();
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pin_name_doc_type(unsafe { (*member).name }, unsafe { (*member).doc }, w_type);
+    let _ = member_descriptor_type();
     W_MemberDescr::allocate(W_MemberDescr {
         ob: PyObject::EMPTY,
         member,
@@ -2695,9 +2699,9 @@ fn new_member_descr(member: *mut CPyMemberDef, w_type: PyObjectRef) -> PyObjectR
 }
 
 fn new_getset_descr(getset: *mut CPyGetSetDef, w_type: PyObjectRef) -> PyObjectRef {
-    let _ = getset_descriptor_type();
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pin_name_doc_type(unsafe { (*getset).name }, unsafe { (*getset).doc }, w_type);
+    let _ = getset_descriptor_type();
     W_GetSetPropertyEx::allocate(W_GetSetPropertyEx {
         ob: PyObject::EMPTY,
         getset,
@@ -2782,7 +2786,14 @@ fn fill_method_descriptor_ns(ns: PyObjectRef) {
             crate::make_builtin_function_with_arity("__repr__", method_descr_repr, 1)
         );
     }
-    install_descriptor_getsets(ns_slot, true);
+    install_descriptor_getsets(
+        ns_slot,
+        fget_method_name,
+        fget_method_qualname,
+        fget_method_doc,
+        fget_method_objclass,
+        Some(fget_method_txtsig),
+    );
 }
 
 fn fill_classmethod_descriptor_ns(ns: PyObjectRef) {
@@ -2812,7 +2823,14 @@ fn fill_classmethod_descriptor_ns(ns: PyObjectRef) {
             crate::make_builtin_function_with_arity("__repr__", method_descr_repr, 1)
         );
     }
-    install_descriptor_getsets(ns_slot, true);
+    install_descriptor_getsets(
+        ns_slot,
+        fget_classmethod_name,
+        fget_classmethod_qualname,
+        fget_classmethod_doc,
+        fget_classmethod_objclass,
+        Some(fget_classmethod_txtsig),
+    );
 }
 
 fn fill_member_descriptor_ns(ns: PyObjectRef) {
@@ -2836,7 +2854,15 @@ fn fill_member_descriptor_ns(ns: PyObjectRef) {
             crate::make_builtin_function_with_arity("__repr__", member_descr_repr, 1)
         );
     }
-    install_descriptor_getsets(ns_slot, false);
+    install_descriptor_getsets(
+        ns_slot,
+        fget_member_name,
+        // [3.15-spec] member_descriptor.__qualname__ exists in 3.15 (descrobject.c descr_get_qualname); upstream W_MemberDescr.typedef has none.
+        fget_member_qualname,
+        fget_member_doc,
+        fget_member_objclass,
+        None,
+    );
 }
 
 fn fill_getset_descriptor_ns(ns: PyObjectRef) {
@@ -2860,16 +2886,30 @@ fn fill_getset_descriptor_ns(ns: PyObjectRef) {
             crate::make_builtin_function_with_arity("__repr__", getset_descr_repr, 1)
         );
     }
-    install_descriptor_getsets(ns_slot, false);
+    install_descriptor_getsets(
+        ns_slot,
+        fget_getset_name,
+        fget_getset_qualname,
+        fget_getset_doc,
+        fget_getset_objclass,
+        None,
+    );
 }
 
-fn install_descriptor_getsets(ns_slot: usize, text_signature: bool) {
-    super::methodobject::install_named_getset(ns_slot, "__name__", fget_descr_name);
-    super::methodobject::install_named_getset(ns_slot, "__qualname__", fget_descr_qualname);
-    super::methodobject::install_named_getset(ns_slot, "__doc__", fget_descr_doc);
-    super::methodobject::install_named_getset(ns_slot, "__objclass__", fget_descr_objclass);
-    if text_signature {
-        super::methodobject::install_named_getset(ns_slot, "__text_signature__", fget_descr_txtsig);
+fn install_descriptor_getsets(
+    ns_slot: usize,
+    name: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+    qualname: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+    doc: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+    objclass: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+    text_signature: Option<fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>>,
+) {
+    super::methodobject::install_named_getset(ns_slot, "__name__", name);
+    super::methodobject::install_named_getset(ns_slot, "__qualname__", qualname);
+    super::methodobject::install_named_getset(ns_slot, "__doc__", doc);
+    super::methodobject::install_named_getset(ns_slot, "__objclass__", objclass);
+    if let Some(txtsig) = text_signature {
+        super::methodobject::install_named_getset(ns_slot, "__text_signature__", txtsig);
     }
 }
 
@@ -2958,14 +2998,6 @@ fn str_from_obj(name: PyObjectRef) -> String {
     }
 }
 
-fn ml_name_pointer(ml: *mut super::methodobject::CPyMethodDef) -> *const c_char {
-    if ml.is_null() {
-        std::ptr::null()
-    } else {
-        unsafe { (*ml).ml_name }
-    }
-}
-
 fn ml_doc_text(ml: *mut super::methodobject::CPyMethodDef) -> Option<String> {
     if ml.is_null() {
         return None;
@@ -2981,90 +3013,117 @@ fn ml_doc_text(ml: *mut super::methodobject::CPyMethodDef) -> Option<String> {
     )
 }
 
-fn descriptor_name(carrier: PyObjectRef) -> String {
-    if let Some((ml, _)) = method_shaped(carrier) {
-        let pointer = ml_name_pointer(ml);
-        if pointer.is_null() {
-            "?".to_string()
-        } else {
-            unsafe { CStr::from_ptr(pointer) }
-                .to_string_lossy()
-                .into_owned()
-        }
+fn descriptor_name_field(carrier: PyObjectRef) -> PyObjectRef {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(carrier) {
+        method.name
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(carrier) {
+        method.name
     } else if let Some(member) = W_MemberDescr::from_obj(carrier) {
-        str_from_obj(member.name)
+        member.name
     } else if let Some(getset) = W_GetSetPropertyEx::from_obj(carrier) {
-        str_from_obj(getset.name)
-    } else {
-        "?".to_string()
-    }
-}
-
-fn descriptor_name_obj(carrier: PyObjectRef) -> PyObjectRef {
-    if let Some((ml, _)) = method_shaped(carrier) {
-        text_or_none(ml_name_pointer(ml))
-    } else if let Some(member) = W_MemberDescr::from_obj(carrier) {
-        if member.name.is_null() {
-            pyre_object::w_none()
-        } else {
-            member.name
-        }
-    } else if let Some(getset) = W_GetSetPropertyEx::from_obj(carrier) {
-        if getset.name.is_null() {
-            pyre_object::w_none()
-        } else {
-            getset.name
-        }
+        getset.name
     } else {
         PY_NULL
     }
 }
 
-fn is_typed_descriptor(carrier: PyObjectRef) -> bool {
-    method_shaped(carrier).is_some()
-        || W_MemberDescr::from_obj(carrier).is_some()
-        || W_GetSetPropertyEx::from_obj(carrier).is_some()
-}
-
-fn fget_descr_require(args: &[PyObjectRef], attr: &str) -> Result<PyObjectRef, crate::PyError> {
-    let obj = args[1];
-    if is_typed_descriptor(obj) {
-        Ok(obj)
+fn stored_or_none(value: PyObjectRef) -> PyObjectRef {
+    if value.is_null() {
+        pyre_object::w_none()
     } else {
-        Err(crate::PyError::type_error(format!(
-            "descriptor '{attr}' requires a 'method_descriptor' object"
-        )))
+        value
     }
 }
 
-fn fget_descr_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = fget_descr_require(args, "__name__")?;
-    Ok(descriptor_name_obj(obj))
+fn descriptor_name(carrier: PyObjectRef) -> String {
+    str_from_obj(descriptor_name_field(carrier))
 }
 
-fn fget_descr_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = fget_descr_require(args, "__qualname__")?;
-    Ok(pyre_object::w_str_new_managed(&descriptor_qualname(obj)))
+fn descriptor_name_obj(carrier: PyObjectRef) -> PyObjectRef {
+    let name = descriptor_name_field(carrier);
+    if name.is_null()
+        && super::methodobject::W_PyCMethodObject::from_obj(carrier).is_none()
+        && super::methodobject::W_PyCClassMethodObject::from_obj(carrier).is_none()
+        && W_MemberDescr::from_obj(carrier).is_none()
+        && W_GetSetPropertyEx::from_obj(carrier).is_none()
+    {
+        return PY_NULL;
+    }
+    stored_or_none(name)
 }
 
-fn fget_descr_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = fget_descr_require(args, "__doc__")?;
-    if let Some((ml, _)) = method_shaped(obj) {
-        let Some(raw) = ml_doc_text(ml) else {
-            return Ok(pyre_object::w_none());
-        };
-        let pointer = ml_name_pointer(ml);
-        let name = if pointer.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(pointer) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        return match super::methodobject::extract_doc(&raw, &name) {
-            Some(doc) => Ok(pyre_object::w_str_new_managed(doc)),
-            None => Ok(pyre_object::w_none()),
-        };
+fn extract_name_text(name: PyObjectRef) -> String {
+    if !name.is_null() && unsafe { pyre_object::unicodeobject::is_str(name) } {
+        unsafe { pyre_object::w_str_get_wtf8(name) }.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn descr_kind_mismatch(attr: &str, kind: &str, obj: PyObjectRef) -> crate::PyError {
+    let received = crate::typedef::r#type(obj)
+        .map(|tp| unsafe { pyre_object::w_type_get_name(tp.as_ptr()) })
+        .unwrap_or("object");
+    crate::PyError::type_error(format!(
+        "descriptor '{attr}' for '{kind}' objects doesn't apply to a '{received}' object"
+    ))
+}
+
+fn require_method_descr(args: &[PyObjectRef], attr: &str) -> Result<PyObjectRef, crate::PyError> {
+    let obj = args[1];
+    if super::methodobject::W_PyCMethodObject::from_obj(obj).is_some() {
+        Ok(obj)
+    } else {
+        Err(descr_kind_mismatch(attr, "method_descriptor", obj))
+    }
+}
+
+fn require_classmethod_descr(
+    args: &[PyObjectRef],
+    attr: &str,
+) -> Result<PyObjectRef, crate::PyError> {
+    let obj = args[1];
+    if super::methodobject::W_PyCClassMethodObject::from_obj(obj).is_some() {
+        Ok(obj)
+    } else {
+        Err(descr_kind_mismatch(attr, "classmethod_descriptor", obj))
+    }
+}
+
+fn require_member_descr(args: &[PyObjectRef], attr: &str) -> Result<PyObjectRef, crate::PyError> {
+    let obj = args[1];
+    if W_MemberDescr::from_obj(obj).is_some() {
+        Ok(obj)
+    } else {
+        Err(descr_kind_mismatch(attr, "member_descriptor", obj))
+    }
+}
+
+fn require_getset_descr(args: &[PyObjectRef], attr: &str) -> Result<PyObjectRef, crate::PyError> {
+    let obj = args[1];
+    if W_GetSetPropertyEx::from_obj(obj).is_some() {
+        Ok(obj)
+    } else {
+        Err(descr_kind_mismatch(attr, "getset_descriptor", obj))
+    }
+}
+
+fn stored_method_qualname(obj: PyObjectRef) -> PyObjectRef {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(obj) {
+        stored_or_none(method.qualname)
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(obj) {
+        stored_or_none(method.qualname)
+    } else {
+        pyre_object::w_none()
+    }
+}
+
+fn fget_descr_doc_of(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(obj) {
+        return doc_from_ml(method.ml, method.name);
+    }
+    if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(obj) {
+        return doc_from_ml(method.ml, method.name);
     }
     let doc = if let Some(member) = W_MemberDescr::from_obj(obj) {
         member.doc
@@ -3080,36 +3139,139 @@ fn fget_descr_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     })
 }
 
-fn fget_descr_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = fget_descr_require(args, "__objclass__")?;
-    Ok(descriptor_objclass(obj).unwrap_or_else(pyre_object::w_none))
+fn doc_from_ml(
+    ml: *mut super::methodobject::CPyMethodDef,
+    name: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let Some(raw) = ml_doc_text(ml) else {
+        return Ok(pyre_object::w_none());
+    };
+    match super::methodobject::extract_doc(&raw, &extract_name_text(name)) {
+        Some(doc) => Ok(pyre_object::w_str_new_managed(doc)),
+        None => Ok(pyre_object::w_none()),
+    }
 }
 
-fn fget_descr_txtsig(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = fget_descr_require(args, "__text_signature__")?;
-    let Some((ml, _)) = method_shaped(obj) else {
+fn fget_descr_txtsig_of(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    let (ml, name) = if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(obj) {
+        (method.ml, method.name)
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(obj) {
+        (method.ml, method.name)
+    } else {
         return Ok(pyre_object::w_none());
     };
     let Some(raw) = ml_doc_text(ml) else {
         return Ok(pyre_object::w_none());
     };
-    let pointer = ml_name_pointer(ml);
-    let name = if pointer.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(pointer) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    match super::methodobject::extract_txtsig(&raw, &name) {
+    match super::methodobject::extract_txtsig(&raw, &extract_name_text(name)) {
         Some(sig) => Ok(pyre_object::w_str_new_managed(sig)),
         None => Ok(pyre_object::w_none()),
     }
 }
 
+fn fget_method_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(descriptor_name_obj(require_method_descr(args, "__name__")?))
+}
+
+fn fget_method_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(stored_method_qualname(require_method_descr(
+        args,
+        "__qualname__",
+    )?))
+}
+
+fn fget_method_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_doc_of(require_method_descr(args, "__doc__")?)
+}
+
+fn fget_method_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(
+        descriptor_objclass(require_method_descr(args, "__objclass__")?)
+            .unwrap_or_else(pyre_object::w_none),
+    )
+}
+
+fn fget_method_txtsig(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_txtsig_of(require_method_descr(args, "__text_signature__")?)
+}
+
+fn fget_classmethod_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(descriptor_name_obj(require_classmethod_descr(
+        args, "__name__",
+    )?))
+}
+
+fn fget_classmethod_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(stored_method_qualname(require_classmethod_descr(
+        args,
+        "__qualname__",
+    )?))
+}
+
+fn fget_classmethod_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_doc_of(require_classmethod_descr(args, "__doc__")?)
+}
+
+fn fget_classmethod_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(
+        descriptor_objclass(require_classmethod_descr(args, "__objclass__")?)
+            .unwrap_or_else(pyre_object::w_none),
+    )
+}
+
+fn fget_classmethod_txtsig(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_txtsig_of(require_classmethod_descr(args, "__text_signature__")?)
+}
+
+fn fget_member_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(descriptor_name_obj(require_member_descr(args, "__name__")?))
+}
+
+fn fget_member_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let obj = require_member_descr(args, "__qualname__")?;
+    Ok(pyre_object::w_str_new_managed(&descriptor_qualname(obj)))
+}
+
+fn fget_member_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_doc_of(require_member_descr(args, "__doc__")?)
+}
+
+fn fget_member_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(
+        descriptor_objclass(require_member_descr(args, "__objclass__")?)
+            .unwrap_or_else(pyre_object::w_none),
+    )
+}
+
+fn fget_getset_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(descriptor_name_obj(require_getset_descr(args, "__name__")?))
+}
+
+fn fget_getset_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let obj = require_getset_descr(args, "__qualname__")?;
+    Ok(pyre_object::w_str_new_managed(&descriptor_qualname(obj)))
+}
+
+fn fget_getset_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    fget_descr_doc_of(require_getset_descr(args, "__doc__")?)
+}
+
+fn fget_getset_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    Ok(
+        descriptor_objclass(require_getset_descr(args, "__objclass__")?)
+            .unwrap_or_else(pyre_object::w_none),
+    )
+}
+
 /// The owner's `_PyType_Name` and the descriptor's own name, which is how a
 /// message naming the unbound method spells it.
 fn descriptor_qualname(carrier: PyObjectRef) -> String {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(carrier) {
+        return str_from_obj(method.qualname);
+    }
+    if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(carrier) {
+        return str_from_obj(method.qualname);
+    }
     let name = descriptor_name(carrier);
     let Some(owner) = descriptor_objclass(carrier) else {
         return name;
@@ -3388,6 +3550,7 @@ fn classmethod_descr_call_body(
     let method = classmethod_def(carrier)?;
     super::methodobject::call_method_def_in_class(
         method,
+        descriptor_name_obj(carrier),
         owner,
         defining_class(carrier, method),
         &positional[1..],
@@ -3437,6 +3600,7 @@ fn method_descr_call_body(
     }
     super::methodobject::call_method_def_in_class(
         method,
+        descriptor_name_obj(carrier),
         instance,
         defining_class(carrier, method),
         &positional[1..],
@@ -5776,11 +5940,32 @@ fn stamp_objclass_field(descriptor: PyObjectRef, w_type: PyObjectRef) {
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pyre_object::gc_roots::pin_roots(&[descriptor, w_type]);
     let descriptor = pyre_object::gc_roots::shadow_stack_get(slot);
+    let name = if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor) {
+        method.name
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor) {
+        method.name
+    } else {
+        PY_NULL
+    };
+    let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
+    let qualname = if name.is_null() {
+        PY_NULL
+    } else {
+        super::methodobject::qualname_from_owner(
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        )
+    };
+    let qslot = pyre_object::gc_roots::pin_roots(&[qualname]);
+    let descriptor = pyre_object::gc_roots::shadow_stack_get(slot);
     let w_type = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+    let qualname = pyre_object::gc_roots::shadow_stack_get(qslot);
     if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor) {
         method.w_objclass = w_type;
+        method.qualname = qualname;
     } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor) {
         method.w_objclass = w_type;
+        method.qualname = qualname;
     } else if let Some(member) = W_MemberDescr::from_obj(descriptor) {
         member.w_type = w_type;
     } else if let Some(getset) = W_GetSetPropertyEx::from_obj(descriptor) {

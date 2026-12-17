@@ -67,6 +67,10 @@ pub struct W_PyCFunctionObject {
     pub w_self: PyObjectRef,
     /// `W_PyCFunctionObject.w_module`
     pub w_module: PyObjectRef,
+    /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
+    pub name: PyObjectRef,
+    /// `W_PyCFunctionObject.qualname`
+    pub qualname: PyObjectRef,
 }
 
 /// The `builtin_method` carrier `PyCMethod_New` returns; upstream returns
@@ -82,6 +86,10 @@ pub struct W_PyCBuiltinMethodObject {
     pub w_self: PyObjectRef,
     /// `W_PyCFunctionObject.w_module`
     pub w_module: PyObjectRef,
+    /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
+    pub name: PyObjectRef,
+    /// `W_PyCFunctionObject.qualname`
+    pub qualname: PyObjectRef,
     /// `W_PyCMethodObject.w_objclass`
     pub w_objclass: PyObjectRef,
 }
@@ -98,6 +106,10 @@ pub struct W_PyCMethodObject {
     pub w_self: PyObjectRef,
     /// `W_PyCFunctionObject.w_module` — null on an unbound descriptor.
     pub w_module: PyObjectRef,
+    /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
+    pub name: PyObjectRef,
+    /// `W_PyCFunctionObject.qualname`
+    pub qualname: PyObjectRef,
     /// `W_PyCMethodObject.w_objclass`
     pub w_objclass: PyObjectRef,
 }
@@ -114,6 +126,10 @@ pub struct W_PyCClassMethodObject {
     pub w_self: PyObjectRef,
     /// `W_PyCFunctionObject.w_module` — null on an unbound descriptor.
     pub w_module: PyObjectRef,
+    /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
+    pub name: PyObjectRef,
+    /// `W_PyCFunctionObject.qualname`
+    pub qualname: PyObjectRef,
     /// `W_PyCClassMethodObject.w_objclass`
     pub w_objclass: PyObjectRef,
 }
@@ -136,6 +152,14 @@ const _: () = {
             == std::mem::offset_of!(W_PyCFunctionObject, w_module)
     );
     assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, name)
+            == std::mem::offset_of!(W_PyCFunctionObject, name)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCBuiltinMethodObject, qualname)
+            == std::mem::offset_of!(W_PyCFunctionObject, qualname)
+    );
+    assert!(
         std::mem::offset_of!(W_PyCMethodObject, ml)
             == std::mem::offset_of!(W_PyCFunctionObject, ml)
     );
@@ -150,6 +174,14 @@ const _: () = {
     assert!(
         std::mem::offset_of!(W_PyCMethodObject, w_module)
             == std::mem::offset_of!(W_PyCFunctionObject, w_module)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, name)
+            == std::mem::offset_of!(W_PyCFunctionObject, name)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, qualname)
+            == std::mem::offset_of!(W_PyCFunctionObject, qualname)
     );
     assert!(
         std::mem::offset_of!(W_PyCClassMethodObject, ml)
@@ -167,6 +199,14 @@ const _: () = {
         std::mem::offset_of!(W_PyCClassMethodObject, w_module)
             == std::mem::offset_of!(W_PyCFunctionObject, w_module)
     );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, name)
+            == std::mem::offset_of!(W_PyCFunctionObject, name)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCClassMethodObject, qualname)
+            == std::mem::offset_of!(W_PyCFunctionObject, qualname)
+    );
 };
 
 impl W_PyCMethodObject {
@@ -175,13 +215,27 @@ impl W_PyCMethodObject {
     pub(super) fn new_unbound(ml: *mut CPyMethodDef, w_objclass: PyObjectRef) -> PyObjectRef {
         let flags = unsafe { (*ml).ml_flags };
         let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        let class_slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        let name = snapshot_ml_name(ml);
+        let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
+        let qualname = qualname_from_owner(
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+            pyre_object::gc_roots::shadow_stack_get(class_slot),
+        );
+        let slot = pyre_object::gc_roots::pin_roots(&[
+            pyre_object::gc_roots::shadow_stack_get(class_slot),
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+            qualname,
+        ]);
+        let _ = super::typeobject::method_descriptor_type();
         Self::allocate(Self {
             ob: PyObject::EMPTY,
             ml,
             flags,
             w_self: pyre_object::PY_NULL,
             w_module: pyre_object::PY_NULL,
+            name: pyre_object::gc_roots::shadow_stack_get(slot + 1),
+            qualname: pyre_object::gc_roots::shadow_stack_get(slot + 2),
             w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
         })
     }
@@ -193,13 +247,27 @@ impl W_PyCClassMethodObject {
     pub(super) fn new_unbound(ml: *mut CPyMethodDef, w_objclass: PyObjectRef) -> PyObjectRef {
         let flags = unsafe { (*ml).ml_flags };
         let _roots = pyre_object::gc_roots::push_roots();
-        let slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        let class_slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
+        let name = snapshot_ml_name(ml);
+        let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
+        let qualname = qualname_from_owner(
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+            pyre_object::gc_roots::shadow_stack_get(class_slot),
+        );
+        let slot = pyre_object::gc_roots::pin_roots(&[
+            pyre_object::gc_roots::shadow_stack_get(class_slot),
+            pyre_object::gc_roots::shadow_stack_get(name_slot),
+            qualname,
+        ]);
+        let _ = super::typeobject::classmethod_descriptor_type();
         Self::allocate(Self {
             ob: PyObject::EMPTY,
             ml,
             flags,
             w_self: pyre_object::PY_NULL,
             w_module: pyre_object::PY_NULL,
+            name: pyre_object::gc_roots::shadow_stack_get(slot + 1),
+            qualname: pyre_object::gc_roots::shadow_stack_get(slot + 2),
             w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
         })
     }
@@ -251,6 +319,8 @@ struct CFunctionView {
     w_self: PyObjectRef,
     w_module: PyObjectRef,
     w_objclass: Option<PyObjectRef>,
+    name: PyObjectRef,
+    qualname: PyObjectRef,
 }
 
 fn cfunction_view(obj: PyObjectRef) -> Option<CFunctionView> {
@@ -260,6 +330,8 @@ fn cfunction_view(obj: PyObjectRef) -> Option<CFunctionView> {
             w_self: function.w_self,
             w_module: function.w_module,
             w_objclass: None,
+            name: function.name,
+            qualname: function.qualname,
         });
     }
     let method = W_PyCBuiltinMethodObject::from_obj(obj)?;
@@ -274,6 +346,8 @@ fn cfunction_view(obj: PyObjectRef) -> Option<CFunctionView> {
         w_self: method.w_self,
         w_module: method.w_module,
         w_objclass,
+        name: method.name,
+        qualname: method.qualname,
     })
 }
 
@@ -305,11 +379,12 @@ fn set_w_module(obj: PyObjectRef, w_module: PyObjectRef) {
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
 }
 
-fn ml_name_text(ml: *mut CPyMethodDef) -> PyObjectRef {
-    if ml.is_null() {
-        return pyre_object::w_none();
+fn stored_or_none(value: PyObjectRef) -> PyObjectRef {
+    if value.is_null() {
+        pyre_object::w_none()
+    } else {
+        value
     }
-    text_or_none(unsafe { (*ml).ml_name })
 }
 
 fn ml_raw_doc(ml: *mut CPyMethodDef) -> Option<String> {
@@ -333,7 +408,7 @@ fn fget_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
             "descriptor '__name__' requires a 'builtin_function_or_method' object",
         ));
     };
-    Ok(ml_name_text(view.ml))
+    Ok(stored_or_none(view.name))
 }
 
 fn fget_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -342,7 +417,7 @@ fn fget_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
             "descriptor '__qualname__' requires a 'builtin_function_or_method' object",
         ));
     };
-    Ok(ml_name_text(view.ml))
+    Ok(stored_or_none(view.qualname))
 }
 
 /// `W_PyCFunctionObject.get_doc`
@@ -355,7 +430,7 @@ fn fget_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let Some(raw) = ml_raw_doc(view.ml) else {
         return Ok(pyre_object::w_none());
     };
-    let name = text_or_empty(unsafe { (*view.ml).ml_name });
+    let name = name_text(view.name);
     match extract_doc(&raw, &name) {
         Some(doc) => Ok(pyre_object::w_str_new_managed(doc)),
         None => Ok(pyre_object::w_none()),
@@ -372,7 +447,7 @@ fn fget_txtsig(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let Some(raw) = ml_raw_doc(view.ml) else {
         return Ok(pyre_object::w_none());
     };
-    let name = text_or_empty(unsafe { (*view.ml).ml_name });
+    let name = name_text(view.name);
     match extract_txtsig(&raw, &name) {
         Some(sig) => Ok(pyre_object::w_str_new_managed(sig)),
         None => Ok(pyre_object::w_none()),
@@ -803,13 +878,48 @@ fn text_or_none(pointer: *const c_char) -> PyObjectRef {
     pyre_object::w_str_new_managed(&unsafe { CStr::from_ptr(pointer) }.to_string_lossy())
 }
 
-fn text_or_empty(pointer: *const c_char) -> String {
-    if pointer.is_null() {
-        return String::new();
+/// `W_PyCFunctionObject.__init__` copies `charp2str(ml.c_ml_name)`.
+fn snapshot_ml_name(ml: *mut CPyMethodDef) -> PyObjectRef {
+    if ml.is_null() {
+        return pyre_object::w_none();
     }
-    unsafe { CStr::from_ptr(pointer) }
-        .to_string_lossy()
-        .into_owned()
+    text_or_none(unsafe { (*ml).ml_name })
+}
+
+/// `W_PyCFunctionObject.__init__` `type_name + "." + name` when an owner is
+/// known: the owner's `w_type_get_name` after the last dot.  Falls back to
+/// `name` when no owner type is known yet.
+pub(super) fn qualname_from_owner(name: PyObjectRef, w_owner: PyObjectRef) -> PyObjectRef {
+    if w_owner.is_null() || unsafe { !pyre_object::is_type(w_owner) } {
+        return name;
+    }
+    let owner = unsafe { pyre_object::w_type_get_name(w_owner) };
+    let owner = owner.rsplit('.').next().unwrap_or(owner);
+    if owner.is_empty() {
+        return name;
+    }
+    if name.is_null() || unsafe { !pyre_object::unicodeobject::is_str(name) } {
+        return name;
+    }
+    let name_text = unsafe { pyre_object::w_str_get_wtf8(name) }.to_string();
+    pyre_object::w_str_new_managed(&format!("{owner}.{name_text}"))
+}
+
+fn name_text(name: PyObjectRef) -> String {
+    if !name.is_null() && unsafe { pyre_object::unicodeobject::is_str(name) } {
+        unsafe { pyre_object::w_str_get_wtf8(name) }.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn method_name_from_obj(name: PyObjectRef) -> String {
+    let text = name_text(name);
+    if text.is_empty() {
+        "?".to_string()
+    } else {
+        text
+    }
 }
 
 /// `methodobject.py:W_PyCFunctionObject.__init__`.
@@ -854,23 +964,35 @@ pub fn new_pycfunction_in_class(
             message,
         ));
     }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let incoming = pyre_object::gc_roots::pin_roots(&[
+        w_self,
+        w_module,
+        w_class.unwrap_or_else(pyre_object::w_none),
+    ]);
+    let name = snapshot_ml_name(method);
+    // Function / builtin_method carriers: qualname is the name snapshot.
+    let qualname = name;
+    let slot = pyre_object::gc_roots::pin_roots(&[
+        pyre_object::gc_roots::shadow_stack_get(incoming),
+        pyre_object::gc_roots::shadow_stack_get(incoming + 1),
+        pyre_object::gc_roots::shadow_stack_get(incoming + 2),
+        name,
+        qualname,
+    ]);
     // Stamp the W_TypeObject on the static PyType before allocate reads
-    // `get_instantiate`.
+    // `get_instantiate`.  The live set is already on the shadow stack.
     let _ = if w_class.is_some() {
         pycmethod_type()
     } else {
         pycfunction_type()
     };
-    let _roots = pyre_object::gc_roots::push_roots();
-    let slot = pyre_object::gc_roots::pin_roots(&[
-        w_self,
-        w_module,
-        w_class.unwrap_or_else(pyre_object::w_none),
-    ]);
     let flags = unsafe { (*method).ml_flags };
     let w_self = pyre_object::gc_roots::shadow_stack_get(slot);
     let w_module = pyre_object::gc_roots::shadow_stack_get(slot + 1);
     let w_objclass = pyre_object::gc_roots::shadow_stack_get(slot + 2);
+    let name = pyre_object::gc_roots::shadow_stack_get(slot + 3);
+    let qualname = pyre_object::gc_roots::shadow_stack_get(slot + 4);
     if w_class.is_some() {
         Ok(W_PyCBuiltinMethodObject::allocate(
             W_PyCBuiltinMethodObject {
@@ -879,6 +1001,8 @@ pub fn new_pycfunction_in_class(
                 flags,
                 w_self,
                 w_module,
+                name,
+                qualname,
                 w_objclass,
             },
         ))
@@ -889,6 +1013,8 @@ pub fn new_pycfunction_in_class(
             flags,
             w_self,
             w_module,
+            name,
+            qualname,
         }))
     }
 }
@@ -1096,21 +1222,9 @@ fn method_def(carrier: PyObjectRef) -> Option<*mut CPyMethodDef> {
         .filter(|ml| !ml.is_null())
 }
 
-fn method_name_from_ml(ml: *mut CPyMethodDef) -> String {
-    if ml.is_null() {
-        return "?".to_string();
-    }
-    let name = text_or_empty(unsafe { (*ml).ml_name });
-    if name.is_empty() {
-        "?".to_string()
-    } else {
-        name
-    }
-}
-
 fn method_name(carrier: PyObjectRef) -> String {
     cfunction_view(carrier)
-        .map(|view| method_name_from_ml(view.ml))
+        .map(|view| method_name_from_obj(view.name))
         .unwrap_or_else(|| "?".to_string())
 }
 
@@ -1127,7 +1241,7 @@ fn descr_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let Some(view) = cfunction_view(args[0]) else {
         return Err(crate::PyError::type_error("__reduce__ requires self"));
     };
-    let name = method_name_from_ml(view.ml);
+    let name = method_name_from_obj(view.name);
     let w_mod = view.w_module;
     if w_mod.is_null() || unsafe { pyre_object::is_none(w_mod) } {
         return Err(crate::PyError::type_error(format!(
@@ -1333,7 +1447,7 @@ impl W_PyCFunctionObject {
         kwargs: Option<PyObjectRef>,
     ) -> Result<PyObjectRef, crate::PyError> {
         let (flags, keywords) = check_method_call(
-            || method_name_from_ml(self.ml),
+            || method_name_from_obj(self.name),
             self.flags,
             positional,
             kwargs,
@@ -1350,7 +1464,7 @@ impl W_PyCBuiltinMethodObject {
         kwargs: Option<PyObjectRef>,
     ) -> Result<PyObjectRef, crate::PyError> {
         let (flags, keywords) = check_method_call(
-            || method_name_from_ml(self.ml),
+            || method_name_from_obj(self.name),
             self.flags,
             positional,
             kwargs,
@@ -1361,7 +1475,8 @@ impl W_PyCBuiltinMethodObject {
             } else {
                 None
             };
-        let defining_class = resolve_defining_class(|| method_name_from_ml(self.ml), flags, class)?;
+        let defining_class =
+            resolve_defining_class(|| method_name_from_obj(self.name), flags, class)?;
         invoke_ml(
             self.ml,
             flags,
@@ -1380,19 +1495,22 @@ impl W_PyCBuiltinMethodObject {
 /// attribute was read through rather than a bound `__self__`.
 pub(super) fn call_method_def_in_class(
     method: *mut CPyMethodDef,
+    name: PyObjectRef,
     w_self: PyObjectRef,
     defining_class: Option<PyObjectRef>,
     positional: &[PyObjectRef],
     kwargs: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
     let (flags, keywords) = check_method_call(
-        || text_or_empty(unsafe { (*method).ml_name }),
+        || method_name_from_obj(pyre_object::gc_roots::shadow_stack_get(name_slot)),
         unsafe { (*method).ml_flags },
         positional,
         kwargs,
     )?;
     let defining_class = resolve_defining_class(
-        || text_or_empty(unsafe { (*method).ml_name }),
+        || method_name_from_obj(pyre_object::gc_roots::shadow_stack_get(name_slot)),
         flags,
         defining_class,
     )?;
