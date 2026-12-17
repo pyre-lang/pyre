@@ -203,6 +203,46 @@ fn std_extern_path_predicates_match_exact_full_paths_only() {
     ));
     assert!(!super::is_core_default_path("core::tuple::<Impl>::default"));
 
+    assert!(super::is_core_hash_hash_path("core::hash::<Impl>::hash"));
+    assert!(super::is_core_hash_hash_path(
+        "core::hash::impls::<Impl>::hash"
+    ));
+    assert!(super::is_core_hash_hash_path("core::hash::Hash::hash"));
+    assert!(!super::is_core_hash_hash_path(
+        "pyre_object::rordereddict::ll_dict_hash_of"
+    ));
+
+    assert!(super::is_core_build_hasher_build_hasher_path(
+        "core::hash::<Impl>::build_hasher"
+    ));
+    assert!(super::is_core_build_hasher_build_hasher_path(
+        "core::hash::BuildHasherDefault::<Impl>::build_hasher"
+    ));
+    assert!(!super::is_core_build_hasher_build_hasher_path(
+        "std::collections::hash::map::<Impl>::build_hasher"
+    ));
+
+    assert!(super::is_core_hasher_finish_path(
+        "core::hash::<Impl>::finish"
+    ));
+    assert!(super::is_core_hasher_finish_path(
+        "core::hash::Hasher::finish"
+    ));
+    assert!(!super::is_core_hasher_finish_path(
+        "core::hash::<Impl>::hash"
+    ));
+
+    assert!(super::is_core_hasher_write_i64_path(
+        "core::hash::<Impl>::write_i64"
+    ));
+    assert!(super::is_core_hasher_write_i64_path(
+        "core::hash::Hasher::write_i64"
+    ));
+    assert!(!super::is_core_hasher_write_i64_path(
+        "core::hash::<Impl>::write_u64"
+    ));
+    assert!(!super::is_core_hasher_write_i64_path("core::ptr::write"));
+
     assert!(super::is_alloc_string_default_path(
         "alloc::string::<Impl>::default"
     ));

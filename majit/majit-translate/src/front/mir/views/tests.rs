@@ -129,6 +129,14 @@ fn w_bytes_data_local_stays_str_view_for_rdict_get() {
         !super::is_rdict_borrowed_key_method("fixture::NotRDictish::get"),
         "fixture::NotRDictish::get is not an RDict method"
     );
+    assert!(
+        super::is_rdict_borrowed_key_method("fixture::RDict::get_value"),
+        "RDict::get_value is rtype_method_get / ll_dict_get"
+    );
+    assert!(
+        !super::is_rdict_borrowed_key_method("fixture::NotRDictish::get_value"),
+        "fixture::NotRDictish::get_value is not an RDict method"
+    );
 }
 
 #[test]

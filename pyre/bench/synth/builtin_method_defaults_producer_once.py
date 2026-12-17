@@ -61,10 +61,30 @@ def run(put, get, limit):
     return counter.n, len(results), results[0], results[-1]
 
 
+def _age_out_of_nursery():
+    # Promote live W_Code / bound-method targets (GUARD_VALUE /
+    # make_a_counter_per_value, keyed by address) out of the nursery before
+    # the measured loops. A minor collection inside the 200-failure bridge
+    # burst moves a still-young target and restarts its counter (e.g. 404 ->
+    # 526 at a 4 MiB nursery with cold __pycache__).
+    try:
+        import gc as _gc
+
+        _gc.collect(0)
+        return
+    except ImportError:
+        pass
+    i = 0
+    while i < 600:
+        dropped = (None,) * 2000
+        i += 1
+
+
 def main():
     q = queue.SimpleQueue()
-    print(*run(q.put, q.get, LIMIT))
     sink = Sink()
+    _age_out_of_nursery()
+    print(*run(q.put, q.get, LIMIT))
     print(*run(sink.put, sink.get, LIMIT))
 
 

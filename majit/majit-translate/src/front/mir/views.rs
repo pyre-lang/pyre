@@ -84,16 +84,38 @@ impl<'a> Lowering<'a> {
         local: usize,
     ) -> Option<majit_ir::rvec::VecItemKind> {
         let ty = &self.body.locals.locals.get(local)?.ty;
-        self.pair_slice_kind(ty).or_else(|| self.pair_iter_kind(ty))
+        self.pair_slice_kind(ty)
+            .or_else(|| self.pair_iter_kind(ty))
+            .or_else(|| {
+                tyref_u8_array_slice_n(ty, self.llbc).map(|_| majit_ir::rvec::VecItemKind::Int)
+            })
+            .or_else(|| {
+                self.len_shadow
+                    .get(local)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                    .then_some(())
+                    .and_then(|_| {
+                        tyref_u8_array_iter_n(ty, self.llbc)
+                            .map(|_| majit_ir::rvec::VecItemKind::Int)
+                            .or_else(|| {
+                                tyref_is_u8_slice_iter(ty, self.llbc)
+                                    .then_some(majit_ir::rvec::VecItemKind::Int)
+                            })
+                    })
+            })
     }
 
     /// Whether MIR local `local` is a pair-slice iterator.
     pub(in crate::front::mir) fn pair_local_is_iter(&self, local: usize) -> bool {
-        self.body
-            .locals
-            .locals
-            .get(local)
-            .is_some_and(|loc| self.pair_iter_kind(&loc.ty).is_some())
+        self.body.locals.locals.get(local).is_some_and(|loc| {
+            self.pair_iter_kind(&loc.ty).is_some()
+                || (self.len_shadow.get(local).copied().flatten().is_some()
+                    && (tyref_u8_array_iter_n(&loc.ty, self.llbc).is_some()
+                        || tyref_is_u8_slice_iter(&loc.ty, self.llbc)
+                        || tyref_is_byte_window_enumerate(&loc.ty, self.llbc)))
+        })
     }
 
     /// The pair-slice iterator `place` names: `it` itself, or `*r` when `r`
@@ -890,6 +912,52 @@ impl<'a> Lowering<'a> {
         self.positional_aggregate_locals.remove(&local);
     }
 
+    /// Window length carried on a byte-window iterator. Repeat views use
+    /// `start_shadow` for the view start, so only `Iter<u8>` /
+    /// `Iter<[u8; N]>` / their enumerate adapter read this slot as length.
+    pub(in crate::front::mir) fn u8_window_iter_len_of_local(
+        &self,
+        local: usize,
+    ) -> Option<Variable> {
+        let loc = self.body.locals.locals.get(local)?;
+        if !tyref_is_u8_window_iter_dest(&loc.ty, self.llbc) {
+            return None;
+        }
+        self.pair_start_of_local(local)
+    }
+
+    /// Index cursor and item pointer of a byte-window slice iterator local.
+    /// `hydrate_words` rebuilds `SliceIter` when the dest has a shadow; a
+    /// `Pair` of the same two words is that rebuild when the local's type
+    /// is the iterator (the shadow still holds the item pointer).
+    pub(in crate::front::mir) fn slice_iter_words_of_local(
+        &self,
+        local: usize,
+    ) -> Option<(Variable, Variable)> {
+        let is_window_iter = self.body.locals.locals.get(local).is_some_and(|loc| {
+            tyref_is_u8_slice_iter(&loc.ty, self.llbc)
+                || tyref_u8_array_iter_n(&loc.ty, self.llbc).is_some()
+                || tyref_is_byte_window_enumerate(&loc.ty, self.llbc)
+        });
+        match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
+            Some(LocalValue::SliceIter { index, items }) => Some((index.clone(), items.clone())),
+            Some(LocalValue::Pair(index, items, _, _)) if is_window_iter => {
+                Some((index.clone(), items.clone()))
+            }
+            Some(LocalValue::One(index)) if is_window_iter => {
+                let shadow = self.len_shadow.get(local).copied().flatten()?;
+                let items = match self.local_var.get(shadow).and_then(|slot| slot.as_ref()) {
+                    Some(LocalValue::One(v) | LocalValue::ItemAddr(v)) => v.clone(),
+                    Some(LocalValue::SliceIter { items, .. }) => items.clone(),
+                    Some(LocalValue::Pair(ptr, _, _, _)) => ptr.clone(),
+                    _ => return None,
+                };
+                Some((index.clone(), items))
+            }
+            _ => None,
+        }
+    }
+
     /// `Iterator::enumerate` / `IntoIterator::into_iter` of a Repeat
     /// object-array iterator. The dest is the same slice iterator
     /// (`ListIteratorRepr` / `ll_listnext`): index word plus the traced
@@ -977,6 +1045,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![index]),
                 result_ty: ValueType::Ref(None),
@@ -1282,6 +1351,15 @@ impl<'a> Lowering<'a> {
             .pair_slice_kind(&place.ty)
             .or_else(|| self.pair_iter_kind(&place.ty))
             .or_else(|| self.result_pair_slice_kind(&place.ty))
+            .or_else(|| {
+                tyref_u8_array_slice_n(&place.ty, self.llbc)
+                    .or_else(|| tyref_u8_array_iter_n(&place.ty, self.llbc))
+                    .map(|_| majit_ir::rvec::VecItemKind::Int)
+            })
+            .or_else(|| {
+                tyref_is_u8_slice_iter(&place.ty, self.llbc)
+                    .then_some(majit_ir::rvec::VecItemKind::Int)
+            })
         else {
             return Ok(None);
         };
@@ -1503,7 +1581,7 @@ impl<'a> Lowering<'a> {
         Ok(payload_phi)
     }
 
-    fn pair_start_of_local(&self, local: usize) -> Option<Variable> {
+    pub(in crate::front::mir) fn pair_start_of_local(&self, local: usize) -> Option<Variable> {
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
             Some(LocalValue::Pair(_, _, _, Some(start))) => Some(start.clone()),
             _ => self
@@ -1653,6 +1731,7 @@ impl<'a> Lowering<'a> {
         if tyref_pair_field_kind(&place.ty, self.llbc).is_none()
             && tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_none()
             && !tyref_is_fat_dyn(&place.ty, self.llbc)
+            && tyref_u8_array_slice_n(&place.ty, self.llbc).is_none()
         {
             return Ok(None);
         }
@@ -1788,7 +1867,10 @@ impl<'a> Lowering<'a> {
             }
             PlaceKind::Projection(inner, ProjectionElem::Tagged(v))
                 if v.get("Field").is_some()
-                    && tyref_pair_field_kind(&place.ty, self.llbc).is_some() =>
+                    && (tyref_pair_field_kind(&place.ty, self.llbc).is_some()
+                        || tyref_u8_array_slice_n(&place.ty, self.llbc).is_some()
+                        || (tyref_is_u8_window(&place.ty, self.llbc)
+                            && tyref_tuple_arity(&inner.ty, self.llbc) > 0)) =>
             {
                 if let PlaceKind::Local(i) = &inner.kind
                     && self
@@ -1801,6 +1883,18 @@ impl<'a> Lowering<'a> {
                     && self.pair_slice_kind(&place.ty).is_some()
                 {
                     return self.pair_local_parts(mir_bb, *i as usize).map(Some);
+                }
+                // `as_chunks` dest items are nested 2-tuples `(ptr, len)`
+                // (`emit_aggregate_ctor_with_pairs`). `{__pos_N, __pos_N.len}`
+                // on the parent would be getattr `__pos_N.len` of SomeTuple.
+                // A data tuple whose item is a word-item pair slice still
+                // stores `{__pos_N, __pos_N.len}` on the parent.
+                if tyref_is_tuple(&inner.ty, self.llbc)
+                    && let Some(payload) = v.get("Field")
+                    && let Some(idx) = self.positional_field_index(payload)
+                    && tuple_carries_nested_byte_pairs(&inner.ty, self.llbc)
+                {
+                    return self.tuple_item_pair_parts(mir_bb, inner, idx, place);
                 }
                 self.pair_field_parts(mir_bb, place)
             }
@@ -1872,6 +1966,84 @@ impl<'a> Lowering<'a> {
             kind: len_read,
         });
         Ok(Some((ptr, len)))
+    }
+
+    /// `(ptr, len)` of tuple item `idx`: the item is a nested 2-tuple,
+    /// so `__pos_0` / `__pos_1` of that item (`rtuple.py` `getitem`).
+    fn tuple_item_pair_parts(
+        &mut self,
+        mir_bb: usize,
+        inner: &Place,
+        idx: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        let base = self.resolve_place(mir_bb, inner.clone())?;
+        let owner = if let PlaceKind::Local(i) = inner.kind {
+            self.positional_aggregate_locals.get(&(i as usize)).cloned()
+        } else {
+            None
+        };
+        let owner = owner.unwrap_or_else(|| {
+            let suffix = tyref_tuple_suffix(&inner.ty, self.llbc);
+            if suffix.is_empty() {
+                "Tuple".to_string()
+            } else {
+                format!("Tuple{suffix}")
+            }
+        });
+        let item = self.emit_pos_field_read(
+            mir_bb,
+            base,
+            format!("__pos_{idx}"),
+            owner.clone(),
+            ValueType::Ref(Some(owner.clone())),
+        );
+        let ptr = self.emit_pos_field_read(
+            mir_bb,
+            item.clone(),
+            "__pos_0".to_string(),
+            owner.clone(),
+            ValueType::Unsigned,
+        );
+        let len = self.emit_pos_field_read(
+            mir_bb,
+            item,
+            "__pos_1".to_string(),
+            owner,
+            ValueType::Unsigned,
+        );
+        let ptr = if tyref_is_u8_window(&place.ty, self.llbc)
+            || tyref_is_mut_u8_slice(&place.ty, self.llbc)
+        {
+            self.ensure_window_ccharp(mir_bb, ptr)
+        } else {
+            ptr
+        };
+        Ok(Some((ptr, len)))
+    }
+
+    fn emit_pos_field_read(
+        &mut self,
+        mir_bb: usize,
+        base: Variable,
+        name: String,
+        owner: String,
+        ty: ValueType,
+    ) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field: FieldDescriptor::new(name, Some(owner)),
+                ty,
+                pure: false,
+            },
+        });
+        res
     }
 
     /// `{data, vtable}` of a fat `&dyn Trait` field place.
@@ -2226,6 +2398,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(args),
                 result_ty: ValueType::Ref(None),
@@ -2280,6 +2453,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(args),
                 result_ty,
@@ -2843,6 +3017,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Void,
@@ -3048,6 +3223,19 @@ impl<'a> Lowering<'a> {
         self.local_var[opt] = saved;
         let index = index?;
         let index = self.retype_word(mir_bb, index, &ValueType::Int, &ValueType::Unsigned);
+        let iter_ty = self.body.locals.locals.get(iter).map(|loc| &loc.ty);
+        // Shared `Iter<[u8; N]>` / `Iter<u8>` yield the element's address
+        // in the byte buffer: `from_le_bytes` ArrayReads that pointer,
+        // and a later `*byte` is `raw_load`. Word-item `Iter` still loads
+        // the item below.
+        if let Some(n) = iter_ty.and_then(|ty| tyref_u8_array_iter_n(ty, self.llbc)) {
+            let size = self.emit_const_uint(mir_bb, n);
+            let offset = self.emit_uint_binop(mir_bb, "mul", index, size);
+            return Ok(self.window_ptr_add(mir_bb, ptr, offset));
+        }
+        if iter_ty.is_some_and(|ty| tyref_is_u8_slice_iter(ty, self.llbc)) {
+            return Ok(self.window_ptr_add(mir_bb, ptr, index));
+        }
         // `IterMut` yields `&mut T`: the item's address in the slice buffer,
         // so a later `*slot = v` writes through `ptr`. Shared `Iter` yields
         // the loaded item, the list-iteration value. A Repeat object array
@@ -3222,7 +3410,10 @@ impl<'a> Lowering<'a> {
         // `pair()` would publish those as a `(ptr, len)` window and the
         // later store would miss the buffer.
         if (tyref_is_object_enumerate_value(&dest_ty, self.llbc)
-            || self.pair_iter_kind(&dest_ty).is_some())
+            || self.pair_iter_kind(&dest_ty).is_some()
+            || tyref_u8_array_iter_n(&dest_ty, self.llbc).is_some()
+            || tyref_is_u8_slice_iter(&dest_ty, self.llbc)
+            || tyref_is_byte_window_enumerate(&dest_ty, self.llbc))
             && let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = &rvalue
             && let PlaceKind::Local(src) = place.kind
             && let Some(LocalValue::SliceIter { index, items }) = self
@@ -3230,7 +3421,11 @@ impl<'a> Lowering<'a> {
                 .get(src as usize)
                 .and_then(|slot| slot.clone())
         {
-            self.bind_slice_iter(dest, index, items, self.pair_start_of_local(src as usize));
+            if self.len_shadow.get(dest).copied().flatten().is_some() {
+                self.bind_slice_iter(dest, index, items, self.pair_start_of_local(src as usize));
+            } else {
+                self.local_var[dest] = Some(LocalValue::SliceIter { index, items });
+            }
             return Ok(());
         }
         if matches!(
@@ -3995,7 +4190,10 @@ impl<'a> Lowering<'a> {
                 let pair_dest = self.pair_slice_kind(&loc.ty).is_some()
                     || self.pair_iter_kind(&loc.ty).is_some()
                     || self.option_pair_slice_kind(&loc.ty).is_some()
-                    || self.result_pair_slice_kind(&loc.ty).is_some();
+                    || self.result_pair_slice_kind(&loc.ty).is_some()
+                    || tyref_u8_array_slice_n(&loc.ty, self.llbc).is_some()
+                    || tyref_u8_array_iter_n(&loc.ty, self.llbc).is_some()
+                    || tyref_is_u8_slice_iter(&loc.ty, self.llbc);
                 if !pair_dest {
                     return false;
                 }
@@ -4063,6 +4261,7 @@ impl<'a> Lowering<'a> {
             self.pair_slice_kind(ty).is_some()
                 || tyref_is_u8_window(ty, self.llbc)
                 || tyref_is_mut_u8_slice(ty, self.llbc)
+                || tyref_u8_array_slice_n(ty, self.llbc).is_some()
         }) && regular_call_name_path(reg, self.llbc).is_some_and(|path| {
             let recv_ty = call.args.first().and_then(operand_tyref);
             let window_recv = recv_ty.is_some_and(|ty| tyref_is_u8_window(ty, self.llbc));
@@ -4075,6 +4274,11 @@ impl<'a> Lowering<'a> {
                 | "core::slice::[v0]::len"
                 | "core::slice::<Impl>::is_empty"
                 | "core::slice::[v0]::is_empty" => true,
+                "core::slice::<Impl>::iter"
+                | "core::slice::[v0]::iter"
+                | "core::slice::<Impl>::iter_mut"
+                | "core::slice::[v0]::iter_mut"
+                | "core::slice::iter::<Impl>::into_iter" => self.len_shadow[dest_local].is_some(),
                 // `as_ptr` of a window is CCHARP (`rffi.py`). `&mut [u8]`
                 // stays residual so a usize / `*u8` data word is not
                 // stamped in place (`stamp_pair_window_as_ptr_ccharp`).
@@ -4338,6 +4542,17 @@ impl<'a> Lowering<'a> {
                     "bb{mir_bb}: slice iterator from {name}"
                 )));
             };
+            let dest_fed_from_window = self.body.locals.locals.get(dest_local).is_some_and(|loc| {
+                arg_tys
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|recv_ty| recv_feeds_u8_window_iter(recv_ty, &loc.ty, self.llbc))
+                    || operand_deref_or_local(call.args.first())
+                        .and_then(|recv| self.body.locals.locals.get(recv))
+                        .is_some_and(|recv_loc| {
+                            recv_feeds_u8_window_iter(&recv_loc.ty, &loc.ty, self.llbc)
+                        })
+            });
             if !from_vec
                 && !matches!(
                     name.as_str(),
@@ -4345,6 +4560,7 @@ impl<'a> Lowering<'a> {
                         | "core::slice::<Impl>::iter"
                         | "core::slice::<Impl>::iter_mut"
                 )
+                && !dest_fed_from_window
             {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: slice iterator from {name}"
@@ -4376,7 +4592,16 @@ impl<'a> Lowering<'a> {
                 iter.clone(),
                 range,
             ));
-            self.bind_slice_iter(dest_local, iter, args[0].clone(), view_start);
+            // A byte-window iterator's `start_shadow` carries the window
+            // length so a later `fold` in another block still sees it
+            // after the source pair is no longer live-in. A Repeat view
+            // already has `view_start` in that slot.
+            self.bind_slice_iter(
+                dest_local,
+                iter,
+                args[0].clone(),
+                view_start.or(Some(len.clone())),
+            );
         } else if self.len_shadow[dest_local].is_some()
             && (tyref_is_u8_window(&dest_ty, self.llbc)
                 || tyref_is_mut_u8_slice(&dest_ty, self.llbc))
@@ -5617,6 +5842,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 };
                 if let Some(id) = self.call_target_fun_decl_id(reg) {
                     target = target.with_fun_decl_id(id);
@@ -7154,6 +7380,136 @@ pub(in crate::front::mir) fn tyref_is_object_enumerate_value(ty: &TyRef, llbc: &
     iter_mut_item_is_object_pointer(&TyRef::Other(inner.clone().into()), llbc)
 }
 
+/// `Enumerate<Iter<u8>>` / `Enumerate<Iter<[u8; N]>>` by value: the
+/// adapter of a byte-window iterator. Body locals of this type carry the
+/// item pointer in a length slot, the same way `Iter<u8>` does.
+pub(in crate::front::mir) fn tyref_is_byte_window_enumerate(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    if node.get("Ref").is_some() || node.get("RawPtr").is_some() {
+        return false;
+    }
+    let Some(path) = adt_node_def_id(node)
+        .and_then(|id| llbc.type_by_id(id))
+        .map(|td| td.item_meta.name_path_str())
+    else {
+        return false;
+    };
+    if !crate::front::iter_adapter::is_enumerate_adapter_path(&path) {
+        return false;
+    }
+    let Some(inner) = node
+        .get("Adt")
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get("types"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|types| types.first())
+    else {
+        return false;
+    };
+    let inner = TyRef::Other(inner.clone().into());
+    tyref_is_u8_slice_iter(&inner, llbc) || tyref_u8_array_iter_n(&inner, llbc).is_some()
+}
+
+/// Dest of a byte-window iterator or its enumerate adapter.
+pub(in crate::front::mir) fn tyref_is_u8_window_iter_dest(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_u8_slice_iter(ty, llbc)
+        || tyref_u8_array_iter_n(ty, llbc).is_some()
+        || tyref_is_byte_window_enumerate(ty, llbc)
+}
+
+/// Receiver type that produces `dest_ty` as a byte-window iterator.
+/// `iter` of `&[[u8; N]]` writes `Iter<[u8; N]>`; `enumerate` of either
+/// iterator writes the adapter; `into_iter` of an iterator is the same
+/// iterator. `Iter<u8>` of a shadowed `&[u8]` is `rest.iter()` of an
+/// `as_chunks` leftover (and a reborrow of that leftover). A STR-view
+/// `as_bytes()` window has no length slot, so
+/// `assign_u8_window_iter_dest_shadows` still leaves its `.iter()` dest
+/// one word.
+fn recv_feeds_u8_window_iter(recv_ty: &TyRef, dest_ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_byte_window_enumerate(dest_ty, llbc) {
+        return tyref_is_u8_slice_iter(recv_ty, llbc)
+            || tyref_u8_array_iter_n(recv_ty, llbc).is_some();
+    }
+    if tyref_is_u8_slice_iter(dest_ty, llbc) {
+        return tyref_is_u8_slice_iter(recv_ty, llbc) || tyref_is_u8_window(recv_ty, llbc);
+    }
+    if let Some(n) = tyref_u8_array_iter_n(dest_ty, llbc) {
+        return tyref_u8_array_slice_n(recv_ty, llbc) == Some(n)
+            || tyref_u8_array_iter_n(recv_ty, llbc) == Some(n);
+    }
+    false
+}
+
+/// Body locals whose `&[u8]` window is a field of a tuple: the leftover
+/// slice `as_chunks` writes. A Range subslice of a parameter window is
+/// not this.
+fn tuple_field_u8_window_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
+    let n = body.locals.locals.len();
+    let mut mark = vec![false; n];
+    let mut changed = true;
+    let forward = forward_reachable_mask(llbc, body);
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward.get(bb_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest >= n || mark[dest] {
+                    continue;
+                }
+                if !tyref_is_u8_window(&place.ty, llbc) {
+                    continue;
+                }
+                let marked_place = |place: &Place| -> bool {
+                    match &place.kind {
+                        PlaceKind::Local(src_local) => {
+                            mark.get(*src_local as usize).copied().unwrap_or(false)
+                        }
+                        PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
+                            if atom == "Deref" =>
+                        {
+                            match inner.kind {
+                                PlaceKind::Local(src_local) => {
+                                    mark.get(src_local as usize).copied().unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                let from_tuple_field = match rvalue {
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => match &src.kind {
+                        PlaceKind::Projection(inner, ProjectionElem::Tagged(v))
+                            if v.get("Field").is_some() =>
+                        {
+                            tyref_tuple_arity(&inner.ty, llbc) > 0
+                        }
+                        _ => marked_place(src),
+                    },
+                    Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => marked_place(place),
+                    _ => false,
+                };
+                if from_tuple_field {
+                    mark[dest] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    mark
+}
+
 /// The pointee of `&T` / `&mut T` / `*const T` / `*mut T`, if `ty` is
 /// that pointer. Raw Unsize of `*const T as *const dyn Trait` reads the
 /// source ADT the same way `&T as &dyn Trait` does (`rclass.py`
@@ -7205,14 +7561,22 @@ pub(in crate::front::mir) fn tyref_ref_pointee_value_type(
 pub(in crate::front::mir) fn slice_next_iters(
     body: &Unstructured,
     llbc: &Llbc,
+    len_shadow: &[Option<usize>],
 ) -> Vec<Option<usize>> {
     let n = body.locals.locals.len();
     let view_locals = objectptr_pair_view_locals(body, llbc);
+    let u8_iter_shadowed = |local: usize| {
+        len_shadow.get(local).copied().flatten().is_some()
+            && body.locals.locals.get(local).is_some_and(|loc| {
+                tyref_u8_array_iter_n(&loc.ty, llbc).is_some()
+                    || tyref_is_u8_slice_iter(&loc.ty, llbc)
+            })
+    };
     let is_iter_local = |local: usize| {
         body.locals.locals.get(local).is_some_and(|loc| {
             tyref_pair_slice_iter_item_kind(&loc.ty, llbc)
                 .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
-        })
+        }) || u8_iter_shadowed(local)
     };
     // `Enumerate::next` of a Repeat object array writes the option the
     // item address is read from. A `Vec` enumerate is not a view of the
@@ -7313,6 +7677,9 @@ pub(in crate::front::mir) fn slice_next_iters(
         let iter = referent.get(local).copied().flatten().unwrap_or(local);
         let is_iter = tyref_pair_slice_iter_item_kind(&place.ty, llbc)
             .is_some_and(|kind| PAIR_SLICE_ITEM_KINDS.contains(&kind))
+            || (len_shadow.get(iter).copied().flatten().is_some()
+                && (tyref_u8_array_iter_n(&place.ty, llbc).is_some()
+                    || tyref_is_u8_slice_iter(&place.ty, llbc)))
             || is_iter_local(local)
             || is_iter_local(iter)
             || is_enum_local(local)
@@ -7534,7 +7901,7 @@ pub(in crate::front::mir) fn pair_len_shadows(
             }
         }
     }
-    let len_shadow = pair_len_shadows_of(
+    let mut len_shadow = pair_len_shadows_of(
         &body.locals,
         llbc,
         &views,
@@ -7545,7 +7912,105 @@ pub(in crate::front::mir) fn pair_len_shadows(
         &mut_u8_window,
         spec,
     );
+    assign_u8_window_iter_dest_shadows(body, llbc, &mut len_shadow);
     (len_shadow, str_views, list_views, list_view_fixed, block_u8)
+}
+
+/// Length slots for body-local `Iter<u8>` / `Iter<[u8; N]>` / enumerate
+/// adapters whose receiver already has a slot. A STR-view `as_bytes()`
+/// window has no slot, so its `.iter()` dest stays one word.
+fn assign_u8_window_iter_dest_shadows(
+    body: &Unstructured,
+    llbc: &Llbc,
+    len_shadow: &mut [Option<usize>],
+) {
+    let n_locals = body.locals.locals.len();
+    let arg_count = body.locals.arg_count as usize;
+    let mut next = n_locals + len_shadow.iter().flatten().count();
+    let tuple_field_window = tuple_field_u8_window_locals(body, llbc);
+    let forward = forward_reachable_mask(llbc, body);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward.get(bb_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest <= arg_count || dest >= n_locals || len_shadow[dest].is_some() {
+                    continue;
+                }
+                let dest_ty = &body.locals.locals[dest].ty;
+                if !tyref_is_u8_window_iter_dest(dest_ty, llbc) {
+                    continue;
+                }
+                let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue else {
+                    continue;
+                };
+                let src_local = match &src.kind {
+                    PlaceKind::Local(i) => *i as usize,
+                    PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
+                        let PlaceKind::Local(i) = inner.kind else {
+                            continue;
+                        };
+                        i as usize
+                    }
+                    _ => continue,
+                };
+                if len_shadow.get(src_local).copied().flatten().is_none() {
+                    continue;
+                }
+                let Some(src_ty) = body.locals.locals.get(src_local).map(|loc| &loc.ty) else {
+                    continue;
+                };
+                if !tyref_is_u8_window_iter_dest(src_ty, llbc) {
+                    continue;
+                }
+                next += 1;
+                len_shadow[dest] = Some(next - 1);
+                changed = true;
+            }
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                continue;
+            };
+            let PlaceKind::Local(dest) = call.dest.kind else {
+                continue;
+            };
+            let dest = dest as usize;
+            if dest <= arg_count || dest >= n_locals || len_shadow[dest].is_some() {
+                continue;
+            }
+            let dest_ty = &body.locals.locals[dest].ty;
+            if !tyref_is_u8_window_iter_dest(dest_ty, llbc) {
+                continue;
+            }
+            let Some(recv) = operand_deref_or_local(call.args.first()) else {
+                continue;
+            };
+            if len_shadow.get(recv).copied().flatten().is_none() {
+                continue;
+            }
+            let Some(recv_ty) = body.locals.locals.get(recv).map(|loc| &loc.ty) else {
+                continue;
+            };
+            if !recv_feeds_u8_window_iter(recv_ty, dest_ty, llbc)
+                && !(tyref_is_u8_slice_iter(dest_ty, llbc)
+                    && tuple_field_window.get(recv).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            next += 1;
+            len_shadow[dest] = Some(next - 1);
+            changed = true;
+        }
+    }
 }
 
 /// Whether `ty` is a W1 STR owner (`rstr.py` `STR` / `space.bytes_w`).
@@ -8088,11 +8553,12 @@ pub(in crate::front::mir) fn ret_len_slot_index(
 
 /// Graph name of an `RDict` method whose key formal is `&Q`
 /// (`rordereddict.py` `ll_dict_get` / `ll_dict_lookup`). Body formals of a
-/// descended method stay STR views (`space.bytes_w`).
+/// descended method stay STR views (`space.bytes_w`). `get_value` is the
+/// Copy spelling of `.get(key, None)` (`rtype_method_get`).
 pub(in crate::front::mir) fn is_rdict_borrowed_key_method(name: &str) -> bool {
     matches!(
         rdict_method_leaf_if_owner(name),
-        Some("get" | "get_mut" | "contains_key" | "remove")
+        Some("get" | "get_value" | "get_mut" | "contains_key" | "remove")
     )
 }
 
@@ -8132,12 +8598,16 @@ pub(in crate::front::mir) fn mark_dict_method_str_view_keys(
     }
 }
 
-/// `RDict::insert` / `RDict::get` (`rordereddict.py`
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
 /// `ll_dict_setitem_with_hash` / `ll_dict_get` / `ll_dict_lookup`). The key
 /// is one `str` word (`space.bytes_w`); never a spliced window.
 pub(in crate::front::mir) fn is_rdict_host_rewritten_call(reg: &RegularCall, llbc: &Llbc) -> bool {
-    regular_call_name_path(reg, llbc)
-        .is_some_and(|path| matches!(rdict_method_leaf_if_owner(&path), Some("insert" | "get")))
+    regular_call_name_path(reg, llbc).is_some_and(|path| {
+        matches!(
+            rdict_method_leaf_if_owner(&path),
+            Some("insert" | "get" | "get_value")
+        )
+    })
 }
 
 /// `BytesBlock` as the lowleveltype (`rstr.py` `STR` analogue): the ADT
@@ -9362,7 +9832,7 @@ fn mut_u8_listsetslice_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
 /// MIR local behind a plain local or a `*local` reborrow (`PlaceKind::Local`
 /// / `Projection(Local, Deref)`). Field projections stay out: the tuple
 /// is not the `&mut [u8]` window.
-fn operand_deref_or_local(op: Option<&Operand>) -> Option<usize> {
+pub(in crate::front::mir) fn operand_deref_or_local(op: Option<&Operand>) -> Option<usize> {
     match op? {
         Operand::Copy(p) | Operand::Move(p) => {
             let mut place = p;
@@ -9724,6 +10194,16 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 {
                     return None;
                 }
+                next += 1;
+                return Some(next - 1);
+            }
+            // Body-local `&[[u8; N]]`: the `{ptr, len}` view `as_chunks`
+            // writes into the chunks field. Iterators of that view, and
+            // of a byte window, take a slot only when a producer whose
+            // receiver already has one defines them
+            // (`assign_u8_window_iter_dest_shadows`). A STR-view
+            // `as_bytes().iter()` dest stays one word.
+            if index > arg_count && tyref_u8_array_slice_n(&local.ty, llbc).is_some() {
                 next += 1;
                 return Some(next - 1);
             }
@@ -10954,11 +11434,89 @@ fn json_ty_is_u8(node: &serde_json::Value, llbc: &Llbc) -> bool {
     json_ty_scalar_element_spelling(node, llbc).as_deref() == Some("u8")
 }
 
-fn tyref_is_u8_array(ty: &TyRef, llbc: &Llbc) -> bool {
+pub(in crate::front::mir) fn tyref_is_u8_array(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
         return false;
     };
     json_ty_is_u8_array(node, llbc)
+}
+
+/// `&[u8; N]` / `*const [u8; N]` / `*mut [u8; N]`: a pointer to a
+/// byte array. `*p` of that type is the address `from_le_bytes` reads.
+pub(in crate::front::mir) fn tyref_ref_or_ptr_to_u8_array(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    let pointee = match (node.get("Ref"), node.get("RawPtr")) {
+        (Some(reference), _) => reference.as_array().and_then(|arr| arr.get(1)),
+        (None, Some(raw)) => raw.as_array().and_then(|arr| arr.first()),
+        (None, None) => return false,
+    };
+    let Some(pointee) = pointee.and_then(|p| strip_ty_indirections(p, llbc)) else {
+        return false;
+    };
+    json_ty_is_u8_array(pointee, llbc)
+}
+
+/// Item type node of `core::slice::iter::{Iter,IterMut}<T>`.
+fn slice_iter_item_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_json::Value> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let path = llbc
+        .type_by_id(adt_node_def_id(node)?)?
+        .item_meta
+        .name_path_str();
+    if path != "core::slice::iter::Iter" && path != "core::slice::iter::IterMut" {
+        return None;
+    }
+    node.get("Adt")?
+        .get("generics")?
+        .get("types")?
+        .as_array()?
+        .first()
+}
+
+/// A tuple that carries a `&[[u8; N]]` item (`as_chunks` dest). Each
+/// pair item of that tuple is a nested `(ptr, len)` 2-tuple.
+pub(in crate::front::mir) fn tuple_carries_nested_byte_pairs(ty: &TyRef, llbc: &Llbc) -> bool {
+    let arity = tyref_tuple_arity(ty, llbc);
+    (0..arity).any(|i| {
+        tyref_tuple_element(ty, i, llbc)
+            .is_some_and(|el| tyref_u8_array_slice_n(&el, llbc).is_some())
+    })
+}
+
+/// `&[[u8; N]]` / `&mut [[u8; N]]` / `*const [[u8; N]]`: a slice of
+/// byte arrays. `as_chunks::<N>` writes this view.
+pub(in crate::front::mir) fn tyref_u8_array_slice_n(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let item = tyref_slice_elem(ty, llbc)?;
+    let item = strip_ty_indirections(item, llbc)?;
+    if !json_ty_is_u8_array(item, llbc) {
+        return None;
+    }
+    let arr = item.get("Array")?.as_array()?;
+    charon_array_len_to_string(arr.get(1)?, llbc).parse().ok()
+}
+
+/// `Iter<[u8; N]>` / `IterMut<[u8; N]>`: walks the `as_chunks` view.
+pub(in crate::front::mir) fn tyref_u8_array_iter_n(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    let item = slice_iter_item_node(ty, llbc)?;
+    let item = strip_ty_indirections(item, llbc)?;
+    if !json_ty_is_u8_array(item, llbc) {
+        return None;
+    }
+    let arr = item.get("Array")?.as_array()?;
+    charon_array_len_to_string(arr.get(1)?, llbc).parse().ok()
+}
+
+/// `Iter<u8>` / `IterMut<u8>`: walks a byte window (`rest.iter()`).
+pub(in crate::front::mir) fn tyref_is_u8_slice_iter(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(item) = slice_iter_item_node(ty, llbc) else {
+        return false;
+    };
+    let Some(item) = strip_ty_indirections(item, llbc) else {
+        return false;
+    };
+    json_ty_is_u8(item, llbc)
 }
 
 fn json_ty_is_u8_array(node: &serde_json::Value, llbc: &Llbc) -> bool {

@@ -651,6 +651,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(args),
                 result_ty: ValueType::Ref(None),
@@ -1189,12 +1190,14 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let owner_path = CallTarget::FunctionPath {
             segments: segs(&["core", "result", "Result", "ok"]),
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let option_ok = CallTarget::Method {
             name: "ok".into(),
@@ -1208,6 +1211,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         assert!(is_result_ok_call_target(&method));
         assert!(is_result_ok_call_target(&impl_path));

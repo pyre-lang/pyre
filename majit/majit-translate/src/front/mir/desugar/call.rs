@@ -121,6 +121,12 @@ impl<'a> Lowering<'a> {
         if let Some(direct) = self.fn_item_call_once_direct_call(&call) {
             return self.lower_call(mir_bb, direct, target, on_unwind);
         }
+        if let Some(direct) = self.fn_ptr_call_once_direct_call(&call) {
+            return self.lower_call(mir_bb, direct, target, on_unwind);
+        }
+        if let Some(direct) = self.closure_call_once_direct_call(&call) {
+            return self.lower_call(mir_bb, direct, target, on_unwind);
+        }
         let mut bb_id = self.emit_bb(mir_bb);
         let callee_pin_gcref_arg = match &call.func {
             CallFunc::Regular(reg) => regular_call_name_path(reg, self.llbc)
@@ -250,6 +256,15 @@ impl<'a> Lowering<'a> {
         // The helper has no unstructured body, so a residual call of a
         // handle-containing destination would escape.
         if self.try_lower_array_from_fn(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
+        if self.try_lower_as_chunks(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
+        if self.try_lower_slice_iter_enumerate_alias(mir_bb, &call, dest_local, target)? {
+            return Ok(());
+        }
+        if self.try_lower_iterator_fold(mir_bb, &call, dest_local, target)? {
             return Ok(());
         }
         self.refuse_residual_owner_root_guard(mir_bb, &call)?;
@@ -1159,6 +1174,30 @@ impl<'a> Lowering<'a> {
                 .clone();
         }
         let resolved_call_args = args.clone();
+        // Unit dest + unique `&mut` IntegerRepr argument: callee returns
+        // that word (`rint.py` `IntegerRepr`); every caller rebinds.
+        // Operand type may stay `&mut H` (`TypeVar`); the look-inside
+        // FunDecl is the specialized hasher (`ll_hash_int`).
+        let inout_hasher_index = if pair_lens.is_empty()
+            && tagged_discs.is_empty()
+            && is_unit_type(&call.dest.ty, self.llbc)
+        {
+            unique_mut_integer_newtype_arg_index(self.llbc, &call_arg_tys)
+                .or_else(|| {
+                    unique_mut_integer_newtype_arg_index_from_inputs(self.llbc, &call_formals)
+                })
+                .or_else(|| {
+                    (look_inside_fds.len() == 1).then_some(()).and_then(|_| {
+                        let fd = look_inside_fds[0];
+                        fd.unstructured_locals().and_then(|locals| {
+                            mut_integer_newtype_inout_local(self.llbc, fd, &locals)
+                                .and_then(|local| local.checked_sub(1))
+                        })
+                    })
+                })
+        } else {
+            None
+        };
         let gc_mut_ref_sig = self.gc_mut_ref_signature(&call.func, &call_arg_tys);
         // Captured before `call.func` moves into the call-shape match.
         // BindingKey ScalarAddress / FieldInterior args already pass
@@ -1293,6 +1332,7 @@ impl<'a> Lowering<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![args[0].clone(), items, len]),
                     result_ty: ValueType::Void,
@@ -1531,6 +1571,7 @@ impl<'a> Lowering<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args),
                     result_ty: ValueType::Void,
@@ -1551,6 +1592,7 @@ impl<'a> Lowering<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(args),
                     result_ty: ValueType::Void,
@@ -2939,6 +2981,43 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                // `i64::hash(&v, s)` is `s.write_i64(v)` (`core::hash`).
+                if self.try_lower_integer_hash_hash(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    &args,
+                    arg_operands.get(1),
+                    target,
+                    &spec_bindings,
+                )? {
+                    return Ok(());
+                }
+                // `BuildHasherDefault<H>::build_hasher` is `H::default()`.
+                if self.try_lower_build_hasher_default_build_hasher(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    &call.dest.ty,
+                    dest_local,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                // `Hasher::finish(&state)` is the hasher impl (`ll_hash_int`).
+                if self.try_lower_hasher_finish(
+                    mir_bb,
+                    &reg,
+                    first_arg_ty.as_ref(),
+                    &call.dest.ty,
+                    dest_local,
+                    &args,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 if args.len() == 1 && self.is_const_ptr_as_ref(&reg) {
                     self.alias_dest_to_arg0(dest_local, args[0].clone(), true);
                     let target_bb = self.block_id[target];
@@ -3239,6 +3318,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone(), args[1].clone()]),
                             // `ord` returns RPython Signed. The byte-copy
@@ -3296,6 +3376,7 @@ impl<'a> Lowering<'a> {
                                 segments: vec![leaf.to_string()],
                                 resolved_path: None,
                                 fun_decl_id: None,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(getslice_args),
                             result_ty: ValueType::Ref(None),
@@ -3742,6 +3823,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: crate::model::call_args(vec![
                                     array_base.clone(),
@@ -4068,6 +4150,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone(), args[1].clone()]),
                             result_ty: ValueType::Int,
@@ -4397,6 +4480,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(args.clone()),
                             result_ty,
@@ -4447,6 +4531,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: if builder_ctor_leaf == Some("with_capacity") {
                                 crate::model::call_args(args.clone())
@@ -4484,6 +4569,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: crate::model::call_args(vec![res.clone(), args[0].clone()]),
                                 result_ty: ValueType::Void,
@@ -4574,6 +4660,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: crate::model::call_args(vec![acc_val, piece_val]),
                                 result_ty: ValueType::Void,
@@ -5399,6 +5486,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(args.iter().cloned()),
                             result_ty: ValueType::Float,
@@ -5733,6 +5821,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -5782,6 +5871,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -5864,6 +5954,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![recv]),
                             result_ty: ValueType::Ref(None),
@@ -5892,6 +5983,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Ref(None),
@@ -5927,6 +6019,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -5957,6 +6050,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -6191,6 +6285,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: crate::model::call_args(vec![args[0].clone()]),
                                 result_ty: ValueType::Int,
@@ -6202,6 +6297,7 @@ impl<'a> Lowering<'a> {
                                     resolved_path: None,
                                     fun_decl_id: None,
                                     specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
                                 },
                                 args: crate::model::call_args(vec![args[0].clone()]),
                                 result_ty: ValueType::Int,
@@ -6484,6 +6580,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -6541,6 +6638,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -7378,6 +7476,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![cst]),
                             result_ty: ValueType::Ref(None),
@@ -7486,6 +7585,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -7801,6 +7901,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![args[0].clone()]),
                             result_ty: ValueType::Int,
@@ -8058,6 +8159,7 @@ impl<'a> Lowering<'a> {
                                 fun_decl_id: None,
                                 resolved_path: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             }
                         } else if args.len() == 1
                             && let Some(marker) = promote_marker
@@ -8067,6 +8169,7 @@ impl<'a> Lowering<'a> {
                                 fun_decl_id: None,
                                 resolved_path: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             }
                         } else {
                             // `CallTarget::Method` requires a receiver in `args[0]`
@@ -8136,6 +8239,12 @@ impl<'a> Lowering<'a> {
                             }
                             let same_callee = segments == original_segments
                                 && method_hint == original_method_hint;
+                            let closure_body =
+                                self.call_target_fun_decl_id(&reg).is_some_and(|id| {
+                                    self.llbc
+                                        .fn_by_id(id)
+                                        .is_some_and(|fd| fun_decl_is_closure_body(self.llbc, fd))
+                                });
                             let target = match method_hint {
                                 Some((owner_root, leaf, _)) if !args.is_empty() => {
                                     // Method is this FunDecl: stamp its registered
@@ -8202,8 +8311,15 @@ impl<'a> Lowering<'a> {
                                         fun_decl_id: None,
                                         resolved_path: None,
                                         specialization: crate::parse::GraphSpecialization::Regular,
+                                        is_closure_body: false,
                                     };
-                                    if same_callee
+                                    // A closure-body DirectCall (`closure_call_once_direct_call`)
+                                    // rewrites FunOnce to Fun of the body, so harvest segments
+                                    // differ from the trait method's original spelling.
+                                    // Still stamp FunDecl identity: residual `getfunctionptr`
+                                    // cannot bind a closure body (`call.py guess_call_kind`
+                                    // `is_candidate` → regular).
+                                    if (same_callee || closure_body)
                                         && let Some(id) = self.call_target_fun_decl_id(&reg)
                                     {
                                         target = target.with_fun_decl_id(id);
@@ -8487,6 +8603,7 @@ impl<'a> Lowering<'a> {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(full_args),
                         result_ty,
@@ -8562,6 +8679,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Str,
@@ -8623,6 +8741,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -8664,6 +8783,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -8709,6 +8829,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -8919,6 +9040,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Bool,
@@ -8963,6 +9085,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty,
@@ -9001,6 +9124,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9034,6 +9158,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9067,6 +9192,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9183,6 +9309,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Bool,
@@ -9261,6 +9388,7 @@ impl<'a> Lowering<'a> {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: args.clone(),
                     result_ty: ValueType::Ref(None),
@@ -9297,6 +9425,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9324,6 +9453,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9360,6 +9490,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9414,6 +9545,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: args.clone(),
                 result_ty: ValueType::Ref(None),
@@ -9425,13 +9557,13 @@ impl<'a> Lowering<'a> {
         // Allocate the result Variable now. Bind it to the destination
         // local after copy-in so `p = f(&mut p)` still reads the previous
         // local, not this not-yet-defined result.
-        let result_var = self
-            .graph
-            .alloc_value_var_with_type(if callee_is_std_alloc_raw {
+        let result_var = self.graph.alloc_value_var_with_type(
+            if callee_is_std_alloc_raw || inout_hasher_index.is_some() {
                 crate::model::ConcreteType::Signed
             } else {
                 crate::model::ConcreteType::Unknown
-            });
+            },
+        );
         if string_return_is_ll_str {
             stamp_as_rstr_str(&result_var);
         }
@@ -10992,12 +11124,12 @@ impl<'a> Lowering<'a> {
             &arg_operands,
             &resolved_call_args,
         )?);
-        let is_fn_family = matches!(
-            &call.func,
-            CallFunc::Regular(reg) if regular_call_is_fn_family(reg, self.llbc)
-        );
+        // Skip arg 1 when address.rs rebuilds that Args tuple, including a
+        // closure-body DirectCall (`FunctionReprBase.call`) that keeps it.
+        let passes_fn_family_args_tuple =
+            self.call_passes_fn_family_args_tuple(&call.func, &arg_operands);
         for (i, op) in arg_operands.iter().enumerate() {
-            if is_fn_family && i == 1 {
+            if passes_fn_family_args_tuple && i == 1 {
                 continue;
             }
             if !self.operand_tuple_cell_fields(op).is_empty() {
@@ -11214,6 +11346,33 @@ impl<'a> Lowering<'a> {
         {
             *result_ty = ValueType::Ref(Some(root.clone()));
         }
+        self.refuse_unsupported_mut_integer_newtype_word_call(
+            mir_bb,
+            &call_arg_tys,
+            &look_inside_fds,
+            inout_hasher_index,
+        )?;
+        let inout_hasher = if let Some(i) = inout_hasher_index {
+            match &mut op_kind {
+                OpKind::Call {
+                    args, result_ty, ..
+                } => {
+                    *result_ty = ValueType::Int;
+                    args.get(i)
+                        .and_then(crate::model::LinkArg::as_variable)
+                        .cloned()
+                }
+                OpKind::IndirectCall {
+                    args, result_ty, ..
+                } => {
+                    *result_ty = ValueType::Int;
+                    args.get(i).cloned()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.note_rust_heap_string_attr_call(
             &op_kind,
             &resolved_call_args,
@@ -11356,6 +11515,23 @@ impl<'a> Lowering<'a> {
             // The producer value is bound to the destination; `new` reads it
             // there and rebinds the destination to the handle.
             return self.lower_call(mir_bb, reroot, target, on_unwind);
+        }
+        if let Some(i) = inout_hasher_index {
+            if let Some(hasher) = inout_hasher {
+                self.rebind_locals_holding(&hasher, result_var.clone());
+            }
+            self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+            // rustc may pass a reborrow; dest may be the unit return
+            // place. Rebind the local whose borrow was passed, following
+            // copies / reborrows to that root (`PtrRepr.rtype_setattr`).
+            let root = arg_operands
+                .get(i)
+                .and_then(|op| self.mut_integer_newtype_operand_root_local(op))
+                .or_else(|| arg_locals.get(i).copied().flatten());
+            if let Some(local) = root {
+                self.refuse_mut_integer_newtype_copy_back_to_non_inout_formal(mir_bb, local)?;
+                self.rebind_mut_integer_newtype_local(local, result_var.clone());
+            }
         }
         let _ = on_unwind;
         let target_bb = self.block_id[target];

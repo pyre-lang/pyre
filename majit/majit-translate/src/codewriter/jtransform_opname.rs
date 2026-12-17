@@ -1716,6 +1716,7 @@ fn emit_conditional_call_oopspec_named(
             resolved_path,
             fun_decl_id,
             specialization,
+            is_closure_body,
         } => {
             segments.insert(0, FN_CONST_HEAD.to_string());
             CallTarget::FunctionPath {
@@ -1723,6 +1724,7 @@ fn emit_conditional_call_oopspec_named(
                 resolved_path,
                 fun_decl_id,
                 specialization,
+                is_closure_body,
             }
         }
         other => panic!(

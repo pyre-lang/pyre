@@ -1921,10 +1921,13 @@ fn is_vec_deref_segments(segments: &[String]) -> bool {
         || (segments.len() == 2 && segments[0] == "Vec" && segments[1] == "deref")
 }
 
-/// `RDict::insert` / `RDict::get` (`rordereddict.py`
-/// `ll_dict_setitem_with_hash` / `ll_dict_get`). The owner segment is the
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
+/// `ll_dict_setitem_with_hash` / `ll_dict_get`). `get_value` is the Copy
+/// spelling of `.get(key, None)` (`AbstractTypedStrategy.getitem`);
+/// `rtype_method_get` still emits `ll_dict_get`. The owner segment is the
 /// type; `unspecialized_leaf` sees through the monomorphized copy. The
-/// hash in the leaf is not part of the match.
+/// hash in the leaf is not part of the match (`get_value_with_hash` stays
+/// a body).
 pub(crate) fn rdict_type_leaf(seg: &str) -> bool {
     let leaf = seg.rsplit("::").next().unwrap_or(seg);
     leaf == "RDict" || leaf.starts_with("RDict<")
@@ -1935,7 +1938,12 @@ fn rdict_insert_or_get_leaf(segments: &[String]) -> Option<&str> {
         return None;
     }
     let leaf = crate::front::clause_spec::unspecialized_leaf(segments.last()?);
-    matches!(leaf, "insert" | "get").then_some(leaf)
+    match leaf {
+        "insert" => Some("insert"),
+        // `rordereddict.py rtype_method_get` → `ll_dict_get`.
+        "get" | "get_value" => Some("get"),
+        _ => None,
+    }
 }
 
 fn rdict_insert_or_get_method(
@@ -1945,7 +1953,7 @@ fn rdict_insert_or_get_method(
 ) -> Option<&'static str> {
     let leaf = match name {
         "insert" => "insert",
-        "get" => "get",
+        "get" | "get_value" => "get",
         _ => return None,
     };
     let root_is_rdict = receiver_root.is_some_and(rdict_type_leaf);
@@ -8647,6 +8655,30 @@ mod tests {
     }
 
     #[test]
+    fn rdict_get_value_leaf_rewrites_like_get() {
+        let segs = |leaf: &str| {
+            vec![
+                "pyre_object".to_string(),
+                "rordereddict".to_string(),
+                "RDict".to_string(),
+                leaf.to_string(),
+            ]
+        };
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get")), Some("get"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get_value")), Some("get"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("insert")), Some("insert"));
+        assert_eq!(rdict_insert_or_get_leaf(&segs("get_value_with_hash")), None);
+        assert_eq!(
+            rdict_insert_or_get_method("get_value", Some("RDict"), None),
+            Some("get")
+        );
+        assert_eq!(
+            rdict_insert_or_get_method("get_value_with_hash", Some("RDict"), None),
+            None
+        );
+    }
+
+    #[test]
     fn exception_class_exitcase_maps_to_host_class_constant() {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{ConstValue, HOST_ENV, Hlvalue, HostObject};
@@ -11465,6 +11497,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![obj.clone()]),
                         result_ty: ValueType::Int,
@@ -11560,6 +11593,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![obj.clone()]),
                 result_ty: ValueType::Int,
@@ -11583,6 +11617,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![obj.clone()]),
                 result_ty: ValueType::Int,
@@ -11792,6 +11827,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![dest.clone()]),
                         result_ty: ValueType::Int,
@@ -11965,6 +12001,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![view]),
                         result_ty: ValueType::Int,
@@ -12074,6 +12111,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![view]),
                         result_ty: ValueType::Int,
@@ -13052,6 +13090,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Int,
@@ -13094,6 +13133,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Void,
@@ -13239,6 +13279,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![
                     vars[1].clone(),
@@ -13321,6 +13362,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![
                     vars[1].clone(),
@@ -13470,6 +13512,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13509,6 +13552,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13551,6 +13595,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13580,6 +13625,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13619,6 +13665,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone(), vars[2].clone()]),
                 result_ty: ValueType::Int,
@@ -13656,6 +13703,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13762,6 +13810,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                     result_ty: ValueType::Void,
@@ -13809,6 +13858,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -13862,6 +13912,7 @@ mod tests {
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
                         resolved_path: None,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                     result_ty: ValueType::Void,
@@ -13898,6 +13949,7 @@ mod tests {
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
                     resolved_path: None,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![
                     vars[0].clone(),
@@ -13971,6 +14023,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                     result_ty: ValueType::Int,
@@ -14023,6 +14076,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                 result_ty: ValueType::Void,
@@ -14064,6 +14118,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty,
@@ -14170,6 +14225,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -14210,6 +14266,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -14249,6 +14306,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -14307,6 +14365,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![v_var, i_var]),
                     result_ty: ValueType::Int,
@@ -15112,6 +15171,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -15152,6 +15212,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -15189,6 +15250,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -15245,6 +15307,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Int,
@@ -15337,6 +15400,7 @@ mod tests {
                     resolved_path: Some(identity),
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: Vec::new(),
                 result_ty: ValueType::Int,
@@ -15415,6 +15479,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: vec![
                     LinkArg::from(ConstValue::HostObject(expected.clone())),
@@ -15466,6 +15531,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone(), vars[2].clone()]),
                 result_ty: ValueType::Int,
@@ -15509,6 +15575,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Int,
@@ -15564,6 +15631,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Float,
@@ -15616,6 +15684,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Int,
@@ -15768,6 +15837,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -15805,6 +15875,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -15845,6 +15916,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Int,
@@ -16312,6 +16384,7 @@ mod tests {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vars[2..2 + nargs].to_vec()),
                         result_ty: ValueType::Int,
@@ -16443,6 +16516,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Int,
@@ -16491,6 +16565,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[2].clone()]),
                 result_ty: ValueType::Int,
@@ -16541,6 +16616,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -16586,6 +16662,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -16630,6 +16707,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Str,
@@ -16672,6 +16750,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Int,
@@ -16714,6 +16793,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Str,
@@ -16758,6 +16838,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone(), vars[1].clone()]),
                 result_ty: ValueType::Str,
@@ -16802,6 +16883,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[0].clone()]),
                 result_ty: ValueType::Int,
@@ -16846,6 +16928,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Ref(None),
@@ -16880,6 +16963,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[2].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -16915,6 +16999,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone(), vars[2].clone()]),
                 result_ty: ValueType::Void,
@@ -16970,6 +17055,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![
                     vars[1].clone(),
@@ -17046,6 +17132,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Ref(None),
@@ -17150,6 +17237,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vars[..arity].iter().cloned()),
                     result_ty: ValueType::Bool,
@@ -17233,6 +17321,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vars[..3].iter().cloned()),
                 result_ty: ValueType::Ref(None),
@@ -17301,6 +17390,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vars[..5].iter().cloned()),
                 result_ty: ValueType::Void,
@@ -18969,6 +19059,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![vars[1].clone()]),
                 result_ty: ValueType::Int,
@@ -19255,6 +19346,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args((0..argc).map(|_| Variable::new())),
             result_ty: ValueType::Int,
@@ -21371,6 +21463,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: Vec::new(),
             result_ty: ValueType::Ref(None),
@@ -21415,6 +21508,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: Vec::new(),
             result_ty: ValueType::Ref(None),
@@ -21436,6 +21530,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: Vec::new(),
             result_ty: ValueType::Ref(None),
@@ -21525,6 +21620,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: Vec::new(),
             result_ty: ValueType::Int,
@@ -21689,6 +21785,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: Vec::new(),
             result_ty: ValueType::Int,

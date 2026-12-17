@@ -115,7 +115,9 @@
 //!     finally body `flowspace/flowcontext.py` `FinallyBlock.handle` /
 //!     `SETUP_FINALLY` / `END_FINALLY` records on every modelled exit.
 //!     Types with no drop glue and drops `emit_place_drop` already accounts
-//!     for (root brackets, erased guards, owned `Vec`) stay `Goto`. A local
+//!     for (root brackets, erased guards, owned `Vec`) stay `Goto`. A
+//!     struct whose field type implements `Drop` and holds a root-bracket
+//!     guard lowers as that field's drop (`root_scope_close_word`). A local
 //!     aggregate of a `_virtualizable_` root is ordinary user Drop; Deref of
 //!     the portal red virtualizable stays `Goto`
 //!     (`drop_place_is_live_virtualizable`). `on_unwind` is panic cleanup
@@ -5112,7 +5114,9 @@ impl<'l> CrateLowering<'l> {
             &self.state.raw_alloc_flavor_structs,
             Some(&self.state.struct_fields),
         );
-        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
+        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(self.llbc, fd, locals)
+        {
             graph.return_type = Some("()".to_string());
         }
         Some(stamp.apply(graph))
@@ -5603,7 +5607,9 @@ impl<'l> CrateLowering<'l> {
             .first()
             .map(|local| &local.ty)
             .unwrap_or(&fd.signature.output);
-        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier) {
+        if declared_result_is_unit(output, self.llbc, self.static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(self.llbc, fd, &spec.body.body.locals)
+        {
             graph.return_type = Some("()".to_string());
         }
         crate::front::repr_binding::apply_binding_key_to_graph_inputs(
@@ -6153,6 +6159,7 @@ pub(crate) struct SemanticFunctionHeader {
     call_segments: Vec<String>,
     harvest_segments: Vec<String>,
     module: Option<String>,
+    is_closure_body: bool,
 }
 
 impl SemanticFunctionHeader {
@@ -6318,37 +6325,49 @@ impl SemanticFunctionHeader {
         // A clause-spec copy may substitute a signature whose output
         // no longer looks like the empty-tuple ADT; the FunDecl's own
         // output is still unit. Either one is `FUNC.RESULT = void`.
-        let return_type =
-            if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc) {
-                Some("()".to_string())
-            } else if stamp_return_token {
-                signature_token
-            } else if signature_token.as_deref().is_some_and(scalar_result_token)
-                && !output_is_raw_address_word(
-                    &signature.output,
-                    llbc,
-                    error_carrier,
-                    gc_struct_ids,
-                    raw_alloc_flavor_structs,
-                )
-            {
-                signature_token
-            } else if signature_token.as_deref()
-                == Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
-            {
-                signature_token
-            } else if signature_token
-                .as_deref()
-                .is_some_and(|s| s.starts_with("raw:") && s.len() > 4)
-            {
-                // `history.py` `getkind` of a raw `Ptr` is `'int'`. Stamp
-                // FUNC.RESULT on look-inside graphs too (`call.py`
-                // `RESULT == FUNC.RESULT`) so a frontend Ref dest rewrites
-                // to `inline_call_*_i`.
-                signature_token
-            } else {
-                None
-            };
+        // A unit-return function whose unique `&mut` IntegerRepr argument
+        // is in-out of that word (`rint.py` `IntegerRepr`): FUNC.RESULT is
+        // that word. Residual stays the unit token so a body that does
+        // not lower still residualizes as Void. `declared_graph_result_type`
+        // prefers `return_type`, so residual `"()"` does not paint Void
+        // over a looked-inside graph (and `bind_unit_return_annotation`
+        // does not bind s_None over the hasher word).
+        let mut_integer_newtype_inout =
+            sig_mut_integer_newtype_inout(llbc, &signature.output, &signature.inputs)
+                || sig_mut_integer_newtype_inout(llbc, &fd.signature.output, &fd.signature.inputs);
+        let return_type = if mut_integer_newtype_inout {
+            Some("i64".to_string())
+        } else if is_unit_type(&signature.output, llbc) || is_unit_type(&fd.signature.output, llbc)
+        {
+            Some("()".to_string())
+        } else if stamp_return_token {
+            signature_token
+        } else if signature_token.as_deref().is_some_and(scalar_result_token)
+            && !output_is_raw_address_word(
+                &signature.output,
+                llbc,
+                error_carrier,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
+        {
+            signature_token
+        } else if signature_token.as_deref()
+            == Some(crate::translator::rtyper::cutover::GCREF_RETURN_TYPE)
+        {
+            signature_token
+        } else if signature_token
+            .as_deref()
+            .is_some_and(|s| s.starts_with("raw:") && s.len() > 4)
+        {
+            // `history.py` `getkind` of a raw `Ptr` is `'int'`. Stamp
+            // FUNC.RESULT on look-inside graphs too (`call.py`
+            // `RESULT == FUNC.RESULT`) so a frontend Ref dest rewrites
+            // to `inline_call_*_i`.
+            signature_token
+        } else {
+            None
+        };
         let return_class_root = dont_look_inside_return_class_root(
             &signature.output,
             llbc,
@@ -6435,6 +6454,7 @@ impl SemanticFunctionHeader {
             call_segments,
             harvest_segments,
             module: fundecl_module(fd),
+            is_closure_body: fun_decl_is_closure_body(llbc, fd),
         }
     }
 
@@ -6495,6 +6515,7 @@ impl SemanticFunctionHeader {
             return_interior_type: self.return_interior_type.clone(),
             return_container_root: self.return_container_root.clone(),
             return_can_be_none: self.return_can_be_none,
+            is_closure_body: self.is_closure_body,
         }
     }
 
@@ -6593,6 +6614,7 @@ pub(crate) struct GraphStamp {
     return_interior_type: Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
     return_container_root: Option<String>,
     return_can_be_none: bool,
+    is_closure_body: bool,
 }
 
 impl GraphStamp {
@@ -6621,6 +6643,7 @@ impl GraphStamp {
                 .and_then(|var| var.concretetype()),
             return_container_root: graph.return_container_root.clone(),
             return_can_be_none: graph.return_can_be_none,
+            is_closure_body: graph.func.is_closure_body,
         }
     }
 
@@ -6661,6 +6684,7 @@ impl GraphStamp {
         }
         graph.return_container_root = self.return_container_root.clone();
         graph.return_can_be_none = self.return_can_be_none;
+        graph.func.is_closure_body = self.is_closure_body;
         graph
     }
 }
@@ -12095,6 +12119,8 @@ pub(crate) use self::desugar::rewire::{
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
+#[cfg(test)]
+pub(crate) use self::gcroot::tyref_contains_root_scope;
 pub(crate) use self::gcroot::{
     OWNER_ROOT_DECLARED_PATH, ROOT_SCOPE_CLOSE, RootStackAnalyzer,
     harvest_root_stack_touching_paths_with, harvest_scope_owning_identities_with,
@@ -12940,10 +12966,14 @@ fn lower_unstructured_body(
                 lo.graph.return_type = Some("()".to_string());
             }
         }
-        if declared_result_is_unit(&fd.signature.output, llbc, static_addrs.error_carrier) {
+        if declared_result_is_unit(&fd.signature.output, llbc, static_addrs.error_carrier)
+            && !integer_repr_hash_hash_inout(llbc, fd, &u.locals)
+        {
             // A plain `fn(...) -> ()` is the same Void RESULT: the CFG
             // still returns the unit shell as Ref. Stamp FUNC.RESULT only;
-            // do not rewrite the return value here.
+            // do not rewrite the return value here. A unit-return
+            // `&mut` IntegerRepr argument is in-out of that word
+            // (`rint.py` `IntegerRepr`) and must not stamp void.
             lo.graph.return_type = Some("()".to_string());
         }
         // The `?`-diamond rewrite (`rewire_result_exc_call_sites`) detaches
@@ -14161,6 +14191,7 @@ pub(crate) fn emit_rust_vec_drop_if_allocated(
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![header.clone()]),
             result_ty: ValueType::Void,

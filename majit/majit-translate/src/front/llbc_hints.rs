@@ -166,16 +166,25 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                          initializer; this signals a marker encoding/decoder drift"
                     )
                 });
-                // Only the spec string is harvested, not a companion
-                // `oopspec_argnames`.  The support layer's `parse_oopspec`
-                // splits the spec's argument list positionally, which is exact
-                // for the current specs (every arg is a bare parameter name in
-                // declaration order).  A spec that referenced its parameters
-                // out of order or by expression would need the argnames map to
-                // resolve names→positions; emit it here when such a spec lands.
+                // `support.py parse_oopspec` always reads
+                // `ll_func.__code__.co_varnames[:nb_args]` when the spec
+                // has a `(...)` pattern.
                 let spec_hint = format!("oopspec:{spec}");
                 for key in marker_keys(gd, "oopspec_") {
-                    push_hint(&mut out, key, &spec_hint);
+                    // Spec first, then `co_varnames` of this function
+                    // (`support.py parse_oopspec`).
+                    push_hint(&mut out, key.clone(), &spec_hint);
+                    if spec.contains('(')
+                        && let Some(fd) = fun_decl_for_hint_key(llbc, &key)
+                        && let Some(argnames) = fd.arg_local_names()
+                        && !argnames.is_empty()
+                    {
+                        push_hint(
+                            &mut out,
+                            key,
+                            &format!("oopspec_argnames:{}", argnames.join(",")),
+                        );
+                    }
                 }
                 continue;
             }
@@ -1481,16 +1490,18 @@ pub fn harvested_callee_llop<'a>(
 /// projected: a direct assignment of `graph.hints` has not set `func`.
 pub fn merge_hints_into_graph(graph: &mut crate::model::FunctionGraph, hints: &[String]) {
     for hint in hints {
+        // `apply_policy_hint` last-wins `func.oopspec`. Names belong to
+        // the function (`support.py parse_oopspec` `co_varnames`); a
+        // later spec keeps them unless a companion token replaces them.
         graph.push_hint(hint.clone());
-        // rlib/jit.py `@oopspec` stores the spec on `func.oopspec`. The
-        // harvester spells that attribute as an `oopspec:` hint token;
-        // `call.py` `hasattr(func, 'oopspec')` reads the attribute, not
-        // the token list.
-        if graph.func.oopspec.is_none()
-            && let Some(spec) = hint.strip_prefix("oopspec:")
-            && !spec.is_empty()
+        if graph.func.oopspec_argnames.is_empty()
+            && let Some(names) = hint.strip_prefix("oopspec_argnames:")
         {
-            graph.func.oopspec = Some(spec.to_string());
+            graph.func.oopspec_argnames = names
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         if graph.func.llop.is_none()
             && let Some(opname) = hint.strip_prefix("llop:")
@@ -2405,6 +2416,101 @@ mod tests {
         );
         assert!(g.func.elidable);
         assert!(g.func.unroll_safe);
+    }
+
+    #[test]
+    fn merge_hints_into_graph_stamps_oopspec_argnames() {
+        let mut g = crate::model::FunctionGraph::new("ll_dict_lookup_trampoline");
+        super::merge_hints_into_graph(
+            &mut g,
+            &[
+                "oopspec:ordereddict.lookup(d, key, hash, 0)".to_string(),
+                "oopspec_argnames:d,key,hash,flag".to_string(),
+            ],
+        );
+        assert_eq!(
+            g.func.oopspec.as_deref(),
+            Some("ordereddict.lookup(d, key, hash, 0)")
+        );
+        assert_eq!(
+            g.func.oopspec_argnames,
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_hints_into_graph_oopspec_pairs_last_spec_with_its_argnames() {
+        let mut g = crate::model::FunctionGraph::new("raw_write_f64");
+        super::merge_hints_into_graph(
+            &mut g,
+            &[
+                "oopspec:raw_write_f64(data, value)".to_string(),
+                "oopspec_argnames:data,value".to_string(),
+                "oopspec:raw_write_f64(p, v)".to_string(),
+            ],
+        );
+        assert_eq!(g.func.oopspec.as_deref(), Some("raw_write_f64(p, v)"));
+        assert_eq!(
+            g.func.oopspec_argnames,
+            vec!["data".to_string(), "value".to_string()],
+            "a later spec keeps the function's co_varnames"
+        );
+        super::merge_hints_into_graph(
+            &mut g,
+            &[
+                "oopspec:raw_write_f64(p, v)".to_string(),
+                "oopspec_argnames:p,v".to_string(),
+            ],
+        );
+        assert_eq!(
+            g.func.oopspec_argnames,
+            vec!["p".to_string(), "v".to_string()],
+            "a companion token replaces the function's co_varnames"
+        );
+    }
+
+    #[test]
+    fn harvest_ordereddict_lookup_emits_oopspec_argnames() {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::OBJECT_ULLBC,
+        ) else {
+            return;
+        };
+        let harvested = super::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
+        let rows: Vec<_> = harvested
+            .iter()
+            .filter(|(path, _)| {
+                let leaf = path.rsplit("::").next().unwrap_or(path.as_str());
+                (leaf == "ll_dict_lookup_trampoline"
+                    || leaf.starts_with("ll_dict_lookup_trampoline__")
+                    || leaf.starts_with("ll_dict_lookup_trampoline::"))
+                    && !path.contains("oopspec_")
+            })
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "no ll_dict_lookup_trampoline harvest; keys {:?}",
+            harvested
+                .keys()
+                .filter(|k| k.contains("ll_dict_lookup"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter().any(|(_, hints)| {
+                hints
+                    .iter()
+                    .any(|h| h == "oopspec:ordereddict.lookup(d, key, hash, 0)")
+                    && hints
+                        .iter()
+                        .any(|h| h == "oopspec_argnames:d,key,hash,flag")
+            }),
+            "no trampoline row with oopspec + oopspec_argnames:d,key,hash,flag; rows={rows:?}"
+        );
     }
 
     #[test]

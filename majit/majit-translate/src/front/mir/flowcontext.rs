@@ -1204,7 +1204,9 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                         niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)
                     })
                     .or_else(|| {
-                        if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc) {
+                        if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
+                            || tyref_is_borrowed_integer_newtype(&local.ty, llbc)
+                        {
                             None
                         } else if let Some(root) =
                             tyref_rootscope_class_root(&local.ty, llbc, tombstoned_leaves)
@@ -1827,7 +1829,9 @@ fn exception_transformed_formal_class_root(
         .or_else(|| tyref_fieldless_enum_class_root(ty, llbc))
         .or_else(|| niche_option_storage_raw_struct_root(ty, llbc, tombstoned))
         .or_else(|| {
-            if tyref_is_borrowed_fieldless_enum_free(ty, llbc) {
+            if tyref_is_borrowed_fieldless_enum_free(ty, llbc)
+                || tyref_is_borrowed_integer_newtype(ty, llbc)
+            {
                 None
             } else {
                 raw_address_owner_root(ty, llbc, tombstoned, gc_struct_ids, raw_alloc)
@@ -1987,7 +1991,7 @@ impl<'a> Lowering<'a> {
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
-        let slice_next_iter = slice_next_iters(body, llbc);
+        let slice_next_iter = slice_next_iters(body, llbc, &len_shadow);
         let repeat_view = objectptr_pair_view_and_repeat(body, llbc).1;
         let item_addr = item_addr_locals(body, llbc, &slice_next_iter, &repeat_view);
         let length_only = length_only_locals(body, llbc);
@@ -1998,7 +2002,24 @@ impl<'a> Lowering<'a> {
         // from `owner_start`. Repeat start shadows follow, then atomic
         // parent and index shadows, before the trailing return-length slot.
         let owner_slots = owner_start..owner_end;
-        let start_shadow = pair_start_shadows_of(&len_shadow, &repeat_view, owner_end);
+        let mut start_mask = repeat_view.clone();
+        for (i, flag) in start_mask.iter_mut().enumerate() {
+            if *flag {
+                continue;
+            }
+            if len_shadow.get(i).copied().flatten().is_none() {
+                continue;
+            }
+            if body
+                .locals
+                .locals
+                .get(i)
+                .is_some_and(|loc| tyref_is_u8_window_iter_dest(&loc.ty, llbc))
+            {
+                *flag = true;
+            }
+        }
+        let start_shadow = pair_start_shadows_of(&len_shadow, &start_mask, owner_end);
         let start_end = owner_end + start_shadow.iter().flatten().count();
         let forward_reached = forward_reachable_mask(llbc, body);
         let (atomic_class, atomic_template, atomic_shadow) = classify_atomic_locals(
@@ -2258,7 +2279,9 @@ impl<'a> Lowering<'a> {
                             niche_option_storage_raw_struct_root(&local.ty, llbc, tombstoned_leaves)
                         })
                         .or_else(|| {
-                            if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc) {
+                            if tyref_is_borrowed_fieldless_enum_free(&local.ty, llbc)
+                                || tyref_is_borrowed_integer_newtype(&local.ty, llbc)
+                            {
                                 None
                             } else if let Some(root) =
                                 tyref_rootscope_class_root(&local.ty, llbc, tombstoned_leaves)
@@ -2508,6 +2531,19 @@ impl<'a> Lowering<'a> {
         for (bb_idx, locals) in cell_extra.into_iter().enumerate() {
             extra_live[bb_idx].extend(locals);
         }
+        // Unit-return unique `&mut` IntegerRepr argument is in-out of
+        // that word (`rint.py` `IntegerRepr`). Keep it live at Return
+        // so the rebound word is the CFG return (`ll_hash_int`).
+        if let Some(local) = locals_mut_integer_newtype_inout_local(llbc, &body.locals) {
+            if extra_live.len() < body.body().len() {
+                extra_live.resize(body.body().len(), Vec::new());
+            }
+            for (bb_idx, slots) in extra_live.iter_mut().enumerate() {
+                if bb_idx != 0 {
+                    slots.push(local);
+                }
+            }
+        }
         // Panic-abort blocks stay in the fixpoint above so their uses still
         // flow into the switch that targets them. Only the lowered closure
         // keeps a row; filtering before the extensions below keeps the
@@ -2663,6 +2699,7 @@ impl<'a> Lowering<'a> {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![length]),
                         result_ty: ValueType::Unsigned,
@@ -3544,12 +3581,17 @@ impl<'a> Lowering<'a> {
             // `Enumerate<IterMut<T>>` of a Repeat object array is the
             // same slice iterator (`ListIteratorRepr`): the local word
             // is the index and the shadow is the item pointer. A pair
-            // slice's shadow is the length, so only the adapter value
-            // rebuilds `SliceIter`.
-            let is_iter = self.body.locals.locals.get(local).is_some_and(|loc| {
-                self.pair_iter_kind(&loc.ty).is_some()
-                    || tyref_is_object_enumerate_value(&loc.ty, self.llbc)
-            });
+            // slice's shadow is the length, so only an iterator value
+            // rebuilds `SliceIter`. Dest-driven `Iter<[u8; N]>` /
+            // `Iter<u8>` / byte-window `Enumerate` use that same slot
+            // (`assign_u8_window_iter_dest_shadows`).
+            let is_iter = self.pair_local_is_iter(local)
+                || self
+                    .body
+                    .locals
+                    .locals
+                    .get(local)
+                    .is_some_and(|loc| tyref_is_object_enumerate_value(&loc.ty, self.llbc));
             let owner = self
                 .owner_shadow
                 .get(local)
@@ -5476,6 +5518,35 @@ impl<'a> Lowering<'a> {
             self.local_var[borrow as usize] = Some(LocalValue::One(value));
             return Ok(());
         }
+        // `&mut it` over a pair-slice iterator is the iterator itself, as a
+        // borrow is everywhere in this value model; the referent is kept for
+        // the `next` that reads through it. Take this before a dest
+        // length-shadow would bind `{ptr, len}` from `SliceIter::pair`.
+        if let PlaceKind::Local(i) = dest.kind
+            && let Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } = &rvalue
+            && let Some(place) = self.pair_iter_referent(place)
+            && let PlaceKind::Local(iter) = place.kind
+        {
+            let iter_value = self.local_var[iter as usize].clone().ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: borrow of slice iterator local {iter} before any Assign"
+                ))
+            })?;
+            self.local_var[i as usize] = Some(iter_value.clone());
+            if let (Some(shadow), LocalValue::SliceIter { items, .. }) = (
+                self.len_shadow.get(i as usize).copied().flatten(),
+                &iter_value,
+            ) {
+                self.local_var[shadow] = Some(LocalValue::One(items.clone()));
+            }
+            if let (Some(src_slot), Some(dst_slot)) = (
+                self.start_shadow.get(iter as usize).copied().flatten(),
+                self.start_shadow.get(i as usize).copied().flatten(),
+            ) {
+                self.local_var[dst_slot] = self.local_var.get(src_slot).cloned().flatten();
+            }
+            return Ok(());
+        }
         if let PlaceKind::Local(i) = dest.kind
             && self.len_shadow[i as usize].is_some()
         {
@@ -5545,34 +5616,6 @@ impl<'a> Lowering<'a> {
                 }
                 None => {}
             }
-        }
-        // `&mut it` over a pair-slice iterator is the iterator itself, as a
-        // borrow is everywhere in this value model; the referent is kept for
-        // the `next` that reads through it.
-        if let PlaceKind::Local(i) = dest.kind
-            && let Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } = &rvalue
-            && let Some(place) = self.pair_iter_referent(place)
-            && let PlaceKind::Local(iter) = place.kind
-        {
-            let iter_value = self.local_var[iter as usize].clone().ok_or_else(|| {
-                LowerError::Unsupported(format!(
-                    "bb{mir_bb}: borrow of slice iterator local {iter} before any Assign"
-                ))
-            })?;
-            self.local_var[i as usize] = Some(iter_value.clone());
-            if let (Some(shadow), LocalValue::SliceIter { items, .. }) = (
-                self.len_shadow.get(i as usize).copied().flatten(),
-                &iter_value,
-            ) {
-                self.local_var[shadow] = Some(LocalValue::One(items.clone()));
-            }
-            if let (Some(src_slot), Some(dst_slot)) = (
-                self.start_shadow.get(iter as usize).copied().flatten(),
-                self.start_shadow.get(i as usize).copied().flatten(),
-            ) {
-                self.local_var[dst_slot] = self.local_var.get(src_slot).cloned().flatten();
-            }
-            return Ok(());
         }
         if self.cell_address_escapes_scope(&dest, &rvalue) {
             return Err(LowerError::Unsupported(format!(
@@ -6039,7 +6082,32 @@ impl<'a> Lowering<'a> {
                             "return bindings disagree (convert_from_to)".to_string(),
                         )
                     })?;
-                    self.graph.set_return(bb_id, None);
+                    // A unit-return unique `&mut` IntegerRepr argument is
+                    // in-out of that word (`rint.py` `IntegerRepr`). Return
+                    // the current binding so every caller rebinds. Stamp
+                    // Signed: the Input may still be Unknown, and the
+                    // returnblock phi is a distinct var.
+                    if let Some(word) = self.integer_repr_hash_hash_return_word() {
+                        crate::model::FunctionGraph::set_concretetype_of_inline(
+                            &word,
+                            crate::model::ConcreteType::Signed,
+                        );
+                        self.graph.set_return(bb_id, Some(word));
+                        if let Some(phi) =
+                            self.graph.block(self.graph.returnblock).inputargs.first()
+                        {
+                            crate::model::FunctionGraph::set_concretetype_of_inline(
+                                phi,
+                                crate::model::ConcreteType::Signed,
+                            );
+                        }
+                        // FUNC.RESULT follows the hasher word. Residual
+                        // `"()"` stays the FunDecl token; this stamp wins
+                        // (`declared_graph_result_type`).
+                        self.graph.return_type = Some("i64".to_string());
+                    } else {
+                        self.graph.set_return(bb_id, None);
+                    }
                     return Ok(());
                 }
                 self.note_return_binding()?;
@@ -6250,9 +6318,14 @@ impl<'a> Lowering<'a> {
             // on the normal CFG. Cleanup blocks that are normal
             // successors (`kept_block_normal_successor_is_cleanup`) are
             // modelled. Types with no drop glue and drops `emit_place_drop`
-            // already accounts for stay `Goto`. A local aggregate of a
-            // `_virtualizable_` root is ordinary user Drop. Deref of the
-            // portal red virtualizable stays `Goto`
+            // already accounts for stay `Goto`. A struct whose field type
+            // implements `Drop` and holds a root-bracket guard lowers as
+            // that field's drop (`root_scope_close_word`, the same
+            // `pop_roots` `BaseFrameworkGCTransformer.pop_roots` emits).
+            // Residual `drop_in_place` is only the fallback when the
+            // field walk cannot run. A local aggregate of a
+            // `_virtualizable_` root is ordinary user Drop.
+            // Deref of the portal red virtualizable stays `Goto`
             // (`drop_place_is_live_virtualizable`; `pyframe.py` `PyFrame`
             // has no `__del__`, `executioncontext.py`
             // `ExecutionContext.leave` is teardown).
@@ -6282,6 +6355,13 @@ impl<'a> Lowering<'a> {
                     }
                     _ => false,
                 };
+                // Residual `drop_in_place` of a local whose type merely
+                // contains a root-bracket guard (a closure that captures
+                // `RootScope`) leftover-News that aggregate as GC. The
+                // field walk above already emits `root_scope_close_word`
+                // for the guard field (`pop_roots`). Glue whose body is
+                // the destructor, and a bound `Vec` header, stay the
+                // glue call.
                 if !handled
                     && (bound_vec_header || drop_glue_body_is_available(&place, &fn_ptr, self.llbc))
                 {

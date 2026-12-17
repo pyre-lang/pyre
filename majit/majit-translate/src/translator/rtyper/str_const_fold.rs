@@ -73,6 +73,7 @@ mod tests {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: vec![],
             result_ty: ValueType::Ref(None),

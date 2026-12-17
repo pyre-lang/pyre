@@ -2798,14 +2798,15 @@ pub(crate) unsafe fn set_name(
     }
 }
 
-#[majit_macros::dont_look_inside]
+/// `dictmultiobject.py W_DictMultiObject.descr_getitem` after
+/// `self.getitem(w_key)` misses: `space.lookup(self, '__missing__')` then
+/// `space.get_and_call_function` or `space.raise_key_error(w_key)`. Looked
+/// inside so the miss records that raise, matching the descr_getitem body.
 pub(crate) fn dict_missing_or_key_error(obj: PyObjectRef, index: PyObjectRef) -> PyResult {
-    // dictmultiobject.py `W_DictMultiObject.descr_getitem` — after
-    // `self.getitem(w_key)` misses, `space.lookup(self, '__missing__')` then
-    // `space.get_and_call_function(w_missing, self, w_key)`.  RPython's
-    // shadowstack (`gc_push_roots` / `gc_restore_root`) keeps `self` and
-    // `w_key` live across that lookup; reload both and the type from slots
-    // here after `lookup_in_type` (it intern-boxes the name when jitted).
+    // RPython's shadowstack (`gc_push_roots` / `gc_restore_root`) keeps
+    // `self` and `w_key` live across that lookup; reload both and the type
+    // from slots here after `lookup_in_type` (it intern-boxes the name when
+    // jitted).
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, index]);
     let index_slot = obj_slot + 1;
@@ -2819,7 +2820,7 @@ pub(crate) fn dict_missing_or_key_error(obj: PyObjectRef, index: PyObjectRef) ->
             && !std::ptr::eq(w_type_obj, dict_type)
             && let Some(w_missing) = unsafe { lookup_in_type(w_type_obj, "__missing__") }
         {
-            // dictmultiobject.py:166 space.get_and_call_function(
+            // W_DictMultiObject.descr_getitem: space.get_and_call_function(
             //     w_missing, self, w_key)
             return unsafe {
                 get_and_call_function(

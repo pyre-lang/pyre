@@ -378,6 +378,7 @@ mod tests {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![slice]),
                 result_ty: ValueType::Bool,

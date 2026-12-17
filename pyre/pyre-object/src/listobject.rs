@@ -4959,12 +4959,12 @@ pub unsafe fn ll_listslice_inner(obj: PyObjectRef, start: usize, stop: usize) ->
 /// (`binary_slice_values` / `ll_listslice`) or the JIT gcmap.
 #[inline(never)]
 #[majit_macros::oopspec("newlist(length)")]
-unsafe fn int_ll_newlist(count: i64) -> *mut TypedItemsBlock {
-    let count = count as usize;
-    if count == 0 {
+unsafe fn int_ll_newlist(length: i64) -> *mut TypedItemsBlock {
+    let length = length as usize;
+    if length == 0 {
         return std::ptr::null_mut();
     }
-    typed_ll_newlist(count, gc_int_array_gc_type_id())
+    typed_ll_newlist(length, gc_int_array_gc_type_id())
 }
 
 /// The body shared by [`int_ll_newlist`] and [`float_ll_newlist`].
@@ -4987,12 +4987,12 @@ unsafe fn typed_ll_newlist(count: usize, tid: u32) -> *mut TypedItemsBlock {
 /// The result type is `GcArray(Float)` so `do_fixed_newlist` picks the float array descr.
 #[inline(never)]
 #[majit_macros::oopspec("newlist(length)")]
-unsafe fn float_ll_newlist(count: i64) -> *mut FloatItemsBlock {
-    let count = count as usize;
-    if count == 0 {
+unsafe fn float_ll_newlist(length: i64) -> *mut FloatItemsBlock {
+    let length = length as usize;
+    if length == 0 {
         return std::ptr::null_mut();
     }
-    typed_ll_newlist(count, gc_float_array_gc_type_id()) as *mut FloatItemsBlock
+    typed_ll_newlist(length, gc_float_array_gc_type_id()) as *mut FloatItemsBlock
 }
 
 /// `W_ListObject.from_storage_and_strategy` for IntegerListStrategy: the

@@ -18740,6 +18740,35 @@ fn fun_regular_hash_impl_default_of_build_hasher_default_is_unit() {
 }
 
 #[test]
+fn trait_build_hasher_default_build_hasher_is_dest_default() {
+    let hasher = named_adt(0, vec![named_adt(1, vec![])]);
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let recv = serde_json::json!({"Ref": ["Erased", hasher, "Shared"]});
+    let llbc = std_trait_call_fixture(
+        "trait_build_hasher",
+        &["core", "hash", "BuildHasher"],
+        "build_hasher",
+        &[recv],
+        i64_ty,
+        vec![
+            type_decl_struct(0, &["core", "hash", "BuildHasherDefault"], vec![]),
+            type_decl_struct(1, &["fixture", "IntKeyHasher"], vec![]),
+        ],
+    );
+    let graph = super::lower_function(&llbc, "trait_build_hasher")
+        .expect("lower BuildHasherDefault::build_hasher");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(0))),
+        "BuildHasherDefault::build_hasher of an i64 hasher is Default of dest; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "build_hasher"),
+        "BuildHasherDefault::build_hasher must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
 fn trait_default_of_i64_is_zero() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let llbc = std_trait_call_fixture(
@@ -56977,6 +57006,7 @@ fn decompose_valuefmt_lowers_string_accumulator_push_and_take() {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             })
         })
         .cloned()
@@ -63631,6 +63661,7 @@ pub(in crate::front::mir) fn push_fn_const(
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Int,
@@ -97866,12 +97897,7 @@ fn fmt_collapse_admits_a_str_ref_interpolant() {
     let bf = graph.create_block();
     let bret = graph.create_block();
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        specialization: crate::parse::GraphSpecialization::Regular,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().copied());
 
     let x = Variable::new();
     let y = Variable::new();

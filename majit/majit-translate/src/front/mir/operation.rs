@@ -1416,6 +1416,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![args[0].clone(), args[1].clone()]),
                 result_ty: ValueType::Int,
@@ -2613,6 +2614,17 @@ impl<'a> Lowering<'a> {
         if variant.is_some() {
             return false;
         }
+        // A one-integer tuple struct is IntegerRepr (`rint.py`): the unique
+        // non-ZST field is the word whether or not Charon marked
+        // `repr(transparent)`. A leading ZST is not that word. The decl is
+        // taken from the place type or from the `&H` / `&mut H` local under
+        // Deref (`hasher_is_integer_repr`): `(*self).0` of `finish(&self)`
+        // is that word.
+        if let Some(decl) = self.integer_newtype_decl_of_place(inner)
+            && let Some(payload) = integer_newtype_payload_index(decl, self.llbc)
+        {
+            return index == payload;
+        }
         // The cell descr (`tyref_primitive_or_transparent_primitive_node`)
         // already admits every primitive Scalar, including Float.
         // `rewrite_op_raw_store` takes its kind from the stored type.
@@ -2915,6 +2927,149 @@ impl<'a> Lowering<'a> {
             .is_some_and(|result| self.pointer_word_arrays.contains(result))
     }
 
+    /// TypeDecl of a one-integer tuple struct named by `place`, including
+    /// through Deref of `&H` / `&mut H`. Same ADT test as
+    /// `hasher_is_integer_repr` (`type_decl_is_by_value_integer_newtype`).
+    fn integer_newtype_decl_of_place(&self, place: &Place) -> Option<&TypeDecl> {
+        if let Some(node) =
+            tyref_node(&place.ty, self.llbc).and_then(|node| strip_ty_wrappers(node, self.llbc))
+            && let Some(decl) = self
+                .llbc
+                .type_by_id(adt_node_def_id(node).unwrap_or(u64::MAX))
+            && type_decl_is_by_value_integer_newtype(decl, self.llbc)
+        {
+            return Some(decl);
+        }
+        self.borrowed_integer_newtype_decl(place)
+    }
+
+    fn borrowed_integer_newtype_decl(&self, place: &Place) -> Option<&TypeDecl> {
+        match &place.kind {
+            PlaceKind::Local(i) => tyref_borrowed_integer_newtype_def(
+                &self.body.locals.locals.get(*i as usize)?.ty,
+                self.llbc,
+            ),
+            PlaceKind::Projection(inner, _) => self.borrowed_integer_newtype_decl(inner),
+            _ => None,
+        }
+    }
+
+    /// Word a place aliases when it names borrowed IntegerRepr storage
+    /// (`rint.py` `IntegerRepr` has no field). `&H` and `&mut H` are that
+    /// word; Deref / field reborrows keep it (`mut_integer_newtype_alias_word`).
+    fn borrowed_integer_newtype_place_word(&self, place: &Place) -> Option<Variable> {
+        match &place.kind {
+            PlaceKind::Local(i) => {
+                let i = *i as usize;
+                if self.is_cell_local(i) {
+                    return None;
+                }
+                let loc = self.body.locals.locals.get(i)?;
+                if !tyref_is_borrowed_integer_newtype(&loc.ty, self.llbc)
+                    && self.mut_integer_newtype_alias_word(i).is_none()
+                {
+                    return None;
+                }
+                Some(self.local_var.get(i).and_then(Option::as_ref)?.link_word())
+            }
+            PlaceKind::Projection(inner, _) => self.borrowed_integer_newtype_place_word(inner),
+            _ => None,
+        }
+    }
+
+    /// Payload of a one-integer tuple struct. A `Ref` of this place
+    /// aliases storage (`PtrRepr.rtype_setattr`); a Copy/Move of the
+    /// payload of `&mut` IntegerRepr storage snapshots in
+    /// `resolve_operand` (`rint.py` `IntegerRepr`). A shared or by-value
+    /// field read is the word itself: Deref of `&H` must not load through
+    /// the flattened word as an address (`SomeNone` on that load).
+    fn resolve_integer_newtype_payload(
+        &mut self,
+        mir_bb: usize,
+        inner: Place,
+        _dest_ty: &TyRef,
+    ) -> Result<Variable, LowerError> {
+        if let Some(word) = self.borrowed_integer_newtype_place_word(&inner) {
+            return Ok(word);
+        }
+        self.resolve_place(mir_bb, inner)
+    }
+
+    fn place_is_integer_newtype_payload_field(&self, place: &Place) -> bool {
+        match &place.kind {
+            PlaceKind::Projection(inner, elem) => {
+                self.integer_newtype_field_projection(inner, elem)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `place` names IntegerRepr storage a later store rebinds
+    /// (`PtrRepr.rtype_setattr`). A shared or by-value wrapper is not
+    /// that storage: field get is the word (`rint.py` `IntegerRepr`).
+    fn place_aliases_mut_integer_newtype_storage(&self, place: &Place) -> bool {
+        match &place.kind {
+            PlaceKind::Local(i) => {
+                let i = *i as usize;
+                self.body
+                    .locals
+                    .locals
+                    .get(i)
+                    .is_some_and(|loc| tyref_is_borrowed_mut_integer_newtype(&loc.ty, self.llbc))
+                    || self.mut_integer_newtype_alias_word(i).is_some()
+            }
+            PlaceKind::Projection(inner, _) => {
+                self.place_aliases_mut_integer_newtype_storage(inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_integer_newtype_payload_use(
+        &mut self,
+        mir_bb: usize,
+        place: Place,
+    ) -> Result<Variable, LowerError> {
+        if self.place_is_integer_newtype_payload_field(&place)
+            && self.place_aliases_mut_integer_newtype_storage(&place)
+        {
+            let dest_ty = clone_tyref(&place.ty);
+            let word = self.resolve_place(mir_bb, place)?;
+            Ok(self.emit_integer_newtype_word_copy(mir_bb, word, &dest_ty))
+        } else {
+            self.resolve_place(mir_bb, place)
+        }
+    }
+
+    fn emit_integer_newtype_word_copy(
+        &mut self,
+        mir_bb: usize,
+        word: Variable,
+        dest_ty: &TyRef,
+    ) -> Variable {
+        let result_ty = self.value_type_of(dest_ty);
+        let fresh = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        copy_concretetype(&word, &fresh);
+        if fresh.concretetype().is_none() {
+            crate::model::FunctionGraph::set_concretetype_of_inline(
+                &fresh,
+                crate::model::ConcreteType::Signed,
+            );
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(fresh.clone()),
+            kind: OpKind::UnaryOp {
+                op: "same_as".to_string(),
+                operand: word,
+                result_ty,
+            },
+        });
+        fresh
+    }
+
     pub(in crate::front::mir) fn emit_projection_write(
         &mut self,
         mir_bb: usize,
@@ -2941,16 +3096,14 @@ impl<'a> Lowering<'a> {
             value = LinkArg::Value(copied);
         }
         // `IntegerRepr` has no field (`rint.py`): a store into the pointee's
-        // only field is a store of the whole word — the same op a named
-        // field read loads (`tyref_transparent_nonzst_field`). A STR
-        // pointer newtype is the same one-word peel (`rordereddict.py`
-        // `get_ll_dict` key is STR; construction and `.0` are identity).
-        // By-value is that word; a write through `&mut` stores it through
-        // the pointer.
+        // only field is a store of the whole word. By-value rebinds the
+        // local. A write through `&mut` rebinds that argument; the callee
+        // returns the word and every caller rebinds (`ll_hash_int`).
         if self.integer_newtype_field_projection(&inner, &elem) {
             let borrowed = output_type_is_ref(&inner.ty, self.llbc);
-            return match inner.kind {
+            match &inner.kind {
                 PlaceKind::Local(local) if !borrowed => {
+                    let local = *local;
                     let variable = match value {
                         LinkArg::Value(variable) => variable,
                         constant @ LinkArg::Const(_) => {
@@ -2986,25 +3139,119 @@ impl<'a> Lowering<'a> {
                         return Ok(());
                     }
                     self.local_var[local as usize] = Some(LocalValue::One(variable));
-                    Ok(())
+                    return Ok(());
                 }
-                PlaceKind::Local(local) => self.emit_projection_write(
-                    mir_bb,
-                    Place {
-                        kind: PlaceKind::Local(local),
-                        ty: inner.ty,
-                    },
-                    ProjectionElem::Atom("Deref".to_string()),
-                    value,
-                    dest_ty,
-                    value_ty,
-                ),
-                PlaceKind::Projection(parent, projection) => self
-                    .emit_projection_write(mir_bb, *parent, projection, value, dest_ty, value_ty),
-                other => Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: integer-newtype field write through {other:?}"
-                ))),
-            };
+                PlaceKind::Projection(parent, ProjectionElem::Atom(s)) if s == "Deref" => {
+                    // `IntegerRepr` has no field (`rint.py`). `(*self).0 = v`
+                    // of `&mut IntKeyHasher` rebinds the hasher word
+                    // (`ll_hash_int`). setfield of an Int-bank hasher would
+                    // be `setfield_raw` of the hash value as an address.
+                    if let PlaceKind::Local(local) = &parent.kind
+                        && tyref_is_borrowed_mut_integer_newtype(&parent.ty, self.llbc)
+                    {
+                        let local = *local;
+                        let variable = match value {
+                            LinkArg::Value(variable) => variable,
+                            constant @ LinkArg::Const(_) => {
+                                let kind = tyref_to_value_type_with(
+                                    dest_ty,
+                                    self.llbc,
+                                    self.tombstoned_leaves,
+                                    self.gc_struct_ids,
+                                    &self.raw_alloc_flavor_structs,
+                                    self.struct_fields,
+                                );
+                                let op = link_arg_as_alias_op(&constant, &kind).ok_or_else(|| {
+                                    LowerError::Unsupported(format!(
+                                        "bb{mir_bb}: integer-newtype field constant is not materialisable"
+                                    ))
+                                })?;
+                                let variable = self
+                                    .graph
+                                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                                let bb_id = self.emit_bb(mir_bb);
+                                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                    result: Some(variable.clone()),
+                                    kind: op,
+                                });
+                                variable
+                            }
+                        };
+                        // `PtrRepr.rtype_setattr` writes the referenced
+                        // storage. The formal and reborrows share that
+                        // word; a scalar already read is a distinct
+                        // Variable (`rint.py` `IntegerRepr`). A non-in-out
+                        // body cannot return that word.
+                        self.refuse_unsupported_mut_integer_newtype_store(mir_bb, local as usize)?;
+                        self.rebind_mut_integer_newtype_local(local as usize, variable);
+                        return Ok(());
+                    }
+                    // A `repr(transparent)` scalar borrow / cell address is
+                    // the raw word (`rdtoa.py` `end_ptr`); `*p = v` is
+                    // `rewrite_op_raw_store`.
+                    let through_raw_cell = tyref_is_borrowed_transparent_scalar(
+                        &parent.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    ) || self.place_is_cell_address_repr(parent)?
+                        || matches!(&parent.kind, PlaceKind::Local(local) if self.is_cell_local(*local as usize));
+                    let next_elem = if through_raw_cell {
+                        ProjectionElem::Atom("Deref".to_string())
+                    } else {
+                        elem
+                    };
+                    return self.emit_projection_write(
+                        mir_bb,
+                        clone_place(parent),
+                        next_elem,
+                        value,
+                        dest_ty,
+                        value_ty,
+                    );
+                }
+                PlaceKind::Local(local) => {
+                    let local = *local;
+                    let through_raw_cell = tyref_is_borrowed_transparent_scalar(
+                        &inner.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    ) || self.is_cell_local(local as usize);
+                    if through_raw_cell {
+                        return self.emit_projection_write(
+                            mir_bb,
+                            Place {
+                                kind: PlaceKind::Local(local),
+                                ty: clone_tyref(&inner.ty),
+                            },
+                            ProjectionElem::Atom("Deref".to_string()),
+                            value,
+                            dest_ty,
+                            value_ty,
+                        );
+                    }
+                }
+                PlaceKind::Projection(parent, projection) => {
+                    return self.emit_projection_write(
+                        mir_bb,
+                        clone_place(parent),
+                        clone_projection_elem(projection),
+                        value,
+                        dest_ty,
+                        value_ty,
+                    );
+                }
+                other => {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: integer-newtype field write through {other:?}"
+                    )));
+                }
+            }
         }
         // `(*s)[i] = value` over a pair slice, or `a[i] = value` over a
         // raw-buffer array, writes through the item pointer.
@@ -3145,6 +3392,44 @@ impl<'a> Lowering<'a> {
                 }
                 _ => false,
             };
+        // `*_4 = v` of `&mut (*self).0`: IntegerRepr has no field
+        // (`rint.py`). The local aliases the hasher word
+        // (`PtrRepr.rtype_setattr`).
+        if matches!(&elem, ProjectionElem::Atom(s) if s == "Deref")
+            && let Some(local) = inner_local
+            && let Some(from) = self.mut_integer_newtype_alias_word(local)
+        {
+            let variable = match value {
+                LinkArg::Value(variable) => variable,
+                constant @ LinkArg::Const(_) => {
+                    let kind = tyref_to_value_type_with(
+                        dest_ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    );
+                    let op = link_arg_as_alias_op(&constant, &kind).ok_or_else(|| {
+                        LowerError::Unsupported(format!(
+                            "bb{mir_bb}: integer-newtype deref constant is not materialisable"
+                        ))
+                    })?;
+                    let variable = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    let bb_id = self.emit_bb(mir_bb);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(variable.clone()),
+                        kind: op,
+                    });
+                    variable
+                }
+            };
+            self.refuse_unsupported_mut_integer_newtype_store(mir_bb, local)?;
+            self.rebind_locals_holding(&from, variable);
+            return Ok(());
+        }
         // Field-only interior: setfield on the owner Variable in `p`
         // (`InteriorPtrRepr.rtype_setattr`). Do not walk the recorded
         // Place — that names the owner MIR local, which may be dead.
@@ -3243,6 +3528,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: vec![LinkArg::from(arr), LinkArg::from(idx), value.clone()],
                             result_ty: ValueType::Void,
@@ -5710,6 +5996,7 @@ impl<'a> Lowering<'a> {
                                         resolved_path: None,
                                         fun_decl_id: None,
                                         specialization: crate::parse::GraphSpecialization::Regular,
+                                        is_closure_body: false,
                                     },
                                     args: crate::model::call_args(vec![arg]),
                                     result_ty: ValueType::Unsigned,
@@ -6714,6 +7001,7 @@ impl<'a> Lowering<'a> {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(args),
                         result_ty: repeat_array_result_ty(dest_ty, self.llbc),
@@ -7079,6 +7367,7 @@ impl<'a> Lowering<'a> {
                             resolved_path: None,
                             fun_decl_id: None,
                             specialization: crate::parse::GraphSpecialization::Regular,
+                            is_closure_body: false,
                         },
                         args: crate::model::call_args(vec![base]),
                         result_ty: ValueType::Int,
@@ -7582,6 +7871,7 @@ impl<'a> Lowering<'a> {
                             &ctor,
                             &arg_vars,
                             &pair_lens,
+                            tuple_carries_nested_byte_pairs(dest_ty, self.llbc),
                         )?;
                         // Capture an exclusive int `Range` aggregate
                         // (`for _ in a..b`) so `front::range_iter`
@@ -8844,7 +9134,7 @@ impl<'a> Lowering<'a> {
             return Ok(self.emit_decoded_const(bb_id, decoded));
         }
         match op {
-            Operand::Copy(place) => self.resolve_place(mir_bb, place),
+            Operand::Copy(place) => self.resolve_integer_newtype_payload_use(mir_bb, place),
             Operand::Move(place) => {
                 // A `move c` of a builder-mode accumulator is its single
                 // `ll_build` materialisation point
@@ -8861,7 +9151,7 @@ impl<'a> Lowering<'a> {
                 {
                     return self.resolve_builder_build(mir_bb, i as usize);
                 }
-                self.resolve_place(mir_bb, place)
+                self.resolve_integer_newtype_payload_use(mir_bb, place)
             }
             Operand::Const(value) => self.emit_constant(mir_bb, &value),
         }
@@ -8896,6 +9186,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![builder]),
                 // `AbstractStringBuilderRepr.rtype_method_build`.
@@ -8944,6 +9235,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![piece.clone()]),
                 result_ty: ValueType::Str,
@@ -9816,6 +10108,7 @@ impl<'a> Lowering<'a> {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![arg.clone()]),
             result_ty: ValueType::Int,
@@ -9867,6 +10160,7 @@ impl<'a> Lowering<'a> {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![signed]),
             result_ty: ValueType::Unsigned,
@@ -10429,6 +10723,7 @@ impl<'a> Lowering<'a> {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![]),
                 // A `&str` / `&[u8]` literal lowers to `Ptr(STR)` (getkind
@@ -10474,6 +10769,7 @@ impl<'a> Lowering<'a> {
                         resolved_path: Some(resolved),
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,
@@ -13934,6 +14230,12 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok(var);
                 }
+                // `IntegerRepr` has no field (`rint.py`). The projection
+                // is the word; a `Ref` of it aliases storage
+                // (`PtrRepr.rtype_setattr`).
+                if self.integer_newtype_field_projection(&inner, &elem) {
+                    return self.resolve_integer_newtype_payload(mir_bb, *inner, &place_ty);
+                }
                 // Adt-container `Field` projections emit a typed
                 // `OpKind::FieldRead` carrying the field name and
                 // `owner_root` so downstream consumers (codewriter
@@ -13983,6 +14285,19 @@ impl<'a> Lowering<'a> {
                     // payload is `rffi.py` `CCHARP`, not `Ref(None)`.
                     let field_ty = tyref_subst_bound_typevar(&field_ty, &inner.ty, self.llbc);
                     let place_ty = tyref_subst_bound_typevar(&place_ty, &inner.ty, self.llbc);
+                    // `IntegerRepr` has no field (`rint.py`). Field 0 of
+                    // `&H` / `&mut H` is the hasher word (`hasher_is_integer_repr`),
+                    // including `(*self).0` of `finish(&self)`.
+                    if let Some(word) = self.borrowed_integer_newtype_place_word(&inner)
+                        && let Some(decl) = self.borrowed_integer_newtype_decl(&inner)
+                        && integer_newtype_payload_index(decl, self.llbc).is_some_and(|payload| {
+                            indexed_field_parts(field_payload).is_some_and(|(variant, index)| {
+                                variant.is_none() && index == payload
+                            })
+                        })
+                    {
+                        return Ok(word);
+                    }
                     // Whether this read projects an enum variant's payload,
                     // read off the container before a base resolve consumes
                     // a clone of `inner`.
@@ -14205,11 +14520,9 @@ impl<'a> Lowering<'a> {
                     // registry-linked scalar whose layout omitted
                     // `repr(transparent)` names its one word `.bits` / `.0`.
                     // A by-value integer newtype (`VersionTag(u64)`) is
-                    // the same word (`history.getkind`).
-                    // A `&Newtype` is an address: `(*self).0` loads that
-                    // integer (`history.getkind` of the field). Aliasing
-                    // the deref would return the Ref receiver as the
-                    // payload.
+                    // the same word (`history.getkind`). A borrow of that
+                    // newtype is the word too (`IntegerRepr` has no field):
+                    // `(*self).0` aliases the Int receiver.
                     if is_transparent_scalar_payload_field_name(&field_name)
                         && tyref_transparent_inner_value_type(
                             &inner.ty,
@@ -14225,6 +14538,11 @@ impl<'a> Lowering<'a> {
                             PlaceKind::Projection(pre, ProjectionElem::Atom(atom))
                                 if atom == "Deref" =>
                             {
+                                // A borrow of a one-integer tuple struct is
+                                // the word (`tyref_to_value_type` /
+                                // `IntegerRepr` has no field). `(*self).0`
+                                // aliases that Int receiver. A raw pointer
+                                // to the same ADT still loads.
                                 tyref_transparent_inner_value_type(
                                     &pre.ty,
                                     self.llbc,
@@ -14234,6 +14552,7 @@ impl<'a> Lowering<'a> {
                                     self.struct_fields,
                                 )
                                 .is_none()
+                                    && !tyref_is_borrowed_integer_newtype(&pre.ty, self.llbc)
                             }
                             _ => false,
                         };
@@ -14594,6 +14913,7 @@ impl<'a> Lowering<'a> {
                                 resolved_path: None,
                                 fun_decl_id: None,
                                 specialization: crate::parse::GraphSpecialization::Regular,
+                                is_closure_body: false,
                             },
                             args: crate::model::call_args(vec![base, idx_var]),
                             result_ty: if copied_bytes {
@@ -14727,7 +15047,6 @@ impl<'a> Lowering<'a> {
                 // no lowering: fail loud rather than silently alias the
                 // overflow bool to the arithmetic value.
                 if let ProjectionElem::Tagged(v) = &elem
-                    && self.place_is_tuple(&inner)
                     && let Some(field_payload) = v.as_object().and_then(|m| m.get("Field"))
                     && let Some(idx) = self.positional_field_index(field_payload)
                 {
@@ -14825,6 +15144,16 @@ impl<'a> Lowering<'a> {
                         );
                         return Ok(res);
                     }
+                }
+                // `*(&[u8; N])` is the array's address: `from_le_bytes`
+                // ArrayReads that pointer. A value copy of the array is
+                // not a scalar load.
+                if let ProjectionElem::Atom(name) = &elem
+                    && name == "Deref"
+                    && tyref_is_u8_array(&place_ty, self.llbc)
+                    && tyref_ref_or_ptr_to_u8_array(&inner.ty, self.llbc)
+                {
+                    return self.resolve_place(mir_bb, *inner);
                 }
                 // `*_r` of a whole-local / cell alias reads the place
                 // recorded when `_r` was bound, the same place a later
@@ -19334,6 +19663,7 @@ pub(in crate::front::mir) fn push_direct_ptradd(
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![ptr, count]),
             result_ty: ValueType::Int,
@@ -19565,6 +19895,7 @@ pub(in crate::front::mir) fn push_cast_ptr_to_int(
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![arg]),
             result_ty: ValueType::Int,
@@ -19600,6 +19931,7 @@ pub(in crate::front::mir) fn rarithmetic_mask(
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         },
         args: crate::model::call_args(vec![arg]),
         result_ty,
@@ -19646,6 +19978,7 @@ pub(in crate::front::mir) fn push_ptr_to_unsigned_cast(
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         },
         args: crate::model::call_args(vec![signed]),
         result_ty: ValueType::Unsigned,

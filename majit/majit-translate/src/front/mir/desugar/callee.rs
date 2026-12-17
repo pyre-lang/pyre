@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::front::mir::views::tyref_array_parts;
+use std::sync::Arc;
 
 /// Which PBC family an `OpKind::IndirectCall` through a bare function
 /// pointer carries — the `c_graphs` argument `FunctionReprBase.call`
@@ -628,6 +629,13 @@ enum FieldStore {
         fn_path: String,
         arg_pos: usize,
     },
+    /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
+    Alias {
+        struct_path: String,
+        field: String,
+        src_struct_path: String,
+        src_field: String,
+    },
     Unknown {
         struct_path: String,
         field: String,
@@ -650,7 +658,7 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
         let Some(body) = fd.unstructured_transient() else {
             continue;
         };
-        enroll_fnptr_field_stores(llbc, fd.def_id, &body, &structs, &mut inputs.stores);
+        enroll_fnptr_field_stores(llbc, fd.def_id, body, &structs, &mut inputs.stores);
     }
     inputs
 }
@@ -665,6 +673,7 @@ pub(crate) fn resolve_fnptr_field_families(
     let values = resolve_path_arg_fixpoint(inputs);
     let mut out = Vec::new();
     let mut unknown: Vec<(String, String)> = Vec::new();
+    let mut aliases: Vec<(String, String, String, String)> = Vec::new();
     for store in &inputs.stores {
         match store {
             FieldStore::Unknown { struct_path, field } => {
@@ -675,6 +684,17 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 fun_path,
             } => push_family_row(&mut out, struct_path, field, fun_path),
+            FieldStore::Alias {
+                struct_path,
+                field,
+                src_struct_path,
+                src_field,
+            } => aliases.push((
+                struct_path.clone(),
+                field.clone(),
+                src_struct_path.clone(),
+                src_field.clone(),
+            )),
             FieldStore::Param {
                 struct_path,
                 field,
@@ -700,12 +720,55 @@ pub(crate) fn resolve_fnptr_field_families(
             },
         }
     }
+    resolve_field_aliases(&mut out, &mut unknown, &aliases);
     out.retain(|(path, field, _)| {
         !unknown
             .iter()
             .any(|(unknown_path, unknown_field)| unknown_path == path && unknown_field == field)
     });
     out
+}
+
+fn resolve_field_aliases(
+    out: &mut Vec<(String, String, String)>,
+    unknown: &mut Vec<(String, String)>,
+    aliases: &[(String, String, String, String)],
+) {
+    if aliases.is_empty() {
+        return;
+    }
+    for _ in 0..aliases.len().saturating_add(1) {
+        let mut changed = false;
+        for (dest_path, dest_field, src_path, src_field) in aliases {
+            if unknown
+                .iter()
+                .any(|(path, field)| path == dest_path && field == dest_field)
+            {
+                continue;
+            }
+            if unknown
+                .iter()
+                .any(|(path, field)| path == src_path && field == src_field)
+            {
+                push_unknown(unknown, dest_path, dest_field);
+                changed = true;
+                continue;
+            }
+            let src_funs: Vec<String> = out
+                .iter()
+                .filter(|(path, field, _)| path == src_path && field == src_field)
+                .map(|(_, _, fun)| fun.clone())
+                .collect();
+            for fun_path in src_funs {
+                let before = out.len();
+                push_family_row(out, dest_path, dest_field, &fun_path);
+                changed |= out.len() != before;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Install a program-wide family on this artefact so
@@ -808,7 +871,14 @@ fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
                     _ => Vec::new(),
                 },
                 CallFunc::Dynamic(op, _) => {
-                    match operand_store_source(llbc, fun_id, arg_count, &assigns, op) {
+                    match operand_store_source(
+                        llbc,
+                        fun_id,
+                        arg_count,
+                        &assigns,
+                        op,
+                        Arc::clone(&body),
+                    ) {
                         StoreSource::Funs(funs) => funs.into_iter().collect(),
                         _ => {
                             if operand_is_fnptr(llbc, op) {
@@ -822,7 +892,14 @@ fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
             };
             for callee_id in callee_ids {
                 record_path_call_args(
-                    llbc, inputs, fun_id, callee_id, &call.args, arg_count, &assigns,
+                    llbc,
+                    inputs,
+                    fun_id,
+                    callee_id,
+                    &call.args,
+                    arg_count,
+                    &assigns,
+                    Arc::clone(&body),
                 );
             }
         }
@@ -843,6 +920,7 @@ fn record_path_call_args(
     args: &[Operand],
     arg_count: u64,
     assigns: &LocalAssigns<'_>,
+    body: Arc<Unstructured>,
 ) {
     let Some(callee_path) = fun_decl_callpath(llbc, callee_id) else {
         return;
@@ -852,7 +930,14 @@ fn record_path_call_args(
         .map(|operand| {
             path_arg_from(
                 llbc,
-                operand_store_source(llbc, caller_id, arg_count, assigns, operand),
+                operand_store_source(
+                    llbc,
+                    caller_id,
+                    arg_count,
+                    assigns,
+                    operand,
+                    Arc::clone(&body),
+                ),
             )
         })
         .collect();
@@ -865,8 +950,11 @@ fn operand_store_source(
     arg_count: u64,
     assigns: &LocalAssigns<'_>,
     operand: &Operand,
+    body: Arc<Unstructured>,
 ) -> StoreSource {
-    FnPtrStoreCx::new(llbc, u64::MAX, "").of_operand(fun_id, arg_count, assigns, operand)
+    FnPtrStoreCx::new(llbc, u64::MAX, "")
+        .with_body(body)
+        .of_operand(fun_id, arg_count, assigns, operand)
 }
 
 fn operand_is_fnptr(llbc: &Llbc, operand: &Operand) -> bool {
@@ -878,7 +966,7 @@ fn operand_is_fnptr(llbc: &Llbc, operand: &Operand) -> bool {
 
 fn path_arg_from(llbc: &Llbc, source: StoreSource) -> PathArg {
     match source {
-        StoreSource::Unknown => PathArg::Unknown,
+        StoreSource::Unknown | StoreSource::FieldAlias { .. } => PathArg::Unknown,
         StoreSource::ClosedCopy => PathArg::ClosedCopy,
         StoreSource::Funs(funs) => match funs_to_paths(llbc, funs) {
             None => PathArg::Unknown,
@@ -1145,9 +1233,13 @@ fn fnptr_struct_tables(
         };
         let field_slots: Vec<Option<String>> = fields
             .iter()
-            .map(|field| {
-                let name = field.name.as_deref()?;
-                tyref_is_fnptr(&field.ty, llbc).then(|| name.to_string())
+            .enumerate()
+            .map(|(idx, field)| {
+                let name = field
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(idx));
+                tyref_is_fnptr(&field.ty, llbc).then_some(name)
             })
             .collect();
         if field_slots.iter().all(Option::is_none) {
@@ -1161,13 +1253,13 @@ fn fnptr_struct_tables(
 fn enroll_fnptr_field_stores(
     llbc: &Llbc,
     fun_id: u64,
-    body: &Unstructured,
+    body: Arc<Unstructured>,
     structs: &std::collections::HashMap<u64, (String, Vec<Option<String>>)>,
     stores: &mut Vec<FieldStore>,
 ) {
-    let assigns = collect_local_assigns(llbc, body);
+    let assigns = collect_local_assigns(llbc, &body);
     let arg_count = body.locals.arg_count;
-    let forward_blocks = forward_reachable_mask(llbc, body);
+    let forward_blocks = forward_reachable_mask(llbc, &body);
     for (bb_idx, bb) in body.body().iter().enumerate() {
         if !forward_blocks[bb_idx] {
             continue;
@@ -1185,6 +1277,7 @@ fn enroll_fnptr_field_stores(
                         continue;
                     };
                     let source = FnPtrStoreCx::new(llbc, struct_id, field)
+                        .with_body(Arc::clone(&body))
                         .of_operand(fun_id, arg_count, &assigns, operand);
                     record_fnptr_store(llbc, struct_path, field, source, stores);
                 }
@@ -1196,6 +1289,7 @@ fn enroll_fnptr_field_stores(
                     .any(|slot| slot.as_deref() == Some(field.as_str()))
             {
                 let source = FnPtrStoreCx::new(llbc, struct_id, &field)
+                    .with_body(Arc::clone(&body))
                     .of_rvalue(fun_id, arg_count, &assigns, rvalue);
                 record_fnptr_store(llbc, &struct_path, &field, source, stores);
             }
@@ -1215,6 +1309,15 @@ fn record_fnptr_store(
         StoreSource::Unknown => stores.push(FieldStore::Unknown {
             struct_path: struct_path.to_string(),
             field: field.to_string(),
+        }),
+        StoreSource::FieldAlias {
+            src_struct_path,
+            src_field,
+        } => stores.push(FieldStore::Alias {
+            struct_path: struct_path.to_string(),
+            field: field.to_string(),
+            src_struct_path,
+            src_field,
         }),
         StoreSource::Funs(funs) => record_fun_stores(llbc, struct_path, field, funs, stores),
         StoreSource::Params(params) => {
@@ -1293,6 +1396,11 @@ enum StoreSource {
         funs: std::collections::BTreeSet<u64>,
         params: std::collections::BTreeSet<(u64, usize)>,
     },
+    /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
+    FieldAlias {
+        src_struct_path: String,
+        src_field: String,
+    },
     ClosedCopy,
     Unknown,
 }
@@ -1301,6 +1409,22 @@ fn merge_store_source(left: StoreSource, right: StoreSource) -> StoreSource {
     match (left, right) {
         (StoreSource::Unknown, _) | (_, StoreSource::Unknown) => StoreSource::Unknown,
         (StoreSource::ClosedCopy, other) | (other, StoreSource::ClosedCopy) => other,
+        (
+            StoreSource::FieldAlias {
+                src_struct_path: left_path,
+                src_field: left_field,
+            },
+            StoreSource::FieldAlias {
+                src_struct_path: right_path,
+                src_field: right_field,
+            },
+        ) if left_path == right_path && left_field == right_field => StoreSource::FieldAlias {
+            src_struct_path: left_path,
+            src_field: left_field,
+        },
+        (StoreSource::FieldAlias { .. }, _) | (_, StoreSource::FieldAlias { .. }) => {
+            StoreSource::Unknown
+        }
         (left, right) => {
             let (mut funs, mut params) = store_source_parts(left);
             let (f2, p2) = store_source_parts(right);
@@ -1327,7 +1451,7 @@ fn store_source_parts(
         StoreSource::Funs(funs) => (funs, std::collections::BTreeSet::new()),
         StoreSource::Params(params) => (std::collections::BTreeSet::new(), params),
         StoreSource::Mixed { funs, params } => (funs, params),
-        StoreSource::ClosedCopy | StoreSource::Unknown => (
+        StoreSource::FieldAlias { .. } | StoreSource::ClosedCopy | StoreSource::Unknown => (
             std::collections::BTreeSet::new(),
             std::collections::BTreeSet::new(),
         ),
@@ -1339,6 +1463,7 @@ fn store_source_parts(
 /// `resolve_fnptr_field_families` (`FunctionDesc.pycall`).
 struct FnPtrStoreCx<'a> {
     llbc: &'a Llbc,
+    body: Option<Arc<Unstructured>>,
     dest_struct: u64,
     dest_field: &'a str,
     visiting: Vec<(u64, usize)>,
@@ -1348,10 +1473,16 @@ impl<'a> FnPtrStoreCx<'a> {
     fn new(llbc: &'a Llbc, dest_struct: u64, dest_field: &'a str) -> Self {
         Self {
             llbc,
+            body: None,
             dest_struct,
             dest_field,
             visiting: Vec::new(),
         }
+    }
+
+    fn with_body(mut self, body: Arc<Unstructured>) -> Self {
+        self.body = Some(body);
+        self
     }
 
     fn of_rvalue(
@@ -1361,10 +1492,44 @@ impl<'a> FnPtrStoreCx<'a> {
         assigns: &LocalAssigns<'_>,
         rvalue: &Rvalue,
     ) -> StoreSource {
-        let Some(operand) = rvalue_use_operand(rvalue) else {
+        match rvalue {
+            Rvalue::Aggregate(kind, operands) => {
+                self.of_option_aggregate(fun_id, arg_count, assigns, kind, operands)
+            }
+            // A closure env captures `&fn` / `*const fn` of the loaded
+            // pointer (`FunctionDesc` of that PBC). `step_fnptr_origin`
+            // already peels the same Ref / RawPtr.
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                self.of_operand(fun_id, arg_count, assigns, &Operand::Copy(place.clone()))
+            }
+            other => {
+                let Some(operand) = rvalue_use_operand(other) else {
+                    return StoreSource::Unknown;
+                };
+                self.of_operand(fun_id, arg_count, assigns, operand)
+            }
+        }
+    }
+
+    fn of_option_aggregate(
+        &mut self,
+        fun_id: u64,
+        arg_count: u64,
+        assigns: &LocalAssigns<'_>,
+        kind: &serde_json::Value,
+        operands: &[Operand],
+    ) -> StoreSource {
+        let Some(variant) = aggregate_option_variant(self.llbc, kind) else {
             return StoreSource::Unknown;
         };
-        self.of_operand(fun_id, arg_count, assigns, operand)
+        match variant {
+            0 => StoreSource::ClosedCopy,
+            1 => match operands.first() {
+                Some(op) => self.of_operand(fun_id, arg_count, assigns, op),
+                None => StoreSource::Unknown,
+            },
+            _ => StoreSource::Unknown,
+        }
     }
 
     fn of_operand(
@@ -1374,22 +1539,105 @@ impl<'a> FnPtrStoreCx<'a> {
         assigns: &LocalAssigns<'_>,
         operand: &Operand,
     ) -> StoreSource {
-        if let Some(fun) = operand_fundef(self.llbc, operand) {
-            return StoreSource::Funs(std::collections::BTreeSet::from([fun]));
-        }
-        let Some(place) = operand_place(operand) else {
-            return StoreSource::Unknown;
-        };
-        if let Some((struct_id, _, field)) = fnptr_field_slot(self.llbc, place) {
-            if struct_id == self.dest_struct && field == self.dest_field {
-                return StoreSource::ClosedCopy;
+        let mut cur = operand.clone();
+        for _ in 0..16 {
+            if let Some(fun) = operand_fundef(self.llbc, &cur) {
+                return StoreSource::Funs(std::collections::BTreeSet::from([fun]));
             }
-            return StoreSource::Unknown;
+            if let Some(src) = self.of_option_const(&cur) {
+                return src;
+            }
+            let Some(place) = operand_place(&cur) else {
+                return StoreSource::Unknown;
+            };
+            if let Some((struct_id, src_struct_path, field)) = fnptr_field_slot(self.llbc, place) {
+                if struct_id == self.dest_struct && field == self.dest_field {
+                    return StoreSource::ClosedCopy;
+                }
+                if !fnptr_field_is_capture_slot(self.llbc, place) {
+                    return StoreSource::FieldAlias {
+                        src_struct_path,
+                        src_field: field,
+                    };
+                }
+                // Tuple / closure-env capture: follow Use, Option unwrap,
+                // and the aggregate operand to the source field
+                // (`FunctionReprBase.call` `s_pbc.descriptions`). A walk
+                // that cannot continue keeps the capture alias so
+                // `resolve_field_aliases` can copy a family published on
+                // this slot in another function.
+                if let Some(body) = self.body.as_deref()
+                    && let Some(next) = step_fnptr_origin(self.llbc, body, &cur)
+                {
+                    cur = next;
+                    continue;
+                }
+                return StoreSource::FieldAlias {
+                    src_struct_path,
+                    src_field: field,
+                };
+            }
+            if let PlaceKind::Local(index) = place.kind {
+                return self.of_local(fun_id, arg_count, assigns, index as usize);
+            }
+            let Some(body) = self.body.as_deref() else {
+                return StoreSource::Unknown;
+            };
+            match step_fnptr_origin(self.llbc, body, &cur) {
+                Some(next) => cur = next,
+                None => return StoreSource::Unknown,
+            }
         }
-        let PlaceKind::Local(index) = place.kind else {
-            return StoreSource::Unknown;
+        StoreSource::Unknown
+    }
+
+    /// `Option::None` is `can_be_None`; it adds no FunDecl. `Option::Some`
+    /// of an `FnDef` is that FunDecl.
+    fn of_option_const(&self, operand: &Operand) -> Option<StoreSource> {
+        let Operand::Const(value) = operand else {
+            return None;
         };
-        self.of_local(fun_id, arg_count, assigns, index as usize)
+        let ty_val = self.llbc.const_expr_ty(value)?;
+        let ty: TyRef = serde_json::from_value(ty_val.clone()).ok()?;
+        if !crate::front::result_exc::tyref_is_option(&ty, self.llbc) {
+            return None;
+        }
+        let mut kind = self.llbc.const_expr_kind(value)?;
+        for _ in 0..4 {
+            let Some(obj) = kind.as_object() else {
+                break;
+            };
+            if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
+                kind = self.llbc.const_expr_kind(arr.first()?)?;
+                continue;
+            }
+            if let Some(arr) = obj.get("Ptr").and_then(serde_json::Value::as_array) {
+                kind = self.llbc.const_expr_kind(arr.get(1)?)?;
+                continue;
+            }
+            break;
+        }
+        let adt = kind.get("Adt")?.as_array()?;
+        let variant_idx = adt.first()?.as_u64()?;
+        match variant_idx {
+            0 => Some(StoreSource::ClosedCopy),
+            1 => {
+                let payload = adt.get(1)?;
+                if let Some(id) = const_fn_def_regular_id(self.llbc, payload) {
+                    return Some(StoreSource::Funs(std::collections::BTreeSet::from([id])));
+                }
+                if let Some(id) = payload
+                    .get("FnDef")
+                    .and_then(|v| v.get("kind"))
+                    .and_then(|v| v.get("Fun"))
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    return Some(StoreSource::Funs(std::collections::BTreeSet::from([id])));
+                }
+                Some(StoreSource::Unknown)
+            }
+            _ => Some(StoreSource::Unknown),
+        }
     }
 
     fn of_local(
@@ -1404,6 +1652,12 @@ impl<'a> FnPtrStoreCx<'a> {
             return StoreSource::ClosedCopy;
         }
         if assigns.opaque.get(index).copied().unwrap_or(true) {
+            self.visiting.push(key);
+            let src = self.of_defining_option_wrap(fun_id, arg_count, assigns, index);
+            self.visiting.pop();
+            if let Some(src) = src {
+                return src;
+            }
             return StoreSource::Unknown;
         }
         let Some(rvalues) = assigns.rvalues.get(index) else {
@@ -1437,6 +1691,79 @@ impl<'a> FnPtrStoreCx<'a> {
     fn of_parameter(&mut self, fun_id: u64, arg_local: usize) -> StoreSource {
         StoreSource::Params(std::collections::BTreeSet::from([(fun_id, arg_local)]))
     }
+
+    /// `Option::Some(payload)` as a Regular call: dest is `Option<fn-ptr>`,
+    /// the single argument is the payload. Transparent wrap, not a name
+    /// of the callee. A function with a body contributes its own return
+    /// (`description.py` `FunctionDesc.pycall`).
+    fn of_defining_option_wrap(
+        &mut self,
+        fun_id: u64,
+        arg_count: u64,
+        assigns: &LocalAssigns<'_>,
+        index: usize,
+    ) -> Option<StoreSource> {
+        let body = self.body.as_deref()?;
+        let call = defining_call(self.llbc, body, index)?;
+        if !crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc) {
+            return None;
+        }
+        let payload = crate::front::result_exc::tyref_option_payload(&call.dest.ty, self.llbc)?;
+        if !tyref_is_fnptr(&payload, self.llbc) {
+            return None;
+        }
+        let CallFunc::Regular(reg) = &call.func else {
+            return Some(StoreSource::Unknown);
+        };
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return Some(StoreSource::Unknown);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Some(StoreSource::Unknown);
+        };
+        // The constructor's result is the `Option` destination, and the
+        // only one-field `Option` variant is `Some(payload)`.
+        if fd.is_adt_constructor() {
+            let [arg] = call.args.as_slice() else {
+                return Some(StoreSource::Unknown);
+            };
+            return Some(self.of_operand(fun_id, arg_count, assigns, arg));
+        }
+        if fd.has_unstructured_body() {
+            return Some(self.of_fun_return(*id));
+        }
+        Some(StoreSource::Unknown)
+    }
+
+    fn of_fun_return(&mut self, callee_id: u64) -> StoreSource {
+        let Some(fd) = self.llbc.fn_by_id(callee_id) else {
+            return StoreSource::Unknown;
+        };
+        let Some(body) = fd.unstructured_transient() else {
+            return StoreSource::Unknown;
+        };
+        let assigns = collect_local_assigns(self.llbc, &body);
+        let arg_count = body.locals.arg_count;
+        let saved = self.body.clone();
+        self.body = Some(Arc::clone(&body));
+        let src = self.of_local(callee_id, arg_count, &assigns, 0);
+        self.body = saved;
+        src
+    }
+}
+
+fn aggregate_option_variant(llbc: &Llbc, kind: &serde_json::Value) -> Option<u64> {
+    let adt = kind.as_object()?.get("Adt")?.as_array()?;
+    let head = adt.first()?;
+    let type_id = match head.as_u64() {
+        Some(id) => id,
+        None => type_decl_ref_adt_id(head.as_object()?)?,
+    };
+    let td = llbc.type_by_id(type_id)?;
+    if td.item_meta.name_path_str() != "core::option::Option" {
+        return None;
+    }
+    adt.get(1).and_then(serde_json::Value::as_u64)
 }
 
 fn aggregate_struct_decl_id(llbc: &Llbc, kind: &serde_json::Value) -> Option<u64> {
@@ -1499,6 +1826,12 @@ pub(in crate::front::mir) fn tyref_is_fnptr(ty: &TyRef, llbc: &Llbc) -> bool {
             node = inner;
             continue;
         }
+        let peeled = TyRef::Other(stripped.clone().into());
+        if crate::front::result_exc::tyref_is_option(&peeled, llbc)
+            && let Some(payload) = crate::front::result_exc::tyref_option_payload(&peeled, llbc)
+        {
+            return tyref_is_fnptr(&payload, llbc);
+        }
         let Some(id) = adt_node_def_id(stripped) else {
             return false;
         };
@@ -1547,7 +1880,31 @@ pub(crate) fn fnptr_struct_field_target(
 
 /// `(struct_id, struct_path, field)` a FnPtr Field place names, whether or
 /// not a family has been published for that slot.
+fn peel_option_payload_projections<'a>(llbc: &Llbc, place: &'a Place) -> &'a Place {
+    let mut cur = place;
+    for _ in 0..8 {
+        let PlaceKind::Projection(base, elem) = &cur.kind else {
+            return cur;
+        };
+        let Some(payload) = elem.field_payload() else {
+            return cur;
+        };
+        let Some((variant_idx, field_idx)) = indexed_field_parts(payload) else {
+            return cur;
+        };
+        if field_idx != 0 || variant_idx == Some(0) {
+            return cur;
+        }
+        if !crate::front::result_exc::tyref_is_option(&base.ty, llbc) {
+            return cur;
+        }
+        cur = base;
+    }
+    cur
+}
+
 fn fnptr_field_slot(llbc: &Llbc, place: &Place) -> Option<(u64, String, String)> {
+    let place = peel_option_payload_projections(llbc, place);
     let PlaceKind::Projection(base, elem) = &place.kind else {
         return None;
     };
@@ -4464,23 +4821,167 @@ pub(crate) fn vtable_slot_under_fn_ptr_cast(
 
 /// The Field operand a Dynamic call copies out of a struct slot into a
 /// temporary (`_t = copy (*access).field; call _t`). A Cast of that
-/// Field is [`vtable_slot_under_fn_ptr_cast`].
+/// Field is [`vtable_slot_under_fn_ptr_cast`]. An `Option<fn-ptr>`
+/// unwrap (`Field[1, 0]` / `Field[null, 0]`) walks to the Option place
+/// and continues. A copy through a tuple / closure-env Aggregate
+/// (`catch_sandbox_stub(|| fastfunc(...))`) continues to the source
+/// harvested field (`FunctionReprBase.call` `s_pbc.descriptions`).
 pub(crate) fn fnptr_field_under_use(
     llbc: &Llbc,
     body: &Unstructured,
     operand: &Operand,
 ) -> Option<Operand> {
-    let PlaceKind::Local(local) = operand_place(operand)?.kind else {
+    let mut cur = operand.clone();
+    let mut last_harvested = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..16 {
+        if let Some(local) = operand_local(Some(&cur))
+            && !seen.insert(local)
+        {
+            break;
+        }
+        if let Some(place) = operand_place(&cur) {
+            if fnptr_field_slot(llbc, place)
+                .is_some_and(|(_, path, field)| fnptr_field_family_contains(llbc, &path, &field))
+            {
+                last_harvested = Some(cur.clone());
+                if !fnptr_field_is_capture_slot(llbc, place) {
+                    return last_harvested;
+                }
+            } else if matches!(
+                &place.kind,
+                PlaceKind::Projection(_, ProjectionElem::Tagged(elem)) if elem.get("Field").is_some()
+            ) && !fnptr_field_is_capture_slot(llbc, place)
+            {
+                last_harvested = last_harvested.or_else(|| Some(cur.clone()));
+            }
+        }
+        if !operand_is_fnptr_or_capture(llbc, &cur) {
+            break;
+        }
+        match step_fnptr_origin(llbc, body, &cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    last_harvested
+}
+
+fn operand_is_fnptr_or_capture(llbc: &Llbc, operand: &Operand) -> bool {
+    let Some(place) = operand_place(operand) else {
+        return false;
+    };
+    tyref_is_fnptr(&place.ty, llbc) || fnptr_field_is_capture_slot(llbc, place)
+}
+
+/// Tuple / closure-env / positional (`__pos_N`) slot: a capture of
+/// another PBC, not the `s_pbc.descriptions` field itself.
+fn fnptr_field_is_capture_slot(llbc: &Llbc, place: &Place) -> bool {
+    let Some((id, _, field_name)) = fnptr_field_slot(llbc, place) else {
+        return false;
+    };
+    if field_name.starts_with("__pos_") {
+        return true;
+    }
+    llbc.type_by_id(id).is_some_and(|td| {
+        matches!(&td.src, TypeDeclSrc::Closure(_))
+            || matches!(&td.src, TypeDeclSrc::Builtin(Some(kind)) if kind == "Tuple")
+            || td.item_meta.name_path_str() == "Tuple"
+    })
+}
+
+fn operand_with_place(template: &Operand, place: Place) -> Operand {
+    match template {
+        Operand::Move(_) => Operand::Move(place),
+        _ => Operand::Copy(place),
+    }
+}
+
+fn aggregate_operands_of_place<'a>(
+    llbc: &'a Llbc,
+    body: &'a Unstructured,
+    mut place: &'a Place,
+) -> Option<&'a [Operand]> {
+    for _ in 0..4 {
+        if place.is_deref_projection() {
+            let PlaceKind::Projection(base, _) = &place.kind else {
+                return None;
+            };
+            place = base;
+            continue;
+        }
+        break;
+    }
+    let PlaceKind::Local(i) = place.kind else {
         return None;
     };
-    let Rvalue::Use(slot, _) = defining_assign(llbc, body, local as usize)? else {
+    let i = peel_copies(llbc, body, i as usize)?;
+    match defining_assign(llbc, body, i)? {
+        Rvalue::Aggregate(_, ops) => Some(ops.as_slice()),
+        _ => None,
+    }
+}
+
+fn step_fnptr_origin(llbc: &Llbc, body: &Unstructured, operand: &Operand) -> Option<Operand> {
+    let place = operand_place(operand)?;
+    if place.is_deref_projection() {
+        let PlaceKind::Projection(base, _) = &place.kind else {
+            return None;
+        };
+        return Some(operand_with_place(operand, base.as_ref().clone()));
+    }
+    let peeled = peel_option_payload_projections(llbc, place);
+    if !std::ptr::eq(peeled, place) {
+        return Some(operand_with_place(operand, peeled.clone()));
+    }
+    if let PlaceKind::Projection(base, elem) = &place.kind
+        && let Some(payload) = elem.field_payload()
+        && let Some((_, field_idx)) = indexed_field_parts(payload)
+    {
+        if let Some(ops) = aggregate_operands_of_place(llbc, body, base) {
+            return ops.get(field_idx).cloned();
+        }
+        if let PlaceKind::Local(i) = base.kind {
+            let i = peel_copies(llbc, body, i as usize)?;
+            match defining_assign(llbc, body, i)? {
+                Rvalue::Use(inner, _) => {
+                    let inner_place = operand_place(inner)?;
+                    let field = Place {
+                        kind: PlaceKind::Projection(Box::new(inner_place.clone()), elem.clone()),
+                        ty: place.ty.clone(),
+                    };
+                    return Some(operand_with_place(inner, field));
+                }
+                Rvalue::Ref {
+                    place: inner_place, ..
+                }
+                | Rvalue::RawPtr {
+                    place: inner_place, ..
+                } => {
+                    let field = Place {
+                        kind: PlaceKind::Projection(Box::new(inner_place.clone()), elem.clone()),
+                        ty: place.ty.clone(),
+                    };
+                    return Some(Operand::Copy(field));
+                }
+                _ => return None,
+            }
+        }
+        return None;
+    }
+    let PlaceKind::Local(i) = place.kind else {
         return None;
     };
-    let PlaceKind::Projection(_, ProjectionElem::Tagged(elem)) = &operand_place(slot)?.kind else {
-        return None;
-    };
-    elem.get("Field")?;
-    Some(slot.clone())
+    let i = peel_copies(llbc, body, i as usize)?;
+    match defining_assign(llbc, body, i)? {
+        Rvalue::Use(inner, _) | Rvalue::UnaryOp(_, inner) | Rvalue::Cast(_, inner, _) => {
+            Some(inner.clone())
+        }
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            Some(Operand::Copy(place.clone()))
+        }
+        _ => None,
+    }
 }
 
 pub(in crate::front::mir) fn defining_assign<'a>(
@@ -5752,7 +6253,12 @@ pub fn stamp_call_target_fun_decl(
         }
         _ => registered_path_for_fun_decl(llbc, fd),
     };
-    target.with_resolved_path(path)
+    let target = target.with_resolved_path(path);
+    if fun_decl_is_closure_body(llbc, fd) {
+        target.with_closure_body()
+    } else {
+        target
+    }
 }
 
 /// The `()` type expected by drop glue.

@@ -206,7 +206,8 @@ pub fn promote_unicode<T: Copy>(x: T) -> T {
 ///
 /// rlib/jit.py
 #[inline(always)]
-pub fn isconstant<T: ?Sized>(_value: &T) -> bool {
+pub fn isconstant<T: ?Sized>(value: &T) -> bool {
+    let _ = value;
     false
 }
 
@@ -221,7 +222,8 @@ pub fn isconstant<T: ?Sized>(_value: &T) -> bool {
 ///
 /// rlib/jit.py
 #[inline(always)]
-pub fn isvirtual<T: ?Sized>(_value: &T) -> bool {
+pub fn isvirtual<T: ?Sized>(value: &T) -> bool {
+    let _ = value;
     false
 }
 

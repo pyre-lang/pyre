@@ -3225,6 +3225,146 @@ mod tests {
         Some(Llbc::load(path).unwrap_or_else(|err| panic!("load {path}: {err}")))
     }
 
+    /// DirectCall of a capturing-closure body through a wrapper must be a
+    /// regular candidate (`call.py guess_call_kind` / `is_candidate`). A
+    /// residual of that FunDecl has no `getfunctionptr`.
+    #[test]
+    fn capturing_closure_through_wrapper_is_regular_candidate() {
+        use crate::call::{CallControl, CallKind, GraphSource, GraphTransform};
+        use crate::front::mir::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
+        use crate::parse::CallPath;
+        use crate::policy::DefaultJitPolicy;
+        use majit_charon_reader::TypeDeclSrc;
+
+        let Some(llbc) = load_llbc_if_present(INTERP_LLBC) else {
+            return;
+        };
+        let body_ids: Vec<u64> = llbc
+            .iter_type_decls()
+            .filter_map(|td| {
+                let TypeDeclSrc::Closure(info) = &td.src else {
+                    return None;
+                };
+                td.item_meta
+                    .name_path_str()
+                    .contains("builtin_code_fastcall_1")
+                    .then_some(info.closure_body_id)?
+            })
+            .collect();
+        assert!(
+            !body_ids.is_empty(),
+            "builtin_code_fastcall_1 owns a closure body"
+        );
+        let mut body_paths: Vec<(CallPath, CallPath)> = Vec::new();
+        for id in &body_ids {
+            let Some(fd) = llbc.fn_by_id(*id) else {
+                continue;
+            };
+            body_paths.push((
+                harvest_path_for_fun_decl(&llbc, fd),
+                registered_path_for_fun_decl(&llbc, fd),
+            ));
+        }
+        let gc_struct_ids = mir::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+        let declarations = FuncObjDeclarations::default();
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            declarations.clone(),
+            Default::default(),
+        );
+        let program = provider.lower_prelinked_crate(
+            llbc,
+            &["gateway"],
+            &HashSet::new(),
+            &gc_struct_ids,
+            &HashSet::new(),
+        );
+        let mut declared = 0usize;
+        let mut built = 0usize;
+        for id in &body_ids {
+            let Some(func) = program
+                .functions
+                .iter()
+                .find(|f| f.fun_decl_id == Some(*id))
+            else {
+                continue;
+            };
+            declared += 1;
+            if func.lazy_graph().get().is_some() {
+                built += 1;
+            }
+        }
+        let wrapper = program
+            .functions
+            .iter()
+            .find(|f| f.module_path == "gateway" && f.name == "builtin_code_fastcall_1");
+
+        let mut cc = CallControl::new();
+        cc.use_funcobj_declarations(declarations);
+        for func in &program.functions {
+            let source = GraphSource::Lazy {
+                graph: func.lazy_graph().clone(),
+                transform: GraphTransform::default(),
+            };
+            if !func.harvest_segments.is_empty() {
+                let harvest = CallPath::from_segments(func.harvest_segments.iter().cloned());
+                cc.register_function_graph(harvest.clone(), source.clone());
+                cc.function_graphs_mut().mark_canonical_path(&harvest);
+                if !func.call_segments.is_empty() {
+                    let unique = CallPath::from_segments(func.call_segments.iter().cloned());
+                    if unique != harvest {
+                        cc.function_graphs_mut().share_path(unique, &harvest);
+                    }
+                }
+            } else if !func.call_segments.is_empty() {
+                cc.register_function_graph(
+                    CallPath::from_segments(func.call_segments.iter().cloned()),
+                    source,
+                );
+            }
+        }
+        let wrapper_path = wrapper
+            .map(|func| {
+                if !func.harvest_segments.is_empty() {
+                    CallPath::from_segments(func.harvest_segments.iter().cloned())
+                } else {
+                    CallPath::from_segments(["gateway", "builtin_code_fastcall_1"])
+                }
+            })
+            .unwrap_or_else(|| CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]));
+        cc.mark_portal(wrapper_path.clone());
+        let mut policy = DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+        let body_is_candidate = body_paths
+            .iter()
+            .any(|(harvest, identity)| cc.is_candidate(harvest) || cc.is_candidate(identity));
+        let mut residual_names_closure_body = false;
+        let candidates: Vec<CallPath> = cc.candidate_graphs().iter().cloned().collect();
+        for path in &candidates {
+            let Some(graph) = cc.function_graphs().get(path) else {
+                continue;
+            };
+            for block in &graph.blocks {
+                for op in &block.operations {
+                    let OpKind::Call { target, .. } = &op.kind else {
+                        continue;
+                    };
+                    if target.is_closure_body() && cc.guess_call_kind(op) == CallKind::Residual {
+                        residual_names_closure_body = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            declared > 0 && built == declared && body_is_candidate && !residual_names_closure_body,
+            "capturing closure through builtin_code_fastcall_1 must be a regular candidate \
+             (declared={declared} built={built} body={body_is_candidate} \
+             residual_body={residual_names_closure_body})"
+        );
+    }
+
     fn program_function<'a>(
         program: &'a SemanticProgram,
         module_path: &str,

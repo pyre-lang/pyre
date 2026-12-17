@@ -489,6 +489,7 @@ pub(crate) fn rewrite_enumerate_to_builtin(graph: &mut FunctionGraph, site: &Enu
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![site.container.clone()]),
                 result_ty: ValueType::Ref(None),
@@ -1206,6 +1207,7 @@ fn rewrite_one_iterator_skip(
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             },
             args: crate::model::call_args(vec![b_it.clone()]),
             result_ty: ValueType::Ref(None),
@@ -2892,6 +2894,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -2911,6 +2914,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -2926,6 +2930,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -2939,6 +2944,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -2952,6 +2958,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -2961,6 +2968,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -3031,6 +3039,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -3263,6 +3272,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -3284,6 +3294,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![container]),
                     result_ty: ValueType::Ref(None),
@@ -3518,6 +3529,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -3577,6 +3589,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -3594,6 +3607,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -3632,6 +3646,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -4072,6 +4087,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -4529,6 +4545,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -5268,6 +5285,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5289,6 +5307,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5311,6 +5330,7 @@ mod tests {
             ])),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5344,6 +5364,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -5417,6 +5438,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5431,6 +5453,7 @@ mod tests {
             ])),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5445,6 +5468,7 @@ mod tests {
             ])),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5471,6 +5495,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }));
         assert!(!is_iterator_skip_target(&CallTarget::FunctionPath {
             segments: [
@@ -5486,6 +5511,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }));
     }
 
@@ -5563,6 +5589,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5585,6 +5612,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -5597,6 +5625,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6247,6 +6276,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![it, n]),
                     result_ty: ValueType::Ref(None),
@@ -6442,6 +6472,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -6480,6 +6511,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6498,6 +6530,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6536,6 +6569,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),
@@ -6680,6 +6714,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6698,6 +6733,7 @@ mod tests {
             resolved_path: None,
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6717,6 +6753,7 @@ mod tests {
             ])),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         }
     }
 
@@ -6753,6 +6790,7 @@ mod tests {
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: Vec::new(),
                     result_ty: ValueType::Ref(None),

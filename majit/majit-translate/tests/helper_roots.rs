@@ -28,6 +28,7 @@ fn helper_roots_compile_their_callees_without_a_portal_or_unrelated_graphs() {
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: majit_translate::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: Vec::new(),
                 result_ty: ValueType::Int,

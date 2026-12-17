@@ -306,8 +306,9 @@ fn raw_scalar_hash_out_production_still_spills() {
 /// Residual shared `&i64` is the key word (`ll_dict_lookup` /
 /// `ll_keyhash`), matching the published `*_word` trampoline. A
 /// `RawMalloc`+`RawStore` spill of that borrow would pass the cell
-/// address. `w_dict_lookup_int_strategy` residualizes `RDict::get`
-/// as a Method, so this fixture is the hash/lookup argument shape.
+/// address. `RDict::get_value` rewrites to `ll_dict_get` like `get`
+/// (`rordereddict.py rtype_method_get`); this fixture is the hash/lookup
+/// argument shape.
 #[test]
 fn int_dict_hash_lookup_pass_the_key_word() {
     use crate::front::mir::lower_function;

@@ -7056,6 +7056,7 @@ mod tests {
                         resolved_path: Some(identity_path),
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,

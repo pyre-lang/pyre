@@ -66,8 +66,10 @@
 
 use crate::common;
 
-use common::{INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named};
-use majit_charon_reader::{FunDecl, Llbc};
+use common::{
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named, with_shared_lowering,
+};
+use majit_charon_reader::{FunDecl, Llbc, TypeDeclSrc};
 use majit_translate::{
     CallPath, ErrorCarrierSpec, HostStaticAddrs,
     call::CallControl,
@@ -860,6 +862,142 @@ fn mapdict_getclass_fnptr_family_includes_object_carrier() {
         .map(|(_, _, path)| path.as_str())
         .collect();
     assert!(!get_map.is_empty(), "get_map family members after harvest");
+}
+
+fn graph_ops_dump(graph: &FunctionGraph) -> String {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .map(|op| format!("{:?}", op.kind))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn graph_has_fnptr_field_indirect(graph: &FunctionGraph, field: &str) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::IndirectCall {
+                    family_key: Some(IndirectFamilyKey::FnPtrField { field_name, .. }),
+                    ..
+                } if field_name == field
+            )
+        })
+    })
+}
+
+/// Regular-path body: `IndirectCall` of `fastfunc_2`, or of the env field
+/// whose harvested members are that same FunDecl set
+/// (`FunctionReprBase.call` `s_pbc.descriptions`).
+fn graph_indirect_shares_fnptr_family(
+    graph: &FunctionGraph,
+    rows: &[(String, String, String)],
+    family: &[&str],
+) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            let OpKind::IndirectCall {
+                family_key:
+                    Some(IndirectFamilyKey::FnPtrField {
+                        struct_path,
+                        field_name,
+                    }),
+                ..
+            } = &op.kind
+            else {
+                return false;
+            };
+            if field_name == "fastfunc_2" {
+                return true;
+            }
+            rows.iter().any(|(path, field, member)| {
+                path == struct_path && field == field_name && family.contains(&member.as_str())
+            })
+        })
+    })
+}
+
+/// `gateway.py` `BuiltinCode2.fastcall_2` calls `self.fastfunc_2`. The
+/// annotator PBC of that field is the FunDecl set stored by
+/// `make_fastfunc`. The wrapper stays a graph call; the closure body
+/// emits `indirect_call` with that family (`FunctionReprBase.call`
+/// `vfn = hop.inputarg`, `CallControl.graphs_from`).
+#[test]
+fn builtin_code_fastcall_2_indirect_call_has_fastfunc_2_family() {
+    let llbc = load_llbc(INTERPRETER_LLBC);
+    let rows = discover_fnptr_field_families(&llbc);
+    let family: Vec<&str> = rows
+        .iter()
+        .filter(|(path, field, _)| field == "fastfunc_2" && path.ends_with("BuiltinCode"))
+        .map(|(_, _, path)| path.as_str())
+        .collect();
+    assert!(
+        !family.is_empty(),
+        "fastfunc_2 family is the stored FunDecl set: {rows:?}"
+    );
+    let graph = lower_named(llbc, "builtin_code_fastcall_2")
+        .unwrap_or_else(|err| panic!("lower builtin_code_fastcall_2: {err}"));
+    let wrapper_has_call = graph.blocks.iter().any(|block| {
+        block
+            .operations
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::Call { .. }))
+    });
+    assert!(
+        wrapper_has_call,
+        "fastcall_2 keeps the wrapper as a graph call\n{}",
+        graph_ops_dump(&graph)
+    );
+    assert!(
+        !graph_has_fnptr_field_indirect(&graph, "fastfunc_2"),
+        "fastcall_2 must not remap the wrapper to the inner Dynamic\n{}",
+        graph_ops_dump(&graph)
+    );
+    let body_ids: Vec<u64> = llbc
+        .iter_type_decls()
+        .filter_map(|td| {
+            let TypeDeclSrc::Closure(info) = &td.src else {
+                return None;
+            };
+            td.item_meta
+                .name_path_str()
+                .contains("builtin_code_fastcall_2")
+                .then_some(info.closure_body_id)?
+        })
+        .collect();
+    assert!(
+        !body_ids.is_empty(),
+        "builtin_code_fastcall_2 owns a closure body"
+    );
+    let (saw, body_dump) = with_shared_lowering(llbc, |ctx| {
+        let mut dump = String::new();
+        let mut saw = false;
+        for id in &body_ids {
+            let Some(fd) = llbc.fn_by_id(*id) else {
+                dump.push_str(&format!("missing FunDecl {id}\n"));
+                continue;
+            };
+            dump.push_str(&format!("body {} {}\n", id, fd.item_meta.name_path_str()));
+            match lower_fun_decl(ctx, fd) {
+                Ok(body_graph) => {
+                    if graph_indirect_shares_fnptr_family(&body_graph, &rows, &family) {
+                        saw = true;
+                    }
+                    dump.push_str(&graph_ops_dump(&body_graph));
+                    dump.push('\n');
+                }
+                Err(err) => dump.push_str(&format!("lower error: {err}\n")),
+            }
+        }
+        (saw, dump)
+    });
+    assert!(
+        saw,
+        "closure body of fastcall_2 must IndirectCall the fastfunc_2 family\nwrapper:\n{}\nbody:\n{body_dump}",
+        graph_ops_dump(&graph)
+    );
 }
 
 fn i64_ty() -> Value {

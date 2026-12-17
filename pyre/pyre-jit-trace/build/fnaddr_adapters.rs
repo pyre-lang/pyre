@@ -419,15 +419,16 @@ fn select_target<'a>(
 
 fn ret_shape_ok(decl: &SymbolicTargetDecl, exception_transformed: bool, result_abi: char) -> bool {
     let mut ret = &decl.output;
-    if exception_transformed {
-        let Some((ok, err)) = is_result_adt(ret) else {
-            return false;
-        };
+    // The native function still returns `Result<T, PyError>`; `JitWordRet`
+    // publishes the error (`jit_publish_residual_error`). `FUNC.RESULT` is
+    // `T` (`call.py` `getcalldescr`). A graph that did not lower never sets
+    // `exceptiontransformed`, so peel from the FunDecl as well.
+    if let Some((ok, err)) = is_result_adt(ret) {
         if !is_pyerror_adt(err) {
             return false;
         }
         ret = ok;
-    } else if is_result_adt(ret).is_some() {
+    } else if exception_transformed {
         return false;
     }
     shape_fits_abi_ret(ret, result_abi)

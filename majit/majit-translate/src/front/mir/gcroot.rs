@@ -12,12 +12,20 @@ impl<'a> Lowering<'a> {
     /// `root_scope_close_word` rather than a reference to the guard. The
     /// named helper is what a crate that only imports the opaque guard can
     /// still spell.
-    pub(in crate::front::mir) fn emit_root_scope_close(&mut self, mir_bb: usize, place: &Place) {
+    ///
+    /// `true` when this drop is accounted for: the residual was pushed, the
+    /// guard was moved into another owner, or the bracket was erased. `false`
+    /// means the caller should keep the residual `drop_in_place`.
+    pub(in crate::front::mir) fn emit_root_scope_close(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> bool {
         let Some(class_root) = self.tyref_adt_class_root(&place.ty) else {
-            return;
+            return false;
         };
         if !gc_root_scope_type_path(&class_root) {
-            return;
+            return false;
         }
         // Charon stamps a drop `Conditional` when the destructor runs only if
         // the place still holds a value.  The flag that decides it is not in
@@ -28,21 +36,20 @@ impl<'a> Lowering<'a> {
             && self.root_scope_moved_locals.contains(local as usize)
         {
             self.decline_root_scope_close("guard-moved");
-            return;
+            return true;
         }
         // An erased bracket published nothing, so there is nothing to rewind.
         if let PlaceKind::Local(local) = place.kind
             && self.root_bracket.is_erased_scope(local as usize)
         {
-            return;
+            return true;
         }
         // A drop can still name a local no block lowered so far has assigned.
-        // Leaving that bracket open is what every drop did before this arm
-        // existed, so the graph stays lowerable and the gap is counted rather
-        // than turned into a refused function.
+        // The residual glue call is the native destructor when the place is
+        // live; an unresolved FieldRead would otherwise swallow the drop.
         let Ok(base) = self.resolve_place(mir_bb, clone_place(place)) else {
             self.decline_root_scope_close("guard-place-unresolved");
-            return;
+            return false;
         };
         // The helper is a sibling of the guard's own type, so its path is the
         // guard's with the leaf replaced. Nothing here names an owning crate.
@@ -61,6 +68,7 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Void,
             },
         });
+        true
     }
 
     /// Count a bracket this pass left open, against the graph that holds it.
@@ -88,15 +96,18 @@ impl<'a> Lowering<'a> {
             self.emit_one_word_guard_release(mir_bb, place, OBJECT_LOCK_RELEASE_PATH)?;
             return Ok(true);
         }
-        let root_scope = match glue {
-            Some(fn_ptr) => drop_lowers_as_glue_call(place, fn_ptr, self.llbc),
-            None => self
+        // The guard type, not the glue FunId: an importer's Opaque
+        // `drop_in_place` of an aggregate still drops a `RootScope` field,
+        // and that field's place is a projection. Glue-path matching is
+        // Local-only (`drop_lowers_as_glue_call`); the type is what the
+        // native `Drop` runs (`shadowstack.py` `pop_roots`).
+        let root_scope = place_ty_is_root_scope(place, self.llbc)
+            || self
                 .tyref_adt_class_root(&place.ty)
-                .is_some_and(|root| gc_root_scope_type_path(&root)),
-        };
+                .is_some_and(|root| gc_root_scope_type_path(&root))
+            || glue.is_some_and(|fn_ptr| drop_lowers_as_glue_call(place, fn_ptr, self.llbc));
         if root_scope {
-            self.emit_root_scope_close(mir_bb, place);
-            return Ok(true);
+            return Ok(self.emit_root_scope_close(mir_bb, place));
         }
         // The guard's slot does not exist in a jitcode. Dropping it, or the
         // `Option` that holds it, releases nothing. `FrameAnchor` is the
@@ -138,10 +149,67 @@ impl<'a> Lowering<'a> {
         if tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some() {
             return Ok(self.lower_rust_vec_drop(self.emit_bb(mir_bb), place));
         }
+        // rustc drop glue of a struct with no `Drop` impl is the drop of
+        // each field. Charon names the aggregate's `drop_in_place`; an
+        // importer sees that FunDecl as Opaque, so looking the glue up by
+        // id never records the field destructor. Walk those fields: a
+        // `RootScope` field is `root_scope_close_word` (`pop_roots`,
+        // `shadowstack.py` / `BaseFrameworkGCTransformer.pop_roots`).
+        // Glue whose unstructured body is the destructor (`get` then
+        // `pop_to` of one field) stays the glue call.
+        if !glue.is_some_and(|fn_ptr| drop_glue_body_is_available(place, fn_ptr, self.llbc))
+            && self.emit_aggregate_field_drops(mir_bb, place)?
+        {
+            return Ok(true);
+        }
         if glue.is_none() && self.tyref_is_trivially_dropless(&place.ty, 0) {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Drop each field of a struct that has no `Drop` impl of its own.
+    /// A field whose type implements `Drop` runs that destructor; a
+    /// nested struct without one is walked the same way.
+    pub(in crate::front::mir) fn emit_aggregate_field_drops(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<bool, LowerError> {
+        let Some(field_tys) = aggregate_drop_field_tys(&place.ty, self.llbc) else {
+            return Ok(false);
+        };
+        if place_projection_depth(place) > 16 {
+            return Ok(false);
+        }
+        if let PlaceKind::Local(local) = place.kind {
+            if self.root_scope_moved_locals.contains(local as usize) {
+                return Ok(true);
+            }
+            if self.root_bracket.is_erased_scope(local as usize) {
+                return Ok(true);
+            }
+        }
+        let mut handled = false;
+        for (idx, field_ty) in field_tys.into_iter().enumerate() {
+            let field_place = Place {
+                kind: PlaceKind::Projection(
+                    Box::new(clone_place(place)),
+                    ProjectionElem::Tagged(serde_json::json!({"Field": [null, idx as u64]}).into()),
+                ),
+                ty: field_ty,
+            };
+            // A dropless field is a nop. Counting it as handled would
+            // swallow the aggregate's own glue (paired `get`/`pop_to`).
+            let emitted = self.emit_place_drop(mir_bb, &field_place, None)?;
+            if emitted
+                && (tyref_contains_root_scope(&field_place.ty, self.llbc)
+                    || !self.tyref_is_trivially_dropless(&field_place.ty, 0))
+            {
+                handled = true;
+            }
+        }
+        Ok(handled)
     }
 
     /// Drop of a `Vec` of one-word items: `ll_vec_free` of the header and
@@ -1921,6 +1989,103 @@ pub(in crate::front::mir) fn place_ty_is_root_scope(place: &Place, llbc: &Llbc) 
         .is_some_and(|decl| gc_root_scope_type_path(decl.item_meta.name_path_str()))
 }
 
+fn tyref_adt_def_id_for_drop(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
+    output_adt_def_id_free(ty, llbc).or_else(|| tyref_adt_def_id_of(ty, llbc))
+}
+
+fn tyref_has_own_drop_impl(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(def_id) = tyref_adt_def_id_for_drop(ty, llbc) else {
+        return false;
+    };
+    llbc.has_explicit_drop_impl(def_id, |expr| resolve_tyexpr_to_adt_def_id_free(llbc, expr))
+        || tyref_has_local_user_drop(ty, llbc)
+}
+
+/// Struct fields rustc drop glue would drop: the type is a non-empty
+/// `Struct` with no `Drop` impl of its own. Unions and enums need a
+/// different walk (overlapping fields / a discriminant switch) and stay
+/// out. A type that *is* the root-bracket guard is handled as that
+/// destructor, not as its fields.
+fn aggregate_drop_field_tys(ty: &TyRef, llbc: &Llbc) -> Option<Vec<TyRef>> {
+    let def_id = tyref_adt_def_id_for_drop(ty, llbc)?;
+    let decl = llbc.type_by_id(def_id)?;
+    if gc_root_scope_type_path(decl.item_meta.name_path_str()) {
+        return None;
+    }
+    if tyref_has_own_drop_impl(ty, llbc) {
+        return None;
+    }
+    let TypeDeclKind::Struct(fields) = &decl.kind else {
+        return None;
+    };
+    if fields.is_empty() {
+        return None;
+    }
+    Some(fields.iter().map(|field| clone_tyref(&field.ty)).collect())
+}
+
+fn place_projection_depth(place: &Place) -> usize {
+    let mut depth = 0usize;
+    let mut cur = place;
+    while let PlaceKind::Projection(inner, _) = &cur.kind {
+        depth += 1;
+        if depth > 16 {
+            return depth;
+        }
+        cur = inner;
+    }
+    depth
+}
+
+/// The type is the root-bracket guard, or a struct without its own `Drop`
+/// whose drop glue would drop a field of that type. Those `Drop`s lower as
+/// the field destructor (`root_scope_close_word`); `glue_call_drop_blocks`
+/// keeps the local live so the field walk can read it.
+pub(crate) fn tyref_contains_root_scope(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_contains_root_scope_rec(ty, llbc, 0, &mut Vec::new())
+}
+
+fn tyref_contains_root_scope_rec(
+    ty: &TyRef,
+    llbc: &Llbc,
+    depth: usize,
+    seen: &mut Vec<u64>,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(def_id) = tyref_adt_def_id_for_drop(ty, llbc) else {
+        return false;
+    };
+    if seen.contains(&def_id) {
+        return false;
+    }
+    let Some(decl) = llbc.type_by_id(def_id) else {
+        return false;
+    };
+    if gc_root_scope_type_path(decl.item_meta.name_path_str()) {
+        return true;
+    }
+    match &decl.kind {
+        TypeDeclKind::Alias(body) => {
+            let alias = TyRef::Other(body.clone().into());
+            tyref_contains_root_scope_rec(&alias, llbc, depth + 1, seen)
+        }
+        TypeDeclKind::Struct(fields) => {
+            if tyref_has_own_drop_impl(ty, llbc) {
+                return false;
+            }
+            seen.push(def_id);
+            let found = fields
+                .iter()
+                .any(|field| tyref_contains_root_scope_rec(&field.ty, llbc, depth + 1, seen));
+            seen.pop();
+            found
+        }
+        _ => false,
+    }
+}
+
 pub(in crate::front::mir) fn glue_call_drop_blocks(
     body: &Unstructured,
     llbc: &Llbc,
@@ -1947,16 +2112,14 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
         // place to emit the release or glue call. An unmarked word is
         // absent there, and the destructor is skipped.
         let lowers = drop_place_is_object_lock_guard(place, llbc)
+            || tyref_contains_root_scope(&place.ty, llbc)
             || match glue {
                 Some(fn_ptr) => {
                     drop_lowers_as_glue_call(place, fn_ptr, llbc)
                         || drop_glue_body_is_available(place, fn_ptr, llbc)
                         || user_drop_call_for_place(place, Some(fn_ptr), llbc).is_some()
                 }
-                None => {
-                    place_ty_is_root_scope(place, llbc)
-                        || user_drop_call_for_place(place, None, llbc).is_some()
-                }
+                None => user_drop_call_for_place(place, None, llbc).is_some(),
             };
         if lowers {
             out.insert(bb_idx);
@@ -8728,9 +8891,11 @@ impl<'b> MovedOutLocals<'b> {
 }
 
 /// `(block, local)` for every drop of a root-bracket guard whose close this
-/// pass can emit — the guard's local, in the block that drops it.
+/// pass can emit — the guard's local in the block that drops it.
 ///
 /// A guard the body moves out of is left out: see [`moved_out_locals`].
+/// A struct that *holds* a guard is field Drop of that guard, kept
+/// live by [`glue_call_drop_blocks`].
 pub(in crate::front::mir) fn root_scope_drop_sites(
     body: &Unstructured,
     llbc: &Llbc,

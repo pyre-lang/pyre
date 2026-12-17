@@ -50,6 +50,64 @@ pub(crate) fn is_core_default_path(path: &str) -> bool {
     )
 }
 
+/// `<T as core::hash::Hash>::hash`. The i64 impl is `s.write_i64(*self)`.
+pub(crate) fn is_core_hash_hash_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "hash"]
+            | ["core" | "std", "hash", "impls", "<Impl>", "hash"]
+            | ["core" | "std", "hash", "Hash", "hash"]
+    )
+}
+
+/// `BuildHasher::build_hasher`. `BuildHasherDefault<H>` is `H::default()`.
+pub(crate) fn is_core_build_hasher_build_hasher_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "build_hasher"]
+            | [
+                "core" | "std",
+                "hash",
+                "BuildHasherDefault",
+                "<Impl>",
+                "build_hasher"
+            ]
+            | ["core" | "std", "hash", "BuildHasher", "build_hasher"]
+    )
+}
+
+/// `Hasher::finish`. `IntKeyHasher::finish` is the identity of `write_i64`
+/// (`rint.py` `ll_hash_int`).
+pub(crate) fn is_core_hasher_finish_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "finish"] | ["core" | "std", "hash", "Hasher", "finish"]
+    )
+}
+
+/// `Hasher::write_i64`. IntegerRepr (`IntKeyHasher` / `ObjectKeyHasher`)
+/// is `self.0 = value` (`rint.py` `ll_hash_int`). The trait default
+/// writes the integer as bytes.
+pub(crate) fn is_core_hasher_write_i64_path(path: &str) -> bool {
+    matches!(
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["core" | "std", "hash", "<Impl>", "write_i64"]
+            | ["core" | "std", "hash", "Hasher", "write_i64"]
+    )
+}
+
 /// `impl Default for String` in `alloc::string`. Distinct from
 /// [`is_core_default_path`] and from the lookalike
 /// `core::default::Default::default`.
@@ -576,12 +634,18 @@ fn ctor_field_write_owner(
 
 /// Emit `ctor`'s constructor and field writes into `block` over the operand
 /// values `args`, returning the constructed value.
+///
+/// `nest_pair_items` is the `as_chunks` dest shape: each pair item is a
+/// nested `(ptr, len)` 2-tuple so the adapter rebuilds `newtuple`.
+/// A data tuple whose item is a word-item pair slice keeps
+/// `{field, field.len}` on the parent.
 pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
     graph: &mut FunctionGraph,
     block: BlockId,
     ctor: &AggregateCtor,
     args: &[Variable],
     pair_lens: &[Option<Variable>],
+    nest_pair_items: bool,
 ) -> Result<Variable, LowerError> {
     if pair_lens.iter().all(Option::is_none) {
         return emit_aggregate_ctor(graph, block, ctor, args);
@@ -603,6 +667,44 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             continue;
         };
         if let Some(Some(len)) = pair_lens.get(i) {
+            // A shaped-tuple item that is not a word-item pair slice,
+            // window, or fat dyn is itself a 2-tuple `(ptr, len)`.
+            // `{field, field.len}` on the parent is four FieldWrites;
+            // the adapter then cannot rebuild `newtuple`, so the dest
+            // stays SomeInstance and `getitem` becomes getattr
+            // `__getitem__`. Nested 2-tuples rebuild as `newtuple`
+            // (`rtuple.py` `TupleRepr`). A word-item pair slice still
+            // stores `{field, field.len}` on the parent.
+            if nest_pair_items
+                && majit_ir::descr::is_shaped_tuple_name(&ctor.result_owner)
+                && !field.pair_slice
+                && !field.window
+                && !field.dyn_fat
+            {
+                let item = emit_two_word_tuple(
+                    graph,
+                    block,
+                    ctor.result_owner.clone(),
+                    value.clone(),
+                    len.clone(),
+                )?;
+                let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+                graph.block_mut(block).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: res.clone(),
+                        field: crate::model::FieldDescriptor::new(
+                            field.name.clone(),
+                            Some(field_owner),
+                        )
+                        .with_owner_id(field_owner_id)
+                        .with_base_is_deref(false),
+                        value: crate::model::LinkArg::Value(item),
+                        ty: ValueType::Ref(Some(ctor.result_owner.clone())),
+                    },
+                });
+                continue;
+            }
             if field.dyn_fat {
                 for (part, stored, ty) in [
                     (
@@ -723,6 +825,46 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
         });
     }
     Ok(res)
+}
+
+/// Two-word tuple `(first, second)` as `__pos_0` / `__pos_1` only, so
+/// the adapter rebuilds `newtuple` (`rtuple.py` `TupleRepr.newtuple`).
+fn emit_two_word_tuple(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    owner: String,
+    first: Variable,
+    second: Variable,
+) -> Result<Variable, LowerError> {
+    let field = |i: usize| AggregateField {
+        name: format!("__pos_{i}"),
+        void: false,
+        harvested_llptr: None,
+        narrow_root: None,
+        window: false,
+        dyn_fat: false,
+        pair_slice: false,
+        tagged_raw_option: false,
+        raw_u8: false,
+        str_value: false,
+        list_of_str: false,
+        raw_owned_root: None,
+        owner_root: None,
+        cell_address: false,
+        peeled_shared_primitive: false,
+        by_value_struct: None,
+        option_of_rust_vec: false,
+        declared_value_type: None,
+    };
+    let ctor = AggregateCtor {
+        target: CallTarget::synthetic_transparent_ctor(owner.clone()),
+        result_owner: owner.clone(),
+        owner_id: None,
+        owner_path: Vec::new(),
+        ctor_name: owner,
+        fields: vec![field(0), field(1)],
+    };
+    emit_aggregate_ctor(graph, block, &ctor, &[first, second])
 }
 
 pub(in crate::front::mir) fn emit_aggregate_ctor(

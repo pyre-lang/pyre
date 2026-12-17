@@ -703,6 +703,7 @@ pub fn collect_declared_value_types<'a>(kind: &'a OpKind, out: &mut Vec<&'a Valu
 /// `iterblocks()` set `contains_unsupported_variable_type` uses.
 /// Charon keeps unreachable BBs (orphan `on_unwind` chains) and `dead`
 /// stubs in `graph.blocks`; RPython's flow graph never contains them.
+
 fn find_backedges(graph: &FunctionGraph) -> Vec<(usize, usize)> {
     let by_id: std::collections::HashMap<BlockId, &Block> = graph
         .blocks

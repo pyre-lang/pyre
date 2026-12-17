@@ -1343,19 +1343,25 @@ pub fn decode_builtin_call(
             // needed), fall back to the bare-name split and forward
             // `args` positionally (wrapped in `NormalizedArg::Pass`).
             match call_control.get_oopspec_argnames(target) {
-                Some(argnames) => {
+                Some(argnames) if spec.contains('(') => {
                     let argname_refs: Vec<&str> = argnames.iter().map(String::as_str).collect();
                     let (oopspec_name, argtuple) = parse_oopspec(&spec, &argname_refs);
                     let normalized = normalize_opargs(&argtuple, args);
                     (oopspec_name, normalized)
                 }
-                None => {
+                _ => {
                     // `support.py decode_builtin_call opargs = op.args[1:]`: pyre's
                     // `OpKind::Call::args` already excludes the funcptr
                     // so the positional args flow through directly,
                     // wrapped as `Pass(Variable)` for the uniform return
                     // shape — matches `normalize_opargs()`'s pass-through
                     // behaviour when no argnames metadata exists.
+                    //
+                    // A bare spec (`lib.rs` jit.* bindings overwrite the
+                    // harvested `jit.isconstant(value)` to `jit.isconstant`)
+                    // has no `(...)` pattern. `parse_oopspec` would return an
+                    // empty argtuple, so leftover `oopspec_argnames` must not
+                    // take this arm.
                     let oopspec_name = spec.split('(').next().unwrap_or(&spec).trim().to_string();
                     let opargs: Vec<NormalizedArg> = args
                         .iter()
@@ -2585,6 +2591,25 @@ mod tests {
     }
 
     #[test]
+    fn decode_builtin_call_bare_spec_forwards_args_even_with_argnames() {
+        // `lib.rs` overwrites a harvested `jit.isconstant(value)` to the
+        // bare `jit.isconstant` while `oopspec_argnames` can remain.
+        // `parse_oopspec` of a bare spec returns an empty argtuple;
+        // `_handle_jit_call` still reads `args[0]`.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["jit", "isconstant"]);
+        cc.mark_oopspec(path.clone(), "jit.isconstant".to_string());
+        cc.mark_oopspec_argnames(path, vec!["value".to_string()]);
+        let (op, args) = make_call_op(
+            crate::model::CallTarget::function_path(["jit", "isconstant"]),
+            1,
+        );
+        let (name, opargs) = decode_builtin_call(&op, &cc);
+        assert_eq!(name, "jit.isconstant");
+        assert_eq!(opargs, vec![NormalizedArg::Pass(args[0].clone())]);
+    }
+
+    #[test]
     fn decode_builtin_call_strips_arg_pattern_from_spec_name() {
         // `support.py ll_func.oopspec.split('(', 1)`: when the spec
         // carries the placeholder pattern (e.g. `"int.py_mod(x, y)"`),
@@ -2884,6 +2909,82 @@ mod tests {
                 NormalizedArg::Pass(args[0].clone()),
             ]
         );
+    }
+
+    #[test]
+    fn decode_builtin_call_ordereddict_lookup_injects_flag_and_reorders() {
+        // trampoline: `(d, key, hash, flag)`, oopspec
+        // `ordereddict.lookup(d, key, hash, 0)` (`FLAG_LOOKUP`).
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["ll_dict_lookup_trampoline"]);
+        cc.mark_oopspec(
+            path.clone(),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            path,
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let (op, args) = make_call_op(
+            crate::model::CallTarget::function_path(["ll_dict_lookup_trampoline"]),
+            4,
+        );
+        let (name, opargs) = decode_builtin_call(&op, &cc);
+        assert_eq!(name, "ordereddict.lookup");
+        assert_eq!(
+            opargs,
+            vec![
+                NormalizedArg::Pass(args[0].clone()),
+                NormalizedArg::Pass(args[1].clone()),
+                NormalizedArg::Pass(args[2].clone()),
+                NormalizedArg::ConstInt(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_builtin_call_ordereddict_lookup_follows_inst_leaf() {
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]);
+        cc.mark_oopspec(
+            path.clone(),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            path,
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let (op, args) = make_call_op(
+            crate::model::CallTarget::function_path([
+                "pyre_object",
+                "rordereddict",
+                "ll_dict_lookup_trampoline__inst_i64__Pmut_Spyre__object_Cpyobject_CPyObject",
+            ]),
+            4,
+        );
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            let (name, opargs) = decode_builtin_call(&op, &cc);
+            assert_eq!(name, "ordereddict.lookup");
+            assert_eq!(
+                opargs,
+                vec![
+                    NormalizedArg::Pass(args[0].clone()),
+                    NormalizedArg::Pass(args[1].clone()),
+                    NormalizedArg::Pass(args[2].clone()),
+                    NormalizedArg::ConstInt(0),
+                ]
+            );
+        });
     }
 
     #[test]

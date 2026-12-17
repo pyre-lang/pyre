@@ -616,6 +616,42 @@ pub(crate) fn owner_is_core_result(owner: &str) -> bool {
     )
 }
 
+/// True when `owner` names `core::result::Result<T, E>` whose error type `E`
+/// (after peeling declared `carrier_wrappers` and `Infallible`) matches
+/// `carrier`. Non-carrier `Result<T, E>` (e.g. `Result<bool, DictKeyError>`)
+/// stays a normal GC-managed Rust enum and is never lowered to `LastException`.
+pub(crate) fn owner_is_result_of_error_carrier(
+    owner: &str,
+    carrier: &crate::OwnedErrorCarrierSpec,
+) -> bool {
+    if !owner_is_core_result(owner) {
+        return false;
+    }
+    if carrier.carrier_path.is_empty() && carrier.carrier_class.is_empty() {
+        return false;
+    }
+    let stripped = owner
+        .strip_suffix("::Ok")
+        .or_else(|| owner.strip_suffix("::Err"))
+        .unwrap_or(owner);
+    let (_, raw_args) = split_head_args(stripped);
+    if raw_args.is_empty() {
+        return false;
+    }
+    let args = split_top_level(raw_args);
+    let Some(err) = args.last() else {
+        return false;
+    };
+    let wrappers: Vec<&str> = carrier
+        .carrier_wrappers
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let err = peel_declared_wrappers(&peel_infallible_result(err), &wrappers);
+    (!carrier.carrier_path.is_empty() && same_type_spelling(&err, &carrier.carrier_path))
+        || (!carrier.carrier_class.is_empty() && same_type_spelling(&err, &carrier.carrier_class))
+}
+
 /// The per-instantiation `<…>` suffix for a scoped callee's
 /// `Result<T, PyError>` return type, or `None` when the instantiation is
 /// not Ref-shaped (bool/int payloads stay on the bare `Result::Ok`
@@ -4129,6 +4165,225 @@ fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
     false
 }
 
+/// Dest of `jit_merge_point` and identity copies (`same_as`,
+/// `__cast_instance_intrinsic`, SSI inputargs).
+///
+/// `ExtEnterLeaveMarker.jit_merge_point` is Void; pyre's source marker
+/// returns `Option<_>`. Values in this set are that Option, not a
+/// callee-built Result shell.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn jit_merge_point_option_values(graph: &FunctionGraph) -> std::collections::HashSet<Variable> {
+    let roots = crate::codewriter::jtransform::default_jitdriver_receiver_roots();
+    let mut related = std::collections::HashSet::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            if crate::codewriter::jtransform::jit_marker_key_from_target(target, &roots)
+                != Some(crate::codewriter::jtransform::JitMarkerKey::JitMergePoint)
+            {
+                continue;
+            }
+            if let Some(dest) = &op.result {
+                related.insert(dest.clone());
+            }
+        }
+    }
+    if related.is_empty() {
+        return related;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let Some(dest) = &op.result else {
+                    continue;
+                };
+                if related.contains(dest) {
+                    continue;
+                }
+                let src = match &op.kind {
+                    OpKind::UnaryOp {
+                        op: name, operand, ..
+                    } if name == "same_as" => Some(operand),
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        args,
+                        ..
+                    } if crate::codewriter::jtransform::is_identity_cast_path(segments) => {
+                        args.iter().find_map(LinkArg::as_variable)
+                    }
+                    _ => None,
+                };
+                if src.is_some_and(|s| related.contains(s)) {
+                    related.insert(dest.clone());
+                    changed = true;
+                }
+            }
+            for (slot, input) in block.inputargs.iter().enumerate() {
+                if related.contains(input) {
+                    continue;
+                }
+                let carries = graph.blocks.iter().any(|pred| {
+                    pred.exits.iter().any(|link| {
+                        link.target == block.id
+                            && link
+                                .args
+                                .get(slot)
+                                .and_then(LinkArg::as_variable)
+                                .is_some_and(|v| related.contains(v))
+                    })
+                });
+                if carries {
+                    related.insert(input.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    related
+}
+
+fn link_is_switch_default(link: &Link) -> bool {
+    match &link.exitcase {
+        Some(ExitCase::Const(v)) if v.string_eq("default") => true,
+        _ => link
+            .llexitcase
+            .as_ref()
+            .is_some_and(|v| v.string_eq("default")),
+    }
+}
+
+fn option_none_exit_index(exits: &[Link]) -> Option<usize> {
+    if let Some(i) = exits.iter().position(link_is_switch_default) {
+        return Some(i);
+    }
+    let zeros: Vec<usize> = exits
+        .iter()
+        .enumerate()
+        .filter(|(_, link)| {
+            matches!(link.exitcase, Some(ExitCase::Bool(false)))
+                || link.llexitcase.as_ref().is_some_and(|v| {
+                    v.python_eq(&ConstValue::Int(0))
+                        || v.python_eq(&ConstValue::UInt(0))
+                        || matches!(v, ConstValue::Bool(false))
+                })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (zeros.len() == 1).then_some(zeros[0])
+}
+
+/// `if let Some` after `jit_merge_point` continues on None. The Some
+/// arm's `return result` is the interpreter hook, not a Result the
+/// graph constructed (`handle_jit_marker__jit_merge_point`).
+///
+/// `related` is the pre-collapse set: collapsing first would drop the
+/// Some-arm links that identify the payload.
+fn collapse_jit_merge_point_option_matches(
+    graph: &mut FunctionGraph,
+    related: &std::collections::HashSet<Variable>,
+) {
+    if related.is_empty() {
+        return;
+    }
+    let n = graph.blocks.len();
+    for bi in 0..n {
+        let Some(ExitSwitch::Value(disc)) = &graph.blocks[bi].exitswitch else {
+            continue;
+        };
+        let disc = disc.clone();
+        let (base, field_name) = match producing_op(graph, &disc) {
+            Some(OpKind::FieldRead { base, field, .. }) => (base.clone(), field.name.clone()),
+            _ => continue,
+        };
+        if field_name != "__discriminant" || !related.contains(&base) {
+            continue;
+        }
+        let Some(none_idx) = option_none_exit_index(&graph.blocks[bi].exits) else {
+            continue;
+        };
+        let mut link = graph.blocks[bi].exits[none_idx].clone();
+        link.exitcase = None;
+        link.llexitcase = None;
+        graph.set_control_flow_metadata(BlockId(bi), None, vec![link]);
+    }
+}
+
+/// `Option<Result<T, E>>::Some.__pos_0` of a `jit_merge_point` dest.
+/// That payload is the interpreter hook's Result, not a shell this
+/// graph New'd; splitting it is `getfield` of a host tag.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn is_jit_merge_point_option_payload(
+    graph: &FunctionGraph,
+    var: &Variable,
+    related: &std::collections::HashSet<Variable>,
+) -> bool {
+    let mut vars = vec![var.clone()];
+    let mut i = 0;
+    while i < vars.len() {
+        let cur = vars[i].clone();
+        i += 1;
+        if let Some(kind) = producing_op(graph, &cur) {
+            match kind {
+                OpKind::FieldRead { base, field, .. } if field.name == "__pos_0" => {
+                    if related.contains(base) {
+                        return true;
+                    }
+                    if !vars.iter().any(|seen| seen == base) {
+                        vars.push(base.clone());
+                    }
+                }
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    if !vars.iter().any(|seen| seen == operand) {
+                        vars.push(operand.clone());
+                    }
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if crate::codewriter::jtransform::is_identity_cast_path(segments) => {
+                    if let Some(src) = args.iter().find_map(LinkArg::as_variable)
+                        && !vars.iter().any(|seen| seen == src)
+                    {
+                        vars.push(src.clone());
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let Some((block, slot)) = inputarg_slot(graph, &cur) else {
+            continue;
+        };
+        for pred in &graph.blocks {
+            for link in &pred.exits {
+                if link.target.0 != block {
+                    continue;
+                }
+                let Some(src) = link.args.get(slot).and_then(LinkArg::as_variable) else {
+                    continue;
+                };
+                if !vars.iter().any(|seen| seen == src) {
+                    vars.push(src.clone());
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A scoped `Result<T, PyError>` callee can return a shell it did not
 /// build. `return Ok(v)` / `return Err(e)` are rewritten by
 /// [`lower_result_exc_returns_for_sum`]; `return v` where `v` is the `Some` payload
@@ -4152,6 +4407,14 @@ fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
 /// same value, so the class is the fixed point of those forwards. A cycle
 /// adds no class of its own: a loop of shells stays a shell, and a mix
 /// with the payload is left, because that payload has no discriminant.
+///
+/// A portal `if let Some(result) = jit_merge_point(...) { return result }`
+/// is not this shell. `ExtEnterLeaveMarker.jit_merge_point` is Void
+/// (`rlib/jit.py`); the Option is the interpreter hook. Splitting it
+/// reads `__discriminant` of a host Result (niche tag `1`). Collapse
+/// that match to the None continuation first
+/// (`jtransform.py` `handle_jit_marker__jit_merge_point`,
+/// `Transformer.follow_constant_exit`).
 pub(crate) fn unwrap_returned_scalar_result_shells(
     graph: &mut FunctionGraph,
     result_owner: &str,
@@ -4163,6 +4426,8 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
     if scalar_result_kind(ok_ty).is_none() && !matches!(ok_ty, ValueType::Ref(_)) {
         return Ok(());
     }
+    let marker_options = jit_merge_point_option_values(graph);
+    collapse_jit_merge_point_option_matches(graph, &marker_options);
     // `from_residual` only raises. When its result joins `Option::Some`
     // payloads of this Result, leave those shells for the split below
     // and raise on the residual arm instead of mixing an `i64` stamp
@@ -4172,7 +4437,7 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
     // straight at `returnblock`, so one shell phi arrives as one return
     // per predecessor. The normal edge is still one `T`
     // (`exceptiontransform.py` `transform_completely`).
-    coalesce_shell_returns(graph, result_owner, ok_ty);
+    coalesce_shell_returns(graph, result_owner, ok_ty, &marker_options);
     let returnblock = graph.returnblock;
     let mut shells = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
@@ -4184,8 +4449,12 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
                 continue;
             };
             match classify_return_var(graph, var, result_owner, ok_ty) {
-                ReturnClass::Shell => shells.push((bi, ei)),
-                ReturnClass::Payload | ReturnClass::Other => {}
+                ReturnClass::Shell
+                    if !is_jit_merge_point_option_payload(graph, var, &marker_options) =>
+                {
+                    shells.push((bi, ei))
+                }
+                ReturnClass::Shell | ReturnClass::Payload | ReturnClass::Other => {}
             }
         }
     }
@@ -4215,7 +4484,12 @@ enum ReturnClass {
 ///
 /// Predecessors that each return the shell become one block whose
 /// argument is that shell. The split below then reads one discriminant.
-fn coalesce_shell_returns(graph: &mut FunctionGraph, result_owner: &str, ok_ty: &ValueType) {
+fn coalesce_shell_returns(
+    graph: &mut FunctionGraph,
+    result_owner: &str,
+    ok_ty: &ValueType,
+    marker_options: &std::collections::HashSet<Variable>,
+) {
     let returnblock = graph.returnblock;
     let mut shells = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
@@ -4229,7 +4503,8 @@ fn coalesce_shell_returns(graph: &mut FunctionGraph, result_owner: &str, ok_ty: 
             if matches!(
                 classify_return_var(graph, var, result_owner, ok_ty),
                 ReturnClass::Shell
-            ) {
+            ) && !is_jit_merge_point_option_payload(graph, var, marker_options)
+            {
                 shells.push((bi, ei));
             }
         }
@@ -5171,6 +5446,8 @@ fn unwrap_forwarded_carrier_returns(
     if spec.carrier_path.is_empty() {
         return Ok(0);
     }
+    let marker_options = jit_merge_point_option_values(graph);
+    collapse_jit_merge_point_option_matches(graph, &marker_options);
     let nblocks = graph.blocks.len();
     let returnblock = graph.returnblock;
     let mut sites: Vec<(usize, usize, Vec<usize>, String)> = Vec::new();
@@ -5186,6 +5463,9 @@ fn unwrap_forwarded_carrier_returns(
                 let LinkArg::Value(var) = arg else {
                     continue;
                 };
+                if is_jit_merge_point_option_payload(graph, var, &marker_options) {
+                    continue;
+                }
                 let mut seen = Vec::new();
                 let Some(found) =
                     forwarded_shell_base(graph, bi, var, spec, ok_payloads, &mut seen)
@@ -6750,6 +7030,7 @@ fn emit_fn_item_call(
         resolved_path: None,
         fun_decl_id: None,
         specialization: crate::parse::GraphSpecialization::Regular,
+        is_closure_body: false,
     };
     if let Some(path) = resolved_path {
         target = target.with_resolved_path(path.clone());
@@ -8005,6 +8286,7 @@ pub(crate) fn apply_foreign_from_residuals(
                         resolved_path: None,
                         fun_decl_id: None,
                         specialization: crate::parse::GraphSpecialization::Regular,
+                        is_closure_body: false,
                     },
                     args,
                     result_ty: ValueType::Ref(None),
@@ -20755,6 +21037,7 @@ pub(crate) fn fuse_kind_ctor_raise(graph: &mut FunctionGraph) {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             };
         }
         // The constructor's result variable now holds the exception object.
@@ -20892,6 +21175,7 @@ fn fuse_same_block_kind_ctor_raise(graph: &mut FunctionGraph) {
                 resolved_path: None,
                 fun_decl_id: None,
                 specialization: crate::parse::GraphSpecialization::Regular,
+                is_closure_body: false,
             };
         }
         let payload = graph.blocks[bi].operations[ctor_idx]
@@ -29128,6 +29412,181 @@ mod unwrap_returned_scalar_shell_tests {
         graph.set_return(ret_bb, Some(returned.clone()));
         unwrap_i64(&mut graph);
         assert_eq!(return_vars(&graph), vec![returned]);
+    }
+
+    fn leftover_result_disc(graph: &FunctionGraph) -> Vec<(usize, String)> {
+        graph
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(bi, block)| {
+                block
+                    .operations
+                    .iter()
+                    .filter_map(move |op| match &op.kind {
+                        OpKind::FieldRead { field, .. }
+                            if field.name == "__discriminant"
+                                && field
+                                    .owner_root
+                                    .as_deref()
+                                    .is_some_and(owner_is_core_result) =>
+                        {
+                            Some((bi, field.owner_root.clone().unwrap_or_default()))
+                        }
+                        OpKind::New { owner, .. } if owner_is_core_result(owner) => {
+                            Some((bi, owner.clone()))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect()
+    }
+
+    /// Portal `if let Some(result) = jit_merge_point(...) { return result }`:
+    /// a 2-arg `__cast_instance_intrinsic` then SwitchInt `Int(1)` /
+    /// `"default"`, Some `__pos_0` of `Option<Result<i64, PyError>>`.
+    /// That payload is the interpreter hook, not a shell this graph
+    /// built. Splitting it emits `getfield` of a host Result
+    /// (`owner_declared_gc: None`, niche tag `1`).
+    /// `ExtEnterLeaveMarker.jit_merge_point` is Void; the match
+    /// continues on None (`handle_jit_marker__jit_merge_point`,
+    /// `Transformer.follow_constant_exit`).
+    #[test]
+    fn jit_merge_point_option_some_result_is_not_split() {
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, Link};
+
+        let mut graph = FunctionGraph::new("portal_marker_option_result");
+        let entry = graph.startblock;
+        let (match_block, match_in) = graph.create_block_with_arg_vars(1);
+        let (some_arm, some_in) = graph.create_block_with_arg_vars(1);
+        let (none_arm, _) = graph.create_block_with_arg_vars(0);
+        let option_ty = "option::Option<Result<i64,PyError>>";
+        let some_ty = "option::Option<Result<i64,PyError>>::Some";
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .expect("receiver");
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("ListExtendJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver]),
+                    result_ty: ValueType::Ref(Some(option_ty.into())),
+                },
+                true,
+            )
+            .expect("marker");
+        graph.set_goto(entry, match_block, vec![opt]);
+
+        let casted = graph
+            .push_op_var(
+                match_block,
+                crate::model::cast_instance_call(option_ty, match_in[0].clone()),
+                true,
+            )
+            .expect("option cast");
+        let disc = graph
+            .push_op_var(
+                match_block,
+                OpKind::FieldRead {
+                    base: casted,
+                    field: FieldDescriptor::new("__discriminant", Some(option_ty.into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("option disc");
+        graph.block_mut(match_block).exitswitch = Some(ExitSwitch::Value(disc));
+        let some_link = Link::from_variables(
+            &graph,
+            vec![match_in[0].clone()],
+            some_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        let none_link = Link::from_variables(
+            &graph,
+            vec![],
+            none_arm,
+            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
+        );
+        graph.closeblock(match_block, vec![some_link, none_link]);
+
+        let some_cast = graph
+            .push_op_var(
+                some_arm,
+                crate::model::cast_instance_call(some_ty, some_in[0].clone()),
+                true,
+            )
+            .expect("some cast");
+        let shell = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: some_cast,
+                    field: FieldDescriptor::new("__pos_0", Some(some_ty.into())),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("some payload");
+        graph.set_return(some_arm, Some(shell));
+        let none_payload = graph
+            .push_op_var(none_arm, OpKind::ConstInt(0), true)
+            .expect("none payload");
+        graph.set_return(none_arm, Some(none_payload.clone()));
+
+        unwrap_i64(&mut graph);
+
+        assert!(
+            leftover_result_disc(&graph).is_empty(),
+            "jit_merge_point Option::Some must not split a host Result: {:?}",
+            leftover_result_disc(&graph)
+        );
+        let match_after = &graph.blocks[match_block.0];
+        assert!(
+            match_after.exitswitch.is_none(),
+            "marker Option match continues on None: {:?}",
+            match_after.exitswitch
+        );
+        assert_eq!(match_after.exits.len(), 1);
+        assert_eq!(match_after.exits[0].target, none_arm);
+
+        let mut cursor = graph.startblock;
+        let mut seen = std::collections::HashSet::new();
+        let mut reached_none = false;
+        while seen.insert(cursor.0) {
+            if cursor == some_arm {
+                panic!("Some arm of jit_merge_point Option must be unreachable");
+            }
+            if cursor == none_arm {
+                reached_none = true;
+                break;
+            }
+            let block = &graph.blocks[cursor.0];
+            assert_eq!(
+                block.exits.len(),
+                1,
+                "block {cursor:?} exits={:?}",
+                block.exits
+            );
+            cursor = block.exits[0].target;
+        }
+        assert!(reached_none, "portal continuation must take the None arm");
+        let none_returns: Vec<_> = graph.blocks[none_arm.0]
+            .exits
+            .iter()
+            .filter(|link| link.target == graph.returnblock)
+            .filter_map(|link| link.args.first().and_then(LinkArg::as_variable).cloned())
+            .collect();
+        assert_eq!(none_returns, vec![none_payload]);
     }
 }
 

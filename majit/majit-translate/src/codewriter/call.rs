@@ -141,6 +141,7 @@ fn call_is_access_directly_identity(kind: &OpKind) -> bool {
             resolved_path: None,
             fun_decl_id: None,
             specialization: GraphSpecialization::Regular,
+            is_closure_body: false,
         },
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
@@ -4396,6 +4397,27 @@ impl StoreCore {
                 return Some(stripped);
             }
         }
+        if target.is_closure_body() {
+            for alt in [
+                CallControl::closure_body_owner_leaf_path(&path),
+                CallControl::closure_body_impl_token_path(&path),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if self.contains_key(&alt) {
+                    return Some(alt);
+                }
+                if let Some(stripped_segs) =
+                    crate::local_crates::strip_alias_crate_prefix(&alt.segments)
+                {
+                    let stripped = alt.with_segments(stripped_segs.iter().cloned());
+                    if self.contains_key(&stripped) {
+                        return Some(stripped);
+                    }
+                }
+            }
+        }
         None
     }
 
@@ -5038,6 +5060,44 @@ pub(crate) fn trait_impl_funcobj_alias_paths(
     paths
 }
 
+/// `oopspec_argnames:` token that follows the last `oopspec:` in `hints`.
+/// `support.py parse_oopspec` pairs one function's spec with that same
+/// function's `co_varnames`; an earlier companion list must not attach
+/// to a later spec that has none.
+fn last_oopspec_companion_argnames(hints: &[String]) -> Vec<String> {
+    let mut last_spec = None;
+    for (i, hint) in hints.iter().enumerate() {
+        if hint
+            .strip_prefix("oopspec:")
+            .is_some_and(|spec| !spec.is_empty())
+        {
+            last_spec = Some(i);
+        }
+    }
+    let start = last_spec.map(|i| i + 1).unwrap_or(0);
+    for hint in hints.iter().skip(start) {
+        if hint
+            .strip_prefix("oopspec:")
+            .is_some_and(|spec| !spec.is_empty())
+        {
+            break;
+        }
+        let Some(names) = hint.strip_prefix("oopspec_argnames:") else {
+            continue;
+        };
+        let parsed: Vec<String> = names
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
 /// A funcobj's `graph.func`, or the record of an external funcobj.
 pub(crate) enum FuncRef<'a> {
     Graph(std::rc::Rc<FunctionGraph>),
@@ -5058,6 +5118,19 @@ impl FuncRef<'_> {
             let spec = hint.strip_prefix("oopspec:")?;
             (!spec.is_empty()).then_some(spec)
         })
+    }
+
+    /// `func.oopspec_argnames`, or the `oopspec_argnames:` token that
+    /// accompanies the last `oopspec:` in `graph.hints` (`support.py`
+    /// `co_varnames[:nb_args]` of that same function).
+    fn recorded_oopspec_argnames(&self) -> Vec<String> {
+        if !self.oopspec_argnames.is_empty() {
+            return self.oopspec_argnames.clone();
+        }
+        let FuncRef::Graph(graph) = self else {
+            return Vec::new();
+        };
+        last_oopspec_companion_argnames(&graph.hints)
     }
 
     /// Declared llop opname, or the `llop:` token still sitting on `graph.hints`.
@@ -10107,6 +10180,15 @@ impl CallControl {
         {
             return Some(alt);
         }
+        if let Some(user) = user_path_behind_template_callable(path)
+            && let Some(alt) = self.func_effects_with_crate_alias(&user)
+            && (alt.recorded_oopspec().is_some()
+                || alt.recorded_llop().is_some()
+                || alt.elidable
+                || direct.is_none())
+        {
+            return Some(alt);
+        }
         // A callsite spells the defining crate (`pyre_module::module::…`)
         // while the harvest key and the module-qualified alias are
         // crate-stripped (`module::…`). A graph registered under the full
@@ -10130,6 +10212,15 @@ impl CallControl {
                 return Some(alt);
             }
             if let Some(user) = user_path_behind_majit_call_target(&stripped)
+                && let Some(alt) = self.func_effects_with_crate_alias(&user)
+                && (alt.recorded_oopspec().is_some()
+                    || alt.recorded_llop().is_some()
+                    || alt.elidable
+                    || direct.is_none())
+            {
+                return Some(alt);
+            }
+            if let Some(user) = user_path_behind_template_callable(&stripped)
                 && let Some(alt) = self.func_effects_with_crate_alias(&user)
                 && (alt.recorded_oopspec().is_some()
                     || alt.recorded_llop().is_some()
@@ -11799,7 +11890,10 @@ impl CallControl {
                     }
                 }
                 CallTarget::Method { resolved_path, .. } => {
-                    if resolved_path.as_ref().is_none_or(|path| path == from) {
+                    if resolved_path
+                        .as_ref()
+                        .is_none_or(|path| path == from || from_aliases.contains(path))
+                    {
                         *resolved_path = Some(to.clone());
                     }
                 }
@@ -12911,8 +13005,31 @@ impl CallControl {
                                 continue;
                             }
                         };
+                        // Leftover `?` diamond: FieldRead of a carrier
+                        // `Result<T, E>::__discriminant` of a Call dest
+                        // (`owner_is_result_of_error_carrier`). `result_exc`
+                        // `rewire_result_exc_call_sites` should have turned
+                        // that into `LastException`. Assembling it as
+                        // `getfield_gc` of a niche-encoded Result (tag `1`)
+                        // is a blackhole crash. Residual of this nameable
+                        // graph; never of a closure-body FunDecl
+                        // (`call.py guess_call_kind` / `is_candidate`).
+                        // A non-carrier `Result<T, E>` is a regular GC enum
+                        // and stays a candidate.
+                        if graph_has_unlowered_result_exc_shell(&graph_ref, &self.error_carrier) {
+                            crate::decline::record(
+                                BFS_GATE,
+                                "unlowered-result-exc-shell",
+                                format_args!("{callee_path} in {path}"),
+                            );
+                            continue;
+                        }
                         // RPython call.py:84,87: callee must satisfy
-                        // policy.look_inside_graph(graph).
+                        // policy.look_inside_graph(graph). A closure body
+                        // declined here has no `getfunctionptr`;
+                        // `poison_unbound_closure_residuals` then drops the
+                        // enclosing nameable graph (`lltype.py
+                        // getfunctionptr`).
                         if policy.look_inside_graph(&graph_ref) {
                             self.candidate_graphs.insert(callee_path.clone());
                             todo.push(callee_path);
@@ -12934,6 +13051,226 @@ impl CallControl {
                 }
             }
         }
+        self.poison_unbound_closure_residuals();
+    }
+
+    /// Drop candidate graphs whose DirectCall residual cannot bind a
+    /// `getfunctionptr`: a closure-body FunDecl, or a spec `cachedgraph`
+    /// copy that DirectCalls one, after `policy.py look_inside_graph` or
+    /// `call.py CallControl.guess_call_kind` (closestack / oopspec) kept
+    /// that callee out of the candidate set.
+    ///
+    /// Rust adaptation: a closure body has no nameable host address
+    /// (`lltype.py getfunctionptr`); upstream every graph does, so a
+    /// residual call binds that funcobj. Here the enclosing nameable
+    /// callee becomes the residual through its own address. Portal graphs
+    /// stay candidates. A non-portal AccessDirect copy
+    /// (`{name}__AccessDirect_None`) whose body directly calls an
+    /// unbindable closure residual is poisoned too: every remaining
+    /// candidate caller is retargeted back to the non-AccessDirect origin,
+    /// and that origin gets `jit_look_inside = Some(false)` so
+    /// `default_specialize` does not re-mint an AccessDirect copy
+    /// (`warmspot.py check_access_directly_sanity`). A spec `cachedgraph`
+    /// copy has no host fnaddr of its own; residual of that copy binds the
+    /// template FunctionDesc (`getfunctionptr`). When there is no
+    /// jitdriver, protect helper entry roots.
+    fn poison_unbound_closure_residuals(&mut self) {
+        let protected: HashSet<CallPath> = if !self.jitdrivers_sd.is_empty() {
+            self.jitdrivers_sd
+                .iter()
+                .map(|jd| self.function_graphs.canonical_path(&jd.portal_graph))
+                .collect()
+        } else {
+            self.bfs_entry_roots.iter().cloned().collect()
+        };
+        let mut poisoned: HashSet<CallPath> = HashSet::new();
+        let mut poisoned_ad_origins: Vec<(CallPath, CallPath)> = Vec::new();
+        loop {
+            let mut extra: HashSet<CallPath> = HashSet::new();
+            let candidates: Vec<CallPath> = self.candidate_graphs.iter().cloned().collect();
+            for path in &candidates {
+                if protected.contains(path) || poisoned.contains(path) {
+                    continue;
+                }
+                let Some(graph) = self.function_graphs.get(path) else {
+                    continue;
+                };
+                if graph.access_directly && !is_access_directly_path(path) {
+                    continue;
+                }
+                let should_poison = graph.blocks.iter().any(|block| {
+                    block.operations.iter().any(|op| {
+                        let OpKind::Call { target, .. } = &op.kind else {
+                            return false;
+                        };
+                        self.direct_call_residual_is_unbindable_closure(target, &poisoned)
+                    })
+                });
+                if should_poison {
+                    extra.insert(path.clone());
+                }
+            }
+            if extra.is_empty() {
+                break;
+            }
+            // When a non-portal `{name}__AccessDirect_None` copy is poisoned,
+            // retarget every candidate caller back to the regular origin
+            // before the next fixpoint round so (1) no remaining candidate
+            // reaches a non-candidate AccessDirect graph (`warmspot.py
+            // check_access_directly_sanity`), and (2) if the regular origin
+            // itself is an unbindable closure residual, the next iteration
+            // propagates poison to its callers too.
+            let mut new_ad_origins: Vec<(CallPath, CallPath)> = Vec::new();
+            for path in &extra {
+                if let Some(origin) = access_directly_origin_path(path) {
+                    let origin = self.function_graphs.canonical_path(&origin);
+                    new_ad_origins.push((path.clone(), origin));
+                }
+            }
+            poisoned.extend(extra);
+            for (ad_path, origin) in new_ad_origins {
+                self.retarget_callers_of_poisoned_access_direct(&ad_path, &origin, &poisoned);
+                poisoned_ad_origins.push((ad_path, origin));
+            }
+        }
+        for path in &poisoned {
+            crate::decline::record(
+                BFS_GATE,
+                "poison-unbound-closure-residual",
+                format_args!("{path}"),
+            );
+            self.candidate_graphs.remove(path);
+        }
+        for (_, origin) in poisoned_ad_origins {
+            if !self.candidate_graphs.contains(&origin)
+                && let Some(graph) = self.function_graphs.get_mut(&origin)
+            {
+                graph.func.jit_look_inside = Some(false);
+            }
+        }
+    }
+
+    /// Retarget every call site in remaining candidate graphs from a poisoned
+    /// `{name}__AccessDirect_None` copy back to its regular `origin` graph
+    /// (`warmspot.py check_access_directly_sanity`).
+    fn retarget_callers_of_poisoned_access_direct(
+        &mut self,
+        ad_path: &CallPath,
+        origin: &CallPath,
+        poisoned: &HashSet<CallPath>,
+    ) {
+        let ad_aliases = self.function_graphs.alias_paths(ad_path);
+        let callers: Vec<CallPath> = self
+            .candidate_graphs
+            .iter()
+            .filter(|p| !poisoned.contains(*p))
+            .cloned()
+            .collect();
+        let mut sites: Vec<(CallPath, usize, usize)> = Vec::new();
+        for caller in callers {
+            let Some(graph) = self.function_graphs.get(&caller) else {
+                continue;
+            };
+            for (block_idx, block) in graph.blocks.iter().enumerate() {
+                for (op_idx, op) in block.operations.iter().enumerate() {
+                    let hits = match &op.kind {
+                        OpKind::Call { target, .. } => self
+                            .direct_callee_graph_path(target, None)
+                            .is_some_and(|callee| {
+                                let callee = self.function_graphs.canonical_path(&callee);
+                                callee == *ad_path || ad_aliases.contains(&callee)
+                            }),
+                        OpKind::IndirectCall {
+                            graphs: Some(graphs),
+                            ..
+                        } => graphs.iter().any(|g| {
+                            let g = self.function_graphs.canonical_path(g);
+                            g == *ad_path || ad_aliases.contains(&g)
+                        }),
+                        _ => false,
+                    };
+                    if hits {
+                        sites.push((caller.clone(), block_idx, op_idx));
+                    }
+                }
+            }
+        }
+        for (caller, block_idx, op_idx) in sites {
+            self.retarget_call_op(&caller, block_idx, op_idx, ad_path, origin);
+        }
+    }
+
+    /// DirectCall whose residual `getfunctionptr` cannot bind: a
+    /// closure-body FunDecl, or a spec `cachedgraph` copy that itself
+    /// DirectCalls one. Residual of a nameable callee is that funcobj's
+    /// `getfunctionptr`; callers of such a callee stay candidates.
+    fn direct_call_residual_is_unbindable_closure(
+        &self,
+        target: &CallTarget,
+        poisoned: &HashSet<CallPath>,
+    ) -> bool {
+        let callee_is_candidate = |callee: &CallPath| {
+            let callee = self.function_graphs.canonical_path(callee);
+            self.candidate_graphs.contains(&callee) && !poisoned.contains(&callee)
+        };
+        if target.is_closure_body() {
+            return !self
+                .direct_callee_graph_path(target, None)
+                .is_some_and(|callee| callee_is_candidate(&callee));
+        }
+        match self.direct_callee_graph_path(target, None) {
+            Some(callee) => {
+                let callee = self.function_graphs.canonical_path(&callee);
+                if callee_is_candidate(&callee) {
+                    return false;
+                }
+                self.path_is_unbindable_closure_residual(&callee)
+            }
+            None => false,
+        }
+    }
+
+    /// Residual `getfunctionptr` cannot bind this graph: a closure-body
+    /// FunDecl, or a spec `cachedgraph` copy (`user_path_behind_template_callable`)
+    /// that DirectCalls one. A nameable funcobj that DirectCalls a
+    /// closure stays the residual target of *its* callers.
+    fn path_is_unbindable_closure_residual(&self, path: &CallPath) -> bool {
+        let Some(graph) = self.function_graphs.get(path) else {
+            return false;
+        };
+        if graph.func.is_closure_body {
+            return true;
+        }
+        graph_direct_calls_closure_body(&graph)
+            && user_path_behind_template_callable(path).is_some()
+    }
+
+    /// DirectCall whose callee graph itself DirectCalls a closure-body
+    /// FunDecl (`FunctionDesc.cachedgraph` of a `f()` wrapper).
+    pub(crate) fn callee_direct_calls_closure_body(&self, target: &CallTarget) -> bool {
+        self.direct_callee_graph_path(target, None)
+            .and_then(|path| self.function_graphs.get(&path))
+            .is_some_and(|graph| graph_direct_calls_closure_body(&graph))
+    }
+
+    /// Residual of this DirectCall cannot bind a `getfunctionptr`: a
+    /// closure-body FunDecl, or a spec `cachedgraph` copy that
+    /// DirectCalls one and is not a remaining candidate. A nameable
+    /// helper (`jit_ll_arraycopy`) whose body DirectCalls a closure
+    /// still residualizes as that funcobj.
+    pub(crate) fn residual_names_unbindable_closure(
+        &self,
+        op: &SpaceOperation,
+        target: &CallTarget,
+    ) -> bool {
+        if self.graphs_from(op).is_some() {
+            return false;
+        }
+        if target.is_closure_body() {
+            return true;
+        }
+        self.direct_callee_graph_path(target, None)
+            .is_some_and(|p| self.path_is_unbindable_closure_residual(&p))
     }
 
     /// RPython: `CallControl.is_candidate(graph)`.
@@ -13154,8 +13491,13 @@ impl CallControl {
     /// `None` when this path names no funcobj with a graph or declared header.
     pub(crate) fn declared_non_void_arg_classes(&self, path: &CallPath) -> Option<String> {
         let graph = self.function_graphs.funcobj_attrs(path)?;
+        Some(self.non_void_arg_classes_of(&graph))
+    }
+
+    /// `descr.py map_type_to_argclass` of each non-void `FUNC.ARGS` type.
+    fn non_void_arg_classes_of(&self, graph: &FunctionGraph) -> String {
         let mut classes = String::new();
-        for ty in graph_arg_types(&graph) {
+        for ty in graph_arg_types(graph) {
             // `descr.py map_type_to_argclass`: `getkind(SingleFloat)=='int'`
             // but the call-descr class is `'S'`.
             let class = match ty {
@@ -13187,15 +13529,19 @@ impl CallControl {
             };
             classes.push(class);
         }
-        Some(classes)
+        classes
     }
 
     /// `descr.py map_type_to_argclass` for `FUNC.RESULT`. `getkind` stays
     /// `'i'` for `f32`; the call descr stores `'S'`.
     pub(crate) fn declared_result_argclass(&self, path: &CallPath) -> Option<char> {
         let graph = self.function_graphs.get(path)?;
-        // FUNC.RESULT (`getfunctionptr(graph)`) is the residual token when
-        // the front end left `return_type` unstamped.
+        self.result_argclass_of(&graph)
+    }
+
+    /// FUNC.RESULT (`getfunctionptr(graph)`) is the residual token when
+    /// the front end left `return_type` unstamped.
+    fn result_argclass_of(&self, graph: &FunctionGraph) -> Option<char> {
         let s = graph
             .return_type
             .as_deref()
@@ -13203,7 +13549,7 @@ impl CallControl {
             .trim();
         let declared = s.to_string();
         if map_type_string_to_argclass(s) == 'r'
-            && self.declared_graph_result_type_of(&graph, &declared) == Some(Type::Int)
+            && self.declared_graph_result_type_of(graph, &declared) == Some(Type::Int)
         {
             return Some('i');
         }
@@ -13937,7 +14283,10 @@ impl CallControl {
         // a descent can resolve the body by path.
         let helper_seeds = self.helper_seed_graphs.clone();
         for path in helper_seeds {
-            if self.function_graphs.contains_key(&path) {
+            // A helper seed dropped from the candidate set (unbound
+            // closure-body DirectCall, `specialize:memo`) stays the
+            // residual `getfunctionptr` of that nameable wrapper.
+            if self.is_candidate(&path) && self.function_graphs.contains_key(&path) {
                 self.get_jitcode(&path);
             }
         }
@@ -14138,6 +14487,49 @@ impl CallControl {
                 .contains(&self.function_graphs.canonical_path(path))
     }
 
+    /// Harvest `…::closure::<impl FnOnce<…>>::call_once` to the inherent
+    /// `CallPath::for_impl_method(owner, leaf)` key lib.rs registers.
+    /// Drop the leaf, drop owner segments that start with `<` (Charon
+    /// `<impl …>` / `<Impl>` / `<Impl#N>` tokens), then push the leaf.
+    /// Callers gate this on [`CallTarget::is_closure_body`] so a colliding
+    /// trait-impl FunctionPath does not bind the inherent.
+    fn closure_body_owner_leaf_path(path: &CallPath) -> Option<CallPath> {
+        let leaf = path.last_segment()?.to_string();
+        let n = path.segments.len();
+        if n < 2 {
+            return None;
+        }
+        let mut segs: Vec<String> = path.segments[..n - 1]
+            .iter()
+            .filter(|seg| !seg.starts_with('<'))
+            .cloned()
+            .collect();
+        if segs.is_empty() {
+            return None;
+        }
+        segs.push(leaf);
+        if segs == path.segments {
+            return None;
+        }
+        Some(path.with_segments(segs))
+    }
+
+    /// Harvest `…::<impl Trait>::leaf` to the FunDecl identity walk
+    /// `identity_segments` stores: an `<Impl>` token immediately before
+    /// the trait-impl identity segment (`Bookkeeper.getdesc`).
+    fn closure_body_impl_token_path(path: &CallPath) -> Option<CallPath> {
+        let idx = path
+            .segments
+            .iter()
+            .position(|seg| crate::front::mir::is_trait_impl_identity_segment(seg))?;
+        if idx > 0 && path.segments[idx - 1] == "<Impl>" {
+            return None;
+        }
+        let mut segs = path.segments.clone();
+        segs.insert(idx, "<Impl>".to_string());
+        Some(path.with_segments(segs))
+    }
+
     /// `funcobj.graph` under `path`, or under the crate-stripped harvest
     /// spelling (`pyre_module::module::…` → `module::…`) that
     /// `harvest_hints_from_llbcs` and helper-seed registration use.
@@ -14182,14 +14574,41 @@ impl CallControl {
             && crate::model::fn_const_segments(target).is_none()
         {
             if let Some(path) = resolved_path
-                && self.has_callable_graph(path)
+                && let Some(found) = self.callable_graph_path(path)
             {
-                return Some(path.clone());
+                return Some(found);
             }
-            return self.callable_graph_path(&target.function_call_path()?);
+            if let Some(found) = self.callable_graph_path(&target.function_call_path()?) {
+                return Some(found);
+            }
+            if target.is_closure_body() {
+                return self.closure_body_alternate_callable(target);
+            }
+            return None;
         }
         let path = self.target_to_path(target)?;
         self.callable_graph_path(&path)
+    }
+
+    /// Registered graph for a closure-body FunctionPath whose harvest
+    /// spelling still carries Charon `<impl …>` tokens. lib.rs stores
+    /// that FunDecl at `for_impl_method(owner, leaf)` or at the
+    /// `identity_segments` walk with an extra `<Impl>` token.
+    fn closure_body_alternate_callable(&self, target: &CallTarget) -> Option<CallPath> {
+        let try_path = |path: &CallPath| {
+            Self::closure_body_owner_leaf_path(path)
+                .and_then(|path| self.callable_graph_path(&path))
+                .or_else(|| {
+                    Self::closure_body_impl_token_path(path)
+                        .and_then(|path| self.callable_graph_path(&path))
+                })
+        };
+        if let Some(harvest) = target.function_call_path()
+            && let Some(found) = try_path(&harvest)
+        {
+            return Some(found);
+        }
+        target.resolved_path().and_then(try_path)
     }
 
     fn stamp_method_resolved_path(
@@ -14387,9 +14806,19 @@ impl CallControl {
                 // (`lib.rs` unique_call_path). Spec `cachedgraph` copies
                 // stamp the spec leaf on that key so it aliases the copy.
                 if let Some(path) = resolved_path
-                    && self.has_callable_graph(path)
+                    && let Some(found) = self.callable_graph_path(path)
                 {
-                    return Some(path.clone());
+                    return Some(found);
+                }
+                if target.is_closure_body() {
+                    if let Some(harvest) = target.function_call_path()
+                        && let Some(found) = self.callable_graph_path(&harvest)
+                    {
+                        return Some(found);
+                    }
+                    if let Some(found) = self.closure_body_alternate_callable(target) {
+                        return Some(found);
+                    }
                 }
                 // The spelled path, even when no graph is registered:
                 // `fnaddr_for_target` and oopspec marks key on it.
@@ -14569,18 +14998,8 @@ impl CallControl {
     /// canonical seed name follows that key rather than a second runtime
     /// table entry.
     fn resolved_function_fnaddr(&self, path: &CallPath) -> Option<(CallPath, i64)> {
-        if let Some(bound) = self.function_fnaddrs.get(path).copied() {
-            return Some((path.clone(), bound.addr));
-        }
-        for alias in self.function_graphs.alias_paths(path) {
-            if alias == *path {
-                continue;
-            }
-            if let Some(bound) = self.function_fnaddrs.get(&alias).copied() {
-                return Some((alias, bound.addr));
-            }
-        }
-        None
+        self.resolved_bound_fnaddr(path)
+            .map(|(path, bound)| (path, bound.addr))
     }
 
     fn resolved_bound_fnaddr(&self, path: &CallPath) -> Option<(CallPath, BoundFnAddr)> {
@@ -14595,6 +15014,14 @@ impl CallControl {
                 return Some((alias, bound));
             }
         }
+        // Do NOT strip `__spec_*` / `__inst_*` to the unspecialized template:
+        // `lltype.py getfunctionptr(graph)` keys on the specialized graph, not
+        // the template FunctionDesc. Each monomorphized copy has its own
+        // signature/ABI; inheriting a template's C-ABI shim (e.g.
+        // `bh_execute_store_subscr` returning `i64` `1` onto
+        // `execute_store_subscr__spec_PyFrame_...` returning `StepResult` Ref)
+        // makes the blackhole's `inline_call_r_r` return a bogus integer into a
+        // Ref register and SIGSEGV on `getfield_gc`.
         None
     }
 
@@ -14632,12 +15059,84 @@ impl CallControl {
         None
     }
 
+    /// GraphStore / JitCode spelling of a symbolic fnaddr path.
+    ///
+    /// `call.py` `CallControl.get_jitcode` and `lltype.py` `getfunctionptr`
+    /// key the graph object. `GraphStore::key_for` strips a leading local
+    /// crate root and does not add one, so a harvest spelling whose FunDecl
+    /// identity is crate-prefixed is retried under each unique local root.
+    /// Two hits stay unresolved (`getfunctionptr` is one graph).
+    pub(crate) fn resolve_symbolic_fnaddr_path(&self, path: &CallPath) -> CallPath {
+        if self.fnaddr_path_owns_graph(path) {
+            return self.function_graphs.canonical_path(path);
+        }
+        let mut hits: Vec<CallPath> = Vec::new();
+        for root in crate::local_crates::local_crate_roots() {
+            if path.segments.first().is_some_and(|seg| seg == &root) {
+                continue;
+            }
+            let mut segs = Vec::with_capacity(path.segments.len() + 1);
+            segs.push(root);
+            segs.extend(path.segments.iter().cloned());
+            let candidate = path.with_segments(segs);
+            if self.fnaddr_path_owns_graph(&candidate) {
+                let canonical = self.function_graphs.canonical_path(&candidate);
+                if !hits.iter().any(|hit| hit == &canonical) {
+                    hits.push(canonical);
+                }
+            }
+        }
+        match hits.len() {
+            1 => hits.pop().expect("unique crate-prefix hit"),
+            _ => self.function_graphs.canonical_path(path),
+        }
+    }
+
+    fn fnaddr_path_owns_graph(&self, path: &CallPath) -> bool {
+        self.function_graphs.names_funcobj(path) || self.jitcode_handle(path).is_some()
+    }
+
+    /// Word-ABI string of residual calls to `path` (`"ww>w"`-style).
+    ///
+    /// Declared residual signatures (`declared_non_void_arg_classes` /
+    /// `declared_result_argclass`) win when present. A look-inside graph
+    /// leaves `return_type` unstamped; `call.py` `get_jitcode_calldescr`
+    /// still derives `NON_VOID_ARGS` / `FUNC.RESULT` from
+    /// `getfunctionptr(graph)` and stores that calldescr on the JitCode.
+    /// A body that does not lower still has the `pygraph.py` header
+    /// (`FunctionDesc` / `code.signature`); a JitCode shell without a
+    /// calldescr does not hide that header.
     pub(crate) fn calldescr_abi_for_path(&self, path: &CallPath) -> Option<String> {
-        let args = self.declared_non_void_arg_classes(path)?;
-        let result = self
-            .declared_result_argclass(path)
-            .or_else(|| self.declared_return_kind(path))?;
-        Some(calldescr_abi_string(&args, result))
+        let path = self.resolve_symbolic_fnaddr_path(path);
+        if let Some(args) = self.declared_non_void_arg_classes(&path) {
+            if let Some(result) = self
+                .declared_result_argclass(&path)
+                .or_else(|| self.declared_return_kind(&path))
+            {
+                return Some(calldescr_abi_string(&args, result));
+            }
+        }
+        if let Some(jitcode) = self.jitcode_handle(&path) {
+            if let Some(calldescr) = jitcode.calldescr.get() {
+                return Some(calldescr_abi_string(
+                    &calldescr.arg_classes,
+                    calldescr.result_type,
+                ));
+            }
+        }
+        self.header_calldescr_abi(&path)
+    }
+
+    /// `getfunctionptr(graph)` ABI from the funcobj header when the body
+    /// did not lower (`call.py` `get_jitcode_calldescr` reads `FUNC.ARGS`
+    /// / `FUNC.RESULT` off the function type, not the CFG).
+    fn header_calldescr_abi(&self, path: &CallPath) -> Option<String> {
+        let graph = self.function_graphs.funcobj_header(path)?;
+        let result = self.result_argclass_of(&graph)?;
+        Some(calldescr_abi_string(
+            &self.non_void_arg_classes_of(&graph),
+            result,
+        ))
     }
 
     fn record_fnaddr_abi_mismatch(&self, path: &CallPath, row_abi: &str, calldescr_abi: &str) {
@@ -15628,7 +16127,13 @@ impl CallControl {
     /// `guess_call_kind` classifies the call `Builtin` and the BFS does
     /// not follow it, both derived directly from `oopspec.is_some()`.
     pub fn mark_oopspec(&mut self, path: CallPath, spec: String) {
-        self.func_effects_mut(&path).oopspec = Some(spec);
+        let func = self.func_effects_mut(&path);
+        func.oopspec = Some(spec);
+        // `support.py parse_oopspec` reads `ll_func.oopspec` and
+        // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
+        // Names belong to the function, not the spec string: re-applying
+        // `oopspec` keeps `oopspec_argnames`. A later
+        // `oopspec_argnames:` token still replaces the list.
     }
 
     /// RPython: `getattr(func, 'oopspec', None)` — look up oopspec for a target.
@@ -15672,7 +16177,7 @@ impl CallControl {
     /// (the dominant case today).
     pub fn get_oopspec_argnames(&self, target: &CallTarget) -> Option<Vec<String>> {
         self.target_func_effects(target)
-            .map(|f| f.oopspec_argnames.clone())
+            .map(|f| f.recorded_oopspec_argnames())
             .filter(|names| !names.is_empty())
     }
 
@@ -17200,6 +17705,113 @@ fn user_path_behind_majit_call_target(path: &CallPath) -> Option<CallPath> {
     }
     let mut derived = path.clone();
     *derived.segments.last_mut()? = user.to_string();
+    Some(derived)
+}
+
+/// A DirectCall of a closure-body FunDecl. Residual of that FunDecl has
+/// no `getfunctionptr` (`lltype.py getfunctionptr`); when the body is
+/// not a candidate the enclosing nameable callee is the residual.
+fn graph_direct_calls_closure_body(graph: &FunctionGraph) -> bool {
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target, .. } if target.is_closure_body()
+            )
+        })
+    })
+}
+
+/// Leftover `?` diamond: FieldRead of a carrier
+/// `Result<T, E>::__discriminant` of a Call dest
+/// (`owner_is_result_of_error_carrier`). `result_exc`
+/// `rewire_result_exc_call_sites` should have turned that into
+/// `LastException`. Assembling it as `getfield_gc` of a niche-encoded
+/// Result (tag `1`) is a blackhole crash. A non-carrier `Result<T, E>`
+/// is a regular GC enum (`result_exc` leaves it) and is not this shell.
+fn graph_has_unlowered_result_exc_shell(
+    graph: &FunctionGraph,
+    error_carrier: &crate::OwnedErrorCarrierSpec,
+) -> bool {
+    if error_carrier.carrier_path.is_empty() && error_carrier.carrier_class.is_empty() {
+        return false;
+    }
+    let mut call_dests: Vec<(&crate::flowspace::model::Variable, Option<&str>)> = Vec::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let result_ty_owner = match &op.kind {
+                OpKind::Call { result_ty, .. } | OpKind::IndirectCall { result_ty, .. } => {
+                    match result_ty {
+                        crate::model::ValueType::Ref(Some(owner)) => Some(owner.as_str()),
+                        _ => None,
+                    }
+                }
+                OpKind::InlineCall { .. } | OpKind::CallResidual { .. } => None,
+                _ => continue,
+            };
+            if let Some(result) = &op.result {
+                call_dests.push((result, result_ty_owner));
+            }
+        }
+    }
+    if call_dests.is_empty() {
+        return false;
+    }
+    graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| {
+            let OpKind::FieldRead { base, field, .. } = &op.kind else {
+                return false;
+            };
+            if field.name != "__discriminant" {
+                return false;
+            }
+            let Some(owner) = field.owner_root.as_deref() else {
+                return false;
+            };
+            if !crate::front::result_exc::owner_is_core_result(owner) {
+                return false;
+            }
+            let Some((_, call_owner)) = call_dests.iter().find(|(v, _)| *v == base) else {
+                return false;
+            };
+            crate::front::result_exc::owner_is_result_of_error_carrier(owner, error_carrier)
+                || call_owner.is_some_and(|ty| {
+                    crate::front::result_exc::owner_is_result_of_error_carrier(ty, error_carrier)
+                })
+        })
+    })
+}
+
+/// `FunctionDesc.cachedgraph` / residual-inst spelling: the leaf is not
+/// the template ident (`template_callable_leaf`). Residual of that copy
+/// binds the template `getfunctionptr`; without one the enclosing
+/// nameable callee stays the residual target.
+#[cfg(test)]
+fn target_is_cachedgraph_copy(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    let Some(leaf) = segments.last() else {
+        return false;
+    };
+    let template = crate::front::clause_spec::template_callable_leaf(leaf);
+    template != leaf.as_str() && !template.is_empty()
+}
+
+/// Residual-inst / spec copies share the declaration's `func.oopspec`
+/// (`call.py` `getattr(func, 'oopspec')`; every `specialize:` copy of
+/// one function object keeps that attribute). The template is the same
+/// path with the last segment stripped of `__spec_` / `__inst_` /
+/// generic args (`template_callable_leaf`); a different function that
+/// happens to share a leaf is a different full path.
+fn user_path_behind_template_callable(path: &CallPath) -> Option<CallPath> {
+    let leaf = path.segments.last()?;
+    let template = crate::front::clause_spec::template_callable_leaf(leaf);
+    if template == leaf || template.is_empty() {
+        return None;
+    }
+    let mut derived = path.clone();
+    *derived.segments.last_mut()? = template.to_string();
     Some(derived)
 }
 
@@ -22684,6 +23296,7 @@ mod tests {
             resolved_path: Some(identity.clone()),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
+            is_closure_body: false,
         };
         let binding = cc.fnaddr_binding_for_target(&target);
         assert!(
@@ -33521,6 +34134,106 @@ mod tests {
         assert_eq!(cc.calldescr_abi_for_path(&none_path), None);
     }
 
+    /// A look-inside graph leaves `return_type` unstamped, so the declared
+    /// residual arm of `calldescr_abi_for_path` has no FUNC.RESULT. The
+    /// JitCode calldescr is `get_jitcode_calldescr` of `getfunctionptr(graph)`
+    /// and is the ABI a harvest spelling of the crate-prefixed identity uses.
+    #[test]
+    fn graph_owned_symbolic_target_gets_abi_from_graph_calldescr() {
+        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+            let mut cc = CallControl::new();
+            let identity =
+                CallPath::from_segments(["pyre_interpreter", "gateway", "look_inside_callee"]);
+            let harvest = CallPath::from_segments(["gateway", "look_inside_callee"]);
+            let mut graph = FunctionGraph::new("look_inside_callee");
+            for name in ["code", "w_func"] {
+                let arg = graph.alloc_value_var();
+                graph.push_inputarg_var(graph.startblock, arg.clone());
+                graph.push_op_with_result_var(
+                    graph.startblock,
+                    OpKind::Input {
+                        name: name.to_string(),
+                        ty: ValueType::Ref(None),
+                        class_root: None,
+                        param: None,
+                    },
+                    arg,
+                );
+            }
+            graph.set_return(graph.startblock, None);
+            cc.register_function_graph(identity.clone(), graph);
+
+            assert_eq!(cc.calldescr_abi_for_path(&identity), None);
+            assert_eq!(cc.calldescr_abi_for_path(&harvest), None);
+
+            let jitcode = cc.get_jitcode(&identity);
+            jitcode.set_calldescr(crate::jitcode::BhCallDescr::from_arg_classes(
+                "rr".to_string(),
+                'r',
+                EffectInfo::MOST_GENERAL,
+            ));
+            assert_eq!(cc.calldescr_abi_for_path(&identity), Some("ww>w".into()));
+            assert_eq!(
+                cc.calldescr_abi_for_path(&harvest),
+                Some("ww>w".into()),
+                "harvest spelling of a crate-prefixed identity sees the graph calldescr"
+            );
+        });
+    }
+
+    /// A body that does not lower is not `rffi.llexternal`: `getfunctionptr`
+    /// still names the `FunctionDesc` header (`pygraph.py` / `code.signature`).
+    /// Residual ABI is `FUNC.ARGS` / `FUNC.RESULT` on that header even when
+    /// no JitCode calldescr exists (`call.py` `get_jitcode_calldescr`).
+    #[test]
+    fn graph_owned_symbolic_target_gets_abi_from_failed_build_header() {
+        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
+            let mut cc = CallControl::new();
+            let identity =
+                CallPath::from_segments(["pyre_interpreter", "gateway", "look_inside_failed"]);
+            let harvest = CallPath::from_segments(["gateway", "look_inside_failed"]);
+            let mut header = FunctionGraph::new("look_inside_failed");
+            for name in ["code", "w_func"] {
+                let arg = header.alloc_value_var();
+                header.push_inputarg_var(header.startblock, arg.clone());
+                header.push_op_with_result_var(
+                    header.startblock,
+                    OpKind::Input {
+                        name: name.to_string(),
+                        ty: ValueType::Ref(None),
+                        class_root: None,
+                        param: None,
+                    },
+                    arg,
+                );
+            }
+            header.set_return(header.startblock, None);
+            header.residual_return_type = Some("ref".into());
+            cc.register_function_graph(
+                identity.clone(),
+                GraphSource::Lazy {
+                    graph: crate::model::LazyGraph::deferred(header, || None),
+                    transform: GraphTransform::default(),
+                },
+            );
+
+            assert!(
+                cc.function_graphs.get(&identity).is_none(),
+                "failed body leaves no graph (`LazyGraph::deferred` producing none)"
+            );
+            assert!(
+                cc.jitcode_handle(&identity).is_none(),
+                "failed body is not a JitCode subject"
+            );
+            assert_eq!(cc.calldescr_abi_for_path(&identity), Some("ww>w".into()));
+            assert_eq!(
+                cc.calldescr_abi_for_path(&harvest),
+                Some("ww>w".into()),
+                "harvest spelling of a crate-prefixed identity sees the header calldescr"
+            );
+        });
+    }
+
     #[test]
     fn direct_call_omits_actual_for_declared_void_parameter() {
         let mut cc = CallControl::new();
@@ -34547,6 +35260,232 @@ mod tests {
                 CallKind::Builtin,
             );
             assert_eq!(cc.get_oopspec(&target).as_deref(), Some("int.py_div(x, y)"),);
+        });
+    }
+
+    #[test]
+    fn get_oopspec_argnames_falls_back_to_hint_token() {
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("ll_dict_lookup_trampoline");
+        graph.func.oopspec = Some("ordereddict.lookup(d, key, hash, 0)".to_string());
+        graph
+            .hints
+            .push("oopspec_argnames:d,key,hash,flag".to_string());
+        cc.register_function_graph(
+            CallPath::from_segments(["ll_dict_lookup_trampoline"]),
+            graph,
+        );
+        let target = CallTarget::function_path(["ll_dict_lookup_trampoline"]);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn mark_decorator_hints_oopspec_keeps_funcobj_argnames() {
+        // `support.py parse_oopspec` reads `ll_func.oopspec` and
+        // `ll_func.__code__.co_varnames[:nb_args]` of one function object.
+        // Names belong to the function: re-applying oopspec keeps them.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["raw_write_f64"]);
+        cc.mark_decorator_hints(
+            &path,
+            &[
+                "oopspec:raw_write_f64(data, value)".to_string(),
+                "oopspec_argnames:data,value".to_string(),
+            ],
+        );
+        cc.mark_decorator_hints(&path, &["oopspec:raw_write_f64(p, v)".to_string()]);
+        let target = CallTarget::function_path(["raw_write_f64"]);
+        assert_eq!(
+            cc.get_oopspec(&target).as_deref(),
+            Some("raw_write_f64(p, v)")
+        );
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["data".to_string(), "value".to_string()])
+        );
+        cc.mark_decorator_hints(
+            &path,
+            &[
+                "oopspec:raw_write_f64(p, v)".to_string(),
+                "oopspec_argnames:p,v".to_string(),
+            ],
+        );
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["p".to_string(), "v".to_string()])
+        );
+    }
+
+    #[test]
+    fn get_oopspec_argnames_pairs_last_oopspec_with_its_hint_token() {
+        // `GraphStore::insert` projects `hints` onto `func`. Names belong
+        // to the function (`parse_oopspec` `co_varnames`): a later spec
+        // keeps them.
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+        ]);
+        cc.register_function_graph(CallPath::from_segments(["raw_write_f64"]), graph);
+        let target = CallTarget::function_path(["raw_write_f64"]);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["data".to_string(), "value".to_string()]),
+            "re-applying oopspec keeps the function's co_varnames"
+        );
+
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+            "oopspec_argnames:p,v".to_string(),
+        ]);
+        cc.register_function_graph(CallPath::from_segments(["raw_write_f64"]), graph);
+        assert_eq!(
+            cc.get_oopspec_argnames(&target),
+            Some(vec!["p".to_string(), "v".to_string()])
+        );
+
+        // Empty-attribute fallback: the companion after the last
+        // `oopspec:` (`recorded_oopspec_argnames`). An earlier list
+        // must not attach to a later spec that has none.
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+        ]);
+        assert!(graph.func.oopspec_argnames.is_empty());
+        let empty_attr = FuncRef::Graph(std::rc::Rc::new(graph));
+        assert!(
+            empty_attr.recorded_oopspec_argnames().is_empty(),
+            "last oopspec with no companion must not reuse an earlier list"
+        );
+
+        let mut graph = FunctionGraph::new("raw_write_f64");
+        graph.hints.extend([
+            "oopspec:raw_write_f64(data, value)".to_string(),
+            "oopspec_argnames:data,value".to_string(),
+            "oopspec:raw_write_f64(p, v)".to_string(),
+            "oopspec_argnames:p,v".to_string(),
+        ]);
+        let with_companion = FuncRef::Graph(std::rc::Rc::new(graph));
+        assert_eq!(
+            with_companion.recorded_oopspec_argnames(),
+            vec!["p".to_string(), "v".to_string()]
+        );
+    }
+
+    #[test]
+    fn guess_call_kind_oopspec_follows_trampoline_inst_leaf() {
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_lookup_trampoline__inst_i64__Pmut_Spyre__object_Cpyobject_CPyObject",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_eq!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(
+                cc.get_oopspec(&target).as_deref(),
+                Some("ordereddict.lookup(d, key, hash, 0)"),
+            );
+            assert_eq!(
+                cc.get_oopspec_argnames(&target),
+                Some(vec![
+                    "d".to_string(),
+                    "key".to_string(),
+                    "hash".to_string(),
+                    "flag".to_string()
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn guess_call_kind_oopspec_follows_spec_copy_of_same_template() {
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_lookup_trampoline__spec_ObjectKey_deadbeef",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_eq!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(
+                cc.get_oopspec(&target).as_deref(),
+                Some("ordereddict.lookup(d, key, hash, 0)"),
+            );
+        });
+    }
+
+    #[test]
+    fn guess_call_kind_spec_copy_does_not_alias_a_different_template() {
+        // `ll_dict_grow_orig__spec_ObjectKey` is a specialize: copy of
+        // `ll_dict_grow_orig`, not of the lookup trampoline. Leaf-only
+        // fallback used to attach `ordereddict.lookup` to that graph
+        // (`history.getkind` of an `Entry` Struct). Full-path identity
+        // keeps the template's own module path.
+        let mut cc = CallControl::new();
+        cc.mark_oopspec(
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
+            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+        );
+        let target = CallTarget::function_path([
+            "pyre_object",
+            "rordereddict",
+            "ll_dict_grow_orig__spec_ObjectKey_deadbeef",
+        ]);
+        crate::local_crates::with_local_crate_root("pyre_object", || {
+            assert_ne!(
+                cc.guess_call_kind(&direct_call_op(target.clone())),
+                CallKind::Builtin,
+            );
+            assert_eq!(cc.get_oopspec(&target), None);
         });
     }
 
@@ -40929,6 +41868,1155 @@ mod tests {
             Some(vec![nested.clone()]),
             "emit must resolve the stamped nested closure, not residualize it"
         );
+    }
+
+    /// DirectCall of a capturing-closure body through a wrapper, spelled as
+    /// harvest `…::<impl FnOnce<…>>::call_once` while the graph is stored
+    /// only at `for_impl_method(owner, leaf)`. `guess_call_kind` must be
+    /// `regular` (`call.py` `is_candidate`); a residual of that FunDecl
+    /// has no `getfunctionptr`.
+    #[test]
+    fn capturing_closure_through_wrapper_is_regular_not_residual() {
+        let mut cc = CallControl::new();
+        let owner = "gateway::builtin_code_fastcall_1::closure";
+        let body_path = CallPath::for_impl_method(owner, "call_once");
+        let harvest_segs = [
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ];
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path.clone(), body);
+        let target = CallTarget::function_path(harvest_segs).with_closure_body();
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling("builtin_code_fastcall_1", target),
+        );
+        cc.mark_portal(wrapper.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(
+            cc.is_candidate(&body_path),
+            "closure body registered at for_impl_method must be a candidate"
+        );
+        let wrapper_graph = cc
+            .function_graphs
+            .get(&wrapper)
+            .expect("wrapper graph")
+            .clone();
+        let op = &wrapper_graph.block(wrapper_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Regular,
+            "DirectCall of the closure body must be regular, not residual"
+        );
+        assert_eq!(
+            cc.graphs_from(op),
+            Some(vec![body_path.clone()]),
+            "graphs_from must name the for_impl_method graph"
+        );
+
+        let mut residual_names_closure_body = false;
+        let candidates: Vec<CallPath> = cc.candidate_graphs().iter().cloned().collect();
+        for path in &candidates {
+            let Some(graph) = cc.function_graphs.get(path) else {
+                continue;
+            };
+            for block in &graph.blocks {
+                for op in &block.operations {
+                    let OpKind::Call { target, .. } = &op.kind else {
+                        continue;
+                    };
+                    if cc.guess_call_kind(op) == CallKind::Residual && target.is_closure_body() {
+                        residual_names_closure_body = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !residual_names_closure_body,
+            "no residual call may name a closure-body FunDecl"
+        );
+
+        let config = crate::codewriter::jtransform::GraphTransformConfig::default();
+        let transformed = crate::codewriter::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&wrapper_graph);
+        let mut leftover_direct = false;
+        let mut saw_residual = false;
+        let mut saw_inline = false;
+        for block in &transformed.graph.blocks {
+            for op in &block.operations {
+                match &op.kind {
+                    OpKind::Call { target, .. } if target.is_closure_body() => {
+                        leftover_direct = true;
+                    }
+                    OpKind::CallResidual { .. } => saw_residual = true,
+                    OpKind::InlineCall { .. } => saw_inline = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_inline && !leftover_direct && !saw_residual,
+            "wrapper must lower the closure-body call to inline_call, not leftover DirectCall or residual"
+        );
+    }
+
+    /// `identity_segments` stores `<Impl>` before the trait-impl identity
+    /// segment. Harvest `spec_segments` omits it. The DirectCall is still
+    /// `regular` (`call.py` `is_candidate`).
+    #[test]
+    fn capturing_closure_identity_impl_token_is_regular_not_residual() {
+        let mut cc = CallControl::new();
+        let harvest_segs = [
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ];
+        let identity_segs = [
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<Impl>",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ];
+        let identity_path = CallPath::from_segments(identity_segs);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(identity_path.clone(), body);
+        let target = CallTarget::function_path(harvest_segs).with_closure_body();
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling("builtin_code_fastcall_1", target),
+        );
+        cc.mark_portal(wrapper.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(
+            cc.is_candidate(&identity_path),
+            "closure body registered at identity_segments must be a candidate"
+        );
+        let wrapper_graph = cc
+            .function_graphs
+            .get(&wrapper)
+            .expect("wrapper graph")
+            .clone();
+        let op = &wrapper_graph.block(wrapper_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Regular,
+            "harvest DirectCall of the identity-registered closure body must be regular"
+        );
+        assert_eq!(cc.graphs_from(op), Some(vec![identity_path]));
+    }
+
+    /// A wrapper that DirectCalls a closure-body FunDecl with no graph
+    /// is not a candidate. Residual `getfunctionptr` cannot bind that
+    /// FunDecl; the wrapper stays the residual target. No host fnaddr
+    /// on the wrapper is required: a spec `cachedgraph` copy is the
+    /// same FunctionDesc.
+    #[test]
+    fn capturing_closure_unbound_poisons_enclosing_wrapper() {
+        let mut cc = CallControl::new();
+        let harvest_segs = [
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ];
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["gateway", "builtin_code_fastcall_1"]),
+            ),
+        );
+        let target = CallTarget::function_path(harvest_segs).with_closure_body();
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling("builtin_code_fastcall_1", target),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "wrapper with an unbound closure-body DirectCall must not stay a candidate"
+        );
+
+        let mut residual_names_closure_body = false;
+        let candidates: Vec<CallPath> = cc.candidate_graphs().iter().cloned().collect();
+        for path in &candidates {
+            let Some(graph) = cc.function_graphs.get(path) else {
+                continue;
+            };
+            for block in &graph.blocks {
+                for op in &block.operations {
+                    let OpKind::Call { target, .. } = &op.kind else {
+                        continue;
+                    };
+                    if cc.guess_call_kind(op) == CallKind::Residual && target.is_closure_body() {
+                        residual_names_closure_body = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !residual_names_closure_body,
+            "no residual call may name a closure-body FunDecl"
+        );
+    }
+
+    /// Wrapper → spec `cachedgraph` copy (`leaf__spec_closure_<hash>`) →
+    /// capturing-closure body. The spec copy is a candidate and the
+    /// wrapper's DirectCall is `regular`. Residual of that copy has no
+    /// `getfunctionptr`.
+    #[test]
+    fn capturing_closure_spec_copy_through_wrapper_is_regular() {
+        let mut cc = CallControl::new();
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let spec = CallPath::from_segments([
+            "host_seam_stub",
+            "catch_sandbox_stub__spec_closure_deadbeef",
+        ]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path.clone(), body);
+        let body_target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        cc.register_function_graph(
+            spec.clone(),
+            graph_calling("catch_sandbox_stub__spec_closure_deadbeef", body_target),
+        );
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling(
+                "builtin_code_fastcall_1",
+                CallTarget::function_path([
+                    "host_seam_stub",
+                    "catch_sandbox_stub__spec_closure_deadbeef",
+                ]),
+            ),
+        );
+        cc.mark_portal(wrapper.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(
+            cc.is_candidate(&spec),
+            "spec cachedgraph copy that DirectCalls a closure body must be a candidate"
+        );
+        let wrapper_graph = cc
+            .function_graphs
+            .get(&wrapper)
+            .expect("wrapper graph")
+            .clone();
+        let op = &wrapper_graph.block(wrapper_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Regular,
+            "wrapper DirectCall of the spec copy must be regular, not residual"
+        );
+        assert_eq!(cc.graphs_from(op), Some(vec![spec.clone()]));
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl or its spec copy"
+        );
+    }
+
+    /// `StopAtXPolicy.look_inside_function` declines the spec copy by
+    /// `graph.name`. The copy is not a candidate (`call.py
+    /// CallControl.find_all_graphs` / `policy.py look_inside_graph`).
+    /// Residual of that copy has no `getfunctionptr`; the enclosing
+    /// nameable wrapper is the residual target.
+    #[test]
+    fn capturing_closure_spec_copy_declined_by_stop_at_x_poisons_wrapper() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let spec_name = "catch_sandbox_stub__spec_closure_deadbeef";
+        let spec = CallPath::from_segments(["host_seam_stub", spec_name]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+        let body_target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        cc.register_function_graph(spec.clone(), graph_calling(spec_name, body_target));
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling(
+                "builtin_code_fastcall_1",
+                CallTarget::function_path(["host_seam_stub", spec_name]),
+            ),
+        );
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["gateway", "builtin_code_fastcall_1"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::StopAtXPolicy::new(vec![spec_name.to_string()]);
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&spec),
+            "StopAtXPolicy must residualize a spec copy it declines"
+        );
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "enclosing nameable wrapper of an unbindable spec residual is not a candidate"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "portal residualizes the nameable wrapper"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl or its spec copy"
+        );
+    }
+
+    /// A closure body rejected by `StopAtXPolicy.look_inside_function` is
+    /// not a candidate (`call.py CallControl.find_all_graphs` /
+    /// `policy.py look_inside_graph`). Residual of that FunDecl has no
+    /// `getfunctionptr`; the enclosing nameable graph is not a candidate
+    /// either (`poison_unbound_closure_residuals`).
+    #[test]
+    fn stop_at_x_declined_closure_body_poisons_enclosing_graph() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path.clone(), body);
+        let target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling("builtin_code_fastcall_1", target),
+        );
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["gateway", "builtin_code_fastcall_1"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::StopAtXPolicy::new(vec!["call_once".to_string()]);
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&body_path),
+            "StopAtXPolicy-declined closure body is not a candidate"
+        );
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "enclosing nameable graph of a declined closure body is not a candidate"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "portal residualizes the nameable wrapper"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl"
+        );
+    }
+
+    /// A closure body with `_gctransformer_hint_close_stack_` is
+    /// classified residual (`call.py CallControl.guess_call_kind`) and
+    /// the enclosing nameable graph is not a candidate
+    /// (`poison_unbound_closure_residuals`).
+    #[test]
+    fn close_stack_closure_body_is_residual_and_poisons_enclosing_graph() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.func.close_stack = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path.clone(), body);
+        cc.mark_close_stack(body_path.clone());
+        let target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling("builtin_code_fastcall_1", target),
+        );
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["gateway", "builtin_code_fastcall_1"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&body_path),
+            "close_stack closure body is not a candidate"
+        );
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "enclosing nameable graph of a close_stack closure is not a candidate"
+        );
+        let wrapper_graph = cc
+            .function_graphs
+            .get(&wrapper)
+            .expect("wrapper graph")
+            .clone();
+        let op = &wrapper_graph.block(wrapper_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "close_stack classifier fires before candidacy (`call.py guess_call_kind`)"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let wrapper_op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(wrapper_op),
+            CallKind::Residual,
+            "portal residualizes the nameable wrapper"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl"
+        );
+    }
+
+    /// Spec copy DirectCalls a closure body but `_jit_look_inside_` is
+    /// false, so it is not a candidate. Residual of that copy has no
+    /// `getfunctionptr`; the enclosing nameable wrapper is the residual
+    /// target. A graphless spec copy of a different template does not
+    /// poison its caller.
+    #[test]
+    fn capturing_closure_unbound_spec_copy_poisons_enclosing_wrapper() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let spec = CallPath::from_segments([
+            "host_seam_stub",
+            "catch_sandbox_stub__spec_closure_deadbeef",
+        ]);
+        let from_caller = CallPath::from_segments(["display", "exception_descr_str_wtf8"]);
+        let mut portal_graph = FunctionGraph::new("dispatch");
+        portal_graph
+            .block_mut(portal_graph.startblock)
+            .operations
+            .push(direct_call_op(CallTarget::function_path([
+                "gateway",
+                "builtin_code_fastcall_1",
+            ])));
+        portal_graph
+            .block_mut(portal_graph.startblock)
+            .operations
+            .push(direct_call_op(CallTarget::function_path([
+                "display",
+                "exception_descr_str_wtf8",
+            ])));
+        cc.register_function_graph(portal.clone(), portal_graph);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+        let body_target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        let mut spec_graph =
+            graph_calling("catch_sandbox_stub__spec_closure_deadbeef", body_target);
+        spec_graph.func.jit_look_inside = Some(false);
+        cc.register_function_graph(spec.clone(), spec_graph);
+        cc.register_function_graph(
+            wrapper.clone(),
+            graph_calling(
+                "builtin_code_fastcall_1",
+                CallTarget::function_path([
+                    "host_seam_stub",
+                    "catch_sandbox_stub__spec_closure_deadbeef",
+                ]),
+            ),
+        );
+        cc.register_function_graph(
+            from_caller.clone(),
+            graph_calling(
+                "exception_descr_str_wtf8",
+                CallTarget::function_path(["core", "from__spec_i64_deadbeef"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&spec),
+            "dont_look_inside spec copy is not a candidate"
+        );
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "wrapper that DirectCalls an unbound spec copy must not stay a candidate"
+        );
+        assert!(
+            cc.is_candidate(&from_caller),
+            "caller of a graphless spec copy that does not DirectCall a closure stays a candidate"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let wrapper_op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(wrapper_op),
+            CallKind::Residual,
+            "portal residualizes the nameable wrapper, not the spec copy"
+        );
+    }
+
+    /// Leftover `?` diamond on the nameable wrapper: FieldRead of
+    /// `Result.__discriminant` of a Call dest. The wrapper cannot lower
+    /// as jitcode; residual is that nameable graph, not the closure body.
+    #[test]
+    fn leftover_result_exc_shell_keeps_nameable_wrapper_residual() {
+        let mut cc = CallControl::new();
+        cc.set_error_carrier(crate::OwnedErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError".into(),
+            carrier_class: "PyError".into(),
+            ..Default::default()
+        });
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let wrapper = CallPath::from_segments(["gateway", "builtin_code_fastcall_1"]);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+        let body_target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        let mut wrapper_graph = FunctionGraph::new("builtin_code_fastcall_1");
+        let start = wrapper_graph.startblock;
+        let dest = wrapper_graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["gateway", "builtin_code_check_receiver"]),
+                    args: vec![],
+                    result_ty: crate::model::ValueType::Ref(Some(
+                        "core::result::Result<(),PyError>".into(),
+                    )),
+                },
+                true,
+            )
+            .expect("call dest");
+        wrapper_graph
+            .block_mut(start)
+            .operations
+            .push(SpaceOperation {
+                result: Some(crate::flowspace::model::Variable::new()),
+                kind: OpKind::FieldRead {
+                    base: dest,
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<(),PyError>".into()),
+                    ),
+                    ty: crate::model::ValueType::Int,
+                    pure: true,
+                },
+            });
+        wrapper_graph
+            .block_mut(start)
+            .operations
+            .push(direct_call_op(body_target));
+        cc.register_function_graph(wrapper.clone(), wrapper_graph);
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["gateway", "builtin_code_fastcall_1"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&wrapper),
+            "wrapper with leftover Result.__discriminant of a Call dest must not stay a candidate"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let wrapper_op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(wrapper_op),
+            CallKind::Residual,
+            "portal residualizes the nameable wrapper, not the closure body"
+        );
+    }
+
+    /// A `Result<T, E>` whose error type `E` is NOT the error carrier (e.g.
+    /// `Result<i64, DictKeyError>` in `w_dict_delitem_checked`) is a regular
+    /// GC-managed Rust enum, not an unlowered `result_exc` shell; BFS must
+    /// keep its caller a candidate.
+    #[test]
+    fn non_carrier_result_discriminant_stays_candidate() {
+        let mut cc = CallControl::new();
+        cc.set_error_carrier(crate::OwnedErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError".into(),
+            carrier_class: "PyError".into(),
+            ..Default::default()
+        });
+        let portal = CallPath::from_segments(["baseobjspace", "dict_delitem"]);
+        let callee = CallPath::from_segments(["dictmultiobject", "w_dict_delitem_checked"]);
+        let mut callee_graph = FunctionGraph::new("w_dict_delitem_checked");
+        let start = callee_graph.startblock;
+        let dest = callee_graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["dictmultiobject", "hash_key_checked"]),
+                    args: vec![],
+                    result_ty: crate::model::ValueType::Ref(Some(
+                        "core::result::Result<i64,pyre_object::dictmultiobject::DictKeyError>"
+                            .into(),
+                    )),
+                },
+                true,
+            )
+            .expect("call dest");
+        callee_graph
+            .block_mut(start)
+            .operations
+            .push(SpaceOperation {
+                result: Some(crate::flowspace::model::Variable::new()),
+                kind: OpKind::FieldRead {
+                    base: dest,
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some(
+                            "core::result::Result<i64,pyre_object::dictmultiobject::DictKeyError>"
+                                .into(),
+                        ),
+                    ),
+                    ty: crate::model::ValueType::Int,
+                    pure: true,
+                },
+            });
+        callee_graph.set_return(start, None);
+        cc.register_function_graph(callee.clone(), callee_graph);
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dict_delitem",
+                CallTarget::function_path(["dictmultiobject", "w_dict_delitem_checked"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(
+            cc.is_candidate(&callee),
+            "callee matching Result<_, DictKeyError> must stay a candidate"
+        );
+        let portal_graph = cc
+            .function_graphs
+            .get(&portal)
+            .expect("portal graph")
+            .clone();
+        let op = &portal_graph.block(portal_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Regular,
+            "dict_delitem call of w_dict_delitem_checked must be inline_call (Regular)"
+        );
+    }
+
+    /// A nameable callee that DirectCalls a closure body and is not a
+    /// candidate (`_jit_look_inside_` false) stays the residual target
+    /// of its callers (`getfunctionptr` of that funcobj). Poison does
+    /// not climb through it onto the caller (`warmspot.py
+    /// check_access_directly_sanity`).
+    #[test]
+    fn nameable_callee_direct_calling_closure_does_not_poison_caller() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let caller = CallPath::from_segments(["call", "call_args"]);
+        let nameable = CallPath::from_segments(["executioncontext", "c_call_trace"]);
+        let body_path =
+            CallPath::for_impl_method("gateway::builtin_code_fastcall_1::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+        let body_target = CallTarget::function_path([
+            "gateway",
+            "builtin_code_fastcall_1",
+            "closure",
+            "<impl core::ops::function::FnOnce<pyre_interpreter::gateway::builtin_code_fastcall_1::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        let mut nameable_graph = graph_calling("c_call_trace", body_target);
+        nameable_graph.func.jit_look_inside = Some(false);
+        cc.register_function_graph(nameable.clone(), nameable_graph);
+        cc.register_function_graph(
+            caller.clone(),
+            graph_calling(
+                "call_args",
+                CallTarget::function_path(["executioncontext", "c_call_trace"]),
+            ),
+        );
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling("dispatch", CallTarget::function_path(["call", "call_args"])),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            !cc.is_candidate(&nameable),
+            "dont_look_inside nameable callee is not a candidate"
+        );
+        assert!(
+            cc.is_candidate(&caller),
+            "caller of a nameable residual that DirectCalls a closure stays a candidate"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no residual call may name a closure-body FunDecl"
+        );
+        let caller_graph = cc
+            .function_graphs
+            .get(&caller)
+            .expect("caller graph")
+            .clone();
+        let op = &caller_graph.block(caller_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "caller residualizes the nameable callee, not the closure body"
+        );
+    }
+
+    /// `jit_ll_arraycopy`: nameable residual whose body DirectCalls a
+    /// closure. Residual `getfunctionptr` binds the helper. Transform
+    /// of the caller must emit `CallResidual`, not panic as if the
+    /// helper were an unbindable spec `cachedgraph` copy.
+    #[test]
+    fn nameable_helper_direct_calling_closure_residualizes_without_panic() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let caller = CallPath::from_segments(["rstr", "copy_string_contents"]);
+        let helper = CallPath::from_segments(["rlib", "jit_ll_arraycopy"]);
+        let body_path = CallPath::for_impl_method("rlib::jit_ll_arraycopy::closure", "call_once");
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+        let body_target = CallTarget::function_path([
+            "rlib",
+            "jit_ll_arraycopy",
+            "closure",
+            "<impl core::ops::function::FnOnce<rlib::jit_ll_arraycopy::closure,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        let mut helper_graph = graph_calling("jit_ll_arraycopy", body_target);
+        helper_graph.func.jit_look_inside = Some(false);
+        cc.register_function_graph(helper.clone(), helper_graph);
+        cc.register_function_graph(
+            caller.clone(),
+            graph_calling(
+                "copy_string_contents",
+                CallTarget::function_path(["rlib", "jit_ll_arraycopy"]),
+            ),
+        );
+        cc.register_function_graph(
+            portal.clone(),
+            graph_calling(
+                "dispatch",
+                CallTarget::function_path(["rstr", "copy_string_contents"]),
+            ),
+        );
+        cc.mark_portal(portal.clone());
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(
+            !cc.is_candidate(&helper),
+            "dont_look_inside nameable helper is not a candidate"
+        );
+        assert!(
+            cc.is_candidate(&caller),
+            "caller of a nameable residual stays a candidate"
+        );
+        let caller_graph = cc
+            .function_graphs
+            .get(&caller)
+            .expect("caller graph")
+            .clone();
+        let op = &caller_graph.block(caller_graph.startblock).operations[0];
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "caller residualizes jit_ll_arraycopy, not the closure body"
+        );
+        assert!(
+            !cc.residual_names_unbindable_closure(
+                op,
+                match &op.kind {
+                    OpKind::Call { target, .. } => target,
+                    _ => panic!("caller DirectCalls the helper"),
+                }
+            ),
+            "nameable helper residual is bindable"
+        );
+
+        let config = crate::codewriter::jtransform::GraphTransformConfig::default();
+        let transformed = crate::codewriter::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller_graph);
+        let mut saw_residual = false;
+        for block in &transformed.graph.blocks {
+            for op in &block.operations {
+                if matches!(op.kind, OpKind::CallResidual { .. }) {
+                    saw_residual = true;
+                }
+                if let OpKind::Call { target, .. } = &op.kind {
+                    assert!(
+                        !target.is_closure_body(),
+                        "leftover DirectCall must not name a closure-body FunDecl"
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_residual,
+            "caller must lower the nameable helper to residual_call"
+        );
+    }
+
+    /// A monomorphized `__spec_*` JitCode must not inherit a host fnaddr
+    /// registered on the unspecialized template name (`lltype.py
+    /// getfunctionptr(graph)` keys on the specific graph, not the template).
+    /// Inheriting `bh_execute_store_subscr` (returning `i64` `1`) onto
+    /// `execute_store_subscr__spec_PyFrame_...` (returning `StepResult` Ref)
+    /// caused the blackhole's `inline_call_r_r` to store `1` in a Ref register
+    /// and SIGSEGV on `getfield_gc`.
+    #[test]
+    fn spec_jitcode_does_not_inherit_template_fnaddr() {
+        let mut cc = CallControl::new();
+        let template = CallPath::from_segments(["pyopcode", "execute_store_subscr"]);
+        let spec = CallPath::from_segments([
+            "pyopcode",
+            "execute_store_subscr__spec_PyFrame_58d6df4a2f098afa",
+        ]);
+        cc.register_function_fnaddr(template, 0x1234_5678);
+        cc.register_function_graph(
+            spec.clone(),
+            FunctionGraph::new("execute_store_subscr__spec_PyFrame_58d6df4a2f098afa"),
+        );
+
+        let jc = cc.get_jitcode(&spec);
+        assert_ne!(
+            jc.fnaddr, 0x1234_5678,
+            "spec JitCode must not bind the unspecialized template's fnaddr"
+        );
+        assert!(
+            matches!(
+                jc.fnaddr_reloc,
+                Some(crate::jitcode::ConstIRelocKind::FnAddr { symbolic: true, .. })
+            ),
+            "spec JitCode without its own fnaddr must stay symbolic so blackhole interprets it, got {:?}",
+            jc.fnaddr_reloc
+        );
+    }
+
+    /// A non-portal `{name}__AccessDirect_None` callee whose body DirectCalls
+    /// an unbindable spec `cachedgraph` closure wrapper (`Result::map_err`
+    /// with a drop-bearing closure) must be poisoned, with its caller
+    /// retargeted back to the non-AccessDirect origin (`warmspot.py
+    /// check_access_directly_sanity` / `call.py guess_call_kind`).
+    #[test]
+    fn poisoned_access_direct_callee_retargets_caller_to_regular_origin() {
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["eval", "dispatch"]);
+        let handler = CallPath::from_segments(["pyopcode", "execute_get_anext"]);
+        let handler_ad = access_directly_path(&handler);
+        let helper = CallPath::from_segments(["eval", "get_anext"]);
+        let helper_ad = access_directly_path(&helper);
+        let map_err = CallPath::from_segments(["result", "Result", "map_err__spec_closure_1_abcd"]);
+        let body_path = CallPath::for_impl_method("eval::get_anext::closure_1", "call_once");
+
+        let mut body = FunctionGraph::new("call_once");
+        body.func.is_closure_body = true;
+        body.notes.push(crate::decline::UNLOWERED_USER_DROP.into());
+        body.set_return(body.startblock, None);
+        cc.register_function_graph(body_path, body);
+
+        let body_target = CallTarget::function_path([
+            "eval",
+            "get_anext",
+            "closure_1",
+            "<impl core::ops::function::FnOnce<eval::get_anext::closure_1,()>>",
+            "call_once",
+        ])
+        .with_closure_body();
+        cc.register_function_graph(map_err.clone(), graph_calling("map_err", body_target));
+
+        let mut helper_graph = graph_calling(
+            "get_anext",
+            CallTarget::function_path(["result", "Result", "map_err__spec_closure_1_abcd"]),
+        );
+        let helper_frame = helper_graph.alloc_value_var();
+        helper_graph
+            .block_mut(helper_graph.startblock)
+            .inputargs
+            .push(helper_frame);
+        cc.register_function_graph(helper.clone(), helper_graph);
+
+        let mut handler_graph = FunctionGraph::new("execute_get_anext");
+        let handler_frame = handler_graph.alloc_value_var();
+        let handler_entry = handler_graph.startblock;
+        handler_graph
+            .block_mut(handler_entry)
+            .inputargs
+            .push(handler_frame.clone());
+        handler_graph
+            .block_mut(handler_entry)
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(["eval", "get_anext"]),
+                    args: crate::model::call_args([handler_frame]),
+                    result_ty: ValueType::Void,
+                },
+            });
+        cc.register_function_graph(handler.clone(), handler_graph);
+
+        let mut portal_graph = FunctionGraph::new("dispatch");
+        let portal_entry = portal_graph.startblock;
+        let frame = portal_graph.alloc_value_var();
+        let hinted = portal_graph.alloc_value_var();
+        portal_graph
+            .block_mut(portal_entry)
+            .inputargs
+            .push(frame.clone());
+        portal_graph
+            .block_mut(portal_entry)
+            .operations
+            .push(SpaceOperation {
+                result: Some(hinted.clone()),
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(["hint_access_directly"]),
+                    args: crate::model::call_args([frame]),
+                    result_ty: ValueType::Ref(None),
+                },
+            });
+        portal_graph
+            .block_mut(portal_entry)
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(["pyopcode", "execute_get_anext"]),
+                    args: crate::model::call_args([hinted]),
+                    result_ty: ValueType::Void,
+                },
+            });
+        cc.register_function_graph(portal.clone(), portal_graph);
+        cc.mark_portal(portal.clone());
+
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_all_graphs(&mut policy);
+
+        assert!(cc.is_candidate(&portal), "portal stays a candidate");
+        assert!(
+            cc.is_candidate(&handler_ad),
+            "enclosing AccessDirect handler stays a candidate"
+        );
+        assert!(
+            !cc.is_candidate(&map_err),
+            "spec cachedgraph copy calling drop-bearing closure is poisoned"
+        );
+        assert!(
+            !cc.is_candidate(&helper_ad),
+            "AccessDirect helper calling poisoned spec cachedgraph copy is poisoned"
+        );
+        assert!(
+            !cc.is_candidate(&helper),
+            "regular origin helper is not a candidate"
+        );
+        assert_eq!(
+            cc.function_graphs
+                .get(&helper)
+                .expect("origin helper graph")
+                .func
+                .jit_look_inside,
+            Some(false),
+            "poisoned AccessDirect origin gets jit_look_inside = Some(false)"
+        );
+
+        let handler_graph = cc
+            .function_graphs
+            .get(&handler_ad)
+            .expect("handler AccessDirect graph")
+            .clone();
+        let op = &handler_graph.block(handler_graph.startblock).operations[0];
+        let OpKind::Call { target, .. } = &op.kind else {
+            panic!("handler must still call helper");
+        };
+        assert_eq!(
+            cc.direct_callee_graph_path(target, None),
+            Some(helper.clone()),
+            "handler call must be retargeted from AccessDirect copy back to regular origin"
+        );
+        assert_eq!(
+            cc.guess_call_kind(op),
+            CallKind::Residual,
+            "handler residualizes the nameable regular origin"
+        );
+        assert!(
+            !candidate_residual_names_closure_or_spec(&cc),
+            "no candidate residual call may name a closure-body or unbindable spec copy"
+        );
+    }
+
+    fn candidate_residual_names_closure_or_spec(cc: &CallControl) -> bool {
+        let candidates: Vec<CallPath> = cc.candidate_graphs().iter().cloned().collect();
+        for path in &candidates {
+            let Some(graph) = cc.function_graphs.get(path) else {
+                continue;
+            };
+            for block in &graph.blocks {
+                for op in &block.operations {
+                    let OpKind::Call { target, .. } = &op.kind else {
+                        continue;
+                    };
+                    if cc.guess_call_kind(op) != CallKind::Residual {
+                        continue;
+                    }
+                    if target.is_closure_body() {
+                        return true;
+                    }
+                    if target_is_cachedgraph_copy(target)
+                        && cc.callee_direct_calls_closure_body(target)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Two impl methods that share a leaf must not resolve to each other.
