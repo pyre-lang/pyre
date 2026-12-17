@@ -1782,7 +1782,8 @@ fn entry_typevar_transparent_rawptr_spelling(
     let idx = typevar_bound_index(inner)? as usize;
     let arg = subst.get(idx)?;
     let arg = strip_ty_indirections(arg, llbc)?;
-    let arg = type_node_peel_aliases(arg, llbc)?;
+    let arg_peeled = type_node_peel_aliases_subst(arg, llbc)?;
+    let arg = arg_peeled.as_ref();
     let decl = llbc.type_by_id(adt_node_def_id(arg)?)?;
     let mut spelling = transparent_rawptr_field_spelling(decl, arg, llbc, tombstoned)?;
     for prefix in prefixes.iter().rev() {
@@ -3733,8 +3734,10 @@ fn transparent_inner_field_layout_spelling(
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
     let node = tyref_node(field_ty, llbc)?;
-    let peeled = type_node_peel_aliases(node, llbc)
-        .cloned()
+    // A generic alias field is the denoted type (`Bookkeeper.getdesc`).
+    // An arity mismatch keeps the use-site node rather than an open body.
+    let peeled = type_node_peel_aliases_subst(node, llbc)
+        .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|| node.clone());
     let peeled_ty = TyRef::Other(peeled.into());
     let layout = tyref_to_field_layout_string_with(
@@ -7622,15 +7625,28 @@ fn exact_layout_from_charon(
 }
 
 /// The `Adt` node a type-alias body names, after hash-cons / nested-alias peels.
+///
+/// A generic alias in that body is the denoted class with the body's
+/// arguments (`Bookkeeper.getdesc`, [`type_node_peel_aliases_subst`]).
+/// A non-generic alias borrows that `Adt` map. A substitution owns it.
 fn alias_target_adt<'a>(
     body: &'a serde_json::Value,
     llbc: &'a Llbc,
-) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+) -> Option<std::borrow::Cow<'a, serde_json::Map<String, serde_json::Value>>> {
     let ty = body.get("aliased_ty").unwrap_or(body);
-    type_node_peel_aliases(ty, llbc)?
-        .as_object()?
-        .get("Adt")?
-        .as_object()
+    match type_node_peel_aliases_subst(ty, llbc)? {
+        std::borrow::Cow::Borrowed(peeled) => {
+            let adt = peeled.as_object()?.get("Adt")?.as_object()?;
+            Some(std::borrow::Cow::Borrowed(adt))
+        }
+        std::borrow::Cow::Owned(mut peeled) => {
+            let adt = peeled.as_object_mut()?.remove("Adt")?;
+            match adt {
+                serde_json::Value::Object(map) => Some(std::borrow::Cow::Owned(map)),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// A type alias to a generic struct is rustc's layout of one monomorphization.
@@ -7688,6 +7704,7 @@ fn register_alias_instantiation_layouts(
         let Some(adt) = alias_target_adt(body, llbc) else {
             continue;
         };
+        let adt = adt.as_ref();
         let Some(target_id) = type_decl_ref_adt_id(adt) else {
             continue;
         };

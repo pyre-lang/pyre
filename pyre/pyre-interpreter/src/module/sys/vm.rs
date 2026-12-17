@@ -1540,7 +1540,7 @@ fn sys_unraisablehook(args: &[PyObjectRef]) -> crate::PyResult {
     // `extra_line` is a hidden field whose `_structseq.py` default is
     // `make_none`; `text_w` rejects that `None`.
     let w_extra_line = pyre_object::with_roots!(w_object, w_tb, w_type, w_value => crate::baseobjspace::getattr_str(w_hookargs, "extra_line"))?;
-    let extra_line = crate::baseobjspace::text_wtf8_w(w_extra_line)?.to_wtf8_buf();
+    let extra_line = pyre_object::with_roots!(w_object, w_tb, w_type, w_value => crate::baseobjspace::text_wtf8_w(w_extra_line))?.to_wtf8_buf();
     crate::PyError::write_unraisable_default(
         w_none(),
         w_type,

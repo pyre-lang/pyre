@@ -224,9 +224,7 @@ fn get_attr_elidable(lib: &W_LibObject, w_attr: PyObjectRef) -> Result<PyObjectR
 #[majit_macros::dont_look_inside]
 fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObjectRef>, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let lib_slot = roots.base();
-    let _ = roots.pin_root(w_lib);
-    let _ = roots.pin_root(w_attr);
+    let lib_slot = roots.pin_roots(&[w_lib, w_attr]);
     let w_attr = || roots.get(lib_slot + 1);
     let attr = pyre_interpreter::baseobjspace::text_w(w_attr())?.to_string();
     let attr = attr.as_str();
@@ -283,7 +281,9 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
                     ctx.types,
                     parse_c_type::getarg(g.type_op),
                 )?;
-                let ct = ctypeobj::ctype_arg(w_ct)?;
+                let ct_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = roots.pin_root(w_ct);
+                let ct = ctypeobj::ctype_arg(roots.get(ct_slot))?;
                 let g_size = g.size_or_direct_fn as isize as i64;
                 if g_size != ct.size && g_size != 0 && ct.size > 0 {
                     return Err(ffi_obj::ffi_error(format!(
@@ -291,8 +291,6 @@ fn build_attr(w_lib: PyObjectRef, w_attr: PyObjectRef) -> Result<Option<PyObject
                         ct.size
                     )));
                 }
-                let ct_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = roots.pin_root(w_ct);
                 let ptr = if g.address.is_null() {
                     cdlopen_fetch(roots.get(lib_slot), attr)?
                 } else {
@@ -377,10 +375,8 @@ fn get_attr(
     is_getattr: bool,
 ) -> Result<PyObjectRef, PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let lib_slot = roots.base();
-    let _ = roots.pin_root(w_lib);
+    let lib_slot = roots.pin_roots(&[w_lib, w_attr]);
     let attr_slot = lib_slot + 1;
-    let _ = roots.pin_root(w_attr);
     // `_get_attr` does `space.text_w` then `_get_attr_elidable`. The type
     // check is `isinstance` (`expect_str`); `text_w`'s UTF-8 scan
     // (`w_str_first_surrogate`, `@jit.dont_look_inside`) stays off this

@@ -1,4 +1,4 @@
-# pyre-check: max-pypy-ratio=8
+# pyre-check: max-pypy-ratio=6
 # FOR_ITER over zip. The outer `zip()` constructor records `W_Zip___new__` /
 # `build_iterators_from_args` the way `range()` records `W_Range.descr_new`,
 # for two iterables and for one (`len(args_w)==1`, `w_list_new_one`).

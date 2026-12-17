@@ -227,8 +227,12 @@ pub unsafe fn convert_from_object(
 
 /// `W_CTypePrimitive.cast` and the two overrides of it.
 #[pyre_macros::gc_roots]
-pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+pub fn cast(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_ob]);
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
+    w_ob = roots.get(ctype_slot + 1);
     match ct.kind {
         ctypeobj::KIND_PRIM_FLOAT | ctypeobj::KIND_PRIM_LONGDOUBLE => cast_float(w_ctype, w_ob),
         ctypeobj::KIND_PRIM_COMPLEX => cast_complex(w_ctype, w_ob),
@@ -238,8 +242,12 @@ pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyEr
 
 /// `W_CTypePrimitive.cast` — everything that ends up in an integer slot.
 #[pyre_macros::gc_roots]
-fn cast_integer(mut w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+fn cast_integer(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_ob]);
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
+    w_ob = roots.get(ctype_slot + 1);
     let value = if let Some(source) = W_CData::from_obj(w_ob)
         && ctypeobj::ctype_at(source.ctype).is_some_and(|it| it.is_ptr_or_array())
     {
@@ -254,9 +262,14 @@ fn cast_integer(mut w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectR
     } else {
         pyre_object::with_roots!(w_ctype => misc::as_unsigned_long_long(w_ob, false))?
     };
-    let w_cdata = cdataobj::new_cdata_mem(w_ctype)?;
-    let cdata = W_CData::from_obj(w_cdata).expect("new_cdata_mem returns a cdata");
+    let mut w_cdata = cdataobj::new_cdata_mem(w_ctype)?;
+    let cdata_roots = pyre_object::gc_roots::push_roots();
+    let cdata_slot = cdata_roots.base();
+    let _ = cdata_roots.pin_root(w_cdata);
+    let cdata =
+        W_CData::from_obj(cdata_roots.get(cdata_slot)).expect("new_cdata_mem returns a cdata");
     let ct = ctypeobj::ctype_arg(cdata.ctype)?;
+    w_cdata = cdata_roots.get(cdata_slot);
     // `W_CTypePrimitive.cast` writes through `write_raw_integer_data`, which
     // a signed type spells as a signed store and everything else as unsigned;
     // the two are the same bits at this width.
@@ -274,8 +287,8 @@ fn cast_result(ct: &W_CType, value: u64) -> u64 {
 }
 
 /// `W_CTypePrimitiveFloat.cast`, including the long-double override.
-fn cast_float(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+fn cast_float(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let ct = pyre_object::with_roots!(w_ctype, w_ob => ctypeobj::ctype_arg(w_ctype))?;
     // `W_CTypePrimitiveLongDouble.cast` — a long double source keeps its
     // full precision instead of going through a `double`.
     if ct.kind == ctypeobj::KIND_PRIM_LONGDOUBLE
@@ -301,7 +314,9 @@ fn cast_float(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, Py
         pyre_interpreter::baseobjspace::float_w(w_ob)?
     };
     let w_cdata = cdataobj::new_cdata_mem(roots.get(ctype_slot))?;
-    let cdata = W_CData::from_obj(w_cdata).expect("new_cdata_mem returns a cdata");
+    let cdata_slot = ob_slot + 1;
+    let _ = roots.pin_root(w_cdata);
+    let cdata = W_CData::from_obj(roots.get(cdata_slot)).expect("new_cdata_mem returns a cdata");
     let ct = ctypeobj::ctype_arg(cdata.ctype)?;
     unsafe {
         if ct.kind == ctypeobj::KIND_PRIM_LONGDOUBLE {
@@ -310,12 +325,12 @@ fn cast_float(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, Py
             misc::write_raw_float_data(cdata.ptr, value, ct.size)?;
         }
     }
-    Ok(w_cdata)
+    Ok(roots.get(cdata_slot))
 }
 
 /// `W_CTypePrimitiveComplex.cast`.
-fn cast_complex(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+fn cast_complex(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let ct = pyre_object::with_roots!(w_ctype, w_ob => ctypeobj::ctype_arg(w_ctype))?;
     let roots = pyre_object::gc_roots::push_roots();
     let ctype_slot = roots.base();
     let _ = roots.pin_root(w_ctype);
@@ -330,14 +345,16 @@ fn cast_complex(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, 
         unpack_complex(w_ob)?
     };
     let w_cdata = cdataobj::new_cdata_mem(roots.get(ctype_slot))?;
-    let cdata = W_CData::from_obj(w_cdata).expect("new_cdata_mem returns a cdata");
+    let cdata_slot = ob_slot + 1;
+    let _ = roots.pin_root(w_cdata);
+    let cdata = W_CData::from_obj(roots.get(cdata_slot)).expect("new_cdata_mem returns a cdata");
     let ct = ctypeobj::ctype_arg(cdata.ctype)?;
     let half = ct.size >> 1;
     unsafe {
         misc::write_raw_float_data(cdata.ptr, real, half)?;
         misc::write_raw_float_data(cdata.ptr.wrapping_add_signed(half as isize), imag, half)?;
     }
-    Ok(w_cdata)
+    Ok(roots.get(cdata_slot))
 }
 
 /// The shared preamble of the float and complex casts: a cdata operand must

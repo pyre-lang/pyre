@@ -30,10 +30,8 @@ pub fn new_cdata_iter(mut w_cdata: PyObjectRef) -> Result<PyObjectRef, PyError> 
     let item = super::ctypeptr::item_of(ct)?;
     let length = cdata.array_length()?;
     let roots = pyre_object::gc_roots::push_roots();
-    let cdata_slot = roots.base();
-    let _ = roots.pin_root(w_cdata);
+    let cdata_slot = roots.pin_roots(&[w_cdata, item.as_object()]);
     let item_slot = cdata_slot + 1;
-    let _ = roots.pin_root(item.as_object());
     let start = cdata.ptr;
     Ok(W_CDataIter::allocate_stable(W_CDataIter {
         ctitem: roots.get(item_slot),

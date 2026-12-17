@@ -3195,54 +3195,65 @@ impl HLOperation {
         annotator: &crate::annotator::annrpython::RPythonAnnotator,
     ) -> Option<Vec<BuiltinException>> {
         use crate::annotator::model::SomeValue;
+        // One entry per operand: an operand without an annotation leaves
+        // no specialization to read, rather than shifting the operands
+        // after it into its position.
         let args_s: Vec<SomeValue> = self
             .args
             .iter()
-            .filter_map(|a| annotator.annotation(a))
-            .collect();
-        match self.kind.dispatch() {
-            Dispatch::Single => {
-                if args_s.is_empty() {
-                    return None;
-                }
-                let tag = args_s[0].tag();
-                _REGISTRY_SINGLE.with(|cell| {
-                    let reg = cell.borrow();
-                    let entries = reg.get(&self.kind)?;
-                    for c in tag.mro() {
-                        if let Some(spec) = entries.get(c) {
-                            return crate::annotator::model::read_can_only_throw(
-                                &spec.can_only_throw,
-                                &args_s,
-                            );
-                        }
+            .map(|a| annotator.annotation(a))
+            .collect::<Option<_>>()?;
+        can_only_throw_of(self.kind, &args_s)
+    }
+}
+
+/// The body of `HLOperation.get_can_only_throw` once `args_s` are read:
+/// the `can_only_throw` the dispatched `opimpl` carries, through
+/// `read_can_only_throw`. A caller holding its arguments' annotations
+/// without an `RPythonAnnotator` reads it here.
+pub(crate) fn can_only_throw_of(
+    kind: OpKind,
+    args_s: &[crate::annotator::model::SomeValue],
+) -> Option<Vec<BuiltinException>> {
+    match kind.dispatch() {
+        Dispatch::Single => {
+            if args_s.is_empty() {
+                return None;
+            }
+            let tag = args_s[0].tag();
+            _REGISTRY_SINGLE.with(|cell| {
+                let reg = cell.borrow();
+                let entries = reg.get(&kind)?;
+                for c in tag.mro() {
+                    if let Some(spec) = entries.get(c) {
+                        return crate::annotator::model::read_can_only_throw(
+                            &spec.can_only_throw,
+                            args_s,
+                        );
                     }
-                    None
-                })
-            }
-            Dispatch::Double => {
-                if args_s.len() < 2 {
-                    return None;
                 }
-                let tag_l = args_s[0].tag();
-                let tag_r = args_s[1].tag();
-                _REGISTRY_DOUBLE.with(|cell| {
-                    let reg = cell.borrow();
-                    let entries = reg.get(&self.kind)?;
-                    entries
-                        .get((tag_l, tag_r), tag_l.mro(), tag_r.mro())
-                        .and_then(|spec| {
-                            crate::annotator::model::read_can_only_throw(
-                                &spec.can_only_throw,
-                                &args_s,
-                            )
-                        })
-                })
-            }
-            // Upstream `HLOperation.get_can_only_throw` default
-            // (operation.py:106-107) returns None.
-            Dispatch::None => None,
+                None
+            })
         }
+        Dispatch::Double => {
+            if args_s.len() < 2 {
+                return None;
+            }
+            let tag_l = args_s[0].tag();
+            let tag_r = args_s[1].tag();
+            _REGISTRY_DOUBLE.with(|cell| {
+                let reg = cell.borrow();
+                let entries = reg.get(&kind)?;
+                entries
+                    .get((tag_l, tag_r), tag_l.mro(), tag_r.mro())
+                    .and_then(|spec| {
+                        crate::annotator::model::read_can_only_throw(&spec.can_only_throw, args_s)
+                    })
+            })
+        }
+        // Upstream `HLOperation.get_can_only_throw` default
+        // (operation.py:106-107) returns None.
+        Dispatch::None => None,
     }
 }
 

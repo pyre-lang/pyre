@@ -11574,16 +11574,19 @@ fn expect_str(obj: PyObjectRef) -> Result<(), PyError> {
 /// The `&str` view is what the callers need, so a value whose buffer has none
 /// — one carrying a lone surrogate — is reported through [`str_utf8_w`].
 /// [`text_wtf8_w`] is the accessor for a caller that can take the raw buffer.
-pub fn text_w(obj: PyObjectRef) -> Result<&'static str, PyError> {
-    expect_str(obj)?;
+pub fn text_w(mut obj: PyObjectRef) -> Result<&'static str, PyError> {
+    // `expect_str` can collect (`oefmt` / `to_exc_object`); `gct_direct_call`
+    // roots `obj` across that call (`shadowstack.py`). Restore before
+    // `str_utf8_w` reads `obj`.
+    pyre_object::with_roots!(obj => expect_str(obj))?;
     str_utf8_w(obj)
 }
 
 /// `text_w` on the raw buffer.  `W_UnicodeObject.text_w` hands back
 /// `self._utf8` unchanged, so a lone surrogate survives instead of demanding a
 /// `&str` view the buffer cannot give.
-pub fn text_wtf8_w(obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
-    expect_str(obj)?;
+pub fn text_wtf8_w(mut obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
+    pyre_object::with_roots!(obj => expect_str(obj))?;
     Ok(unsafe { pyre_object::w_str_get_wtf8(obj) })
 }
 

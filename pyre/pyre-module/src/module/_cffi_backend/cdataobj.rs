@@ -250,11 +250,14 @@ pub fn new_cdata_sliced(ptr: usize, w_ctype: PyObjectRef, length: i64) -> PyObje
 /// this cdata owns and frees.
 #[pyre_macros::gc_roots]
 pub fn new_cdata_mem(w_ctype: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let size = ctypeobj::ctype_arg(w_ctype)?.size.max(0);
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.base();
+    let _ = roots.pin_root(w_ctype);
+    let size = ctypeobj::ctype_arg(roots.get(ctype_slot))?.size.max(0);
     let ptr = raw_alloc(size, false)?;
     Ok(new_cdata_full(
         ptr,
-        w_ctype,
+        roots.get(ctype_slot),
         FLAVOR_MEM,
         -1,
         size,
@@ -442,14 +445,16 @@ fn new_cdata_full(
     datasize: i64,
     w_keepalive: PyObjectRef,
 ) -> PyObjectRef {
-    // `W_CData.__init__(space, ptr, ctype)`: ctypes are `allocate_stable`
-    // (they do not relocate) and a view owns no keepalive. Pinning and the
-    // post-write barrier are only for a live keepalive that `allocate_stable`
-    // could move; otherwise they are a residual after the allocation and
-    // mark `pointer_convert_to_object` `blocker_after_effect`.
+    // `W_CData.__init__(space, ptr, ctype)` keeps `ctype` live through
+    // the GC transform (`gct_direct_call`). A derived ctype is not a
+    // singleton; `malloc_typed_stable` can collect before the payload
+    // is installed, so `w_ctype` is rooted on this arm too.
     if w_keepalive.is_null() {
+        let roots = pyre_object::gc_roots::push_roots();
+        let ctype_slot = roots.base();
+        let _ = roots.pin_root(w_ctype);
         return W_CData::allocate_stable(W_CData {
-            ctype: w_ctype,
+            ctype: roots.get(ctype_slot),
             ptr,
             flavor,
             length,

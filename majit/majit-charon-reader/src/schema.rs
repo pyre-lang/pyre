@@ -342,16 +342,17 @@ pub struct ImplGenericsLens {
     pub trait_clauses: Option<Vec<ImplTraitClause>>,
 }
 
-/// One `generics.trait_clauses[]` bound: the trait id and its type and
-/// const arguments. Nested predicate `trait_refs` are not kept; a
-/// nonempty list sets [`Self::has_trait_refs`] so the bound stays
-/// unresolved (`FunctionDesc.cachedgraph`).
+/// One `generics.trait_clauses[]` bound: the trait id, its type and
+/// const arguments, and the predicate's nested `trait_refs`
+/// (`GenericArgs.trait_refs` under the same `skip_binder`).
+/// `FunctionDesc.cachedgraph` keeps those refs. A missing or JSON
+/// `null` list is empty.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImplTraitClause {
     pub trait_id: Option<u64>,
     pub types: Vec<Value>,
     pub const_generics: Vec<Value>,
-    pub has_trait_refs: bool,
+    pub trait_refs: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -411,11 +412,14 @@ impl ImplClauseRow {
         let Some(const_generics) = optional_json_array(generics.const_generics) else {
             return ImplTraitClause::default();
         };
+        let Some(trait_refs) = optional_json_array(generics.trait_refs) else {
+            return ImplTraitClause::default();
+        };
         ImplTraitClause {
             trait_id,
             types,
             const_generics,
-            has_trait_refs: json_array_nonempty(generics.trait_refs.as_ref()),
+            trait_refs,
         }
     }
 }
@@ -452,12 +456,6 @@ fn optional_json_array(value: Option<Value>) -> Option<Vec<Value>> {
         Some(Value::Array(items)) => Some(items),
         Some(_) => None,
     }
-}
-
-fn json_array_nonempty(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
 }
 
 fn json_array_len<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
@@ -707,4 +705,108 @@ fn trait_impl_table<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TraitImplT
         }
     }
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    fn clause_with_trait_refs(trait_refs: serde_json::Value) -> serde_json::Value {
+        json!({
+            "clause_id": 0,
+            "origin": "WhereClauseOnImpl",
+            "trait_": {
+                "regions": [],
+                "outlives": [],
+                "skip_binder": {
+                    "id": 7,
+                    "generics": {
+                        "regions": [],
+                        "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                        "const_generics": [],
+                        "trait_refs": trait_refs
+                    }
+                }
+            }
+        })
+    }
+
+    fn impl_row(clauses: serde_json::Value) -> serde_json::Value {
+        json!({
+            "def_id": 0,
+            "impl_trait": {"id": 1, "generics": {"types": [], "const_generics": []}},
+            "generics": {
+                "types": [{"index": 0, "name": "T"}],
+                "const_generics": [],
+                "trait_clauses": clauses
+            }
+        })
+    }
+
+    /// `GenericArgs.trait_refs` on an impl clause is kept as JSON.
+    /// A missing list and an empty list are both `[]`.
+    #[test]
+    fn impl_clause_keeps_nested_trait_refs() {
+        let nested = json!({
+            "regions": [],
+            "outlives": [],
+            "skip_binder": {
+                "kind": {"Clause": [{"Bound": [2, 0]}, {"regions": []}]},
+                "trait_decl_ref": {
+                    "id": 1,
+                    "generics": {
+                        "regions": [],
+                        "types": [{"TypeVar": {"Bound": [2, 0]}}],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        });
+        let doc = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [],
+                "trait_impls": [
+                    impl_row(json!([clause_with_trait_refs(json!([nested.clone()]))])),
+                    impl_row(json!([clause_with_trait_refs(json!([]))])),
+                    impl_row(json!([{
+                        "clause_id": 0,
+                        "origin": "WhereClauseOnImpl",
+                        "trait_": {
+                            "regions": [],
+                            "skip_binder": {
+                                "id": 7,
+                                "generics": {
+                                    "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                                    "const_generics": []
+                                }
+                            }
+                        }
+                    }]))
+                ]
+            }
+        });
+        let llbc = crate::Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
+        let nested_row = llbc.trait_impl_generics(0).expect("nested generics");
+        let clauses = nested_row.trait_clauses.as_ref().expect("clauses");
+        assert_eq!(clauses.len(), 1);
+        assert_eq!(clauses[0].trait_id, Some(7));
+        assert_eq!(
+            clauses[0].types,
+            vec![json!({"TypeVar": {"Bound": [1, 0]}})]
+        );
+        assert_eq!(clauses[0].trait_refs, vec![nested]);
+
+        let empty = llbc.trait_impl_generics(1).expect("empty generics");
+        let empty_clauses = empty.trait_clauses.as_ref().expect("empty clauses");
+        assert!(empty_clauses[0].trait_refs.is_empty());
+
+        let missing = llbc.trait_impl_generics(2).expect("missing generics");
+        let missing_clauses = missing.trait_clauses.as_ref().expect("missing clauses");
+        assert_eq!(missing_clauses[0].trait_id, Some(7));
+        assert!(missing_clauses[0].trait_refs.is_empty());
+    }
 }

@@ -276,6 +276,34 @@ fn nonempty_json_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D
     d.deserialize_any(NonemptyArray)
 }
 
+/// Type-parameter and const-parameter counts of a [`TypeDecl`].
+/// Regions and trait clauses are not stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TypeParamCounts {
+    pub n_types: usize,
+    pub n_const_generics: usize,
+}
+
+fn type_param_counts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TypeParamCounts, D::Error> {
+    Ok(Option::<TypeParamCountsRow>::deserialize(d)?
+        .map(|row| TypeParamCounts {
+            n_types: row.types.len(),
+            n_const_generics: row.const_generics.len(),
+        })
+        .unwrap_or_default())
+}
+
+/// `TypeDecl.generics` reduced to the two array lengths the alias peel
+/// compares with a use site. Trait clauses stay unread. A missing array
+/// is empty.
+#[derive(Deserialize)]
+struct TypeParamCountsRow {
+    #[serde(default)]
+    types: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    const_generics: Vec<serde::de::IgnoredAny>,
+}
+
 #[derive(Deserialize)]
 struct TraitClause {
     #[serde(default, deserialize_with = "crate::schema::present_nullable")]
@@ -1109,6 +1137,11 @@ pub struct TypeDecl {
     pub def_id: u64,
     pub item_meta: ItemMeta,
     pub kind: TypeDeclKind,
+    /// Type and const parameter counts. Regions and trait clauses are
+    /// not stored. A missing `generics` object is zero of each, so a
+    /// non-generic alias stays the empty peel.
+    #[serde(default, rename = "generics", deserialize_with = "type_param_counts")]
+    pub param_counts: TypeParamCounts,
     /// Per-target memory layout Charon resolved for the concrete type:
     /// a list of `{key: <target-triple>, value: TypeLayout}` entries
     /// (one per extraction target — a single-target extraction carries

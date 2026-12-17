@@ -743,23 +743,34 @@ pub(in crate::front::mir) fn reconstructed_impl_generics(
     lens: Option<&majit_charon_reader::ImplGenericsLens>,
     llbc: &Llbc,
 ) -> Option<serde_json::Value> {
-    reconstructed_impl_generics_at(subst, const_subst, lens, llbc, 0)
+    let mut stack = Vec::new();
+    reconstructed_impl_generics_at(subst, const_subst, lens, llbc, &mut stack)
+}
+
+/// One predicate already on the resolution stack: trait id and the
+/// substituted type and const arguments (`unify_receiver_ty`).
+struct OpenObligation {
+    trait_id: u64,
+    types: Vec<serde_json::Value>,
+    consts: Vec<serde_json::Value>,
 }
 
 /// `FunctionDesc.specialize` / `cachedgraph`: the copied graph is for
 /// these argument types, so each impl `trait_clauses` entry is a concrete
 /// trait ref in clause order. A missing clause key keeps `trait_refs`.
 /// An unresolved clause is `None` — a `Clause` ref would stay in the copy.
+///
+/// `stack` is the chain of predicates currently being resolved, not a
+/// cache. The same predicate again is a cycle and stays unresolved.
+/// `FunctionDesc.cachedgraph` has no numeric depth cutoff; a concrete
+/// obligation tree is finite, so only a repeated predicate stops the walk.
 fn reconstructed_impl_generics_at(
     subst: &[Option<serde_json::Value>],
     const_subst: &[Option<serde_json::Value>],
     lens: Option<&majit_charon_reader::ImplGenericsLens>,
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<serde_json::Value> {
-    if depth > 8 {
-        return None;
-    }
     let type_n = lens
         .and_then(|lens| lens.types_len)
         .map(|n| n as usize)
@@ -771,7 +782,7 @@ fn reconstructed_impl_generics_at(
     let types = filled_subst(subst, type_n)?;
     let const_generics = filled_subst(const_subst, const_n)?;
     let trait_refs = if let Some(clauses) = lens.and_then(|lens| lens.trait_clauses.as_ref()) {
-        let refs = concrete_clause_refs(clauses, &types, &const_generics, llbc, depth)?;
+        let refs = concrete_clause_refs(clauses, &types, &const_generics, llbc, stack)?;
         if refs.len() != clauses.len() {
             return None;
         }
@@ -798,17 +809,12 @@ fn concrete_clause_refs(
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<Vec<serde_json::Value>> {
     let mut refs = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        refs.push(concrete_clause_ref(
-            clause,
-            types,
-            const_generics,
-            llbc,
-            depth,
-        )?);
+        let next = concrete_clause_ref(clause, types, const_generics, &refs, llbc, stack)?;
+        refs.push(next);
     }
     Some(refs)
 }
@@ -817,14 +823,17 @@ fn concrete_clause_ref(
     clause: &majit_charon_reader::schema::ImplTraitClause,
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
+    earlier: &[serde_json::Value],
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<serde_json::Value> {
-    if clause.has_trait_refs {
-        return None;
-    }
     let trait_id = clause.trait_id?;
     let (arg_types, arg_consts) = substituted_clause_args(clause, types, const_generics, llbc)?;
+    if obligation_on_stack(stack, trait_id, &arg_types, &arg_consts, llbc) {
+        return None;
+    }
+    let nested = substituted_clause_trait_refs(clause, types, const_generics, earlier, llbc)?;
+    let decl_ref = clause_trait_decl_ref(trait_id, &arg_types, &arg_consts, &nested);
     match unique_impl_for_predicate(trait_id, &arg_types, &arg_consts, llbc) {
         ClausePredicateImpls::Several => None,
         ClausePredicateImpls::One {
@@ -832,13 +841,20 @@ fn concrete_clause_ref(
             subst,
             const_subst,
         } => {
+            stack.push(OpenObligation {
+                trait_id,
+                types: arg_types,
+                consts: arg_consts,
+            });
             let impl_generics = reconstructed_impl_generics_at(
                 &subst,
                 &const_subst,
                 llbc.trait_impl_generics(row_index),
                 llbc,
-                depth + 1,
-            )?;
+                stack,
+            );
+            stack.pop();
+            let impl_generics = impl_generics?;
             Some(serde_json::json!({
                 "kind": {
                     "TraitImpl": {
@@ -846,12 +862,10 @@ fn concrete_clause_ref(
                         "generics": impl_generics,
                     }
                 },
-                "trait_decl_ref": clause_trait_decl_ref(trait_id, &arg_types, &arg_consts),
+                "trait_decl_ref": decl_ref,
             }))
         }
-        ClausePredicateImpls::Zero => {
-            builtin_or_auto_clause_ref(trait_id, &arg_types, &arg_consts, llbc)
-        }
+        ClausePredicateImpls::Zero => builtin_or_auto_clause_ref(trait_id, decl_ref, llbc),
     }
 }
 
@@ -859,6 +873,7 @@ fn clause_trait_decl_ref(
     trait_id: u64,
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
 ) -> serde_json::Value {
     serde_json::json!({
         "skip_binder": {
@@ -867,7 +882,7 @@ fn clause_trait_decl_ref(
                 "regions": [],
                 "types": types,
                 "const_generics": const_generics,
-                "trait_refs": []
+                "trait_refs": trait_refs,
             }
         }
     })
@@ -881,8 +896,7 @@ fn clause_trait_decl_ref(
 /// item-less decl has nothing to dispatch.
 fn builtin_or_auto_clause_ref(
     trait_id: u64,
-    arg_types: &[serde_json::Value],
-    arg_consts: &[serde_json::Value],
+    decl_ref: serde_json::Value,
     llbc: &Llbc,
 ) -> Option<serde_json::Value> {
     let decl = llbc.trait_by_id(trait_id)?;
@@ -898,8 +912,32 @@ fn builtin_or_auto_clause_ref(
                 "types": []
             }
         },
-        "trait_decl_ref": clause_trait_decl_ref(trait_id, arg_types, arg_consts),
+        "trait_decl_ref": decl_ref,
     }))
+}
+
+/// `stack` already holds this predicate. Compared by `unify_receiver_ty`
+/// after substitution, the same relation as `types_equal_after_subst`.
+fn obligation_on_stack(
+    stack: &[OpenObligation],
+    trait_id: u64,
+    types: &[serde_json::Value],
+    consts: &[serde_json::Value],
+    llbc: &Llbc,
+) -> bool {
+    let types = types.to_vec();
+    let consts = consts.to_vec();
+    stack.iter().any(|frame| {
+        frame.trait_id == trait_id
+            && unify_generic_type_lists(
+                Some(&frame.types),
+                Some(&types),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                llbc,
+            )
+            && unify_const_generic_lists(Some(&frame.consts), Some(&consts), &mut Vec::new())
+    })
 }
 
 /// Clause arguments with the impl's type and const parameters replaced.
@@ -925,6 +963,37 @@ fn substituted_clause_args(
     crate::front::clause_spec::substitute_type_vars(&mut pred, llbc, types, const_generics);
     let generics = pred.pointer("/skip_binder/generics")?;
     crate::front::clause_spec::concrete_type_args(generics, llbc)
+}
+
+/// Nested `GenericArgs.trait_refs` of a clause, substituted with the
+/// impl's type and const parameters. They live under the same
+/// `skip_binder` as the clause types (`move_under_binder`). A `Clause`
+/// naming an earlier clause of this impl becomes that clause's concrete
+/// ref (`TraitParam::identity_tref_at_depth`: `Bound(2, id)` under the
+/// clause binder plus the nested `PolyTraitRef`). `None` when a nested
+/// ref is still a `Clause` (`concrete_trait_refs_or_empty`).
+fn substituted_clause_trait_refs(
+    clause: &majit_charon_reader::schema::ImplTraitClause,
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+    earlier: &[serde_json::Value],
+    llbc: &Llbc,
+) -> Option<Vec<serde_json::Value>> {
+    if clause.trait_refs.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut pred = serde_json::json!({
+        "regions": [],
+        "skip_binder": {
+            "generics": {
+                "trait_refs": clause.trait_refs,
+            }
+        }
+    });
+    crate::front::clause_spec::substitute_type_vars(&mut pred, llbc, types, const_generics);
+    crate::front::clause_spec::substitute_clauses_under(&mut pred, llbc, earlier, 0);
+    let generics = pred.pointer("/skip_binder/generics")?;
+    crate::front::clause_spec::concrete_trait_refs_or_empty(generics, llbc)
 }
 
 /// How many `trait_impls` rows prove one clause predicate.
@@ -3448,6 +3517,10 @@ pub(in crate::front::mir) fn one_level_pointer_pointee<'a>(
     // names the alias at use sites (`PyObjectRef`), so a transparent
     // handle field is an `Adt` of the alias until this peel. Then the
     // pointee's `gc_struct_ids` entry decides `history.getkind`.
+    // The child is borrowed from that peeled node. A generic alias's
+    // substituted tree does not live in `llbc`, so this stays on
+    // [`type_node_peel_aliases`] and reads the pointer shape (or, for
+    // `NonNull`, the type argument already stored on the peeled `Adt`).
     let node = type_node_peel_aliases(node, llbc)?;
     let obj = node.as_object()?;
     if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
@@ -3559,6 +3632,28 @@ pub(in crate::front::mir) fn option_payload_remaining_pointer(
     pointee
         .as_object()
         .is_some_and(|obj| obj.contains_key("RawPtr"))
+}
+
+/// `&mut *const T` / `&mut *mut T` / `&mut AliasToRawPtr`: descriptor of
+/// the stored pointer word in a raw cell (`rffi.py` `CCHARPP`,
+/// `lltype.malloc(..., flavor='raw')`). Peel exactly one mutable `Ref`,
+/// require a thin raw-pointer pointee, then [`json_ty_raw_store_descr`]
+/// of that pointee. `&mut *const u8` is `(Int, WORD, false)`.
+pub(in crate::front::mir) fn tyref_mut_raw_pointer_slot_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let pointee = tyref_mut_ref_pointee(ty, llbc)?;
+    let node = strip_ty_indirections(tyref_node(&pointee, llbc)?, llbc)?;
+    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    if !node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("RawPtr"))
+    {
+        return None;
+    }
+    json_ty_raw_store_descr(node, llbc, gc_struct_ids)
 }
 
 /// `&mut *mut T` / `&mut AliasToRawPtr`: remaining-pointer leftover
@@ -3794,6 +3889,7 @@ pub(in crate::front::mir) fn declared_adt_struct_id(
         TypeDeclKind::Struct(_) | TypeDeclKind::Enum(_) => Some(struct_id_for_type_decl(td)),
         TypeDeclKind::Alias(body) if type_decl_struct_fields(td, llbc).is_some() => {
             let adt = alias_target_adt(body, llbc)?;
+            let adt = adt.as_ref();
             let target_td = llbc.type_by_id(type_decl_ref_adt_id(adt)?)?;
             Some(concrete_adt_struct_id(
                 struct_id_for_type_decl(target_td),
@@ -8711,7 +8807,8 @@ pub(in crate::front::mir) fn tyref_raw_ptr_to_classed_instance_spelling(
     llbc: &Llbc,
 ) -> Option<String> {
     let node = tyref_node(ty, llbc)?;
-    let node = type_node_peel_aliases(node, llbc)?;
+    let node_peeled = type_node_peel_aliases_subst(node, llbc)?;
+    let node = node_peeled.as_ref();
     if !node.as_object().is_some_and(|o| o.contains_key("RawPtr")) {
         return None;
     }
@@ -8942,9 +9039,15 @@ fn niche_option_payload_inner_spelling(payload: &TyRef, llbc: &Llbc) -> String {
 }
 
 /// [`charon_type_value_to_ast_string`] of `node` after following
-/// `type T = U` ([`type_node_peel_aliases`]).
-fn alias_resolved_ast_string(node: &serde_json::Value, llbc: &Llbc) -> String {
-    let peeled = type_node_peel_aliases(node, llbc).unwrap_or(node);
+/// `type Alias<Args> = U` ([`type_node_peel_aliases_subst`]).
+/// `Bookkeeper.getdesc` names that denoted class. A mismatched
+/// argument count keeps `node`.
+pub(in crate::front::mir) fn alias_resolved_ast_string(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+) -> String {
+    let peeled_owned = type_node_peel_aliases_subst(node, llbc);
+    let peeled = peeled_owned.as_deref().unwrap_or(node);
     charon_type_value_to_ast_string(peeled, llbc, 0)
 }
 
@@ -10937,7 +11040,8 @@ fn transparent_rawptr_payload_spelling(
     let concrete =
         substitute_spill_typevars(&field.ty, owner, llbc).unwrap_or_else(|| clone_tyref(&field.ty));
     let node = tyref_node(&concrete, llbc)?;
-    let peeled = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    let peeled_owned = type_node_peel_aliases_subst(node, llbc);
+    let peeled = peeled_owned.as_deref().unwrap_or(node);
     type_node_raw_ptr_pointee(peeled, llbc)?;
     Some(charon_type_value_to_ast_string_with(
         peeled, llbc, 0, tombstoned,
@@ -10981,7 +11085,8 @@ pub(in crate::front::mir) fn transparent_rawptr_field_spelling(
 /// A type that is already one pointer is not peeled.
 pub(in crate::front::mir) fn transparent_rawptr_field_ty(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
     let node = tyref_node(ty, llbc)?;
-    let node = type_node_peel_aliases(node, llbc)?;
+    let node_owned = type_node_peel_aliases_subst(node, llbc)?;
+    let node = node_owned.as_ref();
     if one_level_pointer_pointee(node, llbc).is_some() {
         return None;
     }
@@ -10994,7 +11099,8 @@ pub(in crate::front::mir) fn transparent_rawptr_field_ty(ty: &TyRef, llbc: &Llbc
     let concrete =
         substitute_spill_typevars(&field.ty, node, llbc).unwrap_or_else(|| clone_tyref(&field.ty));
     let field_node = tyref_node(&concrete, llbc)?;
-    let peeled = type_node_peel_aliases(field_node, llbc).unwrap_or(field_node);
+    let peeled_owned = type_node_peel_aliases_subst(field_node, llbc);
+    let peeled = peeled_owned.as_deref().unwrap_or(field_node);
     type_node_raw_ptr_pointee(peeled, llbc)?;
     let spelling = charon_type_value_to_ast_string(peeled, llbc, 0);
     if crate::fat_ptr_layout::spelling_is_fat_ptr(&spelling) {
@@ -12453,13 +12559,13 @@ pub(in crate::front::mir) fn adt_node_class_root_with(
     {
         return adt_node_class_root_with(field_node, llbc, tombstoned);
     }
-    if let TypeDeclKind::Alias(body) = &td.kind {
-        let alias_node = body.get("aliased_ty").unwrap_or(body);
-        if let Some(peeled) = type_node_peel_aliases(alias_node, llbc)
-            && adt_node_def_id(peeled) != Some(def_id)
-        {
-            return adt_node_class_root_with(peeled, llbc, tombstoned);
-        }
+    if matches!(&td.kind, TypeDeclKind::Alias(_))
+        && let Some(peeled) = type_node_peel_aliases_subst(node, llbc)
+        && adt_node_def_id(peeled.as_ref()) != Some(def_id)
+    {
+        // The use-site `Adt` carries the arguments `Bookkeeper.getdesc`
+        // names. Peeling the alias body alone would leave them open.
+        return adt_node_class_root_with(peeled.as_ref(), llbc, tombstoned);
     }
     adt_node_class_root_identity(node, llbc, tombstoned)
 }
@@ -12984,32 +13090,42 @@ fn field_ty_names_entry_family_holder(
     llbc: &Llbc,
     visited: &mut std::collections::HashSet<u64>,
 ) -> bool {
-    let Some(mut node) = tyref_node(ty, llbc) else {
+    let Some(start) = tyref_node(ty, llbc) else {
         return false;
     };
-    for _ in 0..8 {
-        let Some(stripped) = strip_ty_indirections(node, llbc) else {
-            return false;
-        };
-        let Some(peeled) = type_node_peel_aliases(stripped, llbc) else {
-            return false;
-        };
-        if type_node_is_array_or_slice(peeled) {
-            return false;
-        }
-        if let Some(pointee) = one_level_pointer_pointee(peeled, llbc) {
-            node = pointee;
-            continue;
-        }
-        // `one_level_pointer_pointee` peels a thin `Box` only. A `Box`
-        // whose pointee has no recorded layout is still `Box<T>`.
-        if let Some(pointee) = type_node_box_pointee(peeled, llbc) {
-            node = pointee;
-            continue;
-        }
-        return adt_node_is_entry_family_holder(peeled, llbc, visited);
+    field_ty_names_entry_family_node(start, llbc, visited, 8)
+}
+
+/// Pointer / `Box` hops of [`field_ty_names_entry_family_holder`].
+/// `steps` is how many nodes this query may still read. The next hop
+/// borrows the denoted node, including after substitution
+/// ([`type_node_peel_aliases_subst`]).
+fn field_ty_names_entry_family_node(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+    visited: &mut std::collections::HashSet<u64>,
+    steps: usize,
+) -> bool {
+    if steps == 0 {
+        return false;
     }
-    false
+    let Some(stripped) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(peeled) = type_node_peel_aliases_subst(stripped, llbc) else {
+        return false;
+    };
+    if type_node_is_array_or_slice(&peeled) {
+        return false;
+    }
+    // `one_level_pointer_pointee` peels a thin `Box` only. A `Box`
+    // whose pointee has no recorded layout is still `Box<T>`.
+    if let Some(pointee) =
+        one_level_pointer_pointee(&peeled, llbc).or_else(|| type_node_box_pointee(&peeled, llbc))
+    {
+        return field_ty_names_entry_family_node(pointee, llbc, visited, steps - 1);
+    }
+    adt_node_is_entry_family_holder(&peeled, llbc, visited)
 }
 
 /// Entry family parametrized by a type variable, or a struct whose own
@@ -13187,7 +13303,8 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         return None;
     }
     let node = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
-    let node = type_node_peel_aliases(node, llbc)?;
+    let node_owned = type_node_peel_aliases_subst(node, llbc)?;
+    let node = node_owned.as_ref();
     if let Some(root) = raw_ptr_pointee_class_root_with(node, llbc, tombstoned) {
         // `GCREFOpaque` has no class root (`llmemory.GCREF`).
         if crate::annotator::bookkeeper::is_gcref_type_spelling(&root) {
@@ -13514,7 +13631,8 @@ pub(in crate::front::mir) fn func_type_from_fn_ptr_ty(
     let owned = crate::front::result_exc::tyref_option_payload(ty, llbc);
     let ty = owned.as_ref().unwrap_or(ty);
     let node = tyref_node(ty, llbc)?;
-    let peeled = type_node_peel_aliases(node, llbc)?;
+    let peeled = type_node_peel_aliases_subst(node, llbc)?;
+    let peeled = peeled.as_ref();
     // Only a Charon `FnPtr` (or an alias of one) is a function pointer.
     // A `RawPtr` / `Scalar` object has no `skip_binder`/`inputs`/`output`,
     // and treating it as one would stamp `Ptr(FuncType { args: [], result:
@@ -14587,10 +14705,12 @@ pub(in crate::front::mir) fn tyref_is_host_tagged_option_of_raw_ptr(
     let Some(node) = tyref_node(&payload, llbc) else {
         return false;
     };
-    let Some(node) = type_node_peel_aliases(node, llbc) else {
+    // `type Alias<T> = *mut T` at `Alias<str>` is a fat pointer. The
+    // denoted pointee decides that (`Bookkeeper.getdesc`).
+    let Some(node_owned) = type_node_peel_aliases_subst(node, llbc) else {
         return false;
     };
-    let Some(node) = strip_ty_indirections(node, llbc) else {
+    let Some(node) = strip_ty_indirections(node_owned.as_ref(), llbc) else {
         return false;
     };
     if !node
@@ -14626,8 +14746,10 @@ pub(in crate::front::mir) fn tyref_tagged_raw_option_payload_spelling(
     }
     let payload = crate::front::result_exc::tyref_option_payload(ty, llbc)?;
     let node = tyref_node(&payload, llbc)?;
-    let node = type_node_peel_aliases(node, llbc)?;
-    Some(charon_type_value_to_ast_string(node, llbc, 0))
+    // The payload spelling is the denoted pointer, arguments included
+    // (`Bookkeeper.getdesc`).
+    let node = type_node_peel_aliases_subst(node, llbc)?;
+    Some(charon_type_value_to_ast_string(node.as_ref(), llbc, 0))
 }
 
 /// Shared `&[u8]` / `*const [u8]` / `Option<&[u8]>`: the W3 window.
@@ -15589,6 +15711,10 @@ pub(in crate::front::mir) fn strip_ty_indirections<'l>(
 /// `Option<PyObjectRef>` is therefore an `Adt` of the alias rather than
 /// the `RawPtr` `PyObjectRef` stands for; niche recognition has to peel
 /// that layer before it can see a pointer word.
+///
+/// Generic parameters stay open: `type Alias<T> = Holder<T>` peels to
+/// `Holder<T>`. Callers that read the denoted arguments use
+/// [`type_node_peel_aliases_subst`] (`Bookkeeper.getdesc`).
 pub(in crate::front::mir) fn type_node_peel_aliases<'l>(
     mut node: &'l serde_json::Value,
     llbc: &'l Llbc,
@@ -15611,14 +15737,101 @@ pub(in crate::front::mir) fn type_node_peel_aliases<'l>(
         match &td.kind {
             TypeDeclKind::Alias(aliased) => {
                 // Charon stores `type T = U` as `Alias { aliased_ty: U }`
-                // (`TypeDeclKind::Alias` comment). The use-site Adt names
-                // `T` with empty generics; `U` carries the monomorphization
-                // (`RDict<IdentityKey, PyObjectRef, RandomState>`). Follow
+                // (`TypeDeclKind::Alias` comment). A non-generic alias's
+                // use-site Adt names `T` with empty generics; `U` carries
+                // the monomorphization
+                // (`RDict<IdentityKey, PyObjectRef, RandomState>`). A
+                // generic alias keeps its parameters open here. Follow
                 // that body the same way `alias_target_adt` does.
                 node = aliased.get("aliased_ty").unwrap_or(aliased);
             }
             _ => return Some(stripped),
         }
+    }
+    None
+}
+
+/// One `generics.types` or `generics.const_generics` array on this `Adt`.
+///
+/// A missing array is empty. This does not consult
+/// [`type_decl_ref_generics`]: that helper fills an empty use site from
+/// [`ItemMeta::instantiation`], which would invent arguments or
+/// substitute twice.
+fn adt_use_site_arg_slice<'a>(node: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    node.as_object()
+        .and_then(|obj| obj.get("Adt"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|adt| adt.get("generics"))
+        .and_then(|generics| generics.get(key))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Follow `type Alias<Args> = U` to `U` with `Args` substituted.
+///
+/// `Bookkeeper.getdesc` names the class an alias application denotes,
+/// with that application's arguments. While every hop is a non-generic
+/// alias, an `aliased_ty` field, or an indirection strip, the result
+/// borrows the same node [`type_node_peel_aliases`] returns. The first
+/// substitution owns the denoted node. A use site whose argument counts
+/// differ from the alias parameters is `None`.
+pub(in crate::front::mir) fn type_node_peel_aliases_subst<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
+    // Same bound as [`type_node_peel_aliases`].
+    peel_aliases_subst_at(node, llbc, 24)
+}
+
+/// `steps` hops of [`type_node_peel_aliases_subst`], counting a
+/// substitution and every hop after it. A self-substituting alias stops
+/// once the budget [`type_node_peel_aliases`] uses is spent.
+fn peel_aliases_subst_at<'l>(
+    mut node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+    mut steps: usize,
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
+    use std::borrow::Cow;
+    while steps > 0 {
+        steps -= 1;
+        let stripped = strip_ty_indirections(node, llbc)?;
+        if let Some(inner) = stripped.get("aliased_ty") {
+            node = inner;
+            continue;
+        }
+        let Some(def_id) = adt_node_def_id(stripped) else {
+            return Some(Cow::Borrowed(stripped));
+        };
+        let Some(td) = llbc.type_by_id(def_id) else {
+            return Some(Cow::Borrowed(stripped));
+        };
+        let TypeDeclKind::Alias(aliased) = &td.kind else {
+            return Some(Cow::Borrowed(stripped));
+        };
+        let body = aliased.get("aliased_ty").unwrap_or(aliased);
+        let n_types = td.param_counts.n_types;
+        let n_consts = td.param_counts.n_const_generics;
+        let use_types = adt_use_site_arg_slice(stripped, "types");
+        let use_consts = adt_use_site_arg_slice(stripped, "const_generics");
+        if use_types.len() != n_types || use_consts.len() != n_consts {
+            return None;
+        }
+        if n_types == 0 && n_consts == 0 {
+            node = body;
+            continue;
+        }
+        let mut substituted = body.clone();
+        crate::front::clause_spec::substitute_type_vars(
+            &mut substituted,
+            llbc,
+            use_types,
+            use_consts,
+        );
+        // This hop substituted. Later hops walk the denoted node and the
+        // result is owned (`Bookkeeper.getdesc`).
+        return peel_aliases_subst_at(&substituted, llbc, steps)
+            .map(|c| Cow::Owned(c.into_owned()));
     }
     None
 }
@@ -15988,12 +16201,10 @@ fn json_ty_is_copy_pod_value(node: &serde_json::Value, llbc: &Llbc, depth: usize
     if depth > 8 {
         return false;
     }
-    let Some(node) = strip_ty_indirections(node, llbc) else {
+    let Some(node) = type_node_peel_aliases_subst(node, llbc) else {
         return false;
     };
-    let Some(node) = type_node_peel_aliases(node, llbc) else {
-        return false;
-    };
+    let node = node.as_ref();
     if json_ty_is_copy_scalar(node, llbc) {
         return true;
     }
@@ -16313,9 +16524,10 @@ fn json_ty_is_compiler_copy_depth(node: &serde_json::Value, llbc: &Llbc, depth: 
     if depth > 8 {
         return false;
     }
-    let Some(node) = json_ty_peeled(node, llbc) else {
+    let Some(node) = type_node_peel_aliases_subst(node, llbc) else {
         return false;
     };
+    let node = node.as_ref();
     if type_node_is_thin_box(node, llbc) {
         return false;
     }
@@ -16405,9 +16617,10 @@ fn clone_trait_method_index(llbc: &Llbc, trait_id: u64) -> Option<u64> {
 
 /// `&T` for a field of type `T`. `Clone::clone` takes `&self`
 /// (`ClassDesc.lookup`); the field value itself is owned.
-/// `type Alias = Named` is `Named`: lookup is the class, not the spelling.
+/// `type Alias<Args> = Named<Args>` is that denoted class
+/// (`Bookkeeper.getdesc`), not the alias spelling.
 fn shared_borrow_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
-    let inner = json_ty_peeled(tyref_node(ty, llbc)?, llbc)?.clone();
+    let inner = type_node_peel_aliases_subst(tyref_node(ty, llbc)?, llbc)?.into_owned();
     Some(TyRef::Other(
         serde_json::json!({"Ref": ["_", inner, "Shared"]}).into(),
     ))
@@ -18806,7 +19019,8 @@ fn charon_type_value_to_ast_string_with(
             // (`lltype.FuncType` / `getfunctionptr`).
             "Adt" => {
                 if type_node_is_fn_ptr(v, llbc) {
-                    let peeled = type_node_peel_aliases(v, llbc).unwrap_or(v);
+                    let peeled_owned = type_node_peel_aliases_subst(v, llbc);
+                    let peeled = peeled_owned.as_deref().unwrap_or(v);
                     charon_fn_ptr_to_ast_string(peeled, llbc, depth)
                 } else if let Some(adt) = payload.as_object() {
                     charon_adt_to_ast_string(adt, llbc, depth, tombstoned)
@@ -18885,7 +19099,8 @@ fn charon_type_value_to_ast_string_with(
     }
     // A function-pointer type, including `type T = fn(...)` aliases.
     if type_node_is_fn_ptr(v, llbc) {
-        let peeled = type_node_peel_aliases(v, llbc).unwrap_or(v);
+        let peeled_owned = type_node_peel_aliases_subst(v, llbc);
+        let peeled = peeled_owned.as_deref().unwrap_or(v);
         return charon_fn_ptr_to_ast_string(peeled, llbc, depth);
     }
     if let Some(index) = typevar_bound_index(v) {
@@ -20697,8 +20912,9 @@ fn intern_type_arg_payload_spelling(
     // wrapper node and the ROW falls through to the CAST leaf. A type
     // alias and a Path-form TypeDeclRef are the same peel for a handle:
     // without them the ROW is the alias / CAST leaf class name.
-    let t = strip_ty_indirections(t, llbc).unwrap_or(t);
-    let t = type_node_peel_aliases(t, llbc).unwrap_or(t);
+    let stripped = strip_ty_indirections(t, llbc).unwrap_or(t);
+    let peeled_owned = type_node_peel_aliases_subst(stripped, llbc);
+    let t = peeled_owned.as_deref().unwrap_or(stripped);
     let numeric = intern_adt_node_with_numeric_id(t, llbc);
     let t = numeric.as_ref().unwrap_or(t);
     // A thin `Ref` onto a named ADT is one pointer word (`descr.py`
@@ -21909,14 +22125,16 @@ pub(in crate::front::mir) fn field_row_struct_identity(
         return None;
     }
     if let Some((prefix, pointee_layout)) = raw_ptr_field_layout_parts(layout) {
-        let node = type_node_peel_aliases(tyref_node(ty, llbc)?, llbc)?;
+        let peeled = type_node_peel_aliases_subst(tyref_node(ty, llbc)?, llbc)?;
+        let node = peeled.as_ref();
         let pointee = node.as_object()?.get("RawPtr")?.as_array()?.first()?;
         let pointee_ty = TyRef::Other(pointee.clone().into());
         let qualified = field_row_struct_identity(&pointee_ty, llbc, pointee_layout.trim())?;
         return Some(format!("{prefix}{qualified}"));
     }
     if let Some((prefix, pointee_layout)) = ref_field_layout_parts(layout) {
-        let node = type_node_peel_aliases(tyref_node(ty, llbc)?, llbc)?;
+        let peeled = type_node_peel_aliases_subst(tyref_node(ty, llbc)?, llbc)?;
+        let node = peeled.as_ref();
         let pointee = node.as_object()?.get("Ref")?.as_array()?.get(1)?;
         let pointee_ty = TyRef::Other(pointee.clone().into());
         let qualified = field_row_struct_identity(&pointee_ty, llbc, pointee_layout.trim())?;
@@ -22163,14 +22381,20 @@ pub(in crate::front::mir) fn instantiated_struct_item_spelling(
 ) -> Option<String> {
     let node = tyref_node(ty, llbc)?;
     let node = strip_ty_wrappers(node, llbc)?;
-    let node = type_node_peel_aliases(node, llbc)?;
-    let struct_node = match one_level_pointer_pointee(node, llbc) {
-        Some(pointee) => {
-            let pointee = strip_ty_wrappers(pointee, llbc)?;
-            type_node_peel_aliases(pointee, llbc)?
-        }
-        None => node,
-    };
+    let node_peeled = type_node_peel_aliases_subst(node, llbc)?;
+    if let Some(pointee) = one_level_pointer_pointee(node_peeled.as_ref(), llbc) {
+        let pointee = strip_ty_wrappers(pointee, llbc)?;
+        let struct_peeled = type_node_peel_aliases_subst(pointee, llbc)?;
+        return instantiated_struct_item_spelling_of(struct_peeled.as_ref(), llbc, tombstoned);
+    }
+    instantiated_struct_item_spelling_of(node_peeled.as_ref(), llbc, tombstoned)
+}
+
+fn instantiated_struct_item_spelling_of(
+    struct_node: &serde_json::Value,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
     let def_id = adt_node_def_id(struct_node)?;
     let td = llbc.type_by_id(def_id)?;
     if !matches!(td.kind, TypeDeclKind::Struct(_)) {

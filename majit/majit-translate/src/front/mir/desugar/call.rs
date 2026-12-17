@@ -695,7 +695,7 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
-        let call_bindings = self.binding_key_of_call_args(&arg_locals)?;
+        let call_bindings = self.binding_key_of_call_args(&call.func, &arg_locals)?;
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
@@ -1205,6 +1205,10 @@ impl<'a> Lowering<'a> {
         // (`raw_scalar_borrow_spills`).
         let spliced_arg_positions = spliced_param_positions(arg_locals.len(), &pair_lens);
         let mut raw_scalar_spills = Vec::new();
+        // An all-One specialization keeps every residual cell spill.
+        // Otherwise a local actual keeps its spill only as `One`; a
+        // ScalarAddress / FieldInterior actual already supplies storage
+        // (`rewrite_look_inside_binding_args`).
         for spill in self.raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals) {
             let keep = if spec_bindings.is_all_one() {
                 true
@@ -11437,7 +11441,10 @@ impl<'a> Lowering<'a> {
         }
         self.copy_out_gc_mut_ref(mir_bb, &gc_mut_ref_copies)?;
         // Reload before `edge_args` so the successor sees the word the
-        // callee wrote through the raw out-parameter.
+        // callee wrote through the raw out-parameter. The trailing
+        // copy-out / free is a `finally` bundle: `split_ops_after_raising`
+        // clones it onto every LastException successor (`rdtoa.strtod`,
+        // `FinallyBlock.handle`).
         self.reload_raw_scalar_addresses(mir_bb, &raw_scalar_reloads)?;
         // Narrow a call result whose declared pointee differs from the
         // target class (`recast_result_root`), and `null_mut` / `null`

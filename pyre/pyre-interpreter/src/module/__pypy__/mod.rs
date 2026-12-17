@@ -296,18 +296,20 @@ const CANONICAL_IDENTITY_DICT_KEY: &str = "@objects_in_repr_identity_dict";
 /// `interp_magic.py write_unraisable` — turn the supplied exception
 /// value back into an OperationError and report it through `sys.unraisablehook`.
 fn write_unraisable(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
-    let where_desc = crate::baseobjspace::text_wtf8_w(args[0])?.to_wtf8_buf();
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(args);
+    let where_desc = crate::baseobjspace::text_wtf8_w(roots.get(base))?.to_wtf8_buf();
     // `OperationError(space.type(w_exc), w_exc)` accepts any object, so the
     // exception tag cannot be read unconditionally: it lives past the header
     // of a `W_BaseException`, and a plain instance is smaller than that.
     // Classify first, and fall back to the kind a bare `BaseException` maps to.
     let mut error = match unsafe {
-        pyre_object::interp_exceptions::w_exception_kind_checked(args[1])
+        pyre_object::interp_exceptions::w_exception_kind_checked(roots.get(base + 1))
     } {
-        Some(_) => unsafe { crate::PyError::from_exc_object(args[1]) },
+        Some(_) => unsafe { crate::PyError::from_exc_object(roots.get(base + 1)) },
         None => {
             let mut error = crate::PyError::new(crate::PyErrorKind::RuntimeError, String::new());
-            error.set_exc_object(args[1]);
+            error.set_exc_object(roots.get(base + 1));
             error
         }
     };
@@ -317,7 +319,7 @@ fn write_unraisable(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     error.write_unraisable_with_traceback(
         pyre_object::w_none(),
         &where_desc,
-        args[2],
+        roots.get(base + 2),
         true,
         rustpython_wtf8::Wtf8::new(""),
     );

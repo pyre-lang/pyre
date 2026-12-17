@@ -14392,9 +14392,19 @@ impl JitState for PyreJitState {
         let Some(frame_ptr) = self.frame_ptr() else {
             return Some(false);
         };
-        // `virtualizable.py` `clear_vable_token` / `force_token_before_residual_call`:
-        // clear `vable_token` so the JIT knows the virtualizable is synced.
-        unsafe { info.reset_vable_token(frame_ptr) };
+        // `virtualizable.py` `clear_vable_token` (`warmstate.py execute_assembler`):
+        // a zero token is a single load/branch; a live token forces the
+        // virtualizable before clearing so compiled entry never reads stale
+        // heap fields.
+        let live_ptr =
+            unsafe { majit_metainterp::virtualizable::bh_clear_vable_token(info, frame_ptr) }
+                as usize;
+        if live_ptr != self.frame {
+            self.frame = live_ptr;
+            if let Some(root) = self.frame_root.inner.as_ref() {
+                root.set(majit_ir::GcRef(live_ptr));
+            }
+        }
         Some(true)
     }
 
@@ -16792,7 +16802,7 @@ mod tests {
         let code = compile_exec("x = 1").expect("test code should compile");
         let mut frame = PyFrame::new(code).expect("frame allocation");
         frame.fix_array_ptrs();
-        frame.vable_token = 0x1234;
+        frame.vable_token = majit_metainterp::virtualizable::token_tracing_rescall() as usize;
         let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
 
         let mut state = empty_state();
@@ -16819,13 +16829,50 @@ mod tests {
     }
 
     #[test]
+    fn sync_virtualizable_before_jit_without_meta_forces_live_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FORCED_FRAME: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn mock_force_frame(frame: *mut PyFrame) {
+            FORCED_FRAME.store(frame as usize, Ordering::SeqCst);
+            if !frame.is_null() {
+                unsafe { (*frame).vable_token = 0 };
+            }
+        }
+
+        let _test_gil = crate::TestGilGuard::acquire();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        let _hook_guard =
+            pyre_interpreter::executioncontext::install_force_frame_hook(mock_force_frame);
+        FORCED_FRAME.store(0, Ordering::SeqCst);
+
+        let code = compile_exec("x = 1").expect("test code should compile");
+        let mut frame = PyFrame::new(code).expect("frame allocation");
+        frame.fix_array_ptrs();
+        frame.vable_token = 0x1234;
+        let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
+
+        let mut state = PyreJitState::new_borrowed(frame_ptr, 0);
+        let info = crate::frame_layout::build_pyframe_virtualizable_info();
+
+        assert_eq!(
+            <PyreJitState as JitState>::sync_virtualizable_before_jit_without_meta(
+                &mut state, "frame", &info,
+            ),
+            Some(true)
+        );
+        assert_eq!(FORCED_FRAME.load(Ordering::SeqCst), frame_ptr);
+        assert_eq!(frame.vable_token, 0);
+    }
+
+    #[test]
     fn new_borrowed_avoids_owner_root_and_drives_entry_hooks() {
         let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::test_hooks::install_hash_hook();
         let code = compile_exec("x = 1").expect("test code should compile");
         let mut frame = PyFrame::new(code).expect("frame allocation");
         frame.fix_array_ptrs();
-        frame.vable_token = 0x5678;
+        frame.vable_token = majit_metainterp::virtualizable::token_tracing_rescall() as usize;
         let frame_ptr = (&mut *frame) as *mut PyFrame as usize;
         let fake_ec = 0x1000usize;
 
