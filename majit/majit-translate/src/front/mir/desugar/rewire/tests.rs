@@ -2771,6 +2771,7 @@ fn nested_pair_items_use_the_inner_tuple_owner() {
             scalar_aggregate_field("__pos_0"),
             scalar_aggregate_field("__pos_1"),
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor_with_pairs(
         &mut graph,

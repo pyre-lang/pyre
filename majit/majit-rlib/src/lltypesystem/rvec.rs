@@ -158,7 +158,8 @@ const ITEM_SIZE_R: usize = std::mem::size_of::<GCREF>();
 const ITEM_ALIGN_R: usize = std::mem::align_of::<GCREF>();
 const ITEM_SIZE_F: usize = std::mem::size_of::<f64>();
 const ITEM_ALIGN_F: usize = std::mem::align_of::<f64>();
-const ITEM_SIZE_C: usize = 1;
+const ITEM_SIZE_CHAR: usize = std::mem::size_of::<u8>();
+const ITEM_ALIGN_CHAR: usize = std::mem::align_of::<u8>();
 
 // ── header words ────────────────────────────────────────────────────────
 
@@ -772,7 +773,7 @@ pub fn ll_slice_contains_i(items: usize, length: usize, item: usize) -> bool {
 /// `ll_getitem_fast` on a byte slice: `index` is in bounds. Item stride is
 /// one byte (`rlist.py` `ll_getitem_fast` over `Array(Char)`).
 pub fn ll_slice_getitem_fast_c(items: usize, index: usize) -> usize {
-    unsafe { *(slice_item_addr(items, index, ITEM_SIZE_C) as *const u8) as usize }
+    unsafe { *(slice_item_addr(items, index, ITEM_SIZE_CHAR) as *const u8) as usize }
 }
 
 /// `ll_listcontains` on a byte `(items, length)` slice.

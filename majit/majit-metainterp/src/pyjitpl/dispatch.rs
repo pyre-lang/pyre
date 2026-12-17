@@ -73,19 +73,6 @@ impl CanonicalCallArgs {
 type OpImplFn<'mi, S, R> =
     fn(&mut JitCodeMachine<'mi, S, R>, &mut TraceCtx, &mut S, &R, u8) -> TraceAction;
 
-fn portal_frame_op(frame: &MIFrame) -> Option<OpRef> {
-    let portal_reg = frame.jitcode.exec.portal_frame_reg;
-    if portal_reg == u16::MAX {
-        return None;
-    }
-    frame
-        .ref_regs
-        .get(portal_reg as usize)
-        .copied()
-        .flatten()
-        .filter(|op| !op.is_none())
-}
-
 /// Reconstruct an `ArrayDescr` from a `BhDescr::Array` through
 /// `GcCache._cache_array` (`descr.py get_array_descr`). The ARRAY key is
 /// [`majit_ir::descr::array_cache_key`]. Key 0 has no identity: mint
@@ -3687,117 +3674,6 @@ where
         }
     }
 
-    /// Walk-time attach plus the residual FBW records at
-    /// `record_top_level_application_traceback` / `record_inline_application_traceback`
-    /// (`emit_runtime`).
-    ///
-    /// `pyopcode.py handle_operation_error` calls
-    /// `pytraceback.record_application_traceback` before
-    /// `lookup_exceptiontable`. Upstream traces that interpreter body, so
-    /// `pyjitpl.py finishframe_exception` only searches `catch_exception`.
-    /// Unique walk of a per-code jitcode is walking `raise/r` after
-    /// `bh_normalize_raise_varargs_with_frame`, not that interpreter
-    /// function; without this residual the compiled handler reads a None
-    /// `__traceback__`.
-    fn record_unwind_application_traceback(&mut self, ctx: &mut TraceCtx) {
-        let exc_value = self.last_exception_value;
-        let exc_box = self.last_exception_box;
-        let (inline_frame, jitcode_index, opcode_position, frame_op) = {
-            let frame = self.frames.current_mut();
-            let frame_op = portal_frame_op(frame);
-            let jitcode_index = frame.jitcode.try_index().map_or(-1, |index| index as i32);
-            let opcode_position = frame.last_opcode_position as i32;
-            (frame.inline_frame, jitcode_index, opcode_position, frame_op)
-        };
-        let frame_bits = frame_op.and_then(|op| ctx.box_bits(op)).filter(|&b| b != 0);
-        {
-            let frame = self.frames.current_mut();
-            // FBW `record_inline_application_traceback` attaches with
-            // `concrete_portal_frame` (this level's `portal_frame_reg`
-            // PyFrame). The inline 0/0 stub is a no-op
-            // (`record_inline_traceback_for_recording` returns on
-            // `w_globals == 0`).
-            if let Some(bits) = frame_bits {
-                super::record_application_traceback_for_recording(
-                    exc_value,
-                    bits,
-                    jitcode_index,
-                    opcode_position,
-                );
-            } else {
-                let vable_ptr = ctx.virtualizable_heap_ptr().unwrap_or(std::ptr::null());
-                super::record_application_traceback(exc_value, vable_ptr, frame);
-            }
-        }
-        let Some(exc_box) = exc_box else {
-            return;
-        };
-        if exc_box.is_none() {
-            return;
-        }
-        // FBW `recording_raise_keeps_existing_traceback` /
-        // `raise_at_py_pc_keeps_existing_traceback`: FOR_ITER,
-        // `RAISE_VARARGS 0`, `RERAISE` keep the existing chain.
-        // `pyopcode.py FOR_ITER` swallows StopIteration without
-        // `handle_operation_error`. FBW `SubRaise` still walk-time
-        // attaches when `containing_py_pc` is Some, but sets
-        // `emit_runtime = false` once a node exists — no residual
-        // `CallVoid` with `EffectInfo::MOST_GENERAL` on the live
-        // portal frame. Unique walk has no IR node, so that residual
-        // would force the virtualizable for the whole trace.
-        if super::host_hooks()
-            .jitcode_pc_raise_keeps_existing_traceback
-            .is_some_and(|f| f(jitcode_index, opcode_position))
-        {
-            return;
-        }
-        let jitcode = ctx.const_int(i64::from(jitcode_index));
-        let opcode = ctx.const_int(i64::from(opcode_position));
-        // FBW residual: `registers_r[metadata.portal_frame_reg]` into
-        // `record_application_traceback_hook` (`record_inline_application_traceback`).
-        // Fall back to the non-inline vable box, then the inline stub,
-        // only when this level has no frame register.
-        if let Some(frame_op) = frame_op {
-            let hook = super::record_application_traceback_hook_address();
-            if hook.is_null() {
-                return;
-            }
-            ctx.call_void_typed_with_effect(
-                hook,
-                &[exc_box, frame_op, jitcode, opcode],
-                &[Type::Ref, Type::Ref, Type::Int, Type::Int],
-                crate::call_descr::default_effect_info(),
-            );
-        } else if inline_frame {
-            let hook = super::record_inline_application_traceback_hook_address();
-            if hook.is_null() {
-                return;
-            }
-            let w_code = ctx.const_ref(0);
-            let w_globals = ctx.const_ref(0);
-            ctx.call_void_typed_with_effect(
-                hook,
-                &[exc_box, w_code, w_globals, jitcode, opcode],
-                &[Type::Ref, Type::Ref, Type::Ref, Type::Int, Type::Int],
-                crate::call_descr::default_effect_info(),
-            );
-        } else {
-            let hook = super::record_application_traceback_hook_address();
-            let Some(frame_op) = ctx.standard_virtualizable_box() else {
-                return;
-            };
-            if hook.is_null() || frame_op.is_none() {
-                return;
-            }
-            ctx.call_void_typed_with_effect(
-                hook,
-                &[exc_box, frame_op, jitcode, opcode],
-                &[Type::Ref, Type::Ref, Type::Int, Type::Int],
-                crate::call_descr::default_effect_info(),
-            );
-        }
-    }
-
     fn unwind_to_exception_handler(&mut self, ctx: &mut TraceCtx) -> TraceAction {
         const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
 
@@ -3857,17 +3733,11 @@ where
                 }
             }
             if handled {
-                let last_is_reraise = {
-                    let frame = self.frames.current_mut();
-                    frame.jitcode.code.get(frame.last_opcode_position)
-                        == Some(&jitcode::insns::BC_RERAISE)
-                };
-                if !last_is_reraise {
-                    self.record_unwind_application_traceback(ctx);
-                }
+                // `pyjitpl.py finishframe_exception`: jump to the
+                // `catch_exception` target. The portal catch edge already
+                // inlines `handle_operation_error`.
                 return TraceAction::Continue;
             }
-            self.record_unwind_application_traceback(ctx);
             self.pop_exception_frame(ctx);
         }
         // RPython parity for `pyjitpl.py:2533-2538`: framestack drained

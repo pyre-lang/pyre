@@ -22236,10 +22236,13 @@ mod tests {
     /// StopIteration so the callback's `GUARD_NO_EXCEPTION` fails.
     #[test]
     fn ll_generatorentry_portal_runner_shim_publishes_stop_iteration() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // Before `init_typeobjects`: a str interned under the fallback hash
+        // keeps that hash, and a later `w_dict_getitem_str` misses it.
+        pyre_interpreter::test_hooks::install_hash_hook();
         init_gc_subsystem();
         let _ = driver_pair();
         pyre_interpreter::typedef::init_typeobjects();
-        pyre_interpreter::test_hooks::install_hash_hook();
         crate::call_jit::clear_residual_call_exception();
 
         let code = pyre_interpreter::compile_exec("None").expect("test code should compile");
@@ -22275,6 +22278,7 @@ mod tests {
             err.matches_stop_iteration(),
             "published cell must be StopIteration"
         );
+        crate::call_jit::clear_residual_call_exception();
         let _ = frame;
     }
 

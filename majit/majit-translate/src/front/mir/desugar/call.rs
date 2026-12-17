@@ -12394,15 +12394,6 @@ impl<'a> Lowering<'a> {
             &resolved_call_args,
             &call.dest.ty,
         )?;
-        // Later rewrites may change `op_kind.result_ty` after the
-        // Variable was allocated. Stamp from the emitted op so a
-        // successor Discriminant reads `getkind(var.concretetype)`
-        // (`rtyper.py` `setconcretetype`).
-        let emit_stamp = concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs);
-        crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, emit_stamp);
-        // `set_concretetype_of_inline` preserves a richer header when
-        // `getkind` already matches; a collapsed `Signed` rewrite is
-        // replaced from `FUNC.RESULT` again.
         stamp_by_value_object_vec_call_dest(
             &result_var,
             dest_class_ty,
@@ -12661,6 +12652,16 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        // Later rewrites may change `op_kind.result_ty` after the
+        // Variable was allocated. Stamp from the emitted op so a
+        // successor Discriminant reads `getkind(var.concretetype)`
+        // (`rtyper.py` `setconcretetype`). The in-out hasher word is
+        // Int (`rint.py` `IntegerRepr`) while the unit dest stays `()`.
+        // `set_concretetype_of_inline` preserves a richer header when
+        // `getkind` already matches; a collapsed `Signed` rewrite is
+        // replaced from `FUNC.RESULT` again.
+        let emit_stamp = concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs);
+        crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, emit_stamp);
         self.note_rust_heap_string_attr_call(
             &op_kind,
             &resolved_call_args,

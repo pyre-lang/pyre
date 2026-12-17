@@ -2667,8 +2667,8 @@ pub fn handle_operation_error(
         if last_instr > 0 {
             live_frame.last_instr = last_instr as isize;
         }
-        match handle_operation_error_attach_tb(live_frame, err.clone()) {
-            Ok(operr) => *err = operr,
+        match handle_operation_error_attach_tb(live_frame, err.as_raw() as PyObjectRef) {
+            Ok(cell) => *err = PyError::from_raw(cell),
             Err(trace_err) => {
                 *err = trace_err;
                 return -1;

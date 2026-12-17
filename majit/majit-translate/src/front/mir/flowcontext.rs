@@ -4425,8 +4425,16 @@ impl<'a> Lowering<'a> {
                         let interiors =
                             prev.union_reprs_for_entries(&packed_ex, &merged.entries)
                                 .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let tuple_cells = prev
+                            .union_tuple_cells_for_entries(&packed_ex, &merged.entries)
+                            .map_err(|(slot, left, right)| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
+                                ))
+                            })?;
                         let mut packed = PackedFrameState::pack(merged);
                         packed.interiors = interiors;
+                        packed.tuple_cells = tuple_cells;
                         packed.reprs_complete = true;
                         packed
                     }

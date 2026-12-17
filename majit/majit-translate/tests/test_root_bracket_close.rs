@@ -2968,10 +2968,55 @@ fn do_call_erases_the_n1_incoming_elem_bracket() {
     });
 }
 
+/// Every variable that carries the result of a call to `leaf`, or a field
+/// read from it, followed across links.
+fn variables_from_call(
+    graph: &FunctionGraph,
+    leaf: &str,
+) -> Vec<majit_translate::flowspace::model::Variable> {
+    let mut found = Vec::new();
+    loop {
+        let before = found.len();
+        for block in &graph.blocks {
+            for op in &block.operations {
+                let carries = match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } => segments.last().is_some_and(|s| s == leaf),
+                    OpKind::FieldRead { base, .. } => found.contains(base),
+                    _ => false,
+                };
+                if let Some(result) = op.result.as_ref()
+                    && carries
+                    && !found.contains(result)
+                {
+                    found.push(result.clone());
+                }
+            }
+            for link in &block.exits {
+                let inputargs = &graph.block(link.target).inputargs;
+                for (arg, input) in link.args.iter().zip(inputargs) {
+                    if arg.as_variable().is_some_and(|v| found.contains(v))
+                        && !found.contains(input)
+                    {
+                        found.push(input.clone());
+                    }
+                }
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
 /// `w_code_frame_stores_global` publishes `[obj, w_globals]`, then on the
 /// miss path calls `publish_code_slot_store_rooting` which returns an owned
 /// nested `RootScope`. The leftover is that dest (and ParamSlots methods
-/// of it), so scalar replacement takes the outer bracket out.
+/// of it), so scalar replacement takes the outer bracket out. The nested
+/// scope is open when the helper returns, so this body drops it: each close
+/// it keeps rewinds the helper's save point and no other.
 #[test]
 fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
     if !std::path::Path::new(OBJECT_LLBC).is_file()
@@ -2987,7 +3032,7 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = LowerContext::new(interpreter);
         let graph = lower_fun(interpreter, &context, "w_code_frame_stores_global");
-        for leaf in ["push_roots", "pin_roots", "publish", "root_scope_close"] {
+        for leaf in ["push_roots", "pin_roots", "publish"] {
             assert_eq!(
                 calls_to(&graph, leaf),
                 0,
@@ -2998,6 +3043,32 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
             calls_to(&graph, "publish_code_slot_store_rooting") > 0,
             "the nested owned-scope helper keeps its own bracket"
         );
+        let nested = variables_from_call(&graph, "publish_code_slot_store_rooting");
+        let closes: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().is_some_and(|s| is_close_leaf(s)) => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !closes.is_empty(),
+            "the scope publish_code_slot_store_rooting returned is never closed"
+        );
+        for args in closes {
+            assert!(
+                args.first()
+                    .and_then(|arg| arg.as_variable())
+                    .is_some_and(|v| nested.contains(v)),
+                "a close names a scope other than the nested one: {args:?}"
+            );
+        }
     });
 }
 

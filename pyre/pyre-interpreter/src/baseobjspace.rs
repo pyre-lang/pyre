@@ -16520,7 +16520,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
                     ))?;
                 } else {
                     pyre_object::with_roots!(obj, value => crate::type_dict_store(obj, name, value));
-                    mutated(obj, name);
+                    pyre_object::with_roots!(obj => mutated(obj, name));
                 }
                 pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
                 if let Some(a) = abstract_flag {

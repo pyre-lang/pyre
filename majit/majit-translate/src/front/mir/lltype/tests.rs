@@ -20914,6 +20914,261 @@ fn integer_newtype_shared_ref_method_returns_the_inner_integer() {
     );
 }
 
+/// A Drop-bearing one-integer tuple is InstanceRepr (`rclass.py`
+/// `getgcflavor` default `'gc'`), not IntegerRepr. `&self` is the
+/// instance; `self.0` is getfield of the stored integer. `Option<H>` is
+/// a tagged enum (`rnone.py` `rtype_is_None`): payload 0 is Some.
+#[test]
+fn drop_integer_newtype_shared_ref_loads_the_inner_integer() {
+    let span = fixture_span();
+    let empty_generics = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let word_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
+    });
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let isize_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let word_ref = serde_json::json!({"Ref": ["Erased", word_adt, "Shared"]});
+    let opt_ty = option_adt_node(1, word_adt.clone());
+    let word_decl = struct_decl(0, ident_path(&["fixture", "Word"]), i64_field(), false);
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let field_place = place(
+        serde_json::json!({"Projection": [
+            place(
+                serde_json::json!({"Projection": [
+                    place(serde_json::json!({"Local": 1}), &word_ref),
+                    "Deref"
+                ]}),
+                &word_adt
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &i64_ty,
+    );
+    let as_raw = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "Word", "as_raw"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [word_ref],
+            "output": i64_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": i64_ty},
+                    {"index": 1, "name": "self", "span": span, "ty": word_ref}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &i64_ty),
+                        {"Use": [{"Read": field_place}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let opt_place = place(serde_json::json!({"Local": 1}), &opt_ty);
+    let option_tag = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "option_tag"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [opt_ty],
+            "output": isize_ty
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 1,
+                "locals": [
+                    {"index": 0, "name": null, "span": span, "ty": isize_ty},
+                    {"index": 1, "name": "opt", "span": span, "ty": opt_ty}
+                ]
+            },
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(serde_json::json!({"Local": 0}), &isize_ty),
+                        {"Discriminant": opt_place}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [word_decl, option_enum(1)],
+            "fun_decls": [as_raw, option_tag],
+            "global_decls": [],
+            "trait_decls": [{
+                "def_id": 0,
+                "item_meta": fixture_item_meta(serde_json::Value::Array(vec![
+                    ident("core"), ident("ops"), ident("drop"), ident("Drop"),
+                ])),
+                "methods": [{"skip_binder": {"name": "drop"}}]
+            }],
+            "trait_impls": [{
+                "impl_trait": {
+                    "id": 0,
+                    "generics": {"types": [word_adt.clone()], "const_generics": []}
+                },
+                "methods": []
+            }]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let word_td = llbc.type_by_id(0).expect("Word");
+    let flavor_raw = super::no_raw_alloc_flavor();
+    let gc_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert!(
+        super::type_decl_is_drop_gc_instance(word_td, &llbc, flavor_raw),
+        "Word with a user Drop is a GC instance"
+    );
+    assert!(
+        gc_ids.contains(&super::struct_id_for_type_decl(word_td)),
+        "Drop-bearing Word is in gc_struct_ids"
+    );
+
+    let word_ty = TyRef::Other(word_adt.clone().into());
+    let ref_ty = TyRef::Other(word_ref.clone().into());
+    let opt_tyref = TyRef::Other(opt_ty.clone().into());
+    assert!(
+        matches!(
+            super::tyref_to_value_type(&word_ty, &llbc),
+            ValueType::Ref(_)
+        ),
+        "Word by value is the instance, got {:?}",
+        super::tyref_to_value_type(&word_ty, &llbc)
+    );
+    assert!(
+        matches!(
+            super::tyref_to_value_type(&ref_ty, &llbc),
+            ValueType::Ref(_)
+        ),
+        "&Word is the instance, got {:?}",
+        super::tyref_to_value_type(&ref_ty, &llbc)
+    );
+    assert!(
+        super::tyref_borrowed_integer_newtype_value_type(&ref_ty, &llbc, &gc_ids).is_none(),
+        "Drop-bearing &Word is not IntegerRepr"
+    );
+    // `drop(&mut self)` would otherwise return the word in-out.
+    let mut_ref_ty = TyRef::Other(serde_json::json!({"Ref": ["Erased", word_adt, "Mut"]}).into());
+    assert!(
+        !super::tyref_is_borrowed_mut_integer_newtype(&mut_ref_ty, &llbc),
+        "Drop-bearing &mut Word is not an in-out integer"
+    );
+    assert!(!super::type_decl_is_by_value_integer_newtype(
+        word_td, &llbc
+    ));
+    assert!(
+        matches!(
+            super::tyref_to_value_type(&opt_tyref, &llbc),
+            ValueType::Ref(_)
+        ),
+        "Option<Word> is a tagged instance, got {:?}",
+        super::tyref_to_value_type(&opt_tyref, &llbc)
+    );
+
+    let graph = super::lower_function(&llbc, "as_raw").expect("lower as_raw");
+    let reads: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, ty: ValueType::Int, .. }
+                    if field.name == "__pos_0" || field.name == "_0"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "(*self).0 of Drop-bearing &Word is getfield of the stored integer; graph={}",
+        graph.dump()
+    );
+    let inputs = graph_input_results(&graph);
+    let ret = graph_returned_var(&graph);
+    assert_ne!(
+        ret.as_ref(),
+        inputs.first(),
+        "as_raw returns the loaded integer, not the instance; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        ret.as_ref().map(FunctionGraph::concretetype_of),
+        Some(ConcreteType::Signed),
+        "as_raw CFG return is the stored integer; graph={}",
+        graph.dump()
+    );
+    let self_inputs: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Input { name, ty, .. } if name == "self" => Some(ty.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(self_inputs.as_slice(), [ValueType::Ref(_)]),
+        "as_raw self is the instance; got {self_inputs:?}; graph={}",
+        graph.dump()
+    );
+
+    let tag_graph = super::lower_function(&llbc, "option_tag").expect("lower option_tag");
+    let disc_reads = tag_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )
+        })
+        .count();
+    assert_eq!(
+        disc_reads,
+        1,
+        "Option<Word> Discriminant is the tagged enum field, so payload 0 is Some; graph={}",
+        tag_graph.dump()
+    );
+    let niche_null = tag_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::BinOp { op, .. } if op == "is_" || op == "int_is_zero" || op == "eq"
+            )
+        });
+    assert!(
+        !niche_null,
+        "Option<Word> must not niche payload 0 as None; graph={}",
+        tag_graph.dump()
+    );
+}
+
 /// `&mut self` of a one-integer tuple struct is that integer (`rint.py`
 /// `IntegerRepr`). `self.0 = v` rebinds the hasher word; the callee
 /// returns that word and every caller rebinds (`ll_hash_int`).

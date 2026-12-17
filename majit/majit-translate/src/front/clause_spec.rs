@@ -1056,8 +1056,9 @@ fn trait_default_instantiation_generics(
 /// trait has no default at this index, or `Self` is not a concrete type.
 pub(crate) fn trait_default_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Value)> {
     let arr = payload.as_array()?;
-    let resolved = resolve_trait_ref(arr.first()?, llbc, 0)?;
-    let impl_id = trait_impl_id(&resolved, llbc, 0)?;
+    let mut path = Vec::new();
+    let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
+    let impl_id = trait_impl_id(&resolved, llbc, &mut path)?;
     let method_idx = arr.get(1)?.as_u64()?;
     if impl_method_fn_id(llbc, impl_id, method_idx).is_some() {
         return None;

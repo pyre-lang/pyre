@@ -3712,6 +3712,18 @@ impl<'a> Lowering<'a> {
                         arr = self.emit_string_array_items_read(bb_id, arr, owner);
                     }
                     if let Some(kind) = alias.rust_vec {
+                        let stored = if let Some(item) =
+                            tyref_one_word_copy_struct_item(dest_ty, self.llbc)
+                        {
+                            let v = value.as_variable().cloned().ok_or_else(|| {
+                                LowerError::Schema(format!(
+                                    "bb{mir_bb}: IndexMut slot write of a constant"
+                                ))
+                            })?;
+                            LinkArg::from(self.unwrap_one_word_struct_item(mir_bb, v, &item))
+                        } else {
+                            value.clone()
+                        };
                         // Call.args are Variables (`emit_constant` /
                         // `resolve_operand`). `field_write_inline_const`
                         // keeps a pooled int on `setarrayitem` as
@@ -3725,11 +3737,11 @@ impl<'a> Lowering<'a> {
                             &self.raw_alloc_flavor_structs,
                             self.struct_fields,
                         );
-                        let value_var = match &value {
+                        let value_var = match &stored {
                             LinkArg::Value(var) => var.clone(),
                             LinkArg::Const(_) => {
                                 let op =
-                                    link_arg_as_alias_op(&value, &item_ty).ok_or_else(|| {
+                                    link_arg_as_alias_op(&stored, &item_ty).ok_or_else(|| {
                                         LowerError::Unsupported(format!(
                                             "bb{mir_bb}: Vec setitem constant is not a pooled \
                                              int, bool, or float"
@@ -10123,39 +10135,6 @@ impl<'a> Lowering<'a> {
             },
             _ => None,
         }
-    }
-
-    /// `lltype.py` `cast_int_to_ptr` returns `nullptr(PTRTYPE.TO)` for 0;
-    /// a GC destination is the same null a niche None lowers to.
-    ///
-    /// Int-bank destinations (`*mut u8`, `*mut c_void`, raw-flavor
-    /// structs, CCHARP/VOIDP) stay on the existing int-source arms:
-    /// this fires only for a `ValueType::Ref(_)` destination that is
-    /// not a raw scalar address or a flavor-raw instance pointer.
-    pub(in crate::front::mir) fn try_emit_const_zero_as_gc_null(
-        &mut self,
-        mir_bb: usize,
-        operand: &Operand,
-        dest_ty: &TyRef,
-    ) -> Result<Option<Variable>, LowerError> {
-        if !const_operand_is_zero(operand, self.llbc) {
-            return Ok(None);
-        }
-        if !matches!(self.value_type_of(dest_ty), ValueType::Ref(_)) {
-            return Ok(None);
-        }
-        if raw_scalar_address_value_type(dest_ty, self.llbc).is_some()
-            || flavor_raw_pointer_class_root(
-                dest_ty,
-                self.llbc,
-                self.tombstoned_leaves,
-                &self.raw_alloc_flavor_structs,
-            )
-            .is_some()
-        {
-            return Ok(None);
-        }
-        Ok(Some(self.push_niche_null_ptr(mir_bb, dest_ty, None)?))
     }
 
     /// Int-kind source to CCHARP / VOIDP / VOIDPP (`rffi.py`,
@@ -16823,6 +16802,17 @@ impl<'a> Lowering<'a> {
                     .or_else(|| encoding_name_const(&segments))
                     .or_else(|| gc_ref_null_const(&segments))
                     .or_else(|| bitflags_trait_empty_const(&segments))
+                    .or_else(|| {
+                        self.eval_named_const_prebuilt_global(id).map(|value| {
+                            OpKind::ConstPrebuilt {
+                                key: PrebuiltGlobalKey {
+                                    crate_name: self.llbc.crate_name().to_string(),
+                                    def_id: id,
+                                },
+                                value,
+                            }
+                        })
+                    })
                     .or_else(|| self.immutable_static_prebuilt_op(id))
                     .or_else(|| self.immutable_static_addr_op(id));
                 // No lane produced a value for this static.  The synthetic
@@ -17061,9 +17051,10 @@ impl<'a> Lowering<'a> {
         let field_ty = self.transparent_raw_ptr_field_ty(place_ty)?;
         let field_node = tyref_node(&field_ty, self.llbc)?;
         let pointee = type_node_raw_ptr_pointee(field_node, self.llbc)
+            .map(std::borrow::Cow::Borrowed)
             .or_else(|| one_level_pointer_pointee(field_node, self.llbc));
         if let Some(pointee) = pointee {
-            let pointee = strip_ty_wrappers(pointee, self.llbc).unwrap_or(pointee);
+            let pointee = strip_ty_wrappers(&pointee, self.llbc).unwrap_or(&pointee);
             if let Some(root) = adt_node_class_root_with(pointee, self.llbc, self.tombstoned_leaves)
             {
                 if !root.is_empty() && !crate::annotator::bookkeeper::is_gcref_type_spelling(&root)

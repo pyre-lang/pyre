@@ -155,32 +155,27 @@ enum Leaf {
     Unmodeled,
 }
 
-fn leaf_is_bracket(leaf: Leaf) -> bool {
+/// Leaves that do not publish pins a callee could index: the cached-slot
+/// family, the top-slot reloads the erase answers from the held frame, and
+/// the address identity. Every other classified leaf keeps the
+/// leftover-callee gate (`_fix_graph_after_inlining`).
+fn leaf_publishes_no_pins(leaf: Leaf) -> bool {
     matches!(
         leaf,
-        Leaf::Open
-            | Leaf::Close
-            | Leaf::Base
-            | Leaf::Len
-            | Leaf::Pin
-            | Leaf::Publish
-            | Leaf::Normalize
-            | Leaf::NormalizeMoved
-            | Leaf::Get
-            | Leaf::Set
-            | Leaf::PushIndex
-            | Leaf::Unmodeled
+        Leaf::CacheSlot | Leaf::ResolveSlot | Leaf::SlotTop | Leaf::ReloadTop | Leaf::Identity
     )
 }
 
 /// Leaves that do not read or write a slot index. A refused bracket plan
 /// still rewrites these: the jitframe gcmap already roots the live word
 /// (`gc_restore_root` identity; `shadowstack.py` `push_roots` / `pop_roots`
-/// never reach jitcode). Cached-slot handles stay on the full plan: rewriting
-/// them independently would drop the handle while an unclassified use of it
+/// never reach jitcode). ReloadTop restores a proven saved slot
+/// (`shadowcolor.py` `postprocess_double_check`) and stays on the full
+/// plan. Cached-slot handles stay on the full plan: rewriting them
+/// independently would drop the handle while an unclassified use of it
 /// remains.
 fn leaf_is_depth_independent(leaf: Leaf) -> bool {
-    matches!(leaf, Leaf::Identity | Leaf::ReloadTop)
+    matches!(leaf, Leaf::Identity)
 }
 
 /// Classify a `gc_roots` callee, and say whether it takes the guard as
@@ -314,36 +309,30 @@ fn classify_call(
             return Some((Leaf::Unmodeled, false));
         }
         let kind = match leaf {
-            "base" | "root_scope_base_jit_abi" => Leaf::Base,
-            "pin_root" | "root_scope_pin_root_jit_abi" => Leaf::Pin,
-            "get" | "root_scope_get_jit_abi" => Leaf::Get,
-            "publish"
-            | "pin_roots"
-            | "root_scope_publish_jit_abi"
-            | "root_scope_pin_roots_jit_abi" => Leaf::Publish,
-            "normalize" | "root_scope_normalize_jit_abi" => Leaf::Normalize,
-            "normalize_moved" | "root_scope_normalize_moved_jit_abi" => Leaf::NormalizeMoved,
-            "set" | "root_scope_set_jit_abi" => Leaf::Set,
-            "drop" | "drop_in_place" | "root_scope_drop_in_place_jit_abi" => Leaf::Close,
+            "base" => Leaf::Base,
+            "pin_root" => Leaf::Pin,
+            "get" => Leaf::Get,
+            "publish" | "pin_roots" => Leaf::Publish,
+            "normalize" => Leaf::Normalize,
+            "normalize_moved" => Leaf::NormalizeMoved,
+            "set" => Leaf::Set,
+            "drop" | "drop_in_place" => Leaf::Close,
             _ => Leaf::Unmodeled,
         };
         return Some((kind, true));
     }
     let kind = match leaf {
-        "push_roots" | "push_roots_jit_abi" => Leaf::Open,
-        "root_scope_close" | "root_scope_close_word" | "root_scope_close_jit_abi" => {
+        "push_roots" => Leaf::Open,
+        "root_scope_close" | "root_scope_close_word" => {
             return Some((Leaf::Close, true));
         }
-        "pin_root" | "root_scope_pin_root_jit_abi" => Leaf::Pin,
-        "pin_roots"
-        | "publish_roots"
-        | "root_scope_pin_roots_jit_abi"
-        | "root_scope_publish_jit_abi" => Leaf::Publish,
-        "normalize_roots" | "root_scope_normalize_jit_abi" => Leaf::Normalize,
+        "pin_root" => Leaf::Pin,
+        "pin_roots" | "publish_roots" => Leaf::Publish,
+        "normalize_roots" => Leaf::Normalize,
         "normalize_roots_moved" => Leaf::NormalizeMoved,
         "shadow_stack_len" => Leaf::Len,
-        "shadow_stack_get" | "root_scope_get_jit_abi" => Leaf::Get,
-        "shadow_stack_set" | "root_scope_set_jit_abi" => Leaf::Set,
+        "shadow_stack_get" => Leaf::Get,
+        "shadow_stack_set" => Leaf::Set,
         "reload_top_root" | "reload_top_root_at" => Leaf::ReloadTop,
         "shadow_stack_copy_range" | "shadow_stack_copy_range_into_vec" => Leaf::CopyRange,
         "mark_prebuilt_roots_dirty"
@@ -1385,32 +1374,6 @@ fn dict_guard_arity_extra_of(
     dict_operation_guard_arity_extra(path.rsplit("::").next()?)
 }
 
-/// Slice constructor `new` and the residual-ABI `new0`..`new3`.
-fn dict_operation_guard_ctor_leaf(leaf: &str) -> bool {
-    matches!(leaf, "new" | "new0" | "new1" | "new2" | "new3")
-}
-
-/// Extra pins besides `obj` for `new0`..`new3`. The slice constructor
-/// `new` is not an arity form.
-fn dict_operation_guard_arity_extra(leaf: &str) -> Option<usize> {
-    match leaf {
-        "new0" => Some(0),
-        "new1" => Some(1),
-        "new2" => Some(2),
-        "new3" => Some(3),
-        _ => None,
-    }
-}
-
-fn dict_guard_arity_extra_of(
-    call: &majit_charon_reader::ullbc::CallPayload,
-    llbc: &Llbc,
-) -> Option<usize> {
-    let fd = callee_fun_decl(call, llbc)?;
-    let path = fd.item_meta.name_path_str();
-    dict_operation_guard_arity_extra(path.rsplit("::").next()?)
-}
-
 /// `FrameAnchor` ops are identities (`frame_anchor::classify`); they do
 /// not touch the shadow stack. A handler that also opens a `RootScope`
 /// must still erase: treat these calls as depth-neutral and leave them
@@ -2141,15 +2104,14 @@ fn operand_is_reloaded_root_json(op: &Value, specials: &HashMap<usize, Special>)
 /// already in the args is the live red frame: copying the original argument
 /// would keep it live across `jit_merge_point`. An intermediate (a cast of
 /// the hinted operand) is that live red; copy it, not a prior `debug_assert`
-/// temp or the function argument. A `slot_top_ref` with only a handle falls
-/// back to a previous ReloadedRoot dest or the function argument.
+/// temp. A `slot_top_ref` with only a handle falls back to a previous
+/// ReloadedRoot dest. Without a proven saved value the call stays.
 fn depth0_reload_copy(
     depth: usize,
     args_json: &Value,
     arg0: usize,
     specials: &HashMap<usize, Special>,
     body: &Unstructured,
-    dest_ty: &Value,
     reload_src: Option<&Value>,
     slot_ty: Option<&Value>,
     n_locals: usize,
@@ -2181,17 +2143,7 @@ fn depth0_reload_copy(
     if let Some(src) = reload_src {
         return Ok(src.clone());
     }
-    if let Some(arg_local) = function_held_root(body) {
-        return Ok(json!({ "Read": local_place_json(arg_local, dest_ty) }));
-    }
     Err("reload-empty-stack".into())
-}
-
-/// Last function argument: the frame value a depth-0 reload answers when the
-/// call itself only named the slot handle (`slot_top_ref`).
-fn function_held_root(body: &Unstructured) -> Option<usize> {
-    let n = body.locals.arg_count as usize;
-    (n >= 1).then_some(n)
 }
 
 fn zero_use(ty: &Value) -> Value {
@@ -2276,8 +2228,14 @@ fn json_term_forward_targets(kind: &Value) -> Vec<usize> {
         }
         return Vec::new();
     }
-    if let Some(call) = kind.get("Call") {
-        return call
+    // `Block.exits`: Call, Drop and Assert all continue at `target`; their
+    // `on_unwind` is Rust panic cleanup, not a Python exception link.
+    if let Some(payload) = kind
+        .get("Call")
+        .or_else(|| kind.get("Drop"))
+        .or_else(|| kind.get("Assert"))
+    {
+        return payload
             .get("target")
             .and_then(Value::as_u64)
             .map(|t| vec![t as usize])
@@ -2592,6 +2550,330 @@ fn classify_or_look_through(
         .map(|leaf| (leaf, false))
 }
 
+/// Copy/cast definition of a wrapper local. Dual assignment clears the
+/// slot so a later resolve refuses.
+#[derive(Clone, Copy)]
+enum WrapperCopySrc {
+    Local(usize),
+    Const,
+}
+
+fn stmt_kind_is_nop(stmt: &Statement) -> bool {
+    match stmt.kind_value() {
+        Value::String(s) => s == "Nop",
+        Value::Object(m) => m.contains_key("Nop"),
+        _ => false,
+    }
+}
+
+fn operand_copy_src(op: &Operand) -> Option<WrapperCopySrc> {
+    match op {
+        Operand::Const(_) => Some(WrapperCopySrc::Const),
+        Operand::Copy(p) | Operand::Move(p) => place_local(p).map(WrapperCopySrc::Local),
+    }
+}
+
+fn rvalue_copy_src(rv: &Rvalue) -> Result<Option<WrapperCopySrc>, ()> {
+    match rv {
+        Rvalue::Use(op, _) => operand_copy_src(op).ok_or(()).map(Some),
+        Rvalue::Cast(_, op, _) => operand_copy_src(op).ok_or(()).map(Some),
+        Rvalue::UnaryOp(kind, op) if kind.get("Cast").is_some() => {
+            operand_copy_src(op).ok_or(()).map(Some)
+        }
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            if place_local(place).is_some() {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+fn wrapper_copy_defs(body: &Unstructured) -> Option<Vec<Option<WrapperCopySrc>>> {
+    let n = body.locals.locals.len();
+    let mut defs = vec![None; n];
+    let mut assigned = vec![false; n];
+    for block in body.body() {
+        if block.is_cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            match stmt.stmt_kind_ref() {
+                Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_)) => {}
+                Ok(StmtKind::Assign(place, rv)) => {
+                    let dest = place_local(place)?;
+                    if dest >= n {
+                        return None;
+                    }
+                    let src = rvalue_copy_src(rv).ok()?;
+                    if assigned[dest] {
+                        defs[dest] = None;
+                    } else {
+                        assigned[dest] = true;
+                        defs[dest] = src;
+                    }
+                }
+                _ if stmt_kind_is_nop(stmt) => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(defs)
+}
+
+fn local_resolves_to(mut local: usize, target: usize, defs: &[Option<WrapperCopySrc>]) -> bool {
+    let mut hops = 0usize;
+    loop {
+        if local == target {
+            return true;
+        }
+        if hops >= defs.len() {
+            return false;
+        }
+        hops += 1;
+        match defs.get(local).and_then(|d| d.as_ref()) {
+            Some(WrapperCopySrc::Local(src)) => local = *src,
+            _ => return false,
+        }
+    }
+}
+
+fn local_resolves_to_arg_or_const(
+    mut local: usize,
+    expected_arg: usize,
+    defs: &[Option<WrapperCopySrc>],
+) -> bool {
+    let mut hops = 0usize;
+    loop {
+        if local == expected_arg {
+            return true;
+        }
+        if hops >= defs.len() {
+            return false;
+        }
+        hops += 1;
+        match defs.get(local).and_then(|d| d.as_ref()) {
+            Some(WrapperCopySrc::Const) => return true,
+            Some(WrapperCopySrc::Local(src)) => local = *src,
+            None => return false,
+        }
+    }
+}
+
+fn operand_resolves_to_arg_or_const(
+    op: &Operand,
+    expected_arg: usize,
+    defs: &[Option<WrapperCopySrc>],
+) -> bool {
+    match op {
+        Operand::Const(_) => true,
+        Operand::Copy(p) | Operand::Move(p) => place_local(p)
+            .is_some_and(|local| local_resolves_to_arg_or_const(local, expected_arg, defs)),
+    }
+}
+
+fn rvalue_reads_local(rv: &Rvalue, local: usize) -> bool {
+    match rv {
+        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) => {
+            operand_local(op) == Some(local)
+        }
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            place_local(place) == Some(local)
+        }
+        _ => false,
+    }
+}
+
+fn wrapper_stmts_read_local(body: &Unstructured, local: usize) -> bool {
+    for block in body.body() {
+        if block.is_cleanup {
+            continue;
+        }
+        for stmt in &block.statements {
+            if let Ok(StmtKind::Assign(_, rv)) = stmt.stmt_kind_ref()
+                && rvalue_reads_local(rv, local)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn local0_is_unit(body: &Unstructured, llbc: &Llbc) -> bool {
+    body.locals
+        .locals
+        .first()
+        .is_some_and(|l| super::is_unit_type(&l.ty, llbc))
+}
+
+fn wrapper_call_leaf(
+    call: &majit_charon_reader::ullbc::CallPayload,
+    llbc: &Llbc,
+    in_flight: &[u64],
+) -> Option<Leaf> {
+    match classify_call(call, llbc) {
+        Some((Leaf::Unmodeled, _)) => None,
+        Some((leaf, _)) => Some(leaf),
+        None => look_through(call, llbc, in_flight, false).ok(),
+    }
+}
+
+fn wrapper_terminators_ok(
+    body: &Unstructured,
+    llbc: &Llbc,
+    in_flight: &[u64],
+    single_leaf: Option<Leaf>,
+) -> bool {
+    let mut saw_leaf = false;
+    for block in body.body() {
+        if block.is_cleanup {
+            continue;
+        }
+        match block.term_ref(llbc) {
+            Ok(TermKind::Goto { .. } | TermKind::Return) => {}
+            Ok(TermKind::Call { call, .. }) => {
+                if call_is_anchor_identity(call, llbc) {
+                    continue;
+                }
+                match single_leaf {
+                    Some(expected) => {
+                        let Some(got) = wrapper_call_leaf(call, llbc, in_flight) else {
+                            return false;
+                        };
+                        if got != expected || saw_leaf {
+                            return false;
+                        }
+                        saw_leaf = true;
+                    }
+                    None => {
+                        if classify_or_look_through(call, llbc, in_flight, false).is_none() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    match single_leaf {
+        Some(_) => saw_leaf,
+        None => true,
+    }
+}
+
+fn wrapper_return_forwards_leaf(
+    body: &Unstructured,
+    llbc: &Llbc,
+    call: &majit_charon_reader::ullbc::CallPayload,
+    defs: &[Option<WrapperCopySrc>],
+) -> bool {
+    let Some(dest) = place_local(&call.dest) else {
+        return false;
+    };
+    if local0_is_unit(body, llbc) {
+        !wrapper_stmts_read_local(body, dest)
+    } else {
+        dest == 0 || local_resolves_to(0, dest, defs)
+    }
+}
+
+/// A wrapper body is copies, casts, and refs of bare locals around the
+/// one classified leaf: the same shape `inline.py` `BaseInliner.copy_block`
+/// keeps when substituting a callee.
+fn wrapper_forwards_single_leaf(
+    body: &Unstructured,
+    llbc: &Llbc,
+    in_flight: &[u64],
+    leaf: Leaf,
+) -> bool {
+    let Some(defs) = wrapper_copy_defs(body) else {
+        return false;
+    };
+    if !wrapper_terminators_ok(body, llbc, in_flight, Some(leaf)) {
+        return false;
+    }
+    let mut leaf_call = None;
+    for block in body.body() {
+        if block.is_cleanup {
+            continue;
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && !call_is_anchor_identity(call, llbc)
+            && wrapper_call_leaf(call, llbc, in_flight) == Some(leaf)
+        {
+            leaf_call = Some(call);
+            break;
+        }
+    }
+    let Some(call) = leaf_call else {
+        return false;
+    };
+    for (i, op) in call.args.iter().enumerate() {
+        if !operand_resolves_to_arg_or_const(op, i + 1, &defs) {
+            return false;
+        }
+    }
+    wrapper_return_forwards_leaf(body, llbc, call, &defs)
+}
+
+fn local0_resolves_to_reload_dest(
+    body: &Unstructured,
+    llbc: &Llbc,
+    in_flight: &[u64],
+    defs: &[Option<WrapperCopySrc>],
+) -> bool {
+    for block in body.body() {
+        if block.is_cleanup {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        if !matches!(
+            classify_or_look_through(call, llbc, in_flight, false),
+            Some((Leaf::ReloadTop | Leaf::SlotTop, _))
+        ) {
+            continue;
+        }
+        if let Some(dest) = place_local(&call.dest)
+            && (dest == 0 || local_resolves_to(0, dest, defs))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Multi-leaf wrapper: copies/casts around the classified leaves
+/// `analyze_in` modeled. The returned value is what `inline.py`
+/// `BaseInliner.rewire_returnblock` would keep.
+fn wrapper_forwards_plan(
+    body: &Unstructured,
+    llbc: &Llbc,
+    in_flight: &[u64],
+    plan: &Plan,
+    leaf: Leaf,
+) -> bool {
+    let Some(defs) = wrapper_copy_defs(body) else {
+        return false;
+    };
+    if !wrapper_terminators_ok(body, llbc, in_flight, None) {
+        return false;
+    }
+    match leaf {
+        Leaf::ReloadTop | Leaf::SlotTop => {
+            matches!(plan.specials.get(&0), Some(Special::ReloadedRoot))
+                || local0_resolves_to_reload_dest(body, llbc, in_flight, &defs)
+        }
+        Leaf::ResolveSlot => matches!(plan.specials.get(&0), Some(Special::SlotHandle)),
+        Leaf::CacheSlot => local0_is_unit(body, llbc),
+        _ => false,
+    }
+}
+
 /// The callee body is copies, casts, a transparent wrap, and classified
 /// leaves this pass already models: exactly one leaf, or a cached-slot
 /// wrapper with no RootScope (reload of the held frame, a handle, or only
@@ -2691,7 +2973,9 @@ fn look_through(
     if let Some(leaf) = found.filter(|_| !many && !opaque) {
         if !matches!(leaf, Leaf::Get | Leaf::Set | Leaf::CopyRange) || found_index_local == Some(1)
         {
-            return Ok(leaf);
+            if wrapper_forwards_single_leaf(&body, llbc, &nested, leaf) {
+                return Ok(leaf);
+            }
         }
     }
     // Unmodeled inners (`opaque`) mean this body is not the reload
@@ -2723,10 +3007,19 @@ fn look_through(
                         break;
                     }
                 }
+                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, leaf) {
+                    return Err(unmodeled_use(&path));
+                }
                 Ok(leaf)
             } else if matches!(plan.specials.get(&0), Some(Special::SlotHandle)) {
+                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::ResolveSlot) {
+                    return Err(unmodeled_use(&path));
+                }
                 Ok(Leaf::ResolveSlot)
             } else {
+                if !wrapper_forwards_plan(&body, llbc, &nested, &plan, Leaf::CacheSlot) {
+                    return Err(unmodeled_use(&path));
+                }
                 Ok(Leaf::CacheSlot)
             }
         }
@@ -5128,7 +5421,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                                 arg0,
                                 &cx.specials,
                                 body,
-                                &dest_ty,
                                 cx.plan.as_ref().and_then(|p| p.reload_src.as_ref()),
                                 None,
                                 cx.n_locals,
@@ -5364,7 +5656,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
 }
 
 /// Build the rewrite, or say why this body keeps its bracket.
-#[cfg(test)]
 fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
     analyze_in(body, llbc, &[], true)
 }
@@ -5423,7 +5714,9 @@ fn analyze_in(
     let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     // Cached-slot resolve/reload does not publish pins a callee would
     // read, so a body that only has that family is not gated here.
-    let publishes = classified.values().any(|(leaf, _)| leaf_is_bracket(*leaf));
+    let publishes = classified
+        .values()
+        .any(|(leaf, _)| !leaf_publishes_no_pins(*leaf));
     if publishes {
         for (bb, block) in body.body().iter().enumerate() {
             if !forward_blocks[bb] {
@@ -6966,7 +7259,8 @@ fn find_mirror_store(
 
 /// Rewrite only the leaves that do not need a slot-index model. Used when
 /// the full bracket plan refuses (dynamic `publish`, an unmodeled walker)
-/// so `gc_current_object_address` / `top_ref` still do not residualize.
+/// so `gc_current_object_address` still does not residualize. ReloadTop
+/// stays on the full plan (`shadowcolor.py` `postprocess_double_check`).
 fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) -> Option<Plan> {
     let mut plan = Plan {
         specials: HashMap::new(),
@@ -7010,26 +7304,6 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
                     json!({ "Use": [src, "Yes"] }),
                 )]
             }
-            Leaf::ReloadTop => {
-                let dest_ty = &dest_json["ty"];
-                let Ok(src) = depth0_reload_copy(
-                    0,
-                    args_json,
-                    arg0,
-                    &plan.specials,
-                    body,
-                    dest_ty,
-                    plan.reload_src.as_ref(),
-                    None,
-                    0,
-                ) else {
-                    continue;
-                };
-                vec![assign_json(
-                    dest_json.clone(),
-                    json!({ "Use": [src, "Yes"] }),
-                )]
-            }
             Leaf::Open
             | Leaf::Close
             | Leaf::Base
@@ -7050,6 +7324,7 @@ fn independent_leaf_plan(body: &Unstructured, llbc: &Llbc, in_flight: &[u64]) ->
             | Leaf::ItemsClose
             | Leaf::GuardNew
             | Leaf::GuardRoot
+            | Leaf::ReloadTop
             | Leaf::SlotTop
             | Leaf::CacheSlot
             | Leaf::ResolveSlot
@@ -11743,7 +12018,7 @@ mod tests {
                 "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
             },
             "body": [
-                bb(call_fun(2, vec![copy(1)], 2, 1)),
+                bb(call_fun(2, vec![copy(1)], 0, 1)),
                 bb(json!("Return")),
             ]
         });
@@ -11831,6 +12106,97 @@ mod tests {
         assert!(
             body_is_depth_neutral(&caller, &llbc, &|_| CalleeEffect::none()),
             "look-through as Get of the handle would Observe an untracked index"
+        );
+    }
+
+    /// The slot-local dataflow walks every `Block.exits` target: a Drop or
+    /// Assert continues at `target` like a Call. Missing those edges leaves
+    /// a block reached only through them unvisited, and a slot it reads
+    /// gets no bb0 null-init.
+    #[test]
+    fn slot_local_dataflow_follows_drop_and_assert_targets() {
+        let drop = json!({"Drop": {
+            "place": {"kind": {"Local": 0}, "ty": {"Deduplicated": 0}},
+            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
+            "target": 3,
+            "on_unwind": 7
+        }});
+        assert_eq!(json_term_forward_targets(&drop), vec![3]);
+        let assert_term = json!({"Assert": {
+            "assert": {"cond": {"Copy": place(1)}, "expected": true, "check_kind": null},
+            "target": 4,
+            "on_unwind": 7
+        }});
+        assert_eq!(json_term_forward_targets(&assert_term), vec![4]);
+    }
+
+    /// A BinaryOp in the wrapper body is not a copy/cast forward of the
+    /// leaf (`inline.py` `BaseInliner.copy_block`). Look-through refuses.
+    #[test]
+    fn look_through_refuses_wrapper_with_binop() {
+        let copy = |i| json!({"Read": place(i)});
+        let wrapper_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb_stmts(
+                    vec![assign_local(
+                        2,
+                        json!({"BinaryOp": ["Add", copy(1), usize_lit(1)]}),
+                    )],
+                    call_fun(2, vec![copy(1)], 0, 1),
+                ),
+                bb(json!("Return")),
+            ]
+        });
+        let caller_body = json!({
+            "span": span(),
+            "locals": {
+                "arg_count": 0,
+                "locals": (0..2u64).map(local_decl).collect::<Vec<_>>()
+            },
+            "body": [
+                bb(call_fun(5, vec![copy(0)], 1, 1)),
+                bb(json!("Return")),
+            ]
+        });
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
+                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_len"], json!("Opaque")),
+                    opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
+                    opaque_fun(
+                        5,
+                        &["lib", "get_with_add"],
+                        json!({ "Unstructured": wrapper_body })
+                    ),
+                    opaque_fun(
+                        6,
+                        &["lib", "caller"],
+                        json!({ "Unstructured": caller_body })
+                    )
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        llbc.mark_stack_sensitive_fns_complete();
+        let caller = llbc.fn_by_id(6).expect("caller").unstructured().unwrap();
+        let call = match caller.body()[0].term_ref(&llbc) {
+            Ok(TermKind::Call { call, .. }) => call,
+            other => panic!("expected wrapper Call, got {other:?}"),
+        };
+        assert!(
+            classify_or_look_through(&call, &llbc, &[], false).is_none(),
+            "BinaryOp wrapper must not look through as Get"
         );
     }
 
@@ -15380,850 +15746,6 @@ mod tests {
         assert!(
             paths.iter().any(|p| p.ends_with("shadow_stack::push")),
             "unpaired ctor should keep push, got {paths:?}"
-        );
-    }
-
-    fn cached_slot_llbc(funs: Vec<Value>) -> Llbc {
-        let file = json!({
-            "charon_version": "t",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "c",
-                "fun_decls": funs
-            }
-        });
-        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
-        llbc.mark_stack_sensitive_fns_complete();
-        llbc
-    }
-
-    fn cached_slot_leaves() -> Vec<Value> {
-        vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["majit_gc", "shadow_stack", "slot_from_cached"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                2,
-                &["majit_gc", "shadow_stack", "slot_top_ref"],
-                json!("Opaque"),
-            ),
-        ]
-    }
-
-    fn two_arg_body(blocks: Vec<Value>, n_locals: u64) -> Value {
-        json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 2,
-                "locals": (0..n_locals).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": blocks
-        })
-    }
-
-    /// `slot_from_cached` plus a merge copy plus `slot_top_ref` is
-    /// `gc_enter_roots_frame`: the reload answers the last argument (the
-    /// held frame), the first argument is the cached word.
-    fn cached_slot_reload_body() -> Value {
-        let copy = |i| json!({"Read": place(i)});
-        two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(1)], 3, 1)),
-                bb_stmts(
-                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
-                    call_fun(2, vec![copy(4)], 0, 2),
-                ),
-                bb(json!("Return")),
-            ],
-            5,
-        )
-    }
-
-    fn assert_reload_answers_frame(
-        fd: &FunDecl,
-        body: &Unstructured,
-        llbc: &Llbc,
-        frame_local: usize,
-    ) -> Unstructured {
-        let erased = match erase_shadow_stack(fd, body, llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
-            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
-        };
-        for block in erased.body() {
-            if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) {
-                let path = callee_path(&call, llbc).unwrap_or_default();
-                assert!(
-                    !path.contains("slot_from_cached") && !path.contains("slot_top_ref"),
-                    "cached-slot resolve/reload must leave the jitcode: {path}"
-                );
-            }
-        }
-        let copies_frame = erased.body().iter().any(|block| {
-            block.statements.iter().any(|stmt| {
-                matches!(
-                    stmt.stmt_kind_ref(),
-                    Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
-                        if place_local(&place) == Some(0)
-                            && operand_local(&op) == Some(frame_local)
-                )
-            })
-        });
-        assert!(copies_frame, "reload dest is the held frame argument");
-        erased
-    }
-
-    /// `slot_from_cached` + merge copy + `slot_top_ref` is `gc_enter_roots_frame`:
-    /// the reload answers the frame argument, the cached handle is dead.
-    #[test]
-    fn erase_cached_slot_reload_answers_the_held_frame() {
-        let body_json = cached_slot_reload_body();
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(
-            3,
-            &["lib", "reload_frame"],
-            json!({ "Unstructured": body_json }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(3).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let _ = assert_reload_answers_frame(fd, &body, &llbc, 2);
-    }
-
-    /// Last-segment names outside `shadow_stack` / `gc_roots` are not leaves.
-    /// A handle passed to such a call is reported with the call path.
-    #[test]
-    fn erase_refuses_unclassified_handle_escape_with_call_path() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                bb(call_fun(3, vec![copy(3), copy(1)], 0, 2)),
-                bb(json!("Return")),
-            ],
-            4,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(3, &["lib", "reload_entered"], json!("Opaque")));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "caller"],
-            json!({ "Unstructured": body_json }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Err(reason) => {
-                assert!(
-                    reason.contains("lib::reload_entered"),
-                    "unmodeled handle use must name the call path, got {reason}"
-                );
-            }
-            Ok(Some(_)) => panic!("escaped handle must not erase"),
-            Ok(None) => panic!("body has a cached-slot resolve"),
-        }
-    }
-
-    /// A wrapper whose body is `slot_top_ref` erases to the held frame.
-    /// The caller of that wrapper is rewritten the same way, without
-    /// naming the wrapper.
-    #[test]
-    fn erase_looks_through_wrapper_that_reloads_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = two_arg_body(
-            vec![bb(call_fun(2, vec![copy(1)], 0, 1)), bb(json!("Return"))],
-            3,
-        );
-        let caller_body = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                bb_stmts(
-                    vec![assign_local(4, json!({"Use": [copy(3), "Yes"]}))],
-                    call_fun(3, vec![copy(4), copy(1)], 0, 2),
-                ),
-                bb(json!("Return")),
-            ],
-            5,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(
-            3,
-            &["lib", "through_slot"],
-            json!({ "Unstructured": wrapper_body }),
-        ));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "caller"],
-            json!({ "Unstructured": caller_body }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = assert_reload_answers_frame(fd, &body, &llbc, 1);
-        for block in erased.body() {
-            if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
-                let path = callee_path(&call, &llbc).unwrap_or_default();
-                assert!(
-                    !path.contains("through_slot"),
-                    "erased wrapper call must leave the jitcode: {path}"
-                );
-            }
-        }
-    }
-
-    /// Cached-slot resolve/reload does not publish pins. A stack-sensitive
-    /// callee in the same body does not refuse the erase.
-    #[test]
-    fn erase_cached_slot_with_stack_sensitive_callee() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                bb(call_fun(2, vec![copy(3)], 0, 2)),
-                bb(call_fun(3, vec![copy(1)], 4, 3)),
-                bb(json!("Return")),
-            ],
-            5,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(3, &["lib", "touch_stack"], json!("Opaque")));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "caller"],
-            json!({ "Unstructured": body_json }),
-        ));
-        let file = json!({
-            "charon_version": "t",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "c",
-                "fun_decls": funs
-            }
-        });
-        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
-        llbc.register_stack_sensitive_fns(vec!["lib::touch_stack".into()]);
-        llbc.mark_stack_sensitive_fns_complete();
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
-            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
-        };
-        let leftover = erased.body().iter().any(|block| {
-            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(&call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
-        });
-        assert!(!leftover, "cached-slot leaves must leave the jitcode");
-    }
-
-    /// The reload dest is the live frame. Passing it to an unclassified
-    /// callee is not an escape of the handle.
-    #[test]
-    fn erase_reloaded_frame_may_flow_to_an_unclassified_callee() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                bb(call_fun(2, vec![copy(3)], 4, 2)),
-                bb(call_fun(3, vec![copy(4)], 0, 3)),
-                bb(json!("Return")),
-            ],
-            5,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(3, &["lib", "touch_frame"], json!("Opaque")));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "caller"],
-            json!({ "Unstructured": body_json }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
-            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
-        };
-        let leftover = erased.body().iter().any(|block| {
-            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(&call, &llbc).is_some_and(|p| p.contains("slot_from_cached") || p.contains("slot_top_ref")))
-        });
-        assert!(!leftover, "cached-slot leaves must leave the jitcode");
-        let keeps_callee = erased.body().iter().any(|block| {
-            matches!(block.term_ref(&llbc), Ok(TermKind::Call { call, .. })
-                if callee_path(&call, &llbc).is_some_and(|p| p.contains("touch_frame")))
-        });
-        assert!(keeps_callee, "the reloaded frame flows to the callee");
-    }
-
-    /// A wrapper whose body is `gc_roots::reload_top_root` of the Input
-    /// frame (no handle, no prior ReloadedRoot). The body also has a
-    /// cached-slot resolve so the walk runs; look through the wrapper
-    /// the same way: the dest answers the held frame.
-    #[test]
-    fn erase_looks_through_a_reload_of_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(3, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(2)], 3, 1)),
-                bb(call_fun(4, vec![copy(1)], 0, 2)),
-                bb(json!("Return")),
-            ],
-            4,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(
-            3,
-            &["pyre_object", "gc_roots", "reload_top_root"],
-            json!("Opaque"),
-        ));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "reload"],
-            json!({ "Unstructured": wrapper_body }),
-        ));
-        funs.push(opaque_fun(
-            5,
-            &["lib", "caller"],
-            json!({ "Unstructured": caller_body }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(5).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let _ = assert_reload_answers_frame(fd, &body, &llbc, 1);
-    }
-
-    /// A wrapper whose body is `gc_roots::reload_top_root` takes the
-    /// reloaded frame, not the handle. Look through it the same way.
-    #[test]
-    fn erase_looks_through_a_reload_of_the_reloaded_frame() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(3, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(1)], 3, 1)),
-                bb(call_fun(2, vec![copy(3)], 4, 2)),
-                bb(call_fun(4, vec![copy(4)], 0, 3)),
-                bb(json!("Return")),
-            ],
-            5,
-        );
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(
-            3,
-            &["pyre_object", "gc_roots", "reload_top_root"],
-            json!("Opaque"),
-        ));
-        funs.push(opaque_fun(
-            4,
-            &["lib", "reload"],
-            json!({ "Unstructured": wrapper_body }),
-        ));
-        funs.push(opaque_fun(
-            5,
-            &["lib", "caller"],
-            json!({ "Unstructured": caller_body }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(5).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected cached-slot erase, got no bracket"),
-            Err(reason) => panic!("expected cached-slot erase, got {reason}"),
-        };
-        for block in erased.body() {
-            if let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) {
-                let path = callee_path(&call, &llbc).unwrap_or_default();
-                assert!(
-                    !path.contains("slot_from_cached")
-                        && !path.contains("slot_top_ref")
-                        && !path.contains("reload"),
-                    "cached-slot leaves and the reload wrapper must leave the jitcode: {path}"
-                );
-            }
-        }
-    }
-
-    /// ReloadTop is [`classify_call`] on the `gc_roots` reload primitive.
-    /// A body that also has an unmodeled Call is not that primitive, so
-    /// the wrapper Call stays (`ExtEnterLeaveMarker` methods).
-    #[test]
-    fn erase_does_not_look_through_reload_beside_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(3, vec![], 2, 1)),
-                bb(call_fun(1, vec![copy(1)], 0, 2)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(4, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let funs = vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["pyre_object", "gc_roots", "reload_top_root"],
-                json!("Opaque"),
-            ),
-            json!(null),
-            opaque_fun(3, &["lib", "warm_work"], json!("Opaque")),
-            opaque_fun(
-                4,
-                &["lib", "warm_enter"],
-                json!({ "Unstructured": wrapper_body }),
-            ),
-            opaque_fun(
-                5,
-                &["lib", "caller"],
-                json!({ "Unstructured": caller_body }),
-            ),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(5).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
-        assert!(
-            !no_call_path_contains(&kept, &llbc, "warm_enter"),
-            "a reload beside unmodeled work is not a ReloadTop wrapper"
-        );
-    }
-
-    /// The shadow-stack runtime keeps executing the source; only callers
-    /// lose the cached-slot family from their jitcode.
-    #[test]
-    fn erase_skips_the_shadow_stack_runtime_body() {
-        let body_json = cached_slot_reload_body();
-        let mut funs = cached_slot_leaves();
-        funs.push(opaque_fun(
-            3,
-            &["majit_gc", "shadow_stack", "slot_from_cached_body"],
-            json!({ "Unstructured": body_json }),
-        ));
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(3).expect("runtime");
-        let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(None) => {}
-            Ok(Some(_)) => panic!("shadow_stack runtime body must stay as written"),
-            Err(reason) => panic!("shadow_stack runtime skip is Ok(None), got {reason}"),
-        }
-    }
-    fn no_call_path_contains(body: &Unstructured, llbc: &Llbc, needle: &str) -> bool {
-        body.body().iter().all(|block| {
-            !matches!(
-                block.term_ref(llbc),
-                Ok(TermKind::Call { call, .. })
-                    if callee_path(&call, llbc).is_some_and(|p| p.contains(needle))
-            )
-        })
-    }
-
-    /// Free-fn `shadow_stack::push` / `get` / `try_pop_to` scalar-replace:
-    /// dest of push is the slot index, get answers the slot local, close
-    /// rewinds. `push_roots` / `pop_roots` never appear in jitcode.
-    #[test]
-    fn erase_push_index_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(1)], 3, 1)),
-                bb(call_fun(2, vec![copy(3)], 4, 2)),
-                bb(call_fun(3, vec![copy(3)], 5, 3)),
-                bb(json!("Return")),
-            ],
-            6,
-        );
-        let funs = vec![
-            json!(null),
-            opaque_fun(1, &["majit_gc", "shadow_stack", "push"], json!("Opaque")),
-            opaque_fun(2, &["majit_gc", "shadow_stack", "get"], json!("Opaque")),
-            opaque_fun(
-                3,
-                &["majit_gc", "shadow_stack", "try_pop_to"],
-                json!("Opaque"),
-            ),
-            opaque_fun(4, &["lib", "anchor"], json!({ "Unstructured": body_json })),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected push/get/close erase, got no bracket"),
-            Err(reason) => panic!("expected push/get/close erase, got {reason}"),
-        };
-        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::push"));
-        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::get"));
-        assert!(no_call_path_contains(
-            &erased,
-            &llbc,
-            "shadow_stack::try_pop_to"
-        ));
-    }
-
-    /// Free-fn `frame_anchor_push` / `live` / `release` are FrameAnchor
-    /// identities (`frame_anchor::classify`). An anchor-only body has no
-    /// bracket for this pass.
-    #[test]
-    fn erase_frame_anchor_push_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(1)], 3, 1)),
-                bb(call_fun(2, vec![copy(3)], 4, 2)),
-                bb(call_fun(3, vec![copy(3)], 5, 3)),
-                bb(json!("Return")),
-            ],
-            6,
-        );
-        let funs = vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["pyre_interpreter", "eval", "frame_anchor_push"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                2,
-                &["pyre_interpreter", "eval", "frame_anchor_live"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                3,
-                &["pyre_interpreter", "eval", "frame_anchor_release"],
-                json!("Opaque"),
-            ),
-            opaque_fun(4, &["lib", "anchor"], json!({ "Unstructured": body_json })),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(None) => {}
-            Ok(Some(_)) => panic!("expected no bracket, FrameAnchor ops are identities"),
-            Err(reason) => panic!("expected no bracket, got {reason}"),
-        }
-    }
-
-    /// A wrapper whose body is one `shadow_stack::push` is that leaf.
-    /// The caller is rewritten without naming the wrapper.
-    #[test]
-    fn erase_looks_through_wrapper_that_pushes_a_slot() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(1, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = two_arg_body(
-            vec![
-                bb(call_fun(2, vec![copy(1)], 3, 1)),
-                bb(call_fun(3, vec![copy(3)], 4, 2)),
-                bb(json!("Return")),
-            ],
-            5,
-        );
-        let funs = vec![
-            json!(null),
-            opaque_fun(1, &["majit_gc", "shadow_stack", "push"], json!("Opaque")),
-            opaque_fun(
-                2,
-                &["lib", "pin_frame"],
-                json!({ "Unstructured": wrapper_body }),
-            ),
-            opaque_fun(
-                3,
-                &["majit_gc", "shadow_stack", "try_pop_to"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                4,
-                &["lib", "caller"],
-                json!({ "Unstructured": caller_body }),
-            ),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected look-through push erase, got no bracket"),
-            Err(reason) => panic!("expected look-through push erase, got {reason}"),
-        };
-        assert!(no_call_path_contains(&erased, &llbc, "pin_frame"));
-        assert!(no_call_path_contains(&erased, &llbc, "shadow_stack::push"));
-        assert!(no_call_path_contains(
-            &erased,
-            &llbc,
-            "shadow_stack::try_pop_to"
-        ));
-    }
-
-    /// `gc_current_object_address` is identity in a jitcode: dest copies
-    /// the argument. A wrapper around it is the same leaf.
-    #[test]
-    fn erase_identity_copies_the_argument() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(1, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(2, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let funs = vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["majit_gc", "gc_current_object_address"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                2,
-                &["lib", "try_gc"],
-                json!({ "Unstructured": wrapper_body }),
-            ),
-            opaque_fun(
-                3,
-                &["lib", "caller"],
-                json!({ "Unstructured": caller_body }),
-            ),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(3).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected identity erase, got no bracket"),
-            Err(reason) => panic!("expected identity erase, got {reason}"),
-        };
-        assert!(no_call_path_contains(
-            &erased,
-            &llbc,
-            "gc_current_object_address"
-        ));
-        assert!(no_call_path_contains(&erased, &llbc, "try_gc"));
-        let copies_arg = erased.body().iter().any(|block| {
-            block.statements.iter().any(|stmt| {
-                matches!(
-                    stmt.stmt_kind_ref(),
-                    Ok(StmtKind::Assign(place, Rvalue::Use(op, _)))
-                        if place_local(&place) == Some(0)
-                            && operand_local(&op) == Some(1)
-                )
-            })
-        });
-        assert!(copies_arg, "identity dest is a copy of the argument");
-    }
-
-    /// A refused RootScope bracket still rewrites `gc_current_object_address`.
-    /// The two families do not share a slot-index model.
-    #[test]
-    fn erase_identity_when_a_sibling_bracket_is_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
-        let wrapper_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..3u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(1, vec![copy(1)], 0, 1)),
-                bb(json!("Return")),
-            ]
-        });
-        let caller_body = json!({
-            "span": span(),
-            "locals": {
-                "arg_count": 1,
-                "locals": (0..4u64).map(local_decl).collect::<Vec<_>>()
-            },
-            "body": [
-                bb(call_fun(2, vec![copy(1)], 0, 1)),
-                bb(call_fun(3, vec![copy(1)], 2, 2)),
-                bb(json!("Return")),
-            ]
-        });
-        let funs = vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["majit_gc", "gc_current_object_address"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                2,
-                &["lib", "try_gc"],
-                json!({ "Unstructured": wrapper_body }),
-            ),
-            opaque_fun(
-                3,
-                &["lib", "gc_roots", "walk_shadow_stack"],
-                json!("Opaque"),
-            ),
-            opaque_fun(
-                4,
-                &["lib", "caller"],
-                json!({ "Unstructured": caller_body }),
-            ),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(4).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(Some(erased)) => erased,
-            Ok(None) => panic!("expected identity erase beside the unmodeled walker"),
-            Err(reason) => {
-                panic!("expected identity erase beside the unmodeled walker, got {reason}")
-            }
-        };
-        assert!(no_call_path_contains(
-            &erased,
-            &llbc,
-            "gc_current_object_address"
-        ));
-        assert!(no_call_path_contains(&erased, &llbc, "try_gc"));
-        assert!(
-            !no_call_path_contains(&erased, &llbc, "walk_shadow_stack"),
-            "unmodeled walker stays; only the identity leaf rewrites"
-        );
-    }
-
-    /// `ShadowStackSlot::push` is a method on a slot handle, not the
-    /// free-fn leaf. A body that only calls it keeps the call.
-    #[test]
-    fn erase_does_not_classify_slot_handle_method_push() {
-        let copy = |i| json!({"Read": place(i)});
-        let body_json = two_arg_body(
-            vec![
-                bb(call_fun(1, vec![copy(1), copy(2)], 3, 1)),
-                bb(json!("Return")),
-            ],
-            4,
-        );
-        let funs = vec![
-            json!(null),
-            opaque_fun(
-                1,
-                &["majit_gc", "shadow_stack", "{impl#0}", "push"],
-                json!("Opaque"),
-            ),
-            opaque_fun(2, &["lib", "caller"], json!({ "Unstructured": body_json })),
-        ];
-        let llbc = cached_slot_llbc(funs);
-        let fd = llbc.fn_by_id(2).expect("subject");
-        let body = fd.unstructured().expect("stripped body");
-        match erase_shadow_stack(fd, &body, &llbc) {
-            Ok(None) => {}
-            Ok(Some(_)) => panic!("slot-handle method push must not erase"),
-            Err(reason) => panic!("slot-handle method push must stay unclassified, got {reason}"),
-        }
-    }
-
-    /// `enter_recursive_frame` / `enter_native_dispatch` return the paired
-    /// raw owned-root-guard of `RecursionDepthGuard::arm`: the paired field
-    /// is the GC word (`ShadowStackFrameworkGCTransformer.push_roots` /
-    /// `pop_roots`), so the ctor is depth-neutral. Harvest must not mark
-    /// them leaves-above, and owned-scope must see the returned guard.
-    #[test]
-    fn enter_recursive_frame_returns_the_paired_guard_as_owned_scope() {
-        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        let Some(llbc) = crate::test_support::load_ullbc_if_present(path) else {
-            return;
-        };
-        ensure_stack_sensitive_fns(llbc);
-        let mut found = 0;
-        for fd in llbc.iter_local_fns() {
-            let p = fd.item_meta.name_path_str();
-            let leaf = p.rsplit("::").next().unwrap_or("");
-            if !matches!(leaf, "enter_recursive_frame" | "enter_native_dispatch") {
-                continue;
-            }
-            found += 1;
-            let identity = crate::front::mir::scope_owner_identity(llbc, fd);
-            let effect = callee_effect_of(llbc, &identity);
-            assert!(
-                !effect.leaves_above,
-                "{p} leftover is dest Drop, not leaves_above: {}",
-                effect.describe()
-            );
-            assert!(
-                !effect.returns_index,
-                "{p} paired ctor is depth-neutral: {}",
-                effect.describe()
-            );
-            assert!(
-                crate::front::mir::fn_returns_owned_scope(llbc, fd.def_id),
-                "{p} packages leftover index in the returned guard"
-            );
-        }
-        assert!(
-            found >= 2,
-            "enter_recursive_frame / enter_native_dispatch must be in the interpreter artefact"
         );
     }
 

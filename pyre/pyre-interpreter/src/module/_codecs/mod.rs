@@ -695,14 +695,15 @@ pub(crate) fn register_builtin_error_handlers() {
         ("namereplace", namereplace_errors),
     ];
     for (name, handler) in handlers {
-        let w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
-        unsafe {
+        let mut w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
+        // `codec_state` builds the registry on first use and can collect.
+        pyre_object::with_roots!(w_handler => unsafe {
             pyre_object::dictmultiobject::w_dict_setitem_str(
                 codec_error_registry(),
                 name,
                 w_handler,
             );
-        }
+        });
     }
 }
 

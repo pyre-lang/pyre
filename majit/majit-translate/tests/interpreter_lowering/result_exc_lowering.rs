@@ -4703,7 +4703,38 @@ fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
             }
         };
         check("lower", &graph);
-        let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        // `call_once` direct-calls the closure's `call` body, which has no
+        // `getfunctionptr` of its own: it must be a candidate graph.
+        let mut cc = CallControl::new();
+        for op in graph.blocks.iter().flat_map(|b| b.operations.iter()) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let CallTarget::FunctionPath { segments, .. } = target else {
+                continue;
+            };
+            if !target.is_closure_body() {
+                continue;
+            }
+            let leaf = segments.last().expect("closure body path");
+            let body = llbc
+                .iter_fun_decls()
+                .find(|fd| {
+                    let path = fd.item_meta.name_path();
+                    path.contains("index_c_int_w") && path.ends_with(&format!("::{leaf}"))
+                })
+                .unwrap_or_else(|| panic!("no FunDecl for closure body {target}"));
+            let body = lower_fun_decl_with_static_addrs(&context, body, static_addrs)
+                .unwrap_or_else(|e| panic!("lower {target}: {e}"));
+            check("closure", &body);
+            let body_path = CallPath::from_segments(segments.clone());
+            cc.register_function_graph(body_path.clone(), body);
+            cc.add_candidate_graph(body_path);
+        }
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph)
+            .graph;
         check("xform", &transformed);
     }
     assert!(

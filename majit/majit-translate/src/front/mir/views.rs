@@ -2714,7 +2714,10 @@ impl<'a> Lowering<'a> {
                 by_value_struct: None,
                 option_of_rust_vec: false,
                 declared_value_type: Some(item.word_value_type()),
+                ty: item.word_value_type(),
+                skip_signed_paint: false,
             }],
+            raw: false,
         };
         let bb_id = self.emit_bb(mir_bb);
         emit_aggregate_ctor(&mut self.graph, bb_id, &ctor, &[word_var])
@@ -4435,9 +4438,11 @@ impl<'a> Lowering<'a> {
 
     /// `(ptr, N, kind)` of `&a as &[T]`. A raw-buffer array local is
     /// [`Self::raw_array_unsize_source`]. Otherwise `src` is a reference to
-    /// a fixed `[T; N]` of an enabled pair-item kind. The pointer word is
-    /// that array's unsigned address: `cast_ptr_to_int` then `r_uint`, the
-    /// same word a `&[T]` parameter arrives in.
+    /// a fixed `[T; N]` of an enabled pair-item kind, or to `[[u8; K]; M]`
+    /// unsized onto `&[[u8; K]]`. The pointer word is that array's unsigned
+    /// address: `cast_ptr_to_int` then `r_uint`, the same word a `&[T]`
+    /// parameter arrives in (`rlist.py` `ll_fixed_items`). Length is N or
+    /// M (`ll_fixed_length`; `lltype.py` `Array`).
     pub(in crate::front::mir) fn pair_unsize_source(
         &mut self,
         mir_bb: usize,
@@ -4452,7 +4457,12 @@ impl<'a> Lowering<'a> {
         let array_ty = ref_pointee_ty(&src.ty, self.llbc)?;
         // `[u8; N]` is not a word-sized raw buffer; window Unsize of
         // `&[u8; N]` (including `b""`) is `u8_array_unsize_source`.
-        let (kind, len) = tyref_raw_array_item_kind(&array_ty, self.llbc)?;
+        // `[[u8; K]; M]` is the nested byte-array buffer whose slice is
+        // `&[[u8; K]]` (`tyref_u8_array_slice_n`).
+        let (kind, len) = tyref_raw_array_item_kind(&array_ty, self.llbc).or_else(|| {
+            let (item, len) = tyref_raw_array_parts(&array_ty, self.llbc)?;
+            json_ty_is_u8_array(item, self.llbc).then_some((majit_ir::rvec::VecItemKind::Int, len))
+        })?;
         let ptr = self
             .local_var
             .get(local as usize)
@@ -5860,7 +5870,14 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                         let helper_ty = Self::pair_helper_item_ty(kind);
-                        let item = self.retype_word(mir_bb, args[1].clone(), &item_ty, &helper_ty);
+                        let item = if let Some(one_word) = arg_tys[0]
+                            .as_ref()
+                            .and_then(|ty| pair_slice_one_word_copy_struct_item(ty, self.llbc))
+                        {
+                            self.unwrap_one_word_struct_item(mir_bb, args[1].clone(), &one_word)
+                        } else {
+                            self.retype_word(mir_bb, args[1].clone(), &item_ty, &helper_ty)
+                        };
                         self.emit_path_call(
                             mir_bb,
                             majit_ir::rvec::slice_helper_path(
@@ -6420,6 +6437,11 @@ impl<'a> Lowering<'a> {
             if tyref_is_u8_window(ty, self.llbc) {
                 return true;
             }
+            // `&[[u8; N]]` is the same two-word ABI as a window: rustc
+            // fat pointer (`ll_fixed_items` + `ll_fixed_length`).
+            if tyref_u8_array_slice_n(ty, self.llbc).is_some() {
+                return true;
+            }
             if tyref_fat_dyn_takes_pair_abi(ty, self.llbc) {
                 return true;
             }
@@ -6566,6 +6588,7 @@ impl<'a> Lowering<'a> {
             .is_some_and(|ty| {
                 self.pair_slice_kind(ty).is_some()
                     || tyref_is_u8_window(ty, self.llbc)
+                    || tyref_u8_array_slice_n(ty, self.llbc).is_some()
                     || tyref_fat_dyn_takes_pair_abi(ty, self.llbc)
             })
             || pair_lens.iter().any(|(at, _)| *at == 0);
@@ -7742,14 +7765,14 @@ pub(in crate::front::mir) fn rust_vec_one_word_copy_struct_item(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<OneWordStructItem> {
-    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let item = adt_node_type_subst(node, llbc).into_iter().next()?;
     one_word_copy_struct_item(&item, llbc)
 }
 
 /// Item `TyRef` of an `alloc::vec::Vec<T>` by value or behind a pointer.
 pub(in crate::front::mir) fn rust_vec_item_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
-    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let item = adt_node_type_subst(node, llbc).into_iter().next()?;
     Some(TyRef::Other(item.into()))
 }
@@ -7788,6 +7811,9 @@ pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) 
 /// borrow, or behind a raw pointer. `None` when the items are not one word.
 /// A one-word `Copy` struct item is recorded as `Vec<{physical}>`.
 pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    if let Some(physical) = rust_vec_one_word_copy_struct_physical(ty, llbc) {
+        return Some(format!("Vec<{physical}>"));
+    }
     let node = tyref_rust_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())?;
@@ -11749,13 +11775,15 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
                 next += 1;
                 return Some(next - 1);
             }
-            // Body-local `&[[u8; N]]`: the `{ptr, len}` view `as_chunks`
-            // writes into the chunks field. Iterators of that view, and
-            // of a byte window, take a slot only when a producer whose
-            // receiver already has one defines them
-            // (`assign_u8_window_iter_dest_shadows`). A STR-view
-            // `as_bytes().iter()` dest stays one word.
-            if index > arg_count && tyref_u8_array_slice_n(&local.ty, llbc).is_some() {
+            // `&[[u8; N]]` / `&mut [[u8; N]]` / `*const [[u8; N]]`: the
+            // `{ptr, len}` view `ll_fixed_items` / `ll_fixed_length`
+            // carry, including parameters and the return local. Body
+            // dests of `as_chunks` already took a slot; a residual host
+            // formal is the rustc fat pointer (two words). Iterators of
+            // that view take a slot only when a producer whose receiver
+            // already has one defines them
+            // (`assign_u8_window_iter_dest_shadows`).
+            if tyref_u8_array_slice_n(&local.ty, llbc).is_some() {
                 next += 1;
                 return Some(next - 1);
             }
@@ -12776,6 +12804,14 @@ pub(in crate::front::mir) fn rust_vec_std_call(
             VecOp::Reverse,
             tyref_rust_vec_item_kind(first_arg_ty?, llbc)?,
         )),
+        ("resize", 3) => Some((
+            VecOp::Resize,
+            tyref_rust_vec_item_kind(first_arg_ty?, llbc)?,
+        )),
+        ("clone_from", 2) => Some((
+            VecOp::CloneFrom,
+            tyref_rust_vec_item_kind(first_arg_ty?, llbc)?,
+        )),
         _ => None,
     }
 }
@@ -13309,6 +13345,9 @@ pub(in crate::front::mir) fn tyref_is_u8_slice_iter(ty: &TyRef, llbc: &Llbc) -> 
 }
 
 fn json_ty_is_u8_array(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
     node.get("Array")
         .and_then(serde_json::Value::as_array)
         .and_then(|array| array.first())

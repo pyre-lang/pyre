@@ -14897,9 +14897,14 @@ fn handler_setfield_vable_r(
     code: &[u8],
     p: usize,
 ) -> Result<usize, DispatchError> {
-    let struct_ptr = bh.registers_r[code[p] as usize];
-    let value = bh.registers_r[code[p + 1] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
+    let struct_reg = code[p] as usize;
+    let value_reg = code[p + 1] as usize;
+    let (_, _) = vable_clear_token_and_get_vinfo(bh, bh.registers_r[struct_reg])?;
+    // `blackhole.py` `bhimpl_setfield_vable_r`: `newval` is a GC livevar.
+    // `clear_vable_token` / `force_now` can collect; `framework.py`
+    // `pop_roots` rewrites it. Re-read the rooted registers after the force.
+    let struct_ptr = bh.registers_r[struct_reg];
+    let value = bh.registers_r[value_reg];
     let (descr, p) = read_descr_vable_field(bh, code, p + 2);
     let cpu = bh.cpu();
     cpu.bh_setfield_gc_r(struct_ptr, majit_ir::GcRef(value as usize), descr);
@@ -15050,8 +15055,14 @@ fn handler_setarrayitem_vable_r(
 ) -> Result<usize, DispatchError> {
     let vable_reg = code[p] as usize;
     let index = bh.registers_i[code[p + 1] as usize];
-    let value = bh.registers_r[code[p + 2] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3)?;
+    let value_reg = code[p + 2] as usize;
+    let (ainfo, p, _) = take_vable_array(bh, bh.registers_r[vable_reg], code, p + 3)?;
+    // `blackhole.py` `bhimpl_setarrayitem_vable_r`: `newval` is a GC
+    // livevar. `clear_vable_token` / `force_now` can collect;
+    // `framework.py` `pop_roots` rewrites it. Re-read the rooted
+    // registers after the force.
+    let vable = bh.registers_r[vable_reg];
+    let value = bh.registers_r[value_reg];
     unsafe {
         crate::virtualizable::vable_write_array_item(vable as *mut u8, ainfo, index, value);
     }

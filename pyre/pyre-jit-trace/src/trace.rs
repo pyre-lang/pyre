@@ -441,7 +441,9 @@ thread_local! {
 struct TraceRootBundle {
     owner: majit_metainterp::FrontendResrefOwner,
     register_lists: [crate::jitcode_dispatch::RegisterList; 4],
-    exception_slots: [std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>; 2],
+    /// `None` when the owner's create_sym-armed `exception_roots` already
+    /// owns the root (`MetaInterp.last_exc_value`).
+    exception_slots: Option<[std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>; 2]>,
     inline_banks: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::RegisterBank>>>,
     inline_lists: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::RegisterList>>>,
     inline_states: std::cell::RefCell<Vec<Option<crate::jitcode_dispatch::WalkFrameState>>>,
@@ -452,7 +454,7 @@ unsafe fn walk_trace_root_bundle(data: *const (), visitor: &mut dyn FnMut(&mut m
     for list in &bundle.register_lists {
         list.walk_gc_roots(bundle.owner, visitor);
     }
-    for slot in &bundle.exception_slots {
+    for slot in bundle.exception_slots.iter().flatten() {
         walk_exception_cell(slot, visitor);
     }
     for bank in bundle.inline_banks.borrow().iter().flatten() {
@@ -496,10 +498,12 @@ impl TraceRoots {
                 owner.bridge_local_oprefs.clone(),
                 owner.bridge_stack_oprefs.clone(),
             ],
-            exception_slots: [
-                owner.last_exc_value.clone(),
-                owner.current_exc_value.clone(),
-            ],
+            exception_slots: (!owner.exception_roots.is_armed()).then(|| {
+                [
+                    owner.last_exc_value.clone(),
+                    owner.current_exc_value.clone(),
+                ]
+            }),
             inline_banks: std::cell::RefCell::new(Vec::with_capacity(4)),
             inline_lists: std::cell::RefCell::new(Vec::with_capacity(4)),
             inline_states: std::cell::RefCell::new(Vec::with_capacity(4)),

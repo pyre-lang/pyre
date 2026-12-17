@@ -3282,39 +3282,6 @@ pub fn record_discarded_level_traceback_hook_address() -> *const () {
         .map_or(std::ptr::null(), |f| f as *const ())
 }
 
-fn record_application_traceback(exc_value: i64, frame_ptr: *const u8, frame: &MIFrame) {
-    if exc_value == 0 {
-        return;
-    }
-    let jitcode_index = frame.jitcode.try_index().map_or(-1, |index| index as i32);
-    let opcode_position = frame.last_opcode_position as i32;
-    // `pytraceback.py record_application_traceback` appends a node for every
-    // non-hidden frame. An inlined MIFrame is still that frame: skipping it
-    // left a raise inside an inlined callee with no node (`[()]` instead of
-    // the frame-name tuple). Route through the inline hook so the host can
-    // attach the node to this jitcode's own pycode rather than the portal
-    // virtualizable (which is the caller's frame).
-    if frame.inline_frame {
-        record_inline_application_traceback_for_recording(
-            exc_value,
-            0,
-            0,
-            jitcode_index,
-            opcode_position,
-        );
-        return;
-    }
-    if frame_ptr.is_null() {
-        return;
-    }
-    record_application_traceback_for_recording(
-        exc_value,
-        frame_ptr as usize as i64,
-        jitcode_index,
-        opcode_position,
-    );
-}
-
 /// Invoke the host traceback callback for a recording frame represented by a
 /// crate-external walker. The caller must supply the concrete frame identity.
 pub fn record_application_traceback_for_recording(

@@ -21192,6 +21192,7 @@ mod tests {
     #[test]
     fn dispatch_loop_maps_noop_instruction_greens_to_head() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         // `interp_jit.py PyFrame.dispatch`: one loop head. A no-op
         // instruction-start green (`NOT_TAKEN`) still reaches that
         // `jit_merge_point`.

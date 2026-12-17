@@ -2239,6 +2239,14 @@ fn cc_nested_u8_array_id(id: &str) -> bool {
     id.starts_with("[[u8;1];") || id.starts_with("[[u8; 1];")
 }
 
+fn nccs_from_nested_u8_array_id(id: &str) -> Option<u64> {
+    let id = id.trim();
+    let rest = id
+        .strip_prefix("[[u8;1];")
+        .or_else(|| id.strip_prefix("[[u8; 1];"))?;
+    rest.trim_end_matches(']').trim().parse().ok()
+}
+
 /// `interp_termios.tcgetattr` reads `t.cc[vmin][0] as i64`. `cc` is
 /// `[[u8; 1]; NCCS]`: the outer item is ContainerType, so the Index is
 /// `getarraysubstruct` (`int_mul` sizeof(`[u8;1]`) + `int_add`, kind `'i'`),
@@ -2271,6 +2279,7 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
         .collect();
 
     let mut saw_outer = false;
+    let mut nccs: Option<u64> = None;
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         let OpKind::ArrayRead {
             array_type_id,
@@ -2288,6 +2297,9 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
             continue;
         }
         saw_outer = true;
+        if nccs.is_none() {
+            nccs = nccs_from_nested_u8_array_id(id);
+        }
         assert!(
             *nolength,
             "cc items region is headerless. dump={array_dump:?}"
@@ -2300,6 +2312,34 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
     assert!(
         saw_outer,
         "tcgetattr must ArrayRead [[u8;1];NCCS]. dump={array_dump:?}"
+    );
+    let nccs = nccs.expect("[[u8;1];NCCS] ArrayRead id has NCCS");
+    assert!(
+        graph.blocks.iter().any(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == nccs))
+        }),
+        "Unsize of `&[[u8;1];NCCS]` length is NCCS={nccs}. dump={array_dump:?}"
+    );
+    let make_cc_args: Vec<usize> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("make_cc_bytes") => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        make_cc_args.as_slice(),
+        &[2],
+        "`make_cc_bytes(&[[u8;1]])` is {{ptr, len}}. dump={array_dump:?} args={make_cc_args:?}"
     );
 
     let config = GraphTransformConfig::default();
