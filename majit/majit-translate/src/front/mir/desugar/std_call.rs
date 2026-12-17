@@ -720,7 +720,8 @@ fn array_zero_item_def_id(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
         return None;
     }
     let item = strip_ty_indirections(item, llbc)?;
-    let item = type_node_peel_aliases(item, llbc).unwrap_or(item);
+    let item_cow = type_node_peel_aliases_subst(item, llbc);
+    let item = item_cow.as_deref().unwrap_or(item);
     if one_level_pointer_pointee(item, llbc).is_some() {
         return None;
     }
@@ -1679,10 +1680,11 @@ impl<'a> Lowering<'a> {
         if !self.ty_is_item_pointer(ty) {
             return None;
         }
-        let node = type_node_peel_aliases(tyref_node(ty, self.llbc)?, self.llbc)?;
+        let node = tyref_node(ty, self.llbc)?;
         let pointee = one_level_pointer_pointee(node, self.llbc)?;
-        let pointee = strip_ty_indirections(pointee, self.llbc)?;
-        let pointee = type_node_peel_aliases(pointee, self.llbc).unwrap_or(pointee);
+        let pointee = strip_ty_indirections(pointee.as_ref(), self.llbc)?;
+        let pointee_cow = type_node_peel_aliases_subst(pointee, self.llbc);
+        let pointee = pointee_cow.as_deref().unwrap_or(pointee);
         adt_node_def_id(pointee)
     }
 
@@ -5244,7 +5246,8 @@ impl<'a> Lowering<'a> {
         } else {
             recv_node
         };
-        let self_node = type_node_peel_aliases(self_node, self.llbc).unwrap_or(self_node);
+        let self_node_cow = type_node_peel_aliases_subst(self_node, self.llbc);
+        let self_node = self_node_cow.as_deref().unwrap_or(self_node);
         if !self.deref_handle_is_one_pointer_word(self_node)? {
             return Ok(None);
         }
@@ -13196,15 +13199,13 @@ impl<'a> Lowering<'a> {
     /// set; a unit-test lowering has no harvest and asks the
     /// declaration.
     fn raw_ptr_pointee_is_word_storage(&self, ty: &TyRef) -> bool {
-        let Some(node) =
-            tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))
-        else {
+        let Some(node) = tyref_node(ty, self.llbc) else {
             return false;
         };
         let Some(pointee) = one_level_pointer_pointee(node, self.llbc) else {
             return false;
         };
-        let Some(pointee) = strip_ty_wrappers(pointee, self.llbc) else {
+        let Some(pointee) = strip_ty_wrappers(pointee.as_ref(), self.llbc) else {
             return false;
         };
         if let Some(root) = adt_node_class_root_with(pointee, self.llbc, self.tombstoned_leaves)

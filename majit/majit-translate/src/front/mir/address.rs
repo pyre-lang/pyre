@@ -569,7 +569,8 @@ fn raw_pointer_word_cell_descr(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> Option<(ValueType, usize, bool)> {
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
-    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    let node_cow = type_node_peel_aliases_subst(node, llbc);
+    let node = node_cow.as_deref().unwrap_or(node);
     if !node
         .as_object()
         .is_some_and(|obj| obj.contains_key("RawPtr"))

@@ -5090,10 +5090,18 @@ impl<'a> Lowering<'a> {
     fn item_pointer_word(&self, ty: &TyRef) -> Option<ItemFieldWord> {
         let peeled = transparent_rawptr_field_ty(ty, self.llbc);
         let ty = peeled.as_ref().unwrap_or(ty);
-        let node = tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))?;
-        let Some(pointee) = one_level_pointer_pointee(node, self.llbc)
-            .and_then(|pointee| type_node_peel_aliases(pointee, self.llbc))
-        else {
+        let node_cow =
+            tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases_subst(n, self.llbc))?;
+        let node = node_cow.as_ref();
+        let pointee_level = one_level_pointer_pointee(node, self.llbc);
+        let peeled_pointee;
+        let pointee = if let Some(level) = pointee_level.as_deref() {
+            peeled_pointee = type_node_peel_aliases_subst(level, self.llbc);
+            peeled_pointee.as_deref()
+        } else {
+            None
+        };
+        let Some(pointee) = pointee else {
             return self
                 .ty_node_is_str_layout(node)
                 .then_some(ItemFieldWord::Str);
@@ -9449,7 +9457,9 @@ impl<'a> Lowering<'a> {
     /// `result_ty`.
     pub(in crate::front::mir) fn cast_dest_layout_owner(&self, dest_ty: &TyRef) -> Option<String> {
         let node = strip_ty_indirections(tyref_node(dest_ty, self.llbc)?, self.llbc)?;
-        let pointee = one_level_pointer_pointee(node, self.llbc)
+        let pointee_cow = one_level_pointer_pointee(node, self.llbc);
+        let pointee = pointee_cow
+            .as_deref()
             .and_then(|p| strip_ty_indirections(p, self.llbc))
             .unwrap_or(node);
         let id = adt_node_def_id(pointee)?;
@@ -9604,10 +9614,10 @@ impl<'a> Lowering<'a> {
 
     fn payload_storage_raw_pointee_decl(&self, option_ty: &TyRef) -> Option<&TypeDecl> {
         let payload = self.payload_storage_raw_payload(option_ty)?;
-        let payload_node =
-            tyref_node(&payload, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))?;
-        let pointee = one_level_pointer_pointee(payload_node, self.llbc)?;
-        let pointee = strip_ty_indirections(pointee, self.llbc).unwrap_or(pointee);
+        let payload_node = tyref_node(&payload, self.llbc)?;
+        let pointee_cow = one_level_pointer_pointee(payload_node, self.llbc)?;
+        let pointee =
+            strip_ty_indirections(pointee_cow.as_ref(), self.llbc).unwrap_or(pointee_cow.as_ref());
         let adt = declared_raw_adt_node(
             pointee,
             self.llbc,
@@ -17936,11 +17946,12 @@ impl<'a> Lowering<'a> {
             return None;
         }
         let node = tyref_node(ty, self.llbc).and_then(|n| strip_ty_indirections(n, self.llbc))?;
+        let pointee_cow;
         let adt = if flavor_raw_adt_node(node, self.llbc, &self.raw_alloc_flavor_structs) {
             node
         } else {
-            let p = one_level_pointer_pointee(node, self.llbc)?;
-            let p = strip_ty_indirections(p, self.llbc)?;
+            pointee_cow = one_level_pointer_pointee(node, self.llbc)?;
+            let p = strip_ty_indirections(pointee_cow.as_ref(), self.llbc)?;
             if !flavor_raw_adt_node(p, self.llbc, &self.raw_alloc_flavor_structs) {
                 return None;
             }

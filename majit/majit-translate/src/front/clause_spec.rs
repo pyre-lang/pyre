@@ -978,8 +978,9 @@ pub(crate) fn to_string_str_unstructured(
 /// Trait-impl id of a resolved trait call. `None` for a `Clause` ref.
 pub(crate) fn resolved_trait_impl_id(payload: &Value, llbc: &Llbc) -> Option<u64> {
     let arr = payload.as_array()?;
-    let resolved = resolve_trait_ref(arr.first()?, llbc, 0)?;
-    trait_impl_id(&resolved, llbc, 0)
+    let mut path = Vec::new();
+    let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
+    trait_impl_id(&resolved, llbc, &mut path)
 }
 
 /// The impl method a resolved trait call names, plus the generics that
@@ -995,8 +996,9 @@ pub(crate) fn resolved_trait_impl_id(payload: &Value, llbc: &Llbc) -> Option<u64
 /// concatenated by `merge_impl_and_method_generics`.
 pub(crate) fn trait_impl_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Value)> {
     let arr = payload.as_array()?;
-    let resolved = resolve_trait_ref(arr.first()?, llbc, 0)?;
-    let impl_id = trait_impl_id(&resolved, llbc, 0)?;
+    let mut path = Vec::new();
+    let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
+    let impl_id = trait_impl_id(&resolved, llbc, &mut path)?;
     let method_idx = arr.get(1)?.as_u64()?;
     let fn_id = impl_method_fn_id(llbc, impl_id, method_idx)?;
     let impl_generics = resolved
@@ -1070,11 +1072,62 @@ enum RefClass {
     Other,
 }
 
-fn ref_class(v: &Value, llbc: &Llbc, depth: usize) -> RefClass {
-    if depth > 8 {
-        return RefClass::Other;
+/// One hop on the root-to-node path of a trait-ref walk.
+///
+/// `Dedup` is a `{"Deduplicated": id}` edge. `Parent` is one
+/// `ParentClause` step, `(impl id, index)` into that impl's
+/// `implied_trait_refs`. A repeat is a cycle. The same id in a sibling
+/// subtree is a different path. `FunctionDesc.cachedgraph` and
+/// `ClassDesc.lookup` have no numeric depth cutoff. `Value` pairs and
+/// `skip_binder` wrappers are finite JSON and are not hops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraitRefHop {
+    Dedup(u64),
+    Parent { impl_id: u64, index: u64 },
+}
+
+fn dedup_on_path(path: &[TraitRefHop], id: u64) -> bool {
+    path.iter()
+        .any(|hop| matches!(hop, TraitRefHop::Dedup(seen) if *seen == id))
+}
+
+fn parent_on_path(path: &[TraitRefHop], impl_id: u64, index: u64) -> bool {
+    path.iter().any(|hop| {
+        matches!(
+            hop,
+            TraitRefHop::Parent {
+                impl_id: seen,
+                index: seen_index,
+            } if *seen == impl_id && *seen_index == index
+        )
+    })
+}
+
+/// Push `{"Deduplicated": id}` and return its body. `None` when `id` is
+/// already on `path`, or [`Llbc::dedup_trait_body`] has no body. The hop
+/// stays until the caller truncates `path` on leaving the node.
+fn pushed_dedup_body<'a>(
+    id: u64,
+    llbc: &'a Llbc,
+    path: &mut Vec<TraitRefHop>,
+) -> Option<&'a Value> {
+    if dedup_on_path(path, id) {
+        return None;
     }
-    let Some(obj) = unwrap_ref(v, llbc, depth) else {
+    let body = llbc.dedup_trait_body(id)?;
+    path.push(TraitRefHop::Dedup(id));
+    Some(body)
+}
+
+fn ref_class(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> RefClass {
+    let mark = path.len();
+    let class = ref_class_walk(v, llbc, path);
+    path.truncate(mark);
+    class
+}
+
+fn ref_class_walk(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> RefClass {
+    let Some(obj) = unwrap_ref(v, llbc, path) else {
         return RefClass::Other;
     };
     let Some(kind) = obj.get("kind") else {
@@ -1087,8 +1140,10 @@ fn ref_class(v: &Value, llbc: &Llbc, depth: usize) -> RefClass {
         return RefClass::TraitImpl;
     }
     if kind.get("ParentClause").is_some() {
-        return match resolve_trait_ref(v, llbc, depth) {
-            Some(resolved) => ref_class(&resolved, llbc, depth + 1),
+        // `obj` is already unwrapped. Resolving `v` again would see the
+        // same `Deduplicated` id on `path` and treat a DAG edge as a cycle.
+        return match resolve_trait_ref(obj, llbc, path) {
+            Some(resolved) => ref_class(&resolved, llbc, path),
             None => RefClass::Other,
         };
     }
@@ -1109,72 +1164,87 @@ fn ref_class(v: &Value, llbc: &Llbc, depth: usize) -> RefClass {
 /// `FunctionDesc.cachedgraph` needs that body. A value that is not an
 /// object is not closed either.
 ///
-/// Recursion follows the JSON value. A `Deduplicated` hop uses the bound
-/// in `unwrap_ref` (`depth > 8`): that hop can cycle. `Value` and
-/// `skip_binder` are the JSON tree, which is finite, so they do not
-/// consume it (`reconstructed_impl_generics_at`). A `ParentClause` passes
-/// that same bound to `resolve_trait_ref`, then checks the resolved body
-/// one step further down: `resolve_trait_ref` stops at the outer kind and
-/// does not walk `generics`, so a resolved body that embeds the same
-/// `ParentClause` would otherwise cycle.
+/// `path` is the root-to-node chain, not a cache. A repeated
+/// `Deduplicated` id, or a repeated `ParentClause` `(impl id, index)`,
+/// is a cycle and is not closed. `ClassDesc.lookup` walks `basedesc`
+/// until the name is found or the chain is exhausted.
+/// `FunctionDesc.cachedgraph` has no numeric depth cutoff. `Value` pairs
+/// and `skip_binder` wrappers are finite JSON and are not hops
+/// (`reconstructed_impl_generics_at`). `resolve_trait_ref` stops at the
+/// outer kind and does not walk `generics`, so the hop stays on `path`
+/// while the resolved body is checked: a body that embeds the same
+/// `ParentClause` is a cycle.
 pub(crate) fn trait_ref_is_closed(v: &Value, llbc: &Llbc) -> bool {
-    trait_ref_is_closed_at(v, llbc, 0)
+    let mut path = Vec::new();
+    trait_ref_is_closed_at(v, llbc, &mut path)
 }
 
 /// The trait-ref object under `Deduplicated`, `Value` and `skip_binder`
-/// wrappers, with the hop depth. `None` (not closed) past `unwrap_ref`'s
-/// `depth > 8` bound, for a `{"Deduplicated": id}` that
-/// [`Llbc::dedup_trait_body`] has no body for, and for a value that is
-/// not a JSON object.
-fn peel_trait_ref<'a>(v: &'a Value, llbc: &'a Llbc, depth: usize) -> Option<(&'a Value, usize)> {
-    if depth > 8 {
-        return None;
-    }
+/// wrappers. `None` when a `{"Deduplicated": id}` is already on `path`,
+/// when [`Llbc::dedup_trait_body`] has no body for that id, or when the
+/// value is not a JSON object. A new dedup id is left on `path` until
+/// the caller leaves this node. `Value` and `skip_binder` are not hops.
+fn peel_trait_ref<'a>(
+    v: &'a Value,
+    llbc: &'a Llbc,
+    path: &mut Vec<TraitRefHop>,
+) -> Option<&'a Value> {
     let obj = v.as_object()?;
     if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
-        return peel_trait_ref(llbc.dedup_trait_body(id)?, llbc, depth + 1);
+        let body = pushed_dedup_body(id, llbc, path)?;
+        return peel_trait_ref(body, llbc, path);
     }
     if let Some(arr) = obj.get("Value").and_then(Value::as_array)
         && arr.len() == 2
     {
-        return peel_trait_ref(&arr[1], llbc, depth);
+        return peel_trait_ref(&arr[1], llbc, path);
     }
     if let Some(inner) = obj.get("skip_binder") {
-        return peel_trait_ref(inner, llbc, depth);
+        return peel_trait_ref(inner, llbc, path);
     }
-    Some((v, depth))
+    Some(v)
 }
 
-fn trait_ref_is_closed_at(v: &Value, llbc: &Llbc, depth: usize) -> bool {
-    let Some((obj, depth)) = peel_trait_ref(v, llbc, depth) else {
+fn trait_ref_is_closed_at(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
+    let mark = path.len();
+    let closed = trait_ref_closed_walk(v, llbc, path);
+    path.truncate(mark);
+    closed
+}
+
+fn trait_ref_closed_walk(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
+    let Some(obj) = peel_trait_ref(v, llbc, path) else {
         return false;
     };
     let Some(kind) = obj.get("kind") else {
-        return decl_trait_refs_closed(obj, llbc, depth);
+        return decl_trait_refs_closed(obj, llbc, path);
     };
     if kind.get("Clause").is_some() {
         return false;
     }
     if kind.get("ParentClause").is_some() {
-        let Some(resolved) = resolve_trait_ref(obj, llbc, depth) else {
-            return false;
-        };
-        let next = depth + 1;
-        return trait_ref_is_closed_at(&resolved, llbc, next)
-            && decl_trait_refs_closed(obj, llbc, next);
+        // The resolution hops stay on `path` while the resolved body is
+        // checked (a body embedding the same `ParentClause` is a cycle),
+        // then come off: this ref's own `trait_decl_ref` is a sibling of
+        // that resolution, not a descendant.
+        let mark = path.len();
+        let resolved_closed = resolve_trait_ref(obj, llbc, path)
+            .is_some_and(|resolved| trait_ref_is_closed_at(&resolved, llbc, path));
+        path.truncate(mark);
+        return resolved_closed && decl_trait_refs_closed(obj, llbc, path);
     }
     if let Some(node) = kind.get("TraitImpl")
         && let Some(generics) = node.get("generics")
-        && !generic_args_closed(generics, llbc, depth)
+        && !generic_args_closed(generics, llbc, path)
     {
         return false;
     }
     if let Some(node) = kind.get("BuiltinOrAuto")
-        && !builtin_or_auto_closed(node, obj, llbc, depth)
+        && !builtin_or_auto_closed(node, obj, llbc, path)
     {
         return false;
     }
-    decl_trait_refs_closed(obj, llbc, depth)
+    decl_trait_refs_closed(obj, llbc, path)
 }
 
 fn json_list_closed(list: Option<&Value>, item_closed: impl FnMut(&Value) -> bool) -> bool {
@@ -1187,7 +1257,7 @@ fn json_list_closed(list: Option<&Value>, item_closed: impl FnMut(&Value) -> boo
     }
 }
 
-fn generic_args_closed(generics: &Value, llbc: &Llbc, depth: usize) -> bool {
+fn generic_args_closed(generics: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
     let generics = peel_generic_args(generics);
     json_list_closed(generics.get("types"), |ty| {
         !contains_depth0_var(ty, llbc, Space::Ty, None, 0)
@@ -1195,109 +1265,149 @@ fn generic_args_closed(generics: &Value, llbc: &Llbc, depth: usize) -> bool {
         !contains_depth0_var(cg, llbc, Space::Const, None, 0)
     }) && json_list_closed(generics.get("trait_refs"), |tref| {
         !contains_depth0_var(tref, llbc, Space::TraitRef, None, 0)
-            && trait_ref_is_closed_at(tref, llbc, depth)
+            && trait_ref_is_closed_at(tref, llbc, path)
     })
 }
 
-fn decl_trait_refs_closed(obj: &Value, llbc: &Llbc, depth: usize) -> bool {
+fn decl_trait_refs_closed(obj: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
     let Some(decl) = obj.get("trait_decl_ref") else {
         return true;
     };
-    let Some((decl, depth)) = peel_trait_ref(decl, llbc, depth) else {
+    let mark = path.len();
+    let Some(decl) = peel_trait_ref(decl, llbc, path) else {
+        path.truncate(mark);
         return false;
     };
     let Some(generics) = decl.get("generics") else {
+        path.truncate(mark);
         return true;
     };
     let generics = peel_generic_args(generics);
-    json_list_closed(generics.get("trait_refs"), |tref| {
-        trait_ref_is_closed_at(tref, llbc, depth)
-    })
+    let closed = json_list_closed(generics.get("trait_refs"), |tref| {
+        trait_ref_is_closed_at(tref, llbc, path)
+    });
+    path.truncate(mark);
+    closed
 }
 
-fn builtin_or_auto_closed(node: &Value, obj: &Value, llbc: &Llbc, depth: usize) -> bool {
+fn builtin_or_auto_closed(
+    node: &Value,
+    obj: &Value,
+    llbc: &Llbc,
+    path: &mut Vec<TraitRefHop>,
+) -> bool {
     if !json_list_closed(node.get("parent_trait_refs"), |tref| {
-        trait_ref_is_closed_at(tref, llbc, depth)
+        trait_ref_is_closed_at(tref, llbc, path)
     }) {
         return false;
     }
     let Some(decl) = obj.get("trait_decl_ref") else {
         return true;
     };
-    let Some((decl, depth)) = peel_trait_ref(decl, llbc, depth) else {
+    let mark = path.len();
+    let Some(decl) = peel_trait_ref(decl, llbc, path) else {
+        path.truncate(mark);
         return false;
     };
-    match decl.get("generics") {
-        Some(generics) => generic_args_closed(generics, llbc, depth),
+    let closed = match decl.get("generics") {
+        Some(generics) => generic_args_closed(generics, llbc, path),
         None => true,
-    }
+    };
+    path.truncate(mark);
+    closed
 }
 
-fn trait_impl_id(v: &Value, llbc: &Llbc, depth: usize) -> Option<u64> {
-    if depth > 8 {
-        return None;
-    }
-    let obj = unwrap_ref(v, llbc, depth)?;
-    obj.get("kind")?.get("TraitImpl")?.get("id")?.as_u64()
+fn trait_impl_id(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Option<u64> {
+    let mark = path.len();
+    let id = unwrap_ref(v, llbc, path)
+        .and_then(|obj| obj.get("kind")?.get("TraitImpl")?.get("id")?.as_u64());
+    path.truncate(mark);
+    id
 }
 
-fn resolve_trait_ref(v: &Value, llbc: &Llbc, depth: usize) -> Option<Value> {
-    if depth > 8 {
-        return None;
-    }
-    let obj = unwrap_ref(v, llbc, depth)?.clone();
+/// Follow `ParentClause` to a ref whose kind is not `ParentClause`.
+///
+/// `ClassDesc.lookup` walks `basedesc` until the name is present or the
+/// chain runs out, with no fixed cutoff. Each step is `(impl id, index)`
+/// in that impl's `implied_trait_refs`. The same pair already on `path`
+/// is a cycle and stays unresolved. `FunctionDesc.cachedgraph` has no
+/// numeric depth cutoff.
+///
+/// Hops stay on `path`. The caller checks the resolved body before
+/// truncating: this function stops at the outer kind and does not walk
+/// `generics`, so a body that embeds the same `ParentClause` is a cycle
+/// only while the hop is still on `path`.
+fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Option<Value> {
+    let obj = unwrap_ref(v, llbc, path)?.clone();
     let Some(parent) = obj.get("kind").and_then(|kind| kind.get("ParentClause")) else {
         return Some(obj);
     };
     let pair = parent.as_array()?;
-    let parent_ref = resolve_trait_ref(pair.first()?, llbc, depth + 1)?;
-    let index = pair.get(1)?.as_u64()? as usize;
-    let impl_id = trait_impl_id(&parent_ref, llbc, 0)?;
+    let index = pair.get(1)?.as_u64()?;
+    // The parent ref is a sibling lookup, not an ancestor of the implied
+    // entry: drop its hops before following `implied_trait_refs`.
+    let mark = path.len();
+    let impl_id = resolve_trait_ref(pair.first()?, llbc, path)
+        .and_then(|parent_ref| trait_impl_id(&parent_ref, llbc, path));
+    path.truncate(mark);
+    let impl_id = impl_id?;
+    if parent_on_path(path, impl_id, index) {
+        return None;
+    }
     let implied = llbc
         .trait_impls_raw()
         .get(impl_id as usize)?
         .get("implied_trait_refs")?
         .as_array()?;
-    resolve_trait_ref(implied.get(index)?, llbc, depth + 1)
+    path.push(TraitRefHop::Parent { impl_id, index });
+    resolve_trait_ref(implied.get(index as usize)?, llbc, path)
 }
 
 /// A trait ref behind its `Deduplicated` / `Value` hash-cons wrapper
 /// and any `RegionBinder` / `Binder` (`PolyTraitRef`).
-fn unwrap_ref<'a>(v: &'a Value, llbc: &'a Llbc, depth: usize) -> Option<&'a Value> {
-    unwrap_ref_binders(v, llbc, depth).map(|(inner, _)| inner)
+///
+/// A `Deduplicated` id already on `path` is a cycle. `Value` and
+/// `skip_binder` are not hops. Dedup ids stay on `path` until the caller
+/// leaves the node.
+fn unwrap_ref<'a>(v: &'a Value, llbc: &'a Llbc, path: &mut Vec<TraitRefHop>) -> Option<&'a Value> {
+    unwrap_ref_binders(v, llbc, path).map(|(inner, _)| inner)
 }
 
 /// Same unwrap as [`unwrap_ref`], plus how many `skip_binder` layers were
 /// peeled. `TraitParam::identity_tref_at_depth` stores a function-level
 /// `Clause` as `Bound(depth.incr(), id)` under a `PolyTraitRef`
 /// (`RegionBinder<TraitRef>`), so that count is the De Bruijn depth of
-/// the item binder at the inner `TraitRef`.
-fn unwrap_ref_binders<'a>(v: &'a Value, llbc: &'a Llbc, depth: usize) -> Option<(&'a Value, u64)> {
-    unwrap_ref_binders_at(v, llbc, depth, 0)
+/// the item binder at the inner `TraitRef`. It is not a hop cutoff.
+/// `FunctionDesc.cachedgraph` has no numeric depth cutoff: a repeated
+/// `Deduplicated` id on `path` is the cycle.
+fn unwrap_ref_binders<'a>(
+    v: &'a Value,
+    llbc: &'a Llbc,
+    path: &mut Vec<TraitRefHop>,
+) -> Option<(&'a Value, u64)> {
+    unwrap_ref_binders_at(v, llbc, path, 0)
 }
 
 fn unwrap_ref_binders_at<'a>(
     v: &'a Value,
     llbc: &'a Llbc,
-    depth: usize,
+    path: &mut Vec<TraitRefHop>,
     binders: u64,
 ) -> Option<(&'a Value, u64)> {
-    if depth > 8 {
-        return None;
-    }
     let obj = v.as_object()?;
     if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
-        return unwrap_ref_binders_at(llbc.dedup_trait_body(id)?, llbc, depth + 1, binders);
+        let body = pushed_dedup_body(id, llbc, path)?;
+        return unwrap_ref_binders_at(body, llbc, path, binders);
     }
     if let Some(arr) = obj.get("Value").and_then(Value::as_array)
         && arr.len() == 2
     {
-        return unwrap_ref_binders_at(&arr[1], llbc, depth + 1, binders);
+        return unwrap_ref_binders_at(&arr[1], llbc, path, binders);
     }
     // `PolyTraitRef` is `RegionBinder<TraitRef>`; `Binder<T>` uses `params`.
     // Any `skip_binder` is one De Bruijn step (`move_under_binder`).
     if let Some(inner) = obj.get("skip_binder") {
-        return unwrap_ref_binders_at(inner, llbc, depth + 1, binders + 1);
+        return unwrap_ref_binders_at(inner, llbc, path, binders + 1);
     }
     Some((v, binders))
 }
@@ -1331,7 +1441,8 @@ fn clause_index(v: &Value, llbc: &Llbc, space: Space, binder_depth: u64) -> Opti
     if space != Space::TraitRef {
         return None;
     }
-    let (obj, extra) = unwrap_ref_binders(v, llbc, 0)?;
+    let mut path = Vec::new();
+    let (obj, extra) = unwrap_ref_binders(v, llbc, &mut path)?;
     // `TraitRefKind::Clause(ClauseDbVar, RegionArgs)`.
     let (depth, index) = clause_var(obj.get("kind")?.get("Clause")?)?;
     if depth != binder_depth + extra {
@@ -1967,12 +2078,13 @@ fn spec_const_name(v: &Value, llbc: &Llbc, depth: usize) -> String {
 }
 
 fn spec_trait_ref_name(v: &Value, llbc: &Llbc) -> String {
-    match ref_class(v, llbc, 0) {
+    let mut path = Vec::new();
+    match ref_class(v, llbc, &mut path) {
         RefClass::TraitImpl => {
-            let Some(resolved) = resolve_trait_ref(v, llbc, 0) else {
+            let Some(resolved) = resolve_trait_ref(v, llbc, &mut path) else {
                 return "x".to_string();
             };
-            let Some(id) = trait_impl_id(&resolved, llbc, 0) else {
+            let Some(id) = trait_impl_id(&resolved, llbc, &mut path) else {
                 return "x".to_string();
             };
             render_trait_impl(llbc, id).unwrap_or_else(|| "x".to_string())
@@ -4304,9 +4416,45 @@ mod tests {
         })
     }
 
+    /// `edges` `{"Deduplicated": id}` hops. Body `start + i` (i < edges - 1)
+    /// is a `TraitImpl` whose `generics.trait_refs` holds
+    /// `{"Deduplicated": start + i + 1}`. Body `start + edges - 1` is
+    /// `terminal`. `"kind"` stays the first key so the pair lands in the
+    /// trait table.
+    fn dedup_chain_pairs(start: u64, edges: u64, terminal: &Value) -> Vec<Value> {
+        let mut pairs = Vec::with_capacity(edges as usize);
+        for step in 0..edges {
+            let id = start + step;
+            let body = if step + 1 == edges {
+                terminal.clone()
+            } else {
+                json!({
+                    "kind": {
+                        "TraitImpl": {
+                            "id": 0,
+                            "generics": {
+                                "regions": [],
+                                "types": [],
+                                "const_generics": [],
+                                "trait_refs": [{"Deduplicated": id + 1}]
+                            }
+                        }
+                    },
+                    "trait_decl_ref": {"id": 0, "generics": empty_generic_args()}
+                })
+            };
+            pairs.push(json!({"Value": [id, body]}));
+        }
+        pairs
+    }
+
     /// Hash-cons bodies and impl rows `resolve_trait_ref` reads.
     /// `"kind"` is the first key so `collect_dedup_bodies` files the
     /// `Value` pair in the trait table. Id 3 is a type `TypeVar`.
+    /// Ids 100..=111 are twelve acyclic `Deduplicated` edges ending in a
+    /// closed `TraitImpl`. Ids 200..=211 are the same chain ending in a
+    /// `Clause`. Impl rows 3..=14 are twelve `ParentClause` hops ending
+    /// at the closed `BuiltinOrAuto`.
     fn closedness_llbc() -> Llbc {
         let empty = empty_generic_args();
         let builtin = json!({
@@ -4378,6 +4526,48 @@ mod tests {
                 "implied_trait_refs": implied
             })
         };
+        let mut trait_impls = vec![
+            row(json!([
+                {"Value": [7, builtin]},
+                {"Value": [11, cycle]},
+                {"Value": [8, clause]},
+                {"Value": [3, type_var]},
+                {"Value": [9, closed_impl]}
+            ])),
+            row(json!([self_parent])),
+            row(json!([embedded])),
+        ];
+        let parent_hops = 12u64;
+        let parent_base = trait_impls.len() as u64;
+        for step in 0..parent_hops {
+            let implied = if step + 1 == parent_hops {
+                builtin.clone()
+            } else {
+                json!({
+                    "kind": {
+                        "ParentClause": [
+                            {
+                                "kind": {
+                                    "TraitImpl": {
+                                        "id": parent_base + step + 1,
+                                        "generics": empty
+                                    }
+                                }
+                            },
+                            0,
+                            {"regions": []}
+                        ]
+                    },
+                    "trait_decl_ref": {"id": 0, "generics": empty}
+                })
+            };
+            trait_impls.push(row(json!([implied])));
+        }
+        let mut dedup_pairs = dedup_chain_pairs(100, 12, &closed_impl);
+        dedup_pairs.extend(dedup_chain_pairs(200, 12, &clause));
+        trait_impls.push(row(Value::Array(dedup_pairs)));
+        // Row 16: `implied_trait_refs[0]` is the shared builtin body by id.
+        trait_impls.push(row(json!([{"Deduplicated": 7}])));
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -4385,17 +4575,7 @@ mod tests {
                 "crate_name": "c",
                 "fun_decls": [],
                 "files": [],
-                "trait_impls": [
-                    row(json!([
-                        {"Value": [7, builtin]},
-                        {"Value": [11, cycle]},
-                        {"Value": [8, clause]},
-                        {"Value": [3, type_var]},
-                        {"Value": [9, closed_impl]}
-                    ])),
-                    row(json!([self_parent])),
-                    row(json!([embedded]))
-                ]
+                "trait_impls": trait_impls
             }
         });
         Llbc::from_slice(file.to_string().as_bytes()).expect("closedness fixture")
@@ -4505,7 +4685,7 @@ mod tests {
         }
         assert!(
             trait_ref_is_closed(&inner, &llbc),
-            "inline nesting does not consume unwrap_ref's bound"
+            "inline skip_binder nesting is not a hop"
         );
     }
 
@@ -4560,8 +4740,12 @@ mod tests {
             "trait_decl_ref": {"id": 1, "generics": empty}
         });
         assert!(
+            resolve_trait_ref(&self_parent, &llbc, &mut Vec::new()).is_none(),
+            "a repeated ParentClause (impl, index) stays unresolved"
+        );
+        assert!(
             !trait_ref_is_closed(&self_parent, &llbc),
-            "resolve_trait_ref's bound stops the self-parent"
+            "a repeated ParentClause (impl, index) is a cycle"
         );
         let embedded = json!({
             "kind": {
@@ -4658,9 +4842,87 @@ mod tests {
         assert!(trait_ref_is_closed(&json!({"Value": [9, body]}), &llbc));
         assert!(
             !trait_ref_is_closed(&json!({"Deduplicated": 11}), &llbc),
-            "a Deduplicated cycle hits unwrap_ref's bound"
+            "a Deduplicated id already on the path is a cycle"
         );
         assert!(!trait_ref_is_closed(&json!({"Deduplicated": 8}), &llbc));
+    }
+
+    #[test]
+    fn trait_ref_is_closed_long_acyclic_chains_and_sibling_dedup() {
+        let llbc = closedness_llbc();
+        assert!(llbc.dedup_trait_body(100).is_some(), "chain start 100");
+        assert!(llbc.dedup_trait_body(111).is_some(), "chain end 111");
+        assert!(
+            llbc.dedup_trait_body(200).is_some(),
+            "clause chain start 200"
+        );
+        assert!(llbc.dedup_trait_body(211).is_some(), "clause chain end 211");
+        assert!(
+            llbc.trait_impls_raw().len() >= 15,
+            "impl rows 3..=14 are the ParentClause hops"
+        );
+        assert!(
+            trait_ref_is_closed(&json!({"Deduplicated": 100}), &llbc),
+            "twelve acyclic Deduplicated edges ending in a TraitImpl are closed"
+        );
+        assert!(
+            !trait_ref_is_closed(&json!({"Deduplicated": 200}), &llbc),
+            "the same chain ending in a Clause is not closed"
+        );
+        let empty = empty_generic_args();
+        let parent = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 3, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 0, "generics": empty}
+        });
+        assert!(
+            resolve_trait_ref(&parent, &llbc, &mut Vec::new()).is_some(),
+            "twelve ParentClause hops resolve"
+        );
+        assert!(
+            trait_ref_is_closed(&parent, &llbc),
+            "twelve ParentClause hops ending at BuiltinOrAuto are closed"
+        );
+        let sibling = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": [{"Deduplicated": 7}, {"Deduplicated": 7}]
+            }),
+        );
+        assert!(
+            trait_ref_is_closed(&sibling, &llbc),
+            "the same Deduplicated id in sibling trait_refs is not a cycle"
+        );
+        let shared = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 16, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": [{"Deduplicated": 7}]
+                }
+            }
+        });
+        assert!(
+            trait_ref_is_closed(&shared, &llbc),
+            "the id the ParentClause resolved through is not on the path of its own trait_decl_ref"
+        );
     }
 
     #[test]
