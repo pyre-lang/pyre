@@ -6362,7 +6362,7 @@ pub(crate) fn rust_vec_header_lltype(
 
 /// Stamp `rust_vec_lltype` on `var` when `ty` is a one-word `Vec`.
 ///
-/// The lowering's `setconcretetype`: `tyref_rust_vec_item_kind` reads the
+/// The lowering's `setconcretetype`: [`tyref_rust_vec_projection`] reads the
 /// LLBC `Vec` and the lltype is `RustVecRepr.lowleveltype`. The rtyper
 /// overwrites it from the annotation when the graph is specialized. A
 /// graph that skips specialization keeps this stamp.
@@ -6371,14 +6371,16 @@ pub(in crate::front::mir) fn stamp_rust_vec_header(
     ty: &TyRef,
     llbc: &Llbc,
 ) {
-    let Some(kind) = tyref_rust_vec_item_kind(ty, llbc) else {
+    let Some(proj) = tyref_rust_vec_projection(ty, llbc) else {
         return;
     };
     if var.concretetype().is_some() {
         return;
     }
-    let spelling = tyref_rust_vec_item_spelling(ty, llbc);
-    var.set_concretetype(Some(rust_vec_header_lltype(kind, spelling.as_deref())));
+    var.set_concretetype(Some(rust_vec_header_lltype(
+        proj.kind,
+        Some(&proj.annotation_item),
+    )));
 }
 
 /// The `alloc::vec::Vec` ADT node of `ty`, by value, behind a borrow, or
@@ -6408,6 +6410,17 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
     Some(ast)
 }
 
+/// Header item kind plus the canonical annotation item of a one-word
+/// `alloc::vec::Vec<T>`. Integer signedness, `f64`, and GC-reference /
+/// thin-pointer spellings keep their source item; a one-word STR view
+/// (`&str` / `&Wtf8` / `&[u8]`) is `Ref` with annotation item `GCREF`,
+/// the word actually stored in the header (`ll_vec_newemptylist_r`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::front::mir) struct RustVecProjection {
+    pub kind: majit_ir::rvec::VecItemKind,
+    pub annotation_item: String,
+}
+
 /// Item kind of an `alloc::vec::Vec<T>` whose items are one word — by value,
 /// behind a borrow, or behind a raw pointer, all of which the translator
 /// represents as the address of the raw `{ptr, len, cap}` header
@@ -6416,25 +6429,47 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
 /// items (`ll_vec_newemptylist_r`); the host fat pointer is one rstr word.
 /// A by-value `Vec<String>` / `Vec<Wtf8Buf>` is `RPY_LIST_OF_STR`, not this
 /// header. `None` for every other type.
+pub(in crate::front::mir) fn tyref_option_of_rust_vec_projection(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<RustVecProjection> {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .and_then(|payload| tyref_rust_vec_projection(&payload, llbc))
+}
+
 pub(in crate::front::mir) fn tyref_option_of_rust_vec_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    crate::front::result_exc::tyref_option_payload(ty, llbc)
-        .and_then(|payload| tyref_rust_vec_item_kind(&payload, llbc))
+    tyref_option_of_rust_vec_projection(ty, llbc).map(|proj| proj.kind)
+}
+
+pub(in crate::front::mir) fn tyref_rust_vec_projection(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<RustVecProjection> {
+    if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {
+        let kind = majit_ir::rvec::rust_vec_item_kind_for_spelling(
+            &ast,
+            crate::layout::target_word_size(),
+        )?;
+        let annotation_item = majit_ir::rvec::vec_item_spelling(&ast)?.trim().to_string();
+        return Some(RustVecProjection {
+            kind,
+            annotation_item,
+        });
+    }
+    tyref_vec_one_word_str_view_item_kind(ty, llbc).map(|kind| RustVecProjection {
+        kind,
+        annotation_item: "GCREF".to_string(),
+    })
 }
 
 pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
-    if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {
-        return majit_ir::rvec::rust_vec_item_kind_for_spelling(
-            &ast,
-            crate::layout::target_word_size(),
-        );
-    }
-    tyref_vec_one_word_str_view_item_kind(ty, llbc)
+    tyref_rust_vec_projection(ty, llbc).map(|proj| proj.kind)
 }
 
 /// `Vec<&str>` and the other one-word STR-view items: the item is a `Ref`
@@ -6455,13 +6490,13 @@ fn tyref_vec_one_word_str_view_item_kind(
     tyref_is_one_word_str_view(&item_ty, llbc).then_some(majit_ir::rvec::VecItemKind::Ref)
 }
 
-/// Item spelling of [`tyref_rust_vec_item_kind`]'s `Vec` (`usize`, `i64`, …).
+/// Item spelling of [`tyref_rust_vec_projection`]'s `Vec` (`usize`, `i64`,
+/// `GCREF`, …).
 pub(in crate::front::mir) fn tyref_rust_vec_item_spelling(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<String> {
-    let ast = tyref_one_word_vec_ast(ty, llbc)?;
-    majit_ir::rvec::vec_item_spelling(&ast).map(|item| item.trim().to_string())
+    tyref_rust_vec_projection(ty, llbc).map(|proj| proj.annotation_item)
 }
 
 /// `Vec<PyObjectRef>` / `Vec<*mut PyObject>`, by value or behind one

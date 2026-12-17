@@ -15,6 +15,22 @@ pub(in crate::front::mir) const RAW_SCALAR_SPILL_BYTES: usize = 8;
 /// `make_virtual_raw_memory` deletes it in traces. The same TYPE as
 /// `ll_slice_len_slot_new`.
 pub(in crate::front::mir) const RAW_SCALAR_CELL_OWNER: &str = "Array(Char)";
+/// SSA name prefix stamped on a spill-cell pointer and on copy-out
+/// results (`reload_raw_scalar_addresses`). `split_ops_after_raising`
+/// recognizes that trailing bundle as `finally` cleanup
+/// (`rdtoa.strtod` / `FinallyBlock.handle`).
+const RAW_SCALAR_SPILL_VAR: &str = "raw_scalar_spill";
+const RAW_SCALAR_CLEANUP_VAR: &str = "raw_scalar_cleanup";
+
+fn mark_raw_scalar_spill_var(var: &Variable) {
+    let mut tagged = var.clone();
+    tagged.rename(RAW_SCALAR_SPILL_VAR);
+}
+
+fn mark_raw_scalar_cleanup_var(var: &Variable) {
+    let mut tagged = var.clone();
+    tagged.rename(RAW_SCALAR_CLEANUP_VAR);
+}
 
 pub(in crate::front::mir) struct RawScalarBorrowSpill {
     pub(in crate::front::mir) fun_id: u64,
@@ -98,6 +114,7 @@ pub(in crate::front::mir) fn emit_raw_cell_malloc(
             Some(length),
         ),
     });
+    mark_raw_scalar_spill_var(&ptr);
     ptr
 }
 
@@ -344,6 +361,25 @@ pub(in crate::front::mir) fn call_substituted_inputs(
     )
 }
 
+/// Substituted formals of a direct `FunId::Regular` call. Empty for a
+/// trait or function-pointer call, which keep the actual's existing
+/// binding (`FieldInterior` / `ScalarAddress` / `One`).
+pub(in crate::front::mir) fn regular_call_substituted_inputs(
+    func: &CallFunc,
+    llbc: &Llbc,
+) -> Vec<TyRef> {
+    let CallFunc::Regular(reg) = func else {
+        return Vec::new();
+    };
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return Vec::new();
+    };
+    let Some(fd) = llbc.fn_by_id(*id) else {
+        return Vec::new();
+    };
+    call_substituted_inputs(fd, &reg.generics, llbc).unwrap_or_else(|| fd.signature.inputs.clone())
+}
+
 /// Declared `&T` / `&mut T` of a residual copy word, or `&TypeVar` that
 /// a residual generic still spells. A raw pointer is the other path.
 fn declared_residual_scalar_ref(
@@ -500,6 +536,36 @@ fn residual_arg_store_descr(
         .or_else(|| residual_scalar_word_descr(ty, llbc, gc_struct_ids))
 }
 
+/// `&mut *const T` / `&mut *mut T` word that fits the existing Char-varsize
+/// cell (`rffi.py` `CCHARPP` / `lltype.malloc(flavor='raw')`).
+fn mut_raw_pointer_slot_spill_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let descr = tyref_mut_raw_pointer_slot_descr(ty, llbc, gc_struct_ids)?;
+    (descr.1 > 0 && descr.1 <= RAW_SCALAR_SPILL_BYTES).then_some(descr)
+}
+
+/// Thin raw-pointer local whose bits live in a Char-varsize cell
+/// (`rffi.py` `CCHARPP` item).
+fn raw_pointer_word_cell_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    if !node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("RawPtr"))
+    {
+        return None;
+    }
+    json_ty_raw_store_descr(node, llbc, gc_struct_ids)
+        .filter(|(_, size, _)| *size > 0 && *size <= RAW_SCALAR_SPILL_BYTES)
+}
+
 /// Residual rustc `&T` of a copy word. An oopspec callee is rewritten
 /// by `jtransform.py` `handle_builtin_call` and keeps the word.
 fn residual_scalar_ref_callee(
@@ -550,6 +616,35 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
         let residual_ref_callee =
             residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
+            if mut_raw_pointer_slot_spill_descr(declared, llbc, gc_struct_ids).is_some() {
+                let Some(arg) = call.args.get(index) else {
+                    continue;
+                };
+                let Some(passed) = operand_tyref(arg) else {
+                    continue;
+                };
+                if mut_raw_pointer_slot_spill_descr(passed, llbc, gc_struct_ids).is_none() {
+                    continue;
+                }
+                let Some(place) =
+                    body_resolved_borrow_place(body, forward, operand_local(Some(arg)), llbc)
+                else {
+                    continue;
+                };
+                let PlaceKind::Local(id) = place.kind else {
+                    continue;
+                };
+                bind_function_local_raw_pointer_cell(
+                    &mut locals,
+                    &mut descr,
+                    body,
+                    arg_count,
+                    id as usize,
+                    llbc,
+                    gc_struct_ids,
+                );
+                continue;
+            }
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
@@ -791,6 +886,31 @@ fn bind_function_local_primitive_cell(
     );
 }
 
+/// Function-local `*const T` / `*mut T` whose address is taken as
+/// `&mut *const T` (`rffi.py` `CCHARPP` cell of one pointer word).
+fn bind_function_local_raw_pointer_cell(
+    locals: &mut bit_set::BitSet,
+    descr: &mut [Option<(ValueType, usize, bool)>],
+    body: &Unstructured,
+    arg_count: usize,
+    id: usize,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) {
+    if id <= arg_count {
+        return;
+    }
+    bind_cell_scalar_local(
+        locals,
+        descr,
+        body,
+        id,
+        llbc,
+        gc_struct_ids,
+        raw_pointer_word_cell_descr,
+    );
+}
+
 /// Exclusive capture of a by-value primitive, or of a `repr(transparent)`
 /// wrapper of one, including a function argument (`rdtoa.py` `strtod`
 /// `end_ptr`). Local 0 is the return slot.
@@ -906,6 +1026,39 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
         let residual_ref_callee =
             residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
+            if let Some((_, itemsize, _)) =
+                mut_raw_pointer_slot_spill_descr(declared, llbc, gc_struct_ids)
+            {
+                let Some(arg) = call.args.get(index) else {
+                    continue;
+                };
+                let Some(passed) = operand_tyref(arg) else {
+                    continue;
+                };
+                if mut_raw_pointer_slot_spill_descr(passed, llbc, gc_struct_ids).is_none() {
+                    continue;
+                }
+                let Some(place) = body_spill_source_place(
+                    body,
+                    forward,
+                    operand_local(Some(arg)),
+                    arg_count,
+                    llbc,
+                ) else {
+                    continue;
+                };
+                if place_is_planned_cell(&place, cell_locals) {
+                    continue;
+                }
+                if out
+                    .iter()
+                    .any(|cell: &FunctionScopeCellPlan| places_alias(&cell.place, &place))
+                {
+                    continue;
+                }
+                out.push(FunctionScopeCellPlan { place, itemsize });
+                continue;
+            }
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
@@ -1459,12 +1612,106 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    fn local_decl_is_thin_raw_pointer(&self, local: usize) -> bool {
+        self.body.locals.locals.get(local).is_some_and(|decl| {
+            raw_pointer_word_cell_descr(&decl.ty, self.llbc, self.gc_struct_ids).is_some()
+        })
+    }
+
     fn cast_gc_ref_word_to_int(&mut self, bb: BlockId, value: Variable) -> Variable {
         if FunctionGraph::concretetype_of(&value) == crate::model::ConcreteType::GcRef {
             push_cast_ptr_to_int(&mut self.graph, bb, value)
         } else {
             value
         }
+    }
+
+    /// PTRTYPE of a thin `*const T` / `*mut T` whose bits live in a
+    /// Char-varsize word cell (`rffi.py` `CCHARPP` item). Same lltype
+    /// the existing raw-pointer lowering of that place stamps
+    /// (`stamp_raw_u8_ccharp`, `dest_overlay_ptr_lltype`,
+    /// `lltype_for_direct_ptradd_pointer`).
+    fn thin_raw_pointer_place_lltype(
+        &self,
+        ty: &TyRef,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, VOIDP, VOIDPP};
+        if raw_pointer_word_cell_descr(ty, self.llbc, self.gc_struct_ids).is_none() {
+            return None;
+        }
+        if tyref_is_raw_u8_ptr(ty, self.llbc) {
+            return Some((*CCHARP).clone());
+        }
+        if tyref_is_raw_c_void_pp(ty, self.llbc) {
+            return Some((*VOIDPP).clone());
+        }
+        if tyref_is_raw_c_void_ptr(ty, self.llbc) {
+            return Some((*VOIDP).clone());
+        }
+        if let Some(t) = tyref_cell_pointer_lltype(ty, self.llbc) {
+            return Some(t);
+        }
+        if let Some(t) = self.dest_overlay_ptr_lltype(ty, GcKind::Raw) {
+            return Some(t);
+        }
+        let pointee = tyref_peel_one_raw_ptr_through_aliases(ty, self.llbc)
+            .or_else(|| tyref_peel_one_raw_ptr_node(ty, self.llbc))?;
+        let size = json_ty_byte_size(pointee, self.llbc)?;
+        if size <= 0 {
+            return None;
+        }
+        Some(lltype_for_direct_ptradd_pointer(
+            None,
+            &super::item_lltype_for_size(size),
+        ))
+    }
+
+    /// Copy-in of a thin raw pointer into a word cell: `cast_ptr_to_int`
+    /// (`option_rust_vec_store_operand` / `rbuiltin.py`
+    /// `rtype_cast_ptr_to_int`) so the cell holds a Signed word.
+    fn raw_pointer_word_store_operand(
+        &mut self,
+        bb: BlockId,
+        value: Variable,
+        place_ty: &TyRef,
+    ) -> Variable {
+        if self.thin_raw_pointer_place_lltype(place_ty).is_none() {
+            return value;
+        }
+        super::option_rust_vec_store_operand(&mut self.graph, bb, &value)
+    }
+
+    /// Copy-out of a thin raw pointer word: typed `cast_int_to_ptr`
+    /// onto the place's pointer lltype (`lltype.py` `ann_cast_int_to_ptr`,
+    /// the `Some.__pos_0` recast). Other scalar cells keep the loaded word.
+    fn recast_raw_pointer_word_to_place(
+        &mut self,
+        bb: BlockId,
+        loaded: Variable,
+        place_ty: &TyRef,
+    ) -> Variable {
+        let Some(ptr_ty) = self.thin_raw_pointer_place_lltype(place_ty) else {
+            return loaded;
+        };
+        super::emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb, loaded, ptr_ty)
+    }
+
+    fn raw_cell_copy_in_word(
+        &mut self,
+        bb: BlockId,
+        word: Variable,
+        place: Option<&Place>,
+    ) -> Variable {
+        if let Some(place) = place {
+            if self.thin_raw_pointer_place_lltype(&place.ty).is_some() {
+                return self.raw_pointer_word_store_operand(bb, word, &place.ty);
+            }
+            if self.place_is_ref_banked(place) {
+                return self.cast_gc_ref_word_to_int(bb, word);
+            }
+        }
+        word
     }
 
     pub(in crate::front::mir) fn cell_descr(
@@ -1705,8 +1952,13 @@ impl<'a> Lowering<'a> {
             )));
         };
         let ptr = self.defined_local(mir_bb, local)?;
+        let place_ty = self.mir_local_ty(local);
         let bb = self.emit_bb(mir_bb);
-        let value = if self.local_is_ref_banked(local) {
+        let value = if let Some(ty) = place_ty.as_ref()
+            && self.thin_raw_pointer_place_lltype(ty).is_some()
+        {
+            self.raw_pointer_word_store_operand(bb, value, ty)
+        } else if self.local_is_ref_banked(local) {
             self.cast_gc_ref_word_to_int(bb, value)
         } else {
             value
@@ -1734,10 +1986,15 @@ impl<'a> Lowering<'a> {
             )));
         };
         let ptr = self.defined_local(mir_bb, local)?;
+        let place_ty = self.mir_local_ty(local);
         let bb = self.emit_bb(mir_bb);
         let loaded =
             emit_raw_cell_load(&mut self.graph, bb, ptr, item_ty, itemsize, is_item_signed);
-        if self.local_is_ref_banked(local) {
+        if let Some(ty) = place_ty.as_ref()
+            && self.thin_raw_pointer_place_lltype(ty).is_some()
+        {
+            Ok(self.recast_raw_pointer_word_to_place(bb, loaded, ty))
+        } else if self.local_is_ref_banked(local) {
             Ok(push_cast_int_to_ptr(&mut self.graph, bb, loaded))
         } else {
             Ok(loaded)
@@ -2575,8 +2832,11 @@ impl<'a> Lowering<'a> {
     /// alone; [`attach_aliasing_raw_arguments`] still passes the
     /// spill address when that pointer names a place spilled by
     /// another argument. An `&mut i64` parameter of a look-inside
-    /// callee is the word on both sides and is left alone. A residual
-    /// callee's `&T` of a copy word is a pointer in the residual
+    /// callee is the word on both sides and is left alone. A look-inside
+    /// `&mut *const T` / `&mut *mut T` is a `CCHARPP` raw cell
+    /// (`rffi.py` `CCHARPP`, `lltype.malloc(flavor='raw')`): the
+    /// pointer word is copied in and the cell address is passed.
+    /// A residual callee's `&T` of a copy word is a pointer in the residual
     /// ABI (`ResidualSlot` for `&T`), so the aliased word is stored
     /// in the same cell and the address is passed, except a shared
     /// `&K` of a primitive integer on a `_word` trampoline:
@@ -2612,6 +2872,33 @@ impl<'a> Lowering<'a> {
         );
         let mut spills = Vec::new();
         for (index, declared) in inputs.iter().enumerate() {
+            if let Some((item_ty, itemsize, is_item_signed)) =
+                mut_raw_pointer_slot_spill_descr(declared, self.llbc, self.gc_struct_ids)
+            {
+                let Some(passed) = arg_tys.get(index).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some((arg_ty, arg_size, _)) =
+                    mut_raw_pointer_slot_spill_descr(passed, self.llbc, self.gc_struct_ids)
+                else {
+                    continue;
+                };
+                if arg_size != itemsize || arg_ty != item_ty {
+                    continue;
+                }
+                let copy_out =
+                    ref_kind_is_mut(declared, self.llbc) && ref_kind_is_mut(passed, self.llbc);
+                spills.push(RawScalarBorrowSpill {
+                    fun_id: *id,
+                    index,
+                    copy_out,
+                    call_scoped: true,
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                });
+                continue;
+            }
             let residual_ref = residual_ref_callee
                 && declared_residual_scalar_ref(declared, self.llbc, self.gc_struct_ids);
             if raw_scalar_address_value_type(declared, self.llbc).is_none() && !residual_ref {
@@ -3006,15 +3293,7 @@ impl<'a> Lowering<'a> {
                         "bb{mir_bb}: function-scope raw cell is unbound"
                     )));
                 };
-                let word = if group
-                    .place
-                    .as_ref()
-                    .is_some_and(|place| self.place_is_ref_banked(place))
-                {
-                    self.cast_gc_ref_word_to_int(bb_id, group.word)
-                } else {
-                    group.word
-                };
+                let word = self.raw_cell_copy_in_word(bb_id, group.word, group.place.as_ref());
                 emit_raw_cell_store(
                     &mut self.graph,
                     bb_id,
@@ -3049,6 +3328,7 @@ impl<'a> Lowering<'a> {
                 result: Some(ptr.clone()),
                 kind: OpKind::raw_malloc(RAW_SCALAR_SPILL_OWNER, false, None),
             });
+            mark_raw_scalar_spill_var(&ptr);
             let offset = self
                 .graph
                 .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -3056,15 +3336,7 @@ impl<'a> Lowering<'a> {
                 result: Some(offset.clone()),
                 kind: OpKind::ConstInt(0),
             });
-            let word = if group
-                .place
-                .as_ref()
-                .is_some_and(|place| self.place_is_ref_banked(place))
-            {
-                self.cast_gc_ref_word_to_int(bb_id, group.word)
-            } else {
-                group.word
-            };
+            let word = self.raw_cell_copy_in_word(bb_id, group.word, group.place.as_ref());
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::RawStore {
@@ -4089,6 +4361,7 @@ impl<'a> Lowering<'a> {
             result: Some(offset.clone()),
             kind: OpKind::ConstInt(0),
         });
+        mark_raw_scalar_cleanup_var(&offset);
         let loaded = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -4102,6 +4375,7 @@ impl<'a> Lowering<'a> {
                 is_item_signed: reload.is_item_signed,
             },
         });
+        mark_raw_scalar_cleanup_var(&loaded);
         loaded
     }
 
@@ -4109,8 +4383,11 @@ impl<'a> Lowering<'a> {
     /// then free the spill. A field or element projection is written
     /// with `emit_projection_write`. A borrow temporary with more than
     /// one referent is not written back. A shared borrow or a `*const`
-    /// parameter is not written back. Python exceptions ride the success
-    /// edge, which is this block; the unwind edge is dropped.
+    /// parameter is not written back.
+    ///
+    /// Copy-out / free is a `finally` bundle (`rdtoa.strtod`,
+    /// `FinallyBlock.handle`): `split_ops_after_raising` clones the
+    /// tagged trailing ops onto every LastException successor.
     pub(in crate::front::mir) fn reload_raw_scalar_addresses(
         &mut self,
         mir_bb: usize,
@@ -4128,7 +4405,8 @@ impl<'a> Lowering<'a> {
                         // Both are the residual copy-word the spill cell holds.
                         let writable = index < self.local_var.len()
                             && (self.local_decl_is_primitive(index)
-                                || self.local_decl_is_residual_scalar_word(index));
+                                || self.local_decl_is_residual_scalar_word(index)
+                                || self.local_decl_is_thin_raw_pointer(index));
                         if !writable {
                             return Err(LowerError::Unsupported(format!(
                                 "bb{mir_bb}: raw scalar out-parameter write-back is not a primitive local"
@@ -4138,19 +4416,31 @@ impl<'a> Lowering<'a> {
                         // A cell local's register is the cell address
                         // (`scoped_alloc`). Writing the payload back into
                         // that register would mix the GC handle with the
-                        // raw pointer.
+                        // raw pointer. The cell holds the word; `emit_cell_load`
+                        // recasts a thin raw pointer on use.
                         if self.is_cell_local(index) {
                             self.emit_cell_store(mir_bb, index, loaded)?;
-                        } else if self.local_is_ref_banked(index) {
-                            let bb_id = self.emit_bb(mir_bb);
-                            let loaded = push_cast_int_to_ptr(&mut self.graph, bb_id, loaded);
-                            self.local_var[index] = Some(LocalValue::One(loaded));
                         } else {
+                            let bb_id = self.emit_bb(mir_bb);
+                            let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
+                            mark_raw_scalar_cleanup_var(&loaded);
+                            let loaded = if self.thin_raw_pointer_place_lltype(&ty).is_none()
+                                && self.local_is_ref_banked(index)
+                            {
+                                let recast = push_cast_int_to_ptr(&mut self.graph, bb_id, loaded);
+                                mark_raw_scalar_cleanup_var(&recast);
+                                recast
+                            } else {
+                                loaded
+                            };
                             self.local_var[index] = Some(LocalValue::One(loaded));
                         }
                     }
                     PlaceKind::Projection(inner, elem) => {
                         let loaded = self.emit_raw_scalar_word_load(mir_bb, reload);
+                        let bb_id = self.emit_bb(mir_bb);
+                        let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
+                        mark_raw_scalar_cleanup_var(&loaded);
                         self.emit_projection_write(
                             mir_bb,
                             *inner,

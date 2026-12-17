@@ -3191,14 +3191,32 @@ impl<'a> Lowering<'a> {
 
     pub(in crate::front::mir) fn binding_key_of_call_args(
         &self,
+        func: &CallFunc,
         arg_locals: &[Option<usize>],
     ) -> Result<BindingKey, LowerError> {
+        let formals = regular_call_substituted_inputs(func, self.llbc);
         let mut params = Vec::with_capacity(arg_locals.len());
-        for loc in arg_locals {
-            params.push(match loc {
+        for (i, loc) in arg_locals.iter().enumerate() {
+            let actual = match loc {
                 Some(local) => self.param_binding_of_local(*local)?,
                 None => ParamBinding::One,
-            });
+            };
+            let binding = match actual {
+                ParamBinding::FieldInterior(_)
+                | ParamBinding::ScalarAddress(_)
+                | ParamBinding::SharedItemInterior(_) => actual,
+                ParamBinding::One => {
+                    if formals.get(i).is_some_and(|ty| {
+                        tyref_mut_raw_pointer_slot_descr(ty, self.llbc, self.gc_struct_ids)
+                            .is_some()
+                    }) {
+                        ParamBinding::ScalarAddress(ScalarAddressKind::Raw)
+                    } else {
+                        ParamBinding::One
+                    }
+                }
+            };
+            params.push(binding);
         }
         Ok(BindingKey::from_params(params))
     }

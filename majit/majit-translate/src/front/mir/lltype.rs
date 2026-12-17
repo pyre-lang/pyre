@@ -3205,6 +3205,28 @@ pub(in crate::front::mir) fn option_payload_remaining_pointer(
         .is_some_and(|obj| obj.contains_key("RawPtr"))
 }
 
+/// `&mut *const T` / `&mut *mut T` / `&mut AliasToRawPtr`: descriptor of
+/// the stored pointer word in a raw cell (`rffi.py` `CCHARPP`,
+/// `lltype.malloc(..., flavor='raw')`). Peel exactly one mutable `Ref`,
+/// require a thin raw-pointer pointee, then [`json_ty_raw_store_descr`]
+/// of that pointee. `&mut *const u8` is `(Int, WORD, false)`.
+pub(in crate::front::mir) fn tyref_mut_raw_pointer_slot_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let pointee = tyref_mut_ref_pointee(ty, llbc)?;
+    let node = strip_ty_indirections(tyref_node(&pointee, llbc)?, llbc)?;
+    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    if !node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("RawPtr"))
+    {
+        return None;
+    }
+    json_ty_raw_store_descr(node, llbc, gc_struct_ids)
+}
+
 /// `&mut *mut T` / `&mut AliasToRawPtr`: remaining-pointer leftover
 /// (`rptr.py` `InteriorPtrRepr`). Shared leftover `Option<&*mut T>` is a
 /// remaining pointer ([`option_payload_remaining_pointer`]) but not this

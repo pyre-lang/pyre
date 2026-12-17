@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=9d5d6197a6e9702e platform=darwin
+# corpus=22be3bf682d3ed43 platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -1098,8 +1098,6 @@ two-phase-annotate-skipped	pyre_interpreter::module::_io::io_base_type
 two-phase-annotate-skipped	pyre_interpreter::module::_io::iobase_convert_size
 two-phase-annotate-skipped	pyre_interpreter::module::_io::unsupported
 two-phase-annotate-skipped	pyre_interpreter::module::_locale::interp_locale::locale_encoding
-two-phase-annotate-skipped	pyre_interpreter::module::_sre::interp_sre::<Impl>::adjust_cursor
-two-phase-annotate-skipped	pyre_interpreter::module::_sre::interp_sre::<Impl>::create_cursor
 two-phase-annotate-skipped	pyre_interpreter::module::_sre::interp_sre::make_match
 two-phase-annotate-skipped	pyre_interpreter::module::_sre::interp_sre::sre_scanner_next
 two-phase-annotate-skipped	pyre_interpreter::module::_sre::interp_sre::sre_scanner_step
@@ -1752,7 +1750,6 @@ two-phase-annotate-skipped	pyre_object::setobject::<Impl>::key_at
 two-phase-annotate-skipped	pyre_object::setobject::unwrapped_key_object
 two-phase-annotate-skipped	rc::Rc::<impl core::ops::deref::Deref<alloc::rc::Rc<v0,v1>>>::deref__spec_Cell_Global_28150d94ec22e585
 two-phase-annotate-skipped	rustpython_sre_engine::string::<Impl>::adjust_cursor
-two-phase-annotate-skipped	rustpython_sre_engine::string::<Impl>::create_cursor
 two-phase-annotate-skipped	shared_opcode::SharedOpcodeHandler::set_function_typeparams__spec_PyFrame_ad590f76bd97bf19__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_build_map__spec_PyFrame_7a583e21880ec927__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_load_attr__spec_PyFrame_bea5423a2f36110c__AccessDirect_None
@@ -1827,3 +1824,4 @@ two-phase-rtype-skipped	pyre_object::int_array::<Impl>::from_vec
 two-phase-rtype-skipped	pyre_object::listobject::alloc_range_state
 two-phase-rtype-skipped	pyre_object::memoryview::w_memoryview_set_view
 two-phase-rtype-skipped	rffi::convert::<Impl>::<impl majit_rlib::rffi::convert::CastFrom<*mut v0,*mut v1>>::cast_from__spec_c_void_winsize_e9d0e37bc29414fd
+two-phase-rtype-skipped	rustpython_sre_engine::string::<Impl>::create_cursor

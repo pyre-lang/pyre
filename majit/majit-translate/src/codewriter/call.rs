@@ -13709,7 +13709,7 @@ fn graph_non_void_arg_types(
         .collect()
 }
 
-fn calldescr_type_of_value_type(
+pub(crate) fn calldescr_type_of_value_type(
     ty: &crate::model::ValueType,
     raw_alloc_flavor_structs: &HashSet<String>,
 ) -> Option<Type> {
