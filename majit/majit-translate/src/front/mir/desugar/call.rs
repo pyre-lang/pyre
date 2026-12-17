@@ -12020,24 +12020,18 @@ impl<'a> Lowering<'a> {
     }
 
     /// `FunctionDesc.cachedgraph` for a residual `leaf__inst_*` copy.
-    /// `declare_spec` stamps the substituted signature. The gate reads
-    /// that signature's inputs and output: `LowLevelAnnotatorPolicy.lowlevelspecialize`
-    /// / `specialize_argtype` / `FunctionReprBase.call` key a copy on
-    /// the argument annotations, so a scalar or unit output with a
-    /// concretely-typed input still needs its own graph. A local
-    /// unstructured FunDecl enqueues on `self.spec`; an Opaque import
-    /// enqueues on the defining crate's `CrateView.spec`
-    /// (`bookkeeper.py` `getdesc` / `annlowlevel.specialize`).
-    ///
-    /// A copy whose substituted output is still unrooted `ref` (the
-    /// generic `*mut T` token) is not a distinct residual type:
-    /// `annlowlevel.specialize` still names the call `leaf__inst_*`,
-    /// and `materialize_residual_inst` keeps the template stub. A
-    /// GraphStore header stamped `ref` with a Void call result fails
-    /// `getcalldescr` (`FUNC.RESULT != RESULT`). `llmemory.GCREF` is a
-    /// distinct residual (`SomePtr`); `specialize_argtype` still mints
-    /// one copy per `T`. Remapping the caller's generics into the
-    /// defining crate is the same decision as `FunctionReprBase.call`
+    /// `LowLevelAnnotatorPolicy.lowlevelspecialize` / `specialize_argtype`
+    /// key one graph per tuple of argument annotations; `FunctionReprBase.call`
+    /// builds the call from that same specialized graph. Every instantiation
+    /// whose `concrete_type_args` succeeds therefore enqueues a `SpecRequest`.
+    /// There is no output-type veto and no representation whitelist:
+    /// `declare_spec` stamps the substituted signature, so an unrooted
+    /// `ref` output and a function-pointer (`"fn:..."`) output each get
+    /// their own graph when the inputs differ. A local unstructured
+    /// FunDecl enqueues on `self.spec`; an Opaque import enqueues on the
+    /// defining crate's `CrateView.spec` (`bookkeeper.py` `getdesc` /
+    /// `annlowlevel.specialize`). Remapping the caller's generics into
+    /// the defining crate is the same decision as `FunctionReprBase.call`
     /// / `MixLevelHelperAnnotator.finish_annotate`: a substitution that
     /// cannot be established is a lowering error, not a template stub.
     fn enqueue_residual_inst(
@@ -12051,59 +12045,6 @@ impl<'a> Lowering<'a> {
         else {
             return Ok(());
         };
-        let signature = crate::front::clause_spec::substituted_signature(
-            &fd.signature,
-            self.llbc,
-            &types,
-            &const_generics,
-        );
-        let carrier = self.static_addrs.error_carrier;
-        let class_root = dont_look_inside_return_class_root(
-            &signature.output,
-            self.llbc,
-            carrier,
-            self.tombstoned_leaves,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
-        let container_root = dont_look_inside_return_container_root(
-            &signature.output,
-            self.llbc,
-            carrier,
-            self.gc_struct_ids,
-            self.struct_fields,
-        );
-        let token = dont_look_inside_return_token(
-            &signature.output,
-            self.llbc,
-            carrier,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
-        if class_root.is_none() && container_root.is_none() && token.as_deref() == Some("ref") {
-            return Ok(());
-        }
-        let ty_needs_graph = |ty: &TyRef| {
-            residual_inst_ty_needs_graph(
-                ty,
-                self.llbc,
-                carrier,
-                self.tombstoned_leaves,
-                self.gc_struct_ids,
-                &self.raw_alloc_flavor_structs,
-                self.struct_fields,
-            )
-        };
-        if !residual_inst_repr_needs_graph(
-            class_root.as_deref(),
-            container_root.as_deref(),
-            token.as_deref(),
-        ) && !signature.inputs.iter().any(ty_needs_graph)
-        {
-            return Ok(());
-        }
         let trait_refs =
             crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)
                 .unwrap_or_default();
@@ -13116,59 +13057,6 @@ impl<'a> Lowering<'a> {
             }
         }
     }
-}
-
-/// `LowLevelAnnotatorPolicy.lowlevelspecialize` / `specialize_argtype`
-/// key a residual copy on the argument annotations. A class root,
-/// container root, raw/GCREF pointer, or scalar/unit token is a
-/// distinct residual representation.
-fn residual_inst_repr_needs_graph(
-    class_root: Option<&str>,
-    container_root: Option<&str>,
-    token: Option<&str>,
-) -> bool {
-    class_root.is_some()
-        || container_root.is_some()
-        || token.is_some_and(|t| {
-            t.starts_with("raw:")
-                || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
-                || scalar_result_token(t)
-        })
-}
-
-fn residual_inst_ty_needs_graph(
-    ty: &TyRef,
-    llbc: &Llbc,
-    carrier: crate::ErrorCarrierSpec<'_>,
-    tombstoned_leaves: &std::collections::HashSet<String>,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
-) -> bool {
-    let class_root = dont_look_inside_return_class_root(
-        ty,
-        llbc,
-        carrier,
-        tombstoned_leaves,
-        gc_struct_ids,
-        raw_alloc_flavor_structs,
-        struct_fields,
-    );
-    let container_root =
-        dont_look_inside_return_container_root(ty, llbc, carrier, gc_struct_ids, struct_fields);
-    let token = dont_look_inside_return_token(
-        ty,
-        llbc,
-        carrier,
-        gc_struct_ids,
-        raw_alloc_flavor_structs,
-        struct_fields,
-    );
-    residual_inst_repr_needs_graph(
-        class_root.as_deref(),
-        container_root.as_deref(),
-        token.as_deref(),
-    )
 }
 
 /// Whether this argument position expects a rust-heap `String`
