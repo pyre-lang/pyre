@@ -6478,11 +6478,12 @@ impl<'a> Transformer<'a> {
             OpKind::NewList { args } => {
                 rewrite_fixed_newlist(graph, op, args, self.callcontrol.as_deref())
             }
-            // `extend_with_charp(lst, cp, count)` — the front's deferred
-            // CHAR-list window extend. `rtype_extend_with_charp` (`rlist.py`)
-            // turns the lifted graph's op into a direct call of
-            // `ll_extend_with_charp`; a graph on this spine never met the
-            // rtyper, so mint that helper here and redirect (`codewriter::extend_charp`).
+            // `extend_with_charp(lst, cp, count)` — CHAR-list window extend.
+            // `rtype_extend_with_str` (`rlist.py`) `gendirectcall`s
+            // `ll_extend_with_str` / `ll_extend_with_str_slice_startonly`.
+            // That helper contains a copy loop, so `look_inside_graph`
+            // residualizes it. This spine never met the rtyper; residual-call
+            // the compiled CHAR counterpart (`rvec::ll_extend_with_charp`).
             OpKind::ExtendWithCharp { lst, cp, count } => {
                 let lst = lst.clone();
                 let cp = cp.clone();
@@ -8713,8 +8714,9 @@ impl<'a> Transformer<'a> {
         }
     }
 
-    /// Redirect leftover `OpKind::ExtendWithCharp` to the minted
-    /// `ll_extend_with_charp` helper (`codewriter::extend_charp`).
+    /// Redirect leftover `OpKind::ExtendWithCharp` to a residual call of
+    /// `rvec::ll_extend_with_charp`, the compiled counterpart of
+    /// `rlist.py` `ll_extend_with_str_slice_startonly`.
     /// `raw_load` of the Vec header needs an int-kind base, so a Ref
     /// `lst` is `cast_ptr_to_int` here before the helper args.
     fn rewrite_extend_with_charp(
@@ -8733,17 +8735,15 @@ impl<'a> Transformer<'a> {
         let lst = self.ensure_int_header_arg(graph, lst, &mut prefix);
         let cp = self.ensure_int_header_arg(graph, cp, &mut prefix);
         let count = self.ensure_int_header_arg(graph, count, &mut prefix);
-        let path = {
-            let cc = self
-                .callcontrol
-                .as_deref_mut()
-                .expect("callcontrol checked above");
-            crate::codewriter::extend_charp::extend_with_charp_path(cc)
-        };
         let helper_call = SpaceOperation {
             result: op.result.clone(),
             kind: OpKind::Call {
-                target: CallTarget::from_call_path(&path),
+                target: CallTarget::function_path([
+                    "majit_rlib",
+                    "lltypesystem",
+                    "rvec",
+                    "ll_extend_with_charp",
+                ]),
                 args: crate::model::call_args(vec![lst, cp, count]),
                 result_ty: ValueType::Void,
             },
@@ -59624,5 +59624,148 @@ mod tests {
             super::dict_lookup_entry_array_id(&cc, owner).as_deref(),
             Some("GcArray<pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>>")
         );
+    }
+
+    /// `rlist.py` `ll_extend_with_str_slice_startonly` is residual because
+    /// it contains a loop. Leftover `OpKind::ExtendWithCharp` residual-calls
+    /// the compiled CHAR helper, which can raise MemoryError.
+    #[test]
+    fn leftover_extend_with_charp_is_residual_native_that_can_raise() {
+        use crate::codewriter::call::{CallKind, is_symbolic_fnaddr};
+        use crate::parse::CallPath;
+
+        const NATIVE: &str = "majit_rlib::lltypesystem::rvec::ll_extend_with_charp";
+        let native_path =
+            CallPath::from_segments(["majit_rlib", "lltypesystem", "rvec", "ll_extend_with_charp"]);
+
+        let mut cc = crate::call::CallControl::new();
+        cc.register_macro_helper_trace_fnaddr(NATIVE, 0x1000);
+
+        let mut graph = FunctionGraph::new("extend_site");
+        let start = graph.startblock;
+        let lst = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let cp = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let count = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        for (var, name) in [(&lst, "lst"), (&cp, "cp"), (&count, "count")] {
+            graph.push_inputarg_var(start, var.clone());
+            graph.push_op_with_result_var(
+                start,
+                OpKind::Input {
+                    name: (*name).to_string(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                var.clone(),
+            );
+        }
+        graph.push_op_var(start, OpKind::ExtendWithCharp { lst, cp, count }, false);
+        graph.set_return(start, None);
+
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(start).operations;
+        let mut leftover = false;
+        let mut residual_names_closure_body = false;
+        let mut residual_idx = None;
+        for (i, op) in ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::ExtendWithCharp { .. } => leftover = true,
+                OpKind::Call { target, .. } if target.is_closure_body() => {
+                    residual_names_closure_body = true;
+                }
+                OpKind::CallResidual {
+                    funcptr: CallFuncPtr::Target(target),
+                    ..
+                } if target.is_closure_body() => {
+                    residual_names_closure_body = true;
+                }
+                OpKind::CallResidual { .. } if residual_idx.is_none() => residual_idx = Some(i),
+                _ => {}
+            }
+        }
+        assert!(!leftover, "ExtendWithCharp must not survive jtransform");
+        assert!(
+            !residual_names_closure_body,
+            "no residual call may name a closure-body FunDecl"
+        );
+        let residual_idx = residual_idx.expect("extend_with_charp rewrites to CallResidual");
+        let OpKind::CallResidual {
+            funcptr,
+            descriptor,
+            args_i,
+            args_r,
+            args_f,
+            ..
+        } = &ops[residual_idx].kind
+        else {
+            panic!("expected CallResidual, got {:?}", ops[residual_idx].kind);
+        };
+        let CallFuncPtr::Target(target) = funcptr else {
+            panic!("published native residual uses CallFuncPtr::Target: {ops:?}");
+        };
+        let CallTarget::FunctionPath { segments, .. } = target else {
+            panic!("native residual names a FunctionPath: {target:?}");
+        };
+        assert_eq!(
+            segments.last().map(String::as_str),
+            Some("ll_extend_with_charp"),
+            "residual is rvec::ll_extend_with_charp; ops={ops:?}"
+        );
+        assert!(
+            segments.iter().any(|s| s == "rvec"),
+            "residual is the rvec native, not a minted candidate graph; segments={segments:?}"
+        );
+        assert_eq!(args_i.len(), 3, "lst, cp, count are int-kind; ops={ops:?}");
+        assert!(
+            args_r.is_empty() && args_f.is_empty(),
+            "CHAR header args are int; ops={ops:?}"
+        );
+        assert_eq!(
+            descriptor.extra_info.extraeffect,
+            ExtraEffect::CanRaise,
+            "ovfcheck / _ll_resize_ge raise MemoryError"
+        );
+        assert!(
+            descriptor.extra_info.check_can_raise(false),
+            "effect info can raise so the trace gets GUARD_NO_EXCEPTION"
+        );
+        assert!(
+            matches!(
+                ops.get(residual_idx + 1).map(|op| &op.kind),
+                Some(OpKind::Live { .. })
+            ),
+            "raising residual is followed by -live-: {ops:?}"
+        );
+        let binding = cc.fnaddr_binding_for_target(target);
+        assert!(!binding.symbolic, "native residual must be executable");
+        assert!(!is_symbolic_fnaddr(binding.addr));
+        assert_eq!(binding.addr, 0x1000);
+
+        assert!(
+            !cc.has_function_graph(&native_path),
+            "helper is the compiled native, not a candidate graph"
+        );
+        assert!(!cc.is_candidate(&native_path));
+        let call = SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: CallTarget::function_path([
+                    "majit_rlib",
+                    "lltypesystem",
+                    "rvec",
+                    "ll_extend_with_charp",
+                ]),
+                args: crate::model::call_args(vec![
+                    crate::flowspace::model::Variable::new(),
+                    crate::flowspace::model::Variable::new(),
+                    crate::flowspace::model::Variable::new(),
+                ]),
+                result_ty: ValueType::Void,
+            },
+        };
+        assert!(cc.graphs_from(&call).is_none());
+        assert_eq!(cc.guess_call_kind(&call), CallKind::Residual);
     }
 }

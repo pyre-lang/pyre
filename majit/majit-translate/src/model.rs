@@ -2395,11 +2395,11 @@ pub enum OpKind {
     },
 
     /// `rlist.py` `ll_extend_with_str_slice_startonly` as one high-level
-    /// operation: `extend_with_charp(lst, cp, count)`. The rtyper mints
+    /// operation: `extend_with_charp(lst, cp, count)`. The rtyper calls
     /// a low-level helper (`_ll_list_resize_ge` then `ll_setitem_fast`
     /// of each CCHARP byte). A graph on the rich-`OpKind` spine never
-    /// meets the rtyper, so jtransform redirects this op to the minted
-    /// `ll_extend_with_charp` (`codewriter::extend_charp`). Annotator:
+    /// meets the rtyper, so jtransform residual-calls the compiled CHAR
+    /// helper `rvec::ll_extend_with_charp`. Annotator:
     /// SomeList + SomePtr(CCHARP) + SomeInteger, `listdef.resize()`,
     /// no result cell.
     ExtendWithCharp {
