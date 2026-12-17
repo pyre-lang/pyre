@@ -1,4 +1,4 @@
-use crate::model::{CallTarget, LinkArg, OpKind};
+use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
 
 use majit_charon_reader::{Llbc, ullbc::TyRef};
 
@@ -863,6 +863,201 @@ fn spelling_pair_field_kind_nested_ref_is_one_pointer_word() {
     assert_eq!(super::spelling_pair_field_kind("*const &[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("*mut &mut [usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("&&[u8]"), None);
+}
+
+/// Nested `(ptr, len)` items of an `as_chunks` dest tuple allocate and
+/// field-read through the inner 2-tuple owner
+/// (`rtuple.py` `TupleRepr.newtuple` / `getitem_internal`).
+#[test]
+fn as_chunks_nested_pair_items_use_the_inner_tuple_owner() {
+    let u8_ty = window_u8();
+    let n = window_usize();
+    let shared = window_shared_slice();
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "8"]}},
+        n
+    ]);
+    let array_ty = serde_json::json!({"Array": [u8_ty.clone(), array_len, null]});
+    let chunks_ty = serde_json::json!({
+        "Ref": ["Erased", {"Slice": [array_ty, null]}, "Shared"]
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [chunks_ty.clone(), shared.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_chunks = window_opaque_fun(
+        1,
+        &["core", "slice", "<Impl>", "as_chunks"],
+        vec![shared.clone()],
+        tuple_ty.clone(),
+    );
+    let slice_len = window_opaque_fun(
+        2,
+        &["core", "slice", "<Impl>", "len"],
+        vec![chunks_ty.clone()],
+        n.clone(),
+    );
+    let tuple_place = window_place(serde_json::json!({"Local": 2}), &tuple_ty);
+    let chunks_place = window_place(
+        serde_json::json!({"Projection": [tuple_place, {"Field": [null, 0]}]}),
+        &chunks_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "as_chunks_nested_pair"], true),
+        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": n.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &shared),
+                window_local(2, &tuple_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": {
+                                "regions": [],
+                                "types": [],
+                                "const_generics": [[{"Integer": {"Unsigned": ["Usize", "8"]}}, n.clone()]],
+                                "trait_refs": []
+                            }
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 2}), &tuple_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": chunks_place}]
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 3, "on_unwind": 1}}}
+                },
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, as_chunks, slice_len]);
+    let graph = crate::test_support::lower_function(&llbc, "as_chunks_nested_pair")
+        .expect("lower as_chunks dest nested pair");
+    let inner = super::nested_ptr_len_tuple_owner();
+    let mut inner_allocs = 0usize;
+    let mut inner_writes = 0usize;
+    let mut inner_reads = 0usize;
+    let mut parent_item_ty = Vec::new();
+    for op in window_graph_ops(&graph) {
+        match &op.kind {
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                result_ty,
+                ..
+            } if name == &inner => {
+                assert_eq!(
+                    result_ty,
+                    &ValueType::Ref(Some(inner.clone())),
+                    "inner alloc; graph={}",
+                    graph.dump()
+                );
+                inner_allocs += 1;
+            }
+            OpKind::FieldWrite { field, ty, .. }
+                if field.owner_root.as_deref() == Some(inner.as_str()) =>
+            {
+                assert!(
+                    field.name == "__pos_0" || field.name == "__pos_1",
+                    "inner write {}; graph={}",
+                    field.name,
+                    graph.dump()
+                );
+                inner_writes += 1;
+                let _ = ty;
+            }
+            OpKind::FieldWrite { field, ty, .. }
+                if field.name.starts_with("__pos_")
+                    && majit_ir::descr::is_shaped_tuple_name(
+                        field.owner_root.as_deref().unwrap_or(""),
+                    )
+                    && field.owner_root.as_deref() != Some(inner.as_str()) =>
+            {
+                parent_item_ty.push((
+                    field.owner_root.clone().unwrap_or_default(),
+                    field.name.clone(),
+                    ty.clone(),
+                ));
+            }
+            OpKind::FieldRead { field, ty, .. }
+                if field.owner_root.as_deref() == Some(inner.as_str()) =>
+            {
+                assert!(
+                    field.name == "__pos_0" || field.name == "__pos_1",
+                    "inner read {}; graph={}",
+                    field.name,
+                    graph.dump()
+                );
+                inner_reads += 1;
+                let _ = ty;
+            }
+            OpKind::FieldRead { field, ty, .. }
+                if field.name.starts_with("__pos_")
+                    && majit_ir::descr::is_shaped_tuple_name(
+                        field.owner_root.as_deref().unwrap_or(""),
+                    )
+                    && field.owner_root.as_deref() != Some(inner.as_str()) =>
+            {
+                parent_item_ty.push((
+                    field.owner_root.clone().unwrap_or_default(),
+                    field.name.clone(),
+                    ty.clone(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        inner_allocs >= 1,
+        "inner 2-tuple allocation; inner_allocs={inner_allocs} graph={}",
+        graph.dump()
+    );
+    assert!(
+        inner_writes >= 2,
+        "inner FieldWrites; inner_writes={inner_writes} graph={}",
+        graph.dump()
+    );
+    assert!(
+        inner_reads >= 1,
+        "inner FieldReads; inner_reads={inner_reads} graph={}",
+        graph.dump()
+    );
+    assert!(
+        parent_item_ty
+            .iter()
+            .any(|(_, _, ty)| *ty == ValueType::Ref(Some(inner.clone()))),
+        "parent item is Ref(inner); parent={parent_item_ty:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        parent_item_ty.iter().all(|(owner, _, _)| owner != &inner),
+        "parent field descriptor keeps the outer owner; parent={parent_item_ty:?} graph={}",
+        graph.dump()
+    );
 }
 
 /// [`tyref_pair_field_kind`] of `&&[u64]` is `None`; `&[u64]` is `Int`.
