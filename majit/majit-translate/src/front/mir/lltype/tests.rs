@@ -10231,6 +10231,8 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     };
     let ident_adt = super::alias_target_adt(ident_body, &llbc).expect("identity Adt");
     let int_adt = super::alias_target_adt(int_body, &llbc).expect("int Adt");
+    let ident_adt = ident_adt.as_ref();
+    let int_adt = int_adt.as_ref();
     let rdict = llbc
         .iter_type_decls()
         .find(|td| td.item_meta.name_path().ends_with("::rordereddict::RDict"))
@@ -14631,6 +14633,463 @@ fn trait_method_on_known_receiver_keeps_sized_marker_clause() {
             }
         }])),
         "trait_refs={generics}"
+    );
+}
+
+fn obligation_span() -> serde_json::Value {
+    serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
+    }})
+}
+
+fn obligation_meta(path: &[&str], lang: Option<&str>) -> serde_json::Value {
+    let mut item = serde_json::json!({
+        "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+        "span": obligation_span(),
+        "source_text": null,
+        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+        "is_local": false
+    });
+    if let Some(lang) = lang {
+        item["lang_item"] = serde_json::Value::String(lang.to_string());
+    }
+    item
+}
+
+fn obligation_llbc(
+    trait_decls: Vec<serde_json::Value>,
+    fun_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": fun_decls,
+            "global_decls": [],
+            "trait_decls": trait_decls,
+            "trait_impls": trait_impls
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+fn method_trait_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 0,
+        "item_meta": obligation_meta(&["fixture", "Trait"], None),
+        "methods": [{"skip_binder": {"name": "method"}}],
+        "consts": [],
+        "types": []
+    })
+}
+
+fn itemless_trait_decl(id: u64, name: &str, lang: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": id,
+        "item_meta": obligation_meta(&["fixture", name], lang),
+        "methods": [],
+        "consts": [],
+        "types": []
+    })
+}
+
+fn receiver_method(recv_pat: serde_json::Value) -> serde_json::Value {
+    let span = obligation_span();
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["fixture", 0]},
+                {"Ident": ["Holder", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["method", 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [recv_pat],
+            "output": {"Tuple": []}
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": []},
+            "body": []
+        }}
+    })
+}
+
+fn bound_type_var(depth: u64, index: u64) -> serde_json::Value {
+    serde_json::json!({"TypeVar": {"Bound": [depth, index]}})
+}
+
+fn where_clause(
+    clause_id: u64,
+    trait_id: u64,
+    arg_ty: serde_json::Value,
+    trait_refs: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "clause_id": clause_id,
+        "origin": "WhereClauseOnImpl",
+        "trait_": {
+            "regions": [],
+            "outlives": [],
+            "skip_binder": {
+                "id": trait_id,
+                "generics": {
+                    "regions": [],
+                    "types": [arg_ty],
+                    "const_generics": [],
+                    "trait_refs": trait_refs
+                }
+            }
+        }
+    })
+}
+
+fn impl_row(
+    trait_id: u64,
+    self_ty: serde_json::Value,
+    clauses: Vec<serde_json::Value>,
+    method_fn: Option<u64>,
+) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "impl_trait": {
+            "id": trait_id,
+            "generics": {
+                "regions": [],
+                "types": [self_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        },
+        "generics": {
+            "regions": [],
+            "types": [{"index": 0, "name": "T"}],
+            "const_generics": [],
+            "trait_clauses": clauses
+        }
+    });
+    if let Some(fn_id) = method_fn {
+        row["methods"] = serde_json::json!([{
+            "kind": {"TraitMethod": [trait_id, 0]},
+            "skip_binder": {"id": fn_id}
+        }]);
+    }
+    row
+}
+
+fn clause_payload(trait_id: u64) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"skip_binder": {"id": trait_id}}
+        },
+        0
+    ])
+}
+
+/// `W0<T>: Clone` requires `W1<T>: Clone` … down to `i64: Clone`, twelve
+/// impl edges. `FunctionDesc.cachedgraph` reconstructs the whole chain.
+#[test]
+fn trait_method_on_known_receiver_reconstructs_past_nine_impl_edges() {
+    const WRAPPERS: usize = 12;
+    let w0_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let w0_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, w0_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, w0_i64, "Shared"]});
+    let mut impls = Vec::with_capacity(WRAPPERS + 1);
+    for i in 0..WRAPPERS {
+        let next = if i + 1 < WRAPPERS {
+            named_adt((i + 1) as u64, vec![bound_type_var(1, 0)])
+        } else {
+            bound_type_var(1, 0)
+        };
+        let self_ty = named_adt(i as u64, vec![bound_type_var(0, 0)]);
+        let method = (i == 0).then_some(1);
+        impls.push(impl_row(
+            0,
+            self_ty,
+            vec![where_clause(0, 0, next, Vec::new())],
+            method,
+        ));
+    }
+    impls.push(serde_json::json!({
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        },
+        "generics": {
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_clauses": []
+        }
+    }));
+    let llbc = obligation_llbc(
+        vec![method_trait_decl()],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        impls,
+    );
+    let recv = TyRef::Other(recv_act.into());
+    let (_, _, generics) =
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc)
+            .expect("twelve Clone edges still match");
+    let mut cursor = generics.get("trait_refs").expect("trait_refs").clone();
+    let mut ids = Vec::new();
+    let mut last = None;
+    while let Some(head) = cursor.as_array().and_then(|items| items.first()).cloned() {
+        let id = head
+            .pointer("/kind/TraitImpl/id")
+            .and_then(serde_json::Value::as_u64)
+            .expect("TraitImpl id");
+        ids.push(id);
+        last = Some(head.clone());
+        cursor = head
+            .pointer("/kind/TraitImpl/generics/trait_refs")
+            .cloned()
+            .expect("nested trait_refs");
+    }
+    assert_eq!(
+        ids,
+        (1..=WRAPPERS as u64).collect::<Vec<_>>(),
+        "ids={ids:?}"
+    );
+    assert_eq!(
+        last.as_ref()
+            .and_then(|r| r.pointer("/trait_decl_ref/skip_binder/generics/types/0")),
+        Some(&i64_ty()),
+        "leaf obligation is i64: Clone; last={last:?}"
+    );
+    assert_eq!(
+        generics.pointer("/trait_refs/0/trait_decl_ref/skip_binder/generics/types/0"),
+        Some(&named_adt(1, vec![i64_ty()])),
+        "first obligation is W1<i64>"
+    );
+}
+
+/// `impl<T> Tr for A<T> where A<T>: Tr` is a cycle. The walk returns
+/// `None` (`FunctionDesc.cachedgraph` does not loop).
+#[test]
+fn reconstructed_impl_generics_stops_on_a_cyclic_obligation() {
+    let self_pat = named_adt(0, vec![bound_type_var(0, 0)]);
+    let clause_ty = named_adt(0, vec![bound_type_var(1, 0)]);
+    let recv_pat = serde_json::json!({"Ref": [null, self_pat, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, named_adt(0, vec![i64_ty()]), "Shared"]});
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(0, 0, clause_ty, Vec::new())],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl()],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let subst = vec![Some(i64_ty())];
+    assert!(
+        super::reconstructed_impl_generics(&subst, &[], llbc.trait_impl_generics(0), &llbc)
+            .is_none(),
+        "a repeated A<i64>: Tr obligation stays unresolved"
+    );
+    let recv = TyRef::Other(recv_act.into());
+    assert!(
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc).is_none(),
+        "the call site drops the cyclic match"
+    );
+}
+
+/// A clause whose `GenericArgs.trait_refs` holds a concrete `PolyTraitRef`.
+/// Substitution replaces `Bound(2, 0)` (`move_under_binder` plus the
+/// nested binder) and the built ref keeps that ref.
+#[test]
+fn trait_method_on_known_receiver_keeps_substituted_nested_trait_ref() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let nested = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {
+                "TraitImpl": {
+                    "id": 4,
+                    "generics": {
+                        "regions": [],
+                        "types": [bound_type_var(2, 0)],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            },
+            "trait_decl_ref": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [bound_type_var(2, 0)],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let mut substituted = nested.clone();
+    let i64 = i64_ty();
+    substituted["skip_binder"]["kind"]["TraitImpl"]["generics"]["types"][0] = i64.clone();
+    substituted["skip_binder"]["trait_decl_ref"]["generics"]["types"][0] = i64.clone();
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(0, 1, bound_type_var(1, 0), vec![nested])],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl(), itemless_trait_decl(1, "Marker", None)],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    let (_, _, generics) =
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc)
+            .expect("concrete nested trait ref still matches");
+    assert_eq!(
+        generics.pointer("/trait_refs/0/trait_decl_ref/skip_binder/generics/trait_refs/0"),
+        Some(&substituted),
+        "nested ref is substituted; generics={generics}"
+    );
+    assert_eq!(
+        generics.pointer("/trait_refs/0/trait_decl_ref/skip_binder/generics/types/0"),
+        Some(&i64),
+        "clause argument is T = i64"
+    );
+    assert_eq!(
+        generics.pointer("/trait_refs/0/kind/BuiltinOrAuto/builtin_data"),
+        Some(&serde_json::json!("Auto")),
+        "Marker has no items"
+    );
+}
+
+/// Clause 0 is `T: Sized`. Clause 1 names that clause from its nested
+/// `trait_refs` (`TraitRefKind::Clause`, `Bound(2, 0)`). The built ref
+/// carries the concrete `Sized` ref.
+#[test]
+fn trait_method_on_known_receiver_replaces_nested_clause_with_earlier_ref() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let nested_clause = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {"Clause": [{"Bound": [2, 0]}, {"regions": []}]},
+            "trait_decl_ref": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [bound_type_var(2, 0)],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![
+            where_clause(0, 1, bound_type_var(1, 0), Vec::new()),
+            where_clause(1, 2, bound_type_var(1, 0), vec![nested_clause]),
+        ],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![
+            method_trait_decl(),
+            itemless_trait_decl(1, "Sized", Some("Sized")),
+            itemless_trait_decl(2, "Marker", None),
+        ],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    let (_, _, generics) =
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc)
+            .expect("nested clause ref still matches");
+    let refs = generics
+        .get("trait_refs")
+        .and_then(serde_json::Value::as_array)
+        .expect("trait_refs");
+    assert_eq!(refs.len(), 2, "Sized then Marker; trait_refs={refs:?}");
+    assert_eq!(
+        refs[1].pointer("/trait_decl_ref/skip_binder/generics/trait_refs/0"),
+        Some(&refs[0]),
+        "clause 1's nested Clause is clause 0's concrete ref; trait_refs={refs:?}"
+    );
+    assert_eq!(
+        refs[0].pointer("/kind/BuiltinOrAuto/builtin_data"),
+        Some(&serde_json::json!("Sized"))
+    );
+}
+
+/// A nested `Clause` that does not name an earlier clause of this impl
+/// stays open, and the match is unresolved.
+#[test]
+fn trait_method_on_known_receiver_declines_when_nested_trait_ref_stays_open() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let nested_clause = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {"Clause": [{"Bound": [2, 0]}, {"regions": []}]},
+            "trait_decl_ref": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(
+            0,
+            1,
+            bound_type_var(1, 0),
+            vec![nested_clause],
+        )],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl(), itemless_trait_decl(1, "Marker", None)],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    assert!(
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc).is_none(),
+        "an open nested Clause declines the match"
     );
 }
 

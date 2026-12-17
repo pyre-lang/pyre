@@ -1635,7 +1635,19 @@ impl Space {
 }
 
 fn substitute_clauses(v: &mut Value, llbc: &Llbc, trait_refs: &[Value]) {
-    substitute_clauses_at(v, llbc, trait_refs, Space::Ty, None, 0, 0);
+    substitute_clauses_under(v, llbc, trait_refs, 0);
+}
+
+/// [`substitute_clauses`] starting at `binder_depth` binders already
+/// entered. A `PolyTraitRef` clause is `Bound(depth.incr(), id)`
+/// (`TraitParam::identity_tref_at_depth`).
+pub(crate) fn substitute_clauses_under(
+    v: &mut Value,
+    llbc: &Llbc,
+    trait_refs: &[Value],
+    binder_depth: u64,
+) {
+    substitute_clauses_at(v, llbc, trait_refs, Space::Ty, None, 0, binder_depth);
 }
 
 /// Same shape as [`subst_vars`]: a function-level `Clause` is replaced in

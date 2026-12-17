@@ -16758,6 +16758,817 @@ fn trait_clone_of_type_alias_in_noncopy_tuple_calls_the_named_impl() {
     assert_tuple_ctor(&ops, "(Alias, Vec<i64>)");
 }
 
+/// `(Alias<i64>, Vec<i64>)` where `type Alias<T> = Holder<T>` and
+/// `impl<T: Clone> Clone for Holder<T>`. The field call is that
+/// instantiation (`ClassDesc.lookup` / `FunctionDesc.specialize`): the
+/// alias application denotes `Holder<i64>` (`Bookkeeper.getdesc`).
+#[test]
+fn alias_subst_trait_clone_of_generic_holder_in_tuple() {
+    let holder_t = named_adt(1, vec![holder_type_var()]);
+    let alias_i64 = named_adt(2, vec![i64_ty()]);
+    let tuple = tuple_ty(vec![alias_i64, vec_of(i64_ty())]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "Holder"],
+            vec![struct_field_json("value", holder_type_var())],
+        ),
+        type_decl_generic_alias(
+            2,
+            &["fixture", "Alias"],
+            &["T"],
+            0,
+            named_adt(1, vec![holder_type_var()]),
+        ),
+    ];
+    let clone_fd = generic_holder_clone_fun_decl(holder_t.clone());
+    let impls = vec![generic_holder_clone_impl(holder_t, 1), i64_clone_impl()];
+    let llbc = trait_clone_call_fixture_full(
+        "clone_alias_holder_tuple",
+        tuple,
+        decls,
+        Vec::new(),
+        impls,
+        vec![clone_fd],
+    );
+    assert_eq!(
+        llbc.type_by_id(2).expect("alias").param_counts.n_types,
+        1,
+        "alias decl keeps its type parameter"
+    );
+    with_crate_lowering(&llbc, |lowering| {
+        let caller = llbc.fn_by_id(0).expect("caller");
+        let function = lowering
+            .lower_decl(caller, None, None)
+            .expect("lower (Alias<i64>, Vec<i64>) Clone");
+        let ops = graph_ops(function.graph());
+        let mut req = None;
+        while let Some(next) = lowering.pop_spec() {
+            if next.fn_id == 1 {
+                req = Some(next);
+                break;
+            }
+        }
+        let req = req.expect("Holder<i64> clone spec");
+        let clone_fd = llbc.fn_by_id(1).expect("holder clone");
+        let spec_path = super::spec_segments(&llbc, clone_fd, &req.leaf);
+        let (_fn_id, template) =
+            super::impl_method_call_segments(&llbc, 0, 0).expect("unspecialized clone impl");
+        assert_eq!(req.fn_id, 1);
+        assert_eq!(req.types, vec![i64_ty()], "T = i64; types={:?}", req.types);
+        assert_ne!(
+            spec_path, template,
+            "specialized segments must not be the generic template"
+        );
+        let paths = call_paths(&ops);
+        assert!(
+            paths.iter().any(|path| path == &spec_path),
+            "call must name the T = i64 graph {spec_path:?}; paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == &template),
+            "call must not name the generic template {template:?}; paths={paths:?}"
+        );
+        assert_list_copies(&ops, 1, "(Alias<i64>, Vec<i64>)");
+        assert_tuple_ctor(&ops, "(Alias<i64>, Vec<i64>)");
+    });
+}
+
+fn adt_types(node: &serde_json::Value) -> Vec<serde_json::Value> {
+    node.pointer("/Adt/generics/types")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn assert_peeled_holder(node: &serde_json::Value, holder_id: u64) {
+    assert_eq!(
+        node.pointer("/Adt/id").and_then(serde_json::Value::as_u64),
+        Some(holder_id),
+        "denoted adt; node={node}"
+    );
+    assert_eq!(
+        adt_types(node),
+        vec![i64_ty()],
+        "substituted arg; node={node}"
+    );
+}
+
+/// `Alias<i64>` denotes `Holder<i64>`. An alias of an alias does too.
+/// A mismatched argument count is `None`. A non-generic alias is the
+/// same node [`type_node_peel_aliases`] returns (`Bookkeeper.getdesc`).
+#[test]
+fn alias_subst_peel_substitutes_use_site_arguments() {
+    let holder = type_decl_struct(0, &["fixture", "Holder"], vec![]);
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "Alias"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let llbc = llbc_with_types("fixture", vec![holder, alias], vec![]);
+    assert_eq!(llbc.type_by_id(1).expect("alias").param_counts.n_types, 1);
+    let use_site = named_adt(1, vec![i64_ty()]);
+    let peeled = super::type_node_peel_aliases_subst(&use_site, &llbc).expect("Alias<i64>");
+    assert_peeled_holder(peeled.as_ref(), 0);
+
+    let inner = type_decl_generic_alias(
+        1,
+        &["fixture", "Inner"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let outer = type_decl_generic_alias(
+        2,
+        &["fixture", "Outer"],
+        &["T"],
+        0,
+        named_adt(1, vec![holder_type_var()]),
+    );
+    let nested = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["fixture", "Holder"], vec![]),
+            inner,
+            outer,
+        ],
+        vec![],
+    );
+    let nested_use = named_adt(2, vec![i64_ty()]);
+    let peeled = super::type_node_peel_aliases_subst(&nested_use, &nested).expect("Outer<i64>");
+    assert_peeled_holder(peeled.as_ref(), 0);
+
+    let applied = type_decl_alias(2, &["fixture", "Outer"], named_adt(1, vec![i64_ty()]));
+    let applied_llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["fixture", "Holder"], vec![]),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Inner"],
+                &["T"],
+                0,
+                named_adt(0, vec![holder_type_var()]),
+            ),
+            applied,
+        ],
+        vec![],
+    );
+    let outer_use = named_adt(2, vec![]);
+    let peeled =
+        super::type_node_peel_aliases_subst(&outer_use, &applied_llbc).expect("Outer = Inner<i64>");
+    assert_peeled_holder(peeled.as_ref(), 0);
+    let old = super::type_node_peel_aliases(&outer_use, &applied_llbc).expect("old peel");
+    assert_ne!(
+        peeled.as_ref(),
+        old,
+        "a generic alias in the body keeps the argument"
+    );
+
+    let concrete = named_adt(0, vec![i64_ty()]);
+    let plain = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["fixture", "Holder"], vec![]),
+            type_decl_alias(1, &["fixture", "Alias"], concrete.clone()),
+        ],
+        vec![],
+    );
+    let plain_use = named_adt(1, vec![]);
+    let peeled = super::type_node_peel_aliases_subst(&plain_use, &plain).expect("non-generic");
+    let old = super::type_node_peel_aliases(&plain_use, &plain).expect("old non-generic");
+    assert!(
+        std::ptr::eq(peeled.as_ref(), old),
+        "non-generic peel borrows the same node"
+    );
+
+    let wrapped = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["fixture", "Holder"], vec![]),
+            type_decl_alias(
+                1,
+                &["fixture", "Alias"],
+                serde_json::json!({"aliased_ty": concrete}),
+            ),
+        ],
+        vec![],
+    );
+    let wrapped_use = named_adt(1, vec![]);
+    let peeled = super::type_node_peel_aliases_subst(&wrapped_use, &wrapped).expect("aliased_ty");
+    let old = super::type_node_peel_aliases(&wrapped_use, &wrapped).expect("old aliased_ty");
+    assert!(
+        std::ptr::eq(peeled.as_ref(), old),
+        "aliased_ty peel borrows the same node"
+    );
+
+    assert!(super::type_node_peel_aliases_subst(&named_adt(1, vec![]), &llbc).is_none());
+    assert!(
+        super::type_node_peel_aliases_subst(&named_adt(1, vec![i64_ty(), i64_ty()]), &llbc)
+            .is_none()
+    );
+    assert!(super::type_node_peel_aliases_subst(&named_adt(1, vec![i64_ty()]), &plain).is_none());
+
+    let array_body = array_ty_node(i64_ty(), usize_const_var(0));
+    let const_alias = type_decl_generic_alias(0, &["fixture", "Alias"], &[], 1, array_body);
+    let const_llbc = llbc_with_types("fixture", vec![const_alias], vec![]);
+    assert_eq!(
+        const_llbc
+            .type_by_id(0)
+            .expect("const alias")
+            .param_counts
+            .n_const_generics,
+        1
+    );
+    let lit = usize_const_lit(3);
+    let const_use = adt_with(0, vec![], vec![lit.clone()]);
+    let peeled = super::type_node_peel_aliases_subst(&const_use, &const_llbc).expect("[i64; 3]");
+    assert_eq!(peeled.as_ref().pointer("/Array/1"), Some(&lit));
+    assert!(
+        super::type_node_peel_aliases_subst(&adt_with(0, vec![], vec![]), &const_llbc).is_none()
+    );
+    assert!(
+        super::type_node_peel_aliases_subst(
+            &adt_with(0, vec![i64_ty()], vec![lit.clone()]),
+            &const_llbc
+        )
+        .is_none()
+    );
+    assert!(
+        super::type_node_peel_aliases_subst(
+            &adt_with(0, vec![], vec![lit.clone(), lit]),
+            &const_llbc
+        )
+        .is_none()
+    );
+}
+
+fn tuple_alias_llbc() -> Llbc {
+    llbc_with_types(
+        "fixture",
+        vec![type_decl_generic_alias(
+            0,
+            &["fixture", "Alias"],
+            &["T"],
+            0,
+            tuple_ty(vec![holder_type_var()]),
+        )],
+        vec![],
+    )
+}
+
+/// `type Alias<T> = (T,)` at `Alias<i64>` is a compiler Copy tuple.
+/// `Alias<T>` with `T` still open is not (`json_ty_is_compiler_copy_depth`).
+#[test]
+fn alias_subst_compiler_copy_of_tuple_alias_sees_i64() {
+    let llbc = tuple_alias_llbc();
+    assert!(super::tyref_is_compiler_copy(
+        &ty_of(named_adt(0, vec![i64_ty()])),
+        &llbc
+    ));
+    assert!(!super::tyref_is_compiler_copy(
+        &ty_of(named_adt(0, vec![holder_type_var()])),
+        &llbc
+    ));
+}
+
+/// `Wrap { value: Alias<i64> }` where `type Alias<T> = (T,)` is a Copy
+/// aggregate because the field walk sees `i64`
+/// (`json_ty_is_copy_pod_value`). The open `T` does not.
+#[test]
+fn alias_subst_copy_aggregate_field_sees_i64() {
+    let alias = |arg: serde_json::Value| {
+        llbc_with_types(
+            "fixture",
+            vec![
+                type_decl_generic_alias(
+                    0,
+                    &["fixture", "Alias"],
+                    &["T"],
+                    0,
+                    tuple_ty(vec![holder_type_var()]),
+                ),
+                type_decl_struct(
+                    1,
+                    &["fixture", "Wrap"],
+                    vec![struct_field_json("value", named_adt(0, vec![arg]))],
+                ),
+            ],
+            vec![],
+        )
+    };
+    let wrap = named_adt(1, vec![]);
+    let i64_llbc = alias(i64_ty());
+    assert!(super::json_ty_is_by_value_copy_aggregate(&wrap, &i64_llbc));
+    let open_llbc = alias(holder_type_var());
+    assert!(!super::json_ty_is_by_value_copy_aggregate(
+        &wrap, &open_llbc
+    ));
+}
+
+fn fn_ptr_alias_llbc() -> Llbc {
+    llbc_with_types(
+        "fixture",
+        vec![type_decl_generic_alias(
+            0,
+            &["fixture", "Alias"],
+            &["T"],
+            0,
+            alias_fn_ptr(holder_type_var(), holder_type_var()),
+        )],
+        vec![],
+    )
+}
+
+/// `type Alias<T> = fn(T) -> T` at `Alias<i64>` lowers both ends to
+/// `Signed` (`func_type_from_fn_ptr_ty`).
+#[test]
+fn alias_subst_fn_ptr_lowers_substituted_argument() {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let llbc = fn_ptr_alias_llbc();
+    let ty = ty_of(named_adt(0, vec![i64_ty()]));
+    let ft = super::func_type_from_fn_ptr_ty(&ty, &llbc, crate::ErrorCarrierSpec::default(), None)
+        .expect("FuncType");
+    assert_eq!(ft.args, vec![LowLevelType::Signed]);
+    assert_eq!(ft.result, LowLevelType::Signed);
+}
+
+/// Both fn-pointer renders of `type Alias<T> = fn(T) -> T` spell `i64`
+/// (`charon_type_value_to_ast_string_with`).
+#[test]
+fn alias_subst_fn_ptr_ast_string_sees_i64() {
+    let llbc = fn_ptr_alias_llbc();
+    let use_site = named_adt(0, vec![i64_ty()]);
+    assert_eq!(
+        super::charon_type_value_to_ast_string(&use_site, &llbc, 0),
+        "fn(i64) -> i64"
+    );
+    let mut wrapped = use_site;
+    wrapped
+        .as_object_mut()
+        .expect("adt object")
+        .insert("span".to_string(), serde_json::Value::Null);
+    assert_eq!(
+        super::charon_type_value_to_ast_string(&wrapped, &llbc, 0),
+        "fn(i64) -> i64"
+    );
+}
+
+fn holder_alias_llbc() -> Llbc {
+    llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Holder"],
+                vec![struct_field_json("value", i64_ty())],
+            ),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Alias"],
+                &["T"],
+                0,
+                named_adt(0, vec![holder_type_var()]),
+            ),
+        ],
+        vec![],
+    )
+}
+
+/// By-value `Alias<i64>` and `*mut Alias<i64>` both name `Holder<i64>`
+/// (`instantiated_struct_item_spelling`).
+#[test]
+fn alias_subst_struct_item_spelling_sees_i64() {
+    let llbc = holder_alias_llbc();
+    let tomb = super::no_tombstoned_leaves();
+    let by_value = ty_of(named_adt(1, vec![i64_ty()]));
+    assert_eq!(
+        super::instantiated_struct_item_spelling(&by_value, &llbc, tomb).as_deref(),
+        Some("Holder<i64>")
+    );
+    let ptr = ty_of(alias_raw_mut(named_adt(1, vec![i64_ty()])));
+    assert_eq!(
+        super::instantiated_struct_item_spelling(&ptr, &llbc, tomb).as_deref(),
+        Some("Holder<i64>")
+    );
+}
+
+/// `type Outer = Inner<i64>` where `type Inner<T> = Holder<T>` denotes
+/// `Holder<i64>` (`alias_target_adt`).
+#[test]
+fn alias_subst_alias_target_adt_sees_i64() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["fixture", "Holder"], vec![]),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Inner"],
+                &["T"],
+                0,
+                named_adt(0, vec![holder_type_var()]),
+            ),
+            type_decl_alias(2, &["fixture", "Outer"], named_adt(1, vec![i64_ty()])),
+        ],
+        vec![],
+    );
+    let super::TypeDeclKind::Alias(body) = &llbc.type_by_id(2).expect("outer").kind else {
+        panic!("outer is an alias");
+    };
+    let adt = super::alias_target_adt(body, &llbc).expect("denoted adt");
+    assert_eq!(adt.get("id").and_then(serde_json::Value::as_u64), Some(0));
+    assert_eq!(
+        adt.get("generics")
+            .and_then(|generics| generics.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        vec![i64_ty()]
+    );
+}
+
+/// A payload row whose argument is `Alias<i64>` spells `Holder<i64>`
+/// (`intern_type_arg_payload_spelling`).
+#[test]
+fn alias_subst_payload_type_arg_sees_i64() {
+    let llbc = holder_alias_llbc();
+    let head = named_adt(9, vec![named_adt(1, vec![i64_ty()])]);
+    let adt = head
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("adt map");
+    let rows = super::render_adt_payload_type_args(
+        adt,
+        &llbc,
+        0,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        super::no_tombstoned_leaves(),
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("Holder<i64>")),
+        "payload rows={rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.contains("TypeVar")),
+        "payload rows={rows:?}"
+    );
+}
+
+fn ptr_wrap_over_raw_alias_llbc() -> Llbc {
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "Alias"],
+        &["T"],
+        0,
+        alias_raw_mut(holder_type_var()),
+    );
+    let wrap = with_transparent_layout(type_decl_struct(
+        0,
+        &["fixture", "PtrWrap"],
+        vec![struct_field_json(
+            "inner",
+            named_adt(1, vec![holder_type_var()]),
+        )],
+    ));
+    llbc_with_types("fixture", vec![wrap, alias], vec![])
+}
+
+/// The field alias `Alias<T> = *mut T` on `PtrWrap<i64>` spells `*mut i64`
+/// (`transparent_rawptr_payload_spelling`).
+#[test]
+fn alias_subst_transparent_rawptr_payload_sees_i64() {
+    let llbc = ptr_wrap_over_raw_alias_llbc();
+    let decl = llbc.type_by_id(0).expect("PtrWrap");
+    let owner = named_adt(0, vec![i64_ty()]);
+    let spelling = super::transparent_rawptr_field_spelling(
+        decl,
+        &owner,
+        &llbc,
+        super::no_tombstoned_leaves(),
+    );
+    assert_eq!(spelling.as_deref(), Some("*mut i64"));
+}
+
+/// `Alias<i64> = PtrWrap<T>` over `*mut T` spills to `*mut i64`.
+/// `PtrWrap<str>` whose field is `Alias<T> = *mut T` is fat and declines;
+/// `PtrWrap<i64>` stays one word (`transparent_rawptr_field_ty`).
+#[test]
+fn alias_subst_transparent_rawptr_field_ty_sees_i64() {
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "Alias"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let wrap = with_transparent_layout(type_decl_struct(
+        0,
+        &["fixture", "PtrWrap"],
+        vec![struct_field_json("inner", alias_raw_mut(holder_type_var()))],
+    ));
+    let llbc = llbc_with_types("fixture", vec![wrap, alias], vec![]);
+    let got = super::transparent_rawptr_field_ty(&ty_of(named_adt(1, vec![i64_ty()])), &llbc)
+        .expect("thin *mut i64");
+    let node = super::tyref_node(&got, &llbc).expect("returned ty");
+    assert_eq!(
+        super::charon_type_value_to_ast_string(node, &llbc, 0),
+        "*mut i64"
+    );
+
+    let llbc = ptr_wrap_over_raw_alias_llbc();
+    assert!(
+        super::transparent_rawptr_field_ty(&ty_of(named_adt(0, vec![builtin_str_ty()])), &llbc)
+            .is_none(),
+        "PtrWrap<str> is a fat pointer"
+    );
+    assert!(
+        super::transparent_rawptr_field_ty(&ty_of(named_adt(0, vec![i64_ty()])), &llbc).is_some()
+    );
+}
+
+/// A type-variable field whose argument is `Alias<i64> = PtrWrap<T>` over
+/// `*mut T` spells `*mut i64` (`entry_typevar_transparent_rawptr_spelling`).
+#[test]
+fn alias_subst_entry_typevar_rawptr_sees_i64() {
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "Alias"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let wrap = with_transparent_layout(type_decl_struct(
+        0,
+        &["fixture", "PtrWrap"],
+        vec![struct_field_json("inner", alias_raw_mut(holder_type_var()))],
+    ));
+    let llbc = llbc_with_types("fixture", vec![wrap, alias], vec![]);
+    let spelling = super::entry_typevar_transparent_rawptr_spelling(
+        &ty_of(holder_type_var()),
+        &[named_adt(1, vec![i64_ty()])],
+        &llbc,
+        super::no_tombstoned_leaves(),
+    );
+    assert_eq!(spelling.as_deref(), Some("*mut i64"));
+}
+
+/// `Alias<i64> = Holder<T>` intern's as `Holder<i64>`
+/// (`adt_node_class_root_with`).
+#[test]
+fn alias_subst_class_root_of_holder_alias_sees_i64() {
+    let llbc = holder_alias_llbc();
+    let root = crate::local_crates::with_local_crate_root("fixture", || {
+        super::adt_node_class_root_with(
+            &named_adt(1, vec![i64_ty()]),
+            &llbc,
+            super::no_tombstoned_leaves(),
+        )
+    });
+    let root = root.expect("class root");
+    assert!(root.contains("Holder<i64>"), "{root}");
+    assert!(!root.contains("TypeVar"), "{root}");
+}
+
+/// A transparent wrapper of `Alias<i64> = Entry<T>` follows the denoted
+/// `Entry<i64>` (`field_ty_names_entry_family_holder`,
+/// `adt_node_class_root_with`).
+#[test]
+fn alias_subst_entry_family_class_root_sees_i64() {
+    let entry = type_decl_struct(
+        0,
+        &["fixture", "rordereddict_entries", "Entry"],
+        vec![struct_field_json("key", i64_ty())],
+    );
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "Alias"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let wrap = with_transparent_layout(type_decl_struct(
+        2,
+        &["fixture", "Wrap"],
+        vec![struct_field_json("inner", named_adt(1, vec![i64_ty()]))],
+    ));
+    let llbc = llbc_with_types("fixture", vec![entry, alias, wrap], vec![]);
+    let root = super::adt_node_class_root_with(
+        &named_adt(2, vec![]),
+        &llbc,
+        super::no_tombstoned_leaves(),
+    );
+    let root = root.expect("entry class root");
+    assert!(root.contains("Entry<i64>"), "{root}");
+    assert!(!root.contains("TypeVar"), "{root}");
+}
+
+/// `Alias<i64> = *mut Holder<T>` and `Alias<i64> = &Holder<T>` qualify the
+/// pointee with `i64` (`field_row_struct_identity`).
+#[test]
+fn alias_subst_field_row_identity_sees_i64() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Holder"],
+                vec![struct_field_json("value", i64_ty())],
+            ),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "AliasPtr"],
+                &["T"],
+                0,
+                alias_raw_mut(named_adt(0, vec![holder_type_var()])),
+            ),
+            type_decl_generic_alias(
+                2,
+                &["fixture", "AliasRef"],
+                &["T"],
+                0,
+                alias_shared_ref(named_adt(0, vec![holder_type_var()])),
+            ),
+        ],
+        vec![],
+    );
+    crate::local_crates::with_local_crate_root("fixture", || {
+        let raw = super::field_row_struct_identity(
+            &ty_of(named_adt(1, vec![i64_ty()])),
+            &llbc,
+            "*mut Holder",
+        );
+        let raw = raw.expect("raw field row");
+        assert!(raw.contains("Holder<i64>"), "{raw}");
+        assert!(!raw.contains("TypeVar"), "{raw}");
+        let shared = super::field_row_struct_identity(
+            &ty_of(named_adt(2, vec![i64_ty()])),
+            &llbc,
+            "&Holder",
+        );
+        let shared = shared.expect("ref field row");
+        assert!(shared.contains("Holder<i64>"), "{shared}");
+        assert!(!shared.contains("TypeVar"), "{shared}");
+    });
+}
+
+/// `Alias<i64> = Holder<T>` renders as `Holder<i64>`
+/// (`alias_resolved_ast_string`).
+#[test]
+fn alias_subst_alias_resolved_ast_sees_i64() {
+    let llbc = holder_alias_llbc();
+    let spelling = super::alias_resolved_ast_string(&named_adt(1, vec![i64_ty()]), &llbc);
+    assert_eq!(spelling, "Holder<i64>");
+}
+
+/// `Alias<i64> = *mut Holder<T>` renders as `*mut Holder<i64>`
+/// (`tyref_raw_ptr_to_classed_instance_spelling`).
+#[test]
+fn alias_subst_raw_ptr_classed_spelling_sees_i64() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Holder"],
+                vec![struct_field_json("value", i64_ty())],
+            ),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Alias"],
+                &["T"],
+                0,
+                alias_raw_mut(named_adt(0, vec![holder_type_var()])),
+            ),
+        ],
+        vec![],
+    );
+    let spelling = super::tyref_raw_ptr_to_classed_instance_spelling(
+        &ty_of(named_adt(1, vec![i64_ty()])),
+        &llbc,
+    );
+    assert_eq!(spelling.as_deref(), Some("*mut Holder<i64>"));
+}
+
+/// `Alias<i64> = *mut Holder<T>` of a registered GC pointee names
+/// `Holder<i64>` (`registered_gc_ptr_class_root_with`).
+#[test]
+fn alias_subst_registered_gc_ptr_class_root_sees_i64() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Holder"],
+                vec![struct_field_json("value", i64_ty())],
+            ),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Alias"],
+                &["T"],
+                0,
+                alias_raw_mut(named_adt(0, vec![holder_type_var()])),
+            ),
+        ],
+        vec![],
+    );
+    let sid = super::struct_id_for_type_decl(llbc.type_by_id(0).expect("Holder"));
+    let mut gc = std::collections::HashSet::new();
+    gc.insert(sid);
+    let raw = std::collections::HashSet::<String>::new();
+    let root = crate::local_crates::with_local_crate_root("fixture", || {
+        super::registered_gc_ptr_class_root_with(
+            &ty_of(named_adt(1, vec![i64_ty()])),
+            &llbc,
+            super::no_tombstoned_leaves(),
+            &gc,
+            &raw,
+        )
+    });
+    let root = root.expect("gc class root");
+    assert!(root.contains("i64"), "{root}");
+    assert!(!root.contains("TypeVar"), "{root}");
+}
+
+/// `Option<Alias<i64>>` with `type Alias<T> = *mut T` is a thin tagged
+/// raw pointer. `Alias<str>` is fat (`tyref_is_host_tagged_option_of_raw_ptr`).
+#[test]
+fn alias_subst_host_tagged_option_raw_ptr_sees_pointee() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["core", "option", "Option"], vec![]),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Alias"],
+                &["T"],
+                0,
+                alias_raw_mut(holder_type_var()),
+            ),
+        ],
+        vec![],
+    );
+    let thin = ty_of(named_adt(0, vec![named_adt(1, vec![i64_ty()])]));
+    assert!(super::tyref_is_host_tagged_option_of_raw_ptr(&thin, &llbc));
+    let fat = ty_of(named_adt(0, vec![named_adt(1, vec![builtin_str_ty()])]));
+    assert!(!super::tyref_is_host_tagged_option_of_raw_ptr(&fat, &llbc));
+}
+
+/// `Option<Alias<i64>>` with `type Alias<T> = *mut Holder<T>` spells
+/// `*mut Holder<i64>` (`tyref_tagged_raw_option_payload_spelling`).
+#[test]
+fn alias_subst_tagged_option_payload_sees_i64() {
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["core", "option", "Option"], vec![]),
+            type_decl_generic_alias(
+                1,
+                &["fixture", "Alias"],
+                &["T"],
+                0,
+                alias_raw_mut(named_adt(2, vec![holder_type_var()])),
+            ),
+            type_decl_struct(
+                2,
+                &["fixture", "Holder"],
+                vec![struct_field_json("value", i64_ty())],
+            ),
+        ],
+        vec![],
+    );
+    let spelling = super::tyref_tagged_raw_option_payload_spelling(
+        &ty_of(named_adt(0, vec![named_adt(1, vec![i64_ty()])])),
+        &llbc,
+    );
+    assert_eq!(spelling.as_deref(), Some("*mut Holder<i64>"));
+}
+
+/// `type Alias<T> = Holder<T>` at `Alias<i64>` spells the denoted struct
+/// (`transparent_inner_field_layout_spelling`).
+#[test]
+fn alias_subst_transparent_inner_layout_sees_i64() {
+    let llbc = holder_alias_llbc();
+    let gc = std::collections::HashSet::new();
+    let raw = std::collections::HashSet::new();
+    let ambiguous = std::collections::HashSet::new();
+    let spelling = super::transparent_inner_field_layout_spelling(
+        &ty_of(named_adt(1, vec![i64_ty()])),
+        &llbc,
+        &gc,
+        &raw,
+        &ambiguous,
+        None,
+    );
+    let spelling = spelling.expect("inner layout");
+    assert!(spelling.contains("i64"), "{spelling}");
+    assert!(!spelling.contains("TypeVar"), "{spelling}");
+}
+
 fn holder_type_var() -> serde_json::Value {
     serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
 }
@@ -30777,6 +31588,108 @@ pub(in crate::front::mir) fn type_decl_alias(
     let mut decl = type_decl_struct(id, path, vec![]);
     decl["kind"] = serde_json::json!({"Alias": aliased});
     decl
+}
+
+/// `type Alias<T, const N: usize> = …`. Parameter counts live on
+/// `generics` so the alias peel can match a use site
+/// (`Bookkeeper.getdesc`).
+fn type_decl_generic_alias(
+    id: u64,
+    path: &[&str],
+    type_params: &[&str],
+    n_const: usize,
+    aliased: serde_json::Value,
+) -> serde_json::Value {
+    let mut decl = type_decl_alias(id, path, aliased);
+    let types = type_params
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::json!({"index": index, "name": name, "variance": "Unknown"})
+        })
+        .collect::<Vec<_>>();
+    let const_generics = (0..n_const)
+        .map(|index| {
+            serde_json::json!({
+                "index": index,
+                "name": format!("N{index}"),
+                "ty": usize_ty()
+            })
+        })
+        .collect::<Vec<_>>();
+    decl["generics"] = serde_json::json!({
+        "regions": [],
+        "types": types,
+        "const_generics": const_generics,
+        "trait_clauses": []
+    });
+    decl
+}
+
+fn adt_with(
+    id: u64,
+    types: Vec<serde_json::Value>,
+    const_generics: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "generics": {
+                "regions": [],
+                "types": types,
+                "const_generics": const_generics,
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+fn usize_const_lit(n: u64) -> serde_json::Value {
+    let n = n.to_string();
+    serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", n]}},
+        usize_ty()
+    ])
+}
+
+fn usize_const_var(index: u64) -> serde_json::Value {
+    serde_json::json!([
+        {"Var": {"Bound": [0, index]}},
+        usize_ty()
+    ])
+}
+
+fn alias_raw_mut(pointee: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"RawPtr": [pointee, "Mut"]})
+}
+
+fn alias_shared_ref(pointee: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": ["_", pointee, "Shared"]})
+}
+
+fn alias_fn_ptr(input: serde_json::Value, output: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [input],
+                "output": output,
+                "is_unsafe": false
+            }
+        }
+    })
+}
+
+fn ty_of(node: serde_json::Value) -> TyRef {
+    TyRef::Other(node.into())
+}
+
+fn with_transparent_layout(mut decl: serde_json::Value) -> serde_json::Value {
+    decl["layout"] = transparent_layout();
+    decl
+}
+
+fn array_ty_node(elem: serde_json::Value, len: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Array": [elem, len, null]})
 }
 
 fn gctype_impl_row(self_id: u64) -> serde_json::Value {
