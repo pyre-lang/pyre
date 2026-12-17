@@ -130,9 +130,9 @@ impl ContinueRunningNormallyArgs {
 
     /// Copy the six banks into `self`, keeping each Vec's capacity.
     ///
-    /// `blackhole.py` `recycle_merge_point_args` recovers the lists after
-    /// `handle_jitexception` has read them. `Vec::clone` would drop that
-    /// capacity; `Vec::clone_from` reuses it.
+    /// majit-only capacity reuse: `bhimpl_jit_merge_point` allocates fresh
+    /// lists on `ContinueRunningNormally`, and the GC reclaims them after
+    /// `handle_jitexception` unpacks them. `Vec::clone_from` keeps capacity.
     pub fn copy_from_args(&mut self, other: &Self) {
         self.green_int.clone_from(&other.green_int);
         self.green_ref.clone_from(&other.green_ref);

@@ -2459,6 +2459,38 @@ impl SavedVablePtr {
     }
 }
 
+/// `warmstate.py EnterJitAssembler`: the procedure token and the
+/// unspecialized reds. Lives in the caller's frame (`handle_jitexception`
+/// arm); upstream's `execute_args` are GCREF fields of the exception object,
+/// here the values stay rooted by the caller's live `state` across both
+/// halves. Never carries a `*mut TraceAttempt`.
+struct EnterJitAssembler<S: JitState> {
+    procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
+    green_key: u64,
+    target_pc: usize,
+    scratch: Option<Box<EntryScratch>>,
+    typed: Option<TypedExecuteArgs<S>>,
+}
+
+/// Typed extras of `warmstate.py EnterJitAssembler`. `None` on the raw arm.
+struct TypedExecuteArgs<S: JitState> {
+    descriptor: Option<*const JitDriverStaticData>,
+    saved_vable: SavedVablePtr,
+    live_meta: S::Meta,
+}
+
+/// Fieldless tag: `raise EnterJitAssembler` vs `bound_reached`. The payload
+/// lives in the caller's `enter` slot, not on this enum.
+enum MaybeCompileAndRun {
+    /// `raise EnterJitAssembler(procedure_token, *execute_args)`.
+    /// The exception payload was written into the caller's `enter` slot.
+    Enter,
+    /// `maybe_start_tracing` armed. Majit return of `bound_reached`:
+    /// upstream traces inside `bound_reached`; here the caller continues
+    /// at `target_pc` with tracing live.
+    StartedTracing,
+}
+
 impl<S: JitState> JitDriver<S> {
     /// This thread's current attempt. Allocates the base attempt from the
     /// driver's shared handles when the thread word is 0.
@@ -3998,8 +4030,10 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// Function-entry maps `PortalResume` to a pc and would otherwise drop
-    /// the Vec capacities. Recycle first (`blackhole.py`
-    /// `recycle_merge_point_args`).
+    /// the Vec capacities. Recycle first: majit-only capacity reuse standing
+    /// in for `bhimpl_jit_merge_point` allocating fresh lists on
+    /// `ContinueRunningNormally`; the GC reclaims them after
+    /// `handle_jitexception` unpacks them.
     fn resume_pc_recycling(&mut self, mut resume: PortalResume) -> Option<usize> {
         let pc = resume.resume_pc();
         self.recycle_portal_resume(&mut resume);
@@ -8028,7 +8062,9 @@ impl<S: JitState> JitDriver<S> {
         pre_run: impl FnOnce(),
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
     ) -> Option<PortalControl> {
-        self.back_edge_internal_control_capture(
+        // `warmspot.py handle_jitexception`: `if isinstance(e, EnterJitAssembler): return e.execute()`
+        let mut enter = None;
+        match self.maybe_compile_and_run(
             green_key_hash,
             greenargs,
             confirmed,
@@ -8038,22 +8074,29 @@ impl<S: JitState> JitDriver<S> {
             state,
             env,
             direct_live_values,
-            pre_run,
             pin_live,
-            None,
-        )
+            &mut enter,
+        )? {
+            MaybeCompileAndRun::StartedTracing => Some(PortalControl::ResumeAt(target_pc)),
+            MaybeCompileAndRun::Enter => {
+                // SAFETY/invariant: Enter implies `enter` is Some.
+                let e = enter
+                    .as_mut()
+                    .expect("maybe_compile_and_run returned Enter without a payload");
+                self.execute_assembler(e, state, env, pre_run, None)
+            }
+        }
     }
 
-    /// `warmstate.py maybe_compile_and_run` / `execute_assembler`. When
-    /// `compiled_meta_out` is `Some`, a compiled-entry fail stores the
-    /// metadata `JitState::build_meta` produced before `func_execute_token`
-    /// so `warmspot.py handle_jitexception` restores from that snapshot.
+    /// `warmstate.py WarmEnterState.maybe_compile_and_run`. Resolves the cell,
+    /// confirms, fills unspecialized reds, and either raises
+    /// `EnterJitAssembler` or starts tracing (`bound_reached`).
     #[expect(
         clippy::too_many_arguments,
         reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
     )]
     #[inline(never)]
-    fn back_edge_internal_control_capture(
+    fn maybe_compile_and_run(
         &mut self,
         green_key_hash: u64,
         greenargs: Option<(&[i64], &[GreenType])>,
@@ -8064,10 +8107,9 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
         direct_live_values: Option<Vec<Value>>,
-        pre_run: impl FnOnce(),
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
-        mut compiled_meta_out: Option<&mut Option<S::Meta>>,
-    ) -> Option<PortalControl> {
+        enter: &mut Option<EnterJitAssembler<S>>,
+    ) -> Option<MaybeCompileAndRun> {
         // **Resolve once, then carry.** The parameter is a raw bucket hash;
         // from here down `green_key` names ONE cell, not a celltable bucket —
         // the decision below, the token the runner executes and the
@@ -8136,10 +8178,7 @@ impl<S: JitState> JitDriver<S> {
         }
 
         if spdiag_enabled() {
-            eprintln!(
-                "@@@SPDIAG back_edge target_pc={target_pc} green_key={green_key} has_compiled={}",
-                self.attempt().meta.has_compiled_loop(green_key)
-            );
+            self.back_edge_spdiag(target_pc, green_key);
         }
 
         // `warmstate.py maybe_compile_and_run`: a cell whose token was
@@ -8183,7 +8222,6 @@ impl<S: JitState> JitDriver<S> {
         #[cfg(feature = "__back-edge-stage-probe")]
         let stage_repeats = back_edge_stage_repeats();
         if let Some(procedure_token) = entry_procedure_token {
-            let mut pre_run = Some(pre_run);
             // warmstate.py maybe_compile_and_run: confirm_enter_jit(*args)
             // with the portal greens then reds first, then unspecialize
             // reds for EnterJitAssembler. Confirm before extracting
@@ -8205,18 +8243,14 @@ impl<S: JitState> JitDriver<S> {
                     .warm_state_ref_for_driver(jd_no)
                     .is_some_and(|warm| warm.has_confirm_enter_jit())
             {
-                let _direct_confirm_roots = direct_live_values
-                    .as_mut()
-                    .map(|values| crate::warmstate::root_confirm_ref_values(values));
-                let confirm_args =
-                    live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs);
-                let confirm_types = self.confirm_enter_jit_green_types(confirm_args);
-                let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
-                if !self.confirm_compiled_entry_for_cell_key(
+                if !self.confirm_enter_jit_arm(
                     green_key,
-                    confirm_args.map(|(v, _)| v),
-                    &confirm_types,
-                    &confirm_reds,
+                    target_pc,
+                    state,
+                    env,
+                    greenargs,
+                    pin_live.as_ref().map(|(_, live)| &**live),
+                    direct_live_values.as_mut(),
                 ) {
                     return None;
                 }
@@ -8227,67 +8261,38 @@ impl<S: JitState> JitDriver<S> {
             // declines, an unpatched token, LABEL-ordered values, a
             // virtualizable driver or a live recording context take the
             // typed path below.
+            // Tracing: `recording_attempt_ptr` is null-tolerant (no
+            // `ensure_attempt` allocation). vinfo stays
+            // `MetaInterp::virtualizable_info` — when `tracing` is None the
+            // idle attempt has `active_jitdriver_sd` cleared, so
+            // `resolve_active_jitdriver_sd_with_vinfo` scans for the first
+            // slot with vinfo. `jitdriver_sd(self.index())` is this portal
+            // only (`dispatch_handle_fail_control`). A novable driver with a
+            // vable sibling (`unpackiterable_driver`) then disagrees, so the
+            // gate keeps the scan. Upstream `maybe_compile_and_run` closes
+            // over `jitdriver_sd.virtualizable_info`.
             if direct_live_values.is_none()
-                && self.attempt().meta.tracing.is_none()
+                && self.recording_attempt_ptr().is_null()
                 && self.attempt().meta.virtualizable_info().is_none()
             {
                 let mut scratch = self.take_entry_scratch_raw();
                 if state.fill_entry_raw_reds(&mut scratch.raw)
                     && procedure_token.inputarg_types().len() <= scratch.raw.len()
                 {
-                    if self.attempt().meta.has_on_compiled_entry() {
-                        self.enter_compiled_entry_hook(green_key, target_pc);
-                    }
-                    if let Some(f) = pre_run.take() {
-                        f();
-                    }
-                    let polled = if self.attempt().meta.result_type == Type::Ref {
-                        self.attempt_mut()
-                            .meta
-                            .poll_raw_ref_finish_raw(&procedure_token, green_key, &scratch.raw)
-                            .map(|addr| addr as i64)
-                    } else {
-                        self.attempt_mut().meta.poll_raw_int_finish_raw(
-                            &procedure_token,
+                    // The caller passes an empty slot; the write below skips dropping the old
+                    // value, so a non-empty slot would leak its procedure token. Checked in release.
+                    assert!(enter.is_none());
+                    std::mem::forget(std::mem::replace(
+                        enter,
+                        Some(EnterJitAssembler {
+                            procedure_token,
                             green_key,
-                            &scratch.raw,
-                        )
-                    };
-                    self.entry_scratch_out(scratch);
-                    return match polled {
-                        Ok(value) => {
-                            // SAFETY: see `dispatch_handle_fail_control`.
-                            // `poll_raw_*_finish_raw` is compiled code.
-                            let attempt = self.ensure_attempt();
-                            unsafe { &mut *attempt }.meta.back_edge_finish = None;
-                            unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
-                            unsafe { &mut *attempt }.meta.single_pass_finish = true;
-                            Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
-                        }
-                        Err(frame) => {
-                            let live_meta = state.build_meta(target_pc, env);
-                            // SAFETY: see `dispatch_handle_fail_control`.
-                            // `build_meta` is a `JitState` callback.
-                            let attempt = self.ensure_attempt();
-                            let control = self.dispatch_handle_fail_control(
-                                attempt,
-                                green_key,
-                                target_pc,
-                                state,
-                                env,
-                                frame,
-                                &live_meta,
-                                None,
-                                0,
-                                portal_rca_enabled(),
-                                &SavedVablePtr::absent(),
-                            );
-                            if let Some(slot) = compiled_meta_out.as_mut() {
-                                **slot = Some(live_meta);
-                            }
-                            control
-                        }
-                    };
+                            target_pc,
+                            scratch: Some(scratch),
+                            typed: None,
+                        }),
+                    ));
+                    return Some(MaybeCompileAndRun::Enter);
                 }
                 self.entry_scratch_out(scratch);
             }
@@ -8445,124 +8450,22 @@ impl<S: JitState> JitDriver<S> {
                     return None;
                 }
             }
-            let live_values = &scratch.live_values;
-
-            if crate::callee_rca_enabled() {
-                let layout = state.state_field_layout();
-                let labels = state.debug_state_live_labels(compiled_meta);
-                let compiled_inputs = self
-                    .attempt()
-                    .meta
-                    .warm_state_ref_for_driver(self.index().unwrap_or(0))
-                    .and_then(|ws| ws.get_compiled(green_key))
-                    .map(|compiled| compiled.inputarg_types().len())
-                    .unwrap_or(0);
-                eprintln!(
-                    "[callee-rca][entry] green_key={green_key} target_pc={target_pc} \
-                     compiled_inputs={} live_values={} layout={:?}",
-                    compiled_inputs,
-                    live_values.len(),
-                    layout,
-                );
-                if let Some(dump) = state.debug_state_fields(compiled_meta) {
-                    eprintln!("[callee-rca][entry-state]\n{dump}");
-                }
-                eprintln!(
-                    "[callee-rca][entry-live]\n{}",
-                    format_rca_live_values(labels.as_deref(), live_values)
-                );
-            }
-
-            if let Some(f) = pre_run.take() {
-                f();
-            }
-
-            // Host entry is dispatch key 0 (`warmstate.py execute_assembler`).
-            let selected_dispatch_key = 0u32;
-            // One read for the pair below. The flag is fixed at process start,
-            // but the compiled run sits between the two sites and is opaque to
-            // the optimizer, so asking twice is two loads and two calls.
-            let portal_rca = portal_rca_enabled();
-            if portal_rca {
-                let labels = state.debug_state_live_labels(compiled_meta);
-                eprintln!(
-                    "[portal-rca][compiled-entry] green_key={green_key} target_pc={target_pc} \
-                     dispatch_key={selected_dispatch_key} live_values={}",
-                    live_values.len()
-                );
-                eprintln!(
-                    "[portal-rca][compiled-entry-live]\n{}",
-                    format_rca_live_values(labels.as_deref(), live_values)
-                );
-            }
-            // Same point the RCA line above reports, but unconditional and
-            // counted: every decline has already returned, and the compiled
-            // body runs on the next statement, so one call here is one entry.
-            // Scoped so the borrow ends before `self.attempt().meta` is taken mutably.
-            self.attempt()
-                .meta
-                .fire_on_compiled_entry(green_key, target_pc);
-
-            // `warmstate.py execute_assembler` reads `jitdriver_sd.result_type`
-            // and returns `DoneWithThisFrameDescrInt` / `DoneWithThisFrameDescrRef`
-            // `get_result`. Host entry is dispatch key 0. Int (and every
-            // non-ref kind) stays on `poll_raw_int_finish`.
-            let polled = if self.attempt().meta.result_type == Type::Ref {
-                self.attempt_mut()
-                    .meta
-                    .poll_raw_ref_finish(&procedure_token, green_key, live_values)
-                    .map(|addr| addr as i64)
-            } else {
-                self.attempt_mut().meta.poll_raw_int_finish(
-                    &procedure_token,
+            assert!(enter.is_none());
+            std::mem::forget(std::mem::replace(
+                enter,
+                Some(EnterJitAssembler {
+                    procedure_token,
                     green_key,
-                    live_values,
-                )
-            };
-            match polled {
-                Ok(value) => {
-                    // SAFETY: see `dispatch_handle_fail_control`.
-                    // `poll_raw_*_finish` is compiled code.
-                    let attempt = self.ensure_attempt();
-                    self.entry_scratch_out(scratch);
-                    unsafe { &mut *attempt }.meta.back_edge_finish = None;
-                    unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
-                    self.restore_trace_vable_ptr(saved_vable_ptr);
-                    if vable.is_some() {
-                        self.sync_after(state, compiled_meta, vable, saved_vable_ptr);
-                    }
-                    // `sync_after` calls `state.sync_named_virtualizable_after_jit`.
-                    self.attempt_mut().meta.single_pass_finish = true;
-                    // `warmstate.py execute_assembler` `DoneWithThisFrameDescr*`
-                    // returns the word. `handle_jitexception` does not read
-                    // green banks on that path.
-                    return Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)));
-                }
-                Err(frame) => {
-                    self.entry_scratch_out(scratch);
-                    // SAFETY: see `dispatch_handle_fail_control`. Nothing
-                    // between the compiled return and this resolve is such
-                    // a call.
-                    let attempt = self.ensure_attempt();
-                    let control = self.dispatch_handle_fail_control(
-                        attempt,
-                        green_key,
-                        target_pc,
-                        state,
-                        env,
-                        frame,
-                        compiled_meta,
-                        vable,
-                        selected_dispatch_key,
-                        portal_rca,
-                        saved_vable_ptr,
-                    );
-                    if let Some(slot) = compiled_meta_out.as_mut() {
-                        **slot = Some(live_meta);
-                    }
-                    return control;
-                }
-            }
+                    target_pc,
+                    scratch: Some(scratch),
+                    typed: Some(TypedExecuteArgs {
+                        descriptor: descriptor_ptr,
+                        saved_vable: saved_vable_root,
+                        live_meta,
+                    }),
+                }),
+            ));
+            return Some(MaybeCompileAndRun::Enter);
         }
 
         // Re-enter the dispatch loop at `target_pc` so the trace HEADS where its
@@ -8597,9 +8500,250 @@ impl<S: JitState> JitDriver<S> {
             None => self.maybe_start_tracing(green_key, greenargs, None, target_pc, state, env),
         };
         if started {
-            return Some(PortalControl::ResumeAt(target_pc));
+            return Some(MaybeCompileAndRun::StartedTracing);
         }
         None
+    }
+
+    /// `warmstate.py execute_assembler`. Runs the token; fail path is
+    /// `compile.py AbstractResumeGuardDescr.handle_fail`.
+    #[inline(never)]
+    fn execute_assembler(
+        &mut self,
+        e: &mut EnterJitAssembler<S>,
+        state: &mut S,
+        env: &S::Env,
+        pre_run: impl FnOnce(),
+        mut compiled_meta_out: Option<&mut Option<S::Meta>>,
+    ) -> Option<PortalControl> {
+        let green_key = e.green_key;
+        let target_pc = e.target_pc;
+        let scratch = e
+            .scratch
+            .take()
+            .expect("maybe_compile_and_run writes Enter before execute_assembler");
+        if let Some(t) = e.typed.as_ref() {
+            if crate::callee_rca_enabled() {
+                self.log_callee_rca_compiled_entry(
+                    green_key,
+                    target_pc,
+                    state,
+                    &t.live_meta,
+                    &scratch.live_values,
+                );
+            }
+        }
+        pre_run();
+        let portal_rca = portal_rca_enabled();
+        if let Some(t) = e.typed.as_ref() {
+            if portal_rca {
+                self.log_portal_rca_compiled_entry(
+                    green_key,
+                    target_pc,
+                    state,
+                    &t.live_meta,
+                    &scratch.live_values,
+                );
+            }
+        }
+        if self.meta_shared.has_on_compiled_entry() {
+            self.enter_compiled_entry_hook(green_key, target_pc);
+        }
+        // `warmspot.py split_graph_and_record_jitdriver` sets `jd.result_type`; `execute_assembler` reads it.
+        let result_is_ref = self.meta_shared.result_type == Type::Ref;
+        let is_typed = e.typed.is_some();
+        // `warmstate.py execute_assembler` closes over `metainterp_sd` /
+        // `cpu`, not a per-attempt MetaInterp. Each `poll_raw_*_finish(_raw)`
+        // only touches `staticdata` (`push_executing_token`,
+        // `remove_executing_token`, `memory_manager.keep_loop_alive`) and
+        // `backend` — the Arcs `new_for_attempt` clones onto every attempt.
+        let polled = match (is_typed, result_is_ref) {
+            (false, true) => self
+                .meta_shared
+                .poll_raw_ref_finish_raw(&e.procedure_token, green_key, &scratch.raw)
+                .map(|addr| addr as i64),
+            (false, false) => self.meta_shared.poll_raw_int_finish_raw(
+                &e.procedure_token,
+                green_key,
+                &scratch.raw,
+            ),
+            (true, true) => self
+                .meta_shared
+                .poll_raw_ref_finish(&e.procedure_token, green_key, &scratch.live_values)
+                .map(|addr| addr as i64),
+            (true, false) => self.meta_shared.poll_raw_int_finish(
+                &e.procedure_token,
+                green_key,
+                &scratch.live_values,
+            ),
+        };
+        self.entry_scratch_out(scratch);
+        match polled {
+            Ok(value) => {
+                // SAFETY: see `dispatch_handle_fail_control`.
+                // `poll_raw_*_finish(_raw)` is compiled code.
+                let attempt = self.ensure_attempt();
+                unsafe { &mut *attempt }.meta.back_edge_finish = None;
+                unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
+                if let Some(t) = e.typed.as_ref() {
+                    self.restore_trace_vable_ptr(&t.saved_vable);
+                    let vable = unsafe { t.descriptor.map(|p| &*p) }
+                        .and_then(JitDriverStaticData::virtualizable);
+                    if vable.is_some() {
+                        self.sync_after(state, &t.live_meta, vable, &t.saved_vable);
+                    }
+                    self.attempt_mut().meta.single_pass_finish = true;
+                } else {
+                    unsafe { &mut *attempt }.meta.single_pass_finish = true;
+                }
+                Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
+            }
+            Err(frame) => {
+                if let Some(t) = e.typed.as_ref() {
+                    let vable = unsafe { t.descriptor.map(|p| &*p) }
+                        .and_then(JitDriverStaticData::virtualizable);
+                    // SAFETY: see `dispatch_handle_fail_control`.
+                    // Typed has nothing between the compiled return and this resolve.
+                    let attempt = self.ensure_attempt();
+                    let control = self.dispatch_handle_fail_control(
+                        attempt,
+                        green_key,
+                        target_pc,
+                        state,
+                        env,
+                        frame,
+                        &t.live_meta,
+                        vable,
+                        0,
+                        portal_rca,
+                        &t.saved_vable,
+                    );
+                    if let Some(slot) = compiled_meta_out.as_mut() {
+                        **slot = Some(t.live_meta.clone());
+                    }
+                    control
+                } else {
+                    let live_meta = state.build_meta(target_pc, env);
+                    let saved_absent = SavedVablePtr::absent();
+                    // SAFETY: see `dispatch_handle_fail_control`.
+                    // Raw `build_meta` is a `JitState` callback.
+                    let attempt = self.ensure_attempt();
+                    let control = self.dispatch_handle_fail_control(
+                        attempt,
+                        green_key,
+                        target_pc,
+                        state,
+                        env,
+                        frame,
+                        &live_meta,
+                        None,
+                        0,
+                        portal_rca,
+                        &saved_absent,
+                    );
+                    if let Some(slot) = compiled_meta_out.as_mut() {
+                        **slot = Some(live_meta);
+                    }
+                    control
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn back_edge_spdiag(&self, target_pc: usize, green_key: u64) {
+        eprintln!(
+            "@@@SPDIAG back_edge target_pc={target_pc} green_key={green_key} has_compiled={}",
+            self.attempt().meta.has_compiled_loop(green_key)
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
+    )]
+    fn confirm_enter_jit_arm(
+        &mut self,
+        green_key: u64,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        greenargs: Option<(&[i64], &[GreenType])>,
+        pin_live: Option<&majit_ir::GreenKey>,
+        direct_live_values: Option<&mut Vec<Value>>,
+    ) -> bool {
+        let _direct_confirm_roots =
+            direct_live_values.map(|values| crate::warmstate::root_confirm_ref_values(values));
+        let confirm_args = live_or_passed_greenargs(pin_live, greenargs);
+        let confirm_types = self.confirm_enter_jit_green_types(confirm_args);
+        let confirm_reds = self.confirm_enter_jit_reds(state, env, target_pc);
+        self.confirm_compiled_entry_for_cell_key(
+            green_key,
+            confirm_args.map(|(v, _)| v),
+            &confirm_types,
+            &confirm_reds,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_callee_rca_compiled_entry(
+        &self,
+        green_key: u64,
+        target_pc: usize,
+        state: &S,
+        compiled_meta: &S::Meta,
+        live_values: &[Value],
+    ) {
+        let layout = state.state_field_layout();
+        let labels = state.debug_state_live_labels(compiled_meta);
+        let compiled_inputs = self
+            .attempt()
+            .meta
+            .warm_state_ref_for_driver(self.index().unwrap_or(0))
+            .and_then(|ws| ws.get_compiled(green_key))
+            .map(|compiled| compiled.inputarg_types().len())
+            .unwrap_or(0);
+        eprintln!(
+            "[callee-rca][entry] green_key={green_key} target_pc={target_pc} \
+             compiled_inputs={} live_values={} layout={:?}",
+            compiled_inputs,
+            live_values.len(),
+            layout,
+        );
+        if let Some(dump) = state.debug_state_fields(compiled_meta) {
+            eprintln!("[callee-rca][entry-state]\n{dump}");
+        }
+        eprintln!(
+            "[callee-rca][entry-live]\n{}",
+            format_rca_live_values(labels.as_deref(), live_values)
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_portal_rca_compiled_entry(
+        &self,
+        green_key: u64,
+        target_pc: usize,
+        state: &S,
+        compiled_meta: &S::Meta,
+        live_values: &[Value],
+    ) {
+        let selected_dispatch_key = 0u32;
+        let labels = state.debug_state_live_labels(compiled_meta);
+        eprintln!(
+            "[portal-rca][compiled-entry] green_key={green_key} target_pc={target_pc} \
+             dispatch_key={selected_dispatch_key} live_values={}",
+            live_values.len()
+        );
+        eprintln!(
+            "[portal-rca][compiled-entry-live]\n{}",
+            format_rca_live_values(labels.as_deref(), live_values)
+        );
     }
 
     #[inline(never)]
@@ -8625,7 +8769,8 @@ impl<S: JitState> JitDriver<S> {
             ),
         };
         let mut compiled_meta_holder = None;
-        let mut control = self.back_edge_internal_control_capture(
+        let mut enter = None;
+        let mut control = match self.maybe_compile_and_run(
             green_key_hash,
             greenargs,
             confirmed,
@@ -8635,10 +8780,18 @@ impl<S: JitState> JitDriver<S> {
             state,
             env,
             direct_live_values,
-            pre_run,
             pin_live,
-            Some(&mut compiled_meta_holder),
-        )?;
+            &mut enter,
+        )? {
+            MaybeCompileAndRun::StartedTracing => return Some(continue_at_pc(target_pc)),
+            MaybeCompileAndRun::Enter => {
+                // SAFETY/invariant: Enter implies `enter` is Some.
+                let e = enter
+                    .as_mut()
+                    .expect("maybe_compile_and_run returned Enter without a payload");
+                self.execute_assembler(e, state, env, pre_run, Some(&mut compiled_meta_holder))?
+            }
+        };
         // `warmspot.py handle_jitexception` keeps the exception and its
         // lists traced while rebuilding portal arguments. A handwritten
         // frontend's build_meta may collect; generated portals build their
@@ -8707,7 +8860,7 @@ impl<S: JitState> JitDriver<S> {
         // `ensure_attempt` SAFETY comments in this file refer here.
         // The caller resolved after compiled code and after any
         // `build_meta`. Uses here (`get_latest_descr`, `with_jitdriver_sd`,
-        // `restore_trace_vable_ptr`, `consume_executed_frame`) do not keep
+        // `restore_trace_vable_ptr_at`, `consume_executed_frame`) do not keep
         // this pointer for a later use after such a call of their own.
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
@@ -8733,7 +8886,10 @@ impl<S: JitState> JitDriver<S> {
                 .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
                 .unwrap_or(false);
             if has_vable {
-                self.restore_trace_vable_ptr(saved_vable_ptr);
+                Self::restore_trace_vable_ptr_at(
+                    Self::recording_attempt_of(attempt),
+                    saved_vable_ptr,
+                );
             }
             return self.handle_fail(
                 attempt,
@@ -8883,20 +9039,28 @@ impl<S: JitState> JitDriver<S> {
         crate::io_buffer::io_buffer_commit();
         let fd: &dyn majit_ir::FailDescr = rgd;
         // SAFETY: see `dispatch_handle_fail_control`. `attempt` is the
-        // pointer that function passed.
+        // pointer that function passed. Snapshot before
+        // `record_guard_failure_event`, which may dangle `attempt`.
+        let diag = unsafe { (*attempt).meta.guard_failure_diag_enabled() };
         unsafe { &mut *attempt }.meta.record_guard_failure_event(
             green_key,
             fd,
             rgd.back_edge_poll
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
-        if crate::majit_log_enabled() || crate::callee_rca_enabled() {
+        let log_rca = crate::majit_log_enabled() || crate::callee_rca_enabled();
+        if log_rca {
             self.log_guard_fail_diag(fd, Some(deadframe), state, compiled_meta);
         }
         // SAFETY: see `dispatch_handle_fail_control`.
-        // `record_guard_failure_event` may call `on_guard_failure`;
-        // `log_guard_fail_diag` may call `state.debug_state_fields`.
-        let attempt = self.ensure_attempt();
+        // The only may-re-enter calls are `on_guard_failure` inside the
+        // cold `record_guard_failure_event_diag` (reached iff
+        // `guard_failure_diag_enabled`) and `log_guard_fail_diag`.
+        let attempt = if diag || log_rca {
+            self.ensure_attempt()
+        } else {
+            attempt
+        };
         // `warmstate.py execute_assembler` / `warmspot.py
         // assembler_call_helper` call `handle_fail(deadframe,
         // metainterp_sd, jitdriver_sd)` with this driver's `jitdriver_sd`.
@@ -9564,9 +9728,11 @@ impl<S: JitState> JitDriver<S> {
         eprintln!("[bh] back_edge_internal: chain resume → {:?}", exception);
     }
 
+    /// `warmspot.py handle_jitexception` reaches `metainterp_sd` as a constant of
+    /// the portal runner, not through a MetaInterp; the builder is sd-level state.
+    #[inline(always)]
     pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
-        self.attempt()
-            .meta
+        self.meta_shared
             .staticdata
             .blackholeinterpbuilder
             .borrow_mut()
@@ -10939,11 +11105,17 @@ impl<S: JitState> JitDriver<S> {
     /// (`tracing` is None) is the common post-warmup case.
     #[inline(always)]
     fn recording_attempt_ptr(&self) -> *mut TraceAttempt<S> {
-        let ptr = self.current_attempt_ptr_or_null();
-        if ptr.is_null() || unsafe { (*ptr).meta.tracing.is_none() } {
+        Self::recording_attempt_of(self.current_attempt_ptr_or_null())
+    }
+
+    /// `recording_attempt_ptr` for a caller that already holds the current
+    /// attempt: non-null only while that attempt is mid-trace.
+    #[inline(always)]
+    fn recording_attempt_of(attempt: *mut TraceAttempt<S>) -> *mut TraceAttempt<S> {
+        if attempt.is_null() || unsafe { (*attempt).meta.tracing.is_none() } {
             return std::ptr::null_mut();
         }
-        ptr
+        attempt
     }
 
     fn sync_before(

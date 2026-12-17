@@ -754,6 +754,7 @@ impl BlackholeInterpreter {
     /// Return a consumed `ContinueRunningNormally` payload to this pooled
     /// frame. Values are cleared immediately; only the six Vec capacities are
     /// retained for the next merge-point decode.
+    #[inline]
     pub(crate) fn recycle_merge_point_args(&mut self, mut args: Box<MergePointArgs>) {
         args.green_int.clear();
         args.green_ref.clear();
@@ -3548,6 +3549,7 @@ impl BlackholeInterpBuilder {
     /// the head of the free list (`release_interp` pushes, `acquire_interp`
     /// pops); the next merge-point decode on that frame reuses the six Vec
     /// capacities instead of allocating them.
+    #[inline]
     pub fn recycle_merge_point_args(&mut self, args: Box<MergePointArgs>) {
         if let Some(head) = self.blackholeinterps.as_mut()
             && head.merge_point_args_scratch.is_none()

@@ -2444,9 +2444,10 @@ pub struct MetaInterp<M: Clone> {
     /// stores that address (`blackhole.py` `self.cpu = codewriter.cpu`).
     pub(crate) backend: std::sync::Arc<BackendImpl>,
     /// Recycled `ContinueRunningNormally` banks for compiled-entry FINISH
-    /// and CRN handoff. `blackhole.py` `recycle_merge_point_args` keeps the
-    /// six Vec capacities on the pooled interpreter; exits that never enter
-    /// the blackhole reuse this buffer the same way.
+    /// and CRN handoff. majit-only capacity reuse standing in for
+    /// `bhimpl_jit_merge_point` allocating fresh lists (the GC reclaims them
+    /// after `handle_jitexception` unpacks them). Exits that skip blackhole
+    /// reuse this buffer the same way.
     pub(crate) portal_resume_scratch: crate::jitexc::ContinueRunningNormallyArgs,
     /// Recycled terminal blackhole banks for guard-failure resume.
     /// Capacity reuse for the terminal banks, same role as the CRN scratch.
@@ -4491,6 +4492,13 @@ impl<M: Clone> MetaInterp<M> {
         // the already-executed prefix of the trace. Any traced I/O in that
         // prefix is semantically committed and must survive deoptimization.
         io_buffer::io_buffer_commit();
+    }
+
+    /// Whether `record_guard_failure_event` reaches its cold `_diag` arm
+    /// (which calls the `on_guard_failure` hook).
+    #[inline(always)]
+    pub(crate) fn guard_failure_diag_enabled(&self) -> bool {
+        self.guard_failure_diag_enabled
     }
 
     /// `back_edge_poll` splits the total: a failing eval-breaker poll left
