@@ -4,6 +4,8 @@
 """Mixed machine-int/rbigint paths used by PyPy's longobject descriptors."""
 
 import gc
+import math
+from decimal import Decimal
 
 
 BIG = (1 << 4095) + (1 << 2001) + 0x123456789
@@ -78,6 +80,10 @@ def clone_prebuilt_zero(rounds):
 assert clone_prebuilt_zero(20_000) == 0
 
 
+for _ in range(1040):
+    assert (0.5).as_integer_ratio() == (1, 2)
+
+
 def shift_guards(rounds):
     x = -BIG
     negative_count_seen = False
@@ -132,5 +138,43 @@ def fitting_results(rounds):
 
 
 assert fitting_results(20_000) == 489_509_669
+
+
+def _ratio_partials(data):
+    partials = {}
+    get = partials.get
+    for x in data:
+        n, d = x.as_integer_ratio()
+        partials[d] = get(d, 0) + n
+    return partials
+
+
+# Mixed 1e-100 / 1.0 / -1.0: the compiled loop specialises one to_pyint arm
+# and resume of the other used to hand RootedItems::take a portal code
+# object. 500 repeats is enough to compile and still fail before the erase.
+p = _ratio_partials([1e-100, 1.0, 1e-100, -1.0] * 500)
+assert len(p) == 2
+assert sorted(p)[0] == 1
+
+
+# Decimal.as_integer_ratio: a walker cut of a nested `_match_signature`
+# helper used to leave a dead box in the child MIFrame register file
+# (`encoding dead box` at arraylen_gc).
+def decimal_as_integer_ratio_loop(max_coeff, exp_lo, exp_hi):
+    n = 0
+    for exp in range(exp_lo, exp_hi):
+        for coeff in range(max_coeff):
+            for sign in "+", "-":
+                n += 1
+                d = Decimal("%s%dE%d" % (sign, coeff, exp))
+                p, q = d.as_integer_ratio()
+                assert q > 0
+                assert math.gcd(p, q) == 1
+                assert Decimal(p) / Decimal(q) == d
+    return n
+
+
+assert decimal_as_integer_ratio_loop(200, -4, 2) == 2400
+
 
 print("OK")

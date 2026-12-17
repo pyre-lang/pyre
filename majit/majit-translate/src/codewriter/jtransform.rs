@@ -9128,6 +9128,135 @@ impl<'a> Transformer<'a> {
         }
     }
 
+    /// `std::alloc::alloc` / `alloc_zeroed`. The rtyped leftover is a
+    /// graph-less `direct_call` of `functionptr_with_external_name`.
+    /// Residualize the published `ll_std_alloc[_zeroed]` helper with
+    /// both Layout words (`__pos_0` size, `__pos_1` align). The helper
+    /// uses the Rust global allocator; `flavor='raw'` mallocs keep
+    /// `ll_raw_malloc_fixedsize*`.
+    ///
+    /// `result_ty` is the original call's result kind. `alloc_zeroed`
+    /// may already sit in the ref bank (`SomePtr` / `residual_call_*_r`);
+    /// keep that stamp so a join at `r0` stays `ref_return`.
+    fn rewrite_std_alloc_raw(
+        &mut self,
+        op: &SpaceOperation,
+        target: &CallTarget,
+        args: &[crate::flowspace::model::Variable],
+        result_ty: &ValueType,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+    ) -> RewriteResult {
+        let Some(layout) = args.first() else {
+            return RewriteResult::Keep;
+        };
+        let layout = resolve_alias(layout, &self.aliases);
+        let zero = matches!(
+            target,
+            CallTarget::FunctionPath { segments, .. }
+                if segments.last().map(String::as_str) == Some("alloc_zeroed")
+        );
+        let owner = match defining_op(graph, &layout).map(|def| &def.kind) {
+            Some(OpKind::New { owner, .. }) => owner.clone(),
+            _ => "alloc::layout::Layout".to_string(),
+        };
+        let (size_var, mut ops) =
+            self.emit_layout_word_getfield(graph, graph_name, &layout, "__pos_0", &owner);
+        let (align_var, align_ops) =
+            self.emit_layout_word_getfield(graph, graph_name, &layout, "__pos_1", &owner);
+        ops.extend(align_ops);
+        match self
+            .rewrite_ll_std_alloc_call(op, graph_name, graph, size_var, align_var, zero, result_ty)
+        {
+            RewriteResult::Replace(residual) => {
+                ops.extend(residual);
+                RewriteResult::Replace(ops)
+            }
+            other => other,
+        }
+    }
+
+    fn emit_layout_word_getfield(
+        &mut self,
+        graph: &mut FunctionGraph,
+        graph_name: &str,
+        layout: &crate::flowspace::model::Variable,
+        field_name: &'static str,
+        owner: &str,
+    ) -> (crate::flowspace::model::Variable, Vec<SpaceOperation>) {
+        let word = self.fresh_synthetic_variable_typed(
+            graph,
+            crate::codewriter::type_state::ConcreteType::Signed,
+        );
+        let mut field = FieldDescriptor::new(field_name, Some(owner.to_string()));
+        field = field.with_owner_id(majit_ir::descr::struct_id_for_name(owner));
+        field = field.with_owner_declared_gc(Some(true));
+        let get_word = SpaceOperation {
+            result: Some(word.clone()),
+            kind: OpKind::FieldRead {
+                base: layout.clone(),
+                field: field.clone(),
+                ty: ValueType::Int,
+                pure: true,
+            },
+        };
+        let ops =
+            match self.rewrite_op_getfield(&get_word, &field, &ValueType::Int, graph_name, graph) {
+                RewriteResult::Replace(field_ops) => field_ops,
+                RewriteResult::Keep | RewriteResult::Identity(_) | RewriteResult::Constant(_) => {
+                    vec![get_word]
+                }
+            };
+        (word, ops)
+    }
+
+    /// Residual `ll_std_alloc` / `ll_std_alloc_zeroed` via
+    /// `_handle_oopspec_call`. Both words are Signed SSA values.
+    fn rewrite_ll_std_alloc_call(
+        &mut self,
+        op: &SpaceOperation,
+        graph_name: &str,
+        graph: &mut FunctionGraph,
+        size_var: crate::flowspace::model::Variable,
+        align_var: crate::flowspace::model::Variable,
+        zero: bool,
+        result_ty: &ValueType,
+    ) -> RewriteResult {
+        let leaf = if zero {
+            "ll_std_alloc_zeroed"
+        } else {
+            "ll_std_alloc"
+        };
+        let target = CallTarget::function_path(["majit_rlib", "rffi", leaf]);
+        let call = SpaceOperation {
+            result: op.result.clone(),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: vec![
+                    LinkArg::Value(size_var.clone()),
+                    LinkArg::Value(align_var.clone()),
+                ],
+                result_ty: result_ty.clone(),
+            },
+        };
+        match self._handle_oopspec_call(
+            graph,
+            &call,
+            &target,
+            &[size_var, align_var],
+            result_ty,
+            graph_name,
+            OopSpecIndex::None,
+            None,
+            None,
+        ) {
+            RewriteResult::Replace(ops) => RewriteResult::Replace(ops),
+            RewriteResult::Identity(_) | RewriteResult::Constant(_) | RewriteResult::Keep => {
+                panic!("ll_std_alloc residual of {target} did not rewrite to a direct call")
+            }
+        }
+    }
+
     /// Constant-size form of [`Self::rewrite_ll_raw_malloc_call`].
     /// Without CallControl the oopspec residual cannot be built; leave
     /// the original op (unit tests construct graphs without one).
@@ -14865,6 +14994,14 @@ impl<'a> Transformer<'a> {
             && let Some(cc) = self.callcontrol.as_deref_mut()
         {
             let _ = crate::codewriter::get_raw_address::ll_get_raw_address_of_string_path(cc);
+        }
+        // `std::alloc::alloc` / `alloc_zeroed` (`cutover.rs`
+        // `is_std_alloc_raw`): `rtype_std_alloc_raw` left a graph-less
+        // `direct_call`. Residualize `ll_std_alloc[_zeroed]` before
+        // `guess_call_kind` so the funcptr is a published HELPER_FNADDRS
+        // row (`blackhole.py` can run every jitcode).
+        if call_target_is_std_alloc_raw(target) && self.callcontrol.is_some() && !args.is_empty() {
+            return self.rewrite_std_alloc_raw(op, target, args, result_ty, graph_name, graph);
         }
         // RPython: guess_call_kind(op) → dispatch to handle_*_call;
         if self.callcontrol.is_some() {
@@ -23118,14 +23255,18 @@ fn newlist_typed_items_block_from_call(op: &SpaceOperation) -> Option<NewlistCle
     else {
         return None;
     };
-    if !crate::front::mir::type_spelling_is_typed_items_block(owner) {
+    let float = owner == LIST_FLOAT_ITEMS_ARRAY
+        || matches!(
+            target,
+            CallTarget::FunctionPath { segments, .. }
+                if segments.last().map(String::as_str) == Some("float_ll_newlist")
+        );
+    if owner != LIST_INT_ITEMS_ARRAY
+        && owner != LIST_FLOAT_ITEMS_ARRAY
+        && !crate::front::mir::type_spelling_is_typed_items_block(owner)
+    {
         return None;
     }
-    let float = matches!(
-        target,
-        CallTarget::FunctionPath { segments, .. }
-            if segments.last().map(String::as_str) == Some("float_ll_newlist")
-    );
     let (item_ty, array_type_id) = if float {
         (ValueType::Float, LIST_FLOAT_ITEMS_ARRAY)
     } else {
@@ -23708,6 +23849,19 @@ fn raw_malloc_varsize_char_with_length_extra_item_leaf(
             "raw_malloc_varsize_zero_with_length_extra_item_add_memory_pressure_no_track_allocation"
         }
     }
+}
+
+/// `cutover.rs` `is_std_alloc_raw`, including a Charon crate-root prefix
+/// (`front::mir::lltype::is_std_alloc_raw_name_path`).
+fn call_target_is_std_alloc_raw(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    if crate::translator::rtyper::cutover::is_std_alloc_raw(segments) {
+        return true;
+    }
+    let n = segments.len();
+    n >= 3 && crate::translator::rtyper::cutover::is_std_alloc_raw(&segments[n - 3..])
 }
 
 /// `jtransform.py _rewrite_raw_malloc` + `support.py
@@ -50405,6 +50559,163 @@ mod tests {
                 op.result.as_ref() == Some(size) && matches!(op.kind, OpKind::ConstInt(8))
             }),
             "layout.size 8 is the size argument, ops {ops:?}"
+        );
+    }
+
+    fn std_alloc_rewrite(
+        segments: &[&str],
+        result_ty: ValueType,
+        result_kind: ConcreteType,
+    ) -> (
+        Vec<SpaceOperation>,
+        char,
+        String,
+        crate::flowspace::model::Variable,
+        crate::flowspace::model::Variable,
+    ) {
+        let config = GraphTransformConfig::default();
+        let mut cc = crate::call::CallControl::new();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let mut graph = FunctionGraph::new("std_alloc");
+        let layout = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let result = graph.alloc_value_var_with_type(result_kind);
+        let target = CallTarget::function_path(segments.iter().copied());
+        let op = SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![layout.clone()]),
+                result_ty: result_ty.clone(),
+            },
+        };
+        let RewriteResult::Replace(ops) = transformer.rewrite_op_direct_call(
+            &op,
+            &target,
+            std::slice::from_ref(&layout),
+            &result_ty,
+            "std_alloc",
+            &mut graph,
+        ) else {
+            panic!("std.alloc.alloc must residualize ll_std_alloc, segments={segments:?}");
+        };
+        let (funcptr, args_i, kind) = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::CallResidual {
+                    funcptr,
+                    args_i,
+                    result_kind,
+                    ..
+                } => Some((funcptr.clone(), args_i.clone(), *result_kind)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected CallResidual, ops {ops:?}"));
+        let path = match &funcptr {
+            CallFuncPtr::Target(t) => t.to_string(),
+            CallFuncPtr::Value(v) => ops
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::ConstFnAddr { path, .. } if op.result.as_ref() == Some(v) => {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("funcptr Value has ConstFnAddr, ops {ops:?}")),
+        };
+        let [size, align] = args_i.as_slice() else {
+            panic!("std alloc residual takes Layout size and align, got {args_i:?}");
+        };
+        (ops, kind, path, size.clone(), align.clone())
+    }
+
+    /// Leftover `direct_call` of foreign `alloc_zeroed` residualizes the
+    /// published `ll_std_alloc_zeroed` helper. Size is `Layout.__pos_0`,
+    /// align is `Layout.__pos_1`.
+    #[test]
+    fn std_alloc_zeroed_residualizes_bound_ll_std_alloc_zeroed() {
+        for segments in [
+            &["alloc_zeroed"][..],
+            &["std", "alloc", "alloc_zeroed"][..],
+            &["alloc", "alloc", "alloc_zeroed"][..],
+        ] {
+            let (ops, kind, path, size, align) =
+                std_alloc_rewrite(segments, ValueType::Int, ConcreteType::Signed);
+            assert_eq!(
+                kind, 'i',
+                "Address result stays int-kind, segments={segments:?}"
+            );
+            assert!(
+                path.ends_with("ll_std_alloc_zeroed"),
+                "residual is ll_std_alloc_zeroed, got {path}, segments={segments:?}"
+            );
+            assert!(
+                helper_fnaddr_publishes("majit_rlib::rffi::ll_std_alloc_zeroed")
+                    || path.ends_with("ll_std_alloc_zeroed"),
+                "ll_std_alloc_zeroed is a published HELPER_FNADDRS row"
+            );
+            assert!(
+                !ops.iter().any(|op| match &op.kind {
+                    OpKind::ConstFnAddr { path, symbolic, .. } => {
+                        *symbolic
+                            && path.contains("alloc_zeroed")
+                            && !path.contains("ll_std_alloc_zeroed")
+                    }
+                    _ => false,
+                }),
+                "alloc_zeroed must not remain a symbolic funcptr, ops {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|op| {
+                    op.result.as_ref() == Some(&size)
+                        && matches!(
+                            &op.kind,
+                            OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+                        )
+                }),
+                "size is getfield of Layout.__pos_0, ops {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|op| {
+                    op.result.as_ref() == Some(&align)
+                        && matches!(
+                            &op.kind,
+                            OpKind::FieldRead { field, .. } if field.name == "__pos_1"
+                        )
+                }),
+                "align is getfield of Layout.__pos_1, ops {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn std_alloc_residualizes_bound_ll_std_alloc() {
+        let (ops, kind, path, _, _) = std_alloc_rewrite(
+            &["std", "alloc", "alloc"],
+            ValueType::Int,
+            ConcreteType::Signed,
+        );
+        assert_eq!(kind, 'i', "Address result stays int-kind, ops {ops:?}");
+        assert!(
+            path.ends_with("ll_std_alloc") && !path.ends_with("ll_std_alloc_zeroed"),
+            "residual is ll_std_alloc, got {path}"
+        );
+        assert!(
+            helper_fnaddr_publishes("majit_rlib::rffi::ll_std_alloc")
+                || path.ends_with("ll_std_alloc"),
+            "ll_std_alloc is a published HELPER_FNADDRS row"
+        );
+    }
+
+    /// `malloc_raw_zeroed` joins `get_empty_storage` at `r0`
+    /// (`residual_call_*_r` / `ref_return`). Keep the original result kind.
+    #[test]
+    fn std_alloc_zeroed_ref_result_keeps_ref_kind() {
+        let (ops, kind, path, _, _) =
+            std_alloc_rewrite(&["alloc_zeroed"], ValueType::Ref(None), ConcreteType::GcRef);
+        assert_eq!(kind, 'r', "ref-bank alloc_zeroed stays ref, ops {ops:?}");
+        assert!(
+            path.ends_with("ll_std_alloc_zeroed"),
+            "residual is ll_std_alloc_zeroed, got {path}"
         );
     }
 

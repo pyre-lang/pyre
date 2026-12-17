@@ -13361,9 +13361,10 @@ fn lower_unstructured_body(
         // header.  In-place `same_as`; no new blocks.
         let _from_raw_parts_rewritten =
             crate::front::from_raw_parts::rewire_from_raw_parts_sites(&mut lo.graph);
-        // Word-sized `saturating_mul` clamp (`front::saturating_mul`) splits
-        // the residual call into `lo = a * b; hi = uint_mul_high(a, b); if
-        // ne(hi, 0) { MAX } else { lo }`.  Same fail-safe as add.
+        // Word-sized `saturating_mul` clamp (`front::saturating_mul`):
+        // unsigned splits into `lo = a * b; hi = uint_mul_high; if ne(hi, 0)
+        // { MAX } else { lo }`; signed is `mul_ovf` + OverflowError MIN/MAX
+        // by operand sign xor. Same fail-safe as add.
         let _saturating_mul_rewritten = if lo.saturating_mul_sites.is_empty() {
             0
         } else {

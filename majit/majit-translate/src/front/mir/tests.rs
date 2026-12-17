@@ -16202,6 +16202,7 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
         trait_impls,
         false,
         None,
+        None,
     )
 }
 
@@ -16224,6 +16225,29 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_dest(
         Vec::new(),
         temp_dest,
         const_arg,
+        None,
+    )
+}
+
+pub(in crate::front::mir) fn std_extern_call_fixture_with_callee_arg_tys(
+    caller_name: &str,
+    callee_name: &[&str],
+    caller_arg_tys: &[serde_json::Value],
+    callee_arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+) -> Llbc {
+    std_extern_call_fixture_with_types_and_traits_dest(
+        caller_name,
+        callee_name,
+        caller_arg_tys,
+        dest_ty,
+        type_decls,
+        Vec::new(),
+        Vec::new(),
+        false,
+        None,
+        Some(callee_arg_tys),
     )
 }
 
@@ -16237,6 +16261,7 @@ fn std_extern_call_fixture_with_types_and_traits_dest(
     trait_impls: Vec<serde_json::Value>,
     temp_dest: bool,
     const_arg: Option<usize>,
+    callee_arg_tys: Option<&[serde_json::Value]>,
 ) -> Llbc {
     let span = || {
         serde_json::json!({
@@ -16393,12 +16418,13 @@ fn std_extern_call_fixture_with_types_and_traits_dest(
             }
         }
     });
+    let callee_inputs = callee_arg_tys.unwrap_or(arg_tys);
     let callee = serde_json::json!({
         "def_id": 1,
         "item_meta": item_meta(callee_name, false),
         "signature": {
             "is_unsafe": true,
-            "inputs": arg_tys.to_vec(),
+            "inputs": callee_inputs.to_vec(),
             "output": dest_ty.clone()
         },
         "body": "Opaque"
@@ -20278,6 +20304,112 @@ fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
     assert!(
         disc_reads >= 1 && payload_reads >= 1,
         "tagged Option::as_ref is disc + payload; disc={disc_reads} payload={payload_reads} graph={}",
+        graph.dump()
+    );
+}
+
+/// Niche `Option<&mut Thin>::as_mut` is identity on the nullable pointer
+/// word, not a residual `option::Option::as_mut`. The FunDecl is Opaque
+/// (`call.py guess_call_kind`). A tagged `Option<RawStruct>` still takes
+/// the disc / payload / null diamond (`tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond`).
+#[test]
+fn niche_option_as_mut_of_mut_ref_is_identity() {
+    use crate::model::{CallTarget, OpKind};
+
+    let thin_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let thin = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let mut_ref = serde_json::json!({"Ref": ["Erased", thin_adt.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let option_mut = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Mut"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", mut_ref.clone(), "Mut"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_mut = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_mut"],
+        vec![option_mut.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "niche_option_as_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_mut.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_mut)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_mut)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), thin, payload], vec![caller, as_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "niche_option_as_mut")
+        .expect("lower niche Option::as_mut");
+    let residual_as_mut = window_graph_ops(&graph).iter().any(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some("as_mut"),
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == "as_mut",
+        _ => false,
+    });
+    assert!(
+        !residual_as_mut,
+        "niche Option::as_mut must not residualize; graph={}",
+        graph.dump()
+    );
+    let disc_reads = window_graph_ops(&graph)
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )
+        })
+        .count();
+    assert_eq!(
+        disc_reads,
+        0,
+        "niche Option::as_mut is identity, not a disc diamond; graph={}",
         graph.dump()
     );
 }
@@ -27156,7 +27288,8 @@ fn object_gcarray_to_vec_calls_native_copy() {
     assert!(
         ops.iter().any(|op| matches!(&op.kind,
         OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
-            if segments.join("::") == "pyre_interpreter::argument::copy_object_slice"
+            if segments.join("::")
+                == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
                 && args.len() == 1)),
         "native copy missing: {ops:?}"
     );
@@ -27165,6 +27298,127 @@ fn object_gcarray_to_vec_calls_native_copy() {
             .any(|op| call_is_leaf(op, "ll_vec_newemptylist_r")
                 || call_is_leaf(op, "ll_vec_extend_r")),
         "copy must execute natively: {ops:?}"
+    );
+}
+
+/// Residual by-value `Vec<PyObjectRef>` formal with a list-row actual:
+/// `rlist.py` `ll_copy` / `copy_object_slice` before the call.
+#[test]
+fn by_value_object_vec_arg_copies_list_row() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let slice = serde_json::json!({
+        "Ref": ["_", {"Slice": [objptr, null]}, "Shared"]
+    });
+    let llbc = std_extern_call_fixture_with_callee_arg_tys(
+        "call_tuple_new_from_list_row",
+        &["pyre_object", "tupleobject", "w_tuple_new"],
+        &[slice],
+        &[vec_ty.clone()],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_list_row")
+        .expect("lower list-row arg to by-value object Vec");
+    let ops = graph_ops(&graph);
+    let marshal_i = ops.iter().position(|op| {
+        matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+            if segments.join("::")
+                == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                && args.len() == 1)
+    });
+    let marshal_src = marshal_i.and_then(|i| match &ops[i].kind {
+        OpKind::Call { args, .. } => args.first().and_then(|a| a.as_variable()).cloned(),
+        _ => None,
+    });
+    assert!(marshal_i.is_some(), "list-row Vec arg must copy: {ops:?}");
+    let callee_i = ops.iter().position(|op| {
+        matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+            if segments.ends_with(&["w_tuple_new".to_string()]))
+    });
+    assert!(callee_i.is_some(), "callee call missing: {ops:?}");
+    let src = marshal_src.expect("marshal source");
+    let keep_i = ops
+        .iter()
+        .position(|op| window_keepalive_operand(&op.kind) == Some(&src));
+    assert!(
+        keep_i.is_some(),
+        "GcArray source must keepalive_until_here across the callee: {ops:?}"
+    );
+    let marshal_i = marshal_i.unwrap();
+    let callee_i = callee_i.unwrap();
+    let keep_i = keep_i.unwrap();
+    assert!(
+        marshal_i < callee_i && callee_i < keep_i,
+        "copy, callee, keepalive order: {marshal_i} {callee_i} {keep_i}"
+    );
+}
+
+/// `RootedItems::take` dest is itself `Vec<PyObjectRef>`. FUNC.RESULT
+/// stamps `rust_vec_item_kind`; that stamp is not a native header.
+#[test]
+fn by_value_object_vec_arg_copies_vec_typed_actual() {
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let named = |path: &[&str], def_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(path)),
+            "kind": {"Struct": []}
+        })
+    };
+    let obj_adt = serde_json::json!({
+        "Adt": {"id": 1, "generics": generics(vec![])}
+    });
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let llbc = std_extern_call_fixture_with_callee_arg_tys(
+        "call_tuple_new_from_vec",
+        &["pyre_object", "tupleobject", "w_tuple_new"],
+        &[vec_ty.clone()],
+        &[vec_ty.clone()],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["PyObject"], 1)],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_tuple_new_from_vec")
+        .expect("lower Vec-typed arg to by-value object Vec");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind,
+        OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, args, .. }
+            if {
+                let path = segments.join("::");
+                (path
+                    == "majit_rlib::lltypesystem::rffi::object_gcarray_to_raw_vec_header"
+                    || path
+                        == "majit_rlib::lltypesystem::rffi::rust_vec_header_to_raw_owned")
+                    && args.len() == 1
+            })),
+        "Vec-typed interned actual must marshal: {ops:?}"
     );
 }
 

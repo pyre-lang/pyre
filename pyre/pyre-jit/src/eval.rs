@@ -12361,6 +12361,36 @@ fn cancel_drain_tracing(
     Some(run_blackhole_interp_to_cancel_tracing(meta, stb))
 }
 
+/// `warmspot.py handle_jitexception` `ContinueRunningNormally` →
+/// `portal_ptr(*args)` for `_do_extend_jitdriver`.
+///
+/// Extracted reds are `save_point`, `items_slot`, `root_base`, `count`
+/// (`jd3_live_values_at`). Re-entering the portal re-reads
+/// `type(w_list.strategy)` at the merge point. Continuing the assembler
+/// token the door entered would keep the starting greens.
+fn list_extend_portal_ptr_from_reds(
+    red_int: &[i64],
+    greenkey: pyre_object::PyObjectRef,
+) -> Option<Result<i64, pyre_interpreter::error::PyError>> {
+    let list_slot = red_int.get(1).copied()? as usize;
+    let root_base = red_int.get(2).copied()? as usize;
+    let count = red_int.get(3).copied()?;
+    let greenkey = if greenkey.is_null() {
+        pyre_object::gc_roots::shadow_stack_get(root_base + 2)
+    } else {
+        greenkey
+    };
+    let w_iterator = pyre_object::gc_roots::shadow_stack_get(root_base);
+    let w_list = pyre_object::gc_roots::shadow_stack_get(list_slot);
+    if greenkey.is_null() || w_iterator.is_null() || w_list.is_null() {
+        return None;
+    }
+    Some(
+        pyre_interpreter::type_methods::list_extend_portal(greenkey, w_iterator, w_list)
+            .map(|n| count + n),
+    )
+}
+
 /// Drive one jd3 trace of `list_extend_portal`. Residuals run on the live
 /// iterator and list, `CloseLoop` compiles, `RunCompiled` enters.
 /// A compiled finish returns `DoneWithThisFrameInt`
@@ -12467,6 +12497,10 @@ fn drive_list_extend_trace(
         // Compiled FINISH / bridge `Finished` close `list_extend_portal`
         // `_roots` (`root_scope_close_word`). Guard exits leave it open.
         let mut portal_scope_open = true;
+        // `warmspot.py handle_jitexception` `ContinueRunningNormally`
+        // re-enters `portal_ptr`; do not `continue` this assembler's token.
+        let mut crn_red_int: Option<Vec<i64>> = None;
+        let mut crn_greenkey = pyre_object::PY_NULL;
         loop {
             let Some((
                 is_finish,
@@ -12561,20 +12595,17 @@ fn drive_list_extend_trace(
             ) {
                 Some(crate::call_jit::BridgeResolution::CompiledContinueLive(live)) => {
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
-                    // `ContinueRunningNormally`: the portal re-enters with
-                    // the reds the exception carries.
-                    if let Some(root_base) = live.iter().find_map(|v| match v {
-                        majit_ir::Value::Int(i) => Some(*i),
-                        _ => None,
-                    }) {
-                        if let Some(count) = live.get(3).and_then(|v| match *v {
-                            majit_ir::Value::Int(i) => Some(i),
+                    // `ContinueRunningNormally`: `portal_ptr(*args)`.
+                    let reds: Vec<i64> = live
+                        .iter()
+                        .filter_map(|v| match v {
+                            majit_ir::Value::Int(i) => Some(*i),
                             _ => None,
-                        }) {
-                            live_values =
-                                pyre_jit_trace::extend_state::jd3_live_values_at(root_base, count);
-                            continue;
-                        }
+                        })
+                        .collect();
+                    if reds.len() >= 4 {
+                        crn_red_int = Some(reds);
+                        break;
                     }
                 }
                 Some(crate::call_jit::BridgeResolution::Finished(cv)) => {
@@ -12624,18 +12655,18 @@ fn drive_list_extend_trace(
             match bh {
                 crate::call_jit::BlackholeResult::ContinueRunningNormally {
                     red_int,
+                    green_ref,
                     red_ref: _,
                     red_float: _,
                     ..
                 } => {
                     // `warmspot.py` `handle_jitexception` / `jitexc.py`
-                    // `ContinueRunningNormally`: the portal re-enters with
-                    // the reds the exception carries.
-                    if let (Some(&root_base), Some(&count)) = (red_int.first(), red_int.get(3)) {
-                        live_values =
-                            pyre_jit_trace::extend_state::jd3_live_values_at(root_base, count);
+                    // `ContinueRunningNormally`: `portal_ptr(*args)`.
+                    if red_int.len() >= 4 {
+                        crn_greenkey = green_ref.first().copied().unwrap_or(pyre_object::PY_NULL);
+                        crn_red_int = Some(red_int);
                     }
-                    continue;
+                    break;
                 }
                 crate::call_jit::BlackholeResult::ExitFrameWithExceptionRef(err) => {
                     let (stop, err) = err.matches_stop_iteration_keep();
@@ -12658,6 +12689,23 @@ fn drive_list_extend_trace(
                 }
                 crate::call_jit::BlackholeResult::BailToInterpreter => break,
             }
+        }
+        if let Some(reds) = crn_red_int.take() {
+            if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
+                let (stop, err) = err.matches_stop_iteration_keep();
+                if !stop {
+                    drop(driver);
+                    return Some(Err(err));
+                }
+            }
+            crate::call_jit::drain_backend_jit_exc();
+            driver.clear_exception();
+            crate::call_jit::clear_residual_call_exception();
+            majit_metainterp::blackhole::GUARD_EXC_VALUE.with(|c| c.set(0));
+            pyre_interpreter::eval::set_in_flight_exception(pyre_object::PY_NULL);
+            pyre_interpreter::call::clear_call_error();
+            drop(driver);
+            return list_extend_portal_ptr_from_reds(&reds, crn_greenkey);
         }
         if let Err(err) = pyre_interpreter::stack_check::drain_jit_pending_exception() {
             let (stop, err) = err.matches_stop_iteration_keep();

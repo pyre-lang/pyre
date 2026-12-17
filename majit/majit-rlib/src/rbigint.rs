@@ -581,6 +581,17 @@ pub const RBIGINT_PAIR_SIZE: usize = std::mem::size_of::<RBigIntPair>();
 pub const RBIGINT_PAIR_ITEM0_OFFSET: usize = std::mem::offset_of!(RBigIntPair, item0);
 pub const RBIGINT_PAIR_ITEM1_OFFSET: usize = std::mem::offset_of!(RBigIntPair, item1);
 
+/// Residual ABI of a native `(RBigInt, RBigInt)`.
+///
+/// `rtuple.py` `newtuple` / `jit_bigint_divmod` return one `tuple2` GCREF so
+/// the trace can `getfield_gc_r` each interned half. `residual_value_to_word`
+/// would box the 32-byte by-value pair; `getfield` of `__pos_0` then loads
+/// `_digits` as if it were that GCREF.
+#[inline]
+pub fn residual_rbigint_pair_to_word(value: (RBigInt, RBigInt)) -> i64 {
+    alloc_rbigint_pair_nursery_collecting(value.0, value.1) as usize as i64
+}
+
 impl Clone for RBigInt {
     fn clone(&self) -> Self {
         // Python assignment shares an immutable `rbigint` object.  A clone of

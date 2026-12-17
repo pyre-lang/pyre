@@ -6775,6 +6775,20 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "majit_rlib::ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation",
         majit_rlib::rffi::ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation,
     );
+    // `std::alloc::alloc` / `alloc_zeroed`. Size and align are the Layout
+    // words. flavor='raw' keeps the `ll_raw_malloc_fixedsize*` rows above.
+    cpa2!(
+        &mut entries,
+        "majit_rlib::rffi::ll_std_alloc",
+        "majit_rlib::ll_std_alloc",
+        majit_rlib::rffi::ll_std_alloc,
+    );
+    cpa2!(
+        &mut entries,
+        "majit_rlib::rffi::ll_std_alloc_zeroed",
+        "majit_rlib::ll_std_alloc_zeroed",
+        majit_rlib::rffi::ll_std_alloc_zeroed,
+    );
     cpa3!(
         &mut entries,
         "majit_rlib::rffi::ll_raw_malloc_varsize",
@@ -13789,6 +13803,24 @@ mod tests {
         let handle_alloc = handle_alloc_error_word_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["alloc::alloc::handle_alloc_error"], handle_alloc);
         assert_eq!(bindings["handle_alloc_error"], handle_alloc);
+        let std_alloc = occupied_published_addr(
+            "majit_rlib::rffi::ll_std_alloc",
+            majit_rlib::rffi::ll_std_alloc as *const () as usize as i64,
+        );
+        assert_eq!(bindings["majit_rlib::rffi::ll_std_alloc"], std_alloc);
+        assert_eq!(bindings["majit_rlib::ll_std_alloc"], std_alloc);
+        let std_alloc_zeroed = occupied_published_addr(
+            "majit_rlib::rffi::ll_std_alloc_zeroed",
+            majit_rlib::rffi::ll_std_alloc_zeroed as *const () as usize as i64,
+        );
+        assert_eq!(
+            bindings["majit_rlib::rffi::ll_std_alloc_zeroed"],
+            std_alloc_zeroed
+        );
+        assert_eq!(
+            bindings["majit_rlib::ll_std_alloc_zeroed"],
+            std_alloc_zeroed
+        );
     }
 
     /// `#[pyre_class]` `allocate` / `allocate_stable` emit a word-ABI

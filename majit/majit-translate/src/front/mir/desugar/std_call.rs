@@ -11266,14 +11266,15 @@ impl<'a> Lowering<'a> {
             && tyref_raw_ptr_pointee_is_string_value(dest_ty, self.llbc)
     }
 
-    /// `Option::as_ref` / `Option::<&T>::copied` /
+    /// `Option::as_ref` / `Option::as_mut` / `Option::<&T>::copied` /
     /// `Option::<T: Clone>::cloned` — changes only whether a pointer-niche
     /// payload is borrowed or read through that borrow.  In the lifted value
-    /// model a `&T` and a pointer-shaped `T` are the same one GC pointer word
-    /// (`slice_first`'s payload note: the front has no pointer-to-slot op, so a
-    /// `.first()` payload is already the element VALUE, and `Option<&T>` /
-    /// `Option<T>` share the niche discriminant + one-word representation), so
-    /// all three are identities on the receiver.  All three are gated to a
+    /// model a `&T` / `&mut T` and a pointer-shaped `T` are the same one GC
+    /// pointer word (`slice_first`'s payload note: the front has no
+    /// pointer-to-slot op, so a `.first()` payload is already the element VALUE,
+    /// and `Option<&T>` / `Option<T>` share the niche discriminant + one-word
+    /// representation), so all four are identities on the receiver.  All four
+    /// are gated to a
     /// pointer-niche receiver and destination: an arbitrary `Option<T>` can be
     /// wider than `Option<&T>` and must keep its real projection.  A nominal
     /// `Copy`/`Clone` struct is what separates the two for `copied` / `cloned`
@@ -11281,7 +11282,7 @@ impl<'a> Lowering<'a> {
     /// discriminant plus the fields, so aliasing the destination to the
     /// receiver would have later projections read the payload at the wrong
     /// representation.  Without the intercept the call keeps a
-    /// `CallTarget::Method` (`as_ref`/`copied`/`cloned`) getattr the rtyper
+    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the rtyper
     /// cannot route on the classdef-less `Option` receiver (the `getattr
     /// (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
     /// `args.first().copied()`).  Bind the destination to the receiver
@@ -11292,10 +11293,11 @@ impl<'a> Lowering<'a> {
     /// non-`Option` receiver/dest, which the niche predicate rejects on its
     /// first line, and keeps its ordinary lowering.  (`Option::clone` on a
     /// `Copy` payload is itself an identity, so the `cloned` arm is sound for
-    /// the `Option` family.)  The receiver is peeled first because `as_ref`
-    /// takes `&Option<T>` while `copied` / `cloned` take the `Option<&T>` by
-    /// value; [`Self::tyref_peel_ref_to_pointee`] returns a non-reference
-    /// unchanged.
+    /// the `Option` family.)  The receiver is peeled first because `as_ref` /
+    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` / `cloned`
+    /// take the `Option<&T>` by value; [`Self::tyref_peel_ref_to_pointee`]
+    /// returns a non-reference unchanged.  `as_mut` is the same nullable
+    /// word as `as_ref` (`PtrRepr.rtype_method` / `InstanceRepr.rtype_method`).
     pub(in crate::front::mir) fn is_option_value_identity(
         &self,
         reg: &RegularCall,
@@ -11312,7 +11314,7 @@ impl<'a> Lowering<'a> {
         let Some(leaf) = np.rsplit("::").next() else {
             return false;
         };
-        if !matches!(leaf, "as_ref" | "copied" | "cloned") {
+        if !matches!(leaf, "as_ref" | "as_mut" | "copied" | "cloned") {
             return false;
         }
         let receiver_is_option = first_arg_ty.is_some_and(|ty| {
