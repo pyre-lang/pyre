@@ -1,19 +1,13 @@
 //! The `PyCFunction` carrier -- PyPy `cpyext/methodobject.py`.
 //!
-//! Upstream's `W_PyCFunctionObject` is an interp-level class holding the
-//! `PyMethodDef` pointer, the bound `self` and the defining module.  Pyre has
-//! no typed-payload class for it yet, so the carrier is an instance of a native
-//! type whose reserved dict keys hold the same three values — the shape
-//! `_ctypes`'s `CFuncPtr` already uses for a native function pointer
-//! (`module/_ctypes/funcptr.rs`).  Replacing it with a `#[pyre_class]` payload
-//! is part of the C-defined-types slice, where a typed mirror has to exist
-//! anyway.
+//! `W_PyCFunctionObject` is the interp-level class holding the `PyMethodDef`
+//! pointer, the bound `self` and the defining module.  `W_PyCMethodObject`
+//! adds the defining class a `METH_METHOD` row is handed.
 
 use super::pyobject::{self, CPyObject};
-use pyre_object::PyObjectRef;
-use std::collections::HashMap;
+use pyre_object::lltype::PyreClassPyTypeOf;
+use pyre_object::{PyObject, PyObjectRef};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::hash::BuildHasherDefault;
 
 bitflags::bitflags! {
     /// The `methodobject.h` flags a `PyMethodDef` row carries in `ml_flags`.
@@ -57,128 +51,104 @@ pub struct CPyMethodDef {
     pub ml_doc: *const c_char,
 }
 
-/// Reserved carrier keys.  Namespaced so a C module cannot collide with them
-/// through `PyModule_AddObject`.
-const ML_KEY: &str = "__pyre_ml__";
-const SELF_KEY: &str = "__self__";
+/// `methodobject.py W_PyCFunctionObject`.
+///
+/// Fields follow upstream (`ml`, `flags` are `_immutable_fields_`, `w_self`,
+/// `w_module`).  A typed payload is not reachable from Python, so the row is
+/// held by pointer the way upstream holds it.
+#[crate::pyre_class("builtin_function_or_method")]
+pub struct W_PyCFunctionObject {
+    /// `W_PyCFunctionObject.ml`
+    pub ml: *mut CPyMethodDef,
+    /// `W_PyCFunctionObject.flags`
+    pub flags: MethFlags,
+    /// `W_PyCFunctionObject.w_self`
+    pub w_self: PyObjectRef,
+    /// `W_PyCFunctionObject.w_module`
+    pub w_module: PyObjectRef,
+}
+
+/// `methodobject.py W_PyCMethodObject` — the CPython `builtin_method` carrier
+/// a `METH_METHOD` row is bound as, with the defining class beside the
+/// function fields.  The `tp_methods` descriptor remains in `typeobject.rs`.
+#[crate::pyre_class("builtin_method")]
+pub struct W_PyCMethodObject {
+    /// `W_PyCFunctionObject.ml`
+    pub ml: *mut CPyMethodDef,
+    /// `W_PyCFunctionObject.flags`
+    pub flags: MethFlags,
+    /// `W_PyCFunctionObject.w_self`
+    pub w_self: PyObjectRef,
+    /// `W_PyCFunctionObject.w_module`
+    pub w_module: PyObjectRef,
+    /// `W_PyCMethodObject.w_objclass`
+    pub w_objclass: PyObjectRef,
+}
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, ml)
+            == std::mem::offset_of!(W_PyCFunctionObject, ml)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, flags)
+            == std::mem::offset_of!(W_PyCFunctionObject, flags)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, w_self)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_self)
+    );
+    assert!(
+        std::mem::offset_of!(W_PyCMethodObject, w_module)
+            == std::mem::offset_of!(W_PyCFunctionObject, w_module)
+    );
+};
+
+/// The carrier keys a store from Python must not reach on a `typeobject`
+/// descriptor.  Function carriers expose these through typedef getsets and
+/// no longer keep them in an instance dict.
 const NAME_KEY: &str = "__name__";
 const QUALNAME_KEY: &str = "__qualname__";
 const DOC_KEY: &str = "__doc__";
-const MODULE_KEY: &str = "__module__";
-/// The defining class a `METH_METHOD` row is handed beside its receiver.
-const CLASS_KEY: &str = "__pyre_mm_class__";
 
-/// The carrier keys a store from Python must not reach.
-///
-/// Everything the carrier knows lives in its instance namespace, which is a
-/// mapping like any other; a store into one of these would retarget the
-/// receiver a C callable casts to its own struct, or name a different
-/// `PyMethodDef` row for it to call.  `__module__` is the exception, and only
-/// on a function carrier -- `store_attribute` reads the receiver, not the name
-/// alone, because a descriptor has no attribute of that name to write.
-/// The `tp_methods` / `tp_getset` / `tp_members` descriptor carriers in
-/// `typeobject` share this fence and these keys; `__pyre_def__` there holds a
-/// definition's address outright, so a store into it is the same hole in a
-/// straighter line.
 const RESERVED_KEYS: &[&str] = &[
-    ML_KEY,
-    SELF_KEY,
     NAME_KEY,
     QUALNAME_KEY,
     DOC_KEY,
-    CLASS_KEY,
     "__pyre_def__",
     "__objclass__",
 ];
-
-/// Every `PyMethodDef` row a carrier may name.
-///
-/// The carrier records an index into this table rather than the definition's
-/// address.  Its namespace is reachable from Python — `__dict__` is a mapping
-/// like any other — so whatever the carrier holds is under the writer's
-/// control; an index naming no row is refused, where an address would be
-/// transmuted to a function pointer and called.
-///
-/// The definitions live in the loaded extension's static storage, which the
-/// module cache keeps mapped, so the table only ever grows by one row per
-/// distinct method row converted.
-#[derive(Default)]
-struct MethodDefTable {
-    rows: Vec<usize>,
-    index_of: super::address_table::AddressMap<usize>,
-}
-
-static METHOD_DEFS: super::ForkMutex<MethodDefTable> = super::ForkMutex::new(MethodDefTable {
-    rows: Vec::new(),
-    index_of: HashMap::with_hasher(BuildHasherDefault::new()),
-});
-
-pub(super) unsafe fn after_fork_child() {
-    unsafe { METHOD_DEFS.reinit_after_fork() };
-}
-
-/// The index `method` is filed under, entering it if it is new.
-fn intern_method_def(method: *mut CPyMethodDef) -> i64 {
-    let address = method as usize;
-    let mut table = METHOD_DEFS.lock();
-    if let Some(&index) = table.index_of.get(&address) {
-        return index as i64;
-    }
-    let index = table.rows.len();
-    table.rows.push(address);
-    table.index_of.insert(address, index);
-    index as i64
-}
-
-/// The definition an index names, or `None` for one that names no row.
-fn method_def_at(index: i64) -> Option<*mut CPyMethodDef> {
-    let table = METHOD_DEFS.lock();
-    let address = *table.rows.get(usize::try_from(index).ok()?)?;
-    Some(address as *mut CPyMethodDef)
-}
 
 static PYCFUNCTION_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 static PYCMETHOD_TYPE_OBJ: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
-/// `__setattr__` / `__delattr__` for a carrier type.
+/// `__setattr__` / `__delattr__` for a descriptor carrier type.
 ///
-/// `value` is `None` for the delete spelling.
+/// `value` is `None` for the delete spelling.  Function carriers do not
+/// install this fence: their writable slot is the `__module__` getset.
 fn store_attribute(
     carrier: PyObjectRef,
     name: PyObjectRef,
-    value: Option<PyObjectRef>,
+    _value: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     if !unsafe { pyre_object::unicodeobject::is_str(name) } {
         return Err(crate::PyError::type_error("attribute name must be string"));
     }
     let attribute = unsafe { pyre_object::w_str_get_wtf8(name) }.to_string();
-    // `__module__` is the one writable slot, and only on a function carrier:
-    // `meth_members` gives `builtin_function_or_method` a settable member of
-    // that name, while a descriptor carries no such attribute at all.
-    if !(attribute == MODULE_KEY && is_carrier(carrier)) {
-        let type_name = unsafe {
-            pyre_object::w_type_get_name(crate::objspace::std::mapdict::instance_getclass(carrier))
-        };
-        let message = if RESERVED_KEYS.contains(&attribute.as_str()) {
-            format!("attribute '{attribute}' of '{type_name}' objects is not writable")
-        } else {
-            format!(
-                "'{type_name}' object has no attribute '{attribute}' \
-                 and no __dict__ for setting new attributes"
-            )
-        };
-        return Err(crate::PyError::attribute_error(message));
-    }
-    let dict = crate::baseobjspace::getdict_native(carrier);
-    if !dict.is_null() {
-        // A deleted member slot reads back as `None` rather than going away,
-        // so the delete spelling stores that and stays repeatable.
-        let value = value.unwrap_or_else(pyre_object::w_none);
-        unsafe { pyre_object::dictmultiobject::w_dict_setitem_str(dict, MODULE_KEY, value) };
-    }
-    Ok(pyre_object::w_none())
+    let type_name = unsafe {
+        pyre_object::w_type_get_name(crate::objspace::std::mapdict::instance_getclass(carrier))
+    };
+    let message = if RESERVED_KEYS.contains(&attribute.as_str()) {
+        format!("attribute '{attribute}' of '{type_name}' objects is not writable")
+    } else {
+        format!(
+            "'{type_name}' object has no attribute '{attribute}' \
+             and no __dict__ for setting new attributes"
+        )
+    };
+    Err(crate::PyError::attribute_error(message))
 }
 
 fn descr_setattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -197,8 +167,7 @@ fn descr_delattr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     store_attribute(args[0], args[1], None)
 }
 
-/// Install the stores every carrier type refuses, so only a function
-/// carrier's `__module__` can be written into a namespace from Python.
+/// Install the stores every descriptor carrier type refuses.
 pub(super) fn install_attribute_fence(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -217,6 +186,295 @@ pub(super) fn install_attribute_fence(ns: PyObjectRef) {
     }
 }
 
+/// `typeobject.py SIGNATURE_MARKER`.
+const SIGNATURE_MARKER: &str = ")\n--\n\n";
+
+fn undotted_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// `typeobject.py extract_doc`.
+fn extract_doc<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
+    let name = undotted_name(name);
+    let mut doc = raw_doc;
+    let prefix = format!("{name}(");
+    if raw_doc.starts_with(&prefix)
+        && let Some(end_sig) = raw_doc.find(SIGNATURE_MARKER)
+        && end_sig > 0
+    {
+        doc = &raw_doc[end_sig + SIGNATURE_MARKER.len()..];
+    }
+    if doc.is_empty() { None } else { Some(doc) }
+}
+
+/// `typeobject.py extract_txtsig`.
+fn extract_txtsig<'a>(raw_doc: &'a str, name: &str) -> Option<&'a str> {
+    let name = undotted_name(name);
+    let prefix = format!("{name}(");
+    if raw_doc.starts_with(&prefix)
+        && let Some(end_sig) = raw_doc.find(SIGNATURE_MARKER)
+        && end_sig > 0
+    {
+        return Some(&raw_doc[name.len()..end_sig + 1]);
+    }
+    None
+}
+
+/// Copied-out view of the function fields, from either carrier layout.
+#[derive(Clone, Copy)]
+struct CFunctionView {
+    ml: *mut CPyMethodDef,
+    w_self: PyObjectRef,
+    w_module: PyObjectRef,
+    w_objclass: Option<PyObjectRef>,
+}
+
+fn cfunction_view(obj: PyObjectRef) -> Option<CFunctionView> {
+    if let Some(function) = W_PyCFunctionObject::from_obj(obj) {
+        return Some(CFunctionView {
+            ml: function.ml,
+            w_self: function.w_self,
+            w_module: function.w_module,
+            w_objclass: None,
+        });
+    }
+    let method = W_PyCMethodObject::from_obj(obj)?;
+    let class = method.w_objclass;
+    let w_objclass = if !class.is_null() && unsafe { pyre_object::is_type(class) } {
+        Some(class)
+    } else {
+        None
+    };
+    Some(CFunctionView {
+        ml: method.ml,
+        w_self: method.w_self,
+        w_module: method.w_module,
+        w_objclass,
+    })
+}
+
+fn self_or_none(w_self: PyObjectRef) -> PyObjectRef {
+    if w_self.is_null() {
+        pyre_object::w_none()
+    } else {
+        w_self
+    }
+}
+
+fn module_or_none(w_module: PyObjectRef) -> PyObjectRef {
+    if w_module.is_null() {
+        pyre_object::w_none()
+    } else {
+        w_module
+    }
+}
+
+/// `W_PyCFunctionObject.fset_module` / `fdel_module`.
+fn set_w_module(obj: PyObjectRef, w_module: PyObjectRef) {
+    if let Some(function) = W_PyCFunctionObject::from_obj(obj) {
+        function.w_module = w_module;
+    } else if let Some(method) = W_PyCMethodObject::from_obj(obj) {
+        method.w_module = w_module;
+    } else {
+        return;
+    }
+    pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+}
+
+fn ml_name_text(ml: *mut CPyMethodDef) -> PyObjectRef {
+    if ml.is_null() {
+        return pyre_object::w_none();
+    }
+    text_or_none(unsafe { (*ml).ml_name })
+}
+
+fn ml_raw_doc(ml: *mut CPyMethodDef) -> Option<String> {
+    if ml.is_null() {
+        return None;
+    }
+    let pointer = unsafe { (*ml).ml_doc };
+    if pointer.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn fget_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__name__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    Ok(ml_name_text(view.ml))
+}
+
+fn fget_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__qualname__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    Ok(ml_name_text(view.ml))
+}
+
+/// `W_PyCFunctionObject.get_doc`
+fn fget_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__doc__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    let Some(raw) = ml_raw_doc(view.ml) else {
+        return Ok(pyre_object::w_none());
+    };
+    let name = text_or_empty(unsafe { (*view.ml).ml_name });
+    match extract_doc(&raw, &name) {
+        Some(doc) => Ok(pyre_object::w_str_new_managed(doc)),
+        None => Ok(pyre_object::w_none()),
+    }
+}
+
+/// `W_PyCFunctionObject.get_txtsig`
+fn fget_txtsig(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__text_signature__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    let Some(raw) = ml_raw_doc(view.ml) else {
+        return Ok(pyre_object::w_none());
+    };
+    let name = text_or_empty(unsafe { (*view.ml).ml_name });
+    match extract_txtsig(&raw, &name) {
+        Some(sig) => Ok(pyre_object::w_str_new_managed(sig)),
+        None => Ok(pyre_object::w_none()),
+    }
+}
+
+fn fget_self(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__self__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    Ok(self_or_none(view.w_self))
+}
+
+/// `W_PyCFunctionObject.fget_module`
+fn fget_module(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[1]) else {
+        return Err(crate::PyError::type_error(
+            "descriptor '__module__' requires a 'builtin_function_or_method' object",
+        ));
+    };
+    Ok(module_or_none(view.w_module))
+}
+
+/// `W_PyCFunctionObject.fset_module`
+fn fset_module(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if cfunction_view(args[1]).is_none() {
+        return Err(crate::PyError::type_error(
+            "descriptor '__module__' requires a 'builtin_function_or_method' object",
+        ));
+    }
+    set_w_module(args[1], args[2]);
+    Ok(pyre_object::w_none())
+}
+
+/// `W_PyCFunctionObject.fdel_module`
+fn fdel_module(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    if cfunction_view(args[1]).is_none() {
+        return Err(crate::PyError::type_error(
+            "descriptor '__module__' requires a 'builtin_function_or_method' object",
+        ));
+    }
+    set_w_module(args[1], pyre_object::w_none());
+    Ok(pyre_object::w_none())
+}
+
+fn install_named_getset(
+    ns_slot: usize,
+    name: &'static str,
+    getter: fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let get = crate::make_builtin_function_with_arity(name, getter, 2);
+    let get_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(get);
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
+            name,
+            crate::typedef::make_getset_descriptor_named(
+                pyre_object::gc_roots::shadow_stack_get(get_slot),
+                name,
+            )
+        );
+    }
+}
+
+fn install_module_getset(ns_slot: usize) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let get = crate::make_builtin_function_with_arity("__module__", fget_module, 2);
+    let get_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(get);
+    let set = crate::make_builtin_function_with_arity("__module__", fset_module, 3);
+    let set_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(set);
+    let del = crate::make_builtin_function_with_arity("__module__", fdel_module, 2);
+    let del_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(del);
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__module__",
+            crate::typedef::make_getset_property_named(
+                pyre_object::gc_roots::shadow_stack_get(get_slot),
+                pyre_object::gc_roots::shadow_stack_get(set_slot),
+                pyre_object::gc_roots::shadow_stack_get(del_slot),
+                "__module__",
+            )
+        );
+    }
+}
+
+fn fill_pycfunction_ns(ns: PyObjectRef) {
+    let _root_scope = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(ns);
+    unsafe {
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__call__",
+            crate::gateway::make_builtin_function_passthrough1(
+                "__call__",
+                descr_call,
+                descr_call_args,
+            )
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__repr__",
+            crate::make_builtin_function_with_arity("__repr__", descr_repr, 1)
+        );
+        crate::__pyre_put_new!(
+            ns_slot,
+            "__reduce__",
+            crate::make_builtin_function_with_arity("__reduce__", descr_reduce, 1)
+        );
+    }
+    install_named_getset(ns_slot, "__name__", fget_name);
+    install_named_getset(ns_slot, "__qualname__", fget_qualname);
+    install_named_getset(ns_slot, "__doc__", fget_doc);
+    install_named_getset(ns_slot, "__text_signature__", fget_txtsig);
+    install_named_getset(ns_slot, "__self__", fget_self);
+    install_module_getset(ns_slot);
+}
+
 /// The carrier type, named as upstream names its typedef.
 ///
 /// This is what `PyCFunction_Type` names, and so what `PyCFunction_Check`
@@ -227,29 +485,16 @@ pub(super) fn install_attribute_fence(ns: PyObjectRef) {
 /// the two as one expression does not look for.
 pub fn pycfunction_type() -> PyObjectRef {
     PYCFUNCTION_TYPE_OBJ.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type("builtin_function_or_method", |ns| {
-            let _root_scope = pyre_object::gc_roots::push_roots();
-            let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(ns);
-            unsafe {
-                crate::__pyre_put_new!(
-                    ns_slot,
-                    "__call__",
-                    crate::gateway::make_builtin_function_passthrough1(
-                        "__call__",
-                        descr_call,
-                        descr_call_args,
-                    )
-                );
-                crate::__pyre_put_new!(
-                    ns_slot,
-                    "__repr__",
-                    crate::make_builtin_function_with_arity("__repr__", descr_repr, 1)
-                );
-            };
-            install_attribute_fence(pyre_object::gc_roots::shadow_stack_get(ns_slot));
-        });
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+        let tp = crate::typedef::builtin_type_or_alloc_failed(
+            crate::typedef::make_builtin_type_with_layout(
+                "builtin_function_or_method",
+                fill_pycfunction_ns,
+                crate::typedef::w_object(),
+                <W_PyCFunctionObject as PyreClassPyTypeOf>::PYTYPE,
+            ),
+        );
+        pyre_object::pyobject::set_instantiate(&PYCFUNCTIONOBJECT_TYPE, tp);
+        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
         tp
     })
 }
@@ -262,35 +507,32 @@ pub fn pycfunction_type() -> PyObjectRef {
 /// `PyCFunction_Type`, so `PyCFunction_Check` answers yes for one.
 pub fn pycmethod_type() -> PyObjectRef {
     PYCMETHOD_TYPE_OBJ.get_or_init(|| {
-        let tp = crate::typedef::make_builtin_type_with_base(
-            "builtin_method",
-            |_ns| {},
-            pycfunction_type(),
+        let tp = crate::typedef::builtin_type_or_alloc_failed(
+            crate::typedef::make_builtin_type_with_layout(
+                "builtin_method",
+                |_ns| {},
+                pycfunction_type(),
+                <W_PyCMethodObject as PyreClassPyTypeOf>::PYTYPE,
+            ),
         );
-        unsafe { crate::objspace::std::mapdict::set_type_hasdict(tp, true) };
+        pyre_object::pyobject::set_instantiate(&PYCMETHODOBJECT_TYPE, tp);
+        unsafe { pyre_object::w_type_set_acceptable_as_base_class(tp, false) };
         tp
     })
 }
 
-/// Whether `carrier` is one of this module's own, rather than something that
-/// merely has the reserved keys in its namespace.
+/// Whether `carrier` is one of this module's own typed payloads.
 fn is_carrier(carrier: PyObjectRef) -> bool {
-    !carrier.is_null()
-        && unsafe {
-            crate::baseobjspace::issubtype_w(
-                crate::objspace::std::mapdict::instance_getclass(carrier),
-                pycfunction_type(),
-            )
-        }
+    W_PyCFunctionObject::from_obj(carrier).is_some()
+        || W_PyCMethodObject::from_obj(carrier).is_some()
 }
 
 /// The `PyMethodDef` behind `object`, or NULL with a `SystemError` when
 /// nothing is.
 ///
-/// The type is checked before the namespace is read: `space.interp_w(
+/// The type is checked before the payload is read: `space.interp_w(
 /// W_PyCFunctionObject, w_obj)` is what upstream's accessors open with, and
-/// without it any object carrying a plausible `__pyre_ml__` would hand a
-/// caller a C function pointer.
+/// without it any object would be asked for a C function pointer.
 fn checked_method_def(object: *mut CPyObject) -> Option<*mut CPyMethodDef> {
     let object = unsafe { pyobject::from_ref(object) };
     let definition = is_carrier(object).then(|| method_def(object)).flatten();
@@ -333,9 +575,9 @@ pub unsafe extern "C" fn PyCFunction_GetSelf(object: *mut CPyObject) -> *mut CPy
         return std::ptr::null_mut();
     }
     let carrier = unsafe { pyobject::from_ref(object) };
-    match carrier_get(carrier, SELF_KEY) {
-        Some(receiver) => pyobject::borrow_from(object, receiver),
-        None => std::ptr::null_mut(),
+    match cfunction_view(carrier) {
+        Some(view) if !view.w_self.is_null() => pyobject::borrow_from(object, view.w_self),
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -523,35 +765,11 @@ pub unsafe extern "C" fn PyCMethod_GetClass(
         return std::ptr::null_mut();
     }
     let carrier = unsafe { pyobject::from_ref(object) };
-    match carrier_class(carrier) {
+    match cfunction_view(carrier).and_then(|view| view.w_objclass) {
         Some(class) => {
             pyobject::borrow_from(object, class) as *mut super::typeobject::CPyTypeObject
         }
         None => std::ptr::null_mut(),
-    }
-}
-
-/// The class a `METH_METHOD` carrier was built with.
-///
-/// Whatever answers the key is cast to a `PyTypeObject *` and handed to the C
-/// function, so a value that is not a type is not one of ours.
-fn carrier_class(carrier: PyObjectRef) -> Option<PyObjectRef> {
-    carrier_get(carrier, CLASS_KEY)
-        .filter(|&class| !class.is_null() && unsafe { pyre_object::is_type(class) })
-}
-
-fn carrier_get(carrier: PyObjectRef, key: &str) -> Option<PyObjectRef> {
-    let dict = crate::baseobjspace::getdict_native(carrier);
-    if dict.is_null() {
-        return None;
-    }
-    unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(dict, key) }
-}
-
-fn carrier_set(carrier: PyObjectRef, key: &str, value: PyObjectRef) {
-    let dict = crate::baseobjspace::getdict_native(carrier);
-    if !dict.is_null() {
-        unsafe { pyre_object::dictmultiobject::w_dict_setitem_str(dict, key, value) };
     }
 }
 
@@ -613,68 +831,41 @@ pub fn new_pycfunction_in_class(
             message,
         ));
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_self);
-    let module_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_module);
-    let class_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(w_class.unwrap_or_else(pyre_object::w_none));
-    let carrier_type = if w_class.is_some() {
+    // Stamp the W_TypeObject on the static PyType before allocate reads
+    // `get_instantiate`.
+    let _ = if w_class.is_some() {
         pycmethod_type()
     } else {
         pycfunction_type()
     };
-    let carrier = pyre_object::w_instance_new(carrier_type);
-    let carrier_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(carrier);
-
-    let name = text_or_none(unsafe { (*method).ml_name });
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        NAME_KEY,
-        name,
-    );
-    let name = carrier_get(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        NAME_KEY,
-    )
-    .unwrap_or_else(pyre_object::w_none);
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        QUALNAME_KEY,
-        name,
-    );
-    let doc = text_or_none(unsafe { (*method).ml_doc });
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        DOC_KEY,
-        doc,
-    );
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        SELF_KEY,
-        pyre_object::gc_roots::shadow_stack_get(self_slot),
-    );
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        MODULE_KEY,
-        pyre_object::gc_roots::shadow_stack_get(module_slot),
-    );
-    let ml = pyre_object::w_int_new(intern_method_def(method));
-    carrier_set(
-        pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-        ML_KEY,
-        ml,
-    );
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[
+        w_self,
+        w_module,
+        w_class.unwrap_or_else(pyre_object::w_none),
+    ]);
+    let flags = unsafe { (*method).ml_flags };
+    let w_self = pyre_object::gc_roots::shadow_stack_get(slot);
+    let w_module = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+    let w_objclass = pyre_object::gc_roots::shadow_stack_get(slot + 2);
     if w_class.is_some() {
-        carrier_set(
-            pyre_object::gc_roots::shadow_stack_get(carrier_slot),
-            CLASS_KEY,
-            pyre_object::gc_roots::shadow_stack_get(class_slot),
-        );
+        Ok(W_PyCMethodObject::allocate(W_PyCMethodObject {
+            ob: PyObject::EMPTY,
+            ml: method,
+            flags,
+            w_self,
+            w_module,
+            w_objclass,
+        }))
+    } else {
+        Ok(W_PyCFunctionObject::allocate(W_PyCFunctionObject {
+            ob: PyObject::EMPTY,
+            ml: method,
+            flags,
+            w_self,
+            w_module,
+        }))
     }
-    Ok(pyre_object::gc_roots::shadow_stack_get(carrier_slot))
 }
 
 /// C-visible `PyCFunctionObject`, the twin of the struct in
@@ -734,8 +925,8 @@ const _: () = {
 /// [`pycfunction_type`] mints its type on first call, and this runs from
 /// inside the mint of some other type's mirror; a type that does not exist yet
 /// has no instances, so the answer for one is the same either way.
-fn built_carrier_type(cell: &pyre_object::gc_roots::RootedOnceRef) -> PyObjectRef {
-    cell.get().unwrap_or(std::ptr::null_mut())
+fn built_carrier_type(tp: &pyre_object::PyType) -> PyObjectRef {
+    pyre_object::pyobject::get_instantiate(tp)
 }
 
 /// What `tp_basicsize` a synthesized mirror of `w_type` carries --
@@ -749,10 +940,10 @@ pub(super) fn basicsize(w_type: PyObjectRef) -> isize {
     let derived_from = |carrier: PyObjectRef| {
         !carrier.is_null() && unsafe { crate::baseobjspace::issubtype_w(w_type, carrier) }
     };
-    if derived_from(built_carrier_type(&PYCMETHOD_TYPE_OBJ)) {
+    if derived_from(built_carrier_type(&PYCMETHODOBJECT_TYPE)) {
         return size_of::<CPyCMethodObject>() as isize;
     }
-    match derived_from(built_carrier_type(&PYCFUNCTION_TYPE_OBJ)) {
+    match derived_from(built_carrier_type(&PYCFUNCTIONOBJECT_TYPE)) {
         true => size_of::<CPyCFunctionObject>() as isize,
         false => 0,
     }
@@ -761,35 +952,24 @@ pub(super) fn basicsize(w_type: PyObjectRef) -> isize {
 /// Fill a freshly allocated mirror -- `methodobject.py cfunction_attach`, and
 /// `cmethod_attach` for the one field past it.
 pub(super) fn attach(raw: *mut CPyObject, w_obj: PyObjectRef) {
-    // `is_carrier` would mint the carrier type, and minting allocates: this
-    // runs inside another mirror's fill, whose caller is holding raw reads of
-    // objects a collection would move.
-    let carrier = built_carrier_type(&PYCFUNCTION_TYPE_OBJ);
-    if w_obj.is_null()
-        || carrier.is_null()
-        || !unsafe {
-            crate::baseobjspace::issubtype_w(
-                crate::objspace::std::mapdict::instance_getclass(w_obj),
-                carrier,
-            )
-        }
-    {
+    // `from_obj` reads the static `PyType` and does not mint the W_TypeObject.
+    // This runs inside another mirror's fill, whose caller is holding raw
+    // reads of objects a collection would move.
+    let Some(view) = cfunction_view(w_obj) else {
         return;
-    }
+    };
     let tp = unsafe { (*raw).ob_type };
     if tp.is_null() || unsafe { (*tp).tp_basicsize } < size_of::<CPyCFunctionObject>() as isize {
         return;
     }
-    // Every value is read out of the namespace before the first `make_ref`,
-    // which allocates and may move the rest.
-    let ml = method_def(w_obj).unwrap_or(std::ptr::null_mut());
+    let ml = view.ml;
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(carrier_get(w_obj, SELF_KEY).unwrap_or_else(pyre_object::w_none));
+    let _ = roots.pin_root(self_or_none(view.w_self));
     let module_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(carrier_get(w_obj, MODULE_KEY).unwrap_or_else(pyre_object::w_none));
+    let _ = roots.pin_root(module_or_none(view.w_module));
     let class_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = roots.pin_root(carrier_class(w_obj).unwrap_or(pyre_object::PY_NULL));
+    let _ = roots.pin_root(view.w_objclass.unwrap_or(pyre_object::PY_NULL));
     let reload = |slot| pyre_object::gc_roots::shadow_stack_get(slot);
     let m_self = pyobject::make_ref(reload(self_slot));
     let m_module = pyobject::make_ref(reload(module_slot));
@@ -818,9 +998,9 @@ pub(super) fn forget_block(raw: *mut CPyObject) {
     // type decides it rather than the size, as it does for a slice mirror: a
     // C-defined type whose own storage reaches this far fills and frees these
     // words itself.
-    let carrier = |cell| pyobject::as_pyobj_existing(built_carrier_type(cell)) as usize;
-    let function = carrier(&PYCFUNCTION_TYPE_OBJ);
-    let method = carrier(&PYCMETHOD_TYPE_OBJ);
+    let carrier = |tp| pyobject::as_pyobj_existing(built_carrier_type(tp)) as usize;
+    let function = carrier(&PYCFUNCTIONOBJECT_TYPE);
+    let method = carrier(&PYCMETHODOBJECT_TYPE);
     if tp == 0 || (tp != function && tp != method) {
         return;
     }
@@ -854,9 +1034,9 @@ pub(super) fn mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
     // carrier types and allocate their `tp_mro` tuples
     // (`describe_interpreter_type`). incminimark.py
     // `rrc_minor_collection_trace` only walks mirrors that already exist.
-    let carrier = |cell| pyobject::as_pyobj_existing(built_carrier_type(cell)) as usize;
-    let function = carrier(&PYCFUNCTION_TYPE_OBJ);
-    let method = carrier(&PYCMETHOD_TYPE_OBJ);
+    let carrier = |tp| pyobject::as_pyobj_existing(built_carrier_type(tp)) as usize;
+    let function = carrier(&PYCFUNCTIONOBJECT_TYPE);
+    let method = carrier(&PYCMETHODOBJECT_TYPE);
     if function == 0 && method == 0 {
         return;
     }
@@ -886,17 +1066,26 @@ pub(super) fn mirror_edges(edges: &mut Vec<(usize, Vec<usize>)>) {
 }
 
 fn method_def(carrier: PyObjectRef) -> Option<*mut CPyMethodDef> {
-    let ml = carrier_get(carrier, ML_KEY)?;
-    if !unsafe { pyre_object::is_int(ml) } {
-        return None;
+    cfunction_view(carrier)
+        .map(|view| view.ml)
+        .filter(|ml| !ml.is_null())
+}
+
+fn method_name_from_ml(ml: *mut CPyMethodDef) -> String {
+    if ml.is_null() {
+        return "?".to_string();
     }
-    method_def_at(unsafe { pyre_object::w_int_get_value(ml) })
+    let name = text_or_empty(unsafe { (*ml).ml_name });
+    if name.is_empty() {
+        "?".to_string()
+    } else {
+        name
+    }
 }
 
 fn method_name(carrier: PyObjectRef) -> String {
-    carrier_get(carrier, NAME_KEY)
-        .filter(|&name| unsafe { pyre_object::unicodeobject::is_str(name) })
-        .map(|name| unsafe { pyre_object::w_str_get_wtf8(name) }.to_string())
+    cfunction_view(carrier)
+        .map(|view| method_name_from_ml(view.ml))
         .unwrap_or_else(|| "?".to_string())
 }
 
@@ -906,6 +1095,57 @@ fn descr_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         "<built-in function {}>",
         method_name(carrier)
     )))
+}
+
+/// `methodobject.py W_PyCFunctionObject.descr_reduce`.
+fn descr_reduce(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    let Some(view) = cfunction_view(args[0]) else {
+        return Err(crate::PyError::type_error("__reduce__ requires self"));
+    };
+    let name = method_name_from_ml(view.ml);
+    let w_mod = view.w_module;
+    if w_mod.is_null() || unsafe { pyre_object::is_none(w_mod) } {
+        return Err(crate::PyError::type_error(format!(
+            "cannot pickle built-in function '{name}': no __module__"
+        )));
+    }
+    let _roots = pyre_object::gc_roots::push_roots();
+    let mod_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_mod);
+    let w_mod = pyre_object::gc_roots::shadow_stack_get(mod_slot);
+    let w_mod = if unsafe { pyre_object::unicodeobject::is_str(w_mod) } {
+        let text = unsafe { pyre_object::w_str_get_wtf8(w_mod) }.to_string();
+        match crate::importing::sys_modules_entry(&text) {
+            Some(found) => found,
+            None => {
+                return Err(crate::PyError::type_error(format!(
+                    "cannot pickle built-in function '{name}': module not in sys.modules"
+                )));
+            }
+        }
+    } else {
+        w_mod
+    };
+    let resolved_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_mod);
+    let w_builtins =
+        crate::importing::get_builtin_module("builtins").unwrap_or_else(pyre_object::w_none);
+    let w_getattr = crate::baseobjspace::getattr_str(w_builtins, "getattr")?;
+    let getattr_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_getattr);
+    let w_name = pyre_object::w_str_new_managed(&name);
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
+    let inner = pyre_object::wraptuple2(
+        pyre_object::gc_roots::shadow_stack_get(resolved_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+    );
+    let inner_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(inner);
+    Ok(pyre_object::wraptuple2(
+        pyre_object::gc_roots::shadow_stack_get(getattr_slot),
+        pyre_object::gc_roots::shadow_stack_get(inner_slot),
+    ))
 }
 
 /// `methodobject.py:W_PyCFunctionObject.descr_call`.
@@ -938,54 +1178,76 @@ fn descr_call_method(
     positional: &[PyObjectRef],
     kwargs: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let Some(method) = method_def(carrier) else {
+    if let Some(function) = W_PyCFunctionObject::from_obj(carrier) {
+        return function.call(positional, kwargs);
+    }
+    if let Some(method) = W_PyCMethodObject::from_obj(carrier) {
+        return method.call(positional, kwargs);
+    }
+    Err(crate::PyError::new(
+        crate::PyErrorKind::SystemError,
+        "cpyext function carrier lost its method definition",
+    ))
+}
+
+fn stripped_flags(flags: MethFlags) -> MethFlags {
+    flags & !(MethFlags::METH_CLASS | MethFlags::METH_STATIC | MethFlags::METH_COEXIST)
+}
+
+fn invoke_ml(
+    ml: *mut CPyMethodDef,
+    flags: MethFlags,
+    w_self: PyObjectRef,
+    defining_class: Option<PyObjectRef>,
+    positional: &[PyObjectRef],
+    keywords: &[(PyObjectRef, PyObjectRef)],
+) -> Result<PyObjectRef, crate::PyError> {
+    if ml.is_null() {
         return Err(crate::PyError::new(
             crate::PyErrorKind::SystemError,
             "cpyext function carrier lost its method definition",
         ));
-    };
-    let Some(w_self) = carrier_get(carrier, SELF_KEY) else {
-        return Err(crate::PyError::new(
-            crate::PyErrorKind::SystemError,
-            "cpyext function carrier lost its receiver",
-        ));
-    };
-    call_method_def_in_class(method, w_self, carrier_class(carrier), positional, kwargs)
+    }
+    super::call_cfunction_in_class(
+        unsafe { (*ml).ml_meth },
+        flags,
+        w_self,
+        defining_class,
+        positional,
+        keywords,
+    )
 }
 
-/// Validate one call against its `ml_flags` and hand it to the bridge, naming
-/// the class a `METH_METHOD` row is handed beside its receiver.
-///
-/// Shared with the `tp_methods` descriptor, whose receiver is the instance the
-/// attribute was read through rather than a bound `__self__`.
-pub(super) fn call_method_def_in_class(
-    method: *mut CPyMethodDef,
-    w_self: PyObjectRef,
-    defining_class: Option<PyObjectRef>,
+/// `name` runs only when an error message is formatted; the success path
+/// does not build the C name string.
+fn check_method_call(
+    name: impl Fn() -> String,
+    flags: MethFlags,
     positional: &[PyObjectRef],
     kwargs: Option<PyObjectRef>,
-) -> Result<PyObjectRef, crate::PyError> {
-    let name = text_or_empty(unsafe { (*method).ml_name });
-    let flags = unsafe { (*method).ml_flags }
-        & !(MethFlags::METH_CLASS | MethFlags::METH_STATIC | MethFlags::METH_COEXIST);
+) -> Result<(MethFlags, Vec<(PyObjectRef, PyObjectRef)>), crate::PyError> {
+    let flags = stripped_flags(flags);
     let keywords: Vec<(PyObjectRef, PyObjectRef)> = match kwargs {
-        Some(dict) => unsafe { pyre_object::w_dict_items(dict) },
+        Some(dict) => unsafe { pyre_object::dictmultiobject::w_dict_items(dict) },
         None => Vec::new(),
     };
     if !keywords.is_empty() && !flags.contains(MethFlags::METH_KEYWORDS) {
         return Err(crate::PyError::type_error(format!(
-            "{name}() takes no keyword arguments"
+            "{}() takes no keyword arguments",
+            name()
         )));
     }
     if flags.contains(MethFlags::METH_NOARGS) && !positional.is_empty() {
         return Err(crate::PyError::type_error(format!(
-            "{name}() takes no arguments ({} given)",
+            "{}() takes no arguments ({} given)",
+            name(),
             positional.len()
         )));
     }
     if flags.contains(MethFlags::METH_O) && positional.len() != 1 {
         return Err(crate::PyError::type_error(format!(
-            "{name}() takes exactly one argument ({} given)",
+            "{}() takes exactly one argument ({} given)",
+            name(),
             positional.len()
         )));
     }
@@ -1003,7 +1265,8 @@ pub(super) fn call_method_def_in_class(
         != 1
     {
         return Err(crate::PyError::runtime_error(format!(
-            "{name}() uses an unknown calling convention"
+            "{}() uses an unknown calling convention",
+            name()
         )));
     }
     // `METH_METHOD` widens the fastcall-with-keywords signature by one
@@ -1016,27 +1279,99 @@ pub(super) fn call_method_def_in_class(
     {
         return Err(crate::PyError::new(
             crate::PyErrorKind::SystemError,
-            format!("{name}() method: bad call flags"),
+            format!("{}() method: bad call flags", name()),
         ));
     }
-    let defining_class = match (flags.contains(MethFlags::METH_METHOD), defining_class) {
-        (false, _) => None,
-        (true, Some(class)) => Some(class),
-        (true, None) => {
-            return Err(crate::PyError::new(
-                crate::PyErrorKind::SystemError,
-                format!("{name}() method: no defining class"),
-            ));
-        }
-    };
-    super::call_cfunction_in_class(
-        unsafe { (*method).ml_meth },
-        flags,
-        w_self,
-        defining_class,
+    Ok((flags, keywords))
+}
+
+fn resolve_defining_class(
+    name: impl Fn() -> String,
+    flags: MethFlags,
+    defining_class: Option<PyObjectRef>,
+) -> Result<Option<PyObjectRef>, crate::PyError> {
+    match (flags.contains(MethFlags::METH_METHOD), defining_class) {
+        (false, _) => Ok(None),
+        (true, Some(class)) => Ok(Some(class)),
+        (true, None) => Err(crate::PyError::new(
+            crate::PyErrorKind::SystemError,
+            format!("{}() method: no defining class", name()),
+        )),
+    }
+}
+
+impl W_PyCFunctionObject {
+    /// `methodobject.py W_PyCFunctionObject.call`
+    fn call(
+        &self,
+        positional: &[PyObjectRef],
+        kwargs: Option<PyObjectRef>,
+    ) -> Result<PyObjectRef, crate::PyError> {
+        let (flags, keywords) = check_method_call(
+            || method_name_from_ml(self.ml),
+            self.flags,
+            positional,
+            kwargs,
+        )?;
+        invoke_ml(self.ml, flags, self.w_self, None, positional, &keywords)
+    }
+}
+
+impl W_PyCMethodObject {
+    /// `methodobject.py W_PyCFunctionObject.call` with `w_objclass`.
+    fn call(
+        &self,
+        positional: &[PyObjectRef],
+        kwargs: Option<PyObjectRef>,
+    ) -> Result<PyObjectRef, crate::PyError> {
+        let (flags, keywords) = check_method_call(
+            || method_name_from_ml(self.ml),
+            self.flags,
+            positional,
+            kwargs,
+        )?;
+        let class =
+            if !self.w_objclass.is_null() && unsafe { pyre_object::is_type(self.w_objclass) } {
+                Some(self.w_objclass)
+            } else {
+                None
+            };
+        let defining_class = resolve_defining_class(|| method_name_from_ml(self.ml), flags, class)?;
+        invoke_ml(
+            self.ml,
+            flags,
+            self.w_self,
+            defining_class,
+            positional,
+            &keywords,
+        )
+    }
+}
+
+/// Validate one call against its `ml_flags` and hand it to the bridge, naming
+/// the class a `METH_METHOD` row is handed beside its receiver.
+///
+/// Shared with the `tp_methods` descriptor, whose receiver is the instance the
+/// attribute was read through rather than a bound `__self__`.
+pub(super) fn call_method_def_in_class(
+    method: *mut CPyMethodDef,
+    w_self: PyObjectRef,
+    defining_class: Option<PyObjectRef>,
+    positional: &[PyObjectRef],
+    kwargs: Option<PyObjectRef>,
+) -> Result<PyObjectRef, crate::PyError> {
+    let (flags, keywords) = check_method_call(
+        || text_or_empty(unsafe { (*method).ml_name }),
+        unsafe { (*method).ml_flags },
         positional,
-        &keywords,
-    )
+        kwargs,
+    )?;
+    let defining_class = resolve_defining_class(
+        || text_or_empty(unsafe { (*method).ml_name }),
+        flags,
+        defining_class,
+    )?;
+    invoke_ml(method, flags, w_self, defining_class, positional, &keywords)
 }
 
 pub(super) fn ensure_linked() {
@@ -1046,6 +1381,30 @@ pub(super) fn ensure_linked() {
     std::hint::black_box(PyDescr_NewClassMethod as *const ());
     std::hint::black_box(PyClassMethod_New as *const ());
     std::hint::black_box(PyStaticMethod_New as *const ());
+}
+
+/// The GC types this module owns, in `build_gc` registration order.
+///
+/// `methodobject.py W_PyCFunctionObject` / `W_PyCMethodObject` carry
+/// `w_self` / `w_module` / `w_objclass` as inline `PyObjectRef` fields;
+/// `module_gc_types` registers them after the interpreter classes so those
+/// ids do not move.
+pub(super) fn gc_types(types: &mut Vec<crate::importing::ModuleGcType>) {
+    use crate::importing::{ModuleGcLayout, ModuleGcType};
+    types.push(ModuleGcType {
+        descriptor: <W_PyCFunctionObject as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <W_PyCMethodObject as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::PyreClass {
+            memory_pressure_offset: None,
+        },
+        destructor: None,
+    });
 }
 
 #[cfg(test)]
