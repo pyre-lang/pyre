@@ -49,7 +49,7 @@ use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer}
 use majit_translate::front::mir::{
     LowerContext, RootStackState, apply_published_structs, erased_root_bracket_guards,
     harvest_published_structs, lower_fun_decl, lower_fun_decl_with_root_stack,
-    lower_fun_decl_with_static_addrs,
+    lower_fun_decl_with_static_addrs, shadow_stack_erase_status,
 };
 use majit_translate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind};
 use std::sync::OnceLock;
@@ -909,6 +909,15 @@ fn funccall_flat_from_args_bracket_is_scalar_replaced() {
     let llbc = interpreter_llbc();
     with_llbc_link_state(llbc, || {
         majit_translate::front::mir::ensure_stack_sensitive_fns(llbc);
+        let fd = fun_decl_named(llbc, "funccall_flat_from_args");
+        let body = fd
+            .unstructured()
+            .expect("funccall_flat_from_args has an unstructured body");
+        match shadow_stack_erase_status(llbc, fd, &body) {
+            Ok(true) => {}
+            Ok(false) => panic!("funccall_flat_from_args has no bracket to erase"),
+            Err(reason) => panic!("funccall_flat_from_args erase refused: {reason}"),
+        }
         let graph = lower_named(llbc, "funccall_flat_from_args");
         for leaf in [
             "push_roots",
@@ -1451,6 +1460,15 @@ fn format_int_decimal_bracket_is_scalar_replaced() {
 #[test]
 fn set_add_value_bracket_is_scalar_replaced() {
     let llbc = interpreter_llbc();
+    let fd = fun_decl_named(llbc, "set_add_value");
+    let body = fd
+        .unstructured()
+        .expect("set_add_value has an unstructured body");
+    match shadow_stack_erase_status(llbc, fd, &body) {
+        Ok(true) => {}
+        Ok(false) => panic!("set_add_value has no bracket to erase"),
+        Err(reason) => panic!("set_add_value erase refused: {reason}"),
+    }
     let graph = lower_named(llbc, "set_add_value");
     for leaf in [
         "push_roots",
@@ -2823,4 +2841,37 @@ fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
         "no interior pointer of the watcher or the class slot: {address_reads:?}\n{}",
         graph.dump()
     );
+}
+
+/// The portal's cached-slot handle is gctransform-level (`gc_enter_roots_frame`
+/// after `warmspot.py` `make_jitcodes`). The erase pass takes it out of
+/// `eval_loop_jit` by looking through wrapper bodies, without naming them.
+#[test]
+fn eval_loop_jit_erases_the_cached_slot_handle() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/llbc/pyre-jit.ullbc"
+    );
+    if !std::path::Path::new(&path).is_file() {
+        eprintln!("skipping: run `python3 scripts/extract-llbc.py pyre-jit`");
+        return;
+    }
+    let llbc = Llbc::load(&path).expect("load pyre-jit");
+    // The portal body is `eval_loop_jit`. The erase pass looks through
+    // wrapper bodies (`FrameView::reload`, `reload_loop_frame`) without
+    // naming them (`warmspot.py` `gc_enter_roots_frame`).
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| fd.item_meta.name_path().ends_with("::eval_loop_jit"))
+        .unwrap_or_else(|| panic!("eval_loop_jit present in pyre-jit.ullbc"));
+    let body = fd
+        .unstructured()
+        .unwrap_or_else(|| panic!("{} has an unstructured body", fd.item_meta.name_path()));
+    match shadow_stack_erase_status(&llbc, fd, &body) {
+        Ok(true) => {}
+        other => panic!(
+            "{} must erase the cached-slot handle, got {other:?}",
+            fd.item_meta.name_path()
+        ),
+    }
 }

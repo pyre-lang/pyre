@@ -5873,6 +5873,15 @@ impl<'a> Lowering<'a> {
                             .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                         return Ok((Some(OpKind::ConstInt(bits as i64)), res));
                     }
+                    // `lltype.py` `cast_int_to_ptr` returns `nullptr(PTRTYPE.TO)`
+                    // for 0; a GC destination is the same null a niche None
+                    // lowers to. Before `resolve_operand` materializes the
+                    // integer, and before the int-source arms fall through.
+                    if let Some(nullc) =
+                        self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)?
+                    {
+                        return Ok((None, nullc));
+                    }
                     // Signedness-aware source classification.  Both the
                     // value projection and the attribute projection preserve
                     // `uN` as Unsigned; the latter remains the source of
@@ -7033,6 +7042,15 @@ impl<'a> Lowering<'a> {
             // same as the operand Variable. `as` casts that do not
             // change the JIT-visible kind collapse this way.
             Rvalue::Cast(kind, operand, ty) => {
+                // `lltype.py` `cast_int_to_ptr` returns `nullptr(PTRTYPE.TO)`
+                // for 0; a GC destination is the same null a niche None
+                // lowers to. Before `resolve_operand` materializes the
+                // integer, and before the int-source arms fall through.
+                if let Some(nullc) =
+                    self.try_emit_const_zero_as_gc_null(mir_bb, &operand, dest_ty)?
+                {
+                    return Ok((None, nullc));
+                }
                 if self.operand_is_whole_field_interior(&operand) {
                     return Err(self.refuse_direct_fieldptr_address(mir_bb));
                 }
@@ -9596,6 +9614,39 @@ impl<'a> Lowering<'a> {
     ) -> bool {
         self.payload_storage_raw_pointee_decl(option_ty)
             .is_some_and(|decl| matches!(decl.kind, TypeDeclKind::Struct(_)))
+    }
+
+    /// `lltype.py` `cast_int_to_ptr` returns `nullptr(PTRTYPE.TO)` for 0;
+    /// a GC destination is the same null a niche None lowers to.
+    ///
+    /// Int-bank destinations (`*mut u8`, `*mut c_void`, raw-flavor
+    /// structs, CCHARP/VOIDP) stay on the existing int-source arms:
+    /// this fires only for a `ValueType::Ref(_)` destination that is
+    /// not a raw scalar address or a flavor-raw instance pointer.
+    pub(in crate::front::mir) fn try_emit_const_zero_as_gc_null(
+        &mut self,
+        mir_bb: usize,
+        operand: &Operand,
+        dest_ty: &TyRef,
+    ) -> Result<Option<Variable>, LowerError> {
+        if !const_operand_is_zero(operand, self.llbc) {
+            return Ok(None);
+        }
+        if !matches!(self.value_type_of(dest_ty), ValueType::Ref(_)) {
+            return Ok(None);
+        }
+        if raw_scalar_address_value_type(dest_ty, self.llbc).is_some()
+            || flavor_raw_pointer_class_root(
+                dest_ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                &self.raw_alloc_flavor_structs,
+            )
+            .is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.push_niche_null_ptr(mir_bb, dest_ty, None)?))
     }
 
     /// Class-root spelling of a storage-raw struct pointee (`Ptr(Struct)._name`),
