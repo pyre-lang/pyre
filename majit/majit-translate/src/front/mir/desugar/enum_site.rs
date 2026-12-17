@@ -4521,21 +4521,40 @@ pub(in crate::front::mir) fn type_decl_is_trivially_dropless(
     llbc: &Llbc,
     depth: usize,
 ) -> bool {
+    type_decl_is_trivially_dropless_inst(decl, None, llbc, depth)
+}
+
+/// Instantiated ADT `owner` replaces TypeDecl field TypeVars, so
+/// `needs_drop::<Option<usize>>()` is false. Walking the generic
+/// template leaves `T` unbound, which is not Scalar and is not
+/// dropless. A substitution that fails stays conservative.
+fn type_decl_is_trivially_dropless_inst(
+    decl: &TypeDecl,
+    owner: Option<&serde_json::Value>,
+    llbc: &Llbc,
+    depth: usize,
+) -> bool {
     if depth > 16 || type_decl_has_explicit_drop(llbc, decl.def_id) {
         return false;
     }
     if decl.published_struct_copy {
         return false;
     }
+    let field_is_dropless = |field_ty: &TyRef| {
+        let instantiated = owner
+            .and_then(|owner| substitute_spill_typevars(field_ty, owner, llbc))
+            .unwrap_or_else(|| clone_tyref(field_ty));
+        tyref_is_trivially_dropless(&instantiated, llbc, depth + 1)
+    };
     match &decl.kind {
-        TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => fields
-            .iter()
-            .all(|field| tyref_is_trivially_dropless(&field.ty, llbc, depth + 1)),
+        TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
+            fields.iter().all(|field| field_is_dropless(&field.ty))
+        }
         TypeDeclKind::Enum(variants) => variants.iter().all(|variant| {
             variant
                 .fields
                 .iter()
-                .all(|field| tyref_is_trivially_dropless(&field.ty, llbc, depth + 1))
+                .all(|field| field_is_dropless(&field.ty))
         }),
         TypeDeclKind::Alias(_) | TypeDeclKind::Opaque | TypeDeclKind::Unknown => false,
     }
@@ -4552,6 +4571,9 @@ pub(in crate::front::mir) fn tyref_is_trivially_dropless(
     let Some(node) = tyref_node(ty, llbc) else {
         return false;
     };
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
     if node.get("Scalar").is_some()
         || node.get("Ref").is_some()
         || node.get("RawPtr").is_some()
@@ -4560,9 +4582,9 @@ pub(in crate::front::mir) fn tyref_is_trivially_dropless(
     {
         return true;
     }
-    let Some(def_id) = strip_ty_wrappers(node, llbc).and_then(adt_node_def_id) else {
+    let Some(def_id) = adt_node_def_id(node) else {
         return false;
     };
     llbc.type_by_id(def_id)
-        .is_some_and(|decl| type_decl_is_trivially_dropless(decl, llbc, depth + 1))
+        .is_some_and(|decl| type_decl_is_trivially_dropless_inst(decl, Some(node), llbc, depth + 1))
 }

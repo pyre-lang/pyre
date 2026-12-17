@@ -127,6 +127,15 @@ impl<'a> Lowering<'a> {
         {
             return Ok(true);
         }
+        // `Vec<u8>` is a W2 CHAR list (`tyref_is_u8_list` / `rlist.py`).
+        // The JIT word is a GC list; rustc drop glue of the host
+        // `{cap, ptr, len}` header is losing that GC ref. A local Drop
+        // of the same type already becomes Goto: `rrustvec.rs` has
+        // `ll_vec_free` only for word/f64 items (`_i`/`_r`/`_f`). A
+        // field, including a projection, is that same destructor.
+        if tyref_is_owned_vec(&place.ty, self.llbc) && tyref_is_u8_list(&place.ty, self.llbc) {
+            return Ok(true);
+        }
         if tyref_is_owned_vec(&place.ty, self.llbc) {
             if let PlaceKind::Local(local) = place.kind {
                 match vec_init_at_drop(self.body, self.llbc, mir_bb, local as usize) {
@@ -273,6 +282,9 @@ impl<'a> Lowering<'a> {
         if let PlaceKind::Local(local) = place.kind
             && self.erased_gc_root_locals.contains(&(local as usize))
         {
+            return true;
+        }
+        if tyref_is_owned_vec(&place.ty, self.llbc) && tyref_is_u8_list(&place.ty, self.llbc) {
             return true;
         }
         if tyref_is_owned_vec(&place.ty, self.llbc)
