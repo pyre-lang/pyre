@@ -19,7 +19,6 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
         RestoreConstPtr::intern(BASE + 0x2020),
         RestoreConstPtr::intern(BASE + 0x3020),
     ];
-    let _runtime = crate::trace_ctx_for_test(0);
     let _stw = majit_gc::gc_sync::quiesce_mutators();
     let outer = std::cell::RefCell::new(WalkSession::default());
     let inner = std::cell::RefCell::new(WalkSession::default());
@@ -128,7 +127,6 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x96_0000_0000;
     let _restore = RestoreConstPtr::intern(BASE + 0x1020);
-    let _runtime = crate::trace_ctx_for_test(0);
     let _stw = majit_gc::gc_sync::quiesce_mutators();
     let session = std::cell::RefCell::new(WalkSession::default());
     let roots = WalkSessionRoots::new(&session);
@@ -354,7 +352,6 @@ fn finish_payload_root_walker_writes_back_forwarded_const_ptr() {
     let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x97_0000_0000;
     let _restore = RestoreConstPtr::intern(BASE + 0x1000);
-    let _runtime = crate::trace_ctx_for_test(0);
     let _stw = majit_gc::gc_sync::quiesce_mutators();
     let op = OpRef::const_ptr(majit_ir::GcRef(BASE + 0x1000));
     let session = std::cell::RefCell::new(WalkSession {
@@ -20039,7 +20036,7 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
 }
 
 /// `run_sub_jitcode_walk_from` stamps each ref-arg box before
-/// `allocate_callee_register_banks` (`MIFrame.setup_call` argboxes). A
+/// `empty_callee_register_banks` (`MIFrame.setup_call` argboxes). A
 /// collection in that window forwards `_resref`; the later seed loop then
 /// writes the live pointer into the callee concrete register, not the
 /// caller's stale slice.

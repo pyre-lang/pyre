@@ -204,6 +204,8 @@ impl RegisterBank {
         self.len() == 0
     }
 
+    /// `MIFrame.registers_*` is a GC field. Walk ConstPtr intern slots and
+    /// `RefFrontendOp._resref` in place.
     pub(crate) fn walk_gc_roots(
         &self,
         owner: majit_metainterp::FrontendResrefOwner,

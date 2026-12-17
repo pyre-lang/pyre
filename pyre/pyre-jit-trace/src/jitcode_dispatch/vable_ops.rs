@@ -83,6 +83,57 @@ pub(super) fn pop_helper_live(session: &std::cell::RefCell<WalkSession>) {
     session.borrow_mut().helper_live.pop();
 }
 
+/// `MetaInterp.framestack` entry for a helper / inline `MIFrame` whose banks
+/// live on `WalkSession.helper_live`. Drop pops that entry; move the guard
+/// onto a `SubWalkFrame` so a yield keeps the banks rooted.
+pub(super) struct HelperLiveGuard<'a> {
+    session: &'a std::cell::RefCell<WalkSession>,
+}
+
+impl<'a> HelperLiveGuard<'a> {
+    pub(super) fn enter(
+        session: &'a std::cell::RefCell<WalkSession>,
+        registers_r: &RegisterBank,
+        registers_i: &RegisterBank,
+        registers_f: &RegisterBank,
+        frame_state: &WalkFrameState,
+    ) -> Self {
+        push_helper_live(session, registers_r, registers_i, registers_f, frame_state);
+        Self { session }
+    }
+}
+
+impl Drop for HelperLiveGuard<'_> {
+    fn drop(&mut self) {
+        pop_helper_live(self.session);
+    }
+}
+
+/// `gctransform/framework.py` `push_roots` of native-local operand `Box`es.
+/// Drop truncates to the watermark so nested CALL / residual lists nest.
+pub(super) struct OperandBoxGuard<'a> {
+    session: &'a std::cell::RefCell<WalkSession>,
+    watermark: usize,
+}
+
+impl<'a> OperandBoxGuard<'a> {
+    pub(super) fn enter(session: &'a std::cell::RefCell<WalkSession>, boxes: &[OpRef]) -> Self {
+        let mut session_mut = session.borrow_mut();
+        let watermark = session_mut.live_operand_boxes.len();
+        session_mut.live_operand_boxes.extend_from_slice(boxes);
+        Self { session, watermark }
+    }
+}
+
+impl Drop for OperandBoxGuard<'_> {
+    fn drop(&mut self) {
+        self.session
+            .borrow_mut()
+            .live_operand_boxes
+            .truncate(self.watermark);
+    }
+}
+
 fn replace_box_in_parent_frame(parent: &mut InlineParentFrame, oldbox: OpRef, newbox: OpRef) {
     replace_slots(&mut parent.boxes, oldbox, newbox);
     if let Some(state) = parent.frame_state.as_ref() {
@@ -146,6 +197,7 @@ pub(crate) fn replace_box_in_paused_frames(
             replace_box_in_parent_frame(parent, oldbox, newbox);
         }
     }
+    replace_slots(&mut session.live_operand_boxes, oldbox, newbox);
 }
 
 /// Install the walker's framestack half of `MetaInterp.replace_box` so
@@ -533,6 +585,167 @@ mod frame_replacement_tests {
         assert_eq!(state.borrow().outer_active_boxes, [new]);
         pop_helper_live(&session);
         assert!(session.borrow().helper_live.is_empty());
+    }
+
+    #[test]
+    fn helper_live_concrete_refs_are_session_roots() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // `pyjitpl.py` `MetaInterp.framestack` traces helper `MIFrame`
+        // `registers_r`. Yield drops `InlineRegisterBankGuard`; `helper_live`
+        // is the remaining image `walk_session_roots` must visit.
+        const BASE: usize = 0x9a_0000_0000;
+        let word = BASE + 0x1000;
+        let mirror = BASE + 0x2000;
+        let _restore = [
+            crate::RestoreConstPtr::intern(word),
+            crate::RestoreConstPtr::intern(mirror),
+        ];
+        let _stw = majit_gc::gc_sync::quiesce_mutators();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let roots = WalkSessionRoots::new(&session);
+        let interned = OpRef::const_ptr(majit_ir::GcRef(word));
+        let regs = RegisterBank::new([interned]);
+        let state = WalkFrameState::new(WalkFrameStateData {
+            concrete_registers_r: vec![crate::state::ConcreteValue::Ref(
+                mirror as pyre_object::PyObjectRef,
+            )],
+            ..Default::default()
+        });
+        push_helper_live(
+            &session,
+            &regs,
+            &RegisterBank::default(),
+            &RegisterBank::default(),
+            &state,
+        );
+        let _wave = majit_ir::const_ptr_table::Wave::enter();
+        majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+            if (BASE..BASE + 0x3000).contains(&root.0) {
+                root.0 += 0x80;
+            }
+        });
+        assert_eq!(
+            regs.get(0).and_then(|op| op.as_const_ptr()),
+            Some(majit_ir::GcRef(word + 0x80))
+        );
+        assert!(matches!(
+            state.borrow().concrete_registers_r[0],
+            crate::state::ConcreteValue::Ref(p) if p as usize == mirror + 0x80
+        ));
+        pop_helper_live(&session);
+        drop(roots);
+    }
+
+    #[test]
+    fn portal_live_concrete_refs_are_session_roots() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // `pyjitpl.py` `MetaInterp.framestack[0]` traces the portal
+        // `MIFrame.registers_r`. `bind_paused_caller_regs` publishes that
+        // image so `walk_session_roots` visits it for the whole walk.
+        const BASE: usize = 0x9b_0000_0000;
+        let word = BASE + 0x1000;
+        let mirror = BASE + 0x2000;
+        let _restore = [
+            crate::RestoreConstPtr::intern(word),
+            crate::RestoreConstPtr::intern(mirror),
+        ];
+        let _stw = majit_gc::gc_sync::quiesce_mutators();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let roots = WalkSessionRoots::new(&session);
+        let interned = OpRef::const_ptr(majit_ir::GcRef(word));
+        let regs = RegisterBank::new([interned]);
+        let state = WalkFrameState::new(WalkFrameStateData {
+            concrete_registers_r: vec![crate::state::ConcreteValue::Ref(
+                mirror as pyre_object::PyObjectRef,
+            )],
+            ..Default::default()
+        });
+        bind_paused_caller_regs(
+            &session,
+            &regs,
+            &RegisterBank::default(),
+            &RegisterBank::default(),
+            &state,
+        );
+        let _wave = majit_ir::const_ptr_table::Wave::enter();
+        majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+            if (BASE..BASE + 0x3000).contains(&root.0) {
+                root.0 += 0x80;
+            }
+        });
+        assert_eq!(
+            regs.get(0).and_then(|op| op.as_const_ptr()),
+            Some(majit_ir::GcRef(word + 0x80))
+        );
+        assert!(matches!(
+            state.borrow().concrete_registers_r[0],
+            crate::state::ConcreteValue::Ref(p) if p as usize == mirror + 0x80
+        ));
+        drop(roots);
+    }
+
+    #[test]
+    fn live_operand_boxes_are_session_roots() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // `gctransform/framework.py` `push_roots` of native-local operand
+        // Boxes. Decoded CALL copies are not `MIFrame.registers_r`.
+        const BASE: usize = 0x9c_0000_0000;
+        let word = BASE + 0x1000;
+        let _restore = crate::RestoreConstPtr::intern(word);
+        let _stw = majit_gc::gc_sync::quiesce_mutators();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let roots = WalkSessionRoots::new(&session);
+        let interned = OpRef::const_ptr(majit_ir::GcRef(word));
+        let _operand_boxes = OperandBoxGuard::enter(&session, &[interned]);
+        let _wave = majit_ir::const_ptr_table::Wave::enter();
+        majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+            if (BASE..BASE + 0x3000).contains(&root.0) {
+                root.0 += 0x80;
+            }
+        });
+        assert_eq!(
+            session.borrow().live_operand_boxes[0].as_const_ptr(),
+            Some(majit_ir::GcRef(word + 0x80))
+        );
+        drop(roots);
+    }
+
+    #[test]
+    fn session_roots_outlive_retired_history() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // `opencoder.py Trace._refs` dies with History, independently of the
+        // native walk session that remains alive during blackhole resume.
+        const WORD: usize = 0x9d_0000_1000;
+        let _restore = crate::RestoreConstPtr::intern(WORD);
+        let _stw = majit_gc::gc_sync::quiesce_mutators();
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let roots = WalkSessionRoots::new(&session);
+        let mut history = crate::trace_ctx_for_test(0);
+        let interned = history.const_ref(WORD as i64);
+        {
+            let _wave = majit_ir::const_ptr_table::Wave::enter();
+            let mut visits = 0;
+            majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+                if root.0 == WORD {
+                    visits += 1;
+                    root.0 += 0x80;
+                }
+            });
+            assert_eq!(visits, 1);
+        }
+        assert_eq!(interned.as_const_ptr(), Some(majit_ir::GcRef(WORD + 0x80)));
+        drop(history);
+        {
+            let _wave = majit_ir::const_ptr_table::Wave::enter();
+            let mut visits = 0;
+            majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+                if root.0 == WORD + 0x80 {
+                    visits += 1;
+                }
+            });
+            assert_eq!(visits, 0);
+        }
+        drop(roots);
     }
 
     #[test]

@@ -529,7 +529,7 @@ pub(crate) fn getarrayitem_gc_via_heapcache<Sym: WalkSym>(
                 _ => None,
             },
         };
-        let live_value = if let (Some(ty), Some(array_ptr), Some(index_value)) =
+        let mut live_value = if let (Some(ty), Some(array_ptr), Some(index_value)) =
             (load_type, array_ptr, index_value)
         {
             // A helper walk can put a Ref bit-pattern in an Int index
@@ -551,15 +551,35 @@ pub(crate) fn getarrayitem_gc_via_heapcache<Sym: WalkSym>(
         } else {
             None
         };
+        // `execute_with_descr` returns a Ref box whose value is a translated
+        // GC local. Keep the freshly loaded word on the shadow stack until
+        // `getarrayitem_now_known` and the destination register own that box.
+        // The array root keeps the element alive but cannot rewrite this copy.
+        let loaded_ref_roots = pyre_object::gc_roots::push_roots();
+        let loaded_ref_slot = match live_value {
+            Some(majit_ir::Value::Ref(r)) if r.0 != 0 => {
+                let base = loaded_ref_roots.pin_roots(&[r.0 as pyre_object::PyObjectRef]);
+                live_value = Some(majit_ir::Value::Ref(majit_ir::GcRef(
+                    loaded_ref_roots.get(base) as usize,
+                )));
+                Some(base)
+            }
+            _ => None,
+        };
         // Stamp the loaded value as Box.value of the recorded result
         // (RPython `Box(value)` constructor analog) so subsequent
         // consumers see the runtime concrete instead of the
         // GcRef(usize::MAX) sentinel.
-        if let Some(live_value) = live_value {
-            ctx.trace_ctx.set_opref_concrete(resbox, live_value);
-        }
         ctx.trace_ctx
             .heapcache_getarrayitem_now_known(array, index, descr_index, resbox);
+        if let Some(slot) = loaded_ref_slot {
+            ctx.trace_ctx.set_opref_concrete(
+                resbox,
+                majit_ir::Value::Ref(majit_ir::GcRef(loaded_ref_roots.get(slot) as usize)),
+            );
+        } else if let Some(live_value) = live_value {
+            ctx.trace_ctx.set_opref_concrete(resbox, live_value);
+        }
         resbox
     };
 
@@ -918,17 +938,13 @@ pub(crate) fn walker_fill_materialized_array<Sym: WalkSym>(
             return;
         }
     };
-    // `box_value` resolved a ConstPtr to the live pointer. Pin the block
-    // and the stored word across the barrier (`transform_generic_set`
-    // (framework.py) runs it before the bare store).
-    let block_pin = residual_call::owner_root_if_gc(block as usize);
-    let elem_pin = residual_call::owner_root_if_gc(elem as usize);
-    let block = block_pin.as_ref().map_or(block, |pin| {
-        pin.get().0 as *mut pyre_object::object_array::ItemsBlock
-    });
-    let elem = elem_pin
-        .as_ref()
-        .map_or(elem, |pin| pin.get().0 as pyre_object::PyObjectRef);
+    // `box_value` resolved both native copies. Publish the complete live set
+    // before the barrier can collect; sequential owner-root queries can move
+    // the element before its slot exists (`framework.py push_roots`).
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[block as pyre_object::PyObjectRef, elem]);
+    let block = roots.get(base) as *mut pyre_object::object_array::ItemsBlock;
+    let elem = roots.get(base + 1);
     // Old→young barrier: the materialization block may have been promoted to
     // old-gen while `elem` is still young (the construction-barrier gap). A
     // nursery block carries no TRACK_YOUNG_PTRS so the barrier is a no-op.
@@ -1020,6 +1036,22 @@ pub(crate) fn materialize_cleared_struct_gcarray(
         (*block).len = cap;
     }
     Some(bytes)
+}
+
+/// Publish a recording-time array allocation as its FrontendOp value.
+/// `execute_new_array{,_clear}` returns a translated GC local; keep that
+/// allocation rooted until the recorded box stored in heapcache owns it.
+pub(crate) fn publish_materialized_array(
+    trace_ctx: &mut majit_metainterp::TraceCtx,
+    resbox: OpRef,
+    block: *mut u8,
+) -> Option<*mut u8> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[block as pyre_object::PyObjectRef]);
+    let live = roots.get(slot) as *mut u8;
+    trace_ctx
+        .try_set_opref_concrete(resbox, majit_ir::Value::Ref(majit_ir::GcRef(live as usize)))
+        .then_some(live)
 }
 
 fn interior_field_access(descr: &majit_ir::DescrRef) -> Option<InteriorFieldAccess> {

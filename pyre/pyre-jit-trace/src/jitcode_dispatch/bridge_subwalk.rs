@@ -209,11 +209,35 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
     let total_i = top_num_regs_i + top_constants_i.len();
     let total_f = top_num_regs_f + top_constants_f.len();
     let top_regs_r = RegisterBank::with_constants(vec![OpRef::NONE; total_r], top_num_regs_r);
-    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&top_regs_r);
-    let mut top_regs_i = vec![OpRef::NONE; total_i];
-    let mut top_regs_f = vec![OpRef::NONE; total_f];
-    let mut top_concrete_r = vec![ConcreteValue::Null; total_r];
+    let top_regs_i = RegisterBank::with_constants(vec![OpRef::NONE; total_i], top_num_regs_i);
+    let top_regs_f = RegisterBank::with_constants(vec![OpRef::NONE; total_f], top_num_regs_f);
     let mut top_concrete_i = vec![ConcreteValue::Null; total_i];
+    // `pyjitpl.py` `MIFrame.__init__` then `copy_constants`: the frame is a
+    // GC object before intern, so `gctransform` roots `registers_r` across
+    // every collecting `ConstPtr` intern. Bind the empty banks first.
+    let frame_state = WalkFrameState::new(WalkFrameStateData {
+        callee_shadow: None,
+        concrete_registers_r: vec![ConcreteValue::Null; total_r],
+        current_exception_seed: (trace_ctx.is_bridge_trace && !sym.last_exc_box().is_none())
+            .then_some(sym.last_exc_box()),
+        current_exception_seed_concrete: if trace_ctx.is_bridge_trace {
+            sym.last_exc_value()
+        } else {
+            pyre_object::PY_NULL
+        },
+        outer_active_boxes: Vec::new(),
+        ..Default::default()
+    });
+    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&top_regs_r);
+    let _frame_state_root = crate::trace::InlineFrameStateGuard::enter(&frame_state);
+    let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(session, argboxes_r);
+    super::vable_ops::bind_paused_caller_regs(
+        session,
+        &top_regs_r,
+        &top_regs_i,
+        &top_regs_f,
+        &frame_state,
+    );
 
     // PyPy `pyjitpl.py copy_constants` analog: seed each
     // constant into the upper slot range `[num_regs_*, total_*)`.
@@ -221,8 +245,8 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
     // downstream getfield chains see the constant's `Value::*`.
     for (i, &v) in top_constants_i.iter().enumerate() {
         let boxed = trace_ctx.const_int(v);
-        super::assert_int_bank_box(boxed, "allocate_callee_register_banks");
-        top_regs_i[top_num_regs_i + i] = boxed;
+        super::assert_int_bank_box(boxed, "copy_constants");
+        top_regs_i.set(top_num_regs_i + i, boxed);
         top_concrete_i[top_num_regs_i + i] = ConcreteValue::Int(v);
     }
     // A constant-pool slot holds a KNOWN value, so a zero is the known
@@ -266,12 +290,13 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             }
             None => trace_ctx.const_ref(v),
         };
-        super::assert_ref_bank_box(opref, "allocate_callee_register_banks");
+        super::assert_ref_bank_box(opref, "copy_constants");
         top_regs_r.set(top_num_regs_r + i, opref);
-        top_concrete_r[top_num_regs_r + i] = ConcreteValue::Ref(v as pyre_object::PyObjectRef);
+        let concrete = super::rooted_ref_concrete(trace_ctx, opref);
+        frame_state.borrow_mut().concrete_registers_r[top_num_regs_r + i] = concrete;
     }
     for (i, &v) in top_constants_f.iter().enumerate() {
-        top_regs_f[top_num_regs_f + i] = trace_ctx.const_float(v);
+        top_regs_f.set(top_num_regs_f + i, trace_ctx.const_float(v));
     }
 
     // PyPy `pyjitpl.py setup_call(argboxes)` analog: write
@@ -312,19 +337,18 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
     for (i, &box_ref) in argboxes_r.iter().enumerate() {
         super::assert_ref_bank_box(box_ref, "setup_call");
         top_regs_r.set(i, box_ref);
-        if let Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) = trace_ctx.box_value(box_ref) {
-            top_concrete_r[i] = ConcreteValue::Ref(ptr as pyre_object::PyObjectRef);
-        }
+        let concrete = super::rooted_ref_concrete(trace_ctx, box_ref);
+        frame_state.borrow_mut().concrete_registers_r[i] = concrete;
     }
     for (i, &box_ref) in argboxes_i.iter().enumerate() {
         super::assert_int_bank_box(box_ref, "setup_call");
-        top_regs_i[i] = box_ref;
+        top_regs_i.set(i, box_ref);
         if let Some(majit_ir::Value::Int(v)) = trace_ctx.box_value(box_ref) {
             top_concrete_i[i] = ConcreteValue::Int(v);
         }
     }
     for (i, &box_ref) in argboxes_f.iter().enumerate() {
-        top_regs_f[i] = box_ref;
+        top_regs_f.set(i, box_ref);
     }
 
     // Seed last_exc_value_concrete from
@@ -405,20 +429,7 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
     let result = {
         let exception_resume_prepared = trace_ctx.bridge_exception_resume_prepared();
         let mut wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: None,
-                concrete_registers_r: top_concrete_r,
-                current_exception_seed: (trace_ctx.is_bridge_trace
-                    && !sym.last_exc_box().is_none())
-                .then_some(sym.last_exc_box()),
-                current_exception_seed_concrete: if trace_ctx.is_bridge_trace {
-                    sym.last_exc_value()
-                } else {
-                    pyre_object::PY_NULL
-                },
-                outer_active_boxes: Vec::new(),
-                ..Default::default()
-            }),
+            frame_state,
             inline_callee_consts: None,
             fbw_mode: FbwWalkMode {
                 snapshot_sym: sym_ptr,
@@ -428,8 +439,8 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             },
             session,
             registers_r: &top_regs_r,
-            registers_i: &RegisterBank::with_constants(top_regs_i, top_num_regs_i),
-            registers_f: &RegisterBank::with_constants(top_regs_f, top_num_regs_f),
+            registers_i: &top_regs_i,
+            registers_f: &top_regs_f,
 
             concrete_registers_i: &mut top_concrete_i,
             descr_refs: &descr_refs,
@@ -451,7 +462,6 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             live_before_jit_pc: usize::MAX,
             live_after_jit_pc: usize::MAX,
         };
-        let _frame_state_root = crate::trace::InlineFrameStateGuard::enter(&wc.frame_state);
         // Exception-edge bridge: enter at the in-frame `except` handler target
         // instead of the no-exception fallthrough.  `wc.last_exc_value` is
         // already the standing exception box, so the handler's
@@ -1643,16 +1653,34 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     let total_r = num_regs_r + jc.constants_r.len();
     let total_i = num_regs_i + jc.constants_i.len();
     let total_f = num_regs_f + jc.constants_f.len();
+    let mut operand_ops =
+        Vec::with_capacity(argboxes_r.len() + local_oprefs.len() + resumed_stack_oprefs.len() + 1);
+    operand_ops.extend_from_slice(argboxes_r);
+    operand_ops.extend_from_slice(local_oprefs);
+    operand_ops.extend_from_slice(resumed_stack_oprefs);
+    if let Some((result, _)) = &child_result {
+        operand_ops.push(*result);
+    }
+    let _operand_boxes = super::vable_ops::OperandBoxGuard::enter(session, &operand_ops);
     let regs_r = RegisterBank::with_constants(vec![OpRef::NONE; total_r], num_regs_r);
-    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&regs_r);
-    let mut regs_i = vec![OpRef::NONE; total_i];
-    let mut regs_f = vec![OpRef::NONE; total_f];
-    let mut concrete_r = vec![ConcreteValue::Null; total_r];
+    let regs_i = RegisterBank::with_constants(vec![OpRef::NONE; total_i], num_regs_i);
+    let regs_f = RegisterBank::with_constants(vec![OpRef::NONE; total_f], num_regs_f);
     let mut concrete_i = vec![ConcreteValue::Null; total_i];
+    // `pyjitpl.py` `newframe` then `copy_constants`: the frame is a GC
+    // object before intern, so `gctransform` roots `registers_r` across
+    // every collecting `ConstPtr` intern.
+    let frame_state = WalkFrameState::new(WalkFrameStateData {
+        concrete_registers_r: vec![ConcreteValue::Null; total_r],
+        ..Default::default()
+    });
+    let _setup_bank_guard = crate::trace::InlineRegisterBankGuard::enter(&regs_r);
+    let _frame_state_root = crate::trace::InlineFrameStateGuard::enter(&frame_state);
+    let _helper_live =
+        super::vable_ops::HelperLiveGuard::enter(session, &regs_r, &regs_i, &regs_f, &frame_state);
     for (i, &v) in jc.constants_i.iter().enumerate() {
         let boxed = ctx.const_int(v);
-        super::assert_int_bank_box(boxed, "allocate_callee_register_banks");
-        regs_i[num_regs_i + i] = boxed;
+        super::assert_int_bank_box(boxed, "copy_constants");
+        regs_i.set(num_regs_i + i, boxed);
         concrete_i[num_regs_i + i] = ConcreteValue::Int(v);
     }
     // A null constant is a known `PY_NULL`, not an untracked slot -- same
@@ -1660,12 +1688,13 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     for (i, v) in jc.constants_r.iter().enumerate() {
         let v = v.get();
         let boxed = ctx.const_ref(v);
-        super::assert_ref_bank_box(boxed, "allocate_callee_register_banks");
+        super::assert_ref_bank_box(boxed, "copy_constants");
         regs_r.set(num_regs_r + i, boxed);
-        concrete_r[num_regs_r + i] = ConcreteValue::Ref(v as pyre_object::PyObjectRef);
+        let concrete = super::rooted_ref_concrete(ctx, boxed);
+        frame_state.borrow_mut().concrete_registers_r[num_regs_r + i] = concrete;
     }
     for (i, &v) in jc.constants_f.iter().enumerate() {
-        regs_f[num_regs_f + i] = ctx.const_float(v);
+        regs_f.set(num_regs_f + i, ctx.const_float(v));
     }
     if argboxes_r.len() > num_regs_r {
         if fbw_debug_abort_enabled() {
@@ -1683,9 +1712,8 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     for (i, &box_ref) in argboxes_r.iter().enumerate() {
         super::assert_ref_bank_box(box_ref, "setup_call");
         regs_r.set(i, box_ref);
-        if let Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) = ctx.box_value(box_ref) {
-            concrete_r[i] = ConcreteValue::Ref(ptr as pyre_object::PyObjectRef);
-        }
+        let concrete = super::rooted_ref_concrete(ctx, box_ref);
+        frame_state.borrow_mut().concrete_registers_r[i] = concrete;
     }
     // `consume_boxes` refills all three banks (resume.py
     // rebuild_from_resumedata), and the recipe's int/float banks are already
@@ -1701,7 +1729,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             continue;
         }
         super::assert_int_bank_box(box_ref, "setup_call");
-        regs_i[i] = box_ref;
+        regs_i.set(i, box_ref);
         if let Some(majit_ir::Value::Int(v)) = ctx.box_value(box_ref) {
             concrete_i[i] = ConcreteValue::Int(v);
         }
@@ -1710,7 +1738,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
         if box_ref.is_none() {
             continue;
         }
-        regs_f[i] = box_ref;
+        regs_f.set(i, box_ref);
     }
     if let Some((result, result_concrete)) = child_result {
         // `_setup_return_value_*` (`blackhole.py`): the callee's result
@@ -1732,12 +1760,11 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 // Read the result box at installation: the carried shadow was
                 // taken before this frame's setup, which can collect
                 // (`_setup_return_value_r`).
-                concrete_r[call_dst_reg] = match ctx.box_value(result) {
-                    Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) => {
-                        ConcreteValue::Ref(ptr as pyre_object::PyObjectRef)
-                    }
-                    _ => result_concrete,
+                let concrete = match super::rooted_ref_concrete(ctx, result) {
+                    ConcreteValue::Null => result_concrete,
+                    concrete => concrete,
                 };
+                frame_state.borrow_mut().concrete_registers_r[call_dst_reg] = concrete;
             }
             super::CallResultRegister::Reg('i', call_dst_reg) => {
                 if call_dst_reg >= regs_i.len() {
@@ -1748,7 +1775,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                     }));
                 }
                 super::assert_int_bank_box(result, "make_result_of_lastop");
-                regs_i[call_dst_reg] = result;
+                regs_i.set(call_dst_reg, result);
                 concrete_i[call_dst_reg] = result_concrete;
             }
             super::CallResultRegister::Reg('f', call_dst_reg) => {
@@ -1759,7 +1786,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                         callee_num_regs_f: regs_f.len(),
                     }));
                 }
-                regs_f[call_dst_reg] = result;
+                regs_f.set(call_dst_reg, result);
                 if let ConcreteValue::Float(value) = result_concrete {
                     ctx.set_opref_concrete(result, majit_ir::Value::Float(value));
                 }
@@ -1952,15 +1979,6 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
         })
         .collect();
 
-    for (i, slot) in concrete_r.iter_mut().enumerate() {
-        if let Some(box_ref) = regs_r.get(i)
-            && !box_ref.is_none()
-            && let Some(majit_ir::Value::Ref(gcref)) = ctx.concrete_of_opref(box_ref)
-            && gcref != majit_ir::GcRef::NO_CONCRETE
-        {
-            *slot = ConcreteValue::Ref(gcref.as_usize() as pyre_object::PyObjectRef);
-        }
-    }
     let helper_index = callee_pjc.jitcode.try_index();
     // `resume.py rebuild_from_resumedata` gives continuation tails their
     // own MIFrame too. Guards recorded while draining that level must
@@ -1971,29 +1989,29 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
     // same swap `run_orthodox_helper_subwalk` makes on the forward walk.
     let global_pool = helper_walk && callee_pjc.jitcode.uses_global_descr_pool();
     let outcome = {
-        let mut sub_wc = WalkContext {
-            frame_state: WalkFrameState::new(WalkFrameStateData {
-                callee_shadow: Some(super::CalleeLocalsShadow {
-                    code_ptr: callee_pjc.code_ptr,
-                    // `resume.py rebuild_from_resumedata` rebuilds a frame for every
-                    // resumed MIFrame.  Keep that identity on this callee's own
-                    // walk context so residual execution can enter precisely this
-                    // frame on the ExecutionContext chain.  It deliberately does
-                    // not use `InlineConcreteFrameGuard`: that TLS also selects
-                    // the standard-virtualizable heap-sync target, which remains
-                    // the bridge root for a reconstructed carrier.
-                    concrete_frame: concrete_callee_frame,
-                    ..Default::default()
-                }),
-                concrete_registers_r: concrete_r,
-                current_exception_seed: (!root_sym.last_exc_box().is_none())
-                    .then_some(root_sym.last_exc_box()),
-                current_exception_seed_concrete: root_sym.last_exc_value(),
-                outer_active_boxes: outer_active_boxes,
-                inline_w_globals: callee_w_globals,
-                inline_w_code: callee_w_code,
+        {
+            let mut state = frame_state.borrow_mut();
+            state.callee_shadow = Some(super::CalleeLocalsShadow {
+                code_ptr: callee_pjc.code_ptr,
+                // `resume.py rebuild_from_resumedata` rebuilds a frame for every
+                // resumed MIFrame.  Keep that identity on this callee's own
+                // walk context so residual execution can enter precisely this
+                // frame on the ExecutionContext chain.  It deliberately does
+                // not use `InlineConcreteFrameGuard`: that TLS also selects
+                // the standard-virtualizable heap-sync target, which remains
+                // the bridge root for a reconstructed carrier.
+                concrete_frame: concrete_callee_frame,
                 ..Default::default()
-            }),
+            });
+            state.current_exception_seed =
+                (!root_sym.last_exc_box().is_none()).then_some(root_sym.last_exc_box());
+            state.current_exception_seed_concrete = root_sym.last_exc_value();
+            state.outer_active_boxes = outer_active_boxes;
+            state.inline_w_globals = callee_w_globals;
+            state.inline_w_code = callee_w_code;
+        }
+        let mut sub_wc = WalkContext {
+            frame_state: frame_state.clone(),
             inline_callee_consts: Some(consts),
             // A carrier resume starts at the failed guard and runs the callee
             // forward; it does not replay an enclosing CALL.
@@ -2013,8 +2031,8 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             },
             session,
             registers_r: &regs_r,
-            registers_i: &RegisterBank::with_constants(regs_i, num_regs_i),
-            registers_f: &RegisterBank::with_constants(regs_f, num_regs_f),
+            registers_i: &regs_i,
+            registers_f: &regs_f,
 
             concrete_registers_i: &mut concrete_i,
             descr_refs: if global_pool {
@@ -2070,7 +2088,6 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             outer_resume_marker_jit_pc: root_frame.resume_marker_jit_pc,
             outer_jitcode_index,
         };
-        let _frame_state_root = crate::trace::InlineFrameStateGuard::enter(&sub_wc.frame_state);
         let mut callee_parents = vec![parent_for_current];
         callee_parents.extend(pending_tails.drain(..));
         let _inline_frame = InlineFrameGuard::enter(

@@ -477,6 +477,15 @@ unsafe fn walk_trace_root_bundle(data: *const (), visitor: &mut dyn FnMut(&mut m
     }
 }
 
+/// Publication-time copy of the tracing `FrontendResrefOwner`. Walkers
+/// read the copy stored on the extra area / `WalkSession`, not this cell.
+pub(crate) fn active_resref_owner() -> majit_metainterp::FrontendResrefOwner {
+    let bundle = ACTIVE_TRACE.with(|c| c.get().bundle);
+    // SAFETY: a non-null pointer names the `TraceRoots._bundle` that is live
+    // while `ACTIVE_TRACE` names it.
+    unsafe { bundle.as_ref() }.map_or(majit_metainterp::FrontendResrefOwner::NONE, |b| b.owner)
+}
+
 /// Translated stack roots for a tracing attempt. Nested attempts retain their
 /// outer roots without reaching back through a borrowed PyreSym.
 /// create_sym-armed `PyreSym.exception_roots` already owns the root

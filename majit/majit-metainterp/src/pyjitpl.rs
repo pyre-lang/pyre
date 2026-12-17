@@ -4572,16 +4572,18 @@ impl<M: Clone> MetaInterp<M> {
     /// once per live Ref register on every collection, so a recorder-sized
     /// mark array made each collection while tracing cost
     /// (live registers) x (trace length).
-    pub fn forward_frontend_resref(&self, opref: OpRef, visitor: &mut dyn FnMut(&mut GcRef)) {
-        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
-        let Some(trace_ctx) = trace_ctx else {
-            return;
-        };
-        if opref.is_constant() || opref.is_none() {
-            return;
+    fn forward_frontend_resrefs(
+        trace_ctx: &TraceCtx,
+        seeds: impl IntoIterator<Item = OpRef>,
+        visitor: &mut dyn FnMut(&mut GcRef),
+    ) {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut live_boxes = Vec::new();
+        for opref in seeds {
+            if !opref.is_constant() && !opref.is_none() && visited.insert(opref.raw()) {
+                live_boxes.push(opref);
+            }
         }
-        let mut visited = std::collections::BTreeSet::from([opref.raw()]);
-        let mut live_boxes = vec![opref];
         let mut i = 0;
         while i < live_boxes.len() {
             let op = live_boxes[i];
@@ -4593,6 +4595,29 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
         }
+    }
+
+    pub fn forward_frontend_resref(&self, opref: OpRef, visitor: &mut dyn FnMut(&mut GcRef)) {
+        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
+        let Some(trace_ctx) = trace_ctx else {
+            return;
+        };
+        Self::forward_frontend_resrefs(trace_ctx, [opref], visitor);
+    }
+
+    /// `heapcache.py CacheEntry` owns its key/value Boxes independently of
+    /// `MIFrame.registers_r`. A native jitcode walk replaces the regular
+    /// framestack root publication, but the same heapcache owner remains live.
+    pub fn forward_heapcache_resrefs(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
+        let trace_ctx = self.tracing.as_ref().or(self.compile_tracing.as_ref());
+        let Some(trace_ctx) = trace_ctx else {
+            return;
+        };
+        let mut boxes = Vec::new();
+        trace_ctx
+            .heap_cache
+            .for_each_cached_box(|op| boxes.push(op));
+        Self::forward_frontend_resrefs(trace_ctx, boxes, visitor);
     }
 
     /// GC walker for ConstPtr GcRefs from snapshot maps during
