@@ -1248,37 +1248,48 @@ fn init_string_module(ns: PyObjectRef) -> Result<(), crate::PyError> {
                         else {
                             unreachable!("next_is_field")
                         };
-                        let lit = pyre_object::gc_roots::pin_root(
+                        let lit_slot = pyre_object::gc_roots::shadow_stack_len();
+                        let _ = pyre_object::gc_roots::pin_root(
                             pyre_object::w_str_from_wtf8_managed(text),
                         );
-                        let field = pyre_object::gc_roots::pin_root(
+                        let field_slot = pyre_object::gc_roots::shadow_stack_len();
+                        let _ = pyre_object::gc_roots::pin_root(
                             pyre_object::w_str_from_wtf8_managed(field_name),
                         );
-                        let spec = pyre_object::gc_roots::pin_root(
+                        let spec_slot = pyre_object::gc_roots::shadow_stack_len();
+                        let _ = pyre_object::gc_roots::pin_root(
                             pyre_object::w_str_from_wtf8_managed(format_spec),
                         );
-                        let conv = match conversion_spec {
-                            Some(c) => pyre_object::gc_roots::pin_root(
+                        let conv_slot = conversion_spec.map(|c| {
+                            let slot = pyre_object::gc_roots::shadow_stack_len();
+                            let _ = pyre_object::gc_roots::pin_root(
                                 pyre_object::w_str_new_managed(&c.to_char_lossy().to_string()),
-                            ),
-                            None => pyre_object::w_none(),
-                        };
+                            );
+                            slot
+                        });
                         let slot = pyre_object::gc_roots::shadow_stack_len();
                         let _ = pyre_object::gc_roots::pin_root(pyre_object::w_tuple_new(vec![
-                            lit, field, spec, conv,
+                            pyre_object::gc_roots::shadow_stack_get(lit_slot),
+                            pyre_object::gc_roots::shadow_stack_get(field_slot),
+                            pyre_object::gc_roots::shadow_stack_get(spec_slot),
+                            conv_slot.map_or_else(
+                                pyre_object::w_none,
+                                pyre_object::gc_roots::shadow_stack_get,
+                            ),
                         ]));
                         tuple_slots.push(slot);
                         i += 2;
                     }
                     crate::type_methods::PyPyFormatPart::Literal(text) => {
                         if !text.is_empty() {
-                            let lit = pyre_object::gc_roots::pin_root(
+                            let lit_slot = pyre_object::gc_roots::shadow_stack_len();
+                            let _ = pyre_object::gc_roots::pin_root(
                                 pyre_object::w_str_from_wtf8_managed(text),
                             );
                             let slot = pyre_object::gc_roots::shadow_stack_len();
                             let _ =
                                 pyre_object::gc_roots::pin_root(pyre_object::w_tuple_new(vec![
-                                    lit,
+                                    pyre_object::gc_roots::shadow_stack_get(lit_slot),
                                     pyre_object::w_none(),
                                     pyre_object::w_none(),
                                     pyre_object::w_none(),

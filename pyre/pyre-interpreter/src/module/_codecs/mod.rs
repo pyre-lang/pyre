@@ -7,7 +7,7 @@
 
 pub mod locale;
 
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use pyre_object::*;
 use rustpython_unicode::character_name;
@@ -53,50 +53,87 @@ fn codec_errors_arg(
 }
 
 struct CodecState {
-    codec_search_path: PyObjectRef,
-    codec_search_cache: PyObjectRef,
-    codec_error_registry: PyObjectRef,
-    codec_need_encodings: bool,
-}
-
-impl CodecState {
-    fn new() -> Self {
-        Self {
-            codec_search_path: w_list_new(Vec::new()),
-            codec_search_cache: w_dict_new(),
-            codec_error_registry: w_dict_new(),
-            codec_need_encodings: true,
-        }
-    }
+    codec_search_path: AtomicPtr<pyre_object::PyObject>,
+    codec_search_cache: AtomicPtr<pyre_object::PyObject>,
+    codec_error_registry: AtomicPtr<pyre_object::PyObject>,
+    codec_need_encodings: AtomicBool,
 }
 
 /// The registry is `space.fromcache(CodecState)` upstream — one instance per
 /// interpreter, not per thread — so `codecs.register` / `register_error` and
 /// the search cache stay visible to every reader.  Published once and never
-/// replaced, which is what lets the collector read the slot without
-/// coordinating with a mutator that is inside `with_codec_state`.
+/// replaced; atomic slots let the collector update moved pointers in place
+/// without minting aliasing `&mut` references across collecting calls.
 static CODEC_STATE: AtomicPtr<CodecState> = AtomicPtr::new(std::ptr::null_mut());
 
-fn with_codec_state<R>(f: impl FnOnce(&mut CodecState) -> R) -> R {
-    let mut ptr = CODEC_STATE.load(Ordering::Acquire);
-    if ptr.is_null() {
-        // `CodecState::new` allocates the registry objects and registers the
-        // builtin error handlers, so build it before publishing the slot.
-        let created = Box::into_raw(Box::new(CodecState::new()));
-        ptr = match CODEC_STATE.compare_exchange(
-            std::ptr::null_mut(),
-            created,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => created,
-            Err(existing) => {
-                drop(unsafe { Box::from_raw(created) });
-                existing
-            }
-        };
+fn codec_state() -> &'static CodecState {
+    let ptr = CODEC_STATE.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        return unsafe { &*ptr };
     }
-    f(unsafe { &mut *ptr })
+    // `CodecState` holds three GC objects (`list`, `dict`, `dict`). Pin each
+    // before the next allocation so a minor collection during initialization
+    // keeps earlier objects alive and forwarded (`shadowstack.py` `push_roots`).
+    let roots = pyre_object::gc_roots::push_roots();
+    let path_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_list_new(Vec::new()));
+    let cache_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_dict_new());
+    let registry_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_dict_new());
+    let created = Box::into_raw(Box::new(CodecState {
+        codec_search_path: AtomicPtr::new(roots.get(path_slot)),
+        codec_search_cache: AtomicPtr::new(roots.get(cache_slot)),
+        codec_error_registry: AtomicPtr::new(roots.get(registry_slot)),
+        codec_need_encodings: AtomicBool::new(true),
+    }));
+    let published = match CODEC_STATE.compare_exchange(
+        std::ptr::null_mut(),
+        created,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => created,
+        Err(existing) => {
+            drop(unsafe { Box::from_raw(created) });
+            existing
+        }
+    };
+    unsafe { &*published }
+}
+
+fn codec_search_path() -> PyObjectRef {
+    codec_state().codec_search_path.load(Ordering::Acquire)
+}
+
+fn codec_search_cache() -> PyObjectRef {
+    codec_state().codec_search_cache.load(Ordering::Acquire)
+}
+
+fn codec_error_registry() -> PyObjectRef {
+    codec_state().codec_error_registry.load(Ordering::Acquire)
+}
+
+fn codec_need_encodings() -> bool {
+    codec_state().codec_need_encodings.load(Ordering::Acquire)
+}
+
+fn set_codec_need_encodings(value: bool) {
+    codec_state()
+        .codec_need_encodings
+        .store(value, Ordering::Release);
+}
+
+fn walk_atomic_gc_slot(
+    slot: &AtomicPtr<pyre_object::PyObject>,
+    visitor: &mut dyn FnMut(&mut PyObjectRef),
+) {
+    let before = slot.load(Ordering::Acquire);
+    let mut current = before;
+    visitor(&mut current);
+    if current != before {
+        slot.store(current, Ordering::Release);
+    }
 }
 
 /// Forward the registry's Python objects.  Upstream reaches the same list and
@@ -107,13 +144,10 @@ pub(crate) fn walk_codec_state_gc(visitor: &mut dyn FnMut(&mut PyObjectRef)) {
     if ptr.is_null() {
         return;
     }
-    // A collection can run while the mutator is inside `with_codec_state`, so
-    // reach the slots through raw pointers instead of a second `&mut`.
-    unsafe {
-        visitor(&mut *std::ptr::addr_of_mut!((*ptr).codec_search_path));
-        visitor(&mut *std::ptr::addr_of_mut!((*ptr).codec_search_cache));
-        visitor(&mut *std::ptr::addr_of_mut!((*ptr).codec_error_registry));
-    }
+    let state = unsafe { &*ptr };
+    walk_atomic_gc_slot(&state.codec_search_path, visitor);
+    walk_atomic_gc_slot(&state.codec_search_cache, visitor);
+    walk_atomic_gc_slot(&state.codec_error_registry, visitor);
 }
 
 /// `normalizestring`: spaces become hyphens and ASCII letters are lowercased;
@@ -646,31 +680,30 @@ fn surrogateescape_errors(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 // phase and calls this function after registering `_codecs`.
 #[majit_macros::not_rpython]
 pub(crate) fn register_builtin_error_handlers() {
-    with_codec_state(|state| {
-        let handlers: [(
-            &str,
-            fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
-        ); 8] = [
-            ("strict", strict_errors),
-            ("ignore", ignore_errors),
-            ("replace", replace_errors),
-            ("xmlcharrefreplace", xmlcharrefreplace_errors),
-            ("backslashreplace", backslashreplace_errors),
-            ("surrogateescape", surrogateescape_errors),
-            ("surrogatepass", surrogatepass_errors),
-            ("namereplace", namereplace_errors),
-        ];
-        for (name, handler) in handlers {
-            let w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
-            unsafe {
-                pyre_object::dictmultiobject::w_dict_setitem_str(
-                    state.codec_error_registry,
-                    name,
-                    w_handler,
-                );
-            }
+    let _ = codec_state();
+    let handlers: [(
+        &str,
+        fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
+    ); 8] = [
+        ("strict", strict_errors),
+        ("ignore", ignore_errors),
+        ("replace", replace_errors),
+        ("xmlcharrefreplace", xmlcharrefreplace_errors),
+        ("backslashreplace", backslashreplace_errors),
+        ("surrogateescape", surrogateescape_errors),
+        ("surrogatepass", surrogatepass_errors),
+        ("namereplace", namereplace_errors),
+    ];
+    for (name, handler) in handlers {
+        let w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
+        unsafe {
+            pyre_object::dictmultiobject::w_dict_setitem_str(
+                codec_error_registry(),
+                name,
+                w_handler,
+            );
         }
-    });
+    }
 }
 
 /// `_PyCodec_Lookup` reached for its refusal alone — `unicode_check_encoding_errors`
@@ -680,7 +713,7 @@ pub(crate) fn register_builtin_error_handlers() {
 /// declines until the filesystem codec is set: a lookup here would drive the
 /// `encodings` import that is still bringing the registry into existence.
 pub(crate) fn validate_encoding(encoding: &str) -> Result<(), crate::PyError> {
-    if with_codec_state(|state| state.codec_need_encodings) {
+    if codec_need_encodings() {
         return Ok(());
     }
     let _roots = pyre_object::gc_roots::push_roots();
@@ -692,9 +725,8 @@ pub(crate) fn validate_encoding(encoding: &str) -> Result<(), crate::PyError> {
 /// the eight built-ins themselves; custom handlers live in the same registry
 /// dict PyPy uses and are returned verbatim.
 pub(crate) fn validate_error_handler(errors: &str) -> Result<(), crate::PyError> {
-    let found = with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_getitem_str(state.codec_error_registry, errors)
-    });
+    let found =
+        unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(codec_error_registry(), errors) };
     if found.is_some() {
         Ok(())
     } else {
@@ -706,9 +738,7 @@ pub(crate) fn validate_error_handler(errors: &str) -> Result<(), crate::PyError>
 }
 
 pub(crate) fn lookup_registered_error(errors: &str) -> Option<PyObjectRef> {
-    with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_getitem_str(state.codec_error_registry, errors)
-    })
+    unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(codec_error_registry(), errors) }
 }
 
 fn lookup_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -720,10 +750,10 @@ fn lookup_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if !unsafe { is_str(w_errors) } {
         return Err(bad_arg("lookup_error", None, "str", w_errors));
     }
-    let errors = crate::baseobjspace::str_utf8_w(w_errors)?;
-    if let Some(w_handler) = with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_getitem_str(state.codec_error_registry, errors)
-    }) {
+    let errors = crate::baseobjspace::str_utf8_w(w_errors)?.to_owned();
+    if let Some(w_handler) =
+        unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(codec_error_registry(), &errors) }
+    {
         return Ok(w_handler);
     }
     Err(crate::PyError::new(
@@ -733,8 +763,7 @@ fn lookup_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 }
 
 fn register_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let (Some(mut w_errors), Some(mut w_handler)) = (args.first().copied(), args.get(1).copied())
-    else {
+    let (Some(w_errors), Some(w_handler)) = (args.first().copied(), args.get(1).copied()) else {
         return Err(crate::PyError::type_error(
             "register_error() requires name and handler",
         ));
@@ -745,15 +774,13 @@ fn register_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     if !is_callable(w_handler) {
         return Err(crate::PyError::type_error("handler must be callable"));
     }
-    let errors =
-        pyre_object::with_roots!(w_handler, w_errors => crate::baseobjspace::str_utf8_w(w_errors))?;
-    with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_setitem_str(
-            state.codec_error_registry,
-            errors,
-            w_handler,
-        );
-    });
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[w_errors, w_handler]);
+    let errors = crate::baseobjspace::str_utf8_w(roots.get(base))?.to_owned();
+    let registry = codec_error_registry();
+    unsafe {
+        pyre_object::dictmultiobject::w_dict_setitem_str(registry, &errors, roots.get(base + 1));
+    }
     Ok(w_none())
 }
 
@@ -771,9 +798,9 @@ fn unregister_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     if !unsafe { is_str(w_errors) } {
         return Err(bad_arg("_unregister_error", None, "str", w_errors));
     }
-    let errors = crate::baseobjspace::str_utf8_w(w_errors)?;
+    let errors = crate::baseobjspace::str_utf8_w(w_errors)?.to_owned();
     if matches!(
-        errors,
+        errors.as_str(),
         "strict"
             | "ignore"
             | "replace"
@@ -788,9 +815,9 @@ fn unregister_error(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
             format!("cannot un-register built-in error handler '{errors}'"),
         ));
     }
-    let removed = with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_delitem_str(state.codec_error_registry, errors)
-    });
+    let removed = unsafe {
+        pyre_object::dictmultiobject::w_dict_delitem_str(codec_error_registry(), &errors)
+    };
     Ok(w_bool_from(removed))
 }
 
@@ -802,9 +829,12 @@ fn register_codec(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         return Err(crate::PyError::type_error("argument must be callable"));
     }
     // PyPy `interp_codecs.py register_codec`.
-    with_codec_state(|state| unsafe {
-        pyre_object::listobject::w_list_append(state.codec_search_path, w_search_function);
-    });
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[w_search_function]);
+    let path = codec_search_path();
+    unsafe {
+        pyre_object::listobject::w_list_append(path, roots.get(slot));
+    }
     Ok(w_none())
 }
 
@@ -814,26 +844,26 @@ fn unregister(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     };
     // PyPy `interp_codecs.py unregister`: remove and clear cache;
     // return -1 when the search function was not present.
-    with_codec_state(|state| {
-        match crate::listobject::w_list_remove(state.codec_search_path, w_search_function) {
-            Ok(()) => {
-                unsafe { pyre_object::dictmultiobject::w_dict_clear(state.codec_search_cache) };
-                Ok(w_int_new(0))
-            }
-            Err(_) => Ok(w_int_new(-1)),
+    let roots = pyre_object::gc_roots::push_roots();
+    let slot = roots.pin_roots(&[w_search_function]);
+    let path = codec_search_path();
+    match crate::listobject::w_list_remove(path, roots.get(slot)) {
+        Ok(()) => {
+            unsafe { pyre_object::dictmultiobject::w_dict_clear(codec_search_cache()) };
+            Ok(w_int_new(0))
         }
-    })
+        Err(_) => Ok(w_int_new(-1)),
+    }
 }
 
 fn ensure_encodings_imported() -> Result<(), crate::PyError> {
-    if !with_codec_state(|state| state.codec_need_encodings) {
+    if !codec_need_encodings() {
         return Ok(());
     }
     // `_lookup_codec_loop`: capture `w_import` once and call it with each
     // name alone.  Either import leaving an exception keeps
     // `codec_need_encodings` set; the flag is cleared only after both
-    // succeed.  The import is a Python-level call, so no `&mut CodecState`
-    // is live across it.
+    // succeed.
     let w_builtin = crate::baseobjspace::space_builtin();
     let _roots = pyre_object::gc_roots::push_roots();
     let w_import = if !w_builtin.is_null() && unsafe { is_module(w_builtin) } {
@@ -863,17 +893,15 @@ fn ensure_encodings_imported() -> Result<(), crate::PyError> {
         pyre_object::gc_roots::shadow_stack_get(import_slot),
         &[pyre_object::gc_roots::shadow_stack_get(utf8_slot)],
     )?;
-    with_codec_state(|state| {
-        state.codec_need_encodings = false;
-        if unsafe { pyre_object::w_list_len(state.codec_search_path) } == 0 {
-            Err(crate::PyError::new(
-                crate::PyErrorKind::LookupError,
-                "no codec search functions registered: can't find encoding",
-            ))
-        } else {
-            Ok(())
-        }
-    })
+    set_codec_need_encodings(false);
+    if unsafe { pyre_object::w_list_len(codec_search_path()) } == 0 {
+        Err(crate::PyError::new(
+            crate::PyErrorKind::LookupError,
+            "no codec search functions registered: can't find encoding",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn lookup_codec(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -903,12 +931,9 @@ pub(crate) fn lookup_codec_name(encoding: &str) -> Result<PyObjectRef, crate::Py
     }
     let normalized_encoding = normalize(encoding);
 
-    let cached = with_codec_state(|state| unsafe {
-        pyre_object::dictmultiobject::w_dict_getitem_str(
-            state.codec_search_cache,
-            &normalized_encoding,
-        )
-    });
+    let cached = unsafe {
+        pyre_object::dictmultiobject::w_dict_getitem_str(codec_search_cache(), &normalized_encoding)
+    };
     if let Some(w_result) = cached {
         return Ok(w_result);
     }
@@ -918,13 +943,12 @@ pub(crate) fn lookup_codec_name(encoding: &str) -> Result<PyObjectRef, crate::Py
     // `codec_search_path` getitem can box, and each search function is a
     // collecting Python call (`interp_codecs.py lookup`). Keep the
     // encoding name, the search-path list, and the current search
-    // callable on the shadow stack; no `&mut CodecState` is live across
-    // those calls. Pin the name first: `with_codec_state` allocates the
-    // registry on first use (`CodecState::new`).
+    // callable on the shadow stack. Pin the name first: `codec_search_path`
+    // lazily initializes `CodecState` if no caller touched it yet.
     let _roots = pyre_object::gc_roots::push_roots();
     let v_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_v);
-    let path = with_codec_state(|state| state.codec_search_path);
+    let path = codec_search_path();
     let path_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(path);
     // `_lookup_codec_loop` iterates the live search-path list, so a search
@@ -967,7 +991,7 @@ pub(crate) fn lookup_codec_name(encoding: &str) -> Result<PyObjectRef, crate::Py
         }
         unsafe {
             pyre_object::dictmultiobject::w_dict_setitem_str(
-                with_codec_state(|state| state.codec_search_cache),
+                codec_search_cache(),
                 &normalized_encoding,
                 pyre_object::gc_roots::shadow_stack_get(result_slot),
             );
@@ -1213,13 +1237,16 @@ fn forget_codec(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
         return Ok(w_none());
     }
     let normalized_encoding = normalize(crate::baseobjspace::str_utf8_w(w_encoding)?);
-    with_codec_state(|state| {
-        let w_cache = state.codec_search_cache;
-        let w_key = w_str_new_managed(&normalized_encoding);
-        if unsafe { pyre_object::dictmultiobject::w_dict_lookup(w_cache, w_key).is_some() } {
-            let _ = crate::baseobjspace::delitem(w_cache, w_key);
-        }
-    });
+    let roots = pyre_object::gc_roots::push_roots();
+    let key_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(&normalized_encoding));
+    let found = unsafe {
+        pyre_object::dictmultiobject::w_dict_lookup(codec_search_cache(), roots.get(key_slot))
+            .is_some()
+    };
+    if found {
+        let _ = crate::baseobjspace::delitem(codec_search_cache(), roots.get(key_slot));
+    }
     Ok(w_none())
 }
 

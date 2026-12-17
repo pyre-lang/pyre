@@ -9678,7 +9678,7 @@ pub(crate) fn type_set_annotations(mut obj: PyObjectRef, mut value: PyObjectRef)
     // otherwise the descriptor stores through __annotations_cache__.
     if crate::type_dict_lookup(obj, "__annotations__").is_some() {
         pyre_object::with_roots!(obj, value => crate::type_dict_store(obj, "__annotations__", value));
-        crate::type_dict_delete(obj, "__annotations_cache__");
+        pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotations_cache__"));
     } else {
         pyre_object::with_roots!(obj, value => {
             crate::type_dict_store(obj, "__annotations_cache__", value)
@@ -9687,8 +9687,8 @@ pub(crate) fn type_set_annotations(mut obj: PyObjectRef, mut value: PyObjectRef)
     // Both bookkeeping keys are popped, not reset: a class whose annotations
     // were assigned has no lazy thunk left and neither key stays visible in
     // `cls.__dict__`.
-    crate::type_dict_delete(obj, "__annotate_func__");
-    crate::type_dict_delete(obj, "__annotate__");
+    pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotate_func__"));
+    pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotate__"));
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
     unsafe { mutated(obj, "__annotations__") };
     Ok(w_none())
@@ -9714,7 +9714,7 @@ pub(crate) fn type_set_annotate(mut obj: PyObjectRef, mut value: PyObjectRef) ->
     // Setting None preserves an already materialized annotations cache;
     // installing a new callable invalidates it.
     if !unsafe { is_none(value) } {
-        crate::type_dict_delete(obj, "__annotations_cache__");
+        pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotations_cache__"));
     }
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
     unsafe { mutated(obj, "__annotate__") };
@@ -9772,23 +9772,25 @@ pub(crate) fn type_set_type_params(mut obj: PyObjectRef, mut value: PyObjectRef)
     Ok(w_none())
 }
 
-pub(crate) fn type_del_annotations(obj: PyObjectRef) -> PyResult {
+pub(crate) fn type_del_annotations(mut obj: PyObjectRef) -> PyResult {
     if unsafe { pyre_object::w_type_is_cpython_immutabletype(obj) } {
         return Err(PyError::type_error(format!(
             "cannot set '__annotations__' attribute of immutable type '{}'",
             unsafe { w_type_get_name(obj) },
         )));
     }
-    let removed_cache = crate::type_dict_delete(obj, "__annotations_cache__");
-    let removed_explicit = crate::type_dict_delete(obj, "__annotations__");
+    let removed_cache =
+        pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotations_cache__"));
+    let removed_explicit =
+        pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotations__"));
     let removed = removed_cache || removed_explicit;
     if !removed {
         // `type_set_annotations` reports a missing entry with the bare
         // attribute name, not the receiver-naming type-attribute miss.
         return Err(PyError::attribute_error("__annotations__"));
     }
-    crate::type_dict_delete(obj, "__annotate_func__");
-    crate::type_dict_delete(obj, "__annotate__");
+    pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotate_func__"));
+    pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__annotate__"));
     pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
     unsafe { mutated(obj, "__annotations__") };
     Ok(w_none())
@@ -16389,7 +16391,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
             }
             if name == "__module__" {
                 pyre_object::with_roots!(obj, value => crate::type_dict_store(obj, name, value));
-                crate::type_dict_delete(obj, "__firstlineno__");
+                pyre_object::with_roots!(obj => crate::type_dict_delete(obj, "__firstlineno__"));
                 mutated(obj, name);
                 return Ok(w_none());
             }
@@ -16438,10 +16440,8 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
                         value,
                     ))?;
                 } else {
-                    pyre_object::with_roots!(obj, value => {
-                        crate::type_dict_store(obj, name, value);
-                        mutated(obj, name);
-                    });
+                    pyre_object::with_roots!(obj, value => crate::type_dict_store(obj, name, value));
+                    mutated(obj, name);
                 }
                 pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
                 if let Some(a) = abstract_flag {
@@ -17282,10 +17282,13 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
             let w_dict = pyre_object::w_module_get_w_dict(obj);
             if !w_dict.is_null() {
                 let _name_roots = pyre_object::gc_roots::push_roots();
-                let obj_slot = _name_roots.pin_roots(&[obj]);
+                let obj_slot = _name_roots.pin_roots(&[obj, w_dict]);
                 let name_slot = pyre_object::gc_roots::shadow_stack_len();
                 let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(name));
-                match delitem(w_dict, pyre_object::gc_roots::shadow_stack_get(name_slot)) {
+                match delitem(
+                    _name_roots.get(obj_slot + 1),
+                    pyre_object::gc_roots::shadow_stack_get(name_slot),
+                ) {
                     Ok(()) => return Ok(w_none()),
                     Err(err) if err.kind == crate::PyErrorKind::KeyError => {
                         // descroperation.py descr__delattr__: deldictvalue
@@ -17338,7 +17341,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
                 if name == "__annotate__" {
                     return Err(PyError::type_error("cannot delete __annotate__ attribute"));
                 }
-                if crate::type_dict_delete(obj, name) {
+                if pyre_object::with_roots!(obj => crate::type_dict_delete(obj, name)) {
                     // typeobject.py descr_del___abstractmethods__.
                     if name == "__abstractmethods__" {
                         pyre_object::w_type_set_abstract(obj, false);

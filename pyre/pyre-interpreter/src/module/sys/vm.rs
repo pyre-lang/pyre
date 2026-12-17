@@ -4659,15 +4659,30 @@ fn sys_clear_type_descriptors(args: &[PyObjectRef]) -> crate::PyResult {
     }
 
     let _roots = pyre_object::gc_roots::push_roots();
-    if let Some(descr) = crate::type_dict_lookup(w_type, "__dict__") {
+    let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    if let Some(descr) =
+        crate::type_dict_lookup(pyre_object::gc_roots::shadow_stack_get(w_type_slot), "__dict__")
+    {
         let _ = pyre_object::gc_roots::pin_root(descr);
     }
-    if let Some(descr) = crate::type_dict_lookup(w_type, "__weakref__") {
+    if let Some(descr) = crate::type_dict_lookup(
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        "__weakref__",
+    ) {
         let _ = pyre_object::gc_roots::pin_root(descr);
     }
-    crate::type_dict_delete(w_type, "__dict__");
-    crate::type_dict_delete(w_type, "__weakref__");
-    unsafe { crate::baseobjspace::mutated_absent(w_type) };
+    crate::type_dict_delete(
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        "__dict__",
+    );
+    crate::type_dict_delete(
+        pyre_object::gc_roots::shadow_stack_get(w_type_slot),
+        "__weakref__",
+    );
+    unsafe {
+        crate::baseobjspace::mutated_absent(pyre_object::gc_roots::shadow_stack_get(w_type_slot))
+    };
     Ok(w_none())
 }
 

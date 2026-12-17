@@ -2079,17 +2079,18 @@ fn patch_object_class_descriptor() {
     );
     let class_deleter_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(class_deleter);
+    let descr = make_getset_property_full(
+        pyre_object::gc_roots::shadow_stack_get(class_getter_slot),
+        pyre_object::gc_roots::shadow_stack_get(class_setter_slot),
+        pyre_object::gc_roots::shadow_stack_get(class_deleter_slot),
+        pyre_object::PY_NULL,
+        pyre_object::gc_roots::shadow_stack_get(object_type_slot),
+        Some("__class__"),
+    );
     crate::type_dict_store(
         pyre_object::gc_roots::shadow_stack_get(object_type_slot),
         "__class__",
-        make_getset_property_full(
-            pyre_object::gc_roots::shadow_stack_get(class_getter_slot),
-            pyre_object::gc_roots::shadow_stack_get(class_setter_slot),
-            pyre_object::gc_roots::shadow_stack_get(class_deleter_slot),
-            pyre_object::PY_NULL,
-            pyre_object::gc_roots::shadow_stack_get(object_type_slot),
-            Some("__class__"),
-        ),
+        descr,
     );
 }
 
@@ -2166,17 +2167,18 @@ fn patch_complex_realimag_descriptors() {
         let doc_w = pyre_object::w_str_new(doc);
         let doc_w_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(doc_w);
+        let descr = make_getset_property_full(
+            pyre_object::gc_roots::shadow_stack_get(getter_w_slot),
+            pyre_object::gc_roots::shadow_stack_get(setter_w_slot),
+            pyre_object::gc_roots::shadow_stack_get(deleter_w_slot),
+            pyre_object::gc_roots::shadow_stack_get(doc_w_slot),
+            pyre_object::gc_roots::shadow_stack_get(complex_type_slot),
+            Some(name),
+        );
         crate::type_dict_store(
             pyre_object::gc_roots::shadow_stack_get(complex_type_slot),
             name,
-            make_getset_property_full(
-                pyre_object::gc_roots::shadow_stack_get(getter_w_slot),
-                pyre_object::gc_roots::shadow_stack_get(setter_w_slot),
-                pyre_object::gc_roots::shadow_stack_get(deleter_w_slot),
-                pyre_object::gc_roots::shadow_stack_get(doc_w_slot),
-                pyre_object::gc_roots::shadow_stack_get(complex_type_slot),
-                Some(name),
-            ),
+            descr,
         );
     }
 }
@@ -2214,17 +2216,18 @@ fn patch_float_realimag_descriptors() {
         let getter = make_builtin_function_with_arity(name, getter_fn, 2);
         let getter_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(getter);
+        let descr = make_getset_property_full(
+            pyre_object::gc_roots::shadow_stack_get(getter_slot),
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::PY_NULL,
+            pyre_object::gc_roots::shadow_stack_get(float_type_slot),
+            Some(name),
+        );
         crate::type_dict_store(
             pyre_object::gc_roots::shadow_stack_get(float_type_slot),
             name,
-            make_getset_property_full(
-                pyre_object::gc_roots::shadow_stack_get(getter_slot),
-                pyre_object::PY_NULL,
-                pyre_object::PY_NULL,
-                pyre_object::PY_NULL,
-                pyre_object::gc_roots::shadow_stack_get(float_type_slot),
-                Some(name),
-            ),
+            descr,
         );
     }
 }
@@ -14960,14 +14963,15 @@ fn patch_getset_descriptor_metadata() {
     // post-init pass runs with the type object already built, so `w_cls` is
     // bound here rather than by `stamp_new_descr_self`.
     for (name, kind) in DESCR_MEMBERS {
+        let member = pyre_object::w_member_new_direct(
+            kind,
+            name.to_owned(),
+            pyre_object::gc_roots::shadow_stack_get(tp_slot),
+        );
         crate::type_dict_store(
             pyre_object::gc_roots::shadow_stack_get(tp_slot),
             name,
-            pyre_object::w_member_new_direct(
-                kind,
-                name.to_owned(),
-                pyre_object::gc_roots::shadow_stack_get(tp_slot),
-            ),
+            member,
         );
     }
     // typedef.py __qualname__ = GetSetProperty(descr_get_qualname)
@@ -15024,7 +15028,7 @@ fn patch_getset_descriptor_metadata() {
                 let type_qualname = if owner.is_null() {
                     "?".to_string()
                 } else {
-                    descriptor_owner_qualname(owner)
+                    pyre_object::with_roots!(descr => descriptor_owner_qualname(owner))
                 };
                 let name_obj = pyre_object::typedef::w_getset_get_name(descr);
                 let name = if !name_obj.is_null() && pyre_object::is_str(name_obj) {
@@ -15033,7 +15037,9 @@ fn patch_getset_descriptor_metadata() {
                 } else {
                     "<generic property>".to_string()
                 };
-                let combined = pyre_object::w_str_new_managed(&format!("{type_qualname}.{name}"));
+                let combined = pyre_object::with_roots!(
+                    descr => pyre_object::w_str_new_managed(&format!("{type_qualname}.{name}"))
+                );
                 pyre_object::typedef::w_getset_set_qualname(descr, combined);
                 Ok(combined)
             }
@@ -16033,6 +16039,7 @@ fn init_type_type(ns: PyObjectRef) {
                     "__abstractmethods__",
                     pyre_object::gc_roots::shadow_stack_get(base + 1),
                 );
+                let w_type = pyre_object::gc_roots::shadow_stack_get(base);
                 pyre_object::gc_hook::try_gc_write_barrier(w_type as pyre_object::gc_hook::GCREF);
                 pyre_object::w_type_set_abstract(w_type, abstract_);
                 crate::baseobjspace::mutated(w_type, "__abstractmethods__");
@@ -16046,7 +16053,7 @@ fn init_type_type(ns: PyObjectRef) {
     let abstractmethods_deleter = make_builtin_function_with_arity(
         "__abstractmethods__",
         |args| {
-            let w_type = args[1];
+            let mut w_type = args[1];
             if !unsafe { pyre_object::is_type(w_type) } {
                 return Err(crate::PyError::type_error(
                     "descriptor '__abstractmethods__' for 'type' objects doesn't apply",
@@ -16056,7 +16063,8 @@ fn init_type_type(ns: PyObjectRef) {
             // entry and clear the abstract flag.  Immutability is
             // `type_setattro`'s check, so a direct `__delete__` on a
             // static type still reaches this AttributeError miss.
-            if crate::type_dict_delete(w_type, "__abstractmethods__") {
+            if pyre_object::with_roots!(w_type => crate::type_dict_delete(w_type, "__abstractmethods__"))
+            {
                 unsafe {
                     pyre_object::w_type_set_abstract(w_type, false);
                     crate::baseobjspace::mutated(w_type, "__abstractmethods__");
@@ -16526,7 +16534,7 @@ fn init_type_type(ns: PyObjectRef) {
                     });
                     // CPython 3.14 type_set_module clears the compiler's
                     // source-location metadata when the owning module changes.
-                    crate::type_dict_delete(cls, "__firstlineno__");
+                    pyre_object::with_roots!(cls => crate::type_dict_delete(cls, "__firstlineno__"));
                     crate::baseobjspace::mutated(cls, "__module__");
                 }
             }

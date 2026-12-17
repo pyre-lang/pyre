@@ -4148,3 +4148,102 @@ run_kde_like()
         "percent formatting on specialised tuples and CALL_KW compareop inlining must survive tight nursery collections",
     );
 }
+
+/// Regression for startup and interpreter-level GC rooting under
+/// allocation-time nursery stress (`MAJIT_GC_STRESS_TRACE_ALLOC=1`):
+/// 1. `module/_codecs`: atomic `CodecState` fields (no `&mut CodecState`
+///    aliasing UB across `make_builtin_function_with_arity`), rooted lazy init,
+///    and reloaded registry/cache/search-path pointers across allocations.
+/// 2. `importing::init_string_module` (`formatter_parser`): reload pinned
+///    tuple components from shadow stack slots before `w_tuple_new`.
+/// 3. `typedef.rs` & `baseobjspace.rs` & `dictmultiobject.rs`: reload type/dict
+///    receivers and keys across `type_dict_store`, `type_dict_delete`
+///    (`w_dict_delitem_str`), and strategy transitions (`Unicode` -> `Object`).
+#[test]
+fn gc_stress_startup_codecs_string_and_type_dict_rooting() {
+    const CHILD: &str = "PYRE_STARTUP_CODECS_STRING_TYPEDICT_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gc_stress_startup_codecs_string_and_type_dict_rooting",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("MAJIT_GC_STRESS_TRACE_ALLOC", "1")
+            .env("PYPY_GC_NURSERY", "64k")
+            .env("PYPY_GC_DEBUG", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated startup/codecs/_string/type_dict stress regression");
+        assert!(
+            output.status.success(),
+            "startup/codecs/_string/type_dict/weakref failed under MAJIT_GC_STRESS_TRACE_ALLOC=1 ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+import _codecs
+import _string
+import abc
+import codecs
+import gc
+import weakref
+
+assert codecs.lookup_error("strict") is not None
+
+def custom_err(exc):
+    return ("?", exc.start + 1)
+
+codecs.register_error("gc_stress.custom", custom_err)
+assert codecs.lookup_error("gc_stress.custom") is custom_err
+assert _codecs._unregister_error("gc_stress.custom")
+
+def custom_search(name):
+    if name == "gc_stress_ascii_codec":
+        return codecs.CodecInfo(
+            name="gc_stress_ascii_codec",
+            encode=lambda s, errors="strict": (s.encode("ascii", errors), len(s)),
+            decode=lambda b, errors="strict": (bytes(b).decode("ascii", errors), len(b)),
+        )
+    return None
+
+codecs.register(custom_search)
+assert codecs.encode("hello", "gc_stress_ascii_codec") == b"hello"
+assert codecs.decode(b"hello", "gc_stress_ascii_codec") == "hello"
+codecs.unregister(custom_search)
+
+parsed = list(_string.formatter_parser("{a:10s}{b!r}"))
+assert parsed[0][1] == "a" and parsed[1][1] == "b", parsed
+
+class AbstractBox(abc.ABC):
+    @abc.abstractmethod
+    def value(self):
+        pass
+
+AbstractBox.__module__ = "gc_stress_mod"
+AbstractBox.__annotations__ = {"x": int}
+del AbstractBox.__annotations__
+del AbstractBox.__abstractmethods__
+assert AbstractBox.__module__ == "gc_stress_mod"
+
+class Target:
+    pass
+
+wvd = weakref.WeakValueDictionary()
+t = Target()
+wvd["k"] = t
+del t
+gc.collect()
+assert "k" not in wvd
+"#,
+        "startup_codecs_string_type_dict_gc_stress.py",
+        "startup/codecs/_string/type_dict/weakref stress rooting",
+        "startup, codecs, _string, type_dict, and weakref cleanup must survive allocation-time nursery GC stress",
+    );
+}

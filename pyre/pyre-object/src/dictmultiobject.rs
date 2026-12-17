@@ -3577,6 +3577,7 @@ pub unsafe fn w_dict_lookup_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Unicode) {
@@ -3598,6 +3599,7 @@ pub unsafe fn w_dict_lookup_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Identity) {
@@ -3606,6 +3608,7 @@ pub unsafe fn w_dict_lookup_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Kwargs) {
@@ -3614,6 +3617,7 @@ pub unsafe fn w_dict_lookup_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
     let result = nullable_to_option(strategy.getitem(obj, key));
@@ -4305,6 +4309,8 @@ pub unsafe fn w_dict_setdefault_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
+        let value = _dict_guard.root(2);
         return w_dict_setdefault_checked(obj, key, value);
     }
     // `dictmultiobject.py DictStrategy.setdefault` is `getitem`
@@ -4370,8 +4376,11 @@ pub unsafe fn w_dict_pop_checked(
     if is_module_dict(obj) {
         match w_module_dict_lookup_inner_checked(obj, key)? {
             Some(val) => {
-                w_module_dict_delitem_inner_checked(obj, key)?;
-                Ok(Some(val))
+                let _roots = crate::gc_roots::push_roots();
+                let val_slot = crate::gc_roots::shadow_stack_len();
+                let _ = crate::gc_roots::pin_root(val);
+                w_module_dict_delitem_inner_checked(_dict_guard.root(0), _dict_guard.root(1))?;
+                Ok(Some(crate::gc_roots::shadow_stack_get(val_slot)))
             }
             None => Ok(None),
         }
@@ -5377,8 +5386,11 @@ pub unsafe fn w_dict_delitem_wtf8_no_proxy(obj: PyObjectRef, key: &rustpython_wt
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_dict_delitem_str(obj: PyObjectRef, key: &str) -> bool {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(obj);
     let w_key = crate::w_str_new(key);
-    w_dict_delitem(obj, w_key)
+    w_dict_delitem(crate::gc_roots::shadow_stack_get(obj_slot), w_key)
 }
 
 /// Remove an entry by arbitrary key (str or non-str).  Returns `true`
@@ -5433,6 +5445,7 @@ pub unsafe fn w_dict_delitem_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Unicode) {
@@ -5448,6 +5461,7 @@ pub unsafe fn w_dict_delitem_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Identity) {
@@ -5456,11 +5470,13 @@ pub unsafe fn w_dict_delitem_checked(
         }
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Kwargs) {
         switch_or_dict_key_error(strategy, obj)?;
         let obj = _dict_guard.root(0);
+        let key = _dict_guard.root(1);
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
     let removed = strategy.delitem(obj, key);
@@ -5479,12 +5495,12 @@ pub unsafe fn w_dict_delitem_checked(
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_dict_delitem_if_value_is_checked(
     mut obj: PyObjectRef,
-    key: PyObjectRef,
+    mut key: PyObjectRef,
     mut value: PyObjectRef,
 ) -> Result<bool, DictKeyError> {
     if is_module_dict(obj) {
         if !w_module_dict_is_object_strategy(obj) {
-            crate::with_roots!(obj, value => w_module_dict_switch_to_object_strategy(obj));
+            crate::with_roots!(obj, key, value => w_module_dict_switch_to_object_strategy(obj));
         }
         let (object_key, hash) = crate::with_roots!(obj, value => object_key_for_checked(key))?;
         if let Some(result) = callback_free_dict_op!({
@@ -5538,7 +5554,7 @@ pub unsafe fn w_dict_delitem_if_value_is_checked(
     let dstrategy = (*(obj as *const W_DictObject)).dstrategy;
     let strategy = dstrategy.imp;
     if strategy.strategy_kind() != StrategyKind::Object {
-        crate::with_roots!(obj, value => switch_or_dict_key_error(strategy, obj))?;
+        crate::with_roots!(obj, key, value => switch_or_dict_key_error(strategy, obj))?;
     }
     let (object_key, hash) = crate::with_roots!(obj, value => object_key_for_checked(key))?;
     if let Some(result) = callback_free_dict_op!({
@@ -5750,7 +5766,7 @@ pub unsafe fn w_dict_move_to_end_checked(
     if kind != StrategyKind::Object && kind != StrategyKind::Unicode {
         switch_or_dict_key_error(strategy, obj)?;
     }
-    let (object_key, hash) = object_key_for_checked(key)?;
+    let (object_key, hash) = object_key_for_checked(_dict_guard.root(1))?;
     let obj = _dict_guard.root(0);
     if let Some(result) = callback_free_dict_op!({
         let dict = &mut *(obj as *mut W_DictObject);
