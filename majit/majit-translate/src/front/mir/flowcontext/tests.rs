@@ -18840,12 +18840,13 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
     assert_eq!(residual[5].0, "f");
 }
 
-/// Residual `&T` of a copy-word handle is the ADDRESS of that word
+/// Residual `&T` of an integer copy word is the ADDRESS of that word
 /// (`ResidualSlot` for `&T`; `history.py` `getkind` of a raw `Ptr`).
-/// Look-inside keeps the wrapper's GC Ref. Header and spill both use
-/// [`residual_shared_ref_arg_kind`].
+/// A handle of a GC pointer is the GCREF itself: `rordereddict.py`
+/// `d.keyhash(key)` takes the lltype value, and a GCREF is not stored in
+/// a raw cell. Header and spill both use [`residual_shared_ref_arg_kind`].
 #[test]
-fn residual_copy_word_handle_ref_param_is_int() {
+fn residual_copy_word_ref_param_is_int_and_gc_handle_is_ref() {
     let handle = struct_decl(
         0,
         ident_path(&["fixture", "Handle"]),
@@ -18857,7 +18858,8 @@ fn residual_copy_word_handle_ref_param_is_int() {
         true,
     );
     let payload = struct_decl(1, ident_path(&["fixture", "Payload"]), i64_field(), false);
-    let llbc = llbc_with_types("fixture", vec![handle, payload], vec![]);
+    let word = struct_decl(2, ident_path(&["fixture", "Word"]), i64_field(), true);
+    let llbc = llbc_with_types("fixture", vec![handle, payload, word], vec![]);
     let payload_sid =
         crate::front::mir::struct_id_for_type_decl(llbc.type_by_id(1).expect("Payload"));
     let mut gc_struct_ids = std::collections::HashSet::new();
@@ -18865,25 +18867,31 @@ fn residual_copy_word_handle_ref_param_is_int() {
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let handle_ty = adt_node(0);
-    let handle_ref = serde_json::json!({"Ref": ["Erased", handle_ty, "Shared"]});
-    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
-        "arg_count": 1,
-        "locals": [
-            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
-            {"index": 1, "name": "key", "span": span, "ty": handle_ref.clone()}
-        ]
-    }))
-    .unwrap();
+    let shared_ref = |id: u64| serde_json::json!({"Ref": ["Erased", adt_node(id), "Shared"]});
+    let locals_of = |id: u64| -> majit_charon_reader::ullbc::Locals {
+        serde_json::from_value(serde_json::json!({
+            "arg_count": 1,
+            "locals": [
+                {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+                {"index": 1, "name": "key", "span": span, "ty": shared_ref(id)}
+            ]
+        }))
+        .unwrap()
+    };
     let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
     let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let declared: TyRef = serde_json::from_value(handle_ref).unwrap();
+    let arg_kind = |id: u64| {
+        let declared: TyRef = serde_json::from_value(shared_ref(id)).unwrap();
+        super::residual_shared_ref_arg_kind(&declared, &llbc, &gc_struct_ids)
+    };
     assert_eq!(
-        super::residual_shared_ref_arg_kind(&declared, &llbc, &gc_struct_ids),
+        arg_kind(2),
         Some(ValueType::Int),
-        "residual `&Handle` is the address of the copy word"
+        "residual `&Word` is the address of the copy word"
     );
-    let inputs = |residual: bool| {
+    assert_eq!(arg_kind(0), None, "residual `&Handle` is the GCREF");
+    let inputs = |id: u64, residual: bool| {
+        let locals = locals_of(id);
         let mut graph = FunctionGraph::new("lookup");
         super::pygraph_initial_block(
             &mut graph,
@@ -18899,6 +18907,7 @@ fn residual_copy_word_handle_ref_param_is_int() {
             &empty_s,
             &[],
             crate::ErrorCarrierSpec::default(),
+            residual,
             None,
             residual,
         );
@@ -18912,15 +18921,17 @@ fn residual_copy_word_handle_ref_param_is_int() {
             })
             .expect("key input")
     };
-    assert!(
-        matches!(inputs(false), ValueType::Ref(_)),
-        "look-inside `&Handle` stays the wrapper GC Ref, got {:?}",
-        inputs(false)
-    );
+    for residual in [false, true] {
+        assert!(
+            matches!(inputs(0, residual), ValueType::Ref(_)),
+            "`&Handle` Input is the wrapper GC Ref, got {:?}",
+            inputs(0, residual)
+        );
+    }
     assert_eq!(
-        inputs(true),
+        inputs(2, true),
         ValueType::Int,
-        "residual `&Handle` Input is the address word"
+        "residual `&Word` Input is the address word"
     );
 }
 

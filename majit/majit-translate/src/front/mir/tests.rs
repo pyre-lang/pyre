@@ -8612,14 +8612,18 @@ fn window_mut_vec_u8_deref_reads_header_len() {
     let graph = crate::test_support::lower_function(&llbc, "window_mut_vec_u8_deref")
         .expect("lower &* *mut Vec<u8>");
     let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
-        "*mut Vec<u8> deref pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+    let as_ptr = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_ptr").count();
+    let as_len = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_len").count();
+    assert_eq!(
+        as_ptr,
+        1,
+        "*mut Vec<u8> deref pointer is one ll_vec_as_ptr; leafs={leafs:?} graph={}",
         graph.dump()
     );
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
-        "*mut Vec<u8> deref length is ll_vec_as_len; leafs={leafs:?} graph={}",
+    assert_eq!(
+        as_len,
+        1,
+        "*mut Vec<u8> deref length is one ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
     assert!(
@@ -8760,14 +8764,18 @@ fn window_field_mut_vec_u8_deref_call_reads_header_len() {
     let graph = crate::test_support::lower_function(&llbc, "window_field_mut_vec_u8_deref_call")
         .expect("lower &* deref((*a).data)");
     let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
-        "w_array_bytes shape pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+    let as_ptr = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_ptr").count();
+    let as_len = leafs.iter().filter(|leaf| *leaf == "ll_vec_as_len").count();
+    assert_eq!(
+        as_ptr,
+        1,
+        "w_array_bytes shape pointer is one ll_vec_as_ptr; leafs={leafs:?} graph={}",
         graph.dump()
     );
-    assert!(
-        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
-        "w_array_bytes shape length is ll_vec_as_len; leafs={leafs:?} graph={}",
+    assert_eq!(
+        as_len,
+        1,
+        "w_array_bytes shape length is one ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
     assert!(
@@ -21392,6 +21400,7 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
         false,
         None,
         None,
+        &[],
     )
 }
 
@@ -21415,6 +21424,7 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_dest(
         temp_dest,
         const_arg,
         None,
+        &[],
     )
 }
 
@@ -21437,6 +21447,32 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_callee_arg_tys(
         false,
         None,
         Some(callee_arg_tys),
+        &[],
+    )
+}
+
+fn std_extern_call_fixture_with_types_traits_and_const_args(
+    caller_name: &str,
+    callee_name: &[&str],
+    arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+    const_args: &[(usize, serde_json::Value)],
+) -> Llbc {
+    std_extern_call_fixture_with_types_and_traits_dest(
+        caller_name,
+        callee_name,
+        arg_tys,
+        dest_ty,
+        type_decls,
+        trait_decls,
+        trait_impls,
+        false,
+        None,
+        None,
+        const_args,
     )
 }
 
@@ -21451,6 +21487,7 @@ fn std_extern_call_fixture_with_types_and_traits_dest(
     temp_dest: bool,
     const_arg: Option<usize>,
     callee_arg_tys: Option<&[serde_json::Value]>,
+    const_args: &[(usize, serde_json::Value)],
 ) -> Llbc {
     let span = || {
         serde_json::json!({
@@ -21532,7 +21569,7 @@ fn std_extern_call_fixture_with_types_and_traits_dest(
             panic!("const-arg fixture only covers integer scalars, got {ty}")
         }
     };
-    let call_args: Vec<serde_json::Value> = arg_tys
+    let mut call_args: Vec<serde_json::Value> = arg_tys
         .iter()
         .enumerate()
         .map(|(i, ty)| {
@@ -33467,6 +33504,51 @@ fn ptr_write_of_const_scalar_is_a_raw_store() {
             .iter()
             .any(|leaf| *leaf == "write" || leaf.starts_with("write::<")),
         "const scalar ptr::write must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
+fn ptr_write_of_constant_usize_is_a_raw_store() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Mut"]
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        }}
+    });
+    let zero = serde_json::json!({
+        "Const": [
+            {"Integer": {"Unsigned": ["Usize", "0"]}},
+            usize_ty.clone()
+        ]
+    });
+    let llbc = std_extern_call_fixture_with_const_arg(
+        "write_usize_zero",
+        &["core", "ptr", "write"],
+        &[ptr_ty, usize_ty],
+        unit,
+        (1, zero),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "write_usize_zero")
+        .expect("lower ptr::write of 0usize");
+    let ops = graph_ops(&graph);
+    let word = crate::layout::target_word_size();
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore {
+                itemsize,
+                is_item_signed: false,
+                ..
+            } if *itemsize == word
+        )),
+        "ptr::write of 0usize must become RawStore; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "write"),
+        "constant ptr::write must not residualize; ops={ops:?}"
     );
 }
 

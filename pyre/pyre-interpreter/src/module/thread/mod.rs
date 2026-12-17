@@ -1002,7 +1002,7 @@ fn rthread_acquire_timed(lock: &ThreadLock, microseconds: i64) -> i64 {
     // guard ends with the primitive, so the signal handlers the caller
     // runs on `RPY_LOCK_INTR` execute back inside the census.
     let _blocked = before_external_block();
-    lock.acquire_timed(microseconds, true)
+    c_thread_acquirelock_timed(lock._lock, microseconds, true)
 }
 
 /// `rthread.py Lock.acquire(flag)`.
@@ -1018,11 +1018,11 @@ fn rthread_lock_acquire(lock: &ThreadLock, flag: bool) -> bool {
     if flag {
         // `rthread.py Lock.acquire(True)` / `RPyThreadAcquireLock`.
         let _blocked = before_external_block();
-        lock.acquire_timed(-1, false) == RPY_LOCK_ACQUIRED
+        c_thread_acquirelock_timed(lock._lock, -1, false) == RPY_LOCK_ACQUIRED
     } else {
         // `rthread.py Lock.acquire(False)` / `c_thread_acquirelock_timed_NOAUTO`
         // timeout 0, `intr_flag=0`.
-        lock.acquire_timed(0, false) == RPY_LOCK_ACQUIRED
+        c_thread_acquirelock_timed(lock._lock, 0, false) == RPY_LOCK_ACQUIRED
     }
 }
 
@@ -1150,18 +1150,12 @@ mod lock_class {
         }
     }
 
-    impl W_Lock {
-        /// `thread_pthread.c RPyThreadAcquireLockTimed` and
-        /// `rthread.py Lock.acquire_timed` (`intr_flag=1`).
-        #[majit_macros::dont_look_inside]
-        fn acquire_timed(&self, microseconds: i64) -> i64 {
-            // A potentially blocking native lock wait leaves the collector's
-            // RUNNING census.  This does not serialize Python execution.  The
-            // guard ends with the primitive, so the signal handlers the caller
-            // runs on `RPY_LOCK_INTR` execute back inside the census.
-            let _blocked = before_external_block();
-            c_thread_acquirelock_timed(self.lock._lock, microseconds, true)
-        }
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__lock_class.rs"
+        ));
     }
 }
 pub use lock_class::W_Lock;
@@ -1377,14 +1371,6 @@ mod rlock_class {
     }
 
     impl W_RLock {
-        /// `thread_pthread.c RPyThreadAcquireLockTimed` and
-        /// `rthread.py Lock.acquire_timed` (`intr_flag=1`).
-        #[majit_macros::dont_look_inside]
-        fn acquire_timed(&self, microseconds: i64) -> i64 {
-            let _blocked = before_external_block();
-            c_thread_acquirelock_timed(self.lock._lock, microseconds, true)
-        }
-
         /// `rthread.py Lock.acquire(True)` / `RPyThreadAcquireLock` (`intr_flag=0`).
         #[majit_macros::dont_look_inside]
         fn acquire_restore_wait(&self) -> i64 {

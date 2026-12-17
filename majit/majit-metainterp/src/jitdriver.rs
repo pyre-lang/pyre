@@ -509,9 +509,10 @@ pub struct PendingAbortBlackhole {
     /// Register words of a walker-published framestack; `None` when the frames
     /// carry Const boxes.
     pub abort_banks: Option<Vec<crate::blackhole::BlackholeAbortBanks>>,
-    /// Root brackets a walker-published framestack left open. The drive's
-    /// caller owns the root stack they belong to and reopens them.
-    pub root_brackets: crate::blackhole::OpenRootBrackets,
+    /// pyre-object `ROOT_STACK` prefix `[0, len)` captured at latch.
+    /// Restored before the first blackhole instruction
+    /// (`blackhole.py` `convert_and_run_from_pyjitpl`).
+    pub shadow_stack: Vec<i64>,
 }
 
 /// Run a tracing MIFrame chain through the structured multi-frame blackhole
@@ -4023,15 +4024,17 @@ impl<S: JitState> JitDriver<S> {
     /// merge-point or header registers (`TraceCtx::portal_resume_args`),
     /// filled into the recycled portal-resume Box.
     fn publish_single_pass_outcome(&mut self, pc: usize) {
-        let mut args = self
-            .attempt_mut()
-            .meta
-            .trace_ctx()
-            .map(|ctx| ctx.portal_resume_args())
-            .expect(
+        if let Some((_, _, prev)) = self.attempt_mut().meta.single_pass_outcome.take() {
+            self.put_portal_resume_scratch(prev);
+        }
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        {
+            let ctx = self.attempt_mut().meta.trace_ctx().expect(
                 "single-pass outcome needs ContinueRunningNormally banks \
                  (warmspot.py handle_jitexception getattr(e, attrname)[count])",
             );
+            ctx.fill_portal_resume_args(args.as_mut());
+        }
         // `jitexc.py ContinueRunningNormally` green_int[0] is the portal pc
         // of the merge just reached (`raise_continue_running_normally`
         // unpacks `live_arg_boxes`). `portal_resume_args` may still hold
@@ -4081,6 +4084,14 @@ impl<S: JitState> JitDriver<S> {
             last_mp
         } else {
             walk_final.or(last_mp)
+        }
+    }
+
+    /// Return a consumed CRN Box to `portal_resume_scratch`. Occupied
+    /// scratch means this Box belongs to the merge-point pool.
+    pub fn put_portal_resume_scratch(&mut self, args: Box<ContinueRunningNormallyArgs>) {
+        if let Some(overflow) = self.attempt_mut().meta.put_portal_resume_scratch(args) {
+            self.recycle_merge_point_args(overflow);
         }
     }
 
@@ -4233,7 +4244,7 @@ impl<S: JitState> JitDriver<S> {
             last_exc_value,
             raising_exception,
             mut abort_banks,
-            root_brackets,
+            shadow_stack: _,
         } = pending;
         debug_assert!(
             root_brackets.is_empty(),
@@ -5116,19 +5127,19 @@ impl<S: JitState> JitDriver<S> {
                 } else {
                     (scalar_values, ref_scalar_values)
                 };
-            let (last_exc_value, raising_exception, abort_banks, root_brackets) = match aborted_walk
+            let (last_exc_value, raising_exception, abort_banks, shadow_stack) = match aborted_walk
             {
                 Some(image) => (
                     image.last_exc_value,
                     image.raising_exception,
                     Some(image.banks),
-                    image.root_brackets,
+                    image.shadow_stack,
                 ),
                 None => (
                     aborted_last_exc_value.unwrap_or(self.attempt().meta.last_exc_value),
                     abort_raising_exception,
                     None,
-                    Default::default(),
+                    Vec::new(),
                 ),
             };
             self.attempt_mut().meta.pending_abort_blackhole = Some(PendingAbortBlackhole {
@@ -5140,7 +5151,7 @@ impl<S: JitState> JitDriver<S> {
                 last_exc_value,
                 raising_exception,
                 abort_banks,
-                root_brackets,
+                shadow_stack,
             });
         }
     }
@@ -8287,20 +8298,11 @@ impl<S: JitState> JitDriver<S> {
         // leftover `portal_resume_args` (resume/header green_int[0] at
         // the failing opcode) is not that merge. Publishing it rewinds
         // `last_instr` onto a POP_JUMP whose compiled pop already ran.
-        // `ResumeGuardDescr.handle_fail` / `resume_in_blackhole` from the
-        // caller's deadframe. A started walk that aborted without a merge
-        // (`create_segmented_trace` LIVE miss, `abort_after_panic`) should
-        // have staged `pending_abort_blackhole` above. Reaching here means
-        // conversion did not run, so the DirectReader deadframe is the
-        // resume. `continue_at_pc(target_pc)` would keep the aborted walk's
-        // valuestackdepth and resume the opcode at the guard.
-        let _ = entered;
-        // Reached when `merge_point` never invoked the walk (`entered`
-        // stays false), or the abort conversion did not run: a live
-        // `TraceCtx` with no dispatch jitcode already returned above, and
-        // every `TraceAction::Abort` / `SwitchToBlackhole` after
-        // `start_bridge_tracing` stages `pending_abort_blackhole` for
-        // `MetaInterp.aborted_tracing` → `convert_and_run_from_pyjitpl`.
+        // `_trace_and_compile_from_bridge` has already applied resume data.
+        // `ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply it
+        // again. Cancel from the rebuilt framestack, the same way the seeded
+        // ladder's Err arm does (`pyjitpl.py
+        // run_blackhole_interp_to_cancel_tracing`).
         if crate::majit_log_enabled() {
             eprintln!(
                 "[bridge] no-handoff: compile_trace_success={} single_pass_finish={} \
@@ -15789,7 +15791,7 @@ mod tests {
                 last_exc_value: 0,
                 raising_exception: false,
                 banks,
-                root_brackets: Default::default(),
+                shadow_stack: Vec::new(),
             });
             ctx.aborted_framestack = Some(stack);
             meta.last_exc_value = 0xFEED;
@@ -22609,8 +22611,15 @@ mod tests {
 
         let decline_before = crate::mc_diag(84);
         let mut state = SeededDeclineState;
-        let resume =
-            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
         assert!(
             crate::mc_diag(84) > decline_before,
             "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
@@ -22757,8 +22766,15 @@ mod tests {
         let decline_before = crate::mc_diag(84);
         let no_handoff_before = crate::mc_diag(79);
         let mut state = SeededDeclineVoidState;
-        let resume =
-            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
         assert!(
             crate::mc_diag(84) > decline_before,
             "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
@@ -23133,8 +23149,15 @@ mod tests {
 
         attach_completable_pending_setfield(&descr, heap_ptr, STORED);
 
-        let resume =
-            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
         let writes_during_bridge = writes.load(Ordering::SeqCst);
         if resume.is_none() {
             let fd = descr
@@ -23249,8 +23272,15 @@ mod tests {
         attach_half_completable_pending_setfield(&descr, heap_ptr, STORED);
 
         let mut state = IncompletePendingState::<ROOT>;
-        let resume =
-            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let resume = driver.bridge_from_guard_resume_position(
+            &descr,
+            &mut state,
+            &(),
+            &fail_values,
+            0,
+            true,
+            &[],
+        );
         if resume.is_none() {
             // `compile.py AbstractResumeGuardDescr.handle_fail`: the blackhole
             // arm is the other branch, reading the original deadframe.

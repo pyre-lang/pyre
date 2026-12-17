@@ -124,7 +124,9 @@ pub fn catalog_from_llbc(llbc: &Llbc) -> Vec<LlbcFnCatalogEntry> {
         if path.is_empty() {
             continue;
         }
-        if crate::front::mir::frame_anchor::fun_decl_erased_anchor_abi(fd, llbc) {
+        if crate::front::mir::frame_anchor::fun_decl_erased_anchor_abi(fd, llbc)
+            || crate::front::mir::frame_box::fun_decl_erased_frame_box_abi(fd, llbc)
+        {
             continue;
         }
         let lookup_path = crate::front::mir::registered_path_for_fun_decl(llbc, fd).canonical_key();

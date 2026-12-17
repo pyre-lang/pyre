@@ -1958,7 +1958,9 @@ fn const_fndef_dynamic_call_is_direct() {
                         ..
                     },
                 ..
-            } if segments.last().map(String::as_str) == Some("leaf_direct") => Some(*fun_decl_id),
+            } if segments.last().map(String::as_str) == Some("leaf_direct") => {
+                Some(fun_decl_id.as_ref().map(|decl| decl.id))
+            }
             _ => None,
         })
         .collect();

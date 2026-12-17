@@ -12586,7 +12586,12 @@ fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc
         graph = graph.with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
     }
     stamp_vable_root_drop_receiver_fresh(&mut graph, fd, llbc);
-    if frame_anchor::fun_decl_erased_anchor_abi(fd, llbc) {
+    if frame_anchor::fun_decl_erased_anchor_abi(fd, llbc)
+        || frame_box::fun_decl_erased_frame_box_abi(fd, llbc)
+    {
+        // Host still sees FrameAnchor `{depth}` / FrameBox `{ptr, owner_root}`;
+        // the jitcode word is the frame GCREF. Keep `fnaddr` symbolic so
+        // `bhimpl_inline_call_*` interprets the body.
         graph.func.erased_frame_anchor_abi = true;
     }
     graph
@@ -13018,9 +13023,10 @@ pub(crate) use self::lltype::{
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
     refcount_header_struct_ptr_annotation, resolve_trait_assoc_type, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_adt_tyref,
-    type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn,
-    tyref_to_value_type, unichr_call,
+    strip_ty_indirections, struct_item_flexible_gcarray_block_annotation, transparent_nonzst_field,
+    type_arg_is_concrete, type_decl_adt_tyref, type_decl_is_fieldless_enum, type_decl_ref_adt_id,
+    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, tyref_node,
+    tyref_to_value_type, unichr_call, unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{

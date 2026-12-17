@@ -13120,6 +13120,10 @@ fn drive_list_extend_trace(
         .build_meta(0, &pyre_jit_trace::state::PyreEnv);
         meta.begin_trace_session(trace_meta);
     }
+    // A walk that reaches the portal's return runs the close of the portal's
+    // enclosing RootScope (`list_extend_portal` `_roots`), the same as the
+    // compiled finish above, so this bracket closes first.
+    drop(roots);
 
     let green_args = [
         (majit_metainterp::JitArgKind::Int, strategy_type),
@@ -13414,6 +13418,10 @@ fn drive_filter_trace(
         .build_meta(0, &pyre_jit_trace::state::PyreEnv);
         meta.begin_trace_session(trace_meta);
     }
+    // A walk that reaches the portal's return runs the close of the portal's
+    // enclosing RootScope (`filter_jitdriver_portal` `_roots`), the same as
+    // the compiled finish above, so this bracket closes first.
+    drop(roots);
 
     let green_args = [
         (majit_metainterp::JitArgKind::Int, reverse),
@@ -13492,6 +13500,18 @@ fn drive_filter_trace(
         )),
         Some(TraceAction::CloseLoopWithArgs { jump_args, .. }) => Some(jump_args.clone()),
         _ => None,
+    };
+    // `shadowstack.py` `push_roots`/`pop_roots` around the collecting
+    // `pyjitpl.py` `compile_done_with_this_frame`.
+    let produced_roots = pyre_object::gc_roots::push_roots();
+    let mut produced_slot = match &mut produced {
+        Some(Ok(ptr)) => {
+            let slot = pyre_object::gc_roots::shadow_stack_len();
+            *ptr = produced_roots.pin_root(*ptr);
+            Some(slot)
+        }
+        Some(Err(err)) => Some(err.pin(&produced_roots)),
+        None => None,
     };
     if let Some(jump_args) = jump_args {
         // `pyjitpl.py reached_loop_header` `get_procedure_token(greenboxes)`:
@@ -14114,6 +14134,10 @@ fn drive_unpack_into_trace(
             .build_meta(0, &pyre_jit_trace::state::PyreEnv);
         meta.begin_trace_session(trace_meta);
     }
+    // A walk that reaches the portal's return runs the close of the portal's
+    // enclosing RootScope (`unpack_into_w_portal` `_roots`), the same as the
+    // compiled finish above, so this bracket closes first.
+    drop(roots);
 
     let green_args = [(majit_metainterp::JitArgKind::Ref, pycode as usize as i64)];
     let root_base = portal_root_base;
@@ -19768,6 +19792,9 @@ fn compile_and_run_once(
     // is what makes `ContinueRunningNormally` safe. Returning to the
     // interpreter at the same `last_instr` replays the opcode.
     if interpret {
+        if let Some(pending) = driver.pending_abort_blackhole_mut() {
+            pyre_jit_trace::trace::restore_latched_shadow_stack(&mut pending.shadow_stack);
+        }
         if let Some(resume) = driver.run_pending_abort_blackhole(&mut jit_state, env) {
             let bh_pc = resume.resume_pc().unwrap_or(usize::MAX);
             if majit_metainterp::majit_log_enabled() {
@@ -23482,10 +23509,13 @@ mod tests {
     /// StopIteration so the callback's `GUARD_NO_EXCEPTION` fails.
     #[test]
     fn ll_generatorentry_portal_runner_shim_publishes_stop_iteration() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        // Before `init_typeobjects`: a str interned under the fallback hash
+        // keeps that hash, and a later `w_dict_getitem_str` misses it.
+        pyre_interpreter::test_hooks::install_hash_hook();
         init_gc_subsystem();
         let _ = driver_pair();
         pyre_interpreter::typedef::init_typeobjects();
-        pyre_interpreter::test_hooks::install_hash_hook();
         crate::call_jit::clear_residual_call_exception();
 
         let code = pyre_interpreter::compile_exec("None").expect("test code should compile");
@@ -23521,6 +23551,7 @@ mod tests {
             err.matches_stop_iteration(),
             "published cell must be StopIteration"
         );
+        crate::call_jit::clear_residual_call_exception();
         let _ = frame;
     }
 

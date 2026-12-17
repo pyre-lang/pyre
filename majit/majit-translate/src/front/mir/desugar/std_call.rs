@@ -6543,6 +6543,8 @@ impl<'a> Lowering<'a> {
         src_ty: Option<&TyRef>,
     ) -> Result<(Variable, Variable), LowerError> {
         if let Some(len) = self.window_len_companion(&list) {
+            let bb_id = self.emit_bb(mir_bb);
+            let len = self.bind_array_view_len_in_block(bb_id, len);
             return Ok((self.ensure_window_ccharp(mir_bb, list), len));
         }
         // Native kind-None `Vec` (`Vec<u8>`): `{cap, ptr, len}`. The
@@ -6550,10 +6552,23 @@ impl<'a> Lowering<'a> {
         // `ll_items` / `ll_length`). `__len` / `ArrayLen` on that
         // header is `ll_fixed_length` / `getarraysize`
         // (`jtransform.py` `rewrite_op_getarraysize`) and reads
-        // `VEC_CAP_WORD`.
+        // `VEC_CAP_WORD`. A CCHARP items word is already that
+        // window; pairing it again reads `{cap, ptr, len}` from the
+        // payload.
+        if list.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
+            return Err(LowerError::Unsupported(
+                "emit_list_to_window: window data word without a length".to_string(),
+            ));
+        }
         if self.var_or_ty_is_native_kind_none_vec(&list, src_ty) {
+            if let Some((ptr, len)) = self.window_of_native_vec(&list) {
+                let bb_id = self.emit_bb(mir_bb);
+                let len = self.bind_array_view_len_in_block(bb_id, len);
+                return Ok((self.ensure_window_ccharp(mir_bb, ptr), len));
+            }
             let owner = list.clone();
             let (ptr, len) = self.pair_of_native_vec(mir_bb, list, true);
+            self.record_native_vec_window(owner.clone(), ptr.clone(), len.clone());
             self.capture_window_owner_of_var(&owner, Some(owner.clone()));
             return Ok((ptr, len));
         }
@@ -6731,6 +6746,8 @@ impl<'a> Lowering<'a> {
     }
 
     /// Length word of a window data `var`, if this frame already holds it.
+    /// A one-word list view that copied an already-split window records
+    /// that length outside `local_var` (`record_numeric_array_view_len`).
     pub(in crate::front::mir) fn window_len_companion(&self, var: &Variable) -> Option<Variable> {
         for (local, slot) in self.local_var.iter().enumerate() {
             let Some(value) = slot.as_ref() else {
@@ -6739,9 +6756,9 @@ impl<'a> Lowering<'a> {
             match value {
                 LocalValue::Pair(ptr, len, _, _) if ptr == var => return Some(len.clone()),
                 LocalValue::One(ptr) | LocalValue::Impossible(ptr) if ptr == var => {
-                    let shadow = self.len_shadow.get(local).copied().flatten()?;
-                    if let Some(LocalValue::One(len)) =
-                        self.local_var.get(shadow).and_then(|slot| slot.as_ref())
+                    if let Some(shadow) = self.len_shadow.get(local).copied().flatten()
+                        && let Some(LocalValue::One(len)) =
+                            self.local_var.get(shadow).and_then(|slot| slot.as_ref())
                     {
                         return Some(len.clone());
                     }
@@ -6749,7 +6766,7 @@ impl<'a> Lowering<'a> {
                 _ => {}
             }
         }
-        None
+        self.array_view_logical_len_for_var(var)
     }
 
     /// Window → STR copy (`rffi.py` `charpsize2str`).
@@ -14056,6 +14073,69 @@ impl<'a> Lowering<'a> {
             self.numeric_array_view_locals
                 .push((dest_local, logical_len));
         }
+    }
+
+    /// Remember `(ll_vec_as_ptr, ll_vec_as_len)` of a native Vec header.
+    pub(in crate::front::mir) fn record_native_vec_window(
+        &mut self,
+        owner: Variable,
+        ptr: Variable,
+        len: Variable,
+    ) {
+        if !self
+            .native_vec_windows
+            .iter()
+            .any(|(existing, _, _)| existing == &owner)
+        {
+            self.native_vec_windows
+                .push((owner.clone(), ptr.clone(), len.clone()));
+        }
+        for (i, slot) in self.local_var.iter().enumerate() {
+            let holds = match slot.as_ref() {
+                Some(LocalValue::One(v) | LocalValue::Impossible(v)) => v == &owner,
+                Some(LocalValue::Pair(_, _, Some(o), _)) => o == &owner,
+                _ => false,
+            };
+            if holds
+                && !self
+                    .native_vec_window_locals
+                    .iter()
+                    .any(|(local, _, _)| *local == i)
+            {
+                self.native_vec_window_locals
+                    .push((i, ptr.clone(), len.clone()));
+            }
+        }
+    }
+
+    /// Window already emitted for this native Vec header, if any.
+    pub(in crate::front::mir) fn window_of_native_vec(
+        &self,
+        owner: &Variable,
+    ) -> Option<(Variable, Variable)> {
+        if let Some((_, ptr, len)) = self
+            .native_vec_windows
+            .iter()
+            .find(|(existing, _, _)| existing == owner)
+        {
+            return Some((ptr.clone(), len.clone()));
+        }
+        for (i, slot) in self.local_var.iter().enumerate() {
+            let holds = match slot.as_ref() {
+                Some(LocalValue::One(v) | LocalValue::Impossible(v)) => v == owner,
+                Some(LocalValue::Pair(_, _, Some(o), _)) => o == owner,
+                _ => false,
+            };
+            if holds
+                && let Some((_, ptr, len)) = self
+                    .native_vec_window_locals
+                    .iter()
+                    .find(|(local, _, _)| *local == i)
+            {
+                return Some((ptr.clone(), len.clone()));
+            }
+        }
+        None
     }
 
     pub(in crate::front::mir) fn array_view_logical_len_for_place(

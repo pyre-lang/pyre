@@ -7331,6 +7331,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
         vec![InlineParentFrame {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
+            helper_entry_call_pc: None,
             resume_pc: None,
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -8399,7 +8400,9 @@ fn callee_prologue_trace_too_long_aborts_at_call_entry() {
 #[test]
 fn callee_prologue_nested_gettrace_with_effects_does_not_latch() {
     let _test_gil = crate::TestGilGuard::acquire();
-    let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
+    let hook_guard = WalkerQmutHookGuard::install();
+    let (call_trace_idx, _arg_classes, _result_type, _generated) =
+        call_trace_generated_layout(&hook_guard);
     let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
         .expect("call_trace jitcode must load")
         .name

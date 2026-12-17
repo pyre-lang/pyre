@@ -1236,15 +1236,21 @@ pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::Py
         return None;
     }
     let index = jitcode_index as usize;
-    // Fast path: once setup ran and the slot holds a materialized body, a
-    // single TLS borrow returns it without re-checking `ensure_finish_setup`.
-    if let Some(payload) = METAINTERP_SD.with(|r| {
+    let hit = METAINTERP_SD.with(|r| {
         let sd = r.borrow();
+        if !sd.finish_setup_done {
+            return None;
+        }
         sd.jitcodes.get(index).and_then(|entry| {
-            (!entry.payload.is_skeleton()).then(|| std::sync::Arc::clone(&entry.payload))
+            if entry.payload.is_skeleton() {
+                None
+            } else {
+                Some(std::sync::Arc::clone(&entry.payload))
+            }
         })
-    }) {
-        return Some(payload);
+    });
+    if hit.is_some() {
+        return hit;
     }
     ensure_finish_setup();
     let build_time_len = crate::jitcode_runtime::jitcode_count();
@@ -3804,21 +3810,7 @@ pub(crate) fn resume_pc_hides_pop_dests_from(
         return false;
     }
     let pc = jit_pc as usize;
-    if jitcode_index >= 0 {
-        let fast = METAINTERP_SD.with(|r| {
-            let sd = r.borrow();
-            sd.jitcodes
-                .get(jitcode_index as usize)
-                .and_then(|entry| entry.payload.op_marker_facts_at(pc))
-                .and_then(|slot| slot.resume_pc_hides_pop_dests.get().copied())
-        });
-        if let Some(cached) = fast {
-            return cached;
-        }
-    }
-    if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
-        && let Some(slot) = pjc.op_marker_facts_at(pc)
-    {
+    if let Some(slot) = pjc.op_marker_facts_at(pc) {
         return *slot
             .resume_pc_hides_pop_dests
             .get_or_init(|| resume_pc_hides_pop_dests_uncached(jitcode_index, jit_pc));

@@ -668,6 +668,15 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// [`PAIR_SLICE_ITEM_KINDS`], so a length read of the `[f64]` view
     /// would otherwise be `ll_fixed_length` of the items block.
     pub(in crate::front::mir) numeric_array_view_locals: Vec<(usize, Variable)>,
+    /// `(header, items, len)` of a kind-None native Vec already split by
+    /// `pair_of_native_vec` (`rlist.py` `ll_items` / `ll_length`). A later
+    /// list-view copy or return wrapping reuses this window instead of
+    /// pairing the header or the items word again.
+    pub(in crate::front::mir) native_vec_windows: Vec<(Variable, Variable, Variable)>,
+    /// Locals that held that header when it was split. Successor copies
+    /// of the header are different Variables; the local index still
+    /// names the window.
+    pub(in crate::front::mir) native_vec_window_locals: Vec<(usize, Variable, Variable)>,
     /// Result `Variable`s of calls to callees whose declared result is
     /// `Result<T, PyError>`.  Each
     /// heads a `Try::branch` diamond that
@@ -2078,15 +2087,22 @@ impl<'a> Lowering<'a> {
                 gc_mut_ref_tuple_fields[args_local] = Some(TupleCellProvenance::direct(fields));
             }
         }
-        let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
-            pair_len_shadows(
-                body,
-                llbc,
-                &name,
-                accum,
-                static_addrs.error_carrier,
-                self_dont_look_inside,
-            );
+        let (
+            len_shadow,
+            str_view_locals,
+            list_view_locals,
+            list_view_fixed,
+            list_view_native_vec,
+            native_vec_header_locals,
+            block_u8,
+        ) = pair_len_shadows(
+            body,
+            llbc,
+            &name,
+            accum,
+            static_addrs.error_carrier,
+            self_dont_look_inside,
+        );
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
@@ -3078,6 +3094,8 @@ impl<'a> Lowering<'a> {
             prebuilt_once_value_locals: Vec::new(),
             string_array_view_locals: Vec::new(),
             numeric_array_view_locals: Vec::new(),
+            native_vec_windows: Vec::new(),
+            native_vec_window_locals: Vec::new(),
             result_exc_call_results: Vec::new(),
             toint_call_results: Vec::new(),
             toint_combinator_sites: Vec::new(),
@@ -4472,11 +4490,23 @@ impl<'a> Lowering<'a> {
                                 }
                             }
                         }
-                        let interiors =
-                            prev.union_reprs_for_entries(&packed_ex, &merged.entries)
-                                .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let interiors = prev
+                            .union_reprs_for_entries(
+                                &packed_ex,
+                                &merged.entries,
+                                &self.impossible_union,
+                            )
+                            .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let tuple_cells = prev
+                            .union_tuple_cells_for_entries(&packed_ex, &merged.entries)
+                            .map_err(|(slot, left, right)| {
+                                LowerError::Unsupported(format!(
+                                    "bb{tmir}: conflicting MutRef cell layouts on tuple local {slot}: {left:?} vs {right:?}"
+                                ))
+                            })?;
                         let mut packed = PackedFrameState::pack(merged);
                         packed.interiors = interiors;
+                        packed.tuple_cells = tuple_cells;
                         packed.reprs_complete = true;
                         packed
                     }

@@ -215,7 +215,8 @@ pub(in crate::front::mir) fn is_core_ptr_write_path(path: &str) -> bool {
         Some((parent, last)) if last.starts_with('<') && last.ends_with('>') => parent,
         _ => path,
     };
-    path == "core::ptr::write" || path == "core::ptr::mut_ptr::<Impl>::write"
+    let path = template_leaf_path(path);
+    path.as_ref() == "core::ptr::write" || path.as_ref() == "core::ptr::mut_ptr::<Impl>::write"
 }
 
 pub(in crate::front::mir) fn is_alloc_vec_new_segments(segments: &[String]) -> bool {

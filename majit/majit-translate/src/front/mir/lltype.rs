@@ -1716,7 +1716,7 @@ pub(in crate::front::mir) fn raw_scalar_address_value_type(
     // raw `Ptr`.
     let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_indirections(pointee, llbc)?;
+    let pointee = strip_ty_indirections(&pointee, llbc)?;
     // Nested `Ptr` is int only when the inner pointer is itself raw
     // (`history.py` `getkind`: `TYPE.TO._gckind == 'raw'`). `*mut *mut u8`
     // / `*mut c_void` stay int. `*mut PyObjectRef` is a GCREF-array
@@ -5333,7 +5333,7 @@ pub(in crate::front::mir) fn tyref_is_raw_alloc_flavor_pointer(ty: &TyRef, llbc:
     let Some(pointee) = one_level_pointer_pointee(node, llbc) else {
         return false;
     };
-    let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
+    let Some(pointee) = strip_ty_indirections(&pointee, llbc) else {
         return false;
     };
     tyref_node_is_raw_alloc_flavor_adt(pointee, llbc)
@@ -13534,6 +13534,12 @@ pub(in crate::front::mir) fn integer_newtype_inner_field_structural<'a>(
     if !carrier.is_empty() && path == carrier {
         return None;
     }
+    // `rint.py` `IntegerRepr` has no destructor. A struct with one is
+    // `InstanceRepr` (`rclass.py` `getgcflavor` default `'gc'`), and its
+    // field 0 is a getfield of the stored integer.
+    if type_decl_is_drop_gc_instance(decl, llbc, no_raw_alloc_flavor()) {
+        return None;
+    }
     let index = unique_positional_nonzst_field_index(fields, llbc)?;
     let field = fields.get(index)?;
     Some(&field.ty)
@@ -13607,6 +13613,89 @@ fn one_word_integer_scalar_value_type(ty: &TyRef, llbc: &Llbc) -> Option<ValueTy
     }
 }
 
+/// Physical word of a by-value `Copy` struct whose unique non-ZST field is
+/// a one-word integer (`rordereddict.py` `DICTENTRYARRAY`, `rgc.ll_arraycopy`
+/// `copy_struct_item`). Locals of this ADT stay instances; a `Vec` / slice
+/// of it stores the field word inline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OneWordStructItem {
+    pub physical: String,
+    pub signed: bool,
+    pub adt_id: u64,
+    pub field_name: String,
+}
+
+/// Admit a concrete `Copy` struct as a one-word Vec/slice item.
+///
+/// `integer_newtype_inner_field_structural` keeps named-field wrappers as
+/// instances. This classifier is only the container's physical item: the
+/// unique non-ZST field (named or positional, [`unique_nonzst_field`]) is
+/// a one-word integer after the ADT's type arguments are substituted.
+pub(crate) fn one_word_copy_struct_item(
+    node: &serde_json::Value,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    let node = strip_ty_indirections(node, llbc)?;
+    if node.get("Ref").is_some() || node.get("RawPtr").is_some() {
+        return None;
+    }
+    let node = type_node_peel_aliases(node, llbc)?;
+    if node.get("TypeVar").is_some() || node.get("TraitType").is_some() {
+        return None;
+    }
+    let id = json_ty_adt_def_id(llbc, node).or_else(|| adt_node_def_id(node))?;
+    let td = llbc.type_by_id(id)?;
+    let owner = type_decl_struct_owner(td, llbc)?;
+    // `llmemory.GCREF` / `majit_ir::GcRef` is already the GC pointer
+    // word (`fn_ptr_pointee_is_gcref`). Locals are not instances.
+    if fn_ptr_pointee_is_gcref(node, llbc) {
+        return None;
+    }
+    if !adt_has_positive_copy_impl(llbc, owner.def_id) && !adt_has_positive_copy_impl(llbc, id) {
+        return None;
+    }
+    let (index, field_name) = unique_nonzst_field(owner, llbc)?;
+    let TypeDeclKind::Struct(fields) = &owner.kind else {
+        return None;
+    };
+    let field = fields.get(index)?;
+    let subst = adt_node_type_subst(node, llbc);
+    let mut field_node = super::consteval::tyref_json(&field.ty);
+    crate::front::clause_spec::substitute_type_vars(&mut field_node, llbc, &subst, &[]);
+    let field_ty = TyRef::Other(field_node.into());
+    let value_type = one_word_integer_scalar_value_type(&field_ty, llbc)?;
+    let resolved = tyref_node(&field_ty, llbc)?;
+    let value = strip_ty_indirections(resolved, llbc).unwrap_or(resolved);
+    let physical = charon_literal_to_ast_string(value.as_object()?.get("Scalar")?);
+    if physical.starts_with("??") {
+        return None;
+    }
+    Some(OneWordStructItem {
+        physical,
+        signed: matches!(value_type, ValueType::Int),
+        adt_id: owner.def_id,
+        field_name,
+    })
+}
+
+/// Physical word register of [`OneWordStructItem`].
+impl OneWordStructItem {
+    pub(in crate::front::mir) fn word_value_type(&self) -> ValueType {
+        if self.signed {
+            ValueType::Int
+        } else {
+            ValueType::Unsigned
+        }
+    }
+}
+
+/// [`one_word_copy_struct_item`] of a `TyRef` node.
+pub(in crate::front::mir) fn tyref_one_word_copy_struct_item(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    one_word_copy_struct_item(tyref_node(ty, llbc)?, llbc)
+}
 pub(in crate::front::mir) fn transparent_scalar_value_type(
     kind: majit_charon_reader::TransparentScalarKind,
 ) -> ValueType {
@@ -18600,406 +18689,7 @@ fn json_ty_copy_element_bitwise_to_vec(
     if td.item_meta.is_local && td.is_repr_transparent() {
         return local_transparent_copy_word(td, llbc, depth);
     }
-    adt_is_immutable_copy_instance(td, llbc, &adt_node_type_subst(node, llbc), depth)
-}
-
-/// Copy instance whose fields are never written after construction.
-/// `rlist.py` `ll_copy` / `ll_arraycopy` copies pointers; sharing the
-/// instance is correct when the class is immutable
-/// (`classdesc.py` `_immutable_fields_`).
-fn adt_is_immutable_copy_instance(
-    td: &TypeDecl,
-    llbc: &Llbc,
-    subst: &[serde_json::Value],
-    depth: usize,
-) -> bool {
-    let Some(owner) = type_decl_struct_owner(td, llbc) else {
-        return false;
-    };
-    if !adt_has_positive_copy_impl(llbc, owner.def_id) {
-        return false;
-    }
-    if adt_path_is_interior_mutable(owner.item_meta.name_path_str()) {
-        return false;
-    }
-    let TypeDeclKind::Struct(fields) = &owner.kind else {
-        return false;
-    };
-    let written = artefact_field_written_adts(llbc);
-    if written_adt(written, owner.def_id) || written_adt(written, td.def_id) {
-        return false;
-    }
-    fields.iter().all(|field| {
-        let mut field_node = super::consteval::tyref_json(&field.ty);
-        crate::front::clause_spec::substitute_type_vars(&mut field_node, llbc, subst, &[]);
-        json_ty_copy_element_bitwise_to_vec(&field_node, llbc, depth + 1)
-    })
-}
-
-fn written_adt(written: &bit_set::BitSet, def_id: u64) -> bool {
-    usize::try_from(def_id).is_ok_and(|id| written.contains(id))
-}
-
-/// Field destinations and `&mut` / `*mut` field borrows in unstructured
-/// bodies, plus `&mut T` arguments of an Opaque callee judged from that
-/// callee's declared signature. A type parameter or trait associated type
-/// in the signature is not a field write (`classdesc.py`
-/// `_immutable_fields_`): the callee can only move, copy, or drop the
-/// whole value, and trait-method writes are harvested from implementing
-/// bodies. Named ADTs in the declared pointee are marked transitively.
-fn harvest_field_written_adts(llbc: &Llbc) -> bit_set::BitSet {
-    let mut written = bit_set::BitSet::new();
-    for fd in llbc.iter_fun_decls() {
-        if !fd.has_unstructured_body() {
-            continue;
-        }
-        let raw = fd.body.as_ref().map(|body| body.get()).unwrap_or_default();
-        let scan_fields = raw.contains("\"Field\"");
-        let scan_calls = raw.contains("\"Call\"");
-        if !scan_fields && !scan_calls {
-            continue;
-        }
-        let Some(u) = fd.unstructured_transient() else {
-            continue;
-        };
-        for bb in u.body() {
-            if scan_fields {
-                for st in &bb.statements {
-                    if let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() {
-                        note_field_assign_dest(llbc, place, &mut written);
-                        note_mut_field_borrow_rvalue(llbc, rvalue, &mut written);
-                    }
-                }
-            }
-            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) {
-                if scan_fields {
-                    note_field_assign_dest(llbc, &call.dest, &mut written);
-                }
-                match call_callee_fun_decl(llbc, call) {
-                    Some(callee)
-                        if !callee.has_unstructured_body()
-                            && !opaque_fun_is_non_mutating_intrinsic(callee) =>
-                    {
-                        for (i, arg) in call.args.iter().enumerate() {
-                            note_mut_ptr_operand(llbc, arg, callee, i, &mut written);
-                        }
-                    }
-                    // Dynamic, fn-pointer, and unresolved trait calls mark nothing; closure and fn bodies are harvested on their own.
-                    _ => {}
-                }
-            }
-        }
-    }
-    written
-}
-
-fn call_callee_fun_decl<'a>(llbc: &'a Llbc, call: &CallPayload) -> Option<&'a FunDecl> {
-    let CallFunc::Regular(reg) = &call.func else {
-        return None;
-    };
-    let fn_id = match &reg.kind {
-        CallKind::Fun(FunId::Regular { id }) => *id,
-        CallKind::Trait(payload) => crate::front::clause_spec::trait_impl_method(payload, llbc)?.0,
-        _ => return None,
-    };
-    llbc.fn_by_id(fn_id)
-}
-
-/// Pointer conversions and size queries that take `&mut T` / `*mut T`
-/// without writing `T`'s fields. Matched on the full Charon template
-/// path (`ItemMeta::name_path_str`), not a leaf or infix substring.
-fn opaque_fun_is_non_mutating_intrinsic(fd: &FunDecl) -> bool {
-    opaque_non_mutating_intrinsic_paths()
-        .any(|want| opaque_fun_path_segments(fd.item_meta.name_path_str()).eq(want.split("::")))
-}
-
-fn opaque_non_mutating_intrinsic_paths() -> impl Iterator<Item = &'static str> {
-    [
-        "core::ptr::from_mut",
-        "core::ptr::from_ref",
-        "core::slice::raw::from_mut",
-        "core::slice::raw::from_ref",
-        "core::mem::size_of_val",
-        "core::mem::align_of_val",
-        "core::hint::black_box",
-        // `index_mut` returns a slot pointer; `*slot = v` is a list
-        // item store (`rlist.py` `ll_setitem_fast`), not a field write.
-        "alloc::vec::index_mut",
-        "alloc::vec::Vec::index_mut",
-        "core::slice::index::index_mut",
-        "core::array::index_mut",
-        "core::str::traits::index_mut",
-    ]
-    .into_iter()
-}
-
-fn opaque_fun_path_segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split("::").filter_map(|seg| {
-        let stripped = seg.split('<').next().unwrap_or(seg);
-        (!stripped.is_empty()).then_some(stripped)
-    })
-}
-
-/// Walk the callee's declared `&mut` / `*mut` pointee, not the caller's
-/// operand type. A TypeVar or TraitType pointee marks nothing; a named
-/// ADT is harvested. The caller's place is marked only when that pointee
-/// is not a type parameter (`core::mem::replace<T>(&mut T, T)` must not
-/// mark the place's ADT).
-fn note_mut_ptr_operand(
-    llbc: &Llbc,
-    op: &Operand,
-    callee: &FunDecl,
-    arg_index: usize,
-    written: &mut bit_set::BitSet,
-) {
-    let Some(declared_ty) = callee.signature.inputs.get(arg_index) else {
-        return;
-    };
-    let Some(decl_node) = tyref_node(declared_ty, llbc) else {
-        return;
-    };
-    let Some(declared_pointee) = json_ty_mut_ptr_pointee(decl_node, llbc) else {
-        return;
-    };
-    if !json_ty_is_type_param(declared_pointee, llbc) {
-        match op {
-            Operand::Copy(place) | Operand::Move(place) => {
-                note_place_adt(llbc, place, written);
-                note_field_assign_dest(llbc, place, written);
-            }
-            Operand::Const(_) => {}
-        }
-    }
-    let mut visited = bit_set::BitSet::new();
-    note_mut_pointee_adts(llbc, declared_pointee, written, &mut visited);
-}
-
-fn json_ty_is_type_param(node: &serde_json::Value, llbc: &Llbc) -> bool {
-    let Some(node) = json_ty_peeled(node, llbc).or_else(|| strip_ty_indirections(node, llbc))
-    else {
-        return false;
-    };
-    let Some(obj) = node.as_object() else {
-        return false;
-    };
-    matches!(type_node_entry(obj), Some(("TypeVar" | "TraitType", _)))
-        || obj.contains_key("TypeVar")
-        || obj.contains_key("TraitType")
-}
-
-/// ADT decl ids a write through `pointee` can reach: the named type,
-/// its generic arguments, and the field types of that decl. A TypeVar
-/// or TraitType stops: the generic callee cannot project a field of its
-/// type parameter. Shared `Ref` and const `RawPtr` stop the walk.
-fn note_mut_pointee_adts(
-    llbc: &Llbc,
-    pointee: &serde_json::Value,
-    written: &mut bit_set::BitSet,
-    visited: &mut bit_set::BitSet,
-) {
-    let Some(node) = json_ty_peeled(pointee, llbc).or_else(|| strip_ty_indirections(pointee, llbc))
-    else {
-        return;
-    };
-    let Some(obj) = node.as_object() else {
-        return;
-    };
-    match type_node_entry(obj) {
-        Some(("TypeVar" | "TraitType", _)) => {}
-        Some(("Ref", refer)) => {
-            let kind = refer
-                .as_array()
-                .and_then(|arr| arr.get(2))
-                .or_else(|| refer.as_object().and_then(|m| m.get("kind")));
-            if kind.is_some_and(json_val_is_mut_borrow_kind)
-                && let Some(inner) = ref_inner_and_kind(refer).0
-            {
-                note_mut_pointee_adts(llbc, inner, written, visited);
-            }
-        }
-        Some(("RawPtr", raw)) => {
-            if let Some(arr) = raw.as_array()
-                && arr.get(1).is_some_and(json_val_is_mut_borrow_kind)
-                && let Some(inner) = arr.first()
-            {
-                note_mut_pointee_adts(llbc, inner, written, visited);
-            }
-        }
-        Some(("Tuple", items)) => {
-            if let Some(items) = items.as_array() {
-                for item in items {
-                    note_mut_pointee_adts(llbc, item, written, visited);
-                }
-            }
-        }
-        Some(("Array" | "Slice", payload)) => {
-            if let Some(elem) = payload.as_array().and_then(|arr| arr.first()) {
-                note_mut_pointee_adts(llbc, elem, written, visited);
-            }
-        }
-        Some(("Adt", _)) => note_mut_pointee_adt(llbc, node, written, visited),
-        None => {
-            if obj.contains_key("Adt") {
-                note_mut_pointee_adt(llbc, node, written, visited);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn note_mut_pointee_adt(
-    llbc: &Llbc,
-    node: &serde_json::Value,
-    written: &mut bit_set::BitSet,
-    visited: &mut bit_set::BitSet,
-) {
-    let subst = adt_node_type_subst(node, llbc);
-    if let Some(id) = json_ty_adt_def_id(llbc, node).or_else(|| adt_node_def_id(node)) {
-        if let Ok(idx) = usize::try_from(id) {
-            written.insert(idx);
-            if visited.insert(idx)
-                && let Some(td) = llbc.type_by_id(id)
-            {
-                note_mut_pointee_decl_fields(llbc, td, &subst, written, visited);
-            }
-        }
-    }
-    for arg in &subst {
-        note_mut_pointee_adts(llbc, arg, written, visited);
-    }
-}
-
-fn note_mut_pointee_decl_fields(
-    llbc: &Llbc,
-    td: &TypeDecl,
-    subst: &[serde_json::Value],
-    written: &mut bit_set::BitSet,
-    visited: &mut bit_set::BitSet,
-) {
-    match &td.kind {
-        TypeDeclKind::Struct(fields) | TypeDeclKind::Union(fields) => {
-            for field in fields {
-                note_mut_pointee_field_ty(llbc, &field.ty, subst, written, visited);
-            }
-        }
-        TypeDeclKind::Enum(variants) => {
-            for variant in variants {
-                for field in &variant.fields {
-                    note_mut_pointee_field_ty(llbc, &field.ty, subst, written, visited);
-                }
-            }
-        }
-        TypeDeclKind::Alias(_) => {
-            if let Some(owner) = type_decl_struct_owner(td, llbc) {
-                if let Ok(idx) = usize::try_from(owner.def_id) {
-                    written.insert(idx);
-                }
-                note_mut_pointee_decl_fields(llbc, owner, subst, written, visited);
-            }
-        }
-        TypeDeclKind::Opaque | TypeDeclKind::Unknown => {}
-    }
-}
-
-fn note_mut_pointee_field_ty(
-    llbc: &Llbc,
-    ty: &TyRef,
-    subst: &[serde_json::Value],
-    written: &mut bit_set::BitSet,
-    visited: &mut bit_set::BitSet,
-) {
-    let mut field_node = super::consteval::tyref_json(ty);
-    crate::front::clause_spec::substitute_type_vars(&mut field_node, llbc, subst, &[]);
-    note_mut_pointee_adts(llbc, &field_node, written, visited);
-}
-
-fn json_ty_mut_ptr_pointee<'l>(
-    node: &'l serde_json::Value,
-    llbc: &'l Llbc,
-) -> Option<&'l serde_json::Value> {
-    let node = strip_ty_indirections(node, llbc)?;
-    let obj = node.as_object()?;
-    if let Some(refer) = obj.get("Ref") {
-        let kind_val = refer
-            .as_array()
-            .and_then(|arr| arr.get(2))
-            .or_else(|| refer.as_object().and_then(|m| m.get("kind")));
-        if kind_val.is_some_and(json_val_is_mut_borrow_kind) {
-            return ref_inner_and_kind(refer).0;
-        }
-    }
-    if let Some(raw) = obj.get("RawPtr").and_then(serde_json::Value::as_array) {
-        let kind = raw.get(1)?;
-        if json_val_is_mut_borrow_kind(kind) {
-            return raw.first();
-        }
-    }
-    None
-}
-
-fn note_field_assign_dest(llbc: &Llbc, place: &Place, written: &mut bit_set::BitSet) {
-    let mut cur = place;
-    while let PlaceKind::Projection(parent, elem) = &cur.kind {
-        if elem.field_payload().is_some() {
-            note_place_adt(llbc, parent, written);
-            cur = parent;
-        } else {
-            break;
-        }
-    }
-}
-
-fn note_mut_field_borrow_rvalue(llbc: &Llbc, rvalue: &Rvalue, written: &mut bit_set::BitSet) {
-    match rvalue {
-        Rvalue::Ref { place, kind, .. } | Rvalue::RawPtr { place, kind, .. } => {
-            if json_val_is_mut_borrow_kind(kind) {
-                note_field_assign_dest(llbc, place, written);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn json_val_is_mut_borrow_kind(kind: &serde_json::Value) -> bool {
-    match kind.as_str() {
-        Some("Mut" | "TwoPhaseMut" | "Unique") => true,
-        Some(other) => json_ref_kind_is_mut(Some(other)),
-        None => kind.as_object().is_some_and(|obj| {
-            obj.contains_key("Mut") || obj.contains_key("TwoPhaseMut") || obj.contains_key("Unique")
-        }),
-    }
-}
-
-fn note_place_adt(llbc: &Llbc, place: &Place, written: &mut bit_set::BitSet) {
-    let Some(id) = place_struct_adt_id(place, llbc) else {
-        return;
-    };
-    let Ok(idx) = usize::try_from(id) else {
-        return;
-    };
-    written.insert(idx);
-}
-
-fn place_struct_adt_id(place: &Place, llbc: &Llbc) -> Option<u64> {
-    let node = tyref_node(&place.ty, llbc)?;
-    let node = json_ty_peeled(node, llbc)?;
-    let id = json_ty_adt_def_id(llbc, node)
-        .or_else(|| adt_node_def_id(node))
-        .or_else(|| {
-            let obj = node.as_object()?;
-            let inner = obj
-                .get("Ref")
-                .and_then(|refer| ref_inner_and_kind(refer).0)
-                .or_else(|| {
-                    obj.get("RawPtr")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|arr| arr.first())
-                })?;
-            let inner = json_ty_peeled(inner, llbc)?;
-            json_ty_adt_def_id(llbc, inner).or_else(|| adt_node_def_id(inner))
-        })?;
-    let td = llbc.type_by_id(id)?;
-    Some(type_decl_struct_owner(td, llbc).unwrap_or(td).def_id)
+    one_word_copy_struct_item(node, llbc).is_some()
 }
 
 /// Local `repr(transparent)` wrapper whose one non-ZST field is a

@@ -16848,6 +16848,10 @@ impl<'a> Transformer<'a> {
                                 &array,
                                 value_type_to_ir_type(&item_ty),
                                 Some(0),
+                                crate::call::array_gckind_or_spelling(
+                                    &array,
+                                    array_type_id.as_deref(),
+                                ),
                             )])
                         }
                         NewlistClearShape::Fallback | NewlistClearShape::Resized { .. } => None,

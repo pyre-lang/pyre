@@ -127,7 +127,15 @@ pub fn patch_constants_i_fnaddrs(jitcodes: &mut [Arc<JitCode>]) {
         if let Some(ConstIRelocKind::FnAddr { path, symbolic: _ }) = &jc.fnaddr_reloc
             && let Some(runtime) = runtime_fnaddr_by_path(path)
         {
-            jc.fnaddr = runtime;
+            // `bhimpl_inline_call_*` enters `jitcode.fnaddr` with one word
+            // per argument and reads one result word. A function published
+            // through the ABI-unsound hatches has a signature that call
+            // cannot carry, so its shell keeps no native entry and the
+            // blackhole interprets the body, as it does for an unpublished
+            // path.
+            let unsound = pyre_interpreter::is_abi_unsound_argument_residual(runtime as usize)
+                || pyre_interpreter::is_abi_unsound_result_residual(runtime as usize);
+            jc.fnaddr = if unsound { 0 } else { runtime };
         }
         // Some shells reach the persisted table without a committed body
         // (e.g. `Default::default()` placeholders kept for `Arc<JitCode>::
@@ -2681,11 +2689,18 @@ mod tests {
                 continue;
             }
             match runtime_fnaddr_by_path(path) {
-                Some(runtime) => assert_eq!(
-                    jc.fnaddr, runtime,
-                    "non-symbolic fnaddr_reloc {path} in {} must resolve via runtime_fnaddr_by_path",
-                    jc.name
-                ),
+                Some(runtime) => {
+                    let unsound =
+                        pyre_interpreter::is_abi_unsound_argument_residual(runtime as usize)
+                            || pyre_interpreter::is_abi_unsound_result_residual(runtime as usize);
+                    assert_eq!(
+                        jc.fnaddr,
+                        if unsound { 0 } else { runtime },
+                        "non-symbolic fnaddr_reloc {path} in {} must resolve via \
+                         runtime_fnaddr_by_path, or keep no native entry when its ABI is unsound",
+                        jc.name
+                    )
+                }
                 None if jc.fnaddr != 0 => {
                     live_unresolved.push(format!("{path} in {} val={:#x}", jc.name, jc.fnaddr));
                 }
@@ -3244,6 +3259,16 @@ mod tests {
         if old == new {
             return;
         }
+        // Residual CALL is one word per arg and one result word
+        // (`blackhole.py` `bhimpl_inline_call_*`). A helper whose host
+        // ABI is wider keeps `fnaddr` 0 so the body is interpreted.
+        if new == 0
+            && let Some(runtime) = runtime_lookup_for_reloc_kind(kind)
+            && (pyre_interpreter::is_abi_unsound_argument_residual(runtime as usize)
+                || pyre_interpreter::is_abi_unsound_result_residual(runtime as usize))
+        {
+            return;
+        }
         note_tagged_reloc_mismatch(
             tagged_reloc_tag(kind),
             location,
@@ -3260,6 +3285,11 @@ mod tests {
     /// provenance pipeline must equal the final value HEAD's value-based
     /// pipeline writes for the same build word — including slots that
     /// pipeline zeroed.
+    ///
+    /// A helper published through the ABI-unsound hatches is the one
+    /// exception: provenance keeps no native entry (`bhimpl_inline_call_*`
+    /// when `fnaddr` is missing) so the blackhole interprets the body,
+    /// while the value oracle still writes the runtime address.
     ///
     /// Vtable slots carry no build word (the assembler writes 0 and the
     /// reloc carries `{impl_key, trait_leaf}`). They are checked against

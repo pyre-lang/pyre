@@ -8980,7 +8980,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     }
     if let Some((completed, setup_refs)) = completed_replay {
         return match completed {
-            Ok(DispatchOutcome::SubReturn { result }) => {
+            Ok(DispatchOutcome::SubReturn { result, .. }) => {
                 if live_frame_is_being_profiled(ctx)
                     || !match_signature_outcome_is_ok(ctx, result)
                     || setup_refs.len() <= MATCH_SIGNATURE_SCOPE_REF
@@ -19505,14 +19505,17 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    // The guards below can minor-collect: box each operand first and re-read
-    // it from its box afterwards (`history.py` `ConstPtr`).
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
+    let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
-    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let interned_apparent =
+        apparent.map(|a| (a, super::specialize::intern_apparent_super_class(ctx, a)));
+    let objtype_const = interned_apparent
+        .as_ref()
+        .map(|(_, (o, _, _))| *o)
+        .unwrap_or_else(|| ctx.trace_ctx.const_ref(objtype as i64));
     let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
-    let apparent_box =
-        apparent.map(|apparent| super::specialize::ApparentSuperClassBox::new(ctx, apparent));
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
 
     // LOAD_SUPER_ATTR names the global callable explicitly.  Pin it before
@@ -19529,7 +19532,14 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             .heap_cache_mut()
             .replace_box(global_super, super_const);
     }
-    if let Some(apparent_box) = apparent_box {
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
+    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    if let Some((apparent, (objtype_const, receiver_type_const, receiver_map_const))) =
+        interned_apparent
+    {
         if !cls.is_constant() {
             walker_emit_fold_guard_with_snapshot(
                 ctx,
@@ -19539,8 +19549,13 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             )?;
             ctx.trace_ctx.heap_cache_mut().replace_box(cls, cls_const);
         }
-        let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
-        let apparent = apparent_box.reload(ctx);
+        let apparent = super::specialize::live_apparent_super_class(
+            ctx,
+            apparent,
+            objtype_const,
+            receiver_type_const,
+            receiver_map_const,
+        );
         super::specialize::walker_guard_apparent_super_class(
             ctx,
             op.pc,
@@ -19549,9 +19564,6 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             apparent,
         )?;
     } else {
-        let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
-        let concrete_cls = super::specialize::live_box_ref(ctx, cls, concrete_cls);
-        let objtype = super::specialize::walker_const_ref_object(ctx, objtype_const);
         super::specialize::walker_emit_super_attr_lookup_guards(
             ctx,
             op.pc,
@@ -19563,10 +19575,10 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             class_mode,
         )?;
     }
-    let w_descr = super::specialize::walker_const_ref_object(ctx, w_descr_const);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
-    let fget = super::specialize::walker_const_ref_object(ctx, fget_const);
-    let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -19661,11 +19673,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    // The guards below can minor-collect: box each operand first and re-read
-    // it from its box afterwards (`history.py` `ConstPtr`).
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
-    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let (self_op, cls_op) = super::specialize::walker_guard_and_read_super_proxy(
         ctx,
@@ -19676,9 +19688,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_op, concrete_self);
-    let concrete_cls = super::specialize::live_box_ref(ctx, cls_op, concrete_cls);
-    let objtype = super::specialize::walker_const_ref_object(ctx, objtype_const);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
+    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     super::specialize::walker_emit_super_attr_lookup_guards(
         ctx,
         op.pc,
@@ -19689,10 +19703,10 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         objtype,
         false,
     )?;
-    let w_descr = super::specialize::walker_const_ref_object(ctx, w_descr_const);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
-    let fget = super::specialize::walker_const_ref_object(ctx, fget_const);
-    let concrete_self = super::specialize::live_box_ref(ctx, self_op, concrete_self);
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -34347,10 +34361,10 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         } else if let Some(op_tag) =
             super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
         {
-            let write_boxed = |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef| {
-                let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
-                write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)
-            };
+            let write_boxed =
+                |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef, concrete: ConcreteValue| {
+                    write_ref_reg(ctx, op.pc, dst, boxed, concrete)
+                };
             let is_subscr = matches!(
                 pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
                 Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
@@ -34377,8 +34391,9 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 })? {
                     Some(DispatchOutcome::SubReturn {
                         result: Some(boxed),
+                        result_concrete,
                     }) => {
-                        write_boxed(ctx, boxed)?;
+                        write_boxed(ctx, boxed, result_concrete)?;
                         return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
                     }
                     Some(raised @ DispatchOutcome::SubRaise { .. }) => {

@@ -19180,6 +19180,8 @@ impl CodeWriter {
                 continuation_entries.push(entry);
             }
         }
+        let after_pops_base = combined_indices.len();
+        combined_indices.extend(after_pops_color_slots.iter().map(|(idx, _, _)| *idx));
         let (mut jitcode, combined_bytes) = {
             let mut asm = self.assembler.borrow_mut();
             assembler.finish_with_positions_from(&mut *asm, ssarepr, &combined_indices, num_regs)
@@ -21361,6 +21363,7 @@ mod tests {
     #[test]
     fn dispatch_loop_maps_noop_instruction_greens_to_head() {
         let _test_gil = crate::TestGilGuard::acquire();
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
         // `interp_jit.py PyFrame.dispatch`: one loop head. A no-op
         // instruction-start green (`NOT_TAKEN`) still reaches that
         // `jit_merge_point`.

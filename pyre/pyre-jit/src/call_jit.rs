@@ -1763,11 +1763,9 @@ fn run_python_portal_abort_blackhole(
         }
         replaced
     };
-    let root_brackets = driver
-        .pending_abort_blackhole_mut()
-        .map(|pending| std::mem::take(&mut pending.root_brackets))
-        .unwrap_or_default();
-    let reopened = pyre_jit_trace::trace::ReopenedRootBrackets::reopen(root_brackets);
+    if let Some(pending) = driver.pending_abort_blackhole_mut() {
+        pyre_jit_trace::trace::restore_latched_shadow_stack(&mut pending.shadow_stack);
+    }
     let resume = driver.run_pending_abort_blackhole_configured(
         jit_state,
         env,

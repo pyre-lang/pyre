@@ -318,27 +318,25 @@ pub fn ann_malloc(
     let Some(ConstValue::LowLevelType(T)) = args_s[0].as_ref().and_then(|s| s.const_()) else {
         return Err(AnnotatorError::new("malloc() type must be constant"));
     };
-    for name in [
-        "s_zero",
-        "s_flavor",
-        "s_track_allocation",
-        "s_add_memory_pressure",
-        "s_nonmovable",
-    ] {
-        if let Some(Some(value)) = kwds.get(name)
-            && !value.is_constant()
-        {
-            return Err(AnnotatorError::new(format!(
+    let is_constant = |name: &str| -> Result<(), AnnotatorError> {
+        match kwds.get(name) {
+            Some(Some(value)) if !value.is_constant() => Err(AnnotatorError::new(format!(
                 "malloc() {name} must be constant"
-            )));
+            ))),
+            _ => Ok(()),
         }
-    }
-    let ptr = if kwds.get("s_flavor").and_then(Option::as_ref).is_some() {
-        Ptr::from_container_type((**T).clone()).map_err(AnnotatorError::new)?
-    } else {
+    };
+    is_constant("s_zero")?;
+    let ptr = if kwds.get("s_flavor").and_then(Option::as_ref).is_none() {
         malloc((**T).clone(), n, MallocFlavor::Gc, false)
             .map_err(AnnotatorError::new)?
             ._TYPE
+    } else {
+        is_constant("s_flavor")?;
+        is_constant("s_track_allocation")?;
+        is_constant("s_add_memory_pressure")?;
+        is_constant("s_nonmovable")?;
+        Ptr::from_container_type((**T).clone()).map_err(AnnotatorError::new)?
     };
     Ok(SomeValue::Ptr(SomePtr::new(ptr)))
 }

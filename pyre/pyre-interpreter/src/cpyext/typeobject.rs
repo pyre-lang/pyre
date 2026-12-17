@@ -7,7 +7,8 @@
 //! way.
 
 use super::pyobject::{self, CPyObject, REFCNT_FROM_PYPY, REFCNT_IMMORTAL};
-use pyre_object::{PY_NULL, PyObjectRef};
+use pyre_object::lltype::PyreClassPyTypeOf;
+use pyre_object::{PY_NULL, PyObject, PyObjectRef};
 use rustpython_wtf8::Wtf8;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 
@@ -6067,7 +6068,7 @@ fn stamp_objclass(w_type: PyObjectRef, tp: *mut CPyTypeObject) {
         if let Some(descriptor) =
             unsafe { crate::baseobjspace::lookup_in_type(w_type, name.as_str()) }
         {
-            carrier_set(
+            stamp_objclass_field(
                 descriptor,
                 pyre_object::gc_roots::shadow_stack_get(type_slot),
             );

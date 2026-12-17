@@ -3244,39 +3244,6 @@ pub fn record_discarded_level_traceback_hook_address() -> *const () {
         .map_or(std::ptr::null(), |f| f as *const ())
 }
 
-fn record_application_traceback(exc_value: i64, frame_ptr: *const u8, frame: &MIFrame) {
-    if exc_value == 0 {
-        return;
-    }
-    let jitcode_index = frame.jitcode.try_index().map_or(-1, |index| index as i32);
-    let opcode_position = frame.last_opcode_position as i32;
-    // `pytraceback.py record_application_traceback` appends a node for every
-    // non-hidden frame. An inlined MIFrame is still that frame: skipping it
-    // left a raise inside an inlined callee with no node (`[()]` instead of
-    // the frame-name tuple). Route through the inline hook so the host can
-    // attach the node to this jitcode's own pycode rather than the portal
-    // virtualizable (which is the caller's frame).
-    if frame.inline_frame {
-        record_inline_application_traceback_for_recording(
-            exc_value,
-            0,
-            0,
-            jitcode_index,
-            opcode_position,
-        );
-        return;
-    }
-    if frame_ptr.is_null() {
-        return;
-    }
-    record_application_traceback_for_recording(
-        exc_value,
-        frame_ptr as usize as i64,
-        jitcode_index,
-        opcode_position,
-    );
-}
-
 /// Invoke the host traceback callback for a recording frame represented by a
 /// crate-external walker. The caller must supply the concrete frame identity.
 pub fn record_application_traceback_for_recording(
@@ -3530,6 +3497,9 @@ fn walk_pending_abort_blackhole_refs(
                 }
             }
         }
+    }
+    for slot in pending.shadow_stack.iter_mut() {
+        walk_raw_gcref_i64(slot, visitor);
     }
 }
 
@@ -4082,6 +4052,9 @@ impl<M: Clone> MetaInterp<M> {
                         walk_raw_gcref_i64(value, &mut visitor);
                     }
                 }
+            }
+            for slot in walk.shadow_stack.iter_mut() {
+                walk_raw_gcref_i64(slot, &mut visitor);
             }
         }
         for value in trace_ctx.walk_finish_values.iter_mut() {
@@ -6046,19 +6019,16 @@ impl<M: Clone> MetaInterp<M> {
             vable_values.extend_from_slice(&live_values[num_reds..num_reds + total_vable]);
         } else {
             return;
-        }
-        let mut vable_oprefs: smallvec::SmallVec<[OpRef; 32]> =
-            smallvec::SmallVec::with_capacity(vable_values.len());
+        };
+        let mut vable_oprefs = Vec::with_capacity(total_vable);
         if has_expanded_tail {
-            for (i, value) in vable_values.iter().enumerate() {
+            for i in 0..total_vable {
                 vable_oprefs.push(OpRef::input_arg_typed(
                     (num_reds + i) as u32,
-                    value.get_type(),
+                    vable_values[i].get_type(),
                 ));
             }
         } else {
-            ctx.recorder.reserve_inputargs(vable_values.len());
-            ctx.initial_inputarg_consts.reserve(vable_values.len());
             for value in &vable_values {
                 let opref = ctx.recorder.record_input_arg(value.get_type());
                 // history.py/268/314 — Const{Int,Float,Ptr}.value
@@ -12784,7 +12754,7 @@ impl<M: Clone> MetaInterp<M> {
             last_exc_value: self.last_exc_value,
             raising_exception,
             abort_banks: None,
-            root_brackets: Default::default(),
+            shadow_stack: Vec::new(),
         });
     }
 
@@ -17429,7 +17399,12 @@ impl<M: Clone> MetaInterp<M> {
         self.force_finish_trace = source_jct.retraced_count.get()
             & majit_backend::JitCellToken::FORCE_BRIDGE_SEGMENTING
             != 0;
-        let mut ctx = crate::trace_ctx::TraceCtx::new(recorder, green_key, self.staticdata.clone());
+        let mut ctx = crate::trace_ctx::TraceCtx::new_with_cpu(
+            recorder,
+            green_key,
+            self.staticdata.clone(),
+            std::sync::Arc::clone(&self.cpu),
+        );
         // history.py `Const.value` is only on a box the trace already
         // proved constant. The deadframe word is the runtime value of this
         // one failure (`load_box_from_cpu`), not that proof. Seeding every
@@ -19100,7 +19075,6 @@ impl<M: Clone> MetaInterp<M> {
             let mut handled = false;
             {
                 let frame = self.framestack.current_mut();
-                let code = &frame.jitcode.code;
                 // Unique walk splits RPython's single `MIFrame.pc` into a
                 // resume snapshot (`pc`, `setup_resume_at_op`) and a live
                 // decode cursor (`code_cursor`). `finishframe_exception`
@@ -19114,14 +19088,47 @@ impl<M: Clone> MetaInterp<M> {
                 if frame.code_cursor != 0 {
                     frame.pc = frame.code_cursor;
                 }
-                let mut position = frame.pc;
-
-                if position < code.len() {
-                    let mut opcode = code[position];
-                    if opcode == crate::jitcode::insns::BC_LIVE {
-                        position += SIZE_LIVE_OP;
-                        if position < code.len() {
-                            opcode = code[position];
+                if let Some(target) = Self::miframe_catch_target(frame) {
+                    frame.pc = target;
+                    frame.code_cursor = target;
+                    handled = true;
+                } else {
+                    let code = &frame.jitcode.code;
+                    let mut position = if frame.pc != 0 || frame.code_cursor == 0 {
+                        frame.pc
+                    } else {
+                        frame.code_cursor
+                    };
+                    if position < code.len() {
+                        let mut opcode = code[position];
+                        if opcode == crate::jitcode::insns::BC_LIVE {
+                            position += SIZE_LIVE_OP;
+                            if position < code.len() {
+                                opcode = code[position];
+                            }
+                        }
+                        if opcode == crate::jitcode::insns::BC_RVMPROF_CODE
+                            && position + 2 < code.len()
+                        {
+                            let leaving_idx = code[position + 1] as usize;
+                            let unique_id_idx = code[position + 2] as usize;
+                            let leaving = frame
+                                .int_regs
+                                .get(leaving_idx)
+                                .copied()
+                                .flatten()
+                                .and_then(|op| op.inline_const_to_value())
+                                .map(|v| v.as_raw_i64())
+                                .unwrap_or(0);
+                            let unique_id = frame
+                                .int_regs
+                                .get(unique_id_idx)
+                                .copied()
+                                .flatten()
+                                .and_then(|op| op.inline_const_to_value())
+                                .map(|v| v.as_raw_i64())
+                                .unwrap_or(0);
+                            majit_rlib::rvmprof::cintf::jit_rvmprof_code(leaving, unique_id);
                         }
                     }
                 }

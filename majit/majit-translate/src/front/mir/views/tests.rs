@@ -594,6 +594,27 @@ fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
     }
 }
 
+#[test]
+fn rust_vec_as_len_helper_segments_match_the_rvec_path() {
+    let expected: Vec<String> = majit_ir::rvec::VEC_AS_LEN
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    assert_eq!(super::rust_vec_as_len_helper_segments(), expected);
+}
+
+#[test]
+fn native_kind_none_vec_spelling_matches_header_vecs() {
+    assert!(super::native_kind_none_vec_spelling("Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("*mut Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("&mut Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("alloc::vec::Vec<u8>"));
+    assert!(!super::native_kind_none_vec_spelling("[u8]"));
+    assert!(!super::native_kind_none_vec_spelling("&mut [u8]"));
+    assert!(!super::native_kind_none_vec_spelling("Vec<usize>"));
+    assert!(!super::native_kind_none_vec_spelling("Vec<String>"));
+}
+
 /// `Vec<&str>::new()` (`fill_user_function_args` `missing_positional` /
 /// `missing_kwonly`) is `ll_vec_newemptylist_r`: the item is a one-word
 /// STR view, so the constructor is the Ref-bank empty header, not a
@@ -2127,4 +2148,162 @@ fn stamp_rust_vec_header_force_replaces_gc_pointer() {
     let ct = var.concretetype().expect("RustVec header");
     assert_eq!(getkind(&ct), ConcreteType::Signed);
     assert_eq!(rust_vec_item_kind(&ct), Some(VecItemKind::Int));
+}
+
+fn u8_array_n(n: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Array": [
+            window_u8(),
+            [{"Integer": {"Unsigned": ["Usize", n]}}, window_usize()],
+            null
+        ]
+    })
+}
+
+fn nested_u8_array_slice_ref(inner_n: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {"Slice": [u8_array_n(inner_n), null]}, "Shared"]
+    })
+}
+
+fn nested_u8_array_fixed_ref(inner_n: &str, outer_m: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Ref": ["Erased", {
+            "Array": [
+                u8_array_n(inner_n),
+                [{"Integer": {"Unsigned": ["Usize", outer_m]}}, window_usize()],
+                null
+            ]
+        }, "Shared"]
+    })
+}
+
+fn nested_u8_array_slice_len_shadow(arg_count: u64, local_index: usize) -> Option<usize> {
+    let fat = nested_u8_array_slice_ref("1");
+    let n = window_usize();
+    let locals_json: Vec<serde_json::Value> = (0..=local_index.max(arg_count as usize))
+        .map(|i| {
+            if i == local_index {
+                window_local(i as u64, &fat)
+            } else {
+                window_local(i as u64, &n)
+            }
+        })
+        .collect();
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": arg_count,
+        "locals": locals_json
+    }))
+    .expect("nested-u8-array Locals");
+    let n_locals = locals.locals.len();
+    let llbc = window_llbc(vec![], vec![]);
+    super::pair_len_shadows_of(
+        "nested_u8_array",
+        &locals,
+        &llbc,
+        &vec![false; n_locals],
+        &vec![false; n_locals],
+        &vec![false; n_locals],
+        &[],
+        &[],
+        &vec![false; n_locals],
+        &[],
+        crate::ErrorCarrierSpec::default(),
+    )[local_index]
+}
+
+/// `&[[u8; N]]` parameters take a length slot: rustc fat pointer
+/// (`ll_fixed_items` / `ll_fixed_length`), the same two-word ABI body
+/// dests of that type already had.
+#[test]
+fn nested_u8_array_slice_param_has_length_shadow() {
+    assert!(
+        nested_u8_array_slice_len_shadow(1, 1).is_some(),
+        "`&[[u8; N]]` parameter is {{ptr, len}}"
+    );
+    assert!(
+        nested_u8_array_slice_len_shadow(1, 2).is_some(),
+        "`&[[u8; N]]` body local keeps a length slot"
+    );
+}
+
+/// Unsize of `&[[u8; N]; M]` onto `&[[u8; N]]` is `{array address, M}`.
+/// An opaque callee whose formal is that slice takes both words.
+#[test]
+fn nested_u8_array_unsize_call_passes_ptr_and_const_len() {
+    let n = window_usize();
+    let thin = nested_u8_array_fixed_ref("1", "4");
+    let fat = nested_u8_array_slice_ref("1");
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let take = window_opaque_fun(1, &["fixture", "take"], vec![fat.clone()], n.clone());
+    let unsize = serde_json::json!({
+        "UnaryOp": [
+            {"Cast": {"Unsize": [
+                fat.clone(),
+                {"Length": [{"Integer": {"Unsigned": ["Usize", "4"]}}, n.clone()]},
+                []
+            ]}},
+            {"Move": window_place(serde_json::json!({"Local": 1}), &thin)}
+        ]
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "unsize_nested_u8_array"], true),
+        "signature": {"is_unsafe": false, "inputs": [thin.clone()], "output": n.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &thin),
+                window_local(2, &fat)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &fat),
+                            unsize
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 2}), &fat)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, take]);
+    let graph = crate::test_support::lower_function(&llbc, "unsize_nested_u8_array")
+        .expect("lower Unsize of &[[u8; N]; M]");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(4))),
+        "Unsize length is M=4; graph={}",
+        graph.dump()
+    );
+    let take_args: Vec<usize> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("take") => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        take_args.as_slice(),
+        &[2],
+        "opaque `&[[u8; N]]` formal is two words; graph={}",
+        graph.dump()
+    );
 }

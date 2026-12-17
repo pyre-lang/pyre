@@ -2820,11 +2820,12 @@ impl<'a> Lowering<'a> {
                         self.bind_pair_local(
                             mir_bb,
                             dest_local,
-                            ptr,
-                            len,
+                            ptr.clone(),
+                            len.clone(),
                             Some(args[0].clone()),
                             None,
                         );
+                        self.record_native_vec_window(args[0].clone(), ptr, len);
                         let target_bb = self.block_id[target];
                         let link_args = self.edge_args(mir_bb, target)?;
                         self.graph.set_goto(bb_id, target_bb, link_args);
@@ -8374,7 +8375,7 @@ impl<'a> Lowering<'a> {
                 // Leaving Charon's impl `Method` on `[T]` residualizes
                 // `core::slice::<Impl>::reverse` — `[T]` has no classdef.
                 let (segments, method_hint) =
-                    if args.len() == 1 && is_core_slice_reverse(&original_segments) {
+                    if args.len() == 1 && is_core_slice_reverse(&original_matcher_segments) {
                         match arg_locals
                             .first()
                             .copied()
@@ -8543,7 +8544,7 @@ impl<'a> Lowering<'a> {
                     (segments, method_hint)
                 };
                 let (segments, method_hint) = if args.len() == 2
-                    && fmt_path_ends_with(
+                    && call_path_ends_with(
                         &original_segments,
                         &["gc_roots", "shadow_stack_copy_range"],
                     ) {
@@ -8842,42 +8843,10 @@ impl<'a> Lowering<'a> {
                     && owner_a == "rbigint"
                     && owner_b == "RBigInt"
                 {
-                    let n = if leaf == "one" { 1 } else { 0 };
-                    let cst = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(cst.clone()),
-                        kind: OpKind::ConstInt(n),
-                    });
-                    let res = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(res.clone()),
-                        kind: OpKind::Call {
-                            target: CallTarget::FunctionPath {
-                                segments: vec![
-                                    crate::runtime_names::crates::OBJECT.to_string(),
-                                    "longobject".to_string(),
-                                    "jit_bigint_from_i64".to_string(),
-                                ],
-                                resolved_path: None,
-                                fun_decl_id: None,
-                                generic_rust_args: Vec::new(),
-                                specialization: crate::parse::GraphSpecialization::Regular,
-                                is_closure_body: false,
-                            },
-                            args: crate::model::call_args(vec![cst]),
-                            result_ty: ValueType::Ref(None),
-                        },
-                    });
-                    // `one`/`zero` return before the shared call-result
-                    // narrow. The destination is still the user class
-                    // `annotationoftype` would build
-                    // (`getuniqueclassdef`).
-                    let stored = if let Some(root) = self.rbigint_result_class_root(&call.dest.ty) {
-                        let narrowed = self
+                    let leaf = crate::front::clause_spec::template_callable_leaf(leaf);
+                    if matches!(leaf, "one" | "zero") {
+                        let n = if leaf == "one" { 1 } else { 0 };
+                        let cst = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -8898,6 +8867,7 @@ impl<'a> Lowering<'a> {
                                     ],
                                     resolved_path: None,
                                     fun_decl_id: None,
+                                    generic_rust_args: Vec::new(),
                                     specialization: crate::parse::GraphSpecialization::Regular,
                                     is_closure_body: false,
                                 },
@@ -9699,6 +9669,12 @@ impl<'a> Lowering<'a> {
                                         .fn_by_id(id)
                                         .is_some_and(|fd| fun_decl_is_closure_body(self.llbc, fd))
                                 });
+                            // `is_alloc_vec_new_segments` rewrites the
+                            // harvest owner, not the callee graph.
+                            let same_callee = same_callee
+                                || (args.is_empty()
+                                    && is_alloc_vec_new_segments(&original_segments)
+                                    && rust_vec_std_leaf(&segments) == Some("new"));
                             // The FunctionPath names a FunDecl when it still
                             // carries that decl's id. A later rewrite
                             // (`ll_vec_*`, pin_roots, …) drops it. Blanket
@@ -9794,6 +9770,12 @@ impl<'a> Lowering<'a> {
                                         );
                                         args[0] = narrowed;
                                     }
+                                    // Residual `__inst_` keeps FunDecl identity
+                                    // (`FunctionDesc.cachedgraph`) when harvest vs
+                                    // identity spelling made `same_callee` false.
+                                    let residual_inst = segments
+                                        .last()
+                                        .is_some_and(|leaf| leaf.contains("__inst_"));
                                     let names_fun_decl = fun_decl_id.is_some_and(|id| {
                                         function_path_names_fun_decl(path_fun_decl_id, id)
                                     });
@@ -12197,8 +12179,7 @@ impl<'a> Lowering<'a> {
         // the closure and Result type ownership that is unavailable after MIR
         // lowering.
         if let OpKind::Call { target, args, .. } = &op_kind
-            && call_target_leaf_is(target, "ok_or_else")
-            && args.len() == 2
+            && call_is_option_ok_or_else(target, args.len(), callee_name_path.as_deref())
             && let Some(closure_arg) = args.get(1).and_then(|arg| arg.as_variable()).cloned()
             && let Some(site) = self.recognize_checked_arith_ok_or_else_site(
                 first_arg_ty.as_ref(),
@@ -12299,7 +12280,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && fmt_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
+            && call_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
             && (self
                 .tyref_literal_uint_atom(&call.dest.ty)
                 .is_some_and(crate::front::checked_arith_uint::is_word_sized_uint_atom)
@@ -12858,15 +12839,6 @@ impl<'a> Lowering<'a> {
             &resolved_call_args,
             &call.dest.ty,
         )?;
-        // Later rewrites may change `op_kind.result_ty` after the
-        // Variable was allocated. Stamp from the emitted op so a
-        // successor Discriminant reads `getkind(var.concretetype)`
-        // (`rtyper.py` `setconcretetype`).
-        let emit_stamp = concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs);
-        crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, emit_stamp);
-        // `set_concretetype_of_inline` preserves a richer header when
-        // `getkind` already matches; a collapsed `Signed` rewrite is
-        // replaced from `FUNC.RESULT` again.
         stamp_by_value_object_vec_call_dest(
             &result_var,
             dest_class_ty,
@@ -13120,6 +13092,16 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        // Later rewrites may change `op_kind.result_ty` after the
+        // Variable was allocated. Stamp from the emitted op so a
+        // successor Discriminant reads `getkind(var.concretetype)`
+        // (`rtyper.py` `setconcretetype`). The in-out hasher word is
+        // Int (`rint.py` `IntegerRepr`) while the unit dest stays `()`.
+        // `set_concretetype_of_inline` preserves a richer header when
+        // `getkind` already matches; a collapsed `Signed` rewrite is
+        // replaced from `FUNC.RESULT` again.
+        let emit_stamp = concretetype_for_op_kind(&op_kind, &self.raw_alloc_flavor_structs);
+        crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, emit_stamp);
         self.note_rust_heap_string_attr_call(
             &op_kind,
             &resolved_call_args,

@@ -697,6 +697,12 @@ pub(crate) struct LatchedSingleFrameBlackhole {
     /// coordinate the jitcode cannot dispatch is only attributable once the
     /// adopter can name its producer.
     pub(crate) origin: &'static str,
+    /// Live `ROOT_STACK` prefix `[0, len)` at latch. The walker may
+    /// `pop_roots` host brackets below the jitcode's still-open pins
+    /// (`gctransform/shadowstack.py`); the blackhole restores this
+    /// prefix before the first instruction (`resume.py` boxes until
+    /// `blackhole_from_resumedata`).
+    pub(crate) shadow_stack: Vec<pyre_object::PyObjectRef>,
 }
 
 pub(crate) struct LatchedMultiFrameBlackhole {
@@ -709,6 +715,13 @@ pub(crate) struct LatchedMultiFrameBlackhole {
     pub(crate) root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     /// Which latch published this image — see the single-frame counterpart.
     pub(crate) origin: &'static str,
+    /// Live `ROOT_STACK` prefix `[0, len)` at latch. See the single-frame
+    /// counterpart.
+    pub(crate) shadow_stack: Vec<pyre_object::PyObjectRef>,
+}
+
+fn capture_shadow_stack_for_latch() -> Vec<pyre_object::PyObjectRef> {
+    pyre_object::gc_roots::copy_shadow_stack_slots()
 }
 
 pub(crate) fn single_frame_blackhole_cell_ptr()
@@ -826,7 +839,7 @@ struct LatchedAbortImage {
     banks: Vec<majit_metainterp::BlackholeAbortBanks>,
     last_exc_value: i64,
     raising_exception: bool,
-    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
+    shadow_stack: Vec<pyre_object::PyObjectRef>,
 }
 
 fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
@@ -836,7 +849,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
             banks: latched.banks,
             last_exc_value: latched.last_exc_value,
             raising_exception: latched.raising_exception,
-            root_brackets: latched.root_brackets,
+            shadow_stack: latched.shadow_stack,
         });
     }
     let latched = take_single_frame_blackhole()?;
@@ -845,7 +858,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
         banks: vec![latched.banks],
         last_exc_value: latched.last_exc_value,
         raising_exception: latched.raising_exception,
-        root_brackets: latched.root_brackets,
+        shadow_stack: latched.shadow_stack,
     })
 }
 
@@ -869,7 +882,7 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
         banks: image.banks,
         last_exc_value: image.last_exc_value,
         raising_exception: image.raising_exception,
-        root_brackets: image.root_brackets,
+        shadow_stack: image.shadow_stack.iter().map(|&slot| slot as i64).collect(),
     });
     for frame in image.framestack.frames.iter_mut() {
         // Stamp `box_bits` onto Const boxes so `_copy_data_from_miframe` /
@@ -1020,6 +1033,7 @@ pub(crate) fn stage_test_helper_abort_image() {
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-splice-fail",
+            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1040,6 +1054,7 @@ pub(crate) fn stage_test_multi_frame_stack(framestack: majit_metainterp::MIFrame
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-splice-dedup",
+            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1094,6 +1109,7 @@ pub(crate) fn stage_test_helper_abort_image_at(
             mirror_stack: None,
             root_brackets: Default::default(),
             origin,
+            shadow_stack: Vec::new(),
         });
     });
 }
@@ -1838,6 +1854,7 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
             mirror_stack: None,
             root_brackets: Default::default(),
             origin,
+            shadow_stack: capture_shadow_stack_for_latch(),
         });
     });
     true
@@ -2145,6 +2162,7 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 mirror_stack,
                 root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
+                shadow_stack: capture_shadow_stack_for_latch(),
             });
         });
         true
@@ -2218,6 +2236,7 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 mirror_stack,
                 root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
+                shadow_stack: capture_shadow_stack_for_latch(),
             });
         });
         true
@@ -3299,6 +3318,7 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
             mirror_stack: Some(mirror_stack),
             root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
+            shadow_stack: capture_shadow_stack_for_latch(),
         });
     });
     true
@@ -3674,6 +3694,7 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         mirror_stack: Some(mirror_stack),
         root_brackets: ctx.session.borrow().open_root_brackets(),
         origin,
+        shadow_stack: capture_shadow_stack_for_latch(),
     };
     drop(result_pins);
     Some(image)
@@ -3853,6 +3874,7 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
             mirror_stack: Some(mirror_stack),
             root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
+            shadow_stack: capture_shadow_stack_for_latch(),
         });
     });
     true
@@ -8005,6 +8027,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 mirror_stack,
                                 root_brackets: ctx.session.borrow().open_root_brackets(),
                                 origin: "escape-flush",
+                                shadow_stack: capture_shadow_stack_for_latch(),
                             });
                         });
                     }
@@ -8067,6 +8090,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                             mirror_stack: capture_root_vable_stack_image(ctx, "escape-flush"),
                             root_brackets: ctx.session.borrow().open_root_brackets(),
                             origin: "escape-flush",
+                            shadow_stack: capture_shadow_stack_for_latch(),
                         });
                     });
                 }
@@ -15624,6 +15648,7 @@ mod tests {
             mirror_stack: None,
             root_brackets: Default::default(),
             origin: "test-publish-raw-banks",
+            shadow_stack: Vec::new(),
         });
 
         let mut ctx = TraceCtx::for_test(0);

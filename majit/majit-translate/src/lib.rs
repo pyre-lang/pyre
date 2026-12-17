@@ -7739,6 +7739,7 @@ fn analyze_pipeline_from_module_paths(
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
     let inherited_trait_defaults = std::mem::take(&mut program.inherited_trait_defaults);
+    let residual_fn_catalog = std::mem::take(&mut program.residual_fn_catalog);
     drop(trait_concrete_impl_types);
     drop(trait_method_overrides);
     drop(leaf_identities);
@@ -8198,8 +8199,7 @@ fn analyze_pipeline_from_module_paths(
         &call_control,
         &mut pipeline.minted_exception_classes,
     );
-    pipeline.residual_shim_targets =
-        call_control.residual_shim_targets(&program.residual_fn_catalog);
+    pipeline.residual_shim_targets = call_control.residual_shim_targets(&residual_fn_catalog);
 
     pipeline
 }

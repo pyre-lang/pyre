@@ -2253,6 +2253,14 @@ fn cc_nested_u8_array_id(id: &str) -> bool {
     id.starts_with("[[u8;1];") || id.starts_with("[[u8; 1];")
 }
 
+fn nccs_from_nested_u8_array_id(id: &str) -> Option<u64> {
+    let id = id.trim();
+    let rest = id
+        .strip_prefix("[[u8;1];")
+        .or_else(|| id.strip_prefix("[[u8; 1];"))?;
+    rest.trim_end_matches(']').trim().parse().ok()
+}
+
 /// `interp_termios.tcgetattr` reads `t.cc[vmin][0] as i64`. `cc` is
 /// `[[u8; 1]; NCCS]`: the outer item is ContainerType, so the Index is
 /// `getarraysubstruct` (`int_mul` sizeof(`[u8;1]`) + `int_add`, kind `'i'`),
@@ -2285,6 +2293,7 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
         .collect();
 
     let mut saw_outer = false;
+    let mut nccs: Option<u64> = None;
     for op in graph.blocks.iter().flat_map(|block| &block.operations) {
         let OpKind::ArrayRead {
             array_type_id,
@@ -2302,6 +2311,9 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
             continue;
         }
         saw_outer = true;
+        if nccs.is_none() {
+            nccs = nccs_from_nested_u8_array_id(id);
+        }
         assert!(
             *nolength,
             "cc items region is headerless. dump={array_dump:?}"
@@ -2314,6 +2326,34 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
     assert!(
         saw_outer,
         "tcgetattr must ArrayRead [[u8;1];NCCS]. dump={array_dump:?}"
+    );
+    let nccs = nccs.expect("[[u8;1];NCCS] ArrayRead id has NCCS");
+    assert!(
+        graph.blocks.iter().any(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstUInt(n) if *n == nccs))
+        }),
+        "Unsize of `&[[u8;1];NCCS]` length is NCCS={nccs}. dump={array_dump:?}"
+    );
+    let make_cc_args: Vec<usize> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("make_cc_bytes") => Some(args.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        make_cc_args.as_slice(),
+        &[2],
+        "`make_cc_bytes(&[[u8;1]])` is {{ptr, len}}. dump={array_dump:?} args={make_cc_args:?}"
     );
 
     let config = GraphTransformConfig::default();
@@ -2417,5 +2457,84 @@ fn interp_termios_tcgetattr_cc_index_is_getarraysubstruct() {
     assert!(
         !leftover_gc_item,
         "no getarrayitem_gc after rewrite. dump={rewrite_dump:?}"
+    );
+}
+
+#[test]
+fn native_vec_header_and_by_value_vec_lower_distinctly() {
+    let object_llbc = load_llbc(OBJECT_LLBC);
+    let interpreter_llbc = load_llbc(INTERPRETER_LLBC);
+
+    let ba_data = lower_named(object_llbc, "w_bytearray_data").expect("lower w_bytearray_data");
+    let ba_data_leaves = call_leaves(&ba_data);
+    assert!(
+        ba_data_leaves.contains(&"ll_vec_as_ptr") && ba_data_leaves.contains(&"ll_vec_as_len"),
+        "w_bytearray_data (*mut Vec<u8>) must use ll_vec_as_ptr/ll_vec_as_len; leaves={ba_data_leaves:?}"
+    );
+    assert!(
+        !ba_data_leaves.contains(&"__majit_nonmoving_raw_ptr_for_resizable_list")
+            && !ba_data_leaves.contains(&"__len"),
+        "w_bytearray_data (*mut Vec<u8>) must not treat native header as ListRepr; leaves={ba_data_leaves:?}"
+    );
+
+    let ba_sync =
+        lower_named(object_llbc, "w_bytearray_sync_alloc").expect("lower w_bytearray_sync_alloc");
+    let ba_sync_leaves = call_leaves(&ba_sync);
+    assert!(
+        ba_sync_leaves.contains(&"ll_vec_as_len"),
+        "w_bytearray_sync_alloc (*mut Vec<u8>) must read ll_vec_as_len; leaves={ba_sync_leaves:?}"
+    );
+    assert!(
+        !ba_sync_leaves.contains(&"__len"),
+        "w_bytearray_sync_alloc must not read GC ListRepr __len; leaves={ba_sync_leaves:?}"
+    );
+
+    let ba_find = lower_named(object_llbc, "w_bytearray_find").expect("lower w_bytearray_find");
+    let ba_find_leaves = call_leaves(&ba_find);
+    assert!(
+        ba_find_leaves.contains(&"ll_vec_as_ptr") && ba_find_leaves.contains(&"ll_vec_as_len"),
+        "w_bytearray_find (*mut Vec<u8>) must use ll_vec_as_ptr/ll_vec_as_len; leaves={ba_find_leaves:?}"
+    );
+    assert!(
+        !ba_find_leaves.contains(&"__majit_nonmoving_raw_ptr_for_resizable_list")
+            && !ba_find_leaves.contains(&"__len"),
+        "w_bytearray_find must not use GC ListRepr ops; leaves={ba_find_leaves:?}"
+    );
+
+    let arr_bytes = lower_named(object_llbc, "w_array_bytes").expect("lower w_array_bytes");
+    let arr_bytes_leaves = call_leaves(&arr_bytes);
+    assert!(
+        arr_bytes_leaves.contains(&"ll_vec_as_ptr") && arr_bytes_leaves.contains(&"ll_vec_as_len"),
+        "w_array_bytes (*mut Vec<u8>) must use ll_vec_as_ptr/ll_vec_as_len; leaves={arr_bytes_leaves:?}"
+    );
+    assert!(
+        !arr_bytes_leaves.contains(&"__len"),
+        "w_array_bytes must not use GC ListRepr __len; leaves={arr_bytes_leaves:?}"
+    );
+
+    let concat =
+        lower_named(interpreter_llbc, "bytes_concat_mixed").expect("lower bytes_concat_mixed");
+    let concat_leaves = call_leaves(&concat);
+    assert!(
+        !concat_leaves.contains(&"ll_vec_as_ptr") && !concat_leaves.contains(&"ll_vec_as_len"),
+        "bytes_concat_mixed owns by-value Vec<u8> (GC ListRepr); leaves={concat_leaves:?}"
+    );
+
+    let dict_prog = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[object_llbc],
+        HostStaticAddrs::default(),
+        &["dictmultiobject"],
+        &["nth_key"],
+    )
+    .expect("lower dictmultiobject::nth_key");
+    let nth_key = dict_prog
+        .functions
+        .iter()
+        .find(|f| f.name == "nth_key" && f.module_path.contains("DictStrategy"))
+        .expect("DictStrategy::nth_key graph");
+    let nth_key_leaves = call_leaves(nth_key.graph());
+    assert!(
+        !nth_key_leaves.contains(&"ll_vec_as_ptr") && !nth_key_leaves.contains(&"ll_vec_as_len"),
+        "DictStrategy::nth_key owns by-value Vec (GC ListRepr), never ll_vec_as_len; leaves={nth_key_leaves:?}"
     );
 }

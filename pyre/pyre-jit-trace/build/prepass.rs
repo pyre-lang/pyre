@@ -2038,6 +2038,9 @@ fn real_main() {
             bincode::serialize(&pipeline.callinfo_rows).unwrap(),
         )
         .unwrap();
+        drop(descrs_bin);
+        drop(descrs_index_bin);
+        drop(frozen_descrs);
 
         let mut descr_layouts_bin = Vec::new();
         let mut descr_layout_offsets = Vec::with_capacity(canonical_layouts.len() + 1);

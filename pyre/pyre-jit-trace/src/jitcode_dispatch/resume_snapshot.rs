@@ -2268,11 +2268,24 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // Frame-array state is `virtualizable_boxes` for the portal
             // (`_add_virtualizable`): every slot `0..valuestackdepth`, taken
             // from the tracer's current values, independent of `-live-`.
-            let saved_shadow: Vec<(usize, Option<OpRef>)> = if sym.owns_virtualizable_shadow() {
-                let pcdep_entries = payload.pcdep_for_jitcode_pc(resolved_offset).unwrap_or(&[]);
-                let banks = crate::state::frame_liveness_reg_indices_cached(
-                    jitcode_index as i32,
-                    guard_jitcode_pc,
+            if sym.owns_virtualizable_shadow() {
+                let overlay_pcdep: Vec<(u8, u16, u16)> = if guard_jitcode_pc >= 0
+                    && payload
+                        .jitcode
+                        .can_decode_live_vars(guard_jitcode_pc as usize, op_live)
+                {
+                    payload
+                        .pcdep_for_jitcode_pc(guard_jitcode_pc as usize)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                crate::state::fill_live_ref_bank_at(
+                    payload,
+                    resolved_offset,
+                    op_live,
+                    &all_liveness,
+                    &mut scratch.live_ref,
                 );
                 let nlocals = sym.nlocals();
                 // Operand depth for the capture-only array overlay. Cap at
@@ -2299,7 +2312,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                             }),
                     }
                 };
-                let span = crate::state::pcdep_ref_stack_span(nlocals, pcdep_entries);
+                let span = crate::state::pcdep_ref_stack_span(nlocals, &overlay_pcdep);
                 // Walk `valuestackdepth` can sit below the resume `-live-`
                 // (the walker already popped a named TOS the marker still
                 // holds in `registers_r`). Floor at the pcdep span so every
@@ -2344,8 +2357,8 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     ctx,
                     nlocals,
                     depth,
-                    pcdep_entries,
-                    &banks.ref_,
+                    &overlay_pcdep,
+                    &scratch.live_ref,
                     async_force_result_slot,
                     async_force_result_color,
                     &mut scratch.saved_shadow,
@@ -4419,8 +4432,16 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
     if depth == 0 && !call_is_void && depth_read.is_none() {
         return Err(unavail("Unavail::Top/DepthZero"));
     }
-    let call_stack_overrides = collect_call_stack_overrides(caller_sym, ctx, call_jit_pc)
-        .ok_or_else(|| unavail("Unavail::Top/CallStack"))?;
+    // The JitCode banks already hold every live box
+    // (`get_list_of_active_boxes(in_a_call=True)`); a missing Python
+    // operand shape is not a missing live value, so the paused caller is
+    // built from those banks at its post-call pc with no overrides.
+    let call_stack_overrides =
+        collect_call_stack_overrides(caller_sym, ctx, call_jit_pc).unwrap_or_default();
+    let result_register = super::residual_call::parent_call_result_color(
+        unsafe { &(*caller_sym.jitcode()).payload },
+        call_jit_pc,
+    );
     let paused = paused_python_live(ctx);
     let paused_regs_r = paused.as_ref().map(|live| live.registers_r.clone());
     let paused_regs_i = paused.as_ref().map(|live| live.registers_i.clone());
@@ -4935,6 +4956,7 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
         return Ok(InlineParentFrame {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: Some(call_jit_pc),
+            helper_entry_call_pc: None,
             resume_pc: Some(resume_marker_jit_pc),
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -4994,6 +5016,7 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
     Ok(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_marker_jit_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -6435,7 +6458,7 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         }
         (numbered_helper_chain_has_effect(&session), outer_index)
     };
-    if heap_moved || journal_delta != 0 || helper_effect_past_call {
+    if chain_has_effect {
         // The residual already ran. CALL-entry collapse would re-enter
         // the Python CALL and run the callback twice (`blackhole.py`
         // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`). Forward

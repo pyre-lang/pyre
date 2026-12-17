@@ -26,7 +26,8 @@ use crate::flowspace::model::{ConstValue, HostCall};
 use crate::jitcode::{BhCallDescr, CallResultErasedKey};
 use crate::model::{
     CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
-    IndirectFamilyKey, InstanceFlags, LinkArg, OpKind, SpaceOperation, secondary_entry_roots,
+    GraphIdentity, IndirectFamilyKey, InputParam, InstanceFlags, LinkArg, LoweredSignature, OpKind,
+    SourceParamSlot, SpaceOperation, secondary_entry_roots,
 };
 use crate::parse::{CallPath, GraphSpecialization};
 use crate::policy::JitPolicy;
@@ -15946,6 +15947,20 @@ impl CallControl {
     /// the constant so the runtime patcher rewrites the slot by name
     /// rather than by matching integer bits.
     pub fn fnaddr_binding_for_target(&self, target: &CallTarget) -> FnAddrBinding {
+        let binding = self.fnaddr_binding_for_target_inner(target);
+        if binding.symbolic {
+            // `getfunctionptr(graph)` / `FunctionDesc.cachedgraph`: the
+            // reloc path is the specialized graph, including unpublished
+            // `leaf__inst_<types>` spellings.
+            self.record_symbolic_fnaddr_identity(
+                &binding.path,
+                self.graph_identity_for_target(target, &binding.path),
+            );
+        }
+        binding
+    }
+
+    fn fnaddr_binding_for_target_inner(&self, target: &CallTarget) -> FnAddrBinding {
         let from_table = |path: CallPath| self.fnaddr_binding_for_path(&path);
 
         // A `__majit_wrap_*` wrapper takes a two-word shared slice and
@@ -16070,7 +16085,14 @@ impl CallControl {
                 // Symbolic miss hashes the funcobj's one GraphStore
                 // representative (`call.py CallControl.get_jitcode` /
                 // `lltype.py getfunctionptr`).
-                let path = self.function_graphs.canonical_path(path);
+                // Residual `leaf__inst_<types>` is its own graph
+                // (`FunctionDesc.cachedgraph`). Do not fold it onto the
+                // template FunDecl's harvest spelling.
+                let path = if residual_inst_suffix_of_path(path).is_some() {
+                    path.clone()
+                } else {
+                    self.function_graphs.canonical_path(path)
+                };
                 self.bind_fnaddr(path.clone(), symbolic_fnaddr_for_path(&path), true)
             }
         }

@@ -331,7 +331,7 @@ pub enum CallTarget {
         resolved_path: Option<crate::parse::CallPath>,
         /// Exact direct-callee graph instance. See [`Self::Method`].
         #[serde(skip, default)]
-        fun_decl_id: Option<u64>,
+        fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// Call-site LLBC `generics.types` as Rust paths. Residual shims
         /// instantiate the monomorphic item; Regular calls ignore this.
         #[serde(skip, default)]
@@ -476,7 +476,7 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
         } => Some(CallTarget::FunctionPath {
             segments,
             resolved_path: resolved_path.clone(),
-            fun_decl_id: *fun_decl_id,
+            fun_decl_id: fun_decl_id.clone(),
             generic_rust_args: generic_rust_args.clone(),
             specialization: *specialization,
             is_closure_body: *is_closure_body,

@@ -6140,6 +6140,10 @@ mod tests {
             None
         );
         assert_eq!(skip("fn f(o: PyObjectRef) -> PyError { todo!() }"), None);
+        assert_eq!(
+            skip("fn f(o: PyObjectRef, p: fn(PyObjectRef) -> i64) -> i64 { 0 }"),
+            Some(HelperFnAddrSkip::Other)
+        );
         assert_eq!(skip("fn f() -> Option<PyError> { None }"), None);
         assert_eq!(
             skip("fn f(frame: &mut PyFrame) -> Option<PyError> { None }"),

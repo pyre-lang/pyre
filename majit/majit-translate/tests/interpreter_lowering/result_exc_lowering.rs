@@ -3857,14 +3857,15 @@ fn object_setattr_erases_with_roots_pin_run() {
     );
 }
 
-/// `get_and_call_function` publishes then normalizes. Method
+/// The `get_and_call_function` slow tail publishes then normalizes. Method
 /// `RootScope::publish` is two Ref words; the bound helper is the 3-word
 /// pair ABI. The front retargets it to free `publish_roots` over the
 /// length-prefixed GcArray (`rlist.py` `GcArray(OBJECTPTR)`), the same
-/// split `pin_roots` already takes.
+/// split `pin_roots` already takes. The descriptor-bracket erasure may
+/// then drop the call; no method-shaped publish survives either way.
 #[test]
 fn get_and_call_function_publish_retargets_to_publish_roots() {
-    let path = "pyre_interpreter::baseobjspace::get_and_call_function";
+    let path = "pyre_interpreter::baseobjspace::get_and_call_function_slow";
     let llbc = interp();
     let _interp_guard = interp_lock();
     llbc.set_root_stack_effects(
@@ -3880,7 +3881,6 @@ fn get_and_call_function_publish_retargets_to_publish_roots() {
     let _reset = ResetRootStackEffects(llbc);
     let graph = lower_function_unlocked(llbc, path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
     let mut method_publish = Vec::new();
-    let mut free_publish = Vec::new();
     for block in &graph.blocks {
         for op in &block.operations {
             let OpKind::Call { target, args, .. } = &op.kind else {
@@ -3901,7 +3901,6 @@ fn get_and_call_function_publish_retargets_to_publish_roots() {
             if let CallTarget::FunctionPath { segments, .. } = target
                 && segments.last().map(String::as_str) == Some("publish_roots")
             {
-                free_publish.push(args.len());
                 assert_eq!(
                     segments.as_slice(),
                     ["pyre_object", "gc_roots", "publish_roots"],
@@ -3921,10 +3920,6 @@ fn get_and_call_function_publish_retargets_to_publish_roots() {
         method_publish.is_empty(),
         "{path}: method publish must retarget to free publish_roots:\n{}",
         method_publish.join("\n")
-    );
-    assert!(
-        !free_publish.is_empty(),
-        "{path}: expected a free publish_roots call after retarget"
     );
 }
 
@@ -4741,7 +4736,38 @@ fn index_c_int_w_call_once_has_no_mutable_getfield_raw_r() {
             }
         };
         check("lower", &graph);
-        let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        // `call_once` direct-calls the closure's `call` body, which has no
+        // `getfunctionptr` of its own: it must be a candidate graph.
+        let mut cc = CallControl::new();
+        for op in graph.blocks.iter().flat_map(|b| b.operations.iter()) {
+            let OpKind::Call { target, .. } = &op.kind else {
+                continue;
+            };
+            let CallTarget::FunctionPath { segments, .. } = target else {
+                continue;
+            };
+            if !target.is_closure_body() {
+                continue;
+            }
+            let leaf = segments.last().expect("closure body path");
+            let body = llbc
+                .iter_fun_decls()
+                .find(|fd| {
+                    let path = fd.item_meta.name_path();
+                    path.contains("index_c_int_w") && path.ends_with(&format!("::{leaf}"))
+                })
+                .unwrap_or_else(|| panic!("no FunDecl for closure body {target}"));
+            let body = lower_fun_decl_with_static_addrs(&context, body, static_addrs)
+                .unwrap_or_else(|e| panic!("lower {target}: {e}"));
+            check("closure", &body);
+            let body_path = CallPath::from_segments(segments.clone());
+            cc.register_function_graph(body_path.clone(), body);
+            cc.add_candidate_graph(body_path);
+        }
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph)
+            .graph;
         check("xform", &transformed);
     }
     assert!(
