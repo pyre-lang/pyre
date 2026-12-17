@@ -14204,17 +14204,25 @@ fn return_type_string_to_value_type(s: Option<&String>) -> Type {
 
 /// `descr.py get_call_descr`: `result_size = symbolic.get_size(RESULT_ERASED)`
 /// and `get_type_flag(RESULT)` (FLAG_SIGNED / FLAG_UNSIGNED) for an integer
-/// `FUNC.RESULT`. `None` for every non-integer spelling.
+/// `FUNC.RESULT`. `None` for every non-integer spelling. `isize` / `usize`
+/// are the target's pointer word, the same `sizeof` a word-sized C integer
+/// (`rffi.SIZE_T` / `rffi.SSIZE_T` / `rffi.INTPTR_T`) has.
 fn declared_int_result_layout(declared: &str) -> Option<(bool, usize)> {
+    declared_int_result_layout_for(declared, crate::layout::target_word_size())
+}
+
+fn declared_int_result_layout_for(declared: &str, word: usize) -> Option<(bool, usize)> {
     Some(match declared {
         "i8" => (true, 1),
         "i16" => (true, 2),
         "i32" => (true, 4),
-        "i64" | "isize" => (true, 8),
+        "i64" => (true, 8),
+        "isize" => (true, word),
         "u8" | "bool" => (false, 1),
         "u16" => (false, 2),
         "u32" | "char" => (false, 4),
-        "u64" | "usize" => (false, 8),
+        "u64" => (false, 8),
+        "usize" => (false, word),
         _ => return None,
     })
 }
@@ -40299,6 +40307,28 @@ mod tests {
         let i64_descr = descr("ccall_i64", "i64");
         assert_eq!(i64_descr.result_size(), 8);
         assert!(i64_descr.is_result_signed());
+    }
+
+    /// `descr.py get_call_descr` `symbolic.get_size(RESULT_ERASED)` of
+    /// `usize` / `isize` is the target pointer word. `i64` / `u64` stay 8.
+    #[test]
+    fn declared_int_result_layout_usize_is_the_target_word() {
+        for word in [4usize, 8] {
+            assert_eq!(
+                declared_int_result_layout_for("usize", word),
+                Some((false, word))
+            );
+            assert_eq!(
+                declared_int_result_layout_for("isize", word),
+                Some((true, word))
+            );
+            assert_eq!(
+                declared_int_result_layout_for("u64", word),
+                Some((false, 8))
+            );
+            assert_eq!(declared_int_result_layout_for("i64", word), Some((true, 8)));
+            assert_eq!(declared_int_result_layout_for("i32", word), Some((true, 4)));
+        }
     }
 
     /// `descr.py get_call_descr` derives class and size from one

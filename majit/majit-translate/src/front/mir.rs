@@ -6880,8 +6880,9 @@ pub(crate) fn sum_shell_field_offset(word: u64, shell_word: u64) -> u64 {
 
 /// Recorded tag width for an explicit-shell discriminant intern.
 ///
-/// `isize` / `usize` follow WORD. `int_type_byte_width` keeps a host-8
-/// guess for the shell-admission check and is a different function.
+/// `isize` / `usize` follow WORD. `int_type_byte_width` is the same
+/// width for those spellings; it is a different function because the
+/// shell-admission check also sizes `i8`..`u64` and the unspelled default.
 fn sum_shell_tag_width(int_ty: &str) -> u64 {
     match int_ty {
         "i8" | "u8" => 1,
@@ -6975,12 +6976,31 @@ pub(crate) fn sum_shell_size_from_exact(
 /// answers a machine word, which is the conservative direction: it widens the
 /// tag's byte range and so decides more enums need the explicit sum shell.
 fn int_type_byte_width(int_ty: &str) -> u64 {
+    int_type_byte_width_for(int_ty, crate::layout::target_word_size() as u64)
+}
+
+fn int_type_byte_width_for(int_ty: &str, word: u64) -> u64 {
     match int_ty {
         "i8" | "u8" => 1,
         "i16" | "u16" => 2,
         "i32" | "u32" => 4,
-        "i64" | "u64" | "isize" | "usize" => 8,
+        "i64" | "u64" => 8,
+        "isize" | "usize" => word,
         _ => 8,
+    }
+}
+
+#[cfg(test)]
+mod int_type_byte_width_tests {
+    #[test]
+    fn int_type_byte_width_usize_is_the_target_word() {
+        for word in [4u64, 8] {
+            assert_eq!(super::int_type_byte_width_for("usize", word), word);
+            assert_eq!(super::int_type_byte_width_for("isize", word), word);
+            assert_eq!(super::int_type_byte_width_for("u64", word), 8);
+            assert_eq!(super::int_type_byte_width_for("i64", word), 8);
+            assert_eq!(super::int_type_byte_width_for("i32", word), 4);
+        }
     }
 }
 
