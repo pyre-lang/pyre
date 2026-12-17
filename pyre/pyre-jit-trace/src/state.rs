@@ -3995,6 +3995,10 @@ pub struct PyreSym {
     /// Used by PUSH_EXC_INFO / POP_EXCEPT to preserve nested handler state.
     pub(crate) current_exc_value: std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>,
     pub(crate) current_exc_box: OpRef,
+    /// `pyjitpl.py MetaInterp.last_exc_value` is a GC field of MetaInterp
+    /// from `__init__`. These extra areas are that field: armed in
+    /// `create_sym` so `setup_bridge_sym` can collect before `TraceRoots`.
+    pub(crate) exception_roots: crate::trace::ArmedExceptionRoots,
     // ── RPython MIFrame.registers_{i,r,f} port (pyjitpl.py) ──
     //
     // RPython reference (target shape):
@@ -8295,6 +8299,7 @@ impl PyreSym {
                 pyre_interpreter::eval::get_current_exception(),
             )),
             current_exc_box: OpRef::NONE,
+            exception_roots: crate::trace::ArmedExceptionRoots::default(),
             // RPython pyjitpl.py setup init: registers_X[i] = CONST_NULL for
             // i in num_regs. Sized lazily here — `setup_kind_register_banks`
             // resizes `registers_i` / `registers_f` once the owning JitCode is
@@ -9146,6 +9151,7 @@ impl PyreJitState {
 
     fn pypyjit_create_sym(meta: &PyreMeta, _header_pc: usize) -> PyreSym {
         let mut sym = PyreSym::new_uninit(OpRef::input_arg_typed(0, Type::Ref));
+        crate::trace::arm_pyresym_exception_roots(&mut sym);
         sym.execution_context = OpRef::input_arg_typed(1, Type::Ref);
         // `become_active_vable_owner` calls `init_vable_indices(FIRST_VABLE_SCALAR_IDX)`
         // where `FIRST_VABLE_SCALAR_IDX = 1 + NUM_EXTRA_REDS` already accounts for
@@ -12716,6 +12722,7 @@ impl JitState for PyreJitState {
             Self::pypyjit_create_sym(_meta, _header_pc)
         } else {
             let mut sym = PyreSym::new_uninit(OpRef::input_arg_typed(0, Type::Ref));
+            crate::trace::arm_pyresym_exception_roots(&mut sym);
             // `extra_reds = { ec: Ref }` in virtualizable_gen.rs places ec
             // at OpRef::from_raw(1). `init_vable_indices` shifts the vable static
             // field + array_base OpRefs but does not own the extra_red

@@ -483,13 +483,18 @@ impl Drop for TraceRoots {
 /// pyjitpl.py MetaInterp.execute_ll_raised/clear_exception stores the carrier
 /// on its owner, where the translated GC reaches it. The native cell keeps
 /// that ownership independent of the tracer's exclusive PyreSym borrow.
-struct ExceptionRoot {
+///
+/// `MetaInterp.last_exc_value` is a GC field from `MetaInterp.__init__`.
+/// Arm one of these for the whole `PyreSym` lifetime (`create_sym`), not
+/// only for `TraceRoots` (`trace_bytecode`): `setup_bridge_sym` /
+/// `intern_live_exc` (`history.py` `ConstPtr`) can collect first.
+pub(crate) struct ExceptionRoot {
     _area: majit_gc::shadow_stack::MutatorExtraAreaGuard,
     _owner: std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>,
 }
 
 impl ExceptionRoot {
-    fn new(owner: &std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>) -> Self {
+    pub(crate) fn new(owner: &std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>) -> Self {
         let area = unsafe {
             // Stable Rc allocation retained until after area retirement.
             majit_gc::shadow_stack::MutatorExtraAreaGuard::new(
@@ -503,6 +508,62 @@ impl ExceptionRoot {
             _owner: owner.clone(),
         }
     }
+}
+
+impl Clone for ExceptionRoot {
+    fn clone(&self) -> Self {
+        Self::new(&self._owner)
+    }
+}
+
+/// `PyreSym` is `Clone`; re-plant extra areas for the cloned owner Rcs
+/// (`OwnerRoot` does the same). A clone without a registered mutator
+/// drops the areas rather than panicking in `register_extra_area`.
+#[derive(Default)]
+pub(crate) struct ArmedExceptionRoots {
+    inner: Option<[ExceptionRoot; 2]>,
+}
+
+impl Clone for ArmedExceptionRoots {
+    fn clone(&self) -> Self {
+        if self.inner.is_none() || !majit_gc::shadow_stack::mutator_is_registered() {
+            return Self { inner: None };
+        }
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl ArmedExceptionRoots {
+    fn is_armed(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    fn arm(
+        last: &std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>,
+        current: &std::rc::Rc<std::cell::Cell<pyre_object::PyObjectRef>>,
+    ) -> Self {
+        Self {
+            inner: Some([ExceptionRoot::new(last), ExceptionRoot::new(current)]),
+        }
+    }
+}
+
+/// Root `last_exc_value` / `current_exc_value` for as long as `sym` lives.
+///
+/// `JitDriver` runs `create_sym` → `initialize_sym` → `setup_bridge_sym`
+/// before `trace_bytecode` publishes `TraceRoots`. A `get_current_exception`
+/// copy taken in `new_uninit` is otherwise an unrooted nursery word across
+/// that window (`intern_live_exc` / `const_ref`).
+pub(crate) fn arm_pyresym_exception_roots(sym: &mut crate::state::PyreSym) {
+    if sym.exception_roots.is_armed() {
+        return;
+    }
+    if !majit_gc::shadow_stack::mutator_is_registered() {
+        return;
+    }
+    sym.exception_roots = ArmedExceptionRoots::arm(&sym.last_exc_value, &sym.current_exc_value);
 }
 
 unsafe fn walk_exception_slot(data: *const (), visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
@@ -8637,6 +8698,30 @@ mod tests {
         assert!(seen.contains(&(replacement as usize)));
         assert!(!seen.contains(&(inner_exc as usize)));
         drop(outer_roots);
+    }
+
+    #[test]
+    fn create_sym_exception_cells_are_rooted_before_trace_roots() {
+        // `pyjitpl.py MetaInterp.last_exc_value` is a GC field from
+        // `MetaInterp.__init__`. `create_sym` must arm the native cells
+        // before `setup_bridge_sym` / `intern_live_exc` can collect;
+        // `TraceRoots` starts later in `trace_bytecode`.
+        let _test_gil = crate::TestGilGuard::acquire();
+        use pyre_object::interp_exceptions::{ExcKind, w_exception_new_empty};
+        pyre_interpreter::typedef::init_typeobjects();
+        let _pins = pyre_object::gc_roots::push_roots();
+        let exc = pyre_object::gc_roots::pin_root(w_exception_new_empty(ExcKind::TypeError));
+        let mut sym = crate::state::PyreSym::new_uninit(majit_ir::OpRef::NONE);
+        super::arm_pyresym_exception_roots(&mut sym);
+        sym.current_exc_value.set(exc);
+        let mut seen = Vec::new();
+        majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+            seen.push(root.0);
+        });
+        assert!(
+            seen.contains(&(exc as usize)),
+            "current_exc_value must be extra-area rooted from create_sym; seen={seen:?}"
+        );
     }
 
     #[test]
