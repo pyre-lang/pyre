@@ -2065,6 +2065,100 @@ mod tests {
         );
     }
 
+    /// Generic `dont_look_inside` `fn count<T>(x: T) -> i64` instantiated
+    /// at `i64` and `f64`. `LowLevelAnnotatorPolicy.lowlevelspecialize` /
+    /// `specialize_argtype` / `FunctionReprBase.call` key a copy on the
+    /// argument annotations, so each `leaf__inst_*` header's Input kinds
+    /// are the substituted argument representations.
+    #[test]
+    fn residual_inst_scalar_return_keys_on_substituted_input_kinds() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_count_dont_look_inside_llbc(), &["count"]);
+        let caller = provider.lower_named_for_test(caller_count_llbc(), &["use_i64", "use_f64"]);
+        assert_eq!(caller.functions.len(), 2, "caller funcobjs");
+        for function in &caller.functions {
+            let _ = function.graph();
+        }
+        let expected_i64 = format!(
+            "count{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["i64"])
+        );
+        let expected_f64 = format!(
+            "count{}",
+            majit_ir::helper_fnaddr::residual_inst_suffix(&["f64"])
+        );
+        let mut count_calls: Vec<&str> = Vec::new();
+        for function in &caller.functions {
+            for op in function
+                .graph()
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+            {
+                let OpKind::Call { target, .. } = &op.kind else {
+                    continue;
+                };
+                let Some(leaf) = call_leaf_name(target) else {
+                    continue;
+                };
+                if leaf == "count" || leaf.starts_with("count__") {
+                    count_calls.push(leaf);
+                }
+            }
+        }
+        let declared = provider.declared_funcobjs();
+        let declared_paths: Vec<String> = declared
+            .iter()
+            .map(|decl| decl.path.segments.join("::"))
+            .collect();
+        assert_eq!(
+            count_calls.len(),
+            2,
+            "one Call per instantiation; calls={count_calls:?} declared={declared_paths:?}"
+        );
+        assert!(
+            count_calls.contains(&expected_i64.as_str())
+                && count_calls.contains(&expected_f64.as_str()),
+            "residual Calls name each instantiation; expected={expected_i64} {expected_f64} calls={count_calls:?} declared={declared_paths:?}"
+        );
+        let input_ty = |leaf: &str| -> Vec<ValueType> {
+            let spec = declared
+                .iter()
+                .find(|decl| decl.path.segments.last().map(String::as_str) == Some(leaf))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "defining crate declared the residual-inst copy; expected={leaf} declared={declared_paths:?}"
+                    )
+                });
+            spec.graph
+                .header()
+                .block(spec.graph.header().startblock)
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::Input { ty, .. } => Some(ty.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            input_ty(&expected_i64),
+            vec![ValueType::Int],
+            "i64 instantiation Input is the substituted argument; declared={declared_paths:?}"
+        );
+        assert_eq!(
+            input_ty(&expected_f64),
+            vec![ValueType::Float],
+            "f64 instantiation Input is the substituted argument; declared={declared_paths:?}"
+        );
+    }
+
     /// Opaque import of `alloc<T>() -> *mut T` instantiated at a nominal
     /// type that exists only in the caller crate: `remap_generics_to_llbc`
     /// is `remap-adt-foreign-nominal`, a lowering error
@@ -3200,6 +3294,162 @@ mod tests {
                     "kind": "Opaque",
                     "src": "Normal"
                 }],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn defining_count_dont_look_inside_llbc() -> Llbc {
+        Llbc::from_slice(count_defining_json().as_bytes())
+            .expect("defining count dont_look_inside llbc")
+    }
+
+    fn caller_count_llbc() -> Llbc {
+        Llbc::from_slice(count_caller_json().as_bytes()).expect("caller count llbc")
+    }
+
+    fn count_defining_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "count"], true),
+                    "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": i64_ty.clone()},
+                    "generics": {
+                        "regions": [],
+                        "types": [{"index": 0, "name": "T"}],
+                        "const_generics": [],
+                        "trait_clauses": []
+                    },
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 1,
+                            "locals": [local(0, None, &i64_ty), local(1, Some("x"), &tvar)]
+                        },
+                        "body": [{
+                            "statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &i64_ty),
+                                    {"Use": [{"Const": [
+                                        {"Integer": {"Signed": ["I64", "0"]}},
+                                        i64_ty.clone()
+                                    ]}, "No"]}
+                                ]}
+                            }],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "_jit_look_inside_count"], true),
+                    "global_kind": "NamedConst",
+                    "ty": {"Scalar": "Bool"},
+                    "value": [{"Bool": false}, {"Scalar": "Bool"}]
+                }],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    fn count_caller_json() -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let f64_ty = json!({"Scalar": {"Float": "F64"}});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let call_count = |id: u64, name: &str, arg_ty: &serde_json::Value| {
+            json!({
+                "def_id": id,
+                "item_meta": meta(&["caller", name], true),
+                "signature": {"is_unsafe": false, "inputs": [arg_ty], "output": i64_ty.clone()},
+                "body": {"Unstructured": {
+                    "span": span,
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [local(0, None, &i64_ty), local(1, Some("v"), arg_ty)]
+                    },
+                    "body": [
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 0},
+                                    "generics": {"regions": [], "types": [arg_ty], "const_generics": [], "trait_refs": []}
+                                }},
+                                "args": [{"Read": place(1, arg_ty)}]
+                            },
+                            "dest": place(0, &i64_ty),
+                            "target": 2,
+                            "on_unwind": 1
+                        }}}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                        {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                    ]
+                }}
+            })
+        };
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "count"], false),
+                        "signature": {"is_unsafe": false, "inputs": [tvar.clone()], "output": i64_ty.clone()},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"index": 0, "name": "T"}],
+                            "const_generics": [],
+                            "trait_clauses": []
+                        },
+                        "body": "Opaque"
+                    },
+                    call_count(1, "use_i64", &i64_ty),
+                    call_count(2, "use_f64", &f64_ty)
+                ],
+                "global_decls": [],
+                "type_decls": [],
                 "trait_decls": [],
                 "trait_impls": [],
                 "files": []

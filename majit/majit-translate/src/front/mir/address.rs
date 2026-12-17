@@ -397,6 +397,20 @@ fn declared_residual_scalar_ref(
         .is_some_and(|pointee| tyref_is_type_var(&TyRef::Other(pointee.clone().into()), llbc))
 }
 
+/// Residual `&T` of a copy word is the ADDRESS of that word
+/// (`ResidualSlot` for `&T`; `history.py` `getkind` of a raw `Ptr`).
+/// [`raw_scalar_borrow_spills`] stores the word in a cell and passes
+/// that address; [`pygraph_initial_block`] / `Lowering` stamp the same
+/// kind on the residual graph header so `getcalldescr` (`FUNC.ARGS`)
+/// matches `FunctionReprBase.call`.
+pub(in crate::front::mir) fn residual_shared_ref_arg_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<ValueType> {
+    declared_residual_scalar_ref(ty, llbc, gc_struct_ids).then_some(ValueType::Int)
+}
+
 /// Host publication for a residual dict key taken as the lltype word.
 ///
 /// `register_rdict_key_word_inst` binds these three FunDecl paths to
@@ -422,7 +436,7 @@ fn residual_word_key_callee(fd: &FunDecl) -> bool {
 /// `ll_keyhash` / `d.keyhash(key)` take the lltype value, never a
 /// pointer to a `lltype.malloc(flavor='raw')` temporary. After
 /// per-instantiation `DICTENTRY` layout the substituted `&i64` matches
-/// [`declared_residual_scalar_ref`] and would otherwise spill; the
+/// [`residual_shared_ref_arg_kind`] and would otherwise spill; the
 /// published `ll_dict_hash_of_word` / `ll_dict_lookup_trampoline_word`
 /// take that word. A `&mut` out-parameter, a transparent pointer ADT
 /// (`BytesKey`), and any other residual `&i64` still spill.
@@ -645,8 +659,8 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
                 );
                 continue;
             }
-            let residual_ref =
-                residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
+            let residual_ref = residual_ref_callee
+                && residual_shared_ref_arg_kind(declared, llbc, gc_struct_ids).is_some();
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
                 continue;
             }
@@ -1059,8 +1073,8 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
                 out.push(FunctionScopeCellPlan { place, itemsize });
                 continue;
             }
-            let residual_ref =
-                residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
+            let residual_ref = residual_ref_callee
+                && residual_shared_ref_arg_kind(declared, llbc, gc_struct_ids).is_some();
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
                 continue;
             }
@@ -2950,7 +2964,7 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let residual_ref = residual_ref_callee
-                && declared_residual_scalar_ref(declared, self.llbc, self.gc_struct_ids);
+                && residual_shared_ref_arg_kind(declared, self.llbc, self.gc_struct_ids).is_some();
             if raw_scalar_address_value_type(declared, self.llbc).is_none() && !residual_ref {
                 continue;
             }
@@ -3112,7 +3126,7 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let residual_ref =
-                declared_residual_scalar_ref(declared, self.llbc, self.gc_struct_ids);
+                residual_shared_ref_arg_kind(declared, self.llbc, self.gc_struct_ids).is_some();
             let residual_raw = raw_scalar_address_value_type(declared, self.llbc).is_some()
                 || tyref_is_raw_ptr_of_primitive(declared, self.llbc);
             if residual_ref || residual_raw {

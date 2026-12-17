@@ -11944,10 +11944,10 @@ impl<'a> Lowering<'a> {
     /// give each specialized graph its own address; name the residual
     /// `leaf__inst_<types>` from the call site's type arguments, and
     /// enqueue the `SpecRequest` `declare_spec` stamps from
-    /// `substituted_signature` (`dont_look_inside_return_token` of the
-    /// substituted output). A remap of those arguments into the defining
-    /// crate that cannot be established is `LowerError`
-    /// (`FunctionReprBase.call` / `MixLevelHelperAnnotator.finish_annotate`).
+    /// `substituted_signature` (inputs and output). A remap of those
+    /// arguments into the defining crate that cannot be established is
+    /// `LowerError` (`FunctionReprBase.call` /
+    /// `MixLevelHelperAnnotator.finish_annotate`).
     pub(in crate::front::mir) fn residual_generic_fun_segments(
         &self,
         fd: &FunDecl,
@@ -12020,10 +12020,13 @@ impl<'a> Lowering<'a> {
     }
 
     /// `FunctionDesc.cachedgraph` for a residual `leaf__inst_*` copy.
-    /// `declare_spec` stamps `dont_look_inside_return_token` of the
-    /// substituted output. The gate reads the caller's substituted
-    /// signature. A local unstructured FunDecl enqueues on `self.spec`;
-    /// an Opaque import enqueues on the defining crate's `CrateView.spec`
+    /// `declare_spec` stamps the substituted signature. The gate reads
+    /// that signature's inputs and output: `LowLevelAnnotatorPolicy.lowlevelspecialize`
+    /// / `specialize_argtype` / `FunctionReprBase.call` key a copy on
+    /// the argument annotations, so a scalar or unit output with a
+    /// concretely-typed input still needs its own graph. A local
+    /// unstructured FunDecl enqueues on `self.spec`; an Opaque import
+    /// enqueues on the defining crate's `CrateView.spec`
     /// (`bookkeeper.py` `getdesc` / `annlowlevel.specialize`).
     ///
     /// A copy whose substituted output is still unrooted `ref` (the
@@ -12079,11 +12082,25 @@ impl<'a> Lowering<'a> {
             &self.raw_alloc_flavor_structs,
             self.struct_fields,
         );
-        if class_root.is_none()
-            && container_root.is_none()
-            && !token.as_deref().is_some_and(|t| {
-                t.starts_with("raw:") || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
-            })
+        if class_root.is_none() && container_root.is_none() && token.as_deref() == Some("ref") {
+            return Ok(());
+        }
+        let ty_needs_graph = |ty: &TyRef| {
+            residual_inst_ty_needs_graph(
+                ty,
+                self.llbc,
+                carrier,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+        };
+        if !residual_inst_repr_needs_graph(
+            class_root.as_deref(),
+            container_root.as_deref(),
+            token.as_deref(),
+        ) && !signature.inputs.iter().any(ty_needs_graph)
         {
             return Ok(());
         }
@@ -13099,6 +13116,59 @@ impl<'a> Lowering<'a> {
             }
         }
     }
+}
+
+/// `LowLevelAnnotatorPolicy.lowlevelspecialize` / `specialize_argtype`
+/// key a residual copy on the argument annotations. A class root,
+/// container root, raw/GCREF pointer, or scalar/unit token is a
+/// distinct residual representation.
+fn residual_inst_repr_needs_graph(
+    class_root: Option<&str>,
+    container_root: Option<&str>,
+    token: Option<&str>,
+) -> bool {
+    class_root.is_some()
+        || container_root.is_some()
+        || token.is_some_and(|t| {
+            t.starts_with("raw:")
+                || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
+                || scalar_result_token(t)
+        })
+}
+
+fn residual_inst_ty_needs_graph(
+    ty: &TyRef,
+    llbc: &Llbc,
+    carrier: crate::ErrorCarrierSpec<'_>,
+    tombstoned_leaves: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> bool {
+    let class_root = dont_look_inside_return_class_root(
+        ty,
+        llbc,
+        carrier,
+        tombstoned_leaves,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    );
+    let container_root =
+        dont_look_inside_return_container_root(ty, llbc, carrier, gc_struct_ids, struct_fields);
+    let token = dont_look_inside_return_token(
+        ty,
+        llbc,
+        carrier,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    );
+    residual_inst_repr_needs_graph(
+        class_root.as_deref(),
+        container_root.as_deref(),
+        token.as_deref(),
+    )
 }
 
 /// Whether this argument position expects a rust-heap `String`
