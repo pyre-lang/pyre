@@ -18376,7 +18376,9 @@ fn is_exception_raising_op(kind: &OpKind) -> bool {
 
 /// `lltype.cast_int_to_ptr` / `cast_ptr_to_int` (`rbuiltin.py`
 /// `rtype_cast_int_to_ptr`). Copy-out of a thin raw pointer recasts the
-/// loaded word; the helper does not raise.
+/// loaded word; the helper does not raise. A `FunctionPath` matches
+/// the `lltype` segment the same way `is_lltype_cast_path` does; a
+/// user function of that leaf name stays a raising call.
 fn is_lltype_ptr_int_cast(kind: &OpKind) -> bool {
     match kind {
         OpKind::UnaryOp { op, .. }
@@ -18387,10 +18389,8 @@ fn is_lltype_ptr_int_cast(kind: &OpKind) -> bool {
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             ..
-        } if matches!(
-            segments.last().map(String::as_str),
-            Some("cast_int_to_ptr" | "cast_ptr_to_int")
-        ) =>
+        } if path_segments_end_with(segments, &["lltype", "cast_int_to_ptr"])
+            || path_segments_end_with(segments, &["lltype", "cast_ptr_to_int"]) =>
         {
             true
         }
@@ -25854,6 +25854,141 @@ mod rebuilt_shell_collapse_tests {
         );
     }
 
+    /// A user function named `cast_int_to_ptr` is a raising call. A
+    /// trailing `MutRef.value` reload is a `pop_roots` restore and
+    /// moves onto both successors; the exception edge stays.
+    #[test]
+    fn user_named_cast_int_to_ptr_is_raising_and_splits_pop_roots() {
+        let mut graph = FunctionGraph::new("user_cast_int_to_ptr_pop_roots");
+        let a = graph.startblock;
+        let pre = graph.alloc_value_var();
+        graph.blocks[a.0].inputargs = vec![pre.clone()];
+        let mutref = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("MutRef"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("mutref");
+        let field = FieldDescriptor::new("value", Some("MutRef".into()));
+        graph.blocks[a.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: mutref.clone(),
+                field: field.clone(),
+                value: LinkArg::Value(pre.clone()),
+                ty: ValueType::Ref(None),
+            },
+        });
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["mymod", "cast_int_to_ptr"]),
+                    args: crate::model::call_args(vec![mutref.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        let reloaded = graph
+            .push_op_var(
+                a,
+                OpKind::FieldRead {
+                    base: mutref,
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("reload");
+        let (tail, _) = graph.create_block_with_arg_vars(2);
+        graph.set_return(tail, None);
+        let va = graph.alloc_value_var();
+        let vb = graph.alloc_value_var();
+        let mut exc_link = Link::new_mixed(
+            vec![LinkArg::Value(va.clone()), LinkArg::Value(vb.clone())],
+            graph.exceptblock,
+            Some(crate::model::exception_exitcase()),
+        );
+        exc_link.last_exception = Some(LinkArg::Value(va));
+        exc_link.last_exc_value = Some(LinkArg::Value(vb));
+        graph.set_control_flow_metadata(
+            a,
+            Some(ExitSwitch::LastException),
+            vec![
+                Link::new_mixed(
+                    vec![LinkArg::Value(r.clone()), LinkArg::Value(reloaded.clone())],
+                    tail,
+                    None,
+                ),
+                exc_link,
+            ],
+        );
+        split_trailing_ops_off_canraise_blocks(&mut graph);
+        let call_block = &graph.blocks[a.0];
+        assert!(matches!(
+            call_block.exitswitch,
+            Some(ExitSwitch::LastException)
+        ));
+        let last = call_block.operations.last().expect("raising call");
+        assert!(
+            is_exception_raising_op(&last.kind),
+            "a user FunctionPath [mymod, cast_int_to_ptr] is the raising op: {:?}",
+            last.kind
+        );
+        assert!(
+            matches!(
+                &last.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.iter().map(String::as_str).eq(["mymod", "cast_int_to_ptr"])
+            ),
+            "the raising call is last: {:?}",
+            last.kind
+        );
+        let last_res = last.result.clone().expect("call result");
+        let [normal, exc] = call_block.exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        let normal_id = normal.target.0;
+        let exc_id = exc.target.0;
+        assert_last_exception_preserved(exc);
+        assert!(
+            !exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == last_res)),
+            "raising operation result cannot flow into exception link: {:?}",
+            exc.args
+        );
+        let trail = &graph.blocks[normal_id];
+        assert!(
+            trail.operations.iter().any(|op| {
+                op.result.as_ref() == Some(&reloaded) && matches!(op.kind, OpKind::FieldRead { .. })
+            }),
+            "the MutRef.value reload runs on the normal successor"
+        );
+        let exc_succ = &graph.blocks[exc_id];
+        assert!(
+            !matches!(exc_succ.exitswitch, Some(ExitSwitch::LastException)),
+            "the exception successor is not a canraise block"
+        );
+        assert!(
+            exc_succ.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "value"
+            )),
+            "exception successor reloads MutRef.value"
+        );
+        assert_eq!(graph.blocks[a.0].exits.len(), 2, "exception edge is kept");
+    }
+
     /// A FieldWrite after a raising call is a normal-path store, not a
     /// `pop_roots` restore. `guessexception` ends the block at the call
     /// and does not run that store on the exception edge.
@@ -26121,6 +26256,73 @@ mod rebuilt_shell_collapse_tests {
         );
     }
 
+    fn traces_to_var(graph: &FunctionGraph, var: &Variable, root: &Variable) -> bool {
+        fn visit(
+            graph: &FunctionGraph,
+            var: &Variable,
+            root: &Variable,
+            seen: &mut Vec<u64>,
+        ) -> bool {
+            if var == root {
+                return true;
+            }
+            if seen.contains(&var.id()) {
+                return false;
+            }
+            seen.push(var.id());
+            graph.blocks.iter().any(|block| {
+                let Some(slot) = block.inputargs.iter().position(|arg| arg == var) else {
+                    return false;
+                };
+                graph.blocks.iter().any(|pred| {
+                    pred.exits.iter().any(|link| {
+                        link.target == block.id
+                            && link
+                                .args
+                                .get(slot)
+                                .and_then(LinkArg::as_variable)
+                                .is_some_and(|src| visit(graph, src, root, seen))
+                    })
+                })
+            })
+        }
+        visit(graph, var, root, &mut Vec::new())
+    }
+
+    fn assert_one_raw_free_after_cell_reload(
+        graph: &FunctionGraph,
+        succ_id: usize,
+        cell: &Variable,
+        label: &str,
+    ) {
+        let ops = &graph.blocks[succ_id].operations;
+        let dump: Vec<String> = ops.iter().map(|op| format!("{:?}", op.kind)).collect();
+        let load_at = ops
+            .iter()
+            .position(|op| match &op.kind {
+                OpKind::RawLoad { base, .. } if traces_to_var(graph, base, cell) => true,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("{label} successor reloads the cell; ops={dump:?}"));
+        let frees: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match &op.kind {
+                OpKind::RawFree { ptr } if traces_to_var(graph, ptr, cell) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            frees.len(),
+            1,
+            "{label} successor frees the cell once; ops={dump:?}"
+        );
+        assert!(
+            frees[0] > load_at,
+            "{label} successor frees the cell after reloading it; ops={dump:?}"
+        );
+    }
+
     /// Residual `&mut i64` call-scoped cell: copy-out RawLoad / local
     /// update / RawFree run on both the normal and exception successors
     /// (`rdtoa.strtod` `finally`).
@@ -26250,8 +26452,9 @@ mod rebuilt_shell_collapse_tests {
         assert_block_local_ssa(&graph);
     }
 
-    /// `&mut *const u8` field place: copy-out RawLoad, pointer recast,
-    /// FieldWrite of `holder.ptr`, and RawFree run on both successors.
+    /// Call-scoped `Tuple<i64>` spill of a `&mut *const u8` field place:
+    /// copy-out RawLoad, pointer recast, FieldWrite of `holder.ptr`, and
+    /// exactly one RawFree of that cell after the reload on both successors.
     #[test]
     fn split_copies_pointer_word_field_cleanup_onto_the_exception_edge() {
         let mut graph = FunctionGraph::new("split_pointer_word_field_finally");
@@ -26260,6 +26463,7 @@ mod rebuilt_shell_collapse_tests {
         let pre = graph.alloc_value_var();
         graph.blocks[a.0].inputargs = vec![holder.clone(), pre.clone()];
         let ptr = push_call_scoped_spill(&mut graph, a, pre.clone());
+        let cell = ptr.clone();
         let r = graph
             .push_op_var(
                 a,
@@ -26337,65 +26541,43 @@ mod rebuilt_shell_collapse_tests {
             "the raising call is last: {:?}",
             last.kind
         );
-        let last_res = last.result.as_ref().expect("call result");
-        let [_, exc] = call_block.exits.as_slice() else {
+        let last_res = last.result.clone().expect("call result");
+        let [normal, exc] = call_block.exits.as_slice() else {
             panic!("normal and exception exits");
         };
+        let normal_id = normal.target.0;
+        let exc_id = exc.target.0;
         assert_last_exception_preserved(exc);
         assert!(
             !exc.args
                 .iter()
-                .any(|arg| matches!(arg, LinkArg::Value(v) if v == last_res || *v == recast)),
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == last_res || *v == recast)),
             "raising operation result cannot flow into exception link: {:?}",
             exc.args
         );
-        let trail = &graph.blocks[call_block.exits[0].target.0];
+        for (label, succ_id) in [("normal", normal_id), ("exception", exc_id)] {
+            assert!(
+                graph.blocks[succ_id]
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::RawLoad { .. })),
+                "{label} successor reloads the pointer-word cell"
+            );
+            assert!(
+                graph.blocks[succ_id].operations.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. } if field.name == "ptr"
+                )),
+                "{label} successor writes holder.ptr"
+            );
+            assert_one_raw_free_after_cell_reload(&graph, succ_id, &cell, label);
+        }
         assert!(
-            trail
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::RawLoad { .. })),
-            "normal successor reloads the pointer-word cell"
-        );
-        assert!(
-            trail.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "ptr"
-            )),
-            "normal successor writes holder.ptr"
-        );
-        assert!(
-            trail
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-            "normal successor frees the call-scoped cell"
-        );
-        let exc_succ = &graph.blocks[exc.target.0];
-        assert!(
-            !matches!(exc_succ.exitswitch, Some(ExitSwitch::LastException)),
+            !matches!(
+                graph.blocks[exc_id].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
             "the exception successor is not a canraise block"
-        );
-        assert!(
-            exc_succ
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::RawLoad { .. })),
-            "exception successor reloads the pointer-word cell"
-        );
-        assert!(
-            exc_succ.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "ptr"
-            )),
-            "exception successor writes holder.ptr"
-        );
-        assert!(
-            exc_succ
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::RawFree { .. })),
-            "exception successor frees the call-scoped cell"
         );
         assert_block_local_ssa(&graph);
     }

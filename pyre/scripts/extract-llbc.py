@@ -309,6 +309,11 @@ CHARON_ARGS = [
     "optional::_::is_some",
     "--include",
     "optional::Noned",
+    # The `num_enum::TryFromPrimitive` derives on the sre constants call
+    # `TryFromPrimitiveError::new`; it stays `opacity: Foreign` /
+    # `body: "Opaque"` unless included, so `try_from_primitive` cannot lift.
+    "--include",
+    "num_enum::_::new",
     # `rustpython_wtf8::CodePoint` items a crate reaches otherwise stay
     # `opacity: Foreign` / `kind: Opaque` / `body: "Opaque"`, so the
     # translator cannot read `value: u32` or the inherent methods

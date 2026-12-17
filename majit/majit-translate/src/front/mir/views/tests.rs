@@ -290,6 +290,78 @@ fn rust_vec_clone_path_accepts_inherent_and_trait_impl_spellings() {
 }
 
 #[test]
+fn rust_vec_clone_path_accepts_immutable_copy_instance_item() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
+        trait_clone_call_fixture_ext, type_decl_struct, usize_ty, vec_of,
+    };
+    let item = named_adt(1, vec![usize_ty()]);
+    let vec_ty = vec_of(item);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "CopyStruct"],
+            vec![struct_field_json("value", usize_ty())],
+        ),
+    ];
+    let llbc = trait_clone_call_fixture_ext(
+        "clone_copy_struct_vec",
+        vec_ty.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    );
+    let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
+    assert!(
+        super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
+        "Vec of an immutable Copy instance is ll_copy"
+    );
+}
+
+#[test]
+fn rust_vec_clone_path_accepts_index_mut_slot_write_item() {
+    use crate::front::mir::tests::copy_struct_index_mut_slot_write_fixture;
+    let (llbc, _item, vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
+    assert!(
+        super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
+        "Vec of a Copy instance whose IndexMut slot write is a list item store is ll_copy"
+    );
+}
+
+#[test]
+fn rust_vec_clone_path_rejects_opaque_mut_callee_item() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_mut_take_fun_decls,
+        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty, vec_of,
+    };
+    let item = named_adt(1, vec![usize_ty()]);
+    let vec_ty = vec_of(item.clone());
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "CopyStruct"],
+            vec![struct_field_json("value", usize_ty())],
+        ),
+    ];
+    let llbc = trait_clone_call_fixture_full(
+        "clone_opaque_mut_copy_struct_vec",
+        vec_ty.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        opaque_mut_take_fun_decls(item),
+    );
+    let ty = serde_json::from_value::<TyRef>(vec_ty).expect("Vec TyRef");
+    assert!(
+        !super::tyref_vec_clone_is_ll_copy(&ty, &llbc),
+        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+    );
+}
+
+#[test]
 fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({

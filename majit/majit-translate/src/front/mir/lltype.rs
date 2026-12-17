@@ -5355,6 +5355,10 @@ pub(in crate::front::mir) struct LlbcDerived {
     gcarray_item_wrappers: std::sync::OnceLock<
         std::collections::HashMap<u64, Vec<(majit_ir::descr::StructId, String)>>,
     >,
+    /// TypeDecl ids a body assigns through `.field` or `&mut`-borrows a
+    /// field. `classdesc.py` `_immutable_fields_`: a missing id is
+    /// immutable at this gate. Keyed by `def_id`.
+    field_written_adts: std::sync::OnceLock<bit_set::BitSet>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {
@@ -5367,6 +5371,12 @@ pub(in crate::front::mir) fn artefact_immutable_fields(
     llbc_derived(llbc).immutable_fields.get_or_init(|| {
         crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(std::slice::from_ref(llbc))
     })
+}
+
+fn artefact_field_written_adts(llbc: &Llbc) -> &bit_set::BitSet {
+    llbc_derived(llbc)
+        .field_written_adts
+        .get_or_init(|| harvest_field_written_adts(llbc))
 }
 
 /// Memoize [`crate::front::llbc_hints::global_marker_str`] per global def id.
@@ -16386,10 +16396,11 @@ fn transparent_scalar_registered(path: &str, llbc: &Llbc) -> bool {
 /// its referent), a fieldless `Copy` enum
 /// (`IntegerRepr`), a registered or local `repr(transparent)` scalar
 /// (`discover_transparent_scalar_kinds`), or a compiler-`Copy` ZST that
-/// is not an empty class instance. A `GcStruct` pointer is not
-/// (`InstanceRepr.new_instance`, `externalvsinternal`): `ll_arraycopy`
-/// would alias those instances. `&mut T` and `Box<T>` are not. An
-/// interior-mutable type is not, even with a `Copy` impl row.
+/// is not an empty class instance. A `GcStruct` pointer aliases under
+/// `ll_arraycopy` unless the instance is Copy and no body writes its
+/// fields (`classdesc.py` `_immutable_fields_`, `rlist.py` `ll_copy`).
+/// `&mut T` and `Box<T>` are not. An interior-mutable type is not, even
+/// with a `Copy` impl row.
 pub(in crate::front::mir) fn json_ty_is_copy_element_bitwise_to_vec(
     node: &serde_json::Value,
     llbc: &Llbc,
@@ -16468,7 +16479,229 @@ fn json_ty_copy_element_bitwise_to_vec(
     if td.item_meta.is_local && td.is_repr_transparent() {
         return local_transparent_copy_word(td, llbc, depth);
     }
-    false
+    adt_is_immutable_copy_instance(td, llbc, &adt_node_type_subst(node, llbc), depth)
+}
+
+/// Copy instance whose fields are never written after construction.
+/// `rlist.py` `ll_copy` / `ll_arraycopy` copies pointers; sharing the
+/// instance is correct when the class is immutable
+/// (`classdesc.py` `_immutable_fields_`).
+fn adt_is_immutable_copy_instance(
+    td: &TypeDecl,
+    llbc: &Llbc,
+    subst: &[serde_json::Value],
+    depth: usize,
+) -> bool {
+    let Some(owner) = type_decl_struct_owner(td, llbc) else {
+        return false;
+    };
+    if !adt_has_positive_copy_impl(llbc, owner.def_id) {
+        return false;
+    }
+    if adt_path_is_interior_mutable(owner.item_meta.name_path_str()) {
+        return false;
+    }
+    let TypeDeclKind::Struct(fields) = &owner.kind else {
+        return false;
+    };
+    let written = artefact_field_written_adts(llbc);
+    if written_adt(written, owner.def_id) || written_adt(written, td.def_id) {
+        return false;
+    }
+    fields.iter().all(|field| {
+        let mut field_node = super::consteval::tyref_json(&field.ty);
+        crate::front::clause_spec::substitute_type_vars(&mut field_node, llbc, subst, &[]);
+        json_ty_copy_element_bitwise_to_vec(&field_node, llbc, depth + 1)
+    })
+}
+
+fn written_adt(written: &bit_set::BitSet, def_id: u64) -> bool {
+    usize::try_from(def_id).is_ok_and(|id| written.contains(id))
+}
+
+/// Field destinations, `&mut` / `*mut` field borrows, and `&mut T`
+/// arguments of an Opaque callee. Whole-value `(*p) = v` through
+/// `index_mut` is a list slot store (`setarrayitem` /
+/// `ll_vec_setitem_fast`) when the element is addressable, and otherwise
+/// declines (`deref store is not a field, array element, or raw word`).
+/// It does not field-write the instance the old slot pointed at
+/// (`rlist.py` `ll_setitem_fast`), so those pointees are not harvested.
+fn harvest_field_written_adts(llbc: &Llbc) -> bit_set::BitSet {
+    let mut written = bit_set::BitSet::new();
+    for fd in llbc.iter_fun_decls() {
+        if !fd.has_unstructured_body() {
+            continue;
+        }
+        let raw = fd.body.as_ref().map(|body| body.get()).unwrap_or("");
+        let scan_fields = raw.contains("\"Field\"");
+        let scan_calls = raw.contains("\"Call\"");
+        if !scan_fields && !scan_calls {
+            continue;
+        }
+        let Some(u) = fd.unstructured_transient() else {
+            continue;
+        };
+        for bb in u.body() {
+            if scan_fields {
+                for st in &bb.statements {
+                    if let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() {
+                        note_field_assign_dest(llbc, place, &mut written);
+                        note_mut_field_borrow_rvalue(llbc, rvalue, &mut written);
+                    }
+                }
+            }
+            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) {
+                if scan_fields {
+                    note_field_assign_dest(llbc, &call.dest, &mut written);
+                }
+                if opaque_callee_may_write_fields(llbc, call) {
+                    for arg in &call.args {
+                        note_mut_ptr_operand(llbc, arg, &mut written);
+                    }
+                }
+            }
+        }
+    }
+    written
+}
+
+fn opaque_callee_may_write_fields(llbc: &Llbc, call: &CallPayload) -> bool {
+    match call_callee_fun_decl(llbc, call) {
+        Some(fd) => !fd.has_unstructured_body() && !opaque_fun_is_non_mutating_intrinsic(fd),
+        None => true,
+    }
+}
+
+fn call_callee_fun_decl<'a>(llbc: &'a Llbc, call: &CallPayload) -> Option<&'a FunDecl> {
+    let CallFunc::Regular(reg) = &call.func else {
+        return None;
+    };
+    let fn_id = match &reg.kind {
+        CallKind::Fun(FunId::Regular { id }) => *id,
+        CallKind::Trait(payload) => crate::front::clause_spec::trait_impl_method(payload, llbc)?.0,
+        _ => return None,
+    };
+    llbc.fn_by_id(fn_id)
+}
+
+/// Pointer conversions and size queries that take `&mut T` / `*mut T`
+/// without writing `T`'s fields.
+fn opaque_fun_is_non_mutating_intrinsic(fd: &FunDecl) -> bool {
+    let path = fd.item_meta.name_path_str();
+    let leaf = path.rsplit("::").next().unwrap_or(path);
+    let leaf = leaf.split('<').next().unwrap_or(leaf);
+    match leaf {
+        "from_mut" | "from_ref" | "addr_of_mut" | "addr_of" => {
+            path.contains("::ptr::") || path.contains("::slice::")
+        }
+        "size_of_val" | "align_of_val" => path.contains("::mem::"),
+        "black_box" => path.contains("::hint::"),
+        _ => false,
+    }
+}
+
+fn note_mut_ptr_operand(llbc: &Llbc, op: &Operand, written: &mut bit_set::BitSet) {
+    let place = match op {
+        Operand::Copy(place) | Operand::Move(place) => place,
+        Operand::Const(_) => return,
+    };
+    let Some(node) = tyref_node(&place.ty, llbc) else {
+        return;
+    };
+    if json_ty_mut_ptr_pointee(node, llbc).is_none() {
+        return;
+    }
+    note_place_adt(llbc, place, written);
+    note_field_assign_dest(llbc, place, written);
+}
+
+fn json_ty_mut_ptr_pointee<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<&'l serde_json::Value> {
+    let node = strip_ty_indirections(node, llbc)?;
+    let obj = node.as_object()?;
+    if let Some(refer) = obj.get("Ref") {
+        let kind_val = refer
+            .as_array()
+            .and_then(|arr| arr.get(2))
+            .or_else(|| refer.as_object().and_then(|m| m.get("kind")));
+        if kind_val.is_some_and(json_val_is_mut_borrow_kind) {
+            return ref_inner_and_kind(refer).0;
+        }
+    }
+    if let Some(raw) = obj.get("RawPtr").and_then(serde_json::Value::as_array) {
+        let kind = raw.get(1)?;
+        if json_val_is_mut_borrow_kind(kind) {
+            return raw.first();
+        }
+    }
+    None
+}
+
+fn note_field_assign_dest(llbc: &Llbc, place: &Place, written: &mut bit_set::BitSet) {
+    let mut cur = place;
+    while let PlaceKind::Projection(parent, elem) = &cur.kind {
+        if elem.field_payload().is_some() {
+            note_place_adt(llbc, parent, written);
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+fn note_mut_field_borrow_rvalue(llbc: &Llbc, rvalue: &Rvalue, written: &mut bit_set::BitSet) {
+    match rvalue {
+        Rvalue::Ref { place, kind, .. } | Rvalue::RawPtr { place, kind, .. } => {
+            if json_val_is_mut_borrow_kind(kind) {
+                note_field_assign_dest(llbc, place, written);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_val_is_mut_borrow_kind(kind: &serde_json::Value) -> bool {
+    match kind.as_str() {
+        Some("Mut" | "TwoPhaseMut" | "Unique") => true,
+        Some(other) => json_ref_kind_is_mut(Some(other)),
+        None => kind.as_object().is_some_and(|obj| {
+            obj.contains_key("Mut") || obj.contains_key("TwoPhaseMut") || obj.contains_key("Unique")
+        }),
+    }
+}
+
+fn note_place_adt(llbc: &Llbc, place: &Place, written: &mut bit_set::BitSet) {
+    let Some(id) = place_struct_adt_id(place, llbc) else {
+        return;
+    };
+    let Ok(idx) = usize::try_from(id) else {
+        return;
+    };
+    written.insert(idx);
+}
+
+fn place_struct_adt_id(place: &Place, llbc: &Llbc) -> Option<u64> {
+    let node = tyref_node(&place.ty, llbc)?;
+    let node = json_ty_peeled(node, llbc)?;
+    let id = json_ty_adt_def_id(llbc, node)
+        .or_else(|| adt_node_def_id(node))
+        .or_else(|| {
+            let obj = node.as_object()?;
+            let inner = obj
+                .get("Ref")
+                .and_then(|refer| ref_inner_and_kind(refer).0)
+                .or_else(|| {
+                    obj.get("RawPtr")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| arr.first())
+                })?;
+            let inner = json_ty_peeled(inner, llbc)?;
+            json_ty_adt_def_id(llbc, inner).or_else(|| adt_node_def_id(inner))
+        })?;
+    let td = llbc.type_by_id(id)?;
+    Some(type_decl_struct_owner(td, llbc).unwrap_or(td).def_id)
 }
 
 /// Local `repr(transparent)` wrapper whose one non-ZST field is a

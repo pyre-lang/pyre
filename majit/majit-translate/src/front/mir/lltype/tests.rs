@@ -18257,6 +18257,93 @@ fn trait_clone_of_vec_gcref_is_list_builtin() {
 }
 
 #[test]
+fn copy_element_bitwise_to_vec_admits_immutable_copy_instance() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, struct_field_json,
+        trait_clone_call_fixture_ext, type_decl_struct, usize_ty,
+    };
+    let item = named_adt(0, vec![usize_ty()]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "CopyStruct"],
+        vec![struct_field_json("value", usize_ty())],
+    )];
+    let llbc = trait_clone_call_fixture_ext(
+        "copy_struct_item",
+        item.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(0, vec![]))],
+    );
+    assert!(
+        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "an immutable Copy instance copies as a list item pointer"
+    );
+}
+
+#[test]
+fn copy_element_bitwise_to_vec_rejects_opaque_mut_callee() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_mut_take_fun_decls,
+        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty,
+    };
+    let item = named_adt(0, vec![usize_ty()]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "CopyStruct"],
+        vec![struct_field_json("value", usize_ty())],
+    )];
+    let llbc = trait_clone_call_fixture_full(
+        "copy_struct_opaque_mut",
+        item.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(0, vec![]))],
+        opaque_mut_take_fun_decls(item.clone()),
+    );
+    assert!(
+        !super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "a Copy instance passed as &mut to an Opaque callee is not a list item pointer"
+    );
+}
+
+#[test]
+fn copy_element_bitwise_to_vec_admits_index_mut_slot_write() {
+    use crate::front::mir::tests::copy_struct_index_mut_slot_write_fixture;
+    let (llbc, item, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    assert!(
+        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "IndexMut slot write is a list item store; the instance stays immutable for ll_copy"
+    );
+}
+
+#[test]
+fn copy_element_bitwise_to_vec_admits_from_mut_intrinsic() {
+    use crate::front::mir::tests::{
+        copy_impl_json, marker_copy_trait_decl, named_adt, opaque_from_mut_fun_decls,
+        struct_field_json, trait_clone_call_fixture_full, type_decl_struct, usize_ty,
+    };
+    let item = named_adt(0, vec![usize_ty()]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "CopyStruct"],
+        vec![struct_field_json("value", usize_ty())],
+    )];
+    let llbc = trait_clone_call_fixture_full(
+        "copy_struct_from_mut",
+        item.clone(),
+        decls,
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(0, vec![]))],
+        opaque_from_mut_fun_decls(item.clone()),
+    );
+    assert!(
+        super::json_ty_is_copy_element_bitwise_to_vec(&item, &llbc),
+        "from_mut of an immutable Copy instance does not write fields"
+    );
+}
+
+#[test]
 fn transparent_scalar_struct_uses_inner_register_bank() {
     let type_decl = serde_json::json!({
         "def_id": 1,

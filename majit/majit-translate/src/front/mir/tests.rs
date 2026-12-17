@@ -16178,7 +16178,7 @@ fn trait_clone_of_vec_pair_is_two_list_copies_and_tuple() {
     );
 }
 
-fn marker_copy_trait_decl() -> serde_json::Value {
+pub(in crate::front::mir) fn marker_copy_trait_decl() -> serde_json::Value {
     let span = serde_json::json!({
         "data": {
             "file_id": 0,
@@ -16208,7 +16208,7 @@ fn marker_copy_trait_decl() -> serde_json::Value {
     })
 }
 
-fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "def_id": 2,
         "impl_trait": {
@@ -16261,6 +16261,182 @@ fn lower_trait_clone_ext(
     (llbc, graph)
 }
 
+fn field_write_fun_decl(
+    fn_id: u64,
+    adt_ty: serde_json::Value,
+    field_ty: serde_json::Value,
+) -> serde_json::Value {
+    let unit = unit_ty();
+    interior_fun(
+        fn_id,
+        "write_field",
+        2,
+        vec![adt_ty.clone(), field_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &adt_ty),
+            interior_local(2, Some("value"), &field_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_local_field(1, &adt_ty, &field_ty, 0),
+                interior_use(interior_place(2, &field_ty)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn opaque_mut_callee(
+    fn_id: u64,
+    path: &[&str],
+    adt_ty: serde_json::Value,
+    output: serde_json::Value,
+) -> serde_json::Value {
+    let mut_ref = serde_json::json!({"Ref": [null, adt_ty, "Mut"]});
+    interior_opaque(fn_id, path, vec![mut_ref], output)
+}
+
+fn call_opaque_mut_fun_decl(
+    fn_id: u64,
+    callee_id: u64,
+    adt_ty: serde_json::Value,
+    output: serde_json::Value,
+) -> serde_json::Value {
+    let mut_ref = serde_json::json!({"Ref": [null, adt_ty.clone(), "Mut"]});
+    interior_fun(
+        fn_id,
+        "call_opaque_mut",
+        1,
+        vec![adt_ty.clone()],
+        output.clone(),
+        vec![
+            interior_local(0, None, &output),
+            interior_local(1, Some("obj"), &adt_ty),
+            interior_local(2, Some("slot"), &mut_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &mut_ref),
+                    interior_mut_ref_rvalue(interior_place(1, &adt_ty)),
+                )],
+                interior_call(
+                    callee_id,
+                    vec![interior_copy(interior_place(2, &mut_ref))],
+                    interior_place(0, &output),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    )
+}
+
+/// Opaque `&mut T` callee with no unstructured body, plus a caller that
+/// passes that borrow. Harvest treats `T` as field-written.
+pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
+    adt_ty: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let unit = unit_ty();
+    vec![
+        call_opaque_mut_fun_decl(1, 2, adt_ty.clone(), unit.clone()),
+        opaque_mut_callee(2, &["fixture", "take"], adt_ty, unit),
+    ]
+}
+
+/// `core::ptr::from_mut(&mut T) -> *mut T`: a known non-mutating
+/// intrinsic, so `T` stays immutable for `ll_copy`.
+pub(in crate::front::mir) fn opaque_from_mut_fun_decls(
+    adt_ty: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let raw_mut = serde_json::json!({"RawPtr": [adt_ty.clone(), "Mut"]});
+    vec![
+        call_opaque_mut_fun_decl(1, 2, adt_ty.clone(), raw_mut.clone()),
+        opaque_mut_callee(2, &["core", "ptr", "from_mut"], adt_ty, raw_mut),
+    ]
+}
+
+fn copy_struct_ty() -> serde_json::Value {
+    named_adt(1, vec![usize_ty()])
+}
+
+fn copy_struct_decls() -> Vec<serde_json::Value> {
+    vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "CopyStruct"],
+            vec![struct_field_json("value", usize_ty())],
+        ),
+    ]
+}
+
+/// `storage[i] = v` through `Vec::index_mut` then `*slot = value`.
+pub(in crate::front::mir) fn copy_struct_index_mut_slot_write_fixture()
+-> (Llbc, serde_json::Value, serde_json::Value) {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let vec_ref = serde_json::json!({"Ref": [null, vec_ty.clone(), "Mut"]});
+    let elem_ref = serde_json::json!({"Ref": [null, adt.clone(), "Mut"]});
+    let caller = interior_caller(
+        "write_copy_struct_slot",
+        3,
+        vec![vec_ref.clone(), usize_ty.clone(), adt.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("storage"), &vec_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("value"), &adt),
+            interior_local(4, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &vec_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![adt.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &adt),
+                        interior_use(interior_place(3, &adt)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &adt),
+                        interior_use(interior_place(3, &adt)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let index_mut = interior_index_mut_opaque(1, &vec_ty, &vec_ref, &usize_ty, &elem_ref);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, index_mut],
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    );
+    (llbc, adt, vec_ty)
+}
+
 fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
     assert!(
         !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
@@ -16290,9 +16466,9 @@ fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
 }
 
 /// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a named one-field `Copy`
-/// struct. The element is a `GcStruct` pointer (`getinstancerepr` /
-/// `externalvsinternal`), so `ll_copy` would alias and the tuple stays
-/// the residual `Clone::clone`.
+/// struct. A body assigns through `Wrap.value`, so the instance is
+/// mutated in place (`classdesc.py` `_immutable_fields_`). `ll_copy`
+/// would alias those writes and the tuple stays the residual `Clone::clone`.
 #[test]
 fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
     let wrap = named_adt(1, vec![usize_ty()]);
@@ -16306,17 +16482,21 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
             vec![struct_field_json("value", typevar_field_ty())],
         ),
     ];
-    let (llbc, graph) = lower_trait_clone_ext(
+    let llbc = trait_clone_call_fixture_full(
         "clone_wrap_vec_pair",
         tuple,
         decls,
-        Some(named_adt(1, vec![])),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        vec![field_write_fun_decl(1, wrap, usize_ty())],
     );
+    let graph = crate::test_support::lower_function(&llbc, "clone_wrap_vec_pair")
+        .expect("lower trait clone");
     let ops = graph_ops(&graph);
     assert!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .is_none(),
-        "Vec of a named Copy wrapper is an instance pointer, not ll_copy"
+        "Vec of a field-written Copy wrapper is an instance pointer, not ll_copy"
     );
     assert!(
         call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
@@ -16333,6 +16513,126 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
         )),
         "named Copy wrapper vec pair must not build a tuple; ops={ops:?}"
     );
+}
+
+/// `Vec<CopyStruct { value: usize }>` whose instance fields are never
+/// written. `rlist.py` `ll_copy` copies the pointers.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of an immutable Copy instance is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "Vec<CopyStruct>");
+    assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
+}
+
+/// `(Vec<CopyStruct>, isize)` BuiltinOrAuto clone: one list copy and a
+/// tuple constructor, no residual `Clone::clone`.
+#[test]
+fn trait_clone_of_copy_struct_vec_pair_is_list_and_tuple() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let tuple = tuple_ty(vec![vec_ty, isize_ty()]);
+    let (_llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec_pair",
+        tuple,
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_list_copies(&ops, 1, "(Vec<CopyStruct>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<CopyStruct>, isize)");
+    assert_tuple_ctor(&ops, "(Vec<CopyStruct>, isize)");
+}
+
+/// The same `CopyStruct` with a field write in some body stays residual.
+#[test]
+fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_written_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        vec![field_write_fun_decl(1, copy_struct_ty(), usize_ty())],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_written_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_none(),
+        "Vec of a field-written Copy instance is not ll_copy"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "field-written CopyStruct vec must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "field-written CopyStruct vec");
+}
+
+/// An Opaque `&mut CopyStruct` callee with no body may write fields
+/// (`mem::replace` inside `take`). `ll_copy` would alias those writes.
+#[test]
+fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_opaque_mut_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        opaque_mut_take_fun_decls(copy_struct_ty()),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_opaque_mut_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_none(),
+        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "opaque-mut CopyStruct vec must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "opaque-mut CopyStruct vec");
+}
+
+/// `from_mut` takes `&mut T` and only converts the pointer.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin_with_from_mut() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_from_mut_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        opaque_from_mut_fun_decls(copy_struct_ty()),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_from_mut_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a Copy instance only borrowed by from_mut is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "from_mut CopyStruct vec");
+    assert_no_clone_leaf(&ops, "from_mut CopyStruct vec");
 }
 
 /// The same pair with no `Copy` impl stays the residual `Clone::clone`.
@@ -18061,7 +18361,10 @@ fn pointer_default_is_a_null_constant() {
     );
 }
 
-fn struct_field_json(name: &str, ty: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn struct_field_json(
+    name: &str,
+    ty: serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "name": name,
         "ty": ty,
@@ -67926,6 +68229,135 @@ fn interior_field_write_of_vec_index_mut() {
     );
 }
 
+fn index_mut_slot_write_is_item_store(ops: &[&SpaceOperation]) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        OpKind::ArrayWrite { .. } => true,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.iter().any(|seg| seg.contains("setitem")),
+        _ => false,
+    })
+}
+
+/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast`) when
+/// the element is addressable. A Copy instance item that is not yet
+/// addressable declines rather than field-writing the old instance.
+fn assert_index_mut_slot_write_is_item_store(
+    result: Result<FunctionGraph, super::LowerError>,
+    what: &str,
+    forbid_field_writes: bool,
+) {
+    match result {
+        Ok(graph) => {
+            let ops = graph_ops(&graph);
+            assert!(
+                index_mut_slot_write_is_item_store(&ops),
+                "{what}: IndexMut slot write must store the item pointer; ops={ops:?}"
+            );
+            if forbid_field_writes {
+                let field_writes: Vec<&str> = ops
+                    .iter()
+                    .filter_map(|op| match &op.kind {
+                        OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                        OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    field_writes.is_empty(),
+                    "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
+                );
+            } else {
+                assert!(
+                    !ops.iter()
+                        .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
+                    "{what}: slot write must not field-write the instance; ops={ops:?}"
+                );
+            }
+            assert!(
+                !call_leafs(&ops)
+                    .iter()
+                    .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
+                "{what}: ops={ops:?}"
+            );
+        }
+        Err(super::LowerError::Unsupported(msg)) => {
+            assert!(
+                msg.contains("deref store is not a field, array element, or raw word"),
+                "{what}: IndexMut slot write must store the item pointer or decline; {msg}"
+            );
+        }
+        Err(err) => panic!("{what}: {err:?}"),
+    }
+}
+
+/// `storage[i] = v` through `Vec::index_mut` stores a new item pointer
+/// (`rlist.py` `ll_setitem_fast` / `ll_vec_setitem_fast`). It does not
+/// field-write the instance the old slot pointed at.
+#[test]
+fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
+    let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    assert_index_mut_slot_write_is_item_store(
+        crate::test_support::lower_function(&llbc, "write_copy_struct_slot"),
+        "write_copy_struct_slot",
+        true,
+    );
+}
+
+/// `engine::<Impl>::set` is `marks[i] = Optioned::some(x)`: IndexMut then
+/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast`)
+/// or declines; it does not field-write the instance.
+#[test]
+fn engine_set_index_mut_slot_write_is_item_store() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        panic!("pyre-interpreter.ullbc is missing; run python3 scripts/extract-llbc.py");
+    };
+    let mut candidates: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            fd.has_unstructured_body()
+                && fd.item_meta.name_path_str() == "rustpython_sre_engine::engine::<Impl>::set"
+        })
+        .collect();
+    if candidates.is_empty() {
+        let nearby: Vec<_> = llbc
+            .iter_fun_decls()
+            .filter(|fd| {
+                let p = fd.item_meta.name_path_str();
+                p.contains("sre_engine") && p.ends_with("::set")
+            })
+            .map(|fd| {
+                format!(
+                    "id={} body={} path={}",
+                    fd.def_id,
+                    fd.has_unstructured_body(),
+                    fd.item_meta.name_path_str()
+                )
+            })
+            .collect();
+        panic!("no rustpython_sre_engine::engine::<Impl>::set body; nearby={nearby:?}");
+    }
+    candidates.sort_by_key(|fd| fd.def_id);
+    let mut seen = 0usize;
+    for fd in &candidates {
+        let name = crate::front::mir::graph_name_of(llbc, fd);
+        assert_index_mut_slot_write_is_item_store(
+            crate::test_support::lower_fun_decl_id_with_static_addrs(
+                llbc,
+                fd.def_id,
+                crate::HostStaticAddrs::default(),
+            ),
+            &format!("{name} def_id={}", fd.def_id),
+            false,
+        );
+        seen += 1;
+    }
+    assert!(seen > 0, "no engine::<Impl>::set body");
+}
+
 fn interior_u8_array16() -> serde_json::Value {
     let u8_ty = interior_u8();
     let len = serde_json::json!([
@@ -76432,6 +76864,59 @@ fn graph_whole_input<'a>(graph: &'a FunctionGraph, n: usize, dump: &str) -> &'a 
         .unwrap_or_else(|| panic!("Input Whole({n}); ops=\n{dump}"))
 }
 
+fn graph_normal_return_value<'a>(graph: &'a FunctionGraph, dump: &str) -> &'a Variable {
+    graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.exits.iter().find_map(|exit| {
+                (exit.target == graph.returnblock)
+                    .then(|| exit.args.first().and_then(LinkArg::as_variable))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| panic!("normal return value; ops=\n{dump}"))
+}
+
+/// `offset` is defined by `ConstInt(0)` (`emit_raw_cell_store`).
+fn raw_store_offset_is_zero(graph: &FunctionGraph, offset: &Variable) -> bool {
+    fn const_int_defining(
+        graph: &FunctionGraph,
+        var: &Variable,
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> Option<i64> {
+        if !seen.insert(var.id()) {
+            return None;
+        }
+        if let Some(op) = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(var))
+        {
+            return match &op.kind {
+                OpKind::ConstInt(n) => Some(*n),
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    const_int_defining(graph, operand, seen)
+                }
+                _ => None,
+            };
+        }
+        graph.blocks.iter().find_map(|block| {
+            let slot = block.inputargs.iter().position(|arg| arg == var)?;
+            graph.blocks.iter().find_map(|pred| {
+                pred.exits.iter().find_map(|link| {
+                    (link.target == block.id)
+                        .then(|| link.args.get(slot).and_then(LinkArg::as_variable))
+                        .flatten()
+                        .and_then(|src| const_int_defining(graph, src, seen))
+                })
+            })
+        })
+    }
+    const_int_defining(graph, offset, &mut std::collections::HashSet::new()) == Some(0)
+}
+
 /// Identity / SSI inputarg walk from `var` back to `root`. A raising
 /// `direct_ptradd` puts the slot and the add result on the successor
 /// as inputargs (`ssa.py` `SSA_to_SSI`).
@@ -76494,9 +76979,9 @@ fn var_traces_to_identity(graph: &FunctionGraph, var: &Variable, root: &Variable
     visit(graph, var, root, &mut std::collections::HashSet::new())
 }
 
-/// One pointer-width `RawStore` whose base is the slot-address input
-/// and whose value is the `direct_ptradd` result, or `cast_ptr_to_int`
-/// of that result.
+/// One pointer-width `RawStore` whose base is the slot-address input,
+/// whose offset is `ConstInt(0)`, and whose value is the `direct_ptradd`
+/// result, or `cast_ptr_to_int` of that result.
 fn assert_raw_store_of_ptradd_through_slot(graph: &FunctionGraph) {
     let ops = graph_ops(graph);
     let dump = dump_graph_ops(graph);
@@ -76520,17 +77005,153 @@ fn assert_raw_store_of_ptradd_through_slot(graph: &FunctionGraph) {
     let found = ops.iter().any(|op| match &op.kind {
         OpKind::RawStore {
             base,
+            offset,
             value,
             item_ty: ValueType::Int,
             itemsize: 8,
             ..
-        } if var_traces_to_identity(graph, base, slot) => value_from_ptradd(value),
+        } if var_traces_to_identity(graph, base, slot)
+            && raw_store_offset_is_zero(graph, offset) =>
+        {
+            value_from_ptradd(value)
+        }
         _ => false,
     });
     assert!(
         found,
-        "one pointer-width RawStore of the ptradd result through the slot input; ops=\n{dump}"
+        "one pointer-width RawStore of the ptradd result through the slot input at offset 0; ops=\n{dump}"
     );
+}
+
+fn assert_successor_pointer_word_field_cleanup(
+    graph: &FunctionGraph,
+    succ_id: usize,
+    cell: &Variable,
+    field: &str,
+    label: &str,
+) {
+    let ops: Vec<_> = graph.blocks[succ_id].operations.iter().collect();
+    let dump = ops
+        .iter()
+        .map(|op| format!("{:?}", op.kind))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load_at = ops
+        .iter()
+        .position(|op| match &op.kind {
+            OpKind::RawLoad {
+                base,
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            } if aliases_scoped_raw_cell(graph, base, cell) => true,
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("{label} successor reloads the pointer-word cell; ops=\n{dump}"));
+    let loaded = ops[load_at]
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label} successor RawLoad result; ops=\n{dump}"));
+    let casted = typed_cast_int_to_ptr_of_reload(&ops, loaded, &dump);
+    let write = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::FieldWrite { field: f, .. } if f.name == field))
+        .unwrap_or_else(|| panic!("{label} successor writes {field}; ops=\n{dump}"));
+    let OpKind::FieldWrite { value, .. } = &write.kind else {
+        unreachable!("filtered to FieldWrite");
+    };
+    let written = value
+        .as_variable()
+        .unwrap_or_else(|| panic!("{label} successor FieldWrite value; ops=\n{dump}"));
+    assert!(
+        var_traces_to_identity(graph, written, &casted),
+        "{label} successor writes the typed cast of that successor's reload to {field}; ops=\n{dump}"
+    );
+}
+
+fn block_raw_frees_cell(graph: &FunctionGraph, block_id: usize, cell: &Variable) -> bool {
+    graph.blocks[block_id]
+        .operations
+        .iter()
+        .any(|op| match &op.kind {
+            OpKind::RawFree { ptr } => aliases_scoped_raw_cell(graph, ptr, cell),
+            _ => false,
+        })
+}
+
+/// Every path from `start` to `exit` contains a `RawFree` of `cell`
+/// (through link renamings). The `exit` block itself is included.
+fn assert_cell_freed_on_every_path_to_exit(
+    graph: &FunctionGraph,
+    start: usize,
+    exit: crate::model::BlockId,
+    cell: &Variable,
+    label: &str,
+) {
+    let mut reached = false;
+    fn cell_on_link(graph: &FunctionGraph, link: &crate::model::Link, cell: &Variable) -> Variable {
+        for (i, arg) in link.args.iter().enumerate() {
+            let Some(v) = arg.as_variable() else {
+                continue;
+            };
+            if v != cell {
+                continue;
+            }
+            if let Some(renamed) = graph.blocks[link.target.0].inputargs.get(i) {
+                return renamed.clone();
+            }
+        }
+        cell.clone()
+    }
+    fn walk(
+        graph: &FunctionGraph,
+        block: usize,
+        exit: crate::model::BlockId,
+        cell: &Variable,
+        seen_free: bool,
+        stack: &mut Vec<usize>,
+        reached: &mut bool,
+        label: &str,
+    ) {
+        if stack.contains(&block) {
+            return;
+        }
+        let seen_free = seen_free || block_raw_frees_cell(graph, block, cell);
+        if graph.blocks[block].id == exit {
+            *reached = true;
+            assert!(
+                seen_free,
+                "{label} path reaches {exit:?} without RawFree of the function-scope cell"
+            );
+            return;
+        }
+        stack.push(block);
+        for link in &graph.blocks[block].exits {
+            let next_cell = cell_on_link(graph, link, cell);
+            walk(
+                graph,
+                link.target.0,
+                exit,
+                &next_cell,
+                seen_free,
+                stack,
+                reached,
+                label,
+            );
+        }
+        stack.pop();
+    }
+    walk(
+        graph,
+        start,
+        exit,
+        cell,
+        false,
+        &mut Vec::new(),
+        &mut reached,
+        label,
+    );
+    assert!(reached, "{label} successor does not reach {exit:?}");
 }
 
 /// Specialized `f(&mut *const u8)`: ScalarAddress(Raw) input, pointer-word
@@ -76657,14 +77278,17 @@ fn mut_raw_pointer_local_borrow_is_copied_in_and_out() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, src),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, src)
+            }
             _ => false,
         }),
-        "copy-in RawStore of src (or cast_ptr_to_int of src) before the call; ops=\n{dump}"
+        "copy-in RawStore of src (or cast_ptr_to_int of src) at offset 0 before the call; ops=\n{dump}"
     );
     assert!(
         ops[call_at + 1..].iter().any(|op| matches!(
@@ -76751,14 +77375,17 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, field_p),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, field_p)
+            }
             _ => false,
         }),
-        "copy-in RawStore of the FieldRead of p (or cast_ptr_to_int of it); ops=\n{dump}"
+        "copy-in RawStore of the FieldRead of p (or cast_ptr_to_int of it) at offset 0; ops=\n{dump}"
     );
     assert!(
         ops[call_at + 1..].iter().any(|op| matches!(
@@ -76783,11 +77410,7 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
     );
 }
 
-/// `f(&mut cursor.p)` then catch: copy-out FieldWrite of `p` and the
-/// cell RawLoad run on both LastException successors (`rdtoa.strtod`
-/// `finally` / `FinallyBlock.handle`).
-#[test]
-fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
+fn lower_mut_raw_pointer_field_borrow_caller() -> (FunctionGraph, Variable) {
     let elem_ty = interior_u8();
     let ptr_ty = interior_raw_const(elem_ty.clone());
     let llbc = llbc_with_types(
@@ -76799,10 +77422,15 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
             ptr_add_opaque(2, true, ptr_ty),
         ],
     );
-    let (mut graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
+    let (graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
         .expect("lower f(&mut cursor.p)");
-    let dump = dump_graph_ops(&graph);
-    let (call_block, r) = graph
+    let cell = assert_scoped_raw_cell(&graph).clone();
+    (graph, cell)
+}
+
+fn field_borrow_call_block(graph: &FunctionGraph) -> (usize, Variable) {
+    let dump = dump_graph_ops(graph);
+    graph
         .blocks
         .iter()
         .enumerate()
@@ -76814,7 +77442,34 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
                 _ => None,
             })
         })
-        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"))
+}
+
+fn assert_function_scope_field_cleanup_on_call_successors(
+    graph: &FunctionGraph,
+    cell: &Variable,
+    normal_id: usize,
+    exc_id: usize,
+) {
+    for (label, succ_id) in [("normal", normal_id), ("exception", exc_id)] {
+        assert_successor_pointer_word_field_cleanup(graph, succ_id, cell, "p", label);
+        assert!(
+            !block_raw_frees_cell(graph, succ_id, cell),
+            "{label} successor must not RawFree a function-scope cell"
+        );
+    }
+}
+
+/// `f(&mut cursor.p)` then catch: copy-out FieldWrite of `p` and the
+/// cell RawLoad run on both LastException successors (`rdtoa.strtod`
+/// `finally` / `FinallyBlock.handle`). The function-scope cell is not
+/// freed per call; it is freed on the normal return path. The
+/// exceptional exit is not covered.
+#[test]
+fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
+    let (mut graph, cell) = lower_mut_raw_pointer_field_borrow_caller();
+    let dump = dump_graph_ops(&graph);
+    let (call_block, r) = field_borrow_call_block(&graph);
     crate::front::result_exc::catch_and_rewrap(
         &mut graph,
         call_block,
@@ -76846,6 +77501,8 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
     let [normal, exc] = call.exits.as_slice() else {
         panic!("normal and exception exits");
     };
+    let normal_id = normal.target.0;
+    let exc_id = exc.target.0;
     assert!(
         exc.last_exception.is_some() && exc.last_exc_value.is_some(),
         "exception metadata is preserved: {exc:?}"
@@ -76857,37 +77514,8 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
         "raising result cannot flow into the exception link: {:?}",
         exc.args
     );
-    for (label, succ) in [
-        ("normal", &graph.blocks[normal.target.0]),
-        ("exception", &graph.blocks[exc.target.0]),
-    ] {
-        assert!(
-            succ.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::RawLoad {
-                    item_ty: ValueType::Int,
-                    itemsize: 8,
-                    ..
-                }
-            )),
-            "{label} successor reloads the pointer-word cell; ops={:?}",
-            succ.operations
-                .iter()
-                .map(|op| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            succ.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "p"
-            )),
-            "{label} successor writes cursor.p; ops={:?}",
-            succ.operations
-                .iter()
-                .map(|op| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-    }
+    assert_function_scope_field_cleanup_on_call_successors(&graph, &cell, normal_id, exc_id);
+    assert_cell_freed_on_every_path_to_exit(&graph, normal_id, graph.returnblock, &cell, "normal");
 }
 
 /// Caller of `f(&mut cursor.p)` annotates: write-back of the reloaded
@@ -77095,34 +77723,24 @@ fn mut_raw_pointer_alias_param_writeback_uses_function_scope_cell() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, src),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, src)
+            }
             _ => false,
         }),
-        "input pointer initializes the cell; ops=\n{dump}"
+        "input pointer initializes the cell at offset 0; ops=\n{dump}"
     );
     let loaded = post_call_raw_pointer_word_load(&ops, call_at, &graph, cell, &dump);
     let casted = typed_cast_int_to_ptr_of_reload(&ops[call_at + 1..], loaded, &dump);
+    let returned = graph_normal_return_value(&graph, &dump);
     assert!(
-        ops.iter().any(|op| match &op.kind {
-            OpKind::Call { args, .. } if op.result.as_ref() != Some(&casted) => {
-                args.iter().any(|arg| arg.as_variable() == Some(&casted))
-            }
-            OpKind::RawStore { value, .. } => value == &casted,
-            OpKind::FieldWrite { value, .. } => value.as_variable() == Some(&casted),
-            _ => false,
-        }) || graph.blocks.iter().any(|block| {
-            block.inputargs.iter().any(|var| var == &casted)
-                || block.exits.iter().any(|link| {
-                    link.args
-                        .iter()
-                        .any(|arg| arg.as_variable() == Some(&casted))
-                })
-        }),
-        "p after the call is the typed cast_int_to_ptr of the reloaded word; ops=\n{dump}"
+        var_traces_to_identity(&graph, returned, loaded),
+        "the normal return traces to the post-call cell reload (through {casted:?}); returned={returned:?}; ops=\n{dump}"
     );
 }
 
@@ -77234,16 +77852,19 @@ fn mut_raw_pointer_nested_forward_reborrow_keeps_outer_address() {
         setter_ops.iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if aliases_scoped_raw_cell(setter_graph, base, setter_slot) => {
+            } if aliases_scoped_raw_cell(setter_graph, base, setter_slot)
+                && raw_store_offset_is_zero(setter_graph, offset) =>
+            {
                 raw_word_from_pointer(&setter_ops, value, setter_q_in)
             }
             _ => false,
         }),
-        "setter stores Q through the outer address; ops=\n{setter_dump}"
+        "setter stores Q through the outer address at offset 0; ops=\n{setter_dump}"
     );
     let caller_ops = graph_ops(&caller);
     let caller_dump = dump_graph_ops(&caller);
@@ -77269,6 +77890,19 @@ fn mut_raw_pointer_nested_forward_reborrow_keeps_outer_address() {
             .and_then(LinkArg::as_variable)
             .is_some_and(|arg| arg == caller_q || raw_word_from_pointer(&caller_ops, arg, caller_q)),
         "caller passes Q through to forward; ops=\n{caller_dump}"
+    );
+    let forward_at = caller_ops
+        .iter()
+        .position(|op| std::ptr::eq(*op, *forward_call))
+        .expect("forward call index");
+    let loaded =
+        post_call_raw_pointer_word_load(&caller_ops, forward_at, &caller, cell, &caller_dump);
+    let casted =
+        typed_cast_int_to_ptr_of_reload(&caller_ops[forward_at + 1..], loaded, &caller_dump);
+    let returned = graph_normal_return_value(&caller, &caller_dump);
+    assert!(
+        var_traces_to_identity(&caller, returned, loaded),
+        "the normal return traces to the post-call cell reload (through {casted:?}); returned={returned:?}; ops=\n{caller_dump}"
     );
 }
 
