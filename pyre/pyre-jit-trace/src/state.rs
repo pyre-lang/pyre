@@ -4555,9 +4555,12 @@ pub fn pyobject_gcarray_descr() -> DescrRef {
 /// `_cache_array` slot first.
 ///
 /// `packed_cache_key` is `BhDescr::Array.type_id` (`descr.py get_array_descr`
-/// `cache[ARRAY]`). LIST_INT/FLOAT/OBJ identities already hash to the same
-/// key as `path_hash` of those names; a `DICTENTRYARRAY` uses the packed
-/// interned key so the runtime slot is the one the codewriter stamped.
+/// `cache[ARRAY]`). The LIST_* singleton is that ARRAY only when the packed
+/// key is 0 (legacy dump) or `interned_array_gccache_key` of that LIST_*
+/// name; any other packed id is a different ARRAY even if the dump spelling
+/// canonicalizes to a LIST_* name (`interned_array_gccache_key_of`). A
+/// `DICTENTRYARRAY` uses the packed interned key so the runtime slot is the
+/// one the codewriter stamped.
 pub(crate) fn runtime_gcarray_descr(
     array_type_id: &str,
     packed_cache_key: u64,
@@ -4565,6 +4568,13 @@ pub(crate) fn runtime_gcarray_descr(
     use majit_jitcode::codewriter::jtransform as jt;
     let canonical = jt::canonical_array_type_id(array_type_id);
     match canonical.as_ref() {
+        jt::LIST_INT_ITEMS_ARRAY | jt::LIST_FLOAT_ITEMS_ARRAY | jt::LIST_OBJ_ITEMS_ARRAY
+            if packed_cache_key != 0
+                && packed_cache_key
+                    != majit_ir::descr::interned_array_gccache_key(canonical.as_ref()) =>
+        {
+            None
+        }
         jt::LIST_INT_ITEMS_ARRAY => Some(int_gcarray_descr()),
         jt::LIST_FLOAT_ITEMS_ARRAY => Some(float_gcarray_descr()),
         jt::LIST_OBJ_ITEMS_ARRAY => Some(pyobject_gcarray_descr()),

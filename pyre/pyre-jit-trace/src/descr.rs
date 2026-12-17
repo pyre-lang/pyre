@@ -140,6 +140,11 @@ pub struct PyreFieldDescr {
 /// item type), not a registry key. Producers that disagree on the bit
 /// must disagree on `array_type_id`; a cache-hit mismatch is a
 /// producer bug.
+///
+/// `cache_key` is `array_cache_key` (`descr.py get_array_descr`
+/// `_cache_array[ARRAY]`): packed `BhDescr::Array.type_id` wins when
+/// nonzero, else the dump spelling. Two packed ids that share one
+/// spelling are two ARRAYs and must not share a descr.
 #[derive(Hash, Eq, PartialEq, Clone)]
 struct ArrayDescrKey {
     base_size: usize,
@@ -150,6 +155,7 @@ struct ArrayDescrKey {
     len_offset: Option<usize>,
     array_type_id: Option<String>,
     is_gc_managed: bool,
+    cache_key: u64,
 }
 
 static NEXT_ARRAY_DESCR_ID: AtomicU32 = AtomicU32::new(0);
@@ -275,6 +281,14 @@ fn get_or_create_array_descr_with_full_id(
     is_gc_managed: bool,
     packed_cache_key: u64,
 ) -> DescrRef {
+    // Packed `BhDescr::Array.type_id` is `cpu.arraydescrof`'s cache
+    // key (`descr.py get_array_descr` `_cache_array[ARRAY]`). Dump
+    // spelling is not that ARRAY and is not a second gccache slot.
+    // Consult `_cache_array` whenever the derived key is non-zero —
+    // dispatch may have interned under `array_type_id` with
+    // `packed_cache_key == 0`.
+    let cache_key =
+        majit_ir::descr::array_cache_key(packed_cache_key, array_type_id.as_deref(), type_id);
     let key = ArrayDescrKey {
         base_size,
         item_size,
@@ -284,16 +298,9 @@ fn get_or_create_array_descr_with_full_id(
         len_offset,
         array_type_id,
         is_gc_managed,
+        cache_key,
     };
     let mut cache = ARRAY_DESCR_REGISTRY.lock();
-    // Packed `BhDescr::Array.type_id` is `cpu.arraydescrof`'s cache
-    // key (`descr.py get_array_descr` `_cache_array[ARRAY]`). Dump
-    // spelling is not that ARRAY and is not a second gccache slot.
-    // Consult `_cache_array` whenever the derived key is non-zero —
-    // dispatch may have interned under `array_type_id` with
-    // `packed_cache_key == 0`.
-    let cache_key =
-        majit_ir::descr::array_cache_key(packed_cache_key, key.array_type_id.as_deref(), type_id);
     if let Some(existing) = cache.get(&key) {
         debug_assert_eq!(
             load_is_acquire,
@@ -18350,6 +18357,140 @@ mod tests {
             via_object.as_array_descr().unwrap().type_id(),
             PY_OBJECT_ARRAY_GC_TYPE_ID
         );
+    }
+
+    fn mismatching_list_items_packed(atid: &str, tag: &str) -> u64 {
+        let packed = majit_ir::descr::path_hash(&format!(
+            "pyre_jit_trace::descr::tests::list_items_packed_mismatch::{atid}::{tag}"
+        ));
+        let name_key = majit_ir::descr::interned_array_gccache_key(atid);
+        assert_ne!(packed, 0);
+        assert_ne!(packed, name_key);
+        packed
+    }
+
+    fn list_items_array_bh(
+        atid: &str,
+        packed: u64,
+        token: &pyre_object::ArrayToken,
+        item_type: Type,
+        is_item_signed: bool,
+        ei_index: u32,
+    ) -> majit_jitcode::jitcode::BhDescr {
+        majit_jitcode::jitcode::BhDescr::Array {
+            base_size: token.base_size,
+            itemsize: token.item_size,
+            len_offset: Some(token.len_offset),
+            type_id: packed,
+            gc_type_id: 0,
+            item_type,
+            is_array_of_pointers: item_type == Type::Ref,
+            is_array_of_structs: false,
+            is_item_signed,
+            is_gc_managed: true,
+            ei_index,
+            array_type_id: Some(atid.to_string()),
+            interior_fields: Vec::new(),
+            load_is_acquire: false,
+        }
+    }
+
+    /// `descr.py get_array_descr` keys `_cache_array` on the ARRAY lltype
+    /// (`interned_array_gccache_key_of`). A LIST_* dump spelling with a
+    /// packed key that is not that ARRAY's name key is a different ARRAY.
+    #[test]
+    fn runtime_gcarray_descr_mismatching_packed_key_is_not_the_list_items_singleton() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_jitcode::codewriter::jtransform::{LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY};
+        let cases = [
+            (LIST_OBJ_ITEMS_ARRAY, crate::state::pyobject_gcarray_descr()),
+            (LIST_INT_ITEMS_ARRAY, crate::state::int_gcarray_descr()),
+        ];
+        for (atid, singleton) in cases {
+            let name_key = majit_ir::descr::interned_array_gccache_key(atid);
+            assert!(Arc::ptr_eq(
+                &crate::state::runtime_gcarray_descr(atid, 0)
+                    .expect("packed 0 is the list-items ARRAY"),
+                &singleton,
+            ));
+            assert!(Arc::ptr_eq(
+                &crate::state::runtime_gcarray_descr(atid, name_key)
+                    .expect("name key is the list-items ARRAY"),
+                &singleton,
+            ));
+            let packed = mismatching_list_items_packed(atid, "runtime");
+            assert_ne!(packed, singleton.as_array_descr().unwrap().cache_key());
+            match crate::state::runtime_gcarray_descr(atid, packed) {
+                None => {}
+                Some(descr) => assert!(
+                    !Arc::ptr_eq(&descr, &singleton),
+                    "{atid} mismatching packed key must not be the list-items singleton"
+                ),
+            }
+        }
+    }
+
+    /// Restoring a non-struct `BhDescr::Array` whose spelling is a LIST_*
+    /// name but whose packed `type_id` is a different ARRAY must mint a
+    /// descr keyed on that packed id (`descr.py get_array_descr`) and
+    /// must not `set_ei_index` on the list-items singleton
+    /// (`effectinfo.py`).
+    #[test]
+    fn make_descr_from_bh_list_items_mismatching_packed_key_is_not_the_singleton() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_jitcode::codewriter::jtransform::{LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY};
+        let cases = [
+            (
+                LIST_OBJ_ITEMS_ARRAY,
+                &pyre_object::ITEMS_BLOCK_TOKEN,
+                Type::Ref,
+                false,
+                crate::state::pyobject_gcarray_descr(),
+            ),
+            (
+                LIST_INT_ITEMS_ARRAY,
+                &pyre_object::TYPED_ITEMS_BLOCK_INT_TOKEN,
+                Type::Int,
+                true,
+                crate::state::int_gcarray_descr(),
+            ),
+        ];
+        for (i, (atid, token, item_type, is_item_signed, singleton)) in
+            cases.into_iter().enumerate()
+        {
+            let ei_before = singleton.get_ei_index();
+            let packed_a = mismatching_list_items_packed(atid, "restore_a");
+            let packed_b = mismatching_list_items_packed(atid, "restore_b");
+            assert_ne!(packed_a, packed_b);
+            assert_ne!(packed_a, singleton.as_array_descr().unwrap().cache_key());
+            assert_ne!(packed_b, singleton.as_array_descr().unwrap().cache_key());
+            let ei_a = 7101 + i as u32 * 10;
+            let ei_b = ei_a + 1;
+            let a = make_descr_from_bh(&list_items_array_bh(
+                atid,
+                packed_a,
+                token,
+                item_type,
+                is_item_signed,
+                ei_a,
+            ));
+            let b = make_descr_from_bh(&list_items_array_bh(
+                atid,
+                packed_b,
+                token,
+                item_type,
+                is_item_signed,
+                ei_b,
+            ));
+            assert!(!Arc::ptr_eq(&a, &singleton));
+            assert!(!Arc::ptr_eq(&b, &singleton));
+            assert!(!Arc::ptr_eq(&a, &b));
+            assert_eq!(a.as_array_descr().unwrap().cache_key(), packed_a);
+            assert_eq!(b.as_array_descr().unwrap().cache_key(), packed_b);
+            assert_eq!(a.get_ei_index(), ei_a);
+            assert_eq!(b.get_ei_index(), ei_b);
+            assert_eq!(singleton.get_ei_index(), ei_before);
+        }
     }
 }
 
