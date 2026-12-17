@@ -666,8 +666,12 @@ pub(crate) fn pyerror_convert_error_to_exc_object(
 
 /// `W_CType.cast`.
 #[pyre_macros::gc_roots]
-pub fn cast(w_ctype: PyObjectRef, w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctype_arg(w_ctype)?;
+pub fn cast(mut w_ctype: PyObjectRef, mut w_ob: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_ob]);
+    let ct = ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
+    w_ob = roots.get(ctype_slot + 1);
     match ct.kind {
         _ if ct.is_ptr_or_array() => super::ctypeptr::cast(w_ctype, w_ob),
         _ if ct.is_primitive() => super::ctypeprim::cast(w_ctype, w_ob),
@@ -686,11 +690,16 @@ pub fn newp(w_ctype: PyObjectRef, w_init: PyObjectRef) -> Result<PyObjectRef, Py
 /// `W_CType.newp(w_init, allocator)`.
 #[pyre_macros::gc_roots]
 pub fn newp_with_allocator(
-    w_ctype: PyObjectRef,
-    w_init: PyObjectRef,
-    w_allocator: PyObjectRef,
+    mut w_ctype: PyObjectRef,
+    mut w_init: PyObjectRef,
+    mut w_allocator: PyObjectRef,
 ) -> Result<PyObjectRef, PyError> {
-    let ct = ctype_arg(w_ctype)?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_init, w_allocator]);
+    let ct = ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
+    w_init = roots.get(ctype_slot + 1);
+    w_allocator = roots.get(ctype_slot + 2);
     match ct.kind {
         KIND_POINTER => super::ctypeptr::pointer_newp(w_ctype, w_init, w_allocator),
         KIND_ARRAY => super::ctypeptr::array_newp(w_ctype, w_init, w_allocator),
@@ -756,8 +765,12 @@ pub unsafe fn nonzero(ct: &W_CType, cdata: *const u8) -> Result<bool, PyError> {
 
 /// `W_CType.add` — pointer arithmetic on a cdata.
 #[pyre_macros::gc_roots]
-pub fn add(w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
-    let ct = ctype_arg(w_ctype)?;
+pub fn add(mut w_ctype: PyObjectRef, cdata: *mut u8, i: i64) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.base();
+    let _ = roots.pin_root(w_ctype);
+    let ct = ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
     match ct.kind {
         KIND_POINTER | KIND_ARRAY => super::ctypeptr::add(w_ctype, cdata, i),
         _ => Err(PyError::type_error(format!(
@@ -857,8 +870,12 @@ pub fn unexpected_string_argument(ct: &W_CType) -> PyError {
 /// `W_CType.get_vararg_type` — the type an argument is promoted to when it
 /// is passed through `...`.
 #[pyre_macros::gc_roots]
-pub fn get_vararg_type(w_ctype: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let ct = ctype_arg(w_ctype)?;
+pub fn get_vararg_type(mut w_ctype: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.base();
+    let _ = roots.pin_root(w_ctype);
+    let ct = ctype_arg(roots.get(ctype_slot))?;
+    w_ctype = roots.get(ctype_slot);
     match ct.kind {
         KIND_ARRAY => Ok(ct.ctptr),
         KIND_PRIM_CHAR | KIND_PRIM_UNICHAR => super::newtype::new_primitive_type("int"),

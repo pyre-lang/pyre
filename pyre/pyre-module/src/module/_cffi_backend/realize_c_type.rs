@@ -545,19 +545,23 @@ fn realize_c_struct_or_union(w_ffi: PyObjectRef, sindex: isize) -> Result<PyObje
         } else {
             newtype::new_struct_type(&name)
         };
+        let x_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(x);
         if c_flags & parse_c_type::CffiTypeFlags::OPAQUE.bits() == 0 {
             assert!(first_field >= 0);
-            let ct = ctypeobj::ctype_arg(x)?;
+            let ct = ctypeobj::ctype_arg(roots.get(x_slot))?;
             ctypeobj::set_size(ct, signed_size(s.size));
             ct.align = s.alignment as i64;
             ct.lazy_ffi = roots.get(ffi_slot);
             ct.lazy_sindex = sindex as i64;
-            pyre_object::gc_hook::try_gc_write_barrier_managed(x as pyre_object::gc_hook::GCREF);
+            pyre_object::gc_hook::try_gc_write_barrier_managed(
+                roots.get(x_slot) as pyre_object::gc_hook::GCREF
+            );
             lazy = true;
         } else {
             assert!(first_field < 0);
         }
-        x
+        roots.get(x_slot)
     } else {
         assert!(first_field < 0);
         let Some(x) = fetch_external_struct_or_union(&s, roots.get(ffi_slot))? else {
@@ -571,7 +575,9 @@ fn realize_c_struct_or_union(w_ffi: PyObjectRef, sindex: isize) -> Result<PyObje
                 c_string(s.name)
             )));
         };
-        let ct = ctypeobj::ctype_arg(x)?;
+        let x_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(x);
+        let ct = ctypeobj::ctype_arg(roots.get(x_slot))?;
         if c_flags & parse_c_type::CffiTypeFlags::OPAQUE.bits() == 0 && ct.size < 0 {
             let kind = if c_flags & parse_c_type::CffiTypeFlags::UNION.bits() != 0 {
                 "union"
@@ -583,7 +589,7 @@ fn realize_c_struct_or_union(w_ffi: PyObjectRef, sindex: isize) -> Result<PyObje
                 "'{kind} {name}' is opaque in the ffi.include(), but no longer in the ffi doing the include (workaround: don't use ffi.include() but duplicate the declarations of everything using {kind} {name})"
             )));
         }
-        x
+        roots.get(x_slot)
     };
     let x_slot = ffi_slot + 1;
     let x = roots.pin_root(x);
@@ -828,7 +834,7 @@ pub fn do_realize_lazy_struct(w_ctype: PyObjectRef) -> Result<(), PyError> {
     let old_size = ctypeobj::ctype_arg(roots.get(ctype_slot))?.size;
     let old_align = ctypeobj::ctype_arg(roots.get(ctype_slot))?.align;
     ctypeobj::set_size(ctypeobj::ctype_arg(roots.get(ctype_slot))?, -1);
-    if let Err(error) = newtype::complete_struct_or_union(
+    if let Err(mut error) = newtype::complete_struct_or_union(
         roots.get(ctype_slot),
         roots.get(fields_slot),
         signed_size(s.size),
@@ -836,9 +842,11 @@ pub fn do_realize_lazy_struct(w_ctype: PyObjectRef) -> Result<(), PyError> {
         sflags,
         0,
     ) {
+        let err_slot = error.pin(&roots);
         let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
         ctypeobj::set_size(ct, old_size);
         ct.align = old_align;
+        error.reload(&roots, err_slot);
         return Err(error);
     }
     let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;

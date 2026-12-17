@@ -261,9 +261,14 @@ unsafe fn convert_result(
     ll_res: *mut u8,
     w_res: PyObjectRef,
 ) -> Result<(), PyError> {
+    // `function_ctype` / `ctype_arg` can collect (`oefmt` / `to_exc_object`);
+    // `gct_direct_call` roots `w_res` across those calls (`shadowstack.py`).
+    let roots = pyre_object::gc_roots::push_roots();
+    let res_slot = roots.base();
+    let _ = roots.pin_root(w_res);
     let functype = function_ctype(callback_arg(w_callback)?.ctype)?;
     let fresult = ctypeobj::ctype_arg(functype.ctitem)?;
-    unsafe { convert_from_object_fficallback(fresult, ll_res, w_res) }
+    unsafe { convert_from_object_fficallback(fresult, ll_res, roots.get(res_slot)) }
 }
 
 /// `convert_from_object_fficallback(..., encode_result_for_libffi=True)`.

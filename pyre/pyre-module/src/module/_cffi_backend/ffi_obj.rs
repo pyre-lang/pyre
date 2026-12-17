@@ -525,14 +525,14 @@ fn ffi_addressof(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let mut w_ctype = ffi_type(roots.get(base), roots.get(base + 1), ACCEPT_CDATA)?;
     let mut offset = 0;
     if args.len() == 2 {
-        let ct = ctypeobj::ctype_arg(w_ctype)?;
+        let ct = pyre_object::with_roots!(w_ctype => ctypeobj::ctype_arg(w_ctype))?;
         if !ct.is_struct_or_union() && ct.kind != ctypeobj::KIND_ARRAY {
             return Err(PyError::type_error(
                 "expected a cdata struct/union/array object",
             ));
         }
     } else {
-        let ct = ctypeobj::ctype_arg(w_ctype)?;
+        let ct = pyre_object::with_roots!(w_ctype => ctypeobj::ctype_arg(w_ctype))?;
         if !ct.is_struct_or_union()
             && ct.kind != ctypeobj::KIND_ARRAY
             && ct.kind != ctypeobj::KIND_POINTER
@@ -893,8 +893,9 @@ fn ffi_sizeof(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
         let size = pyre_object::with_roots!(w_ctype => cdataobj::cdata_sizeof(a[1]))?;
         (w_ctype, size)
     } else {
-        let w_ctype = ffi_type(a[0], a[1], ACCEPT_ALL)?;
-        (w_ctype, ctypeobj::ctype_arg(w_ctype)?.size)
+        let mut w_ctype = ffi_type(a[0], a[1], ACCEPT_ALL)?;
+        let size = pyre_object::with_roots!(w_ctype => ctypeobj::ctype_arg(w_ctype))?.size;
+        (w_ctype, size)
     };
     if size < 0 {
         return Err(ffi_error(format!(

@@ -41,17 +41,21 @@ fn wrapper_arg(w_wrapper: PyObjectRef) -> Result<&'static mut W_FunctionWrapper,
 }
 
 pub fn new_function_wrapper(
-    w_ffi: PyObjectRef,
+    mut w_ffi: PyObjectRef,
     fnptr: usize,
     directfnptr: usize,
-    w_rawfunctype: PyObjectRef,
+    mut w_rawfunctype: PyObjectRef,
     fnname: &str,
     modulename: &str,
 ) -> Result<PyObjectRef, PyError> {
     let _ = function_wrapper_type();
+    let ctype = pyre_object::with_roots!(w_ffi, w_rawfunctype => {
+        let raw = W_RawFuncType::from_obj(w_rawfunctype)
+            .ok_or_else(|| PyError::system_error("expected a raw function type"))?;
+        ctypeobj::ctype_arg(raw.nostruct_ctype)
+    })?;
     let raw = W_RawFuncType::from_obj(w_rawfunctype)
         .ok_or_else(|| PyError::system_error("expected a raw function type"))?;
-    let ctype = ctypeobj::ctype_arg(raw.nostruct_ctype)?;
     assert_eq!(ctype.kind, ctypeobj::KIND_FUNC);
     assert!(ctype.cif_descr != 0);
     if !raw.nostruct_locs.is_null() {

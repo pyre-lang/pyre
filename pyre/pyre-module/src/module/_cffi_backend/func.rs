@@ -166,8 +166,10 @@ pub fn alignof(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
 
 /// `func.py getcname`.
 pub fn getcname(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
-    let ct = ctypeobj::ctype_arg(args[0])?;
-    let replace_with = pyre_interpreter::baseobjspace::text_w(args[1])?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(args);
+    let ct = ctypeobj::ctype_arg(roots.get(base))?;
+    let replace_with = pyre_interpreter::baseobjspace::text_w(roots.get(base + 1))?;
     let (name, _) = ct.insert_name(replace_with, 0);
     Ok(pyre_object::w_str_new_managed(&name))
 }
@@ -220,10 +222,13 @@ pub fn typeoffsetof(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
 #[pyre_macros::gc_roots]
 pub fn direct_typeoffsetof(
     w_ctype: PyObjectRef,
-    w_field_or_index: PyObjectRef,
+    mut w_field_or_index: PyObjectRef,
     following: bool,
 ) -> Result<(PyObjectRef, i64), PyError> {
-    let ct = ctypeobj::ctype_arg(w_ctype)?;
+    let roots = pyre_object::gc_roots::push_roots();
+    let ctype_slot = roots.pin_roots(&[w_ctype, w_field_or_index]);
+    let ct = ctypeobj::ctype_arg(roots.get(ctype_slot))?;
+    w_field_or_index = roots.get(ctype_slot + 1);
     if unsafe { pyre_object::unicodeobject::is_str(w_field_or_index) } {
         // `W_CTypePointer.typeoffsetof_field` reads the item's field, but
         // only for the first element of the array the pointer may be.
@@ -241,7 +246,7 @@ pub fn direct_typeoffsetof(
                 "with a field name argument, expected a struct or union ctype",
             ));
         }
-        let fieldname = pyre_interpreter::baseobjspace::text_w(w_field_or_index)?;
+        let fieldname = pyre_interpreter::baseobjspace::text_w(roots.get(ctype_slot + 1))?;
         return super::ctypestruct::typeoffsetof_field(owner, fieldname);
     }
     let Ok(index) = pyre_interpreter::baseobjspace::int_w(w_field_or_index) else {
@@ -515,7 +520,11 @@ fn from_buffer_memoryview_owner(owner: PyObjectRef) -> (PyObjectRef, bool) {
 #[pyre_macros::gc_roots]
 pub fn from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     let a = bind_entry_point(args, "from_buffer", &["ctype", "x", "require_writable"], 2)?;
-    let w_ctype = a[0];
+    let roots = pyre_object::gc_roots::push_roots();
+    let object_slot = roots.pin_roots(&[a[1], a[0], a[2]]);
+    let ctype_slot = object_slot + 1;
+    let writable_slot = object_slot + 2;
+    let w_ctype = roots.get(ctype_slot);
     let ct = ctypeobj::ctype_arg(w_ctype)?;
     if !ct.is_ptr_or_array() {
         return Err(PyError::type_error(format!(
@@ -523,16 +532,13 @@ pub fn from_buffer(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
             ct.name()
         )));
     }
-    let roots = pyre_object::gc_roots::push_roots();
-    let object_slot = roots.pin_roots(&[a[1], w_ctype]);
-    let ctype_slot = object_slot + 1;
     if unsafe { pyre_object::unicodeobject::is_str(roots.get(object_slot)) } {
         return Err(PyError::type_error(
             "from_buffer() cannot return the address of a unicode object",
         ));
     }
     let require_writable = match optional(&a, 2) {
-        Some(w) => pyre_interpreter::baseobjspace::int_w(w)? != 0,
+        Some(_) => pyre_interpreter::baseobjspace::int_w(roots.get(writable_slot))? != 0,
         None => false,
     };
     // `_fetch_as_write_buffer` / `_fetch_as_read_buffer`: `space.buffer_w`

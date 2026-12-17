@@ -185,11 +185,14 @@ fn bracket_closes_for_each_caller_shape() {
             interpreter_llbc,
             "call_function_impl_result",
         ),
-        // `do_call` n>1 is `pin_roots(args_w)` plus `get(args_slot + i)`:
-        // leftover-slice erasure takes that bracket out. `do_call_fargs`
-        // loops `pin_root` of each argument, so the depth is not a
-        // compile-time offset and the imported-crate close stays.
-        ("cffi", module_llbc, "do_call_fargs"),
+        // `pin_roots(args)` plus `get(base + i)` (cffi `do_call`,
+        // `do_call_fargs`) is a compile-time offset bracket that
+        // leftover-slice erasure takes out. `mmap_audit_new` loops
+        // `pin_root` of a fresh `w_int_new` per value -- each allocation
+        // must see the earlier ones rooted, so the run cannot be one
+        // `pin_roots` -- the depth is not a compile-time offset and the
+        // imported-crate close stays.
+        ("module", module_llbc, "mmap_audit_new"),
     ];
     for (name, load, leaf) in cases {
         let llbc = load();
