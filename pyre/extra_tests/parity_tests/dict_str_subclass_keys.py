@@ -181,4 +181,50 @@ assert s not in d, "deleted surrogate is gone"
 delattr(m, "abcd")
 assert not hasattr(m, "abcd"), "delattr dropped abcd"
 
+# A subclass of bytes, int, float or str is not the exact type a typed
+# strategy holds or rules out (`BytesDictStrategy.is_correct_type`,
+# `EmptyDictStrategy.switch_to_correct_strategy`, `_never_equal_to_string`,
+# `IntDictStrategy._never_equal_to`): its own `__hash__`/`__eq__` decide.
+subclass_calls = []
+
+
+def subclass_key(base, h, eq):
+    class Key(base):
+        def __hash__(self):
+            subclass_calls.append("h")
+            return h
+
+        def __eq__(self, other):
+            subclass_calls.append("eq")
+            return eq
+
+    return Key
+
+
+DistinctBytes = subclass_key(bytes, 7, False)
+for label, d in [("empty", {}), ("bytes", {b"a": 1})]:
+    del subclass_calls[:]
+    n = len(d)
+    d[DistinctBytes(b"a")] = 2
+    assert len(d) == n + 1, (label, len(d))
+    assert DistinctBytes(b"a") not in d, label
+    assert subclass_calls == ["h", "h", "eq"], (label, subclass_calls)
+
+del subclass_calls[:]
+equal_bytes = subclass_key(bytes, hash(b"a"), True)(b"z")
+assert {b"a": 1}.setdefault(equal_bytes, 2) == 1
+assert subclass_calls == ["h", "eq"], subclass_calls
+
+for d, key in [
+    ({"a": 1}, subclass_key(int, hash("a"), True)(5)),
+    ({"a": 1}, subclass_key(float, hash("a"), True)(0.5)),
+    ({1: 1}, subclass_key(bytes, 1, True)(b"q")),
+    ({1: 1}, subclass_key(str, 1, True)("q")),
+]:
+    hits = 0
+    for _ in range(2000):
+        hits += d.get(key, 0)
+    assert hits == 2000, (d, type(key).__mro__[1], hits)
+    assert key in d
+
 print("OK")

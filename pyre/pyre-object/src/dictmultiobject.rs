@@ -1201,9 +1201,23 @@ pub unsafe fn key_compares_by_identity(key: PyObjectRef) -> bool {
         )
 }
 
+/// `BytesDictStrategy.is_correct_type`:
+/// `space.is_w(space.type(w_obj), space.w_bytes)`. A bytes subclass keeps
+/// its own `__hash__`/`__eq__`, so it goes to the object strategy. The
+/// layout test comes first, as in `key_equality_is_builtin`: a key of
+/// another layout is never exact bytes.
+#[inline]
+unsafe fn is_exact_bytes_key(key: PyObjectRef) -> bool {
+    crate::is_bytes(key) && crate::is_exact_type(key, &crate::BYTES_TYPE)
+}
+
+/// `IntDictStrategy._never_equal_to`: the lookup type is exactly
+/// `NoneType`, `bytes` or `str`.
 #[inline]
 unsafe fn _never_equal_to_int(key: PyObjectRef) -> bool {
-    crate::is_none(key) || crate::is_bytes(key) || crate::is_str(key)
+    crate::is_none(key)
+        || is_exact_bytes_key(key)
+        || (crate::is_str(key) && crate::is_exact_type(key, &crate::STR_TYPE))
 }
 
 /// Marker error returned by checked dict operations when the key's
@@ -2886,7 +2900,11 @@ pub unsafe fn w_module_dict_switch_to_object_strategy(obj: PyObjectRef) {
 /// `key` must be a valid PyObjectRef.
 #[inline]
 pub unsafe fn _never_equal_to_string(key: PyObjectRef) -> bool {
-    crate::is_none(key) || crate::is_int(key) || crate::is_bool(key) || crate::is_float(key)
+    crate::is_none(key)
+        || (crate::is_int(key) && crate::is_exact_type(key, &crate::INT_TYPE))
+        || (crate::is_long(key) && crate::is_exact_type(key, &crate::LONG_TYPE))
+        || crate::is_bool(key)
+        || (crate::is_float(key) && crate::is_exact_type(key, &crate::FLOAT_TYPE))
 }
 
 /// `is W_ModuleDictObject` predicate.  Disambiguates `W_ModuleDictObject`
@@ -3569,7 +3587,7 @@ pub unsafe fn w_dict_lookup_checked(
         return w_dict_lookup_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Bytes) {
-        if crate::is_bytes(key) {
+        if is_exact_bytes_key(key) {
             return Ok(w_dict_lookup_bytes_strategy(obj, key));
         }
         if _never_equal_to_string(key) {
@@ -4096,7 +4114,7 @@ unsafe fn w_dict_store_checked_inner(
         return w_dict_store_object_strategy_checked_inner(obj, key, value, keyhash, hash_known);
     }
     if strategy_is(dstrategy, StrategyKind::Bytes) {
-        if crate::is_bytes(key) {
+        if is_exact_bytes_key(key) {
             w_dict_store_bytes_strategy(obj, key, value);
             return Ok(());
         }
@@ -4260,7 +4278,7 @@ pub unsafe fn w_dict_setdefault_checked(
             w_dict_set_strategy(obj, crate::dictmultiobject::object_dict_strategy_ref());
             return w_dict_object_setdefault_checked(obj, key, value);
         }
-    } else if strategy_is(dstrategy, StrategyKind::Bytes) && !crate::is_bytes(key)
+    } else if strategy_is(dstrategy, StrategyKind::Bytes) && !is_exact_bytes_key(key)
         || strategy_is(dstrategy, StrategyKind::Int) && !crate::listobject::is_plain_int1(key)
         || strategy_is(dstrategy, StrategyKind::Identity) && !key_compares_by_identity(key)
         || strategy.strategy_kind() == StrategyKind::Map
@@ -4393,7 +4411,7 @@ unsafe fn w_dict_object_setdefault_checked(
 /// `key` must be a valid PyObjectRef.
 unsafe fn pop_switches_to_object_strategy(strategy: &DictStrategyRef, key: PyObjectRef) -> bool {
     if strategy_is(strategy, StrategyKind::Bytes) {
-        return !crate::is_bytes(key) && !_never_equal_to_string(key);
+        return !is_exact_bytes_key(key) && !_never_equal_to_string(key);
     }
     if strategy_is(strategy, StrategyKind::Unicode) {
         return !crate::is_exact_type(key, &crate::STR_TYPE) && !_never_equal_to_string(key);
@@ -5480,7 +5498,7 @@ pub unsafe fn w_dict_delitem_checked(
         return w_dict_delitem_object_strategy_checked(obj, key);
     }
     if strategy_is(dstrategy, StrategyKind::Bytes) {
-        if crate::is_bytes(key) {
+        if is_exact_bytes_key(key) {
             return Ok(w_dict_delitem_bytes_strategy(obj, key));
         }
         switch_or_dict_key_error(strategy, obj)?;
@@ -8514,7 +8532,7 @@ impl EmptyDictStrategy {
     ) {
         // `:693-695 type(w_key) is self.space.StringObjectCls`
         // (Python 2 str / Python 3 bytes).
-        if crate::is_bytes(w_key) {
+        if is_exact_bytes_key(w_key) {
             self.switch_to_bytes_strategy(w_dict);
             return;
         }
@@ -8647,7 +8665,7 @@ impl EmptyKwargsDictStrategy {
         w_dict: PyObjectRef,
         w_key: PyObjectRef,
     ) {
-        if crate::is_bytes(w_key) {
+        if is_exact_bytes_key(w_key) {
             EMPTY_DICT_STRATEGY.switch_to_bytes_strategy(w_dict);
             return;
         }
@@ -9272,7 +9290,7 @@ impl DictStrategy for BytesDictStrategy {
 
     /// `dictmultiobject.py AbstractTypedStrategy.getitem`.
     unsafe fn getitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> PyObjectRef {
-        if crate::is_bytes(w_key) {
+        if is_exact_bytes_key(w_key) {
             return crate::dictmultiobject::w_dict_lookup_bytes_strategy(w_dict, w_key)
                 .unwrap_or(PY_NULL);
         }
@@ -9295,7 +9313,7 @@ impl DictStrategy for BytesDictStrategy {
         mut w_key: PyObjectRef,
         mut w_value: PyObjectRef,
     ) {
-        if crate::is_bytes(w_key) {
+        if is_exact_bytes_key(w_key) {
             crate::dictmultiobject::w_dict_store_bytes_strategy(w_dict, w_key, w_value);
             return;
         }
@@ -9326,7 +9344,7 @@ impl DictStrategy for BytesDictStrategy {
 
     /// `dictmultiobject.py AbstractTypedStrategy.delitem`.
     unsafe fn delitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> bool {
-        if crate::is_bytes(w_key) {
+        if is_exact_bytes_key(w_key) {
             return crate::dictmultiobject::w_dict_delitem_bytes_strategy(w_dict, w_key);
         }
         if !crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict)) {
@@ -9728,19 +9746,10 @@ impl IntDictStrategy {
         unsafe { crate::listobject::is_plain_int1(w_key) }
     }
 
-    /// `dictmultiobject.py _never_equal_to` for int — never
-    /// equal to None / bytes / unicode lookup types.  Pyre's bytes/str
-    /// are distinct types from int so the cheap pre-check is the same
-    /// as `_never_equal_to_string` minus the bool wrinkle (bool == int
-    /// in equality, but is_correct_type fences bool out).
+    /// `dictmultiobject.py IntDictStrategy._never_equal_to`.
     #[inline]
     unsafe fn never_equal_to(w_key: PyObjectRef) -> bool {
-        // `space.is_w(w_lookup_type, space.w_NoneType)`:
-        if w_key == crate::w_none() {
-            return true;
-        }
-        // bytes / unicode never equal int.
-        crate::is_bytes(w_key) || crate::is_str(w_key)
+        _never_equal_to_int(w_key)
     }
 }
 
