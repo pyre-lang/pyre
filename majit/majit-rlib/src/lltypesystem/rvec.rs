@@ -157,6 +157,8 @@ const ITEM_SIZE_R: usize = std::mem::size_of::<*mut u8>();
 const ITEM_ALIGN_R: usize = std::mem::align_of::<*mut u8>();
 const ITEM_SIZE_F: usize = std::mem::size_of::<f64>();
 const ITEM_ALIGN_F: usize = std::mem::align_of::<f64>();
+const ITEM_SIZE_CHAR: usize = std::mem::size_of::<u8>();
+const ITEM_ALIGN_CHAR: usize = std::mem::align_of::<u8>();
 
 // ── header words ────────────────────────────────────────────────────────
 
@@ -874,6 +876,56 @@ pub fn ll_slice_arraycopy_u8(
             length,
         );
     }
+}
+
+/// `rlist.py` `ll_extend_with_str_slice_startonly` for a raw CHAR `Vec`.
+///
+/// `lst` is the three-word header, `cp` is CCHARP, `count` is `count2` with
+/// `start == 0`. `ovfcheck(len1 + count)` raises MemoryError, then
+/// `_ll_resize_ge` (`_ll_list_resize_hint_really` with overallocate) and a
+/// copy of `count` bytes after `len1`. Upstream's helper contains a
+/// `ll_setitem_fast` loop; `policy.py` `JitPolicy.look_inside_graph` does
+/// not look inside a graph with a loop, so the JIT residual-calls this
+/// compiled body.
+#[majit_macros::dont_look_inside]
+pub fn ll_extend_with_charp(lst: usize, cp: usize, count: isize) {
+    let len1 = vec_header_word(lst, VEC_LEN_WORD) as isize;
+    debug_assert!(count >= 0, "str slice start larger than str length");
+    let Some(newlength) = len1.checked_add(count) else {
+        majit_gc::raise_memory_error();
+        return;
+    };
+    // `_ll_list_resize_ge(lst, newlength)`
+    let allocated = vec_header_word(lst, VEC_CAP_WORD) as isize;
+    if allocated < newlength {
+        // `_ll_list_resize_hint_really(lst, newlength, True)`
+        // `some = 3 if newsize < 9 else 6; some += newsize >> 3`
+        let some = if newlength < 9 { 3isize } else { 6 };
+        let new_allocated = newlength.wrapping_add(some.wrapping_add(newlength >> 3));
+        if new_allocated <= 0 {
+            majit_gc::raise_memory_error();
+            return;
+        }
+        let items = vec_header_word(lst, VEC_PTR_WORD);
+        let cap = vec_header_word(lst, VEC_CAP_WORD);
+        let newitems = vec_buf_realloc(
+            items,
+            cap,
+            new_allocated as usize,
+            ITEM_SIZE_CHAR,
+            ITEM_ALIGN_CHAR,
+        );
+        vec_set_header_word(lst, VEC_PTR_WORD, newitems);
+        vec_set_header_word(lst, VEC_CAP_WORD, new_allocated as usize);
+    }
+    vec_set_header_word(lst, VEC_LEN_WORD, newlength as usize);
+    ll_slice_arraycopy_u8(
+        cp,
+        vec_header_word(lst, VEC_PTR_WORD),
+        0,
+        len1 as usize,
+        count as usize,
+    );
 }
 
 /// `<[u8]>::reverse` on a host `&mut [u8]` pair. Word-sized
@@ -2234,6 +2286,83 @@ mod tests {
         assert_eq!(ll_dyn_meta_slot_take(slot), 17);
     }
 
+    fn charp_header(v: &mut Vec<u8>) -> usize {
+        v as *mut Vec<u8> as usize
+    }
+
+    /// `rlist.py` `ll_extend_with_str_slice_startonly`: append when
+    /// `len(l.items) >= newlength` keeps the buffer.
+    #[test]
+    fn extend_with_charp_appends_when_capacity_is_enough() {
+        let mut lst = Vec::with_capacity(16);
+        lst.extend_from_slice(b"ab");
+        let ptr_before = lst.as_ptr();
+        let cap_before = lst.capacity();
+        let src = b"cde";
+        ll_extend_with_charp(
+            charp_header(&mut lst),
+            src.as_ptr() as usize,
+            src.len() as isize,
+        );
+        assert_eq!(&lst, b"abcde");
+        assert_eq!(lst.as_ptr(), ptr_before);
+        assert_eq!(lst.capacity(), cap_before);
+    }
+
+    /// `_ll_list_resize_ge` / `_ll_list_resize_hint_really`: `newsize < 9`
+    /// overallocation is `+3`, not `+6`.
+    #[test]
+    fn extend_with_charp_grows_with_hint_really_formula() {
+        let mut lst = Vec::new();
+        let src = b"hello";
+        ll_extend_with_charp(
+            charp_header(&mut lst),
+            src.as_ptr() as usize,
+            src.len() as isize,
+        );
+        assert_eq!(&lst, b"hello");
+        // newlength = 5 < 9 → some = 3 + (5 >> 3) = 3, new_allocated = 8
+        assert_eq!(lst.capacity(), 8);
+
+        let more = b"world!!!!"; // 9 more bytes → newlength = 14 >= 9
+        ll_extend_with_charp(
+            charp_header(&mut lst),
+            more.as_ptr() as usize,
+            more.len() as isize,
+        );
+        assert_eq!(&lst, b"helloworld!!!!");
+        // newlength = 14 → some = 6 + (14 >> 3) = 7, new_allocated = 21
+        assert_eq!(lst.capacity(), 21);
+    }
+
+    /// `ovfcheck(len1 + count2)`: a wrapping signed sum is MemoryError and
+    /// does not allocate.
+    #[test]
+    fn extend_with_charp_overflowing_length_sum_is_memory_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        fn hook() {
+            HITS.fetch_add(1, Ordering::SeqCst);
+        }
+        let _guard = crate::RAISE_MEMORY_ERROR_HOOK_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _clear = crate::ClearRaiseHook;
+        HITS.store(0, Ordering::SeqCst);
+        majit_gc::set_active_raise_memory_error(Some(hook));
+
+        let mut lst = vec![b'x'];
+        let cap_before = lst.capacity();
+        let ptr_before = lst.as_ptr();
+        // `len1 + count` overflows isize without a huge allocation.
+        ll_extend_with_charp(charp_header(&mut lst), 0, isize::MAX);
+        majit_gc::set_active_raise_memory_error(None);
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
+        assert_eq!(&lst, b"x");
+        assert_eq!(lst.capacity(), cap_before);
+        assert_eq!(lst.as_ptr(), ptr_before);
+    }
+
     #[test]
     fn slice_buffer_holds_an_array_borrowed_as_a_slice() {
         let items = ll_slice_buffer_new_i(3);
@@ -2377,6 +2506,7 @@ mod tests {
             "ll_slice_reverse_f",
             "ll_slice_reverse_u8",
             "ll_slice_arraycopy_u8",
+            "ll_extend_with_charp",
             "ll_slice_rotate_left_i",
             "ll_slice_rotate_right_r",
             "ll_slice_rotate_left_f",

@@ -2713,3 +2713,120 @@ fn named_struct_ctor_field_write_uses_declared_field_types() {
         "pointer field write is Ref; writes={writes:?}"
     );
 }
+
+/// Nested `(ptr, len)` items of a shaped tuple allocate and field-write
+/// through the inner 2-tuple owner (`rtuple.py` `TupleRepr.newtuple`).
+#[test]
+fn nested_pair_items_use_the_inner_tuple_owner() {
+    let mut graph = FunctionGraph::new("nested_pair_ctor");
+    let block = graph.startblock;
+    let ptr = graph
+        .push_op_var(block, OpKind::ConstUInt(0), true)
+        .expect("ptr");
+    let chunks_len = graph
+        .push_op_var(block, OpKind::ConstUInt(1), true)
+        .expect("chunks_len");
+    let rest_ptr = graph
+        .push_op_var(block, OpKind::ConstUInt(2), true)
+        .expect("rest_ptr");
+    let rest_len = graph
+        .push_op_var(block, OpKind::ConstUInt(3), true)
+        .expect("rest_len");
+    let outer = "Tuple<&[[u8; 8]],&[u8]>";
+    let inner = super::nested_ptr_len_tuple_owner();
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_ctor(outer),
+        result_owner: outer.into(),
+        owner_id: None,
+        owner_path: Vec::new(),
+        ctor_name: outer.into(),
+        fields: vec![
+            scalar_aggregate_field("__pos_0"),
+            scalar_aggregate_field("__pos_1"),
+        ],
+    };
+    super::emit_aggregate_ctor_with_pairs(
+        &mut graph,
+        block,
+        &ctor,
+        &[ptr, rest_ptr],
+        &[Some(chunks_len), Some(rest_len)],
+        true,
+    )
+    .expect("nested pair ctor");
+
+    let mut inner_allocs = 0usize;
+    let mut outer_allocs = 0usize;
+    let mut inner_writes = 0usize;
+    let mut parent_writes = Vec::new();
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        match &op.kind {
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                result_ty,
+                ..
+            } => {
+                if name == &inner {
+                    assert_eq!(result_ty, &ValueType::Ref(Some(inner.clone())));
+                    inner_allocs += 1;
+                } else if name == outer {
+                    assert_eq!(result_ty, &ValueType::Ref(Some(outer.to_string())));
+                    outer_allocs += 1;
+                }
+            }
+            OpKind::FieldWrite { field, ty, .. } => {
+                let owner = field.owner_root.as_deref();
+                if owner == Some(inner.as_str()) {
+                    assert!(
+                        field.name == "__pos_0" || field.name == "__pos_1",
+                        "inner field {}; graph={}",
+                        field.name,
+                        graph.dump()
+                    );
+                    inner_writes += 1;
+                } else if owner == Some(outer) {
+                    parent_writes.push((field.name.clone(), ty.clone()));
+                } else {
+                    panic!(
+                        "unexpected FieldWrite owner {owner:?} field {}; graph={}",
+                        field.name,
+                        graph.dump()
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        inner_allocs,
+        2,
+        "two inner 2-tuples; graph={}",
+        graph.dump()
+    );
+    assert_eq!(outer_allocs, 1, "one outer tuple; graph={}", graph.dump());
+    assert_eq!(
+        inner_writes,
+        4,
+        "inner __pos_0/__pos_1 writes; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        parent_writes.len(),
+        2,
+        "parent field writes; graph={}",
+        graph.dump()
+    );
+    for (name, ty) in &parent_writes {
+        assert!(
+            name == "__pos_0" || name == "__pos_1",
+            "parent field {name}; graph={}",
+            graph.dump()
+        );
+        assert_eq!(
+            ty,
+            &ValueType::Ref(Some(inner.clone())),
+            "parent field {name} value type; graph={}",
+            graph.dump()
+        );
+    }
+}

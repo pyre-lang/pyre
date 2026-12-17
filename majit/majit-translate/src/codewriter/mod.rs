@@ -38,8 +38,6 @@ pub mod heaptracker;
 pub use majit_jitcode::codewriter::insns;
 // `[v; N]` for the rich-`OpKind` spine — mints `ll_fixed_alloc_and_set`.
 pub mod alloc_and_set;
-// CCHARP window extend onto a raw CHAR `Vec` — mints `ll_extend_with_charp`.
-pub mod extend_charp;
 // `l[start:]` for the rich-`OpKind` spine — mints `ll_listslice_startonly`.
 pub mod getslice;
 // `core::cmp::{min,max}` for the rich-`OpKind` spine — mints `ll_min` / `ll_max`.

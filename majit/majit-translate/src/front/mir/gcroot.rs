@@ -127,6 +127,15 @@ impl<'a> Lowering<'a> {
         {
             return Ok(true);
         }
+        // `Vec<u8>` is a W2 CHAR list (`tyref_is_u8_list` / `rlist.py`).
+        // The JIT word is a GC list; rustc drop glue of the host
+        // `{cap, ptr, len}` header is losing that GC ref. A local Drop
+        // of the same type already becomes Goto: `rrustvec.rs` has
+        // `ll_vec_free` only for word/f64 items (`_i`/`_r`/`_f`). A
+        // field, including a projection, is that same destructor.
+        if tyref_is_owned_vec(&place.ty, self.llbc) && tyref_is_u8_list(&place.ty, self.llbc) {
+            return Ok(true);
+        }
         if tyref_is_owned_vec(&place.ty, self.llbc) {
             if let PlaceKind::Local(local) = place.kind {
                 match vec_init_at_drop(self.body, self.llbc, mir_bb, local as usize) {
@@ -171,6 +180,17 @@ impl<'a> Lowering<'a> {
     /// Drop each field of a struct that has no `Drop` impl of its own.
     /// A field whose type implements `Drop` runs that destructor; a
     /// nested struct without one is walked the same way.
+    ///
+    /// `Ok(true)` only when every field that is not trivially dropless
+    /// and every field that contains a root scope has been lowered.
+    /// A dropless field is a nop and does not by itself account for the
+    /// aggregate: claiming it would swallow the aggregate's own glue
+    /// (paired `get`/`pop_to`). Handleability is decided for every
+    /// required field before any drop is emitted, so a field this walk
+    /// cannot express never leaves a sibling already closed. A nested
+    /// walk that hits the projection-depth cap is incomplete for the
+    /// parent. If a required field still fails after that pre-check,
+    /// the graph is declined rather than lowered with a lost destructor.
     pub(in crate::front::mir) fn emit_aggregate_field_drops(
         &mut self,
         mir_bb: usize,
@@ -190,26 +210,113 @@ impl<'a> Lowering<'a> {
                 return Ok(true);
             }
         }
-        let mut handled = false;
-        for (idx, field_ty) in field_tys.into_iter().enumerate() {
-            let field_place = Place {
-                kind: PlaceKind::Projection(
-                    Box::new(clone_place(place)),
-                    ProjectionElem::Tagged(serde_json::json!({"Field": [null, idx as u64]}).into()),
-                ),
-                ty: field_ty,
-            };
-            // A dropless field is a nop. Counting it as handled would
-            // swallow the aggregate's own glue (paired `get`/`pop_to`).
-            let emitted = self.emit_place_drop(mir_bb, &field_place, None)?;
-            if emitted
-                && (tyref_contains_root_scope(&field_place.ty, self.llbc)
-                    || !self.tyref_is_trivially_dropless(&field_place.ty, 0))
-            {
-                handled = true;
+        let mut any_required = false;
+        let mut any_lowerable_required = false;
+        let mut all_required_lowerable = true;
+        for (idx, field_ty) in field_tys.iter().enumerate() {
+            if !self.field_drop_is_required(field_ty) {
+                continue;
+            }
+            any_required = true;
+            let field_place = aggregate_field_place(place, idx, clone_tyref(field_ty));
+            if self.place_drop_can_lower(&field_place) {
+                any_lowerable_required = true;
+            } else {
+                all_required_lowerable = false;
             }
         }
-        Ok(handled)
+        if !any_required {
+            return Ok(false);
+        }
+        if !all_required_lowerable {
+            if any_lowerable_required {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: aggregate drop cannot lower every field destructor"
+                )));
+            }
+            return Ok(false);
+        }
+        for (idx, field_ty) in field_tys.into_iter().enumerate() {
+            let required = self.field_drop_is_required(&field_ty);
+            let field_place = aggregate_field_place(place, idx, field_ty);
+            let emitted = self.emit_place_drop(mir_bb, &field_place, None)?;
+            if required && !emitted {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: aggregate drop cannot lower every field destructor"
+                )));
+            }
+        }
+        Ok(true)
+    }
+
+    /// A field rustc drop glue would run: it is not trivially dropless,
+    /// or its type contains a root-bracket guard this walk must close.
+    fn field_drop_is_required(&self, ty: &TyRef) -> bool {
+        tyref_contains_root_scope(ty, self.llbc) || !self.tyref_is_trivially_dropless(ty, 0)
+    }
+
+    /// Whether [`Self::emit_place_drop`] with no glue can account for
+    /// `place` without residual destructor work. Side-effect free: used
+    /// to decide an aggregate walk before any field drop is emitted.
+    /// A nested aggregate is accounted for only when that walk would
+    /// complete; the projection-depth cap is incomplete, not a nop.
+    fn place_drop_can_lower(&self, place: &Place) -> bool {
+        if drop_place_is_object_lock_guard(place, self.llbc) {
+            return true;
+        }
+        if place_ty_is_root_scope(place, self.llbc)
+            || self
+                .tyref_adt_class_root(&place.ty)
+                .is_some_and(|root| gc_root_scope_type_path(&root))
+        {
+            return true;
+        }
+        if owner_root_guard::tyref_is_erased_drop(&place.ty, self.llbc)
+            || rbigint_gc_root::tyref_is_erased_drop(&place.ty, self.llbc)
+            || frame_anchor::tyref_is_erased_drop(&place.ty, self.llbc)
+            || frame_box::erased_tyref_lowering(&place.ty, self.llbc).is_some()
+            || tyref_is_error_carrier(&place.ty, self.llbc)
+        {
+            return true;
+        }
+        if let PlaceKind::Local(local) = place.kind
+            && self.erased_gc_root_locals.contains(&(local as usize))
+        {
+            return true;
+        }
+        if tyref_is_owned_vec(&place.ty, self.llbc) && tyref_is_u8_list(&place.ty, self.llbc) {
+            return true;
+        }
+        if tyref_is_owned_vec(&place.ty, self.llbc)
+            || tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+        {
+            return matches!(place.kind, PlaceKind::Local(_));
+        }
+        let Some(field_tys) = aggregate_drop_field_tys(&place.ty, self.llbc) else {
+            return self.tyref_is_trivially_dropless(&place.ty, 0);
+        };
+        if place_projection_depth(place) > 16 {
+            return false;
+        }
+        if let PlaceKind::Local(local) = place.kind {
+            if self.root_scope_moved_locals.contains(local as usize)
+                || self.root_bracket.is_erased_scope(local as usize)
+            {
+                return true;
+            }
+        }
+        let mut any_required = false;
+        for (idx, field_ty) in field_tys.iter().enumerate() {
+            if !self.field_drop_is_required(field_ty) {
+                continue;
+            }
+            any_required = true;
+            let field_place = aggregate_field_place(place, idx, clone_tyref(field_ty));
+            if !self.place_drop_can_lower(&field_place) {
+                return false;
+            }
+        }
+        any_required
     }
 
     /// Drop of a `Vec` of one-word items: `ll_vec_free` of the header and
@@ -2025,6 +2132,16 @@ fn tyref_has_own_drop_impl(ty: &TyRef, llbc: &Llbc) -> bool {
     };
     llbc.has_explicit_drop_impl(def_id, |expr| resolve_tyexpr_to_adt_def_id_free(llbc, expr))
         || tyref_has_local_user_drop(ty, llbc)
+}
+
+fn aggregate_field_place(place: &Place, idx: usize, ty: TyRef) -> Place {
+    Place {
+        kind: PlaceKind::Projection(
+            Box::new(clone_place(place)),
+            ProjectionElem::Tagged(serde_json::json!({"Field": [null, idx as u64]}).into()),
+        ),
+        ty,
+    }
 }
 
 /// Struct fields rustc drop glue would drop: the type is a non-empty

@@ -3781,7 +3781,43 @@ pub unsafe fn ll_list_int_resize_ge(obj: PyObjectRef, newsize: usize) {
     ll_list_int_set_len(list, newsize);
 }
 
+/// `rlist.py _ll_list_resize_le` slow path for Integer storage.
+///
+/// The traced `_ll_list_resize_le` tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s this helper.
+/// Rechecks the [3.15-spec] keep-band against the live `allocated` and
+/// calls `_ll_list_resize_hint_really` only when that cond holds.
+///
+/// `@jit.look_inside_iff(lambda l, newsize, empty_clears: jit.isconstant(len(l.items)) and jit.isconstant(newsize))`.
+fn ll_list_int_resize_le_really_iff(obj: PyObjectRef, newsize: i64, _empty_clears: bool) -> bool {
+    unsafe {
+        let cap = ll_list_int_capacity(&*(obj as *const W_ListObject));
+        majit_rlib::jit::isconstant(&cap) && majit_rlib::jit::isconstant(&newsize)
+    }
+}
+
+#[majit_macros::look_inside_iff(ll_list_int_resize_le_really_iff)]
+pub unsafe fn ll_list_int_resize_le_really(obj: PyObjectRef, newsize: i64, empty_clears: bool) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let allocated = ll_list_int_capacity(&*(obj as *const W_ListObject));
+    let newsize_u = newsize as usize;
+    let cond = ((newsize_u < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+        | (empty_clears & (newsize_u == 0) & (allocated != 0));
+    if cond {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        ll_list_int_resize_hint_really(obj, newsize, true);
+    }
+}
+
 /// `rlist.py _ll_list_resize_le` for Integer storage.
+///
+/// The traced fast path tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s
+/// [`ll_list_int_resize_le_really`], which rechecks the [3.15-spec] keep-band.
+/// A constant `allocated`/`newsize` pair inlines the exact cond and calls
+/// `_ll_list_resize_hint_really` directly.
 ///
 /// [3.15-spec] `cond = newsize < (len(l.items) >> 1)` (v3.15.2 `list_resize`
 /// keep-band `allocated >= newsize && (newsize >= (allocated >> 1) || allocated <= LIST_SMALL_ALLOCATED)`); PyPy's
@@ -3791,12 +3827,12 @@ pub unsafe fn ll_list_int_resize_ge(obj: PyObjectRef, newsize: usize) {
 pub unsafe fn ll_list_int_resize_le(obj: PyObjectRef, newsize: usize, empty_clears: bool) {
     let list = &*(obj as *const W_ListObject);
     let allocated = ll_list_int_capacity(list);
-    let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
-        | (empty_clears & (newsize == 0) & (allocated != 0));
     // `l` is a livevar across `_ll_list_resize_hint_really`, which may malloc.
     let roots = crate::gc_roots::push_roots();
     let _ = roots.pin_root(obj);
     if majit_rlib::jit::isconstant(&allocated) && majit_rlib::jit::isconstant(&newsize) {
+        let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0));
         if cond {
             ll_list_int_resize_hint_really(obj, newsize as i64, true);
         }
@@ -3804,12 +3840,13 @@ pub unsafe fn ll_list_int_resize_le(obj: PyObjectRef, newsize: usize, empty_clea
         // No branch on `cond` after `jit.conditional_call`: rlist.py
         // `_ll_list_resize_le` has none, and one here records a
         // `guard_false(cond)` that fails on every shrink.
+        let cond = newsize < ((allocated + 1) >> 1);
         majit_rlib::jit::conditional_call3(
             cond,
-            ll_list_int_resize_hint_really,
+            ll_list_int_resize_le_really,
             obj,
             newsize as i64,
-            true,
+            empty_clears,
         );
     }
     let list = &mut *(roots.get(roots.base()) as *mut W_ListObject);
@@ -3999,7 +4036,43 @@ pub unsafe fn ll_list_float_resize_ge(obj: PyObjectRef, newsize: usize) {
     ll_list_float_set_len(list, newsize);
 }
 
+/// `rlist.py _ll_list_resize_le` slow path for Float storage.
+///
+/// The traced `_ll_list_resize_le` tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s this helper.
+/// Rechecks the [3.15-spec] keep-band against the live `allocated` and
+/// calls `_ll_list_resize_hint_really` only when that cond holds.
+///
+/// `@jit.look_inside_iff(lambda l, newsize, empty_clears: jit.isconstant(len(l.items)) and jit.isconstant(newsize))`.
+fn ll_list_float_resize_le_really_iff(obj: PyObjectRef, newsize: i64, _empty_clears: bool) -> bool {
+    unsafe {
+        let cap = ll_list_float_capacity(&*(obj as *const W_ListObject));
+        majit_rlib::jit::isconstant(&cap) && majit_rlib::jit::isconstant(&newsize)
+    }
+}
+
+#[majit_macros::look_inside_iff(ll_list_float_resize_le_really_iff)]
+pub unsafe fn ll_list_float_resize_le_really(obj: PyObjectRef, newsize: i64, empty_clears: bool) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let allocated = ll_list_float_capacity(&*(obj as *const W_ListObject));
+    let newsize_u = newsize as usize;
+    let cond = ((newsize_u < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+        | (empty_clears & (newsize_u == 0) & (allocated != 0));
+    if cond {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        ll_list_float_resize_hint_really(obj, newsize, true);
+    }
+}
+
 /// `rlist.py _ll_list_resize_le` for Float storage.
+///
+/// The traced fast path tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s
+/// [`ll_list_float_resize_le_really`], which rechecks the [3.15-spec] keep-band.
+/// A constant `allocated`/`newsize` pair inlines the exact cond and calls
+/// `_ll_list_resize_hint_really` directly.
 ///
 /// [3.15-spec] `cond = newsize < (len(l.items) >> 1)` (v3.15.2 `list_resize`
 /// keep-band `allocated >= newsize && (newsize >= (allocated >> 1) || allocated <= LIST_SMALL_ALLOCATED)`); PyPy's
@@ -4010,12 +4083,12 @@ pub unsafe fn ll_list_float_resize_ge(obj: PyObjectRef, newsize: usize) {
 pub unsafe fn ll_list_float_resize_le(obj: PyObjectRef, newsize: usize, empty_clears: bool) {
     let list = &*(obj as *const W_ListObject);
     let allocated = ll_list_float_capacity(list);
-    let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
-        | (empty_clears & (newsize == 0) & (allocated != 0));
     // `l` is a livevar across `_ll_list_resize_hint_really`, which may malloc.
     let roots = crate::gc_roots::push_roots();
     let _ = roots.pin_root(obj);
     if majit_rlib::jit::isconstant(&allocated) && majit_rlib::jit::isconstant(&newsize) {
+        let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0));
         if cond {
             ll_list_float_resize_hint_really(obj, newsize as i64, true);
         }
@@ -4023,12 +4096,13 @@ pub unsafe fn ll_list_float_resize_le(obj: PyObjectRef, newsize: usize, empty_cl
         // No branch on `cond` after `jit.conditional_call`: rlist.py
         // `_ll_list_resize_le` has none, and one here records a
         // `guard_false(cond)` that fails on every shrink.
+        let cond = newsize < ((allocated + 1) >> 1);
         majit_rlib::jit::conditional_call3(
             cond,
-            ll_list_float_resize_hint_really,
+            ll_list_float_resize_le_really,
             obj,
             newsize as i64,
-            true,
+            empty_clears,
         );
     }
     let list = &mut *(roots.get(roots.base()) as *mut W_ListObject);
@@ -4342,7 +4416,43 @@ pub unsafe fn ll_list_ascii_resize_ge(obj: PyObjectRef, newsize: usize) {
     ll_list_ascii_set_len(list, newsize);
 }
 
+/// `rlist.py _ll_list_resize_le` slow path for Ascii storage.
+///
+/// The traced `_ll_list_resize_le` tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s this helper.
+/// Rechecks the [3.15-spec] keep-band against the live `allocated` and
+/// calls `_ll_list_resize_hint_really` only when that cond holds.
+///
+/// `@jit.look_inside_iff(lambda l, newsize, empty_clears: jit.isconstant(len(l.items)) and jit.isconstant(newsize))`.
+fn ll_list_ascii_resize_le_really_iff(obj: PyObjectRef, newsize: i64, _empty_clears: bool) -> bool {
+    unsafe {
+        let cap = ll_list_ascii_capacity(&*(obj as *const W_ListObject));
+        majit_rlib::jit::isconstant(&cap) && majit_rlib::jit::isconstant(&newsize)
+    }
+}
+
+#[majit_macros::look_inside_iff(ll_list_ascii_resize_le_really_iff)]
+pub unsafe fn ll_list_ascii_resize_le_really(obj: PyObjectRef, newsize: i64, empty_clears: bool) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let allocated = ll_list_ascii_capacity(&*(obj as *const W_ListObject));
+    let newsize_u = newsize as usize;
+    let cond = ((newsize_u < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+        | (empty_clears & (newsize_u == 0) & (allocated != 0));
+    if cond {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        ll_list_ascii_resize_hint_really(obj, newsize, true);
+    }
+}
+
 /// `rlist.py _ll_list_resize_le` for Ascii storage.
+///
+/// The traced fast path tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s
+/// [`ll_list_ascii_resize_le_really`], which rechecks the [3.15-spec] keep-band.
+/// A constant `allocated`/`newsize` pair inlines the exact cond and calls
+/// `_ll_list_resize_hint_really` directly.
 ///
 /// [3.15-spec] `cond = newsize < (len(l.items) >> 1)` (v3.15.2 `list_resize`
 /// keep-band `allocated >= newsize && (newsize >= (allocated >> 1) || allocated <= LIST_SMALL_ALLOCATED)`); PyPy's
@@ -4353,12 +4463,12 @@ pub unsafe fn ll_list_ascii_resize_ge(obj: PyObjectRef, newsize: usize) {
 pub unsafe fn ll_list_ascii_resize_le(obj: PyObjectRef, newsize: usize, empty_clears: bool) {
     let list = &*(obj as *const W_ListObject);
     let allocated = ll_list_ascii_capacity(list);
-    let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
-        | (empty_clears & (newsize == 0) & (allocated != 0));
     // `l` is a livevar across `_ll_list_resize_hint_really`, which may malloc.
     let roots = crate::gc_roots::push_roots();
     let _ = roots.pin_root(obj);
     if majit_rlib::jit::isconstant(&allocated) && majit_rlib::jit::isconstant(&newsize) {
+        let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0));
         if cond {
             ll_list_ascii_resize_hint_really(obj, newsize as i64, true);
         }
@@ -4366,12 +4476,13 @@ pub unsafe fn ll_list_ascii_resize_le(obj: PyObjectRef, newsize: usize, empty_cl
         // No branch on `cond` after `jit.conditional_call`: rlist.py
         // `_ll_list_resize_le` has none, and one here records a
         // `guard_false(cond)` that fails on every shrink.
+        let cond = newsize < ((allocated + 1) >> 1);
         majit_rlib::jit::conditional_call3(
             cond,
-            ll_list_ascii_resize_hint_really,
+            ll_list_ascii_resize_le_really,
             obj,
             newsize as i64,
-            true,
+            empty_clears,
         );
     }
     let list = &mut *(roots.get(roots.base()) as *mut W_ListObject);
@@ -4476,7 +4587,43 @@ pub unsafe fn ll_list_bytes_resize_ge(obj: PyObjectRef, newsize: usize) {
     ll_list_bytes_set_len(list, newsize);
 }
 
+/// `rlist.py _ll_list_resize_le` slow path for Bytes storage.
+///
+/// The traced `_ll_list_resize_le` tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s this helper.
+/// Rechecks the [3.15-spec] keep-band against the live `allocated` and
+/// calls `_ll_list_resize_hint_really` only when that cond holds.
+///
+/// `@jit.look_inside_iff(lambda l, newsize, empty_clears: jit.isconstant(len(l.items)) and jit.isconstant(newsize))`.
+fn ll_list_bytes_resize_le_really_iff(obj: PyObjectRef, newsize: i64, _empty_clears: bool) -> bool {
+    unsafe {
+        let cap = ll_list_bytes_capacity(&*(obj as *const W_ListObject));
+        majit_rlib::jit::isconstant(&cap) && majit_rlib::jit::isconstant(&newsize)
+    }
+}
+
+#[majit_macros::look_inside_iff(ll_list_bytes_resize_le_really_iff)]
+pub unsafe fn ll_list_bytes_resize_le_really(obj: PyObjectRef, newsize: i64, empty_clears: bool) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let allocated = ll_list_bytes_capacity(&*(obj as *const W_ListObject));
+    let newsize_u = newsize as usize;
+    let cond = ((newsize_u < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+        | (empty_clears & (newsize_u == 0) & (allocated != 0));
+    if cond {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        ll_list_bytes_resize_hint_really(obj, newsize, true);
+    }
+}
+
 /// `rlist.py _ll_list_resize_le` for Bytes storage.
+///
+/// The traced fast path tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s
+/// [`ll_list_bytes_resize_le_really`], which rechecks the [3.15-spec] keep-band.
+/// A constant `allocated`/`newsize` pair inlines the exact cond and calls
+/// `_ll_list_resize_hint_really` directly.
 ///
 /// [3.15-spec] `cond = newsize < (len(l.items) >> 1)` (v3.15.2 `list_resize`
 /// keep-band `allocated >= newsize && (newsize >= (allocated >> 1) || allocated <= LIST_SMALL_ALLOCATED)`); PyPy's
@@ -4487,12 +4634,12 @@ pub unsafe fn ll_list_bytes_resize_ge(obj: PyObjectRef, newsize: usize) {
 pub unsafe fn ll_list_bytes_resize_le(obj: PyObjectRef, newsize: usize, empty_clears: bool) {
     let list = &*(obj as *const W_ListObject);
     let allocated = ll_list_bytes_capacity(list);
-    let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
-        | (empty_clears & (newsize == 0) & (allocated != 0));
     // `l` is a livevar across `_ll_list_resize_hint_really`, which may malloc.
     let roots = crate::gc_roots::push_roots();
     let _ = roots.pin_root(obj);
     if majit_rlib::jit::isconstant(&allocated) && majit_rlib::jit::isconstant(&newsize) {
+        let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0));
         if cond {
             ll_list_bytes_resize_hint_really(obj, newsize as i64, true);
         }
@@ -4500,12 +4647,13 @@ pub unsafe fn ll_list_bytes_resize_le(obj: PyObjectRef, newsize: usize, empty_cl
         // No branch on `cond` after `jit.conditional_call`: rlist.py
         // `_ll_list_resize_le` has none, and one here records a
         // `guard_false(cond)` that fails on every shrink.
+        let cond = newsize < ((allocated + 1) >> 1);
         majit_rlib::jit::conditional_call3(
             cond,
-            ll_list_bytes_resize_hint_really,
+            ll_list_bytes_resize_le_really,
             obj,
             newsize as i64,
-            true,
+            empty_clears,
         );
     }
     let list = &mut *(roots.get(roots.base()) as *mut W_ListObject);
@@ -4645,7 +4793,43 @@ pub unsafe fn ll_list_obj_resize_ge(obj: PyObjectRef, newsize: usize) {
     ll_list_obj_set_len(list, newsize);
 }
 
+/// `rlist.py _ll_list_resize_le` slow path for Object storage.
+///
+/// The traced `_ll_list_resize_le` tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s this helper.
+/// Rechecks the [3.15-spec] keep-band against the live `allocated` and
+/// calls `_ll_list_resize_hint_really` only when that cond holds.
+///
+/// `@jit.look_inside_iff(lambda l, newsize, empty_clears: jit.isconstant(len(l.items)) and jit.isconstant(newsize))`.
+fn ll_list_obj_resize_le_really_iff(obj: PyObjectRef, newsize: i64, _empty_clears: bool) -> bool {
+    unsafe {
+        let cap = ll_list_obj_capacity(&*(obj as *const W_ListObject));
+        majit_rlib::jit::isconstant(&cap) && majit_rlib::jit::isconstant(&newsize)
+    }
+}
+
+#[majit_macros::look_inside_iff(ll_list_obj_resize_le_really_iff)]
+pub unsafe fn ll_list_obj_resize_le_really(obj: PyObjectRef, newsize: i64, empty_clears: bool) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let obj = crate::gc_roots::pin_root(obj);
+    let allocated = ll_list_obj_capacity(&*(obj as *const W_ListObject));
+    let newsize_u = newsize as usize;
+    let cond = ((newsize_u < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+        | (empty_clears & (newsize_u == 0) & (allocated != 0));
+    if cond {
+        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
+        ll_list_obj_resize_hint_really(obj, newsize, true);
+    }
+}
+
 /// `rlist.py _ll_list_resize_le` for Object storage.
+///
+/// The traced fast path tests the one-compare superset
+/// `newsize < ((allocated + 1) >> 1)` and `conditional_call`s
+/// [`ll_list_obj_resize_le_really`], which rechecks the [3.15-spec] keep-band.
+/// A constant `allocated`/`newsize` pair inlines the exact cond and calls
+/// `_ll_list_resize_hint_really` directly.
 ///
 /// [3.15-spec] `cond = newsize < (len(l.items) >> 1)` (v3.15.2 `list_resize`
 /// keep-band `allocated >= newsize && (newsize >= (allocated >> 1) || allocated <= LIST_SMALL_ALLOCATED)`); PyPy's
@@ -4656,12 +4840,12 @@ pub unsafe fn ll_list_obj_resize_ge(obj: PyObjectRef, newsize: usize) {
 pub unsafe fn ll_list_obj_resize_le(obj: PyObjectRef, newsize: usize, empty_clears: bool) {
     let list = &*(obj as *const W_ListObject);
     let allocated = ll_list_obj_capacity(list);
-    let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
-        | (empty_clears & (newsize == 0) & (allocated != 0));
     // `l` is a livevar across `_ll_list_resize_hint_really`, which may malloc.
     let roots = crate::gc_roots::push_roots();
     let _ = roots.pin_root(obj);
     if majit_rlib::jit::isconstant(&allocated) && majit_rlib::jit::isconstant(&newsize) {
+        let cond = ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0));
         if cond {
             ll_list_obj_resize_hint_really(obj, newsize as i64, true);
         }
@@ -4669,12 +4853,13 @@ pub unsafe fn ll_list_obj_resize_le(obj: PyObjectRef, newsize: usize, empty_clea
         // No branch on `cond` after `jit.conditional_call`: rlist.py
         // `_ll_list_resize_le` has none, and one here records a
         // `guard_false(cond)` that fails on every shrink.
+        let cond = newsize < ((allocated + 1) >> 1);
         majit_rlib::jit::conditional_call3(
             cond,
-            ll_list_obj_resize_hint_really,
+            ll_list_obj_resize_le_really,
             obj,
             newsize as i64,
-            true,
+            empty_clears,
         );
     }
     let list = &mut *(roots.get(roots.base()) as *mut W_ListObject);
@@ -10008,6 +10193,147 @@ mod tests {
             assert!(w_list_pop(list, 0, false).is_some());
             assert_eq!(w_list_len(list), 0);
             assert_physical_eq_allocated(list, 4);
+        }
+    }
+
+    fn resize_le_exact_cond(allocated: usize, newsize: usize, empty_clears: bool) -> bool {
+        ((newsize < (allocated >> 1)) & (allocated > LIST_SMALL_ALLOCATED))
+            | (empty_clears & (newsize == 0) & (allocated != 0))
+    }
+
+    fn resize_le_expected_capacity(
+        allocated: usize,
+        old_len: usize,
+        newsize: usize,
+        empty_clears: bool,
+    ) -> usize {
+        if resize_le_exact_cond(allocated, newsize, empty_clears) {
+            crate::object_array::list_resize_new_allocated(old_len as i64, newsize as i64) as usize
+        } else {
+            allocated
+        }
+    }
+
+    #[test]
+    fn resize_le_trace_superset_covers_exact_cond() {
+        for allocated in 0..=80usize {
+            for newsize in 0..=allocated {
+                for empty_clears in [false, true] {
+                    let exact = resize_le_exact_cond(allocated, newsize, empty_clears);
+                    let superset = newsize < ((allocated + 1) >> 1);
+                    assert!(
+                        !exact || superset,
+                        "exact implies superset: allocated={allocated} newsize={newsize} empty_clears={empty_clears}"
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn assert_pop_end_capacity_matches_exact_pred(list: PyObjectRef) {
+        let allocated = w_list_physical_size(list).unwrap();
+        let old_len = w_list_len(list);
+        assert!(old_len > 0, "pop_end on empty list");
+        let newsize = old_len - 1;
+        let expected = resize_le_expected_capacity(allocated, old_len, newsize, true);
+        assert!(w_list_pop_end(list).is_some());
+        assert_eq!(w_list_len(list), newsize);
+        assert_eq!(
+            w_list_physical_size(list),
+            Some(expected),
+            "pop_end shrink: allocated={allocated} old_len={old_len} newsize={newsize}"
+        );
+    }
+
+    unsafe fn assert_del_last_capacity_matches_exact_pred(list: PyObjectRef) {
+        let allocated = w_list_physical_size(list).unwrap();
+        let old_len = w_list_len(list);
+        assert_eq!(old_len, 1, "del last expects a one-item list");
+        let expected = resize_le_expected_capacity(allocated, old_len, 0, false);
+        assert!(w_list_pop(list, 0, false).is_some());
+        assert_eq!(w_list_len(list), 0);
+        assert_eq!(
+            w_list_physical_size(list),
+            Some(expected),
+            "del last shrink: allocated={allocated}"
+        );
+    }
+
+    unsafe fn assert_kind_pop_and_del_match_exact_pred(list: PyObjectRef, strategy: ListStrategy) {
+        assert_eq!((*(list as *const W_ListObject)).strategy, strategy);
+        for _ in 0..21 {
+            assert_pop_end_capacity_matches_exact_pred(list);
+        }
+        while w_list_len(list) > 0 {
+            assert_pop_end_capacity_matches_exact_pred(list);
+        }
+        assert_physical_eq_allocated(list, 0);
+    }
+
+    #[test]
+    fn resize_le_public_pop_del_capacity_matches_exact_pred_all_kinds() {
+        unsafe {
+            let int_list = w_list_new((0..40).map(w_int_new).collect());
+            assert_kind_pop_and_del_match_exact_pred(int_list, ListStrategy::Integer);
+            let int_del = w_list_new(Vec::new());
+            w_list_append(int_del, w_int_new(1));
+            assert_eq!(
+                (*(int_del as *const W_ListObject)).strategy,
+                ListStrategy::Integer
+            );
+            assert_del_last_capacity_matches_exact_pred(int_del);
+
+            let float_list = w_list_new(
+                (0..40)
+                    .map(|n| crate::floatobject::w_float_new(n as f64))
+                    .collect(),
+            );
+            assert_kind_pop_and_del_match_exact_pred(float_list, ListStrategy::Float);
+            let float_del = w_list_new(Vec::new());
+            w_list_append(float_del, crate::floatobject::w_float_new(1.0));
+            assert_eq!(
+                (*(float_del as *const W_ListObject)).strategy,
+                ListStrategy::Float
+            );
+            assert_del_last_capacity_matches_exact_pred(float_del);
+
+            let obj_list = w_list_new((0..40).map(|_| crate::w_none()).collect());
+            assert_kind_pop_and_del_match_exact_pred(obj_list, ListStrategy::Object);
+            let obj_del = w_list_new(Vec::new());
+            w_list_append(obj_del, crate::w_none());
+            assert_eq!(
+                (*(obj_del as *const W_ListObject)).strategy,
+                ListStrategy::Object
+            );
+            assert_del_last_capacity_matches_exact_pred(obj_del);
+
+            let bytes_list = w_list_new(
+                (0..40)
+                    .map(|n| crate::bytesobject::w_bytes_from_bytes(&[n as u8]))
+                    .collect(),
+            );
+            assert_kind_pop_and_del_match_exact_pred(bytes_list, ListStrategy::Bytes);
+            let bytes_del = w_list_new(Vec::new());
+            w_list_append(bytes_del, crate::bytesobject::w_bytes_from_bytes(b"x"));
+            assert_eq!(
+                (*(bytes_del as *const W_ListObject)).strategy,
+                ListStrategy::Bytes
+            );
+            assert_del_last_capacity_matches_exact_pred(bytes_del);
+
+            let ascii_list = w_list_new(
+                (0..40)
+                    .map(|n| crate::w_str_new(&format!("x{n}")))
+                    .collect(),
+            );
+            assert_kind_pop_and_del_match_exact_pred(ascii_list, ListStrategy::Ascii);
+            let ascii_del = w_list_new(Vec::new());
+            w_list_append(ascii_del, crate::w_str_new("x"));
+            assert_eq!(
+                (*(ascii_del as *const W_ListObject)).strategy,
+                ListStrategy::Ascii
+            );
+            assert_del_last_capacity_matches_exact_pred(ascii_del);
         }
     }
 

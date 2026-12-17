@@ -1,4 +1,8 @@
 //! Result/`map_err` / try-successor rewiring of core callees.
+//!
+//! Nested `(ptr, len)` 2-tuple items of a shaped tuple allocate and
+//! field-write through the inner tuple's own owner
+//! (`rtuple.py` `TupleRepr.newtuple` / `getitem_internal`).
 
 use super::*;
 
@@ -636,7 +640,8 @@ fn ctor_field_write_owner(
 /// values `args`, returning the constructed value.
 ///
 /// `nest_pair_items` is the `as_chunks` dest shape: each pair item is a
-/// nested `(ptr, len)` 2-tuple so the adapter rebuilds `newtuple`.
+/// nested `(ptr, len)` 2-tuple so the adapter rebuilds `newtuple`
+/// (`rtuple.py` `TupleRepr.newtuple`) with the inner tuple's own owner.
 /// A data tuple whose item is a word-item pair slice keeps
 /// `{field, field.len}` on the parent.
 pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
@@ -673,18 +678,21 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             // the adapter then cannot rebuild `newtuple`, so the dest
             // stays SomeInstance and `getitem` becomes getattr
             // `__getitem__`. Nested 2-tuples rebuild as `newtuple`
-            // (`rtuple.py` `TupleRepr`). A word-item pair slice still
-            // stores `{field, field.len}` on the parent.
+            // (`rtuple.py` `TupleRepr.newtuple`) of the inner tuple
+            // type; `getitem_internal` then reads that item with
+            // `resulttype = self.lltypes[index]`. A word-item pair
+            // slice still stores `{field, field.len}` on the parent.
             if nest_pair_items
                 && majit_ir::descr::is_shaped_tuple_name(&ctor.result_owner)
                 && !field.pair_slice
                 && !field.window
                 && !field.dyn_fat
             {
+                let inner_owner = nested_ptr_len_tuple_owner();
                 let item = emit_two_word_tuple(
                     graph,
                     block,
-                    ctor.result_owner.clone(),
+                    inner_owner.clone(),
                     value.clone(),
                     len.clone(),
                 )?;
@@ -700,7 +708,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
                         .with_owner_id(field_owner_id)
                         .with_base_is_deref(false),
                         value: crate::model::LinkArg::Value(item),
-                        ty: ValueType::Ref(Some(ctor.result_owner.clone())),
+                        ty: ValueType::Ref(Some(inner_owner)),
                     },
                 });
                 continue;
@@ -828,7 +836,8 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
 }
 
 /// Two-word tuple `(first, second)` as `__pos_0` / `__pos_1` only, so
-/// the adapter rebuilds `newtuple` (`rtuple.py` `TupleRepr.newtuple`).
+/// the adapter rebuilds `newtuple` (`rtuple.py` `TupleRepr.newtuple`)
+/// of `owner`, the inner tuple's own GcStruct.
 fn emit_two_word_tuple(
     graph: &mut FunctionGraph,
     block: BlockId,

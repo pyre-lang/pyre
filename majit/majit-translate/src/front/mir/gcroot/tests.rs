@@ -1178,12 +1178,451 @@ fn drop_of_struct_with_root_scope_field_emits_close() {
     let graph = crate::test_support::lower_function(&llbc, name).expect("lower drop_holder");
     let leaves = graph_call_leaves(&graph);
     assert!(
-        leaves
-            .iter()
-            .any(|leaf| leaf == super::ROOT_SCOPE_CLOSE || leaf == "drop_in_place"),
-        "Drop of a struct holding RootScope must emit {close} or drop_in_place: {leaves:?}",
+        leaves.iter().any(|leaf| leaf == super::ROOT_SCOPE_CLOSE),
+        "Drop of a struct whose only non-trivial field is RootScope must emit {close}: {leaves:?}",
         close = super::ROOT_SCOPE_CLOSE,
     );
+    assert!(
+        !leaves.iter().any(|leaf| leaf == "drop_in_place"),
+        "field close accounts for that destructor, so aggregate glue is suppressed: {leaves:?}"
+    );
+}
+
+/// `Vec<u8>` is a W2 CHAR list; `Option<usize>` is `needs_drop == false`
+/// once TypeVars are substituted. rustc drop glue of a struct with no
+/// `Drop` impl still closes the `RootScope` field (`pop_roots`).
+#[test]
+fn drop_of_struct_with_root_scope_vec_u8_and_option_usize_emits_close() {
+    let span = || {
+        serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        })
+    };
+    let item_meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": generics.clone()}
+    });
+    let scope_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": generics.clone()}
+    });
+    let holder_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": generics.clone()}
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [u8_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ty = serde_json::json!({
+        "Adt": {
+            "id": 3,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [usize_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"transparent": transparent}
+            }
+        }])
+    };
+    let scope_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
+        "kind": {"Struct": [{
+            "name": "save_point",
+            "is_positional": false,
+            "ty": usize_ty
+        }]},
+        "layout": layout(8, vec![0], true)
+    });
+    let holder_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder"]),
+        "kind": {"Struct": [
+            {
+                "name": "scope",
+                "is_positional": false,
+                "ty": scope_ty
+            },
+            {
+                "name": "data",
+                "is_positional": false,
+                "ty": vec_ty
+            },
+            {
+                "name": "slot",
+                "is_positional": false,
+                "ty": option_ty.clone()
+            }
+        ]},
+        "layout": layout(32, vec![0, 8, 24], false)
+    });
+    let vec_decl = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta(&["alloc", "vec", "Vec"]),
+        "kind": {"Struct": []},
+        "layout": layout(24, vec![], false)
+    });
+    let option_decl = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta(&["core", "option", "Option"]),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "is_positional": true,
+                    "ty": {"TypeVar": {"Bound": [0, 0]}}
+                }],
+                "discriminant": {"Scalar": {"Signed": ["Isize", "1"]}}
+            }
+        ]},
+        "layout": layout(16, vec![0], false)
+    });
+    let glue = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder", "drop_in_place"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": "Opaque"
+    });
+    let name = "drop_holder";
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["fixture", name]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span(),
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [local(0, &unit), local(1, &holder_ty)]
+                },
+                "body": [
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": {"Drop": {
+                            "place": place(1, &holder_ty),
+                            "fn_ptr": {"kind": {"Fun": 1}, "generics": generics.clone()},
+                            "target": 1,
+                            "on_unwind": 2
+                        }}}
+                    },
+                    {
+                        "statements": [{
+                            "span": span(),
+                            "kind": {"Assign": [
+                                place(0, &unit),
+                                {"Aggregate": ["Tuple", []]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "Return"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "UnwindResume"}
+                    }
+                ]
+            }
+        }
+    });
+    let vec_drop_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "types": [{
+                    "Value": [2, {
+                        "Adt": {"id": 2, "builtin": null, "generics": generics.clone()}
+                    }]
+                }]
+            }
+        }
+    });
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![scope_decl, holder_decl, vec_decl, option_decl],
+        vec![caller, glue],
+        vec![vec_drop_impl],
+    );
+    let option_tyref = TyRef::Other(option_ty.into());
+    assert!(
+        crate::front::mir::desugar::enum_site::tyref_is_trivially_dropless(&option_tyref, &llbc, 0),
+        "Option<usize> drop glue is a nop once T is substituted"
+    );
+    let graph = crate::test_support::lower_function(&llbc, name).expect("lower drop_holder");
+    let leaves = graph_call_leaves(&graph);
+    assert!(
+        leaves.iter().any(|leaf| leaf == super::ROOT_SCOPE_CLOSE),
+        "Drop of a struct with RootScope, Vec<u8>, and Option<usize> must emit {close}: {leaves:?}",
+        close = super::ROOT_SCOPE_CLOSE,
+    );
+    assert!(
+        !leaves.iter().any(|leaf| leaf == "drop_in_place"),
+        "every required field destructor is accounted for, so aggregate glue is suppressed: {leaves:?}"
+    );
+}
+
+/// rustc drop glue of a struct with no `Drop` impl is the drop of each
+/// field. A `RootScope` field plus a field whose destructor this walk
+/// cannot express must not close the guard and then swallow the
+/// aggregate glue: that loses the second destructor. Either the glue
+/// call stays and no field drop was emitted, or lowering declines.
+#[test]
+fn drop_of_struct_with_root_scope_and_unlowerable_field_keeps_or_declines() {
+    let span = || {
+        serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        })
+    };
+    let item_meta = |path: &[&str]| {
+        serde_json::json!({
+            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            "span": span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": [],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": generics.clone()}
+    });
+    let scope_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": generics.clone()}
+    });
+    let holder_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": generics.clone()}
+    });
+    let resource_ty = serde_json::json!({
+        "Adt": {"id": 2, "builtin": null, "generics": generics.clone()}
+    });
+    let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}],
+                "repr": {"transparent": transparent}
+            }
+        }])
+    };
+    let scope_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
+        "kind": {"Struct": [{
+            "name": "save_point",
+            "is_positional": false,
+            "ty": usize_ty
+        }]},
+        "layout": layout(8, vec![0], true)
+    });
+    let holder_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder"]),
+        "kind": {"Struct": [
+            {
+                "name": "scope",
+                "is_positional": false,
+                "ty": scope_ty
+            },
+            {
+                "name": "resource",
+                "is_positional": false,
+                "ty": resource_ty
+            }
+        ]},
+        "layout": layout(16, vec![0, 8], false)
+    });
+    let resource_decl = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta(&["fixture", "Resource"]),
+        "kind": {"Struct": [{
+            "name": "token",
+            "is_positional": false,
+            "ty": usize_ty
+        }]},
+        "layout": layout(8, vec![0], false)
+    });
+    let glue = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta(&["fixture", "Holder", "drop_in_place"]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": "Opaque"
+    });
+    let name = "drop_holder";
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta(&["fixture", name]),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span(),
+                "locals": {
+                    "arg_count": 1,
+                    "locals": [local(0, &unit), local(1, &holder_ty)]
+                },
+                "body": [
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": {"Drop": {
+                            "place": place(1, &holder_ty),
+                            "fn_ptr": {"kind": {"Fun": 1}, "generics": generics.clone()},
+                            "target": 1,
+                            "on_unwind": 2
+                        }}}
+                    },
+                    {
+                        "statements": [{
+                            "span": span(),
+                            "kind": {"Assign": [
+                                place(0, &unit),
+                                {"Aggregate": ["Tuple", []]}
+                            ]}
+                        }],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "Return"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span(), "kind": "UnwindResume"}
+                    }
+                ]
+            }
+        }
+    });
+    let drop_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "types": [{
+                    "Value": [2, {
+                        "Adt": {"id": 2, "builtin": null, "generics": generics.clone()}
+                    }]
+                }]
+            }
+        }
+    });
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![scope_decl, holder_decl, resource_decl],
+        vec![caller, glue],
+        vec![drop_impl],
+    );
+    let holder_local = llbc
+        .fn_by_id(0)
+        .and_then(|fd| fd.unstructured_locals())
+        .and_then(|locals| locals.locals.into_iter().nth(1))
+        .expect("holder local");
+    assert!(
+        super::tyref_contains_root_scope(&holder_local.ty, &llbc),
+        "a struct whose field is RootScope must contain that guard"
+    );
+    match crate::test_support::lower_function(&llbc, name) {
+        Err(_) => {}
+        Ok(graph) => {
+            let leaves = graph_call_leaves(&graph);
+            let closed = leaves.iter().any(|leaf| leaf == super::ROOT_SCOPE_CLOSE);
+            let glue_kept = leaves.iter().any(|leaf| leaf == "drop_in_place");
+            assert!(
+                !closed,
+                "closing the RootScope field while the Resource destructor cannot be lowered loses that Drop: {leaves:?}"
+            );
+            assert!(
+                glue_kept,
+                "aggregate glue must remain when a field destructor cannot be lowered: {leaves:?}"
+            );
+        }
+    }
 }
 
 #[test]

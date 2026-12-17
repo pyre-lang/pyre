@@ -1,4 +1,8 @@
 //! Low-level list/str views (pair/window/str-view/list-view; `rlist.py` / `rstr.py` reprs).
+//!
+//! A shaped tuple whose item is a nested `(ptr, len)` 2-tuple stores that
+//! item as a pointer to the inner tuple's own GcStruct
+//! (`rtuple.py` `TupleRepr.getitem_internal` / `newtuple`).
 
 use super::*;
 
@@ -1889,6 +1893,8 @@ impl<'a> Lowering<'a> {
                 // on the parent would be getattr `__pos_N.len` of SomeTuple.
                 // A data tuple whose item is a word-item pair slice still
                 // stores `{__pos_N, __pos_N.len}` on the parent.
+                // `getitem_internal` reads that item with the inner
+                // tuple's own lltype (`rtuple.py` `TupleRepr`).
                 if tyref_is_tuple(&inner.ty, self.llbc)
                     && let Some(payload) = v.get("Field")
                     && let Some(idx) = self.positional_field_index(payload)
@@ -1969,7 +1975,8 @@ impl<'a> Lowering<'a> {
     }
 
     /// `(ptr, len)` of tuple item `idx`: the item is a nested 2-tuple,
-    /// so `__pos_0` / `__pos_1` of that item (`rtuple.py` `getitem`).
+    /// so `__pos_0` / `__pos_1` of that item
+    /// (`rtuple.py` `TupleRepr.getitem_internal`).
     fn tuple_item_pair_parts(
         &mut self,
         mir_bb: usize,
@@ -1991,25 +1998,26 @@ impl<'a> Lowering<'a> {
                 format!("Tuple{suffix}")
             }
         });
+        let inner_owner = nested_ptr_len_tuple_owner();
         let item = self.emit_pos_field_read(
             mir_bb,
             base,
             format!("__pos_{idx}"),
-            owner.clone(),
-            ValueType::Ref(Some(owner.clone())),
+            owner,
+            ValueType::Ref(Some(inner_owner.clone())),
         );
         let ptr = self.emit_pos_field_read(
             mir_bb,
             item.clone(),
             "__pos_0".to_string(),
-            owner.clone(),
+            inner_owner.clone(),
             ValueType::Unsigned,
         );
         let len = self.emit_pos_field_read(
             mir_bb,
             item,
             "__pos_1".to_string(),
-            owner,
+            inner_owner,
             ValueType::Unsigned,
         );
         let ptr = if tyref_is_u8_window(&place.ty, self.llbc)
@@ -11777,6 +11785,18 @@ fn slice_iter_item_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_j
         .get("types")?
         .as_array()?
         .first()
+}
+
+/// Owner of a nested `(ptr, len)` 2-tuple item.
+///
+/// `rtuple.py` `TupleRepr.getitem_internal` reads item `index` with
+/// `resulttype = self.lltypes[index]`: an item that is itself a tuple is
+/// a pointer to that inner tuple's own GcStruct. `TupleRepr.newtuple`
+/// builds the inner tuple with the inner repr. A standalone
+/// `(usize, usize)` 2-tuple is `Tuple<usize,usize>` (`tyref_tuple_suffix`
+/// / `is_shaped_tuple_name`).
+pub(in crate::front::mir) fn nested_ptr_len_tuple_owner() -> String {
+    "Tuple<usize,usize>".to_string()
 }
 
 /// A tuple that carries a `&[[u8; N]]` item (`as_chunks` dest). Each
