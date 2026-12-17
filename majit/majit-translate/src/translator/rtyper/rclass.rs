@@ -3933,6 +3933,39 @@ fn build_instance_types(
     }
 }
 
+fn is_quasi_immut_leaf_name(name: &str) -> bool {
+    name.rsplit([':', '.'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(name)
+        == "QuasiImmut"
+}
+
+/// True when `lowleveltype` matches the `OBJECTPTR` / `GCREF` slot
+/// `InstanceRepr._setup_repr` appends for `mutate_<name>`, or the native
+/// `*mut QuasiImmut` watcher pointer `is_native_quasi_immut_watcher` accepts.
+fn is_record_quasi_immut_watcher_type(
+    s_value: Option<&SomeValue>,
+    lowleveltype: &LowLevelType,
+) -> bool {
+    if *lowleveltype == *OBJECTPTR || *lowleveltype == *lltype::GCREF {
+        return true;
+    }
+    if let Some(s_value) = s_value {
+        return is_native_quasi_immut_watcher(s_value, lowleveltype);
+    }
+    let LowLevelType::Ptr(ptr) = lowleveltype else {
+        return false;
+    };
+    match &ptr.TO {
+        PtrTarget::Struct(st) => is_quasi_immut_leaf_name(&st._name),
+        PtrTarget::ForwardReference(fwd) => match fwd.resolved() {
+            Some(LowLevelType::Struct(st)) => is_quasi_immut_leaf_name(&st._name),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// True when a native attr is the hidden watcher slot
 /// `InstanceRepr._setup_repr` would append as `('mutate_' + name, OBJECTPTR)`.
 ///
@@ -3962,12 +3995,7 @@ fn is_native_quasi_immut_watcher(s_value: &SomeValue, lowleveltype: &LowLevelTyp
         _ => None,
     }
     .or_else(|| pointee_name(&ptr.TO));
-    name.is_some_and(|n| {
-        n.rsplit([':', '.'])
-            .find(|s| !s.is_empty())
-            .unwrap_or(n.as_str())
-            == "QuasiImmut"
-    })
+    name.is_some_and(|n| is_quasi_immut_leaf_name(&n))
 }
 
 #[derive(Debug, Clone)]
@@ -4188,6 +4216,12 @@ fn convert_const_exact_live_addr(
     )))
 }
 
+fn is_quasi_immutable_in_set(set: &HashSet<String>, fieldname: &str) -> bool {
+    let search1 = format!("{fieldname}?");
+    let search2 = format!("{fieldname}?[*]");
+    set.contains(&search1) || set.contains(&search2)
+}
+
 impl RecordRepr {
     pub fn new(
         rtyper: &Rc<RPythonTyper>,
@@ -4207,6 +4241,28 @@ impl RecordRepr {
         };
         let declared_body = *declared_body;
         debug_assert_eq!(declared_body._gckind, gcflavor.gckind());
+        let quasi_fields: Vec<String> = {
+            let cd = classdef.borrow();
+            let desc = cd.classdesc.borrow();
+            let immutable_fields = &desc.immutable_fields;
+            declaration
+                .rows
+                .iter()
+                .filter(|row| is_quasi_immutable_in_set(immutable_fields, &row.name))
+                .map(|row| row.name.clone())
+                .collect()
+        };
+        for field_name in quasi_fields {
+            let mutate_name = format!("mutate_{field_name}");
+            let attr_s_value = ClassDef::about_attribute(classdef, &mutate_name);
+            if !declared_body
+                ._flds
+                .get(&mutate_name)
+                .is_some_and(|ty| is_record_quasi_immut_watcher_type(attr_s_value.as_ref(), ty))
+            {
+                return Ok(None);
+            }
+        }
         for row in &declaration.rows {
             let declared_type = declared_body._flds.get(&row.name).ok_or_else(|| {
                 TyperError::message(format!(
@@ -4298,10 +4354,8 @@ impl RecordRepr {
     /// RPython `InstanceRepr.is_quasi_immutable(self, fieldname)`
     /// (rclass.py).
     pub fn is_quasi_immutable(&self, fieldname: &str) -> bool {
-        let search1 = format!("{fieldname}?");
-        let search2 = format!("{fieldname}?[*]");
         let set = self.immutable_field_set.borrow();
-        set.contains(&search1) || set.contains(&search2)
+        is_quasi_immutable_in_set(&set, fieldname)
     }
 
     /// RPython `InstanceRepr.hook_setfield(self, vinst, fieldname, llops)`
@@ -4549,6 +4603,42 @@ impl Repr for RecordRepr {
                 internal_repr,
             });
         }
+        // rclass.py `InstanceRepr._check_for_immutable_hints` / `_setup_repr`:
+        // `self.immutable_field_set = classdesc.immutable_fields`.
+        // Reject records with a quasi-immutable field that lack the native
+        // `mutate_<name>` watcher slot (`require_mutate_field_resolved`).
+        *self.immutable_field_set.borrow_mut() = self
+            .classdef
+            .borrow()
+            .classdesc
+            .borrow()
+            .immutable_fields
+            .clone();
+        for name in &self.declared_body._names {
+            if self.is_quasi_immutable(name) {
+                let mutate_name = format!("mutate_{name}");
+                let attr_s_value = ClassDef::about_attribute(&self.classdef, &mutate_name);
+                let declared_ty = self.declared_body._flds.get(&mutate_name);
+                let resolved_ty = logical_fields
+                    .iter()
+                    .find(|(field_name, _)| *field_name == mutate_name)
+                    .map(|(_, ty)| ty);
+                let declared_ok = declared_ty.is_some_and(|ty| {
+                    is_record_quasi_immut_watcher_type(attr_s_value.as_ref(), ty)
+                });
+                let resolved_ok = resolved_ty.is_some_and(|ty| {
+                    is_record_quasi_immut_watcher_type(attr_s_value.as_ref(), ty)
+                });
+                if !declared_ok || !resolved_ok {
+                    return Err(TyperError::message(format!(
+                        "RecordRepr {} declares quasi-immutable field {name:?} without a valid \
+                         watcher field mutate_{name} (expected OBJECTPTR or *mut QuasiImmut; \
+                         declared={declared_ty:?}, resolved={resolved_ty:?})",
+                        self.classdef.borrow().name
+                    )));
+                }
+            }
+        }
         let mut body = Struct::registry_fields(
             &self.declared_body._name,
             logical_fields,
@@ -4567,15 +4657,6 @@ impl Repr for RecordRepr {
         forward
             .r#become(LowLevelType::Struct(Box::new(body)))
             .map_err(TyperError::message)?;
-        // rclass.py `InstanceRepr._check_for_immutable_hints`:
-        // `self.immutable_field_set = classdesc.immutable_fields`.
-        *self.immutable_field_set.borrow_mut() = self
-            .classdef
-            .borrow()
-            .classdesc
-            .borrow()
-            .immutable_fields
-            .clone();
         *self.fields.borrow_mut() = fields;
         Ok(())
     }
@@ -11088,6 +11169,45 @@ pub(crate) mod tests {
             GcKind::Raw
         };
         call_control.set_struct_layout(identity.id, fixture_layout);
+        let mut seen_extra_ids = std::collections::HashSet::from([identity.id]);
+        for extra_identity in program
+            .struct_fields
+            .class_identity
+            .values()
+            .filter_map(Option::as_ref)
+        {
+            if !seen_extra_ids.insert(extra_identity.id) {
+                continue;
+            }
+            if let (Some(extra_exact), Some(extra_rows)) = (
+                program.exact_layouts.get(&extra_identity.id),
+                program
+                    .struct_fields
+                    .intern_field_rows(&extra_identity.spelling),
+            ) {
+                let extra_pairs: Vec<(String, String)> = extra_rows
+                    .iter()
+                    .map(|row| (row.name.clone(), row.ty.clone()))
+                    .collect();
+                let mut extra_layout = crate::layout::struct_layout_from_rows_and_exact(
+                    &extra_pairs,
+                    &extra_exact.field_offsets,
+                    extra_exact.size,
+                    &program.known_struct_names,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &program.raw_alloc_flavor_structs,
+                    &HashMap::new(),
+                );
+                extra_layout.gckind = if flavor == Flavor::Gc {
+                    GcKind::Gc
+                } else {
+                    GcKind::Raw
+                };
+                call_control.set_struct_layout(extra_identity.id, extra_layout);
+            }
+        }
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         ann.bookkeeper
             .set_struct_fields(Rc::new(program.struct_fields));
@@ -11226,11 +11346,26 @@ pub(crate) mod tests {
 
     #[test]
     fn record_setfield_emits_jit_force_quasi_immutable_for_quasi_field() {
-        use crate::front::mir::tests::interior_i64;
+        use crate::front::mir::tests::{interior_adt, interior_i64, interior_struct};
+        let quasi_immut_decl = interior_struct(
+            1,
+            &["pyre_object", "quasiimmut", "QuasiImmut"],
+            &[("flag", interior_i64())],
+            8,
+            &[0],
+            false,
+        );
+        let mutate_watcher = serde_json::json!({
+            "RawPtr": [interior_adt(1), "Mut"]
+        });
         let (_ann, rtyper, classdef, repr, _layout, _registry) = record_repr_fixture_with_setup(
             "fixture::QuasiRecord",
-            vec![("version", interior_i64()), ("other", interior_i64())],
-            vec![],
+            vec![
+                ("version", interior_i64()),
+                ("mutate_version", mutate_watcher),
+                ("other", interior_i64()),
+            ],
+            vec![quasi_immut_decl],
             Flavor::Gc,
             false,
         );
@@ -11242,6 +11377,20 @@ pub(crate) mod tests {
             .insert("version?".to_string());
         Repr::setup(repr.as_ref()).expect("record setup");
         let record = as_record(&repr);
+        let LowLevelType::ForwardReference(forward) = record.object_type() else {
+            panic!()
+        };
+        let Some(LowLevelType::Struct(body)) = forward.resolved() else {
+            panic!()
+        };
+        let mutate_attr = ClassDef::about_attribute(&classdef, "mutate_version");
+        assert!(body._flds.get("mutate_version").is_some_and(|ty| {
+            super::is_record_quasi_immut_watcher_type(mutate_attr.as_ref(), ty)
+        }));
+        assert!(matches!(
+            body._flds.get("mutate_version"),
+            Some(LowLevelType::Ptr(_))
+        ));
         let mut llops = LowLevelOpList::new(rtyper, None);
         let base = record.new_instance(&mut llops, false).expect("allocate");
         let val = Hlvalue::Constant(Constant::with_concretetype(
@@ -11265,6 +11414,93 @@ pub(crate) mod tests {
             .expect("set other");
         let other_opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
         assert_eq!(other_opnames, vec!["setfield"]);
+    }
+
+    #[test]
+    fn record_setup_and_new_reject_integer_mutate_watcher() {
+        use crate::front::mir::tests::interior_i64;
+        let (ann, rtyper, classdef, repr, _layout, _registry) = record_repr_fixture_with_setup(
+            "fixture::QuasiRecordIntWatcher",
+            vec![
+                ("version", interior_i64()),
+                ("mutate_version", interior_i64()),
+            ],
+            vec![],
+            Flavor::Gc,
+            false,
+        );
+        classdef
+            .borrow()
+            .classdesc
+            .borrow_mut()
+            .immutable_fields
+            .insert("version?".to_string());
+        let decl = ann
+            .bookkeeper
+            .record_declaration(&classdef.borrow().name, GcKind::Gc)
+            .expect("record declaration");
+        let record =
+            RecordRepr::new(&rtyper, &classdef, decl, Flavor::Gc).expect("RecordRepr::new result");
+        assert!(
+            record.is_none(),
+            "RecordRepr::new must fall back to InstanceRepr when mutate_<field> is an integer"
+        );
+        let err = Repr::setup(repr.as_ref()).expect_err("integer watcher must fail setup");
+        assert!(
+            err.to_string().contains("mutate_version"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn record_setup_rejects_quasi_immutable_field_without_native_watcher() {
+        use crate::front::mir::tests::interior_i64;
+        let (_ann, _rtyper, classdef, repr, _layout, _registry) = record_repr_fixture_with_setup(
+            "fixture::QuasiRecordMissingWatcher",
+            vec![("version", interior_i64()), ("other", interior_i64())],
+            vec![],
+            Flavor::Gc,
+            false,
+        );
+        classdef
+            .borrow()
+            .classdesc
+            .borrow_mut()
+            .immutable_fields
+            .insert("version?".to_string());
+        let err = Repr::setup(repr.as_ref()).expect_err("missing native watcher must fail setup");
+        assert!(
+            err.to_string().contains("mutate_version"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn record_new_declines_quasi_immutable_field_without_native_watcher() {
+        use crate::front::mir::tests::interior_i64;
+        let (ann, rtyper, classdef, _repr, _layout, _registry) = record_repr_fixture_with_setup(
+            "fixture::QuasiDecline",
+            vec![("version", interior_i64())],
+            vec![],
+            Flavor::Gc,
+            false,
+        );
+        classdef
+            .borrow()
+            .classdesc
+            .borrow_mut()
+            .immutable_fields
+            .insert("version?".to_string());
+        let decl = ann
+            .bookkeeper
+            .record_declaration(&classdef.borrow().name, GcKind::Gc)
+            .expect("record declaration");
+        let record =
+            RecordRepr::new(&rtyper, &classdef, decl, Flavor::Gc).expect("RecordRepr::new result");
+        assert!(
+            record.is_none(),
+            "RecordRepr::new must fall back to InstanceRepr when mutate_<field> is absent"
+        );
     }
 
     #[test]

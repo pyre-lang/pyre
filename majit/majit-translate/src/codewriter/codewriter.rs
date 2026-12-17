@@ -2532,13 +2532,106 @@ fn verify_spine_b_quasi_immutable_hooks(
     path: &crate::parse::CallPath,
     callcontrol: &CallControl,
 ) {
+    use crate::flowspace::model::ConstValue;
     use crate::model::{LinkArg, OpKind};
+    use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum QuasiReceiver {
+        Var(u64),
+        ConstRefAddr(i64),
+        Const(ConstValue),
+    }
+
+    fn receiver_from_const(value: &ConstValue) -> QuasiReceiver {
+        match value {
+            ConstValue::LLPtr(ptr)
+                if ptr.nonzero()
+                    && let Ok(Some(_ptr_obj::IntCast(addr))) = ptr._obj0_value() =>
+            {
+                QuasiReceiver::ConstRefAddr(addr)
+            }
+            ConstValue::LLAddress(
+                crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(addr),
+            ) => QuasiReceiver::ConstRefAddr(*addr),
+            other => QuasiReceiver::Const(other.clone()),
+        }
+    }
+
+    fn resolve_var(
+        mut id: u64,
+        var_alias: &HashMap<u64, u64>,
+        var_const: &HashMap<u64, QuasiReceiver>,
+    ) -> QuasiReceiver {
+        for _ in 0..=var_alias.len() {
+            if let Some(receiver) = var_const.get(&id) {
+                return receiver.clone();
+            }
+            let Some(&next) = var_alias.get(&id) else {
+                break;
+            };
+            if next == id {
+                break;
+            }
+            id = next;
+        }
+        var_const
+            .get(&id)
+            .cloned()
+            .unwrap_or(QuasiReceiver::Var(id))
+    }
+
+    fn resolve_linkarg(
+        arg: &LinkArg,
+        var_alias: &HashMap<u64, u64>,
+        var_const: &HashMap<u64, QuasiReceiver>,
+    ) -> QuasiReceiver {
+        match arg {
+            LinkArg::Value(v) => resolve_var(v.id(), var_alias, var_const),
+            LinkArg::Const(c) => receiver_from_const(&c.value),
+        }
+    }
+
     for block in &lowered.blocks {
-        let mut forced_mutate_fields = std::collections::HashSet::new();
+        let mut var_alias: HashMap<u64, u64> = HashMap::new();
+        let mut var_const: HashMap<u64, QuasiReceiver> = HashMap::new();
+        let mut forced_hooks: HashSet<(QuasiReceiver, Option<String>, String)> = HashSet::new();
         for op in &block.operations {
             match &op.kind {
-                OpKind::JitForceQuasiImmutable { mutate_field, .. } => {
-                    forced_mutate_fields.insert(mutate_field.name.clone());
+                OpKind::ConstRefAddr(addr) => {
+                    if let Some(res) = &op.result {
+                        var_const.insert(res.id(), QuasiReceiver::ConstRefAddr(*addr));
+                    }
+                }
+                OpKind::UnaryOp {
+                    op: unop, operand, ..
+                } if unop == "same_as" => {
+                    if let Some(res) = &op.result {
+                        var_alias.insert(res.id(), operand.id());
+                    }
+                }
+                OpKind::LoweredBlackholeOp { opname, args }
+                    if matches!(opname.as_str(), "ref_copy" | "int_copy") && args.len() == 1 =>
+                {
+                    if let Some(res) = &op.result {
+                        match &args[0] {
+                            LinkArg::Value(src) => {
+                                var_alias.insert(res.id(), src.id());
+                            }
+                            LinkArg::Const(c) => {
+                                var_const.insert(res.id(), receiver_from_const(&c.value));
+                            }
+                        }
+                    }
+                }
+                OpKind::JitForceQuasiImmutable { base, mutate_field } => {
+                    let receiver = resolve_linkarg(base, &var_alias, &var_const);
+                    forced_hooks.insert((
+                        receiver,
+                        mutate_field.owner_root.clone(),
+                        mutate_field.name.clone(),
+                    ));
                 }
                 OpKind::Call { target, args, .. }
                     if crate::codewriter::jtransform::is_jit_force_quasi_immutable_target(
@@ -2546,19 +2639,30 @@ fn verify_spine_b_quasi_immutable_hooks(
                         target,
                     ) =>
                 {
-                    if let Some(LinkArg::Const(c)) = args.get(1)
+                    if let (Some(base), Some(LinkArg::Const(c))) = (args.first(), args.get(1))
                         && let Some(name) = c.value.as_pystr()
                     {
-                        forced_mutate_fields.insert(name.to_string());
+                        let receiver = resolve_linkarg(base, &var_alias, &var_const);
+                        forced_hooks.insert((receiver, None, name.to_string()));
                     }
                 }
-                OpKind::FieldWrite { field, .. } => {
+                OpKind::Call { .. } | OpKind::IndirectCall { .. } => {
+                    forced_hooks.clear();
+                }
+                OpKind::FieldWrite { base, field, .. } => {
                     if callcontrol
                         .field_immutability(field.owner_root.as_deref(), &field.name)
                         .is_some_and(|rank| rank.is_quasi_immutable())
                     {
+                        let receiver = resolve_var(base.id(), &var_alias, &var_const);
                         let expected_mutate = format!("mutate_{}", field.name);
-                        if !forced_mutate_fields.contains(&expected_mutate) {
+                        let has_matching_hook =
+                            forced_hooks.remove(&(
+                                receiver.clone(),
+                                field.owner_root.clone(),
+                                expected_mutate.clone(),
+                            )) || forced_hooks.remove(&(receiver, None, expected_mutate));
+                        if !has_matching_hook {
                             let owner = field.owner_root.as_deref().unwrap_or("<?>");
                             let lowered_ops: Vec<String> = block
                                 .operations
@@ -3190,58 +3294,57 @@ fn opname_spine_defer_reason_in_graph(
                     }
                 }
                 "indirect_call" => {
-                    let graphs: Option<Vec<crate::parse::CallPath>> =
-                        op.args.last().and_then(|arg| match arg {
-                            Hlvalue::Constant(c)
-                                if matches!(c.concretetype, Some(LowLevelType::Void)) =>
-                            {
-                                match &c.value {
-                                    ConstValue::Graphs(ids) => {
-                                        let paths: Vec<crate::parse::CallPath> = ids
-                                            .iter()
+                    // Match `call.py CallControl.graphs_from` and
+                    // `jtransform.py Transformer.handle_residual_indirect_call`:
+                    // when `ConstValue::None` (or no candidate graph in
+                    // `subject_paths`) leaves targets unknown, keep the graph
+                    // on Spine B as a residual indirect call instead of
+                    // deferring it to Spine A.
+                    if let Some(graphs) = op.args.last().and_then(|arg| match arg {
+                        Hlvalue::Constant(c)
+                            if matches!(c.concretetype, Some(LowLevelType::Void)) =>
+                        {
+                            match &c.value {
+                                ConstValue::Graphs(ids) => {
+                                    let paths: Vec<crate::parse::CallPath> =
+                                        ids.iter()
                                             .filter_map(|id| {
                                                 subject_paths
-                                                    .get(&crate::flowspace::model::GraphKey::from_usize(*id))
-                                                    .cloned()
+                                                .get(&crate::flowspace::model::GraphKey::from_usize(
+                                                    *id,
+                                                ))
+                                                .cloned()
                                             })
                                             .collect();
-                                        (!paths.is_empty()).then_some(paths)
-                                    }
-                                    _ => None,
+                                    (!paths.is_empty()).then_some(paths)
                                 }
+                                _ => None,
                             }
-                            _ => None,
-                        });
-                    let Some(graphs) = graphs else {
-                        if spine_b_defer_detail_enabled() {
-                            eprintln!(
-                                "[SPINE_B_DEFER_DETAIL] unknown_indirect_residual\top={}",
-                                op.opname,
-                            );
                         }
-                        return Some("unknown_indirect_residual");
-                    };
-                    let actual_arg_types: Vec<majit_ir::value::Type> = op
-                        .args
-                        .get(1..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter(|a| !hlv_is_void(a))
-                        .map(&hlv_ir_type)
-                        .collect();
-                    let actual_result_type = hlv_ir_type(&op.result);
-                    if !callcontrol.indirect_call_signature_matches(
-                        &graphs,
-                        &actual_arg_types,
-                        actual_result_type,
-                    ) {
-                        if spine_b_defer_detail_enabled() {
-                            eprintln!(
-                                "[SPINE_B_DEFER_DETAIL] callee_signature_mismatch\tindirect({:?})\tactual_args={actual_arg_types:?}\tactual_ret={actual_result_type:?}",
-                                graphs.first().map(|p| p.display_name()),
-                            );
+                        _ => None,
+                    }) {
+                        let actual_arg_types: Vec<majit_ir::value::Type> = op
+                            .args
+                            .get(1..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter(|a| !hlv_is_void(a))
+                            .map(&hlv_ir_type)
+                            .collect();
+                        let actual_result_type = hlv_ir_type(&op.result);
+                        if !callcontrol.indirect_call_signature_matches(
+                            &graphs,
+                            &actual_arg_types,
+                            actual_result_type,
+                        ) {
+                            if spine_b_defer_detail_enabled() {
+                                eprintln!(
+                                    "[SPINE_B_DEFER_DETAIL] callee_signature_mismatch\tindirect({:?})\tactual_args={actual_arg_types:?}\tactual_ret={actual_result_type:?}",
+                                    graphs.first().map(|p| p.display_name()),
+                                );
+                            }
+                            return Some("callee_signature_mismatch");
                         }
-                        return Some("callee_signature_mismatch");
                     }
                 }
                 _ => {}
@@ -6001,7 +6104,7 @@ mod opname_spine_prejit_tests {
     }
 
     #[test]
-    fn opname_spine_defers_graphless_indirect_call_none_targets() {
+    fn opname_spine_allows_graphless_indirect_call_none_targets() {
         use crate::flowspace::model::{
             Block as FBlock, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, Link,
             SpaceOperation as FOp, Variable as FVar,
@@ -6065,7 +6168,276 @@ mod opname_spine_prejit_tests {
                 &subject_paths,
                 &mut seen_helpers,
             ),
-            Some("unknown_indirect_residual"),
+            None,
+        );
+    }
+
+    fn setup_quasi_hook_verifier_fixture(
+        owners: &[&str],
+    ) -> (
+        CallControl,
+        std::rc::Rc<crate::annotator::bookkeeper::Bookkeeper>,
+        crate::flowspace::model::FunctionGraph,
+    ) {
+        use crate::call::{StructFieldLayout, StructLayout};
+        use crate::flowspace::model::{Block as FBlock, FunctionGraph as FlowGraph};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        for owner in owners {
+            let id = majit_ir::descr::StructId::from_canonical(owner);
+            cc.immutable_fields_by_struct.insert(
+                (*owner).to_string(),
+                vec![(
+                    "version".to_string(),
+                    crate::model::ImmutableRank::QuasiImmutable,
+                )],
+            );
+            cc.set_struct_layout(
+                id,
+                StructLayout {
+                    size: 2 * word,
+                    align: word,
+                    gckind: GcKind::Gc,
+                    repr_transparent: false,
+                    fields: vec![
+                        StructFieldLayout {
+                            name: "version".into(),
+                            offset: 0,
+                            size: word,
+                            flag: majit_ir::descr::ArrayFlag::Struct,
+                            field_type: majit_ir::value::Type::Int,
+                            rank: Some(crate::model::ImmutableRank::QuasiImmutable),
+                        },
+                        StructFieldLayout {
+                            name: "mutate_version".into(),
+                            offset: word,
+                            size: word,
+                            flag: majit_ir::descr::ArrayFlag::Struct,
+                            field_type: majit_ir::value::Type::Ref,
+                            rank: None,
+                        },
+                    ],
+                    host: None,
+                    ll_struct: Default::default(),
+                    ll_struct_by_args: Default::default(),
+                },
+            );
+        }
+        let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+        let fg = FlowGraph::new("quasi_hook_test", FBlock::shared(vec![]));
+        (cc, bk, fg)
+    }
+
+    #[test]
+    fn verify_quasi_immutable_hook_accepts_matching_receiver_and_owner() {
+        use crate::model::{
+            ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType,
+        };
+        use crate::parse::CallPath;
+
+        let (cc, bk, fg) = setup_quasi_hook_verifier_fixture(&["test::OwnerA"]);
+        let mut lowered = FunctionGraph::new("quasi_ok");
+        let a = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let v = lowered.alloc_value_var_with_type(ConcreteType::Signed);
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::JitForceQuasiImmutable {
+                base: LinkArg::Value(a.clone()),
+                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+            },
+            false,
+        );
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::FieldWrite {
+                base: a,
+                field: FieldDescriptor::new("version", Some("test::OwnerA".into())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+
+        super::verify_spine_b_quasi_immutable_hooks(
+            &lowered,
+            &fg,
+            &bk,
+            &CallPath::from_segments(["test", "quasi_ok"]),
+            &cc,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Spine B missing jit_force_quasi_immutable hook")]
+    fn verify_quasi_immutable_hook_rejects_different_receiver() {
+        use crate::model::{
+            ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType,
+        };
+        use crate::parse::CallPath;
+
+        let (cc, bk, fg) = setup_quasi_hook_verifier_fixture(&["test::OwnerA"]);
+        let mut lowered = FunctionGraph::new("quasi_wrong_recv");
+        let a = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let b = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let v = lowered.alloc_value_var_with_type(ConcreteType::Signed);
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::JitForceQuasiImmutable {
+                base: LinkArg::Value(a),
+                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+            },
+            false,
+        );
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::FieldWrite {
+                base: b,
+                field: FieldDescriptor::new("version", Some("test::OwnerA".into())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+
+        super::verify_spine_b_quasi_immutable_hooks(
+            &lowered,
+            &fg,
+            &bk,
+            &CallPath::from_segments(["test", "quasi_wrong_recv"]),
+            &cc,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Spine B missing jit_force_quasi_immutable hook")]
+    fn verify_quasi_immutable_hook_rejects_different_owner() {
+        use crate::model::{
+            ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType,
+        };
+        use crate::parse::CallPath;
+
+        let (cc, bk, fg) = setup_quasi_hook_verifier_fixture(&["test::OwnerA", "test::OwnerB"]);
+        let mut lowered = FunctionGraph::new("quasi_wrong_owner");
+        let a = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let v = lowered.alloc_value_var_with_type(ConcreteType::Signed);
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::JitForceQuasiImmutable {
+                base: LinkArg::Value(a.clone()),
+                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+            },
+            false,
+        );
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::FieldWrite {
+                base: a,
+                field: FieldDescriptor::new("version", Some("test::OwnerB".into())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+
+        super::verify_spine_b_quasi_immutable_hooks(
+            &lowered,
+            &fg,
+            &bk,
+            &CallPath::from_segments(["test", "quasi_wrong_owner"]),
+            &cc,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Spine B missing jit_force_quasi_immutable hook")]
+    fn verify_quasi_immutable_hook_rejects_second_store_without_second_force() {
+        use crate::model::{
+            ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType,
+        };
+        use crate::parse::CallPath;
+
+        let (cc, bk, fg) = setup_quasi_hook_verifier_fixture(&["test::OwnerA"]);
+        let mut lowered = FunctionGraph::new("quasi_second_store");
+        let a = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let v = lowered.alloc_value_var_with_type(ConcreteType::Signed);
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::JitForceQuasiImmutable {
+                base: LinkArg::Value(a.clone()),
+                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+            },
+            false,
+        );
+        for _ in 0..2 {
+            lowered.push_op_var(
+                lowered.startblock,
+                OpKind::FieldWrite {
+                    base: a.clone(),
+                    field: FieldDescriptor::new("version", Some("test::OwnerA".into())),
+                    value: LinkArg::Value(v.clone()),
+                    ty: ValueType::Int,
+                },
+                false,
+            );
+        }
+
+        super::verify_spine_b_quasi_immutable_hooks(
+            &lowered,
+            &fg,
+            &bk,
+            &CallPath::from_segments(["test", "quasi_second_store"]),
+            &cc,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Spine B missing jit_force_quasi_immutable hook")]
+    fn verify_quasi_immutable_hook_rejects_intervening_call_before_store() {
+        use crate::model::{
+            CallTarget, ConcreteType, FieldDescriptor, FunctionGraph, LinkArg, OpKind, ValueType,
+        };
+        use crate::parse::CallPath;
+
+        let (cc, bk, fg) = setup_quasi_hook_verifier_fixture(&["test::OwnerA"]);
+        let mut lowered = FunctionGraph::new("quasi_intervening_call");
+        let a = lowered.alloc_value_var_with_type(ConcreteType::GcRef);
+        let v = lowered.alloc_value_var_with_type(ConcreteType::Signed);
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::JitForceQuasiImmutable {
+                base: LinkArg::Value(a.clone()),
+                mutate_field: FieldDescriptor::new("mutate_version", Some("test::OwnerA".into())),
+            },
+            false,
+        );
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["test", "opaque_callee"]),
+                args: vec![],
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        lowered.push_op_var(
+            lowered.startblock,
+            OpKind::FieldWrite {
+                base: a,
+                field: FieldDescriptor::new("version", Some("test::OwnerA".into())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+
+        super::verify_spine_b_quasi_immutable_hooks(
+            &lowered,
+            &fg,
+            &bk,
+            &CallPath::from_segments(["test", "quasi_intervening_call"]),
+            &cc,
         );
     }
 }
