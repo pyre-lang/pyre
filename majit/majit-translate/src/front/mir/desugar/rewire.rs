@@ -976,7 +976,13 @@ fn emit_two_word_tuple(
     first: Variable,
     second: Variable,
 ) -> Result<Variable, LowerError> {
-    let field = |i: usize| AggregateField {
+    // `history.py` `getkind` of each item lltype: the length is Signed, the
+    // pointer keeps the bank its producer stamped.
+    let first_ty = match FunctionGraph::concretetype_of(&first) {
+        crate::model::ConcreteType::Signed => ValueType::Int,
+        _ => ValueType::Ref(None),
+    };
+    let field = |i: usize, ty: ValueType| AggregateField {
         name: format!("__pos_{i}"),
         void: false,
         harvested_llptr: None,
@@ -998,6 +1004,8 @@ fn emit_two_word_tuple(
         by_value_struct: None,
         option_of_rust_vec: false,
         declared_value_type: None,
+        ty,
+        skip_signed_paint: false,
     };
     let ctor = AggregateCtor {
         target: CallTarget::synthetic_transparent_ctor(owner.clone()),
@@ -1005,7 +1013,8 @@ fn emit_two_word_tuple(
         owner_id: None,
         owner_path: Vec::new(),
         ctor_name: owner,
-        fields: vec![field(0), field(1)],
+        fields: vec![field(0, first_ty), field(1, ValueType::Int)],
+        raw: false,
     };
     emit_aggregate_ctor(graph, block, &ctor, &[first, second])
 }

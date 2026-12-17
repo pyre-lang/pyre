@@ -10743,11 +10743,33 @@ fn finish_generatorentry_after_walk_abort(
     if let Some(done) = pyre_interpreter::call::genentry_body_result_for(live_gen) {
         // The note is `_invoke_execute_frame`'s result. `_send_ex` still
         // tests `frame.frame_finished_execution` on it: a frame that
-        // RETURNed raises StopIteration. `genentry_send_ex_after_portal_result`
-        // also runs `generator_frame_is_finished` (`generator.py` `_send_ex`).
-        return pyre_interpreter::baseobjspace::genentry_send_ex_after_portal_result(
-            live_gen, done,
-        );
+        // RETURNed raises StopIteration.
+        if let Ok(value) = done {
+            let frame = unsafe { pyre_object::generator::w_generator_get_frame(live_gen) }
+                as *mut pyre_interpreter::pyframe::PyFrame;
+            if !frame.is_null() && unsafe { (*frame).frame_finished_execution() } {
+                // generator.py `_send_ex`: `self.frame_is_finished()` then
+                // raise. `live_gen` / `value` stay live across the call
+                // that drops `self.frame`. Own bracket so the outer pins
+                // stay static.
+                let _fin = pyre_object::gc_roots::push_roots();
+                let pin_base = pyre_object::gc_roots::pin_roots(&[live_gen, value]);
+                let live_gen = pyre_object::gc_roots::shadow_stack_get(pin_base);
+                let frame = unsafe { pyre_object::generator::w_generator_get_frame(live_gen) }
+                    as *mut pyre_interpreter::pyframe::PyFrame;
+                unsafe {
+                    pyre_interpreter::baseobjspace::generator_frame_is_finished(
+                        live_gen,
+                        &mut *frame,
+                    );
+                }
+                return pyre_interpreter::baseobjspace::genentry_raise_returned(
+                    pyre_object::gc_roots::shadow_stack_get(pin_base),
+                    pyre_object::gc_roots::shadow_stack_get(pin_base + 1),
+                );
+            }
+        }
+        return done;
     }
     // A walk that declined the blackhole handoff still ran
     // `w_generator_set_running`. Drop the flag and the EC link, then
@@ -10881,28 +10903,10 @@ fn run_compiled_generatorentry(
             return GenentryStep::Done(Err(genentry_exception_exit_without_exception()));
         }
         let word = values.first().copied().unwrap_or(0);
-        let w_gen = match live_values.first() {
-            Some(majit_ir::Value::Ref(r)) => r.0 as pyre_object::PyObjectRef,
-            _ => pyre_object::PY_NULL,
-        };
-        let frame = unsafe { pyre_object::generator::w_generator_get_frame(w_gen) }
-            as *mut pyre_interpreter::pyframe::PyFrame;
-        let finished = frame.is_null() || unsafe { (*frame).frame_finished_execution() };
-        if word == 0 && !finished {
+        if word == 0 {
             return GenentryStep::Done(Err(genentry_invalid_finish()));
         }
-        // `_send_ex` after `_invoke_execute_frame`. A RETURN Finish is
-        // `w_none` (a real object) or null; both are StopIteration.
-        return GenentryStep::Done(
-            pyre_interpreter::baseobjspace::genentry_send_ex_after_portal_result(
-                w_gen,
-                Ok(if word == 0 {
-                    pyre_object::w_none()
-                } else {
-                    word as pyre_object::PyObjectRef
-                }),
-            ),
-        );
+        return GenentryStep::Done(Ok(word as pyre_object::PyObjectRef));
     }
     if !has_storage {
         if dbg {
@@ -10971,21 +10975,12 @@ fn run_compiled_generatorentry(
                 }
                 crate::call_jit::BridgeResolution::CompiledContinue => {}
                 crate::call_jit::BridgeResolution::Finished(cv) => {
-                    let w_gen = match live_values.first() {
-                        Some(majit_ir::Value::Ref(r)) => r.0 as pyre_object::PyObjectRef,
-                        _ => pyre_object::PY_NULL,
-                    };
-                    let portal = match cv {
-                        pyre_jit_trace::state::ConcreteValue::Null => pyre_object::PY_NULL,
+                    let v = match cv {
+                        pyre_jit_trace::state::ConcreteValue::Null => pyre_object::w_none(),
                         other => other.to_pyobj(),
                     };
                     crate::call_jit::clear_residual_call_exception();
-                    return GenentryStep::Done(
-                        pyre_interpreter::baseobjspace::genentry_send_ex_after_portal_result(
-                            w_gen,
-                            Ok(portal),
-                        ),
-                    );
+                    return GenentryStep::Done(Ok(v));
                 }
                 crate::call_jit::BridgeResolution::FinishedException(cv) => {
                     crate::call_jit::clear_residual_call_exception();
@@ -16231,20 +16226,12 @@ pub extern "C" fn ll_generatorentry_portal_runner_shim(
             result as i64
         }
         Err(err) => {
-            // `runtime_ops.rs` `jit_next`: StopIteration is iterator
-            // exhaustion, a null ref. `FOR_ITER`'s trailing GuardNonnull
-            // is the loop exit. Publishing it fails the caller's
-            // GuardNoException (recorded green because recording executed
-            // `jit_next`) and resumes past that guard onto STORE_FAST of
-            // the null dest.
-            let (stop, err) = err.matches_stop_iteration_keep();
-            if stop {
-                crate::call_jit::clear_residual_call_exception();
-                0
-            } else {
-                crate::call_jit::publish_residual_call_error(err);
-                0
-            }
+            // `GUARD_NO_EXCEPTION` after `CALL_ASSEMBLER` reads the backend
+            // exception cells (`publish_residual_call_exception`). Parking
+            // only in the interpreter pending slot leaves that guard green
+            // and the null result fails the following `GuardTrue`.
+            crate::call_jit::publish_residual_call_error(err);
+            0
         }
     }
 }
@@ -23489,6 +23476,52 @@ mod tests {
     fn helper_only_chain_falls_back_to_vable_last_instr() {
         let frames = [resumed_section(0, false), resumed_section(0, false)];
         assert_eq!(resume_pc_for_guard_failure(18, &frames), 18);
+    }
+
+    /// Tmp-callback `CALL` of the generatorentry token publishes
+    /// StopIteration so the callback's `GUARD_NO_EXCEPTION` fails.
+    #[test]
+    fn ll_generatorentry_portal_runner_shim_publishes_stop_iteration() {
+        init_gc_subsystem();
+        let _ = driver_pair();
+        pyre_interpreter::typedef::init_typeobjects();
+        pyre_interpreter::test_hooks::install_hash_hook();
+        crate::call_jit::clear_residual_call_exception();
+
+        let code = pyre_interpreter::compile_exec("None").expect("test code should compile");
+        let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
+        let pycode = frame.pycode as pyre_object::PyObjectRef;
+        let gen_obj = pyre_object::generator::w_generator_new(
+            (&mut *frame) as *mut _ as pyre_object::gc_hook::GCREF,
+            pycode,
+        );
+        unsafe {
+            pyre_object::generator::w_generator_set_exhausted(gen_obj);
+        }
+
+        let _roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::pin_roots(&[gen_obj, pycode]);
+        let word = ll_generatorentry_portal_runner_shim(
+            pyre_object::gc_roots::shadow_stack_get(slot + 1),
+            pyre_object::gc_roots::shadow_stack_get(slot),
+            pyre_object::w_none(),
+        );
+        assert_eq!(
+            word, 0,
+            "published StopIteration uses the residual-call zero word"
+        );
+        let published = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.replace(0));
+        assert_ne!(
+            published, 0,
+            "StopIteration from the token must be published for GUARD_NO_EXCEPTION"
+        );
+        let live = pyre_object::gc_roots::pin_root(published as pyre_object::PyObjectRef);
+        let err = unsafe { pyre_interpreter::error::PyError::from_exc_cell(live) };
+        assert!(
+            err.matches_stop_iteration(),
+            "published cell must be StopIteration"
+        );
+        let _ = frame;
     }
 
     #[test]

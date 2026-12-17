@@ -1415,6 +1415,7 @@ mod tests {
                     fun_decl_id: None,
                     generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
+                    is_closure_body: false,
                 },
                 args: crate::model::call_args(vec![Variable::new(), Variable::new()]),
                 result_ty: ValueType::Int,

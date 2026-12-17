@@ -7097,11 +7097,12 @@ fn loop_callee_portal_guard_not_forced_snapshot_abort_leaves_callee_ec() {
     let _ = (frame, snapshot_sym);
 }
 
-/// Generator-resume `CALL_ASSEMBLER` records `GUARD_NOT_FORCED` after
-/// `finishframe` popped only the portal (`pyjitpl.py`
-/// `opimpl_jit_merge_point`). The snapshot must carry `_send_ex`'s tail
-/// so a deopt runs `bh_send_ex_tail` instead of binding the portal return
-/// as the FOR_ITER item.
+/// 1-yield generator-resume `CALL_ASSEMBLER` (`record_walker_loop_callee_portal_call`
+/// with `send_ex_generator`) records `GUARD_NOT_FORCED` after `finishframe`
+/// popped only the portal (`pyjitpl.py` `opimpl_jit_merge_point`). The
+/// snapshot carries `_send_ex`'s tail so a deopt runs `bh_send_ex_tail`.
+/// Several-yields `descend_generatorentry` does not residualize that tail:
+/// the token already returns the `_send_ex` answer.
 #[test]
 fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_tail() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -7262,6 +7263,219 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         snapshot.frames.len()
     );
     let _ = (recorded, frame);
+}
+
+/// Several-yields `CALL_ASSEMBLER` of the generatorentry token: after the
+/// call the FOR_ITER dest and the `GUARD_NO_EXCEPTION` snapshot are the
+/// assembler result, not a residual `bh_send_ex_tail`.
+#[test]
+fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_result() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use pyre_interpreter::compile_exec;
+
+    extern "C" fn portal_runner_stub() -> i64 {
+        0
+    }
+
+    let pair = crate::state::ensure_trace_test_driver();
+    {
+        let meta = pair.0.meta_interp_mut();
+        let wired = meta.staticdata.with_jitdrivers_sd(|jds| {
+            jds.iter().any(|jd| {
+                jd.num_greens() > 0 && jd.portal_runner_adr != 0 && jd.portal_calldescr.is_some()
+            })
+        });
+        if !wired {
+            let mut jd = majit_metainterp::JitDriverStaticData::new(
+                vec![("pycode", Type::Ref)],
+                vec![("frame", Type::Ref), ("ec", Type::Ref)],
+            );
+            jd.portal_runner_adr = portal_runner_stub as *const () as i64;
+            meta.register_jitdriver_sd(jd);
+            meta.finish_setup_descrs_for_jitdrivers();
+        }
+    }
+
+    let raw_code = compile_exec("None").expect("test code should compile");
+    let mut frame = pyre_interpreter::pyframe::PyFrame::new(raw_code).expect("frame allocation");
+    let frame_ptr = (&mut *frame) as *mut pyre_interpreter::pyframe::PyFrame as usize;
+
+    let jitcode_index = test_outer_resume_jitcode_index();
+    let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
+    let callee_frame = OpRef::input_arg_ref(0);
+    let callee_ec = OpRef::input_arg_ref(1);
+    let sentinel = 0xECu64;
+    tc.set_opref_concrete(
+        callee_frame,
+        majit_ir::Value::Ref(majit_ir::GcRef(frame_ptr)),
+    );
+    tc.set_opref_concrete(
+        callee_ec,
+        majit_ir::Value::Ref(majit_ir::GcRef(sentinel as usize)),
+    );
+
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let caller_pc_word = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32)
+        .and_then(|payload| payload.resolve_resume_pc_with_jitcode_pc(0, crate::state::op_live()))
+        .expect("caller resume pc");
+    let caller_boxes =
+        vec![
+            OpRef::const_ptr(majit_ir::GcRef(0));
+            crate::state::frame_value_count_at(jitcode_index as i32, caller_pc_word as i32)
+        ];
+    let _caller = InlineFrameGuard::enter(
+        &session,
+        0,
+        false,
+        false,
+        vec![InlineParentFrame {
+            jitcode_index: jitcode_index as u32,
+            call_jitcode_pc: None,
+            resume_pc: None,
+            call_stack_overrides: Vec::new(),
+            blackhole: None,
+            resume_coord: ParentResumeCoord::Backxlat(0),
+            resume_marker_jit_pc: Some(0),
+            boxes: caller_boxes,
+            registers_r: None,
+            registers_i: None,
+            registers_f: None,
+            frame_state: None,
+            caller_py_pc: None,
+            result_slot: CallResultSlot::Dead,
+        }],
+        0,
+    );
+    let r0 = tc.const_ref(1);
+    let regs_r = [r0];
+    let regs_i = Vec::new();
+    let regs_f = Vec::new();
+    let mut concrete_i = Vec::new();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::new(regs_f.iter().copied()),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: jitcode_index,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+
+    let recorded = super::inline_call::record_walker_loop_callee_portal_call(
+        &mut wc,
+        0,
+        Some(('r', 0)),
+        Some(0),
+        callee_frame,
+        callee_ec,
+        None,
+        0,
+        std::ptr::null(),
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("portal assembler residual")
+    .expect("portal runner is wired");
+
+    assert_eq!(
+        recorded.raised, None,
+        "successful CALL_ASSEMBLER leaves GuardNoException green"
+    );
+    let ops = wc.trace_ctx.ops();
+    assert!(
+        ops.iter().any(|op| matches!(
+            op.opcode,
+            majit_ir::OpCode::CallAssemblerR | majit_ir::OpCode::CallMayForceR
+        )),
+        "the recorded call is the assembler / portal runner"
+    );
+    assert!(
+        !ops.iter().any(|op| op.opcode == majit_ir::OpCode::CallR),
+        "several-yields CALL_ASSEMBLER must not residualize after the call"
+    );
+    let guard = ops
+        .iter()
+        .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
+        .expect("GUARD_NO_EXCEPTION");
+    let resume_pos = guard.rd_resume_position();
+    assert!(resume_pos >= 0, "GUARD_NO_EXCEPTION must carry a snapshot");
+    let snapshot = wc
+        .trace_ctx
+        .get_snapshot(resume_pos)
+        .expect("GUARD_NO_EXCEPTION snapshot");
+    let innermost = snapshot
+        .frames
+        .last()
+        .expect("snapshot has the caller frame");
+    assert!(
+        !send_ex_continuation_is_installed_level(innermost.jitcode_index as i32),
+        "several-yields snapshot after the call is the assembler dest, not send_ex_tail"
+    );
+    let _ = frame;
+}
+
+/// `generatorentry_portal_c` publishes StopIteration so the caller's
+/// `GUARD_NO_EXCEPTION` after `CALL_ASSEMBLER` is the exhaustion exit.
+#[test]
+fn generatorentry_portal_c_publishes_stop_iteration() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use pyre_interpreter::compile_exec;
+
+    pyre_interpreter::typedef::init_typeobjects();
+    pyre_interpreter::test_hooks::install_hash_hook();
+    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(0));
+
+    let code = compile_exec("None").expect("test code should compile");
+    let mut frame = pyre_interpreter::pyframe::PyFrame::new(code).expect("frame allocation");
+    let pycode = frame.pycode as pyre_object::PyObjectRef;
+    let gen_obj = pyre_object::generator::w_generator_new(
+        (&mut *frame) as *mut _ as pyre_object::gc_hook::GCREF,
+        pycode,
+    );
+    unsafe {
+        pyre_object::generator::w_generator_set_exhausted(gen_obj);
+    }
+
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[gen_obj, pycode]);
+    let dest = pyre_interpreter::generatorentry_portal_c(
+        pyre_object::gc_roots::shadow_stack_get(slot + 1),
+        pyre_object::gc_roots::shadow_stack_get(slot),
+        pyre_object::w_none(),
+    );
+    assert!(
+        dest.is_null(),
+        "published StopIteration uses the residual-call null word"
+    );
+    let published = majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.replace(0));
+    assert_ne!(
+        published, 0,
+        "StopIteration from the token must be published for GUARD_NO_EXCEPTION"
+    );
+    let live = pyre_object::gc_roots::pin_root(published as pyre_object::PyObjectRef);
+    let err = unsafe { pyre_interpreter::error::PyError::from_exc_cell(live) };
+    assert!(
+        err.matches_stop_iteration(),
+        "published cell must be StopIteration"
+    );
+    let _ = frame;
 }
 
 /// Default `bh_getfield_gc_*` reads live memory (`llmodel.py
@@ -41923,6 +42137,12 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
             .is_some(),
         "generatorentry portal body must exist so the inline path can close the nested merge"
     );
+    assert_eq!(
+        crate::jitcode_runtime::portal_jitcode_for_key(crate::genentry_state::GENENTRY_PORTAL_KEY)
+            .and_then(|jc| jc.jitdriver_sd()),
+        Some(jd_index),
+        "the generatorentry mainjitcode carries its own jitdriver_sd"
+    );
     {
         let (driver, _) = crate::driver::driver_pair();
         let meta = driver.meta_interp_mut();
@@ -42129,6 +42349,21 @@ fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
         assert!(
             leave_pos > ca_pos,
             "leave_portal_frame must follow CALL_ASSEMBLER"
+        );
+    }
+    let gne_pos = ops
+        .iter()
+        .position(|recorded| recorded.opcode == majit_ir::OpCode::GuardNoException);
+    if let Some(gne_pos) = gne_pos {
+        assert!(
+            gne_pos > ca_pos,
+            "GUARD_NO_EXCEPTION must follow CALL_ASSEMBLER"
+        );
+        assert!(
+            !ops[gne_pos + 1..]
+                .iter()
+                .any(|recorded| recorded.opcode == majit_ir::OpCode::CallR),
+            "CALL_ASSEMBLER dest stays the assembler result; no residual after GNE"
         );
     }
     let _keep_token = token;

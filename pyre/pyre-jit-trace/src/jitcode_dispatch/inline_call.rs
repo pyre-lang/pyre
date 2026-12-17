@@ -7116,10 +7116,6 @@ fn residualize_portal_inline_call<Sym: WalkSym>(
 fn jitcode_is_generatorentry_portal(sub_index: usize) -> bool {
     crate::jitcode_runtime::get_jitcode_ref_by_index(sub_index)
         .is_some_and(|jc| jc.jitdriver_sd() == Some(crate::genentry_state::GENERATORENTRY_JD_INDEX))
-        || crate::jitcode_runtime::portal_jitcode_for_key(
-            crate::genentry_state::GENENTRY_PORTAL_KEY,
-        )
-        .is_some_and(|portal| portal.index() == sub_index)
 }
 
 fn try_dispatch_portal_inline_call<Sym: WalkSym>(
@@ -8809,8 +8805,7 @@ fn inline_user_call_from_matched_scope<'sess, Sym: WalkSym>(
     // Each `record_op_with_descr` below can minor-collect. Publish every
     // by-value object word of the call before the first one and read it back
     // after the last (`shadowstack.py` `push_roots` / `pop_roots`).
-    let mut words: Vec<&mut pyre_object::PyObjectRef> =
-        vec![&mut resolved_callable, &mut callable];
+    let mut words: Vec<&mut pyre_object::PyObjectRef> = vec![&mut resolved_callable, &mut callable];
     let mut w_code_word = w_code as pyre_object::PyObjectRef;
     words.push(&mut w_code_word);
     if let Some(bound) = bound_method.as_mut() {
@@ -19510,18 +19505,14 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    // The guards below can minor-collect: box each operand first and re-read
+    // it from its box afterwards (`history.py` `ConstPtr`).
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
-    let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
-    let interned_apparent =
-        apparent.map(|a| (a, super::specialize::intern_apparent_super_class(ctx, a)));
-    let objtype_const = interned_apparent
-        .as_ref()
-        .map(|(_, (o, _, _))| *o)
-        .unwrap_or_else(|| ctx.trace_ctx.const_ref(objtype as i64));
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
-    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let apparent_box =
+        apparent.map(|apparent| super::specialize::ApparentSuperClassBox::new(ctx, apparent));
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
 
     // LOAD_SUPER_ATTR names the global callable explicitly.  Pin it before
@@ -19538,14 +19529,7 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             .heap_cache_mut()
             .replace_box(global_super, super_const);
     }
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
-    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
-    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
-    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
-    if let Some((apparent, (objtype_const, receiver_type_const, receiver_map_const))) =
-        interned_apparent
-    {
+    if let Some(apparent_box) = apparent_box {
         if !cls.is_constant() {
             walker_emit_fold_guard_with_snapshot(
                 ctx,
@@ -19555,13 +19539,8 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             )?;
             ctx.trace_ctx.heap_cache_mut().replace_box(cls, cls_const);
         }
-        let apparent = super::specialize::live_apparent_super_class(
-            ctx,
-            apparent,
-            objtype_const,
-            receiver_type_const,
-            receiver_map_const,
-        );
+        let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
+        let apparent = apparent_box.reload(ctx);
         super::specialize::walker_guard_apparent_super_class(
             ctx,
             op.pc,
@@ -19570,6 +19549,9 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             apparent,
         )?;
     } else {
+        let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
+        let concrete_cls = super::specialize::live_box_ref(ctx, cls, concrete_cls);
+        let objtype = super::specialize::walker_const_ref_object(ctx, objtype_const);
         super::specialize::walker_emit_super_attr_lookup_guards(
             ctx,
             op.pc,
@@ -19581,11 +19563,10 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             class_mode,
         )?;
     }
-    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let w_descr = super::specialize::walker_const_ref_object(ctx, w_descr_const);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
-    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let fget = super::specialize::walker_const_ref_object(ctx, fget_const);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_obj, concrete_self);
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -19680,12 +19661,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let code_pin = residual_call::owner_root_if_gc(w_code as usize);
+    // The guards below can minor-collect: box each operand first and re-read
+    // it from its box afterwards (`history.py` `ConstPtr`).
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
-    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
-    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
-    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let (self_op, cls_op) = super::specialize::walker_guard_and_read_super_proxy(
         ctx,
@@ -19696,11 +19676,9 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
-    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
-    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
-    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_op, concrete_self);
+    let concrete_cls = super::specialize::live_box_ref(ctx, cls_op, concrete_cls);
+    let objtype = super::specialize::walker_const_ref_object(ctx, objtype_const);
     super::specialize::walker_emit_super_attr_lookup_guards(
         ctx,
         op.pc,
@@ -19711,11 +19689,10 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         objtype,
         false,
     )?;
-    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let w_descr = super::specialize::walker_const_ref_object(ctx, w_descr_const);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
-    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
-    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
-    let w_code = pinned_obj(&code_pin, w_code as pyre_object::PyObjectRef) as *const ();
+    let fget = super::specialize::walker_const_ref_object(ctx, fget_const);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_op, concrete_self);
     let arg_concretes = vec![
         ConcreteValue::Ref(fget),
         ConcreteValue::Null,
@@ -23178,22 +23155,11 @@ fn descend_generatorentry<Sym: WalkSym>(
     }
     ctx.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
     walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
-    // `_send_ex` after `_invoke_execute_frame`. CALL_ASSEMBLER dest is the
-    // portal result; a RETURN is `w_none` (a real object). `bh_send_ex_tail`
-    // collapses a finished frame to null so FOR_ITER's GuardNonnull is the
-    // loop exit. The 1-yield arm records the same check via
-    // `bind_generator_resume_foriter_item`; this several-yields token skipped
-    // it and stored the implicit None as an item.
-    let answer = ctx.trace_ctx.call_ref_typed_with_effect(
-        pyre_interpreter::residual_word_addr!(2, bh_send_ex_tail) as *const (),
-        &[ca_result, iter_op],
-        &[majit_ir::Type::Ref, majit_ir::Type::Ref],
-        majit_metainterp::default_effect_info(),
-    );
-    let tail = bh_send_ex_tail(concrete as pyre_object::PyObjectRef, iter_obj);
-    ctx.trace_ctx
-        .set_opref_concrete(answer, majit_ir::Value::Ref(majit_ir::GcRef(tail as usize)));
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', answer)?;
+    // The token is the rest of `send_ex`. Dest stays the assembler result;
+    // a RETURN publishes StopIteration so this GuardNoException is the loop
+    // exit (`pyjitpl.py` `handle_possible_exception`). The 1-yield arm still
+    // records `_send_ex`'s finished check via
+    // `bind_generator_resume_foriter_item`.
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
 }
 

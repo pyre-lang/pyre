@@ -940,7 +940,7 @@ impl FunDecl {
             name: Option<String>,
         }
         let body = self.body.as_ref()?;
-        let proj = serde_json::from_str::<Proj>(body.get()).ok()?;
+        let proj = serde_json::from_str::<Proj>(&body.get()).ok()?;
         let n = proj.u.locals.arg_count as usize;
         if n == 0 {
             return Some(Vec::new());
