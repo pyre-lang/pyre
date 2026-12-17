@@ -410,20 +410,42 @@ impl<'a> Reader<'a> {
         (ptr, len)
     }
 
+    /// One varint consume without updating `items_read` — for counted loops
+    /// (`resume.py` `_prepare_next_section`) that add the bank length once.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid, complete `NUMBERING.code` payload remaining
+    /// readable at `*cur_pos` (holding the full encoded varint starting there)
+    /// for the duration of the call, and `len` must match debug bounds when checked.
+    #[inline(always)]
+    pub unsafe fn take_item_pos_from(ptr: *const u8, len: usize, cur_pos: &mut usize) -> i32 {
+        // SAFETY: caller guarantees `ptr` points into a live, complete
+        // `NUMBERING.code` payload holding the encoded varint at `*cur_pos`
+        // (`resumecode.py` `Writer.create_numbering`; `numb_next_item`).
+        let (result, new_pos) = unsafe { decode_varint_at(ptr, len, *cur_pos) };
+        *cur_pos = new_pos;
+        result
+    }
+
     /// One varint consume: `resumecode.py` `Reader.next_item` /
     /// `numb_next_item` after inlining, with `cur_pos` / `items_read`
     /// as ordinary locals.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid, complete `NUMBERING.code` payload remaining
+    /// readable at `*cur_pos` (holding the full encoded varint starting there)
+    /// for the duration of the call, and `len` must match debug bounds when checked.
     #[inline(always)]
-    pub fn take_item_from(
+    pub unsafe fn take_item_from(
         ptr: *const u8,
         len: usize,
         cur_pos: &mut usize,
         items_read: &mut usize,
     ) -> i32 {
-        // SAFETY: `payload` is a complete `NUMBERING.code`
-        // (`resumecode.py` `Writer.create_numbering`; `numb_next_item`).
-        let (result, new_pos) = unsafe { decode_varint_at(ptr, len, *cur_pos) };
-        *cur_pos = new_pos;
+        // SAFETY: forwarded from caller's `take_item_from` safety contract.
+        let result = unsafe { Self::take_item_pos_from(ptr, len, cur_pos) };
         *items_read += 1;
         result
     }
@@ -433,14 +455,18 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     pub fn next_item_from(code: usize, cur_pos: &mut usize, items_read: &mut usize) -> i32 {
         let (ptr, len) = Self::bound_payload(code);
-        Self::take_item_from(ptr, len, cur_pos, items_read)
+        // SAFETY: `bound_payload(code)` returns the live `NUMBERING.code`
+        // payload holding the remaining varint items at `*cur_pos`.
+        unsafe { Self::take_item_from(ptr, len, cur_pos, items_read) }
     }
 
     /// resumecode.py: next_item / `numb_next_item` (always inline).
     #[inline(always)]
     pub fn next_item(&mut self) -> i32 {
         let (ptr, len) = self.payload();
-        Self::take_item_from(ptr, len, &mut self.cur_pos, &mut self.items_read)
+        // SAFETY: `self.payload()` returns this bound reader's live
+        // `NUMBERING.code` payload at `self.cur_pos`.
+        unsafe { Self::take_item_from(ptr, len, &mut self.cur_pos, &mut self.items_read) }
     }
 
     /// `numb_next_item` after `bind_numbering` / `from_numbering`.

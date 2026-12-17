@@ -443,42 +443,51 @@ pub unsafe fn get_float_value_direct(ptr: *const JitFrame, slot: usize) -> u64 {
 /// `base + ofs` must be a writable field of at least `size` bytes. When
 /// `release` is true, the address is naturally aligned and every read
 /// of that field is an atomic load of the same width.
+#[cold]
+#[inline(never)]
+unsafe fn write_int_at_mem_release(addr: usize, size: usize, newvalue: i64) {
+    debug_assert!(
+        size > 0 && addr.is_multiple_of(size),
+        "release integer store requires natural alignment: addr={addr:#x} size={size}"
+    );
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+    unsafe {
+        match size {
+            1 => AtomicU8::from_ptr(addr as *mut u8).store(newvalue as u8, Ordering::Release),
+            2 => AtomicU16::from_ptr(addr as *mut u16).store(newvalue as u16, Ordering::Release),
+            4 => AtomicU32::from_ptr(addr as *mut u32).store(newvalue as u32, Ordering::Release),
+            8 => AtomicU64::from_ptr(addr as *mut u64).store(newvalue as u64, Ordering::Release),
+            other => panic!("write_int_at_mem: unsupported release size {other}"),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_write_int_size(size: usize) -> ! {
+    panic!(
+        "write_int_at_mem: unsupported size {size} \
+         (llmodel.py write_int_at_mem NotImplementedError)"
+    )
+}
+
+#[inline]
 pub unsafe fn write_int_at_mem(base: usize, ofs: usize, size: usize, newvalue: i64, release: bool) {
     let addr = base.wrapping_add(ofs);
     // Truncation is width-identical for the signed and unsigned member of
     // each `unroll_basic_sizes` pair, so the store needs the size but not
-    // the sign — which is why upstream discards it (`_` at llmodel.py:482)
-    // while the matching read keeps it.
+    // the sign — which is why upstream discards it (`_` in
+    // `llmodel.py` `bh_setfield_gc_i`) while the matching read keeps it.
     unsafe {
         if release {
-            debug_assert!(
-                size > 0 && addr.is_multiple_of(size),
-                "release integer store requires natural alignment: addr={addr:#x} size={size}"
-            );
-            use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-            match size {
-                1 => AtomicU8::from_ptr(addr as *mut u8).store(newvalue as u8, Ordering::Release),
-                2 => {
-                    AtomicU16::from_ptr(addr as *mut u16).store(newvalue as u16, Ordering::Release)
-                }
-                4 => {
-                    AtomicU32::from_ptr(addr as *mut u32).store(newvalue as u32, Ordering::Release)
-                }
-                8 => {
-                    AtomicU64::from_ptr(addr as *mut u64).store(newvalue as u64, Ordering::Release)
-                }
-                other => panic!("write_int_at_mem: unsupported release size {other}"),
-            }
+            write_int_at_mem_release(addr, size, newvalue);
         } else {
             match size {
                 1 => (addr as *mut u8).write_unaligned(newvalue as u8),
                 2 => (addr as *mut u16).write_unaligned(newvalue as u16),
                 4 => (addr as *mut u32).write_unaligned(newvalue as u32),
                 8 => (addr as *mut i64).write_unaligned(newvalue),
-                _ => panic!(
-                    "write_int_at_mem: unsupported size {size} \
-                     (llmodel.py:488 NotImplementedError)"
-                ),
+                _ => unsupported_write_int_size(size),
             }
         }
     }
@@ -505,6 +514,7 @@ pub unsafe fn write_int_at_mem(base: usize, ofs: usize, size: usize, newvalue: i
 /// `base + ofs` must be a writable pointer-width field. When `release`
 /// is true, the address is naturally aligned and every write of that
 /// field is an atomic pointer store.
+#[inline]
 pub unsafe fn write_ref_at_mem(base: usize, ofs: usize, newvalue: usize, release: bool) {
     let addr = base.wrapping_add(ofs);
     unsafe {
@@ -525,6 +535,7 @@ pub unsafe fn write_ref_at_mem(base: usize, ofs: usize, newvalue: usize, release
 /// # Safety
 /// `addr` must be a readable, naturally aligned pointer-width field. When
 /// `acquire` is true, every write of that field is an atomic pointer store.
+#[inline]
 pub unsafe fn read_ref_at_mem(addr: usize, acquire: bool) -> usize {
     unsafe {
         if acquire {
@@ -534,6 +545,44 @@ pub unsafe fn read_ref_at_mem(addr: usize, acquire: bool) -> usize {
             *(addr as *const usize)
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn read_int_at_mem_acquire(addr: usize, size: usize, sign: bool) -> i64 {
+    debug_assert!(
+        size > 0 && addr.is_multiple_of(size),
+        "acquire integer load requires natural alignment: addr={addr:#x} size={size}"
+    );
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+    let raw = unsafe {
+        match size {
+            1 => AtomicU8::from_ptr(addr as *mut u8).load(Ordering::Acquire) as u64,
+            2 => AtomicU16::from_ptr(addr as *mut u16).load(Ordering::Acquire) as u64,
+            4 => AtomicU32::from_ptr(addr as *mut u32).load(Ordering::Acquire) as u64,
+            8 => AtomicU64::from_ptr(addr as *mut u64).load(Ordering::Acquire),
+            other => panic!("read_int_at_mem: unsupported acquire size {other}"),
+        }
+    };
+    match (size, sign) {
+        (8, _) => raw as i64,
+        (4, true) => raw as u32 as i32 as i64,
+        (4, false) => raw as u32 as i64,
+        (2, true) => raw as u16 as i16 as i64,
+        (2, false) => raw as u16 as i64,
+        (1, true) => raw as u8 as i8 as i64,
+        (1, false) => raw as u8 as i64,
+        _ => unreachable!(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_read_int_size(size: usize, sign: bool) -> ! {
+    panic!(
+        "read_int_at_mem: unsupported (size, signed) = ({size}, {sign}) \
+         (llmodel.py read_int_at_mem NotImplementedError)"
+    )
 }
 
 /// Integer-width load at `base + ofs`.
@@ -546,6 +595,7 @@ pub unsafe fn read_ref_at_mem(addr: usize, acquire: bool) -> usize {
 /// `base + ofs` must be a readable `size`-byte integer field. When
 /// `acquire` is true, the address is naturally aligned and every write
 /// of that field is an atomic store of the same width.
+#[inline]
 pub unsafe fn read_int_at_mem(
     base: usize,
     ofs: usize,
@@ -556,28 +606,7 @@ pub unsafe fn read_int_at_mem(
     let addr = base.wrapping_add(ofs);
     unsafe {
         if acquire {
-            debug_assert!(
-                size > 0 && addr.is_multiple_of(size),
-                "acquire integer load requires natural alignment: addr={addr:#x} size={size}"
-            );
-            use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-            let raw = match size {
-                1 => AtomicU8::from_ptr(addr as *mut u8).load(Ordering::Acquire) as u64,
-                2 => AtomicU16::from_ptr(addr as *mut u16).load(Ordering::Acquire) as u64,
-                4 => AtomicU32::from_ptr(addr as *mut u32).load(Ordering::Acquire) as u64,
-                8 => AtomicU64::from_ptr(addr as *mut u64).load(Ordering::Acquire),
-                other => panic!("read_int_at_mem: unsupported acquire size {other}"),
-            };
-            match (size, sign) {
-                (8, _) => raw as i64,
-                (4, true) => raw as u32 as i32 as i64,
-                (4, false) => raw as u32 as i64,
-                (2, true) => raw as u16 as i16 as i64,
-                (2, false) => raw as u16 as i64,
-                (1, true) => raw as u8 as i8 as i64,
-                (1, false) => raw as u8 as i64,
-                _ => unreachable!(),
-            }
+            read_int_at_mem_acquire(addr, size, sign)
         } else {
             match (size, sign) {
                 (1, true) => (addr as *const i8).read_unaligned() as i64,
@@ -587,10 +616,7 @@ pub unsafe fn read_int_at_mem(
                 (4, true) => (addr as *const i32).read_unaligned() as i64,
                 (4, false) => (addr as *const u32).read_unaligned() as i64,
                 (8, _) => (addr as *const i64).read_unaligned(),
-                other => panic!(
-                    "read_int_at_mem: unsupported (size, signed) = {other:?} \
-                     (llmodel.py read_int_at_mem NotImplementedError)"
-                ),
+                _ => unsupported_read_int_size(size, sign),
             }
         }
     }

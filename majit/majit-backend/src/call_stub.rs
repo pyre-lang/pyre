@@ -868,7 +868,17 @@ fn reflected_result(calldescr: &BhCallDescr) -> (char, bool, usize) {
     }
 }
 
+#[inline(always)]
 fn call_stub_for(calldescr: &BhCallDescr) -> &BhCallStub {
+    if let Some(stub) = calldescr.call_stub.get() {
+        return stub;
+    }
+    call_stub_for_init(calldescr)
+}
+
+#[cold]
+#[inline(never)]
+fn call_stub_for_init(calldescr: &BhCallDescr) -> &BhCallStub {
     calldescr.call_stub.get_or_init(|| {
         let (size, signed) = if !calldescr.void_word_abi && calldescr.result_type == 'i' {
             (calldescr.result_size, calldescr.result_signed)
@@ -908,7 +918,23 @@ pub unsafe fn call_stub_i(
     args_f: &[i64],
     calldescr: &BhCallDescr,
 ) -> i64 {
-    let stub = call_stub_for(calldescr);
+    if let Some(stub) = calldescr.call_stub.get() {
+        let raw = unsafe { stub.call_i(func, args_i, args_r, args_f) };
+        return stub.cast_result_i(raw);
+    }
+    unsafe { call_stub_i_init_and_call(func, args_i, args_r, args_f, calldescr) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn call_stub_i_init_and_call(
+    func: usize,
+    args_i: &[i64],
+    args_r: &[i64],
+    args_f: &[i64],
+    calldescr: &BhCallDescr,
+) -> i64 {
+    let stub = call_stub_for_init(calldescr);
     let raw = unsafe { stub.call_i(func, args_i, args_r, args_f) };
     stub.cast_result_i(raw)
 }

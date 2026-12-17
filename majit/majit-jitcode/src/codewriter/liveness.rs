@@ -225,6 +225,7 @@ impl<'a> LivenessIterator<'a> {
     /// set bits (`encode_liveness` / assembler `all_liveness`).
     /// `LivenessIterator.next` does `ord(all_liveness[self.offset])`.
     /// A truncated buffer is a producer bug.
+    #[inline(always)]
     pub unsafe fn new(offset: usize, length: u32, all_liveness: &'a [u8]) -> Self {
         debug_assert!(length != 0);
         debug_assert!(

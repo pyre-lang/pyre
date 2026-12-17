@@ -11064,6 +11064,12 @@ unsafe fn bh_code_label(code: &[u8], pos: usize) -> usize {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn non_bh_descr_panic(descr_idx: usize) -> ! {
+    panic!("d-arg descrs[{descr_idx}] is not a BhDescr entry")
+}
+
 /// `d` argcode against the jitcode's own descr pool, then the builder table.
 /// RPython is `self.descrs[index]`; the runtime jitcode pool is that list
 /// for a `JitCodeBuilder` helper.
@@ -11078,9 +11084,19 @@ unsafe fn read_descr_fast<'a>(
     if descr_idx < exec_descrs.len() {
         let descr = unsafe { exec_descrs.get_unchecked(descr_idx) }
             .as_bh_descr()
-            .unwrap_or_else(|| panic!("d-arg descrs[{descr_idx}] is not a BhDescr entry"));
+            .unwrap_or_else(|| non_bh_descr_panic(descr_idx));
         return (descr, pos + 2);
     }
+    read_descr_slow(bh, code, pos)
+}
+
+#[cold]
+#[inline(never)]
+fn read_descr_slow<'a>(
+    bh: &'a BlackholeInterpreter,
+    code: &[u8],
+    pos: usize,
+) -> (&'a BhDescr, usize) {
     read_descr(bh, code, pos)
 }
 
@@ -15646,6 +15662,8 @@ fn reject_unresolved_inline_call(
 /// `bhimpl_inline_call_*`'s `cpu.bh_call_*(jitcode.fnaddr)` cannot run
 /// them. This interpreter is that class, not a second dispatch for a
 /// callable `fnaddr`.
+#[cold]
+#[inline(never)]
 fn interpret_unresolved_inline_call(
     bh: &mut BlackholeInterpreter,
     descr_index: usize,

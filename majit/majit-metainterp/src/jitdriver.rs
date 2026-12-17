@@ -178,6 +178,8 @@ fn bh_return_type(result_type: majit_ir::Type) -> crate::blackhole::BhReturnType
     }
 }
 
+#[cold]
+#[inline(never)]
 fn build_bh_jitdrivers_sd(
     metainterp_sd: &crate::pyjitpl::MetaInterpStaticData,
 ) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
@@ -8745,6 +8747,38 @@ impl<S: JitState> JitDriver<S> {
                 rgd,
             );
         }
+        self.dispatch_handle_fail_control_fallback(
+            attempt,
+            green_key,
+            target_pc,
+            state,
+            env,
+            frame,
+            compiled_meta,
+            vable,
+            selected_dispatch_key,
+            portal_rca,
+            saved_vable_ptr,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_handle_fail_control_fallback(
+        &mut self,
+        attempt: *mut TraceAttempt<S>,
+        green_key: u64,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+        frame: majit_backend::DeadFrame,
+        compiled_meta: &S::Meta,
+        vable: Option<&JitDriverVar>,
+        selected_dispatch_key: u32,
+        portal_rca: bool,
+        saved_vable_ptr: &SavedVablePtr,
+    ) -> Option<PortalControl> {
         let mut result = unsafe { &mut *attempt }
             .meta
             .consume_executed_frame(green_key, frame);
@@ -9219,6 +9253,8 @@ impl<S: JitState> JitDriver<S> {
 
     /// `compile.py` `AbstractResumeGuardDescr.handle_fail`: `start_compiling()`;
     /// `_trace_and_compile_from_bridge`; `done_compiling()` in `finally`.
+    #[cold]
+    #[inline(never)]
     fn trace_and_compile_from_bridge(
         &mut self,
         fd: &dyn majit_ir::FailDescr,
@@ -9309,16 +9345,14 @@ impl<S: JitState> JitDriver<S> {
         let (rd_numb, rd_consts_slice, rd_virtuals_opt, fail_arg_types, rd_pendingfields, rd_locs) =
             if let Some(d) = rgd {
                 resume_guard_descr_fields(d)
-            } else if let Some(d) = crate::compile::resume_guard_from_fail(fd) {
-                resume_guard_descr_fields(d)
             } else {
-                fail_descr_resume_fields(fd)
+                Self::resolve_non_rgd_resume_fields(fd)
             };
         let Some(rd_numb) = rd_numb else {
             return None;
         };
         let guard_virtuals = match rd_virtuals_opt {
-            Some(rds) if !rds.is_empty() => crate::resume::guard_virtual_infos(fd),
+            Some(rds) if !rds.is_empty() => Self::guard_virtual_infos_slow(fd),
             _ => None,
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
@@ -9342,13 +9376,6 @@ impl<S: JitState> JitDriver<S> {
             // `seed_state_field_layout_slow` calls `state.state_field_layout`.
             attempt = self.ensure_attempt();
         }
-        let allocator_opt = self
-            .blackhole_allocator
-            .as_deref()
-            .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator);
-        let fallback_alloc = crate::resume::NullAllocator;
-        let allocator: &dyn crate::resume::BlackholeAllocator =
-            allocator_opt.unwrap_or(&fallback_alloc);
         let n_fail_args = fail_arg_types.len();
         let mut fallback_raw = Vec::new();
         let fail_args = match deadframe.and_then(|frame| {
@@ -9357,17 +9384,23 @@ impl<S: JitState> JitDriver<S> {
             Some(src) => src,
             None => {
                 if let Some(frame) = deadframe {
-                    fallback_raw = unsafe { &mut *attempt }
-                        .meta
-                        .raw_exit_slots_from_deadframe(frame, fd);
+                    fallback_raw = Self::raw_exit_slots_slow(attempt, frame, fd);
                 }
                 majit_backend::FailArgSource::Slice(&fallback_raw)
             }
         };
+        let allocator_opt = self
+            .blackhole_allocator
+            .as_deref()
+            .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator);
+        let fallback_alloc = crate::resume::NullAllocator;
+        let allocator: &dyn crate::resume::BlackholeAllocator =
+            allocator_opt.unwrap_or(&fallback_alloc);
         let vinfo = unsafe { &mut *attempt }.meta.virtualizable_info();
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
         let (mut bh, vable_ptr) = {
             let attempt = unsafe { &mut *attempt };
+            #[cfg(debug_assertions)]
             let cpu = attempt.meta.blackhole_cpu();
             let liveness_info = attempt.meta.staticdata.liveness_info();
             let all_liveness = attempt.liveness_cache.slice(&liveness_info);
@@ -9378,6 +9411,7 @@ impl<S: JitState> JitDriver<S> {
             // `blackhole.py` `resume_in_blackhole` reads both as fields of
             // `metainterp_sd`.
             let mut bh_builder = unsafe { &*builder_cell }.borrow_mut();
+            #[cfg(debug_assertions)]
             bh_builder.debug_assert_cpu(cpu);
             // SAFETY: the closure only compares Arc identity of the
             // blackhole builder's table with the borrowed snapshot and, on
@@ -9446,6 +9480,47 @@ impl<S: JitState> JitDriver<S> {
             // on the live attempt (`self.attempt()`).
             terminal: self.attempt().meta.blackhole_terminal_scratch.is_some(),
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_non_rgd_resume_fields<'a>(
+        fd: &'a dyn majit_ir::FailDescr,
+    ) -> (
+        Option<&'a majit_ir::NumberingRef>,
+        &'a [majit_ir::Const],
+        Option<&'a [std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+        &'a [majit_ir::Type],
+        &'a [majit_ir::GuardPendingFieldEntry],
+        &'a [u16],
+    ) {
+        if let Some(d) = crate::compile::resume_guard_from_fail(fd) {
+            resume_guard_descr_fields(d)
+        } else {
+            fail_descr_resume_fields(fd)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn guard_virtual_infos_slow<'a>(
+        fd: &'a dyn majit_ir::FailDescr,
+    ) -> Option<crate::resume::GuardVirtualInfos<'a>> {
+        crate::resume::guard_virtual_infos(fd)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn raw_exit_slots_slow(
+        attempt: *mut TraceAttempt<S>,
+        frame: &majit_backend::DeadFrame,
+        fd: &dyn majit_ir::FailDescr,
+    ) -> Vec<i64> {
+        // SAFETY: `raw_exit_slots_from_deadframe` reads backend/jitframe state
+        // without running Python, hooks, or freeing the attempt.
+        unsafe { &mut *attempt }
+            .meta
+            .raw_exit_slots_from_deadframe(frame, fd)
     }
 
     #[cold]
@@ -9593,6 +9668,8 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
         state.recover_after_compiled_run();
         self.invalidate_loop(green_key);

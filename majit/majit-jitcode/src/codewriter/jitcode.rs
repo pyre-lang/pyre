@@ -2062,6 +2062,18 @@ impl BhCallStub {
         if let Some(stub) = self.call_i_banks {
             return unsafe { stub(func, args_i, args_r, args_f) };
         }
+        unsafe { self.call_i_slow(func, args_i, args_r, args_f) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn call_i_slow(
+        &self,
+        func: usize,
+        args_i: &[i64],
+        args_r: &[i64],
+        args_f: &[i64],
+    ) -> i64 {
         if self.int_abi {
             return unsafe { self.call_i_int_abi(func, args_i, args_r, args_f) };
         }

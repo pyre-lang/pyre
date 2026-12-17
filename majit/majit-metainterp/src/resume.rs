@@ -7236,52 +7236,6 @@ impl VirtualInfoBlackholeExt for VirtualInfo {
     }
 }
 
-/// Locals for one resume-section walk: `Reader.cur_pos` / `items_read` /
-/// numbering payload pointer (`resumecode.py` `numb_next_item`) and the
-/// TAGBOX `deadframe` / `rd_locs` / `count` (`llmodel.py` `_decode_pos`).
-struct ResumeCursor<'a> {
-    numb_ptr: *const u8,
-    numb_len: usize,
-    cur_pos: usize,
-    items_read: usize,
-    deadframe: i64,
-    locs: &'a [u16],
-    count: i32,
-    locs_empty: bool,
-}
-
-impl ResumeCursor<'_> {
-    #[inline(always)]
-    fn next_item(&mut self) -> i32 {
-        debug_assert!(!self.numb_ptr.is_null());
-        Reader::take_item_from(
-            self.numb_ptr,
-            self.numb_len,
-            &mut self.cur_pos,
-            &mut self.items_read,
-        )
-    }
-
-    #[inline(always)]
-    fn write_to_reader(&self, reader: &mut Reader<'_>) {
-        reader.cur_pos = self.cur_pos;
-        reader.items_read = self.items_read;
-    }
-
-    #[inline(always)]
-    fn reload_bases(&mut self, reader: &Reader<'_>, deadframe: i64) {
-        self.cur_pos = reader.cur_pos;
-        self.items_read = reader.items_read;
-        self.deadframe = deadframe;
-        let code = reader.code_addr();
-        if code != 0 {
-            let (ptr, len) = Reader::bound_payload(code);
-            self.numb_ptr = ptr;
-            self.numb_len = len;
-        }
-    }
-}
-
 impl<'a> ResumeDataDirectReader<'a> {
     /// resume.py __init__
     #[inline]
@@ -7455,26 +7409,6 @@ impl<'a> ResumeDataDirectReader<'a> {
             return unsafe { majit_backend::get_int_value_at(deadframe, locs, index, locs_empty) };
         }
         self.cpu_get_value_slice(index)
-    }
-
-    #[inline(always)]
-    fn resume_cursor(&self) -> ResumeCursor<'a> {
-        let code = self.resumecodereader.code_addr();
-        let (numb_ptr, numb_len) = if code != 0 {
-            Reader::bound_payload(code)
-        } else {
-            (std::ptr::null(), 0)
-        };
-        ResumeCursor {
-            numb_ptr,
-            numb_len,
-            cur_pos: self.resumecodereader.cur_pos,
-            items_read: self.resumecodereader.items_read,
-            deadframe: self.live_deadframe(),
-            locs: self.deadframe_rd_locs,
-            count: self.count,
-            locs_empty: self.deadframe_rd_locs.is_empty(),
-        }
     }
 
     #[cold]
@@ -7862,8 +7796,13 @@ impl<'a> ResumeDataDirectReader<'a> {
         let mut cur_pos = self.resumecodereader.cur_pos;
         let mut items_read = self.resumecodereader.items_read;
         let (ptr, len) = Reader::bound_payload(self.resumecodereader.code_addr());
-        let jitcode_pos = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
-        let pc = Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read);
+        // SAFETY: `bound_payload(self.resumecodereader.code_addr())` returns the
+        // live bound `NUMBERING.code` payload holding the next two header varints.
+        let jitcode_pos =
+            unsafe { Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read) };
+        // SAFETY: no allocation or collection occurs between the two header
+        // reads, so `ptr` remains valid at `cur_pos`.
+        let pc = unsafe { Reader::take_item_from(ptr, len, &mut cur_pos, &mut items_read) };
         self.resumecodereader.cur_pos = cur_pos;
         self.resumecodereader.items_read = items_read;
         (jitcode_pos, pc)
@@ -8037,14 +7976,14 @@ impl<'a> ResumeDataDirectReader<'a> {
     ///     info = blackholeinterp.get_current_position_info()
     ///     self._prepare_next_section(info)
     /// ```
+    #[inline(always)]
     pub fn consume_one_section(
         &mut self,
         bh: &mut BlackholeInterpreter,
         vinfo: Option<&dyn VirtualizableInfo>,
     ) {
-        // resume.py:1383
+        // resume.py consume_one_section
         let info = bh.get_current_position_info();
-        // resume.py:1384
         self._prepare_next_section(info, bh, vinfo);
     }
 
@@ -8067,6 +8006,7 @@ impl<'a> ResumeDataDirectReader<'a> {
     /// `next_float` on this reader (resume.py), matching
     /// `_callback_i/_callback_r/_callback_f` plus `write_an_int/write_a_ref/
     /// write_a_float` (resume.py).
+    #[inline(always)]
     fn _prepare_next_section(
         &mut self,
         info: usize,
@@ -8089,7 +8029,7 @@ impl<'a> ResumeDataDirectReader<'a> {
         let length_i = unsafe { *all_liveness.get_unchecked(info) } as u32;
         let length_r = unsafe { *all_liveness.get_unchecked(info + 1) } as u32;
         let length_f = unsafe { *all_liveness.get_unchecked(info + 2) } as u32;
-        // jitcode.py:152
+        // jitcode.py enumerate_vars
         let mut offset = info + 3;
 
         // resume.py `write_an_int` / `write_a_ref` / `write_a_float`
@@ -8097,80 +8037,136 @@ impl<'a> ResumeDataDirectReader<'a> {
         // store plus a `jit_strict_mode` bound check; the regex leaf
         // pays that call once per live slot per frame per character.
         let vinfo_heap = vinfo.filter(|v| v.has_vable_token());
-        let mut cur = self.resume_cursor();
-        // resume.py `_callback_i` / jitcode.py:153-157.
+        let consts = self.consts;
+        let code = self.resumecodereader.code_addr();
+        let (mut numb_ptr, mut numb_len) = if code != 0 {
+            Reader::bound_payload(code)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        let mut cur_pos = self.resumecodereader.cur_pos;
+        let mut items_read = self.resumecodereader.items_read;
+        let mut deadframe = self.live_deadframe();
+        let locs = self.deadframe_rd_locs;
+        let locs_empty = locs.is_empty();
+        let count = self.count;
+
+        // `resume.py` `_callback_i` / `jitcode.py` `enumerate_vars`.
         if length_i != 0 {
             // SAFETY: `all_liveness` bank at `offset` is a complete
             // `encode_liveness` record (`liveness.py` `LivenessIterator.__init__`).
             let mut it = unsafe { LivenessIterator::new(offset, length_i, all_liveness) };
+            let regs_i = bh.registers_i.as_mut_ptr();
             // jitcode.py `enumerate_vars`: `for index in it: callback_i(index)`.
             while it.remaining() != 0 {
                 // SAFETY: `it` walks a complete `all_liveness` bank
                 // (`liveness.py` `LivenessIterator.next`).
                 let reg_idx = unsafe { it.next_index() } as usize;
                 // resume.py `_callback_i`: `write_an_int(index, next_int())`.
-                let tagged = cur.next_item() as i16;
-                let value = self.decode_int_tagged(tagged, &mut cur);
+                // SAFETY: `numb_ptr` points into this rooted `NUMBERING.code`
+                // payload (refreshed by `decode_int_item` after any `TAGVIRTUAL`
+                // allocation) and holds at least `it.remaining()` encoded items.
+                let tagged =
+                    unsafe { Reader::take_item_pos_from(numb_ptr, numb_len, &mut cur_pos) } as i16;
+                let consumed = (length_i - it.remaining()) as usize;
+                let value = self.decode_int_item(
+                    tagged,
+                    consts,
+                    locs,
+                    locs_empty,
+                    count,
+                    &mut deadframe,
+                    &mut numb_ptr,
+                    &mut numb_len,
+                    &mut cur_pos,
+                    &mut items_read,
+                    consumed,
+                );
                 debug_assert!(reg_idx < bh.registers_i.len());
                 // SAFETY: `LivenessIterator` indexes this jitcode's assembled
                 // integer bank; `setposition_ref` sized it to
                 // `num_regs_i + constants_i` before consumption
                 // (`resume.py write_an_int`).
                 unsafe {
-                    *bh.registers_i.get_unchecked_mut(reg_idx) = value;
+                    *regs_i.add(reg_idx) = value;
                 }
             }
             offset = it.offset();
-            cur.write_to_reader(&mut self.resumecodereader);
+            items_read += length_i as usize;
         }
-        // resume.py `_callback_r` / jitcode.py:158-162.
+        // `resume.py` `_callback_r` / `jitcode.py` `enumerate_vars`.
         if length_r != 0 {
             // SAFETY: complete `all_liveness` bank (`LivenessIterator.__init__`).
             let mut it = unsafe { LivenessIterator::new(offset, length_r, all_liveness) };
+            let regs_r = bh.registers_r.as_mut_ptr();
             while it.remaining() != 0 {
                 // SAFETY: complete `all_liveness` bank (`LivenessIterator.next`).
                 let reg_idx = unsafe { it.next_index() } as usize;
                 // resume.py `_callback_r`: `write_a_ref(index, next_ref())`.
-                let tagged = cur.next_item() as i16;
-                let value = self.decode_ref_tagged(tagged, &mut cur);
+                // SAFETY: `numb_ptr` points into this rooted `NUMBERING.code`
+                // payload (refreshed by `decode_ref_item` after any `TAGVIRTUAL`
+                // allocation) and holds at least `it.remaining()` encoded items.
+                let tagged =
+                    unsafe { Reader::take_item_pos_from(numb_ptr, numb_len, &mut cur_pos) } as i16;
+                let consumed = (length_r - it.remaining()) as usize;
+                let value = self.decode_ref_item(
+                    tagged,
+                    consts,
+                    locs,
+                    locs_empty,
+                    count,
+                    &mut deadframe,
+                    &mut numb_ptr,
+                    &mut numb_len,
+                    &mut cur_pos,
+                    &mut items_read,
+                    consumed,
+                );
                 debug_assert!(reg_idx < bh.registers_r.len());
                 // SAFETY: `LivenessIterator` indexes this jitcode's assembled
                 // ref bank; `setposition_ref` sized it to
                 // `num_regs_r + constants_r` before consumption
                 // (`resume.py write_a_ref`).
                 unsafe {
-                    *bh.registers_r.get_unchecked_mut(reg_idx) = value;
+                    *regs_r.add(reg_idx) = value;
                 }
                 if let Some(vinfo) = vinfo_heap {
                     vinfo.push_resume_ref_roots_for_value(value);
                 }
             }
             offset = it.offset();
-            cur.write_to_reader(&mut self.resumecodereader);
+            items_read += length_r as usize;
         }
-        // resume.py `_callback_f` / jitcode.py:163-166.
+        // `resume.py` `_callback_f` / `jitcode.py` `enumerate_vars`.
         if length_f != 0 {
             // SAFETY: complete `all_liveness` bank (`LivenessIterator.__init__`).
             let mut it = unsafe { LivenessIterator::new(offset, length_f, all_liveness) };
+            let regs_f = bh.registers_f.as_mut_ptr();
             while it.remaining() != 0 {
                 // SAFETY: complete `all_liveness` bank (`LivenessIterator.next`).
                 let reg_idx = unsafe { it.next_index() } as usize;
                 // resume.py `_callback_f`: `write_a_float(index, next_float())`.
-                let tagged = cur.next_item() as i16;
-                let value = self.decode_float_tagged(tagged, &cur);
+                // SAFETY: `numb_ptr` points into this rooted `NUMBERING.code`
+                // payload and `decode_float_item` does not allocate on GC paths.
+                let tagged =
+                    unsafe { Reader::take_item_pos_from(numb_ptr, numb_len, &mut cur_pos) } as i16;
+                let value =
+                    self.decode_float_item(tagged, consts, locs, locs_empty, count, deadframe);
                 debug_assert!(reg_idx < bh.registers_f.len());
                 // SAFETY: `LivenessIterator` indexes this jitcode's assembled
                 // float bank; `setposition_ref` sized it to
                 // `num_regs_f + constants_f` before consumption
                 // (`resume.py write_a_float`).
                 unsafe {
-                    *bh.registers_f.get_unchecked_mut(reg_idx) = value;
+                    *regs_f.add(reg_idx) = value;
                 }
             }
             // `offset` is the end of the float section; no further use.
             let _ = offset;
-            cur.write_to_reader(&mut self.resumecodereader);
+            items_read += length_f as usize;
         }
+        self.resumecodereader.cur_pos = cur_pos;
+        self.resumecodereader.items_read = items_read;
     }
 
     /// Callback-driven sibling of `_prepare_next_section` — drives the
@@ -8396,41 +8392,220 @@ impl<'a> ResumeDataDirectReader<'a> {
         }
     }
 
-    /// resume.py `ResumeDataDirectReader.decode_int`
-    #[inline(always)]
-    pub fn decode_int(&mut self, tagged: i16) -> i64 {
-        #[cfg(test)]
-        self.decode_calls.push(ResumeDecodeCall::Int(tagged));
-        let mut cur = self.resume_cursor();
-        let value = self.decode_int_tagged(tagged, &mut cur);
-        cur.write_to_reader(&mut self.resumecodereader);
-        value
+    #[cold]
+    #[inline(never)]
+    fn decode_virtual_int_val(
+        &mut self,
+        num: i32,
+        cur_pos: usize,
+        items_read: usize,
+    ) -> (i64, usize, usize, i64, *const u8, usize) {
+        self.resumecodereader.cur_pos = cur_pos;
+        self.resumecodereader.items_read = items_read;
+        let idx = self.virtual_index(num);
+        let value = self.getvirtual_int(idx);
+        let code = self.resumecodereader.code_addr();
+        let (ptr, len) = if code != 0 {
+            Reader::bound_payload(code)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        (
+            value,
+            self.resumecodereader.cur_pos,
+            self.resumecodereader.items_read,
+            self.live_deadframe(),
+            ptr,
+            len,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_virtual_ref_val(
+        &mut self,
+        num: i32,
+        cur_pos: usize,
+        items_read: usize,
+    ) -> (i64, usize, usize, i64, *const u8, usize) {
+        self.resumecodereader.cur_pos = cur_pos;
+        self.resumecodereader.items_read = items_read;
+        let idx = self.virtual_index(num);
+        let value = self.getvirtual_ptr(idx);
+        let code = self.resumecodereader.code_addr();
+        let (ptr, len) = if code != 0 {
+            Reader::bound_payload(code)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        (
+            value,
+            self.resumecodereader.cur_pos,
+            self.resumecodereader.items_read,
+            self.live_deadframe(),
+            ptr,
+            len,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_ref_unexpected_tag(tag: u8) -> ! {
+        panic!("decode_ref: unexpected tag {tag}")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_float_unexpected_tag(tag: u8) -> ! {
+        panic!("decode_float: unexpected tag {tag}")
     }
 
     #[inline(always)]
-    fn decode_int_tagged(&mut self, tagged: i16, cur: &mut ResumeCursor<'_>) -> i64 {
+    #[allow(clippy::too_many_arguments)]
+    fn decode_int_item(
+        &mut self,
+        tagged: i16,
+        consts: &[majit_ir::Const],
+        locs: &[u16],
+        locs_empty: bool,
+        count: i32,
+        deadframe: &mut i64,
+        numb_ptr: &mut *const u8,
+        numb_len: &mut usize,
+        cur_pos: &mut usize,
+        items_read: &mut usize,
+        consumed_in_bank: usize,
+    ) -> i64 {
         let (num, tag) = untag(tagged);
         if tag == TAGCONST {
             let idx = (num - TAG_CONST_OFFSET) as usize;
-            let c = &self.consts[idx];
+            let c = &consts[idx];
             debug_assert!(matches!(c, Const::Int(_)));
             c.payload_word()
         } else if tag == TAGINT {
             num as i64
         } else if tag == TAGVIRTUAL {
-            cur.write_to_reader(&mut self.resumecodereader);
-            let idx = self.virtual_index(num);
-            let value = self.getvirtual_int(idx);
-            cur.reload_bases(&self.resumecodereader, self.live_deadframe());
-            value
+            let (v, new_pos, new_items, new_df, new_ptr, new_len) =
+                self.decode_virtual_int_val(num, *cur_pos, *items_read + consumed_in_bank);
+            *cur_pos = new_pos;
+            *items_read = new_items - consumed_in_bank;
+            *deadframe = new_df;
+            *numb_ptr = new_ptr;
+            *numb_len = new_len;
+            v
         } else {
             debug_assert_eq!(tag, TAGBOX);
             let mut idx = num;
             if idx < 0 {
-                idx += cur.count;
+                idx += count;
             }
-            self.cpu_get_value_at(cur.deadframe, cur.locs, cur.locs_empty, idx as usize)
+            self.cpu_get_value_at(*deadframe, locs, locs_empty, idx as usize)
         }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_ref_item(
+        &mut self,
+        tagged: i16,
+        consts: &[majit_ir::Const],
+        locs: &[u16],
+        locs_empty: bool,
+        count: i32,
+        deadframe: &mut i64,
+        numb_ptr: &mut *const u8,
+        numb_len: &mut usize,
+        cur_pos: &mut usize,
+        items_read: &mut usize,
+        consumed_in_bank: usize,
+    ) -> i64 {
+        let (num, tag) = untag(tagged);
+        if tag == TAGCONST {
+            if tagged_eq(tagged, NULLREF) {
+                return 0;
+            }
+            let idx = (num - TAG_CONST_OFFSET) as usize;
+            let c = &consts[idx];
+            debug_assert!(matches!(c, Const::Ref(_)));
+            c.payload_word()
+        } else if tag == TAGVIRTUAL {
+            let (v, new_pos, new_items, new_df, new_ptr, new_len) =
+                self.decode_virtual_ref_val(num, *cur_pos, *items_read + consumed_in_bank);
+            *cur_pos = new_pos;
+            *items_read = new_items - consumed_in_bank;
+            *deadframe = new_df;
+            *numb_ptr = new_ptr;
+            *numb_len = new_len;
+            v
+        } else {
+            if tag != TAGBOX {
+                Self::decode_ref_unexpected_tag(tag);
+            }
+            let mut idx = num;
+            if idx < 0 {
+                idx += count;
+            }
+            self.cpu_get_value_at(*deadframe, locs, locs_empty, idx as usize)
+        }
+    }
+
+    #[inline(always)]
+    fn decode_float_item(
+        &self,
+        tagged: i16,
+        consts: &[majit_ir::Const],
+        locs: &[u16],
+        locs_empty: bool,
+        count: i32,
+        deadframe: i64,
+    ) -> i64 {
+        let (num, tag) = untag(tagged);
+        match tag {
+            TAGCONST => {
+                let idx = (num - TAG_CONST_OFFSET) as usize;
+                consts[idx].getfloatstorage()
+            }
+            TAGBOX => {
+                let mut idx = num;
+                if idx < 0 {
+                    idx += count;
+                }
+                self.cpu_get_value_at(deadframe, locs, locs_empty, idx as usize)
+            }
+            _ => Self::decode_float_unexpected_tag(tag),
+        }
+    }
+
+    /// resume.py `ResumeDataDirectReader.decode_int`
+    #[inline(always)]
+    pub fn decode_int(&mut self, tagged: i16) -> i64 {
+        #[cfg(test)]
+        self.decode_calls.push(ResumeDecodeCall::Int(tagged));
+        let code = self.resumecodereader.code_addr();
+        let (mut numb_ptr, mut numb_len) = if code != 0 {
+            Reader::bound_payload(code)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        let mut cur_pos = self.resumecodereader.cur_pos;
+        let mut items_read = self.resumecodereader.items_read;
+        let mut deadframe = self.live_deadframe();
+        let value = self.decode_int_item(
+            tagged,
+            self.consts,
+            self.deadframe_rd_locs,
+            self.deadframe_rd_locs.is_empty(),
+            self.count,
+            &mut deadframe,
+            &mut numb_ptr,
+            &mut numb_len,
+            &mut cur_pos,
+            &mut items_read,
+            0,
+        );
+        self.resumecodereader.cur_pos = cur_pos;
+        self.resumecodereader.items_read = items_read;
+        value
     }
 
     /// resume.py `ResumeDataDirectReader.decode_ref`
@@ -8438,71 +8613,45 @@ impl<'a> ResumeDataDirectReader<'a> {
     pub fn decode_ref(&mut self, tagged: i16) -> i64 {
         #[cfg(test)]
         self.decode_calls.push(ResumeDecodeCall::Ref(tagged));
-        let mut cur = self.resume_cursor();
-        let value = self.decode_ref_tagged(tagged, &mut cur);
-        cur.write_to_reader(&mut self.resumecodereader);
-        value
-    }
-
-    #[inline(always)]
-    fn decode_ref_tagged(&mut self, tagged: i16, cur: &mut ResumeCursor<'_>) -> i64 {
-        let (num, tag) = untag(tagged);
-        if tag == TAGCONST {
-            if tagged_eq(tagged, NULLREF) {
-                return 0;
-            }
-            let idx = (num - TAG_CONST_OFFSET) as usize;
-            let c = &self.consts[idx];
-            debug_assert!(matches!(c, Const::Ref(_)));
-            c.payload_word()
-        } else if tag == TAGVIRTUAL {
-            cur.write_to_reader(&mut self.resumecodereader);
-            let idx = self.virtual_index(num);
-            let value = self.getvirtual_ptr(idx);
-            cur.reload_bases(&self.resumecodereader, self.live_deadframe());
-            value
+        let code = self.resumecodereader.code_addr();
+        let (mut numb_ptr, mut numb_len) = if code != 0 {
+            Reader::bound_payload(code)
         } else {
-            if tag != TAGBOX {
-                panic!("decode_ref: unexpected tag {tag}");
-            }
-            let mut idx = num;
-            if idx < 0 {
-                idx += cur.count;
-            }
-            self.cpu_get_value_at(cur.deadframe, cur.locs, cur.locs_empty, idx as usize)
-        }
+            (std::ptr::null(), 0)
+        };
+        let mut cur_pos = self.resumecodereader.cur_pos;
+        let mut items_read = self.resumecodereader.items_read;
+        let mut deadframe = self.live_deadframe();
+        let value = self.decode_ref_item(
+            tagged,
+            self.consts,
+            self.deadframe_rd_locs,
+            self.deadframe_rd_locs.is_empty(),
+            self.count,
+            &mut deadframe,
+            &mut numb_ptr,
+            &mut numb_len,
+            &mut cur_pos,
+            &mut items_read,
+            0,
+        );
+        self.resumecodereader.cur_pos = cur_pos;
+        self.resumecodereader.items_read = items_read;
+        value
     }
 
     /// resume.py decode_float
     pub fn decode_float(&mut self, tagged: i16) -> i64 {
         #[cfg(test)]
         self.decode_calls.push(ResumeDecodeCall::Float(tagged));
-        let cur = self.resume_cursor();
-        self.decode_float_tagged(tagged, &cur)
-    }
-
-    #[inline(always)]
-    fn decode_float_tagged(&self, tagged: i16, cur: &ResumeCursor<'_>) -> i64 {
-        let (num, tag) = untag(tagged);
-        match tag {
-            TAGCONST => {
-                // resume.py:1583 — ConstFloat.getfloatstorage(): i64 bits.
-                let idx = (num - TAG_CONST_OFFSET) as usize;
-                self.consts[idx].getfloatstorage()
-            }
-            TAGBOX => {
-                // resume.py:1585-1588
-                let mut idx = num;
-                if idx < 0 {
-                    idx += cur.count;
-                }
-                self.cpu_get_value_at(cur.deadframe, cur.locs, cur.locs_empty, idx as usize)
-            }
-            _ => {
-                // resume.py — only TAGCONST and TAGBOX valid for floats
-                panic!("decode_float: unexpected tag {tag}")
-            }
-        }
+        self.decode_float_item(
+            tagged,
+            self.consts,
+            self.deadframe_rd_locs,
+            self.deadframe_rd_locs.is_empty(),
+            self.count,
+            self.live_deadframe(),
+        )
     }
 
     /// Decode a VirtualFieldSource as a REF value (resume.py decode_ref).
