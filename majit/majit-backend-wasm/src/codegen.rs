@@ -11,7 +11,8 @@
 ///
 /// The residual-call trampoline scratch is stored separately at the static
 /// base returned by `jit_call_area_addr`.
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1713,6 +1714,26 @@ impl RefValues {
 /// frame's GC-root region (`HOME_SLOT_BASE + home * 8`) so a collecting
 /// allocation inside the trace can forward it.
 ///
+/// Indices follow `regalloc.py` `FrameManager.get_new_loc` / `mark_as_free`:
+/// a home is shared only by values with disjoint `[def_pos, last_use]`
+/// intervals, and `len` is the peak number of simultaneously bound homes.
+///
+/// Pinned values keep a dedicated home that is never handed to another
+/// value: trace `inputargs` (entry); `GUARD_NOT_FORCED_2` fail args
+/// (`HomeLiveness::collect_with_regions` already extends `last_use` to
+/// `ops.len()` for `_finish_gcmap`, so the pin is free); `forced_refs`
+/// (LABEL resume captures); either side of a `jump_phi_coalesce_pairs`
+/// pair (JUMP→LABEL coalescing); LABEL op args; `InlinedRegionSpan`
+/// input args (region entry).
+///
+/// CALL_ASSEMBLER args and `GUARD_NOT_FORCED` fail args stay in the homed
+/// set and take an index from the free list. Their runtime reads sit
+/// inside `[def_pos, last_use]`: `emit_force_arm` and `WasmBackend::force`
+/// run during the preceding call, before the guard; the guard's deopt
+/// read is at the guard index; the CA arm (`emit_resolve` of arg 0)
+/// resolves args at the CA index; `take_free` releases a home only when
+/// `last_use` is strictly less than the current op index.
+///
 /// Keyed by value id (`OpRef::raw()` / input `index`), which is the dense
 /// `[0, num_vars)` value-id space; a flat vector indexed by that id is the
 /// natural fit — no hashing, and iteration is
@@ -1729,14 +1750,45 @@ struct RefHomes {
 impl RefHomes {
     const NONE: u32 = u32::MAX;
 
-    fn assign(by_id: &mut Vec<u32>, next: &mut u32, id: u32) {
+    fn bind(by_id: &mut Vec<u32>, id: u32, home: u32) {
         let i = id as usize;
         if i >= by_id.len() {
             by_id.resize(i + 1, Self::NONE);
         }
         if by_id[i] == Self::NONE {
-            by_id[i] = *next;
-            *next += 1;
+            by_id[i] = home;
+        }
+    }
+
+    fn assign(by_id: &mut Vec<u32>, next: &mut u32, id: u32) {
+        if by_id.get(id as usize).copied().unwrap_or(Self::NONE) != Self::NONE {
+            return;
+        }
+        let home = *next;
+        *next += 1;
+        Self::bind(by_id, id, home);
+    }
+
+    fn flag_set(flags: &mut Vec<bool>, id: u32) {
+        let i = id as usize;
+        if i >= flags.len() {
+            flags.resize(i + 1, false);
+        }
+        flags[i] = true;
+    }
+
+    fn is_flag(flags: &[bool], id: u32) -> bool {
+        flags.get(id as usize).copied().unwrap_or(false)
+    }
+
+    fn take_free(free: &mut BinaryHeap<Reverse<u32>>, next: &mut u32) -> u32 {
+        match free.pop() {
+            Some(Reverse(h)) => h,
+            None => {
+                let h = *next;
+                *next += 1;
+                h
+            }
         }
     }
 
@@ -1750,18 +1802,19 @@ impl RefHomes {
         let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
         let collect_positions = collecting_call_positions(ops, include_ca_collects);
         let ref_values = RefValues::collect(inputargs, ops);
-        let mut by_id = Vec::new();
-        let mut next = 0u32;
+        let phi_pairs = jump_phi_coalesce_pairs(ops);
+
+        let mut homed = Vec::new();
         for ia in inputargs {
             if ia.tp.get() == Type::Ref && liveness.live_across_any(ia.index, &collect_positions) {
-                Self::assign(&mut by_id, &mut next, ia.index);
+                Self::flag_set(&mut homed, ia.index);
             }
         }
         for op in ops {
             if let Some(id) = result_value_raw(op) {
                 if op.result_type() == Type::Ref && liveness.live_across_any(id, &collect_positions)
                 {
-                    Self::assign(&mut by_id, &mut next, id);
+                    Self::flag_set(&mut homed, id);
                 }
             }
         }
@@ -1774,7 +1827,7 @@ impl RefHomes {
                 for arg in op.getarglist() {
                     let arg = arg.to_opref();
                     if ref_values.contains(arg) {
-                        Self::assign(&mut by_id, &mut next, arg.raw());
+                        Self::flag_set(&mut homed, arg.raw());
                     }
                 }
             }
@@ -1793,7 +1846,7 @@ impl RefHomes {
         {
             for arg in exit_fail_args(op) {
                 if ref_values.contains(arg) {
-                    Self::assign(&mut by_id, &mut next, arg.raw());
+                    Self::flag_set(&mut homed, arg.raw());
                 }
             }
         }
@@ -1803,13 +1856,106 @@ impl RefHomes {
         // post-collection local reload machinery once the target resumes.
         for &r in forced_refs {
             if ref_values.contains(r) {
+                Self::flag_set(&mut homed, r.raw());
+            }
+        }
+
+        let mut pinned = Vec::new();
+        for ia in inputargs {
+            Self::flag_set(&mut pinned, ia.index);
+        }
+        for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
+            for arg in exit_fail_args(op) {
+                if let Some(id) = value_box_raw(arg) {
+                    Self::flag_set(&mut pinned, id);
+                }
+            }
+        }
+        for &r in forced_refs {
+            if let Some(id) = value_box_raw(r) {
+                Self::flag_set(&mut pinned, id);
+            }
+        }
+        for &(jid, lid) in &phi_pairs {
+            Self::flag_set(&mut pinned, jid);
+            Self::flag_set(&mut pinned, lid);
+        }
+        for op in ops.iter().filter(|op| op.opcode == OpCode::Label) {
+            for arg in op.getarglist() {
+                if let Some(id) = value_box_raw(arg.to_opref()) {
+                    Self::flag_set(&mut pinned, id);
+                }
+            }
+        }
+        for region in regions {
+            for &id in &region.inputarg_ids {
+                Self::flag_set(&mut pinned, id);
+            }
+        }
+
+        let mut by_id = Vec::new();
+        let mut next = 0u32;
+        // Pinned homes first, in the same visit order as the previous
+        // one-index-per-value assignment, so the dedicated slots are
+        // deterministic and never enter the recycled free list.
+        for ia in inputargs {
+            if Self::is_flag(&homed, ia.index) && Self::is_flag(&pinned, ia.index) {
+                Self::assign(&mut by_id, &mut next, ia.index);
+            }
+        }
+        for op in ops {
+            if let Some(id) = result_value_raw(op)
+                && Self::is_flag(&homed, id)
+                && Self::is_flag(&pinned, id)
+            {
+                Self::assign(&mut by_id, &mut next, id);
+            }
+        }
+        for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
+            for arg in exit_fail_args(op) {
+                if ref_values.contains(arg) {
+                    Self::assign(&mut by_id, &mut next, arg.raw());
+                }
+            }
+        }
+        for &r in forced_refs {
+            if ref_values.contains(r) {
                 Self::assign(&mut by_id, &mut next, r.raw());
             }
         }
+
+        let mut free: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+        let mut bound: Vec<(u32, i32)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            let at = i as i32;
+            let mut k = 0;
+            while k < bound.len() {
+                if bound[k].1 < at {
+                    free.push(Reverse(bound[k].0));
+                    bound.swap_remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+            let Some(id) = result_value_raw(op) else {
+                continue;
+            };
+            if !Self::is_flag(&homed, id) || Self::is_flag(&pinned, id) {
+                continue;
+            }
+            let already = by_id.get(id as usize).copied().unwrap_or(Self::NONE);
+            if already != Self::NONE {
+                continue;
+            }
+            let home = Self::take_free(&mut free, &mut next);
+            Self::bind(&mut by_id, id, home);
+            bound.push((home, liveness.last_use(id)));
+        }
+
         // Same JUMP→LABEL coloring as ValueLocals: one home for the
         // coalesced pair so store-on-def of the def already updates
         // the slot the next iteration reloads.
-        for (jid, lid) in jump_phi_coalesce_pairs(ops) {
+        for (jid, lid) in phi_pairs {
             let j = jid as usize;
             let l = lid as usize;
             let jh = by_id.get(j).copied().unwrap_or(Self::NONE);
@@ -1834,6 +1980,20 @@ impl RefHomes {
                 }
                 (false, false) => {}
             }
+        }
+
+        // Homed values that are not an op result, not an inputarg, and not
+        // otherwise pinned never enter the linear scan. Give each a fresh
+        // dedicated index so they still have a home.
+        for (id, flagged) in homed.iter().enumerate() {
+            if !*flagged {
+                continue;
+            }
+            let id = id as u32;
+            if by_id.get(id as usize).copied().unwrap_or(Self::NONE) != Self::NONE {
+                continue;
+            }
+            Self::assign(&mut by_id, &mut next, id);
         }
         RefHomes {
             by_id,
@@ -3019,8 +3179,15 @@ impl HomeLiveness {
         self.last_use.get(raw as usize).copied().unwrap_or(-1)
     }
 
-    fn defined_at(&self, raw: u32) -> i32 {
+    /// Op index that defines `raw`, or `-1` for a trace input. `i32::MAX` when
+    /// the id is unknown. `regalloc.py` spells the interval start as
+    /// `Lifetime.definition_pos`.
+    fn def_pos(&self, raw: u32) -> i32 {
         self.def_pos.get(raw as usize).copied().unwrap_or(i32::MAX)
+    }
+
+    fn defined_at(&self, raw: u32) -> i32 {
+        self.def_pos(raw)
     }
 }
 
@@ -3331,45 +3498,66 @@ fn emit_ca_reload_caller(sink: &mut PeepSink<'_, '_>, top_addr: u32) {
     sink.i32_add();
 }
 
-/// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
-/// object base returned by `CallMallocNurseryVarsizeFrame`.
-///
-/// The two stores run in the guest when `jf_top` / `jf_limit` are published.
-/// A full shadow stack, or a build that did not publish those cells, calls
-/// `wasm_jit_ca_push_frame`: the stack then lives in host TLS.
 /// Zero the callee's reserved Ref-home region before the frame is a root.
 ///
 /// `build_home_gcmap` marks only the used prefix and the LABEL tail, but a
 /// redirect widens that set up to `home_slots` without reallocating the
 /// frame. Slots past the homes are not in the map. A zero-length region
 /// emits nothing.
+///
+/// Writes the same bytes as a `memory.fill` of
+/// `[object + FIRST_ITEM_OFFSET + home_slot_base, + home_slots*8)` with 0.
+/// Wasmtime implements `memory.fill` as a builtin libcall, so an inline
+/// `i64.store` loop stays in generated code instead of crossing to the host
+/// on every in-wasm CALL_ASSEMBLER.
 fn emit_clear_reserved_homes(
     sink: &mut PeepSink<'_, '_>,
     object_local: u32,
     target_local: u32,
     scratch: u32,
+    end_local: u32,
 ) {
     use crate::failguard::{WASM_CA_TARGET_HOME_SLOT_BASE_OFS, WASM_CA_TARGET_HOME_SLOTS_OFS};
     sink.local_get(target_local);
     sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOTS_OFS));
     sink.i32_const(3);
     sink.i32_shl();
-    sink.local_tee(scratch);
+    sink.local_tee(end_local);
     sink.i32_eqz();
     sink.if_(BlockType::Empty);
     sink.else_();
+    // ptr = start; end = start + bytes. `scratch` walks, `end_local` is fixed.
     sink.local_get(object_local);
     sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
     sink.i32_add();
     sink.local_get(target_local);
     sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOT_BASE_OFS));
     sink.i32_add();
-    sink.i32_const(0);
+    sink.local_tee(scratch);
+    sink.local_get(end_local);
+    sink.i32_add();
+    sink.local_set(end_local);
+    sink.loop_(BlockType::Empty);
     sink.local_get(scratch);
-    sink.memory_fill(0);
+    sink.i64_const(0);
+    sink.i64_store(mem64(0));
+    sink.local_get(scratch);
+    sink.i32_const(8);
+    sink.i32_add();
+    sink.local_tee(scratch);
+    sink.local_get(end_local);
+    sink.i32_lt_u();
+    sink.br_if(0);
+    sink.end();
     sink.end();
 }
 
+/// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
+/// object base returned by `CallMallocNurseryVarsizeFrame`.
+///
+/// The two stores run in the guest when `jf_top` / `jf_limit` are published.
+/// A full shadow stack, or a build that did not publish those cells, calls
+/// `wasm_jit_ca_push_frame`: the stack then lives in host TLS.
 fn emit_ca_push_frame(
     sink: &mut PeepSink<'_, '_>,
     inline: Option<&CaInlineParams>,
@@ -10257,6 +10445,7 @@ fn build_function(
                     ca_cfp_local,
                     ca_target_local,
                     alloc_scratch_local,
+                    alloc_size_local,
                 );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 emit_ca_push_frame(
@@ -13988,6 +14177,153 @@ mod tests {
         let h0 = homes.home(p0).expect("p0 lives across NewWithVtable");
         let h1 = homes.home(p1).expect("p1 lives across NewWithVtable");
         assert_ne!(h0, h1, "swapped LABEL refs must keep distinct GC homes");
+    }
+
+    fn ref_new(id: u32) -> Op {
+        use majit_ir::descr::SimpleSizeDescr;
+        let op = Op::new(OpCode::NewWithVtable, &[]);
+        op.pos().set(OpRef::ref_op(id));
+        op.setdescr(std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1)));
+        op
+    }
+
+    fn ptr_eq(a: u32, b: u32, result: u32, arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let eq = Op::new(
+            OpCode::PtrEq,
+            &[
+                bound_operand_from_opref(OpRef::ref_op(a), arena),
+                bound_operand_from_opref(OpRef::ref_op(b), arena),
+            ],
+        );
+        eq.pos().set(OpRef::int_op(result));
+        eq
+    }
+
+    #[test]
+    fn ref_homes_reuse_disjoint_live_intervals() {
+        let _cpu = cpu();
+        let arena = CompileArena::new();
+        // r10 live across dummy 100; r20 live across dummy 101; intervals
+        // [0,2] and [3,5] do not overlap, so they share one recycled home.
+        let ops = vec![
+            ref_new(10),
+            ref_new(100),
+            ptr_eq(10, 10, 11, &arena),
+            ref_new(20),
+            ref_new(101),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        assert_eq!(count_ref_homes(&[], &ops), 1);
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        assert_eq!(homes.home(OpRef::ref_op(10)), homes.home(OpRef::ref_op(20)));
+        assert_eq!(homes.len(), 1);
+    }
+
+    #[test]
+    fn ref_homes_keep_overlapping_live_intervals_distinct() {
+        let _cpu = cpu();
+        let arena = CompileArena::new();
+        // r10 and r20 are both live across dummy 100.
+        let ops = vec![
+            ref_new(10),
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(10, 20, 11, &arena),
+        ];
+        assert_eq!(count_ref_homes(&[], &ops), 2);
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        let h10 = homes.home(OpRef::ref_op(10)).expect("r10 is homed");
+        let h20 = homes.home(OpRef::ref_op(20)).expect("r20 is homed");
+        assert_ne!(h10, h20);
+        assert_eq!(homes.len(), 2);
+    }
+
+    #[test]
+    fn ref_homes_recycle_guard_not_forced_fail_arg_after_its_interval() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let guard = Op::new(OpCode::GuardNotForced, &[]);
+        guard.setfailargs(vec![rb(OpRef::ref_op(10))].into());
+        // r10's last_use is the guard; r20 is defined after that and lives
+        // across dummy 100. The intervals are disjoint, so they share.
+        let ops = vec![
+            ref_new(10),
+            guard,
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        assert_eq!(
+            homes.home(OpRef::ref_op(10)),
+            homes.home(OpRef::ref_op(20)),
+            "GUARD_NOT_FORCED fail arg reuses its home after last_use"
+        );
+        assert_eq!(homes.len(), 1);
+        assert_eq!(count_ref_homes(&[], &ops), homes.len());
+    }
+
+    #[test]
+    fn ref_homes_pin_guard_not_forced_2_fail_arg() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let guard = Op::new(OpCode::GuardNotForced2, &[]);
+        guard.setfailargs(vec![rb(OpRef::ref_op(10))].into());
+        // r10 is a GUARD_NOT_FORCED_2 fail arg; r20 is defined after that
+        // and lives across dummy 100. The pin keeps them on distinct homes.
+        let ops = vec![
+            ref_new(10),
+            guard,
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        let h_fail = homes
+            .home(OpRef::ref_op(10))
+            .expect("GUARD_NOT_FORCED_2 fail arg is homed");
+        let h20 = homes.home(OpRef::ref_op(20)).expect("r20 is homed");
+        assert_ne!(h_fail, h20);
+        for (id, h) in homes.iter() {
+            if id != 10 {
+                assert_ne!(
+                    h, h_fail,
+                    "later value {id} must not reuse the pinned fail-arg home"
+                );
+            }
+        }
+        assert_eq!(count_ref_homes(&[], &ops), homes.len());
+    }
+
+    #[test]
+    fn ref_homes_recycle_call_assembler_arg_after_its_interval() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let ca = Op::new(OpCode::CallAssemblerN, &[rb(OpRef::ref_op(10))]);
+        // r10's last_use is the CALL_ASSEMBLER; r20 is defined after that
+        // and lives across dummy 100. The intervals are disjoint, so they share.
+        let ops = vec![
+            ref_new(10),
+            ca,
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        assert_eq!(
+            homes.home(OpRef::ref_op(10)),
+            homes.home(OpRef::ref_op(20)),
+            "CALL_ASSEMBLER arg reuses its home after last_use"
+        );
+        assert_eq!(homes.len(), 1);
+        assert_eq!(count_ref_homes(&[], &ops), homes.len());
     }
 
     #[test]
