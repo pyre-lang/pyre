@@ -835,7 +835,9 @@ pub unsafe extern "C" fn PyCMethod_New(
         module
     };
     let class = (!class.is_null()).then_some(class);
-    super::object::result(new_pycfunction_in_class(method, receiver, module, class))
+    super::object::result(new_pycfunction_in_class(
+        method, receiver, module, class, None,
+    ))
 }
 
 /// `methodobject.py call_noargs PyCMethod_GetClass(op)` — the class a `METH_METHOD`
@@ -900,17 +902,22 @@ pub fn new_pycfunction(
     w_self: PyObjectRef,
     w_module: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    new_pycfunction_in_class(method, w_self, w_module, None)
+    new_pycfunction_in_class(method, w_self, w_module, None, None)
 }
 
 /// [`new_pycfunction`] naming the class a `METH_METHOD` definition was
 /// declared in, whose carrier is `pycmethod_type` rather than
 /// `pycfunction_type`.
+///
+/// `w_qualname` is the bound carrier's `__qualname__` when a descriptor
+/// bind copies its own; module functions and `PyCMethod_New` leave it
+/// unset so the name snapshot is stored.
 pub fn new_pycfunction_in_class(
     method: *mut CPyMethodDef,
     w_self: PyObjectRef,
     w_module: PyObjectRef,
     w_class: Option<PyObjectRef>,
+    w_qualname: Option<PyObjectRef>,
 ) -> Result<PyObjectRef, crate::PyError> {
     // The flag and the class have to agree, and every carrier is built here:
     // a module table reaches this with no class, which is what makes a
@@ -938,10 +945,15 @@ pub fn new_pycfunction_in_class(
         w_self,
         w_module,
         w_class.unwrap_or_else(pyre_object::w_none),
+        w_qualname.unwrap_or(pyre_object::PY_NULL),
     ]);
     let name = snapshot_ml_name(method);
-    // Function / builtin_method carriers: qualname is the name snapshot.
-    let qualname = name;
+    let given_qualname = pyre_object::gc_roots::shadow_stack_get(incoming + 3);
+    let qualname = if given_qualname.is_null() {
+        name
+    } else {
+        given_qualname
+    };
     let slot = pyre_object::gc_roots::pin_roots(&[
         pyre_object::gc_roots::shadow_stack_get(incoming),
         pyre_object::gc_roots::shadow_stack_get(incoming + 1),

@@ -3326,16 +3326,10 @@ fn fget_getset_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     )
 }
 
-/// The owner's `_PyType_Name` and the descriptor's own name, which is how a
-/// message naming the unbound method spells it.
+/// The descriptor's `__qualname__`, which is how a message naming the unbound
+/// method spells it. Same value as the getter (`descr_qualname_get`).
 fn descriptor_qualname(carrier: PyObjectRef) -> String {
-    let name = descriptor_name(carrier);
-    let Some(owner) = descriptor_objclass(carrier) else {
-        return name;
-    };
-    let owner = unsafe { pyre_object::w_type_get_name(owner) };
-    let owner = owner.rsplit('.').next().unwrap_or(owner);
-    format!("{owner}.{name}")
+    str_from_obj(descr_qualname_get(carrier))
 }
 
 /// The class to hand a `METH_METHOD` definition, which is the type the
@@ -3474,6 +3468,34 @@ fn bound_instance(args: &[PyObjectRef]) -> Option<PyObjectRef> {
     Some(instance)
 }
 
+/// Bind a method or classmethod descriptor through `new_pycfunction_in_class`,
+/// copying the descriptor's `__qualname__` onto the bound carrier.
+fn bind_descr_cfunction(
+    carrier: PyObjectRef,
+    w_self: PyObjectRef,
+    method: *mut super::methodobject::CPyMethodDef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let live = pyre_object::gc_roots::pin_roots(&[carrier, w_self]);
+    let carrier = pyre_object::gc_roots::shadow_stack_get(live);
+    let qualname = descr_qualname_get(carrier);
+    let slot = pyre_object::gc_roots::pin_roots(&[
+        pyre_object::gc_roots::shadow_stack_get(live),
+        pyre_object::gc_roots::shadow_stack_get(live + 1),
+        qualname,
+    ]);
+    let carrier = pyre_object::gc_roots::shadow_stack_get(slot);
+    let w_self = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+    let qualname = pyre_object::gc_roots::shadow_stack_get(slot + 2);
+    super::methodobject::new_pycfunction_in_class(
+        method,
+        w_self,
+        pyre_object::w_none(),
+        defining_class(carrier, method),
+        Some(qualname),
+    )
+}
+
 fn method_descr_get(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let carrier = args[0];
     let Some(instance) = bound_instance(args) else {
@@ -3489,12 +3511,7 @@ fn method_descr_get(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
     }
     // `method_get` binds with no module, so a bound method answers
     // `__module__` with `None`.
-    super::methodobject::new_pycfunction_in_class(
-        method,
-        instance,
-        pyre_object::w_none(),
-        defining_class(carrier, method),
-    )
+    bind_descr_cfunction(carrier, instance, method)
 }
 
 /// The class a class-method descriptor binds, having checked that the
@@ -3562,12 +3579,7 @@ fn cclassmethod_descr_get(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     let named = args.get(2).copied().unwrap_or(pyre_object::PY_NULL);
     let owner = classmethod_owner(carrier, named, bound_instance(args))?;
     let method = classmethod_def(carrier)?;
-    super::methodobject::new_pycfunction_in_class(
-        method,
-        owner,
-        pyre_object::w_none(),
-        defining_class(carrier, method),
-    )
+    bind_descr_cfunction(carrier, owner, method)
 }
 
 /// `descr.__call__(cls, *args)`, the unbound spelling.
