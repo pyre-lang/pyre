@@ -542,9 +542,11 @@ pub(crate) fn binding_cache_identity(
     }
 }
 
-/// `generics.trait_refs` when every ref is resolved (no `Clause`),
-/// including an empty list. Used while lowering a spec copy, where a
-/// callee may have no trait clauses.
+/// `generics.trait_refs` when every ref is closed ([`trait_ref_is_closed`]),
+/// including an empty list. A `Clause`, an unresolved `ParentClause`, a
+/// `Deduplicated` id with no `dedup_trait_body`, or a nested open ref is
+/// `None` (`FunctionDesc.cachedgraph`). Used while lowering a spec copy,
+/// where a callee may have no trait clauses.
 pub(crate) fn concrete_trait_refs_or_empty(generics: &Value, llbc: &Llbc) -> Option<Vec<Value>> {
     let generics = peel_generic_args(generics);
     let refs = generics
@@ -552,10 +554,7 @@ pub(crate) fn concrete_trait_refs_or_empty(generics: &Value, llbc: &Llbc) -> Opt
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if refs
-        .iter()
-        .any(|tref| matches!(ref_class(tref, llbc, 0), RefClass::Clause))
-    {
+    if refs.iter().any(|tref| !trait_ref_is_closed(tref, llbc)) {
         return None;
     }
     Some(refs)
@@ -1094,6 +1093,144 @@ fn ref_class(v: &Value, llbc: &Llbc, depth: usize) -> RefClass {
         };
     }
     RefClass::Other
+}
+
+/// A trait ref is evidence `FunctionDesc.specialize` can copy
+/// (`cachedgraph`) when every nested obligation is already resolved.
+///
+/// `ref_class` classifies the outer kind. A `TraitImpl` whose `generics`
+/// still hold a `Clause`, an open variable (`contains_depth0_var`, the
+/// same test as `concrete_type_args`), or a `ParentClause`
+/// `resolve_trait_ref` cannot follow is not that evidence. A
+/// `BuiltinOrAuto` is closed when its `parent_trait_refs` and its
+/// `trait_decl_ref` generics are. Every ref's
+/// `trait_decl_ref.skip_binder.generics.trait_refs` must be closed too.
+/// A `Deduplicated` id `dedup_trait_body` does not have is not closed:
+/// `FunctionDesc.cachedgraph` needs that body. A value that is not an
+/// object is not closed either.
+///
+/// Recursion follows the JSON value. A `Deduplicated` hop uses the bound
+/// in `unwrap_ref` (`depth > 8`): that hop can cycle. `Value` and
+/// `skip_binder` are the JSON tree, which is finite, so they do not
+/// consume it (`reconstructed_impl_generics_at`). A `ParentClause` passes
+/// that same bound to `resolve_trait_ref`, then checks the resolved body
+/// one step further down: `resolve_trait_ref` stops at the outer kind and
+/// does not walk `generics`, so a resolved body that embeds the same
+/// `ParentClause` would otherwise cycle.
+pub(crate) fn trait_ref_is_closed(v: &Value, llbc: &Llbc) -> bool {
+    trait_ref_is_closed_at(v, llbc, 0)
+}
+
+/// The trait-ref object under `Deduplicated`, `Value` and `skip_binder`
+/// wrappers, with the hop depth. `None` (not closed) past `unwrap_ref`'s
+/// `depth > 8` bound, for a `{"Deduplicated": id}` that
+/// [`Llbc::dedup_trait_body`] has no body for, and for a value that is
+/// not a JSON object.
+fn peel_trait_ref<'a>(v: &'a Value, llbc: &'a Llbc, depth: usize) -> Option<(&'a Value, usize)> {
+    if depth > 8 {
+        return None;
+    }
+    let obj = v.as_object()?;
+    if let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64) {
+        return peel_trait_ref(llbc.dedup_trait_body(id)?, llbc, depth + 1);
+    }
+    if let Some(arr) = obj.get("Value").and_then(Value::as_array)
+        && arr.len() == 2
+    {
+        return peel_trait_ref(&arr[1], llbc, depth);
+    }
+    if let Some(inner) = obj.get("skip_binder") {
+        return peel_trait_ref(inner, llbc, depth);
+    }
+    Some((v, depth))
+}
+
+fn trait_ref_is_closed_at(v: &Value, llbc: &Llbc, depth: usize) -> bool {
+    let Some((obj, depth)) = peel_trait_ref(v, llbc, depth) else {
+        return false;
+    };
+    let Some(kind) = obj.get("kind") else {
+        return decl_trait_refs_closed(obj, llbc, depth);
+    };
+    if kind.get("Clause").is_some() {
+        return false;
+    }
+    if kind.get("ParentClause").is_some() {
+        let Some(resolved) = resolve_trait_ref(obj, llbc, depth) else {
+            return false;
+        };
+        let next = depth + 1;
+        return trait_ref_is_closed_at(&resolved, llbc, next)
+            && decl_trait_refs_closed(obj, llbc, next);
+    }
+    if let Some(node) = kind.get("TraitImpl")
+        && let Some(generics) = node.get("generics")
+        && !generic_args_closed(generics, llbc, depth)
+    {
+        return false;
+    }
+    if let Some(node) = kind.get("BuiltinOrAuto")
+        && !builtin_or_auto_closed(node, obj, llbc, depth)
+    {
+        return false;
+    }
+    decl_trait_refs_closed(obj, llbc, depth)
+}
+
+fn json_list_closed(list: Option<&Value>, item_closed: impl FnMut(&Value) -> bool) -> bool {
+    let Some(list) = list.filter(|list| !list.is_null()) else {
+        return true;
+    };
+    match list.as_array() {
+        Some(items) => items.iter().all(item_closed),
+        None => false,
+    }
+}
+
+fn generic_args_closed(generics: &Value, llbc: &Llbc, depth: usize) -> bool {
+    let generics = peel_generic_args(generics);
+    json_list_closed(generics.get("types"), |ty| {
+        !contains_depth0_var(ty, llbc, Space::Ty, None, 0)
+    }) && json_list_closed(generics.get("const_generics"), |cg| {
+        !contains_depth0_var(cg, llbc, Space::Const, None, 0)
+    }) && json_list_closed(generics.get("trait_refs"), |tref| {
+        !contains_depth0_var(tref, llbc, Space::TraitRef, None, 0)
+            && trait_ref_is_closed_at(tref, llbc, depth)
+    })
+}
+
+fn decl_trait_refs_closed(obj: &Value, llbc: &Llbc, depth: usize) -> bool {
+    let Some(decl) = obj.get("trait_decl_ref") else {
+        return true;
+    };
+    let Some((decl, depth)) = peel_trait_ref(decl, llbc, depth) else {
+        return false;
+    };
+    let Some(generics) = decl.get("generics") else {
+        return true;
+    };
+    let generics = peel_generic_args(generics);
+    json_list_closed(generics.get("trait_refs"), |tref| {
+        trait_ref_is_closed_at(tref, llbc, depth)
+    })
+}
+
+fn builtin_or_auto_closed(node: &Value, obj: &Value, llbc: &Llbc, depth: usize) -> bool {
+    if !json_list_closed(node.get("parent_trait_refs"), |tref| {
+        trait_ref_is_closed_at(tref, llbc, depth)
+    }) {
+        return false;
+    }
+    let Some(decl) = obj.get("trait_decl_ref") else {
+        return true;
+    };
+    let Some((decl, depth)) = peel_trait_ref(decl, llbc, depth) else {
+        return false;
+    };
+    match decl.get("generics") {
+        Some(generics) => generic_args_closed(generics, llbc, depth),
+        None => true,
+    }
 }
 
 fn trait_impl_id(v: &Value, llbc: &Llbc, depth: usize) -> Option<u64> {
@@ -4149,5 +4286,461 @@ mod tests {
             Value::Object(map) => map.values().any(value_has_depth0_clause),
             _ => false,
         }
+    }
+
+    fn empty_generic_args() -> Value {
+        json!({
+            "regions": [],
+            "types": [],
+            "const_generics": [],
+            "trait_refs": []
+        })
+    }
+
+    fn trait_impl_ref(id: u64, generics: Value) -> Value {
+        json!({
+            "kind": {"TraitImpl": {"id": id, "generics": generics}},
+            "trait_decl_ref": {"id": 0, "generics": empty_generic_args()}
+        })
+    }
+
+    /// Hash-cons bodies and impl rows `resolve_trait_ref` reads.
+    /// `"kind"` is the first key so `collect_dedup_bodies` files the
+    /// `Value` pair in the trait table. Id 3 is a type `TypeVar`.
+    fn closedness_llbc() -> Llbc {
+        let empty = empty_generic_args();
+        let builtin = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        let clause = json!({
+            "kind": {"Clause": [{"Bound": [0, 0]}, {"regions": []}]},
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        let cycle = json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": 1,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": [{"Deduplicated": 11}]
+                    }
+                }
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        let closed_impl = trait_impl_ref(0, empty.clone());
+        let type_var = json!({"TypeVar": {"Bound": [1, 0]}});
+        let self_parent = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 1, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        let embedded = json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": 2,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": [{
+                            "kind": {
+                                "ParentClause": [
+                                    {"kind": {"TraitImpl": {"id": 2, "generics": empty}}},
+                                    0,
+                                    {"regions": []}
+                                ]
+                            },
+                            "trait_decl_ref": {"id": 0, "generics": empty}
+                        }]
+                    }
+                }
+            },
+            "trait_decl_ref": {"id": 0, "generics": empty}
+        });
+        let row = |implied: Value| {
+            json!({
+                "impl_trait": {"id": 0},
+                "implied_trait_refs": implied
+            })
+        };
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [],
+                "files": [],
+                "trait_impls": [
+                    row(json!([
+                        {"Value": [7, builtin]},
+                        {"Value": [11, cycle]},
+                        {"Value": [8, clause]},
+                        {"Value": [3, type_var]},
+                        {"Value": [9, closed_impl]}
+                    ])),
+                    row(json!([self_parent])),
+                    row(json!([embedded]))
+                ]
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("closedness fixture")
+    }
+
+    #[test]
+    fn trait_ref_is_closed_rejects_clause() {
+        let llbc = empty_llbc();
+        let object = json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"id": 1, "generics": empty_generic_args()}
+        });
+        let pair = json!({
+            "kind": {"Clause": [{"Bound": [1, 0]}, {"regions": []}]},
+            "trait_decl_ref": {"id": 1, "generics": empty_generic_args()}
+        });
+        assert!(!trait_ref_is_closed(&object, &llbc));
+        assert!(!trait_ref_is_closed(&pair, &llbc));
+        let wrapped = json!({"Value": [4, object]});
+        assert!(!trait_ref_is_closed(&wrapped, &llbc));
+    }
+
+    #[test]
+    fn trait_ref_is_closed_trait_impl_generics() {
+        let llbc = closedness_llbc();
+        assert!(
+            llbc.dedup_body(3).is_some(),
+            "type id 3 is the TypeVar table"
+        );
+        let empty = empty_generic_args();
+        assert!(trait_ref_is_closed(
+            &trait_impl_ref(1, empty.clone()),
+            &llbc
+        ));
+        let open_ty = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                "const_generics": [],
+                "trait_refs": []
+            }),
+        );
+        assert!(
+            !trait_ref_is_closed(&open_ty, &llbc),
+            "Bound[1] is open, same rule as concrete_type_args"
+        );
+        let dedup_ty = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [{"Deduplicated": 3}],
+                "const_generics": [],
+                "trait_refs": []
+            }),
+        );
+        assert!(!trait_ref_is_closed(&dedup_ty, &llbc));
+        let open_const = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [{"kind": {"Var": {"Bound": [0, 0]}}}],
+                "trait_refs": []
+            }),
+        );
+        assert!(!trait_ref_is_closed(&open_const, &llbc));
+        let nested_clause = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": [{"kind": {"Clause": {"Bound": [2, 0]}}}]
+            }),
+        );
+        assert!(!trait_ref_is_closed(&nested_clause, &llbc));
+        let nested_closed = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": [trait_impl_ref(4, empty.clone())]
+            }),
+        );
+        assert!(trait_ref_is_closed(&nested_closed, &llbc));
+        let mut inner = trait_impl_ref(0, empty.clone());
+        for id in 1..12 {
+            inner = json!({
+                "regions": [],
+                "skip_binder": {
+                    "kind": {
+                        "TraitImpl": {
+                            "id": id,
+                            "generics": {
+                                "regions": [],
+                                "types": [],
+                                "const_generics": [],
+                                "trait_refs": [inner]
+                            }
+                        }
+                    },
+                    "trait_decl_ref": {"id": 0, "generics": empty}
+                }
+            });
+        }
+        assert!(
+            trait_ref_is_closed(&inner, &llbc),
+            "inline nesting does not consume unwrap_ref's bound"
+        );
+    }
+
+    #[test]
+    fn trait_ref_is_closed_parent_clause() {
+        let llbc = closedness_llbc();
+        let empty = empty_generic_args();
+        let resolved = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 0, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(
+            trait_ref_is_closed(&resolved, &llbc),
+            "implied[0] is the closed BuiltinOrAuto"
+        );
+        let missing_impl = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 99, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(!trait_ref_is_closed(&missing_impl, &llbc));
+        let bad_index = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 0, "generics": empty}}},
+                    9,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(!trait_ref_is_closed(&bad_index, &llbc));
+        let self_parent = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 1, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(
+            !trait_ref_is_closed(&self_parent, &llbc),
+            "resolve_trait_ref's bound stops the self-parent"
+        );
+        let embedded = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 2, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {"id": 0, "generics": empty}
+        });
+        assert!(
+            !trait_ref_is_closed(&embedded, &llbc),
+            "a TraitImpl that re-embeds this ParentClause is not closed"
+        );
+    }
+
+    #[test]
+    fn trait_ref_is_closed_builtin_or_auto() {
+        let llbc = empty_llbc();
+        let empty = empty_generic_args();
+        let closed = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {"skip_binder": {"id": 1, "generics": empty}}
+        });
+        assert!(trait_ref_is_closed(&closed, &llbc));
+        let open_parent = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [{"kind": {"Clause": {"Bound": [0, 0]}}}],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(!trait_ref_is_closed(&open_parent, &llbc));
+        let open_decl_ty = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [{"TypeVar": {"Bound": [0, 0]}}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        assert!(!trait_ref_is_closed(&open_decl_ty, &llbc));
+    }
+
+    #[test]
+    fn trait_ref_is_closed_decl_trait_refs_and_other_kinds() {
+        let llbc = empty_llbc();
+        let empty = empty_generic_args();
+        let mut open_decl = trait_impl_ref(1, empty.clone());
+        open_decl["trait_decl_ref"]["generics"]["trait_refs"] =
+            json!([{"kind": {"Clause": {"Bound": [0, 0]}}}]);
+        assert!(
+            !trait_ref_is_closed(&open_decl, &llbc),
+            "decl trait_refs are closed even when TraitImpl generics are"
+        );
+        let dyn_ref = json!({
+            "kind": "Dyn",
+            "trait_decl_ref": {"skip_binder": {"id": 0, "generics": empty}}
+        });
+        assert!(trait_ref_is_closed(&dyn_ref, &llbc));
+        let bare = json!({"trait_decl_ref": {"id": 0, "generics": empty}});
+        assert!(trait_ref_is_closed(&bare, &llbc));
+    }
+
+    #[test]
+    fn trait_ref_is_closed_hash_cons_and_dedup_cycle() {
+        let llbc = closedness_llbc();
+        assert!(llbc.dedup_trait_body(7).is_some(), "builtin id 7");
+        assert!(llbc.dedup_trait_body(9).is_some(), "TraitImpl id 9");
+        assert!(llbc.dedup_trait_body(11).is_some(), "cycle id 11");
+        assert!(trait_ref_is_closed(&json!({"Deduplicated": 7}), &llbc));
+        assert!(trait_ref_is_closed(&json!({"Deduplicated": 9}), &llbc));
+        let body = llbc.dedup_trait_body(9).expect("id 9").clone();
+        assert!(trait_ref_is_closed(&json!({"Value": [9, body]}), &llbc));
+        assert!(
+            !trait_ref_is_closed(&json!({"Deduplicated": 11}), &llbc),
+            "a Deduplicated cycle hits unwrap_ref's bound"
+        );
+        assert!(!trait_ref_is_closed(&json!({"Deduplicated": 8}), &llbc));
+    }
+
+    #[test]
+    fn trait_ref_is_closed_missing_dedup_body() {
+        let llbc = closedness_llbc();
+        assert!(
+            llbc.dedup_body(3).is_some(),
+            "id 3 is a type body, not a trait body"
+        );
+        assert!(llbc.dedup_trait_body(3).is_none());
+        assert!(llbc.dedup_trait_body(42).is_none());
+        assert!(
+            !trait_ref_is_closed(&json!({"Deduplicated": 3}), &llbc),
+            "a type-table id is not a trait body"
+        );
+        assert!(!trait_ref_is_closed(&json!({"Deduplicated": 42}), &llbc));
+        let empty = empty_generic_args();
+        let mut with_decl = trait_impl_ref(1, empty.clone());
+        with_decl["trait_decl_ref"] = json!({"Deduplicated": 42});
+        assert!(
+            !trait_ref_is_closed(&with_decl, &llbc),
+            "trait_decl_ref with no dedup body"
+        );
+        let open_parent = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [{"Deduplicated": 42}],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        assert!(!trait_ref_is_closed(&open_parent, &llbc));
+        assert!(!trait_ref_is_closed(&json!(null), &llbc));
+        assert!(!trait_ref_is_closed(&json!(1), &llbc));
+        assert!(!trait_ref_is_closed(&json!("Clause"), &llbc));
+        assert!(!trait_ref_is_closed(&json!([]), &llbc));
+        assert!(
+            concrete_trait_refs_or_empty(&json!({"trait_refs": [{"Deduplicated": 42}]}), &llbc)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn concrete_trait_refs_or_empty_requires_closed_refs() {
+        let llbc = closedness_llbc();
+        let empty = empty_generic_args();
+        assert_eq!(
+            concrete_trait_refs_or_empty(&json!({"trait_refs": []}), &llbc),
+            Some(vec![])
+        );
+        let closed = trait_impl_ref(1, empty.clone());
+        assert_eq!(
+            concrete_trait_refs_or_empty(&json!({"trait_refs": [closed.clone()]}), &llbc),
+            Some(vec![closed])
+        );
+        let nested_clause = trait_impl_ref(
+            1,
+            json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": [{"kind": {"Clause": {"Bound": [0, 0]}}}]
+            }),
+        );
+        assert!(
+            concrete_trait_refs_or_empty(&json!({"trait_refs": [nested_clause]}), &llbc).is_none()
+        );
+        let unresolved = json!({
+            "kind": {
+                "ParentClause": [
+                    {"kind": {"TraitImpl": {"id": 99, "generics": empty}}},
+                    0,
+                    {"regions": []}
+                ]
+            }
+        });
+        assert!(
+            concrete_trait_refs_or_empty(&json!({"trait_refs": [unresolved]}), &llbc).is_none()
+        );
     }
 }

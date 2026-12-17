@@ -15272,6 +15272,237 @@ fn trait_method_on_known_receiver_declines_when_nested_trait_ref_stays_open() {
     );
 }
 
+/// The nested ref is a `TraitImpl` whose own `generics.trait_refs` holds
+/// a `Clause` (`Bound(2, 0)`) that names nothing in `earlier`. The extra
+/// `PolyTraitRef` puts that `Clause` at binder depth 3, so it stays a
+/// `Clause`. The outer kind is `TraitImpl`; the match is still unresolved
+/// (`trait_ref_is_closed`).
+#[test]
+fn trait_method_on_known_receiver_declines_nested_impl_with_open_clause() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let open_clause = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {"Clause": [{"Bound": [2, 0]}, {"regions": []}]},
+            "trait_decl_ref": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let nested = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {
+                "TraitImpl": {
+                    "id": 4,
+                    "generics": {
+                        "regions": [],
+                        "types": [bound_type_var(2, 0)],
+                        "const_generics": [],
+                        "trait_refs": [open_clause]
+                    }
+                }
+            },
+            "trait_decl_ref": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [bound_type_var(2, 0)],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(0, 1, bound_type_var(1, 0), vec![nested])],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl(), itemless_trait_decl(1, "Marker", None)],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    assert!(
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc).is_none(),
+        "a TraitImpl carrying an unresolved Clause declines the match"
+    );
+}
+
+/// A nested `ParentClause` whose parent impl is not in this artefact.
+/// `resolve_trait_ref` returns nothing, so the ref is not closed.
+#[test]
+fn trait_method_on_known_receiver_declines_unresolved_nested_parent_clause() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let nested = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {
+                "ParentClause": [
+                    {
+                        "kind": {
+                            "TraitImpl": {
+                                "id": 99,
+                                "generics": {
+                                    "regions": [],
+                                    "types": [],
+                                    "const_generics": [],
+                                    "trait_refs": []
+                                }
+                            }
+                        }
+                    },
+                    0,
+                    {"regions": []}
+                ]
+            },
+            "trait_decl_ref": {
+                "id": 1,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(0, 1, bound_type_var(1, 0), vec![nested])],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl(), itemless_trait_decl(1, "Marker", None)],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    assert!(
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc).is_none(),
+        "an unresolved nested ParentClause declines the match"
+    );
+}
+
+/// A nested `TraitImpl` whose `generics.trait_refs` holds another closed
+/// `TraitImpl`. `trait_method_on_known_receiver_keeps_substituted_nested_trait_ref`
+/// is the empty-inner case; this one keeps the inner ref. `Bound(2, 0)`
+/// on the outer ref is still `i64` (`move_under_binder`).
+#[test]
+fn trait_method_on_known_receiver_keeps_closed_inner_trait_ref() {
+    let holder_var = named_adt(0, vec![bound_type_var(0, 0)]);
+    let holder_i64 = named_adt(0, vec![i64_ty()]);
+    let recv_pat = serde_json::json!({"Ref": [null, holder_var, "Shared"]});
+    let recv_act = serde_json::json!({"Ref": [null, holder_i64, "Shared"]});
+    let i64 = i64_ty();
+    let inner = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {
+                "TraitImpl": {
+                    "id": 9,
+                    "generics": {
+                        "regions": [],
+                        "types": [i64.clone()],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            },
+            "trait_decl_ref": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [i64.clone()],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let nested = serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {
+            "kind": {
+                "TraitImpl": {
+                    "id": 4,
+                    "generics": {
+                        "regions": [],
+                        "types": [bound_type_var(2, 0)],
+                        "const_generics": [],
+                        "trait_refs": [inner]
+                    }
+                }
+            },
+            "trait_decl_ref": {
+                "id": 3,
+                "generics": {
+                    "regions": [],
+                    "types": [bound_type_var(2, 0)],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }
+    });
+    let mut substituted = nested.clone();
+    substituted["skip_binder"]["kind"]["TraitImpl"]["generics"]["types"][0] = i64.clone();
+    substituted["skip_binder"]["trait_decl_ref"]["generics"]["types"][0] = i64.clone();
+    let row = impl_row(
+        0,
+        named_adt(0, vec![bound_type_var(0, 0)]),
+        vec![where_clause(0, 1, bound_type_var(1, 0), vec![nested])],
+        Some(1),
+    );
+    let llbc = obligation_llbc(
+        vec![method_trait_decl(), itemless_trait_decl(1, "Marker", None)],
+        vec![serde_json::Value::Null, receiver_method(recv_pat)],
+        vec![row],
+    );
+    let recv = TyRef::Other(recv_act.into());
+    let (_, _, generics) =
+        super::trait_method_on_known_receiver(Some(&recv), &clause_payload(0), &llbc)
+            .expect("closed inner trait ref still matches");
+    assert_eq!(
+        generics.pointer("/trait_refs/0/trait_decl_ref/skip_binder/generics/trait_refs/0"),
+        Some(&substituted),
+        "nested ref keeps the closed inner TraitImpl; generics={generics}"
+    );
+    assert_eq!(
+        generics.pointer(
+            "/trait_refs/0/trait_decl_ref/skip_binder/generics/trait_refs/0/skip_binder/kind/TraitImpl/generics/trait_refs/0/skip_binder/kind/TraitImpl/id"
+        ),
+        Some(&serde_json::json!(9)),
+        "inner TraitImpl id; generics={generics}"
+    );
+    assert_eq!(
+        generics.pointer("/trait_refs/0/kind/BuiltinOrAuto/builtin_data"),
+        Some(&serde_json::json!("Auto")),
+        "Marker has no items"
+    );
+}
+
 #[test]
 fn trait_box_slice_deref_is_container_identity() {
     // `description.py` `ClassDesc.lookup`: `<Box<[T]> as Deref>::deref`

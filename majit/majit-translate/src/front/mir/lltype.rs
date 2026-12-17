@@ -971,7 +971,11 @@ fn substituted_clause_args(
 /// naming an earlier clause of this impl becomes that clause's concrete
 /// ref (`TraitParam::identity_tref_at_depth`: `Bound(2, id)` under the
 /// clause binder plus the nested `PolyTraitRef`). `None` when a nested
-/// ref is still a `Clause` (`concrete_trait_refs_or_empty`).
+/// ref is not closed (`trait_ref_is_closed`, via
+/// `concrete_trait_refs_or_empty`): a `Clause`, a `ParentClause`
+/// `resolve_trait_ref` cannot resolve, a `Deduplicated` id with no
+/// `dedup_trait_body`, or a `TraitImpl` / `BuiltinOrAuto` whose generics
+/// still name one.
 fn substituted_clause_trait_refs(
     clause: &majit_charon_reader::schema::ImplTraitClause,
     types: &[serde_json::Value],
