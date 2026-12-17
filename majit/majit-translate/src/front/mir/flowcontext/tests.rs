@@ -15183,6 +15183,90 @@ fn residual_collapsed_rawptr_formals_split_from_trampoline_names() {
     assert_eq!(residual[5].0, "f");
 }
 
+/// Residual `&T` of a copy-word handle is the ADDRESS of that word
+/// (`ResidualSlot` for `&T`; `history.py` `getkind` of a raw `Ptr`).
+/// Look-inside keeps the wrapper's GC Ref. Header and spill both use
+/// [`residual_shared_ref_arg_kind`].
+#[test]
+fn residual_copy_word_handle_ref_param_is_int() {
+    let handle = struct_decl(
+        0,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [adt_node(1), "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(1, ident_path(&["fixture", "Payload"]), i64_field(), false);
+    let llbc = llbc_with_types("fixture", vec![handle, payload], vec![]);
+    let payload_sid =
+        crate::front::mir::struct_id_for_type_decl(llbc.type_by_id(1).expect("Payload"));
+    let mut gc_struct_ids = std::collections::HashSet::new();
+    gc_struct_ids.insert(payload_sid);
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let handle_ty = adt_node(0);
+    let handle_ref = serde_json::json!({"Ref": ["Erased", handle_ty, "Shared"]});
+    let locals: majit_charon_reader::ullbc::Locals = serde_json::from_value(serde_json::json!({
+        "arg_count": 1,
+        "locals": [
+            {"index": 0, "name": null, "span": span, "ty": {"Tuple": []}},
+            {"index": 1, "name": "key", "span": span, "ty": handle_ref.clone()}
+        ]
+    }))
+    .unwrap();
+    let empty_s: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let empty_u: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let declared: TyRef = serde_json::from_value(handle_ref).unwrap();
+    assert_eq!(
+        super::residual_shared_ref_arg_kind(&declared, &llbc, &gc_struct_ids),
+        Some(ValueType::Int),
+        "residual `&Handle` is the address of the copy word"
+    );
+    let inputs = |residual: bool| {
+        let mut graph = FunctionGraph::new("lookup");
+        super::pygraph_initial_block(
+            &mut graph,
+            &locals,
+            &llbc,
+            None,
+            None,
+            &empty_s,
+            &empty_u,
+            &empty_u,
+            &gc_struct_ids,
+            false,
+            &empty_s,
+            &[],
+            crate::ErrorCarrierSpec::default(),
+            None,
+            residual,
+        );
+        graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Input { name, ty, .. } if name == "key" => Some(ty.clone()),
+                _ => None,
+            })
+            .expect("key input")
+    };
+    assert!(
+        matches!(inputs(false), ValueType::Ref(_)),
+        "look-inside `&Handle` stays the wrapper GC Ref, got {:?}",
+        inputs(false)
+    );
+    assert_eq!(
+        inputs(true),
+        ValueType::Int,
+        "residual `&Handle` Input is the address word"
+    );
+}
+
 /// `Option<&mut T>` of a GC handle is an Option-cell source. Its Some
 /// payload local and a reborrow of that local join `gc_mut_ref_params`.
 /// `Option<&mut i64>` is not a source.

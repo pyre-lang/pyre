@@ -1069,6 +1069,15 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // `indirect_call` always has self. See [`fundecl_keeps_zst_self`].
         let mut ty =
             input_param_value_type(ty, param_ty, llbc, keep_zst_self, i == 1, tombstoned_leaves);
+        // Residual `&T` of a copy word is the ADDRESS of that word
+        // (`ResidualSlot` for `&T`; `history.py` `getkind` of a raw `Ptr`).
+        // Same kind [`raw_scalar_borrow_spills`] passes, so `getcalldescr`
+        // (`FUNC.ARGS`) matches `FunctionReprBase.call`.
+        if split_tagged_raw_option
+            && let Some(kind) = residual_shared_ref_arg_kind(param_ty, llbc, gc_struct_ids)
+        {
+            ty = kind;
+        }
         // Same membership as [`gc_mut_ref_param_locals`] /
         // [`gc_mut_ref_option_param_locals`], including the residual
         // exclusion: a cell parameter is the `MutRef<T>` the caller
@@ -2174,6 +2183,15 @@ impl<'a> Lowering<'a> {
                 i == 1,
                 tombstoned_leaves,
             );
+            // Residual `&T` of a copy word is the ADDRESS of that word
+            // (`ResidualSlot` for `&T`; `history.py` `getkind` of a raw `Ptr`).
+            // Same kind [`raw_scalar_borrow_spills`] passes, so `getcalldescr`
+            // (`FUNC.ARGS`) matches `FunctionReprBase.call`.
+            if self_dont_look_inside
+                && let Some(kind) = residual_shared_ref_arg_kind(param_ty, llbc, gc_struct_ids)
+            {
+                ty = kind;
+            }
             // `class_root` carries the param's named-ADT leaf so
             // `derive_subject_inputcells` can seed the receiver's
             // `ClassDef`; only `Ref`-typed params consume it there.  A
