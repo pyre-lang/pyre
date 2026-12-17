@@ -1135,8 +1135,8 @@ fn build_object_descr_group_with_extra_gc_edges(
 /// Number of leading shipped rows that are the inherited `PyObject`
 /// header leaf. `heaptracker.py all_fielddescrs` lists that leaf as
 /// `get_field_descr(gccache, PARENT, name)`, the parent STRUCT's own
-/// FieldDescr, so the group lists `shared_pyobject_w_class_descr()` in
-/// its place. `None` when a headered record does not open with it.
+/// FieldDescr, so the group lists `shared_pyobject_w_class_descr_in`
+/// in its place. `None` when a headered record does not open with it.
 fn shipped_header_rows(
     spec: &majit_jitcode::jitcode::BhSizeSpec,
     headerless: bool,
@@ -4366,13 +4366,22 @@ const FRAME_DEBUG_DATA_ALLOC_SIZE_INDEX: u32 = SIZE_DESCR_TAG | 0x0800_0001;
 /// `FrameDebugData` / `pyframe::FrameDebugData` slots. `bh_new` serializes
 /// that `cache_key`; `resolve_gc_tid` maps it to tid 98 the way the
 /// stringbuilder descr's key reaches its tid.
-static FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
+///
+/// `descr.py get_size_descr(gccache, STRUCT, vtable)` cache-or-mint on
+/// `cache[STRUCT]`. Field Arcs are `heaptracker.py all_fielddescrs` of
+/// the headerless group.
+pub fn frame_debug_data_alloc_size_descr() -> DescrRef {
+    LazyLock::force(&FRAME_DEBUG_DATA_DESCR_GROUP);
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    let cache_key = majit_ir::descr::path_hash("pyframe::FrameDebugData.gc");
+    let key = majit_ir::descr::LLType::Struct(cache_key);
+    if let Some(descr) = gc._cache_size.get(&key) {
+        return descr.clone();
+    }
     let fields = FRAME_DEBUG_DATA_DESCR_GROUP
         .size_descr
         .all_fielddescrs()
         .to_vec();
-    // Distinct from the headerless group's STRUCT keys above.
-    let cache_key = majit_ir::descr::path_hash("pyframe::FrameDebugData.gc");
     let mut sd = majit_ir::descr::SimpleSizeDescr::new(
         FRAME_DEBUG_DATA_ALLOC_SIZE_INDEX,
         pyre_interpreter::pyframe::FRAME_DEBUG_DATA_SIZE,
@@ -4383,16 +4392,8 @@ static FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR: LazyLock<DescrRef> = LazyLock::new(|| 
     sd.set_headerless(false);
     let sd = sd.with_all_fielddescrs(fields);
     let descr = Arc::new(sd) as DescrRef;
-    majit_ir::descr_registry::register_keyed_size(
-        majit_ir::descr::LLType::Struct(cache_key),
-        descr.clone(),
-    );
-    descr
-});
-
-/// Size descriptor for an `OpCode::New` of a trace-allocated `FrameDebugData`.
-pub fn frame_debug_data_alloc_size_descr() -> DescrRef {
-    FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR.clone()
+    gc.register_keyed_size(key.clone(), descr.clone());
+    gc._cache_size.get(&key).cloned().unwrap_or(descr)
 }
 
 // `pypy/objspace/std/sliceobject.py` `W_SliceObject._immutable_fields_ =
@@ -4845,47 +4846,14 @@ use pyre_object::{
 // Re-import the rest without duplication
 use pyre_object::{COMPLEX_TYPE, FLOAT_TYPE, INT_TYPE};
 
-/// `descr.py get_field_descr(gccache, PyObject, "w_class")` — one Arc,
+/// `descr.py get_field_descr(gccache, PyObject, 'w_class')` — one Arc,
 /// cached by `(STRUCT, fieldname)`, and the leaf
 /// `heaptracker.all_fielddescrs` appends when it recurses into the
-/// inlined header.
-///
-/// The Arc is minted without `gc_cache`: a group factory's
-/// `make_simple_descr_group_keyed` already holds that lock, and taking it
-/// again here deadlocks `std::sync::Once` waiters of this LazyLock
-/// against that holder.
-fn shared_pyobject_w_class_descr() -> Arc<majit_ir::descr::SimpleFieldDescr> {
-    static DESCR: LazyLock<Arc<majit_ir::descr::SimpleFieldDescr>> = LazyLock::new(|| {
-        use majit_ir::descr::ArrayFlag;
-        Arc::new(
-            majit_ir::descr::SimpleFieldDescr::new_with_name(
-                OBJECT_W_CLASS_INDEX,
-                pyre_object::pyobject::W_CLASS_OFFSET,
-                WORD,
-                Type::Ref,
-                false,
-                ArrayFlag::Pointer,
-                "PyObject.w_class".to_string(),
-                "w_class",
-            )
-            .with_class_word(true)
-            .with_index_in_parent(0),
-        )
-    });
-    DESCR.clone()
-}
-
-/// `descr.py get_field_descr` first-wins insert of the shared header leaf.
-/// Takes the already-held `GcCache` because `gc_cache` is a non-reentrant
-/// mutex: `descr_from_set_member` and a group factory may already own it.
-fn register_shared_pyobject_w_class_in(
+/// inlined header. `heap.py` keys `cached_fields` by descr identity.
+fn shared_pyobject_w_class_descr_in(
     gc: &mut majit_ir::descr::GcCache,
-    fd: &Arc<majit_ir::descr::SimpleFieldDescr>,
-) {
-    use majit_ir::descr::{LLType, path_hash};
-    // `descr.py get_size_descr` one `cache[STRUCT]` entry; the STRUCT key
-    // is the crate-stripped def path (`path_hash_stripped_crate`,
-    // `getuniqueclassdef_for_struct_root("pyobject::PyObject")`).
+) -> Arc<majit_ir::descr::SimpleFieldDescr> {
+    use majit_ir::descr::{ArrayFlag, FieldlessShell, LLType, path_hash};
     let size = std::mem::size_of::<pyre_object::pyobject::PyObject>();
     let key = LLType::Struct(path_hash("pyobject::PyObject"));
     let parent = gc.get_size_descr_fieldless(
@@ -4893,40 +4861,42 @@ fn register_shared_pyobject_w_class_in(
         size,
         0,
         false,
-        majit_ir::descr::FieldlessShell::HostGroupPending,
+        FieldlessShell::HostGroupPending,
     );
-    // `descr.py get_size_descr` assigns
-    // `heaptracker.all_fielddescrs(STRUCT)` onto the SizeDescr it
-    // mints; `typeptr` (`ob_type`) is skipped, which leaves `w_class`
-    // alone at index 0, as the leaf's `index_in_parent` says.
+    let fd = gc.get_field_descr_declaring(
+        key.clone(),
+        "w_class",
+        Some("PyObject.w_class"),
+        pyre_object::pyobject::W_CLASS_OFFSET,
+        WORD,
+        Type::Ref,
+        false,
+        false,
+        ArrayFlag::Pointer,
+        OBJECT_W_CLASS_INDEX,
+        false,
+        Some(0),
+        Some(true),
+        false,
+        false,
+    );
+    // `descr.py get_size_descr` assigns `heaptracker.all_fielddescrs(STRUCT)`
+    // onto the SizeDescr it mints; `typeptr` (`ob_type`) is skipped, which
+    // leaves `w_class` alone at index 0, as the leaf's `index_in_parent` says.
     if parent
         .as_size_descr()
         .is_some_and(|sd| sd.all_fielddescrs().is_empty())
     {
         let listed = majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, 0)
             .with_all_fielddescrs(vec![fd.clone() as Arc<dyn FieldDescr>]);
-        gc.register_keyed_size(key.clone(), Arc::new(listed));
+        gc.register_keyed_size(key, Arc::new(listed));
     }
-    if fd.get_parent_descr().is_none() {
-        fd.set_parent_descr(&parent);
-    }
-    gc._cache_field
-        .entry(key)
-        .or_default()
-        .entry("w_class".to_string())
-        .or_insert_with(|| fd.clone());
-}
-
-fn register_shared_pyobject_w_class(fd: &Arc<majit_ir::descr::SimpleFieldDescr>) {
-    use majit_ir::descr::gc_cache;
-    let mut gc = gc_cache().lock();
-    register_shared_pyobject_w_class_in(&mut gc, fd);
+    fd
 }
 
 fn inherited_w_class_gc_edge() -> Arc<dyn FieldDescr> {
-    let leaf = shared_pyobject_w_class_descr();
-    register_shared_pyobject_w_class(&leaf);
-    leaf as Arc<dyn FieldDescr>
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    shared_pyobject_w_class_descr_in(&mut gc)
 }
 
 /// The single `w_class` field descriptor for the shared `PyObject` header.
@@ -4935,16 +4905,10 @@ fn inherited_w_class_gc_edge() -> Arc<dyn FieldDescr> {
 /// given field is one object for the whole run and every consumer compares it
 /// by identity: `heap.py` keys `cached_fields` by the descriptor itself
 /// (`heap.rs`'s `cached_field_pos_for_descr` matches on `descr_identity`), and
-/// so do the short-preamble export and `force_from_effectinfo`. Minting a
-/// fresh `Arc` per call gave each `w_class` read in a trace its own identity,
-/// so two reads of the same header could never share a cache entry.
-static W_CLASS_FIELD_DESCR: LazyLock<Arc<dyn FieldDescr>> =
-    LazyLock::new(|| shared_pyobject_w_class_descr() as Arc<dyn FieldDescr>);
-
+/// so do the short-preamble export and `force_from_effectinfo`.
 pub fn w_class_descr() -> DescrRef {
-    let leaf = shared_pyobject_w_class_descr();
-    register_shared_pyobject_w_class(&leaf);
-    leaf as DescrRef
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    shared_pyobject_w_class_descr_in(&mut gc) as DescrRef
 }
 
 /// The canonical `w_class` (Python class object) for instances of the type
@@ -6879,36 +6843,6 @@ static W_OBJECT_OBJECT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::n
 /// base group's: `set_parent_descr` is not called on the shared Arcs.
 const W_OBJECT_OBJECT_USER_SIZE_INDEX: u32 = SIZE_DESCR_TAG | 0x0800_0000;
 
-/// `NewWithVtable` descr for a non-exact `W_ObjectObject` carrier.
-/// Same field Arcs, size, and `non_moving` bit as
-/// [`W_OBJECT_OBJECT_DESCR_GROUP`]; vtable is `INSTANCE_USER_TYPE` and
-/// the GC tid is `W_OBJECT_OBJECT_USER_GC_TYPE_ID`. Registered under
-/// `objectobject::W_ObjectObjectUser`, not the exact-object STRUCT key.
-static W_OBJECT_OBJECT_USER_SIZE_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
-    let base = W_OBJECT_OBJECT_DESCR_GROUP.size_descr.clone();
-    let fields = base
-        .as_size_descr()
-        .expect("W_ObjectObject size descr")
-        .all_fielddescrs()
-        .to_vec();
-    let mut sd = majit_ir::descr::SimpleSizeDescr::with_vtable(
-        W_OBJECT_OBJECT_USER_SIZE_INDEX,
-        pyre_object::objectobject::W_OBJECT_OBJECT_USER_SIZE,
-        pyre_object::objectobject::W_OBJECT_OBJECT_USER_GC_TYPE_ID,
-        &pyre_object::pyobject::INSTANCE_USER_TYPE as *const _ as usize,
-    );
-    let cache_key = majit_ir::descr::path_hash("objectobject::W_ObjectObjectUser");
-    sd.set_cache_key(cache_key);
-    let sd = sd.with_all_fielddescrs(fields);
-    sd.set_non_moving(true);
-    let descr = Arc::new(sd) as DescrRef;
-    majit_ir::descr_registry::register_keyed_size(
-        majit_ir::descr::LLType::Struct(cache_key),
-        descr.clone(),
-    );
-    descr
-});
-
 /// One `heaptracker.py all_fielddescrs` leaf: name, offset, size, type,
 /// signed, immutable, quasi-immutable.
 type ObjectFieldSpec = (&'static str, usize, usize, Type, bool, bool, bool);
@@ -8666,9 +8600,34 @@ pub fn w_object_object_size_descr() -> DescrRef {
 
 /// Size descriptor for every other `W_ObjectObject` carrier
 /// (`typedef.py` `_getusercls(W_ObjectObject)`). Field descrs are the
-/// exact-object group's Arcs.
+/// exact-object group's Arcs. `NewWithVtable` uses `INSTANCE_USER_TYPE`
+/// and `W_OBJECT_OBJECT_USER_GC_TYPE_ID`, keyed
+/// `objectobject::W_ObjectObjectUser`. `descr.py get_size_descr(gccache,
+/// STRUCT, vtable)` cache-or-mint on `cache[STRUCT]`.
 pub fn w_object_object_user_size_descr() -> DescrRef {
-    W_OBJECT_OBJECT_USER_SIZE_DESCR.clone()
+    LazyLock::force(&W_OBJECT_OBJECT_DESCR_GROUP);
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    let cache_key = majit_ir::descr::path_hash("objectobject::W_ObjectObjectUser");
+    let key = majit_ir::descr::LLType::Struct(cache_key);
+    if let Some(descr) = gc._cache_size.get(&key) {
+        return descr.clone();
+    }
+    let fields = W_OBJECT_OBJECT_DESCR_GROUP
+        .size_descr
+        .all_fielddescrs()
+        .to_vec();
+    let mut sd = majit_ir::descr::SimpleSizeDescr::with_vtable(
+        W_OBJECT_OBJECT_USER_SIZE_INDEX,
+        pyre_object::objectobject::W_OBJECT_OBJECT_USER_SIZE,
+        pyre_object::objectobject::W_OBJECT_OBJECT_USER_GC_TYPE_ID,
+        &pyre_object::pyobject::INSTANCE_USER_TYPE as *const _ as usize,
+    );
+    sd.set_cache_key(cache_key);
+    let sd = sd.with_all_fielddescrs(fields);
+    sd.set_non_moving(true);
+    let descr = Arc::new(sd) as DescrRef;
+    gc.register_keyed_size(key.clone(), descr.clone());
+    gc._cache_size.get(&key).cloned().unwrap_or(descr)
 }
 
 /// rlist.py:116 `l.length` — live length of a list under the Object
@@ -12260,7 +12219,10 @@ mod tests {
                     fd.offset(),
                 )),
                 Some(fd) => {
-                    let shared: Arc<dyn FieldDescr> = shared_pyobject_w_class_descr();
+                    let shared: Arc<dyn FieldDescr> = {
+                        let mut gc = majit_ir::descr::gc_cache().lock();
+                        shared_pyobject_w_class_descr_in(&mut gc)
+                    };
                     if !std::sync::Arc::ptr_eq(fd, &shared) {
                         violations.push(format!(
                             "{label}: class word is `{}`, not the shared PyObject header descr",
@@ -15767,8 +15729,8 @@ mod tests {
         assert_eq!(descr.index(), OBJECT_W_CLASS_INDEX);
     }
 
-    /// `descr.py get_field_descr` first-wins: publication `or_insert`s the
-    /// shared leaf and does not replace a cache occupant.
+    /// `descr.py get_field_descr` first-wins: `get_field_descr_declaring`
+    /// stores the shared leaf and does not replace a cache occupant.
     #[test]
     fn w_class_descr_registers_without_replacing_a_cached_row() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -16280,7 +16242,10 @@ mod tests {
     fn make_descr_from_bh_bridges_pyobject_w_class_to_the_walker_descr() {
         let _test_gil = crate::TestGilGuard::acquire();
         let canonical = w_class_descr();
-        let width = W_CLASS_FIELD_DESCR.field_size();
+        let width = canonical
+            .as_field_descr()
+            .expect("w_class descr")
+            .field_size();
         let owner = "pyobject::PyObject";
         let descr = make_descr_from_bh(&w_class_bh(owner, width));
         assert!(
@@ -16297,7 +16262,11 @@ mod tests {
     fn make_descr_from_bh_w_class_width_mismatch_keeps_interned_descr() {
         let _test_gil = crate::TestGilGuard::acquire();
         let canonical = w_class_descr();
-        let narrower = W_CLASS_FIELD_DESCR.field_size() / 2;
+        let narrower = canonical
+            .as_field_descr()
+            .expect("w_class descr")
+            .field_size()
+            / 2;
         let cached_width = canonical
             .as_field_descr()
             .expect("w_class descr")
@@ -19107,7 +19076,7 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     }),
     ("pyframe::FrameDebugData", || {
         LazyLock::force(&FRAME_DEBUG_DATA_DESCR_GROUP);
-        LazyLock::force(&FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR);
+        let _ = frame_debug_data_alloc_size_descr();
     }),
     ("pyframe::PyFrame", || {
         LazyLock::force(&PYFRAME_DESCR_GROUP);
@@ -19125,7 +19094,7 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
         LazyLock::force(&W_OBJECT_OBJECT_DESCR_GROUP);
     }),
     ("objectobject::W_ObjectObjectUser", || {
-        LazyLock::force(&W_OBJECT_OBJECT_USER_SIZE_DESCR);
+        let _ = w_object_object_user_size_descr();
     }),
     ("interp_exceptions::W_BaseException", || {
         let _ = w_exception_descrs_for(ExcKind::BaseException, false);
@@ -19390,9 +19359,9 @@ fn census_hash_reproduces(spelling: &str, want: u64) -> Option<&'static str> {
 
 /// Spellings hashed outside [`DECLARED_GROUPS`] / dual-publish last segments.
 ///
-/// `register_shared_pyobject_w_class_in` hashes `pyobject::PyObject`.
+/// `shared_pyobject_w_class_descr_in` hashes `pyobject::PyObject`.
 /// `build_bare_gcstruct_descr_group` hashes `stringbuilder` / `stringpiece` /
-/// `rlist.LIST`. `FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR` hashes
+/// `rlist.LIST`. `frame_debug_data_alloc_size_descr` hashes
 /// `pyframe::FrameDebugData.gc`. `PYTRACEBACK_DESCR_GROUP` keys
 /// `cache_key_name` `"PyTraceback"` (`struct_key_from_owner_or_name`).
 const CENSUS_EXTRA_SPELLINGS: &[&str] = &[
@@ -20902,7 +20871,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             //
             // Only when the two spellings describe the same memory access.
             // Both universes size a pointer field from the target
-            // (`shared_pyobject_w_class_descr` uses `WORD`, the codewriter
+            // (`w_class_descr` uses `WORD`, the codewriter
             // `layout::target_word_size()`), so the widths agree on every
             // target; the check stays as the guard that keeps a
             // differently-sized spelling from being widened onto the
@@ -20913,12 +20882,13 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     "PyObject" | "pyre_object::pyobject::PyObject"
                 )
             {
-                let canonical = &*W_CLASS_FIELD_DESCR;
-                if canonical.offset() == *offset
-                    && canonical.field_size() == *field_size
-                    && canonical.field_type() == *field_type
+                let canonical = w_class_descr();
+                if let Some(fd) = canonical.as_field_descr()
+                    && fd.offset() == *offset
+                    && fd.field_size() == *field_size
+                    && fd.field_type() == *field_type
                 {
-                    return w_class_descr();
+                    return canonical;
                 }
             }
             // `ExecutionContext` is the second red portal input and is not a
@@ -22962,11 +22932,10 @@ pub(crate) fn descr_from_set_member(m: &majit_ir::effectinfo::DescrSetMember) ->
             // `pyobject::PyObject`, which the name bridge does not list, so
             // the size can be present while neither field list carries the
             // name. The stamp has to use the same descr the walker reads.
-            // Register through the lock this function already holds:
+            // Pass the lock this function already holds:
             // `w_class_descr()` would take `gc_cache` again.
             if field_name == "w_class" && is_shared_pyobject_header(*struct_id) {
-                let leaf = shared_pyobject_w_class_descr();
-                register_shared_pyobject_w_class_in(&mut gc, &leaf);
+                let leaf = shared_pyobject_w_class_descr_in(&mut gc);
                 return SetMemberLookup::Resolved(leaf as majit_ir::DescrRef);
             }
             if gc
@@ -23476,7 +23445,6 @@ mod set_member_lookup_tests {
     fn frame_debug_data_alloc_size_descr_shares_headerless_fields() {
         let _test_gil = crate::TestGilGuard::acquire();
         std::sync::LazyLock::force(&FRAME_DEBUG_DATA_DESCR_GROUP);
-        std::sync::LazyLock::force(&FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR);
         let group_fields = FRAME_DEBUG_DATA_DESCR_GROUP.size_descr.all_fielddescrs();
         let alloc = frame_debug_data_alloc_size_descr();
         let alloc_sd = alloc.as_size_descr().expect("headered alloc SizeDescr");
