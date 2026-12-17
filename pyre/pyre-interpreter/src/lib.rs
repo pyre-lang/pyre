@@ -1615,6 +1615,14 @@ pub fn module_gc_types() -> Vec<crate::importing::ModuleGcType> {
     crate::module::_functools::gc_types(&mut types);
     #[cfg(all(windows, feature = "host_env"))]
     crate::module::_winreg::interp_winreg::gc_types(&mut types);
+    // `methodobject.py W_PyCFunctionObject` / `W_PyCMethodObject`: interpreter
+    // typed payloads, registered here so the interpreter tid chain stays put.
+    #[cfg(all(
+        feature = "cpyext",
+        not(feature = "sandbox"),
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    crate::cpyext::gc_types(&mut types);
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         types.extend((hooks.gc_types)());
     }

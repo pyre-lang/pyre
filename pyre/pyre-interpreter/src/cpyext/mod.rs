@@ -233,6 +233,12 @@ fn extension_load_lock() -> ExtensionLoadGuard {
     guard
 }
 
+/// The GC types cpyext owns, in `build_gc` registration order.
+pub(crate) fn gc_types(types: &mut Vec<crate::importing::ModuleGcType>) {
+    methodobject::gc_types(types);
+    typeobject::gc_types(types);
+}
+
 pub fn after_fork_child() {
     unsafe { EXTENSION_LOAD_LOCK.reinit_after_fork() };
     // Every one of these can be held by a thread the child does not have, so
@@ -245,7 +251,6 @@ pub fn after_fork_child() {
         pyobject::after_fork_child();
         typeobject::after_fork_child();
         modsupport::after_fork_child();
-        methodobject::after_fork_child();
         unicodeobject::after_fork_child();
         frameobject::after_fork_child();
         pyerrors::after_fork_child();
