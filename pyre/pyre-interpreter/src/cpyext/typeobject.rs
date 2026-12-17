@@ -2642,6 +2642,8 @@ pub struct W_MemberDescr {
     pub member: *mut CPyMemberDef,
     /// `W_MemberDescr.name`
     pub name: PyObjectRef,
+    /// `descr_get_qualname` cache (`d_qualname`); null until first read.
+    pub qualname: PyObjectRef,
     /// `W_MemberDescr.w_type` — what `__objclass__` answers.
     pub w_type: PyObjectRef,
     /// `W_MemberDescr.doc`
@@ -2657,6 +2659,8 @@ pub struct W_GetSetPropertyEx {
     pub getset: *mut CPyGetSetDef,
     /// `W_GetSetPropertyEx.name`
     pub name: PyObjectRef,
+    /// `GetSetProperty.w_qualname` — lazy `__qualname__` cache; null until first read.
+    pub qualname: PyObjectRef,
     /// `W_GetSetPropertyEx.w_type` — what `__objclass__` answers.
     pub w_type: PyObjectRef,
     /// `W_GetSetPropertyEx.doc`
@@ -2693,6 +2697,7 @@ fn new_member_descr(member: *mut CPyMemberDef, w_type: PyObjectRef) -> PyObjectR
         ob: PyObject::EMPTY,
         member,
         name: pyre_object::gc_roots::shadow_stack_get(slot),
+        qualname: PY_NULL,
         doc: pyre_object::gc_roots::shadow_stack_get(slot + 1),
         w_type: pyre_object::gc_roots::shadow_stack_get(slot + 2),
     })
@@ -2706,6 +2711,7 @@ fn new_getset_descr(getset: *mut CPyGetSetDef, w_type: PyObjectRef) -> PyObjectR
         ob: PyObject::EMPTY,
         getset,
         name: pyre_object::gc_roots::shadow_stack_get(slot),
+        qualname: PY_NULL,
         doc: pyre_object::gc_roots::shadow_stack_get(slot + 1),
         w_type: pyre_object::gc_roots::shadow_stack_get(slot + 2),
     })
@@ -2857,7 +2863,6 @@ fn fill_member_descriptor_ns(ns: PyObjectRef) {
     install_descriptor_getsets(
         ns_slot,
         fget_member_name,
-        // [3.15-spec] member_descriptor.__qualname__ exists in 3.15 (descrobject.c descr_get_qualname); upstream W_MemberDescr.typedef has none.
         fget_member_qualname,
         fget_member_doc,
         fget_member_objclass,
@@ -3108,14 +3113,68 @@ fn require_getset_descr(args: &[PyObjectRef], attr: &str) -> Result<PyObjectRef,
     }
 }
 
-fn stored_method_qualname(obj: PyObjectRef) -> PyObjectRef {
+fn descr_qualname_field(obj: PyObjectRef) -> PyObjectRef {
     if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(obj) {
-        stored_or_none(method.qualname)
+        method.qualname
     } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(obj) {
-        stored_or_none(method.qualname)
+        method.qualname
+    } else if let Some(member) = W_MemberDescr::from_obj(obj) {
+        member.qualname
+    } else if let Some(getset) = W_GetSetPropertyEx::from_obj(obj) {
+        getset.qualname
     } else {
-        pyre_object::w_none()
+        PY_NULL
     }
+}
+
+fn descr_qualname_store(obj: PyObjectRef, value: PyObjectRef) {
+    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(obj) {
+        method.qualname = value;
+    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(obj) {
+        method.qualname = value;
+    } else if let Some(member) = W_MemberDescr::from_obj(obj) {
+        member.qualname = value;
+    } else if let Some(getset) = W_GetSetPropertyEx::from_obj(obj) {
+        getset.qualname = value;
+    }
+}
+
+/// [3.15-spec] descriptor __qualname__ = __objclass__.__qualname__ + '.' + __name__ (lib-python/3/test/test_descr.py test_qualname) <-> upstream: PyDescr_NewMethod passes no type_name (bare name), W_MemberDescr.typedef has no __qualname__, GetSetProperty.descr_get_qualname gives '?.name' for cls=None.
+fn descr_qualname_get(obj: PyObjectRef) -> PyObjectRef {
+    let cached = descr_qualname_field(obj);
+    if !cached.is_null() {
+        return cached;
+    }
+    let name = descriptor_name_field(obj);
+    let Some(owner) = descriptor_objclass(obj) else {
+        return stored_or_none(name);
+    };
+    let _roots = pyre_object::gc_roots::push_roots();
+    let slot = pyre_object::gc_roots::pin_roots(&[obj, owner, name]);
+    let owner = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+    let owner_qn = unsafe { pyre_object::typeobject::w_type_get_qualname_obj(owner) };
+    let qn_slot = pyre_object::gc_roots::pin_roots(&[owner_qn]);
+    let owner_qn = pyre_object::gc_roots::shadow_stack_get(qn_slot);
+    let owner_text =
+        if !owner_qn.is_null() && unsafe { pyre_object::unicodeobject::is_str(owner_qn) } {
+            unsafe { pyre_object::w_str_get_wtf8(owner_qn) }.to_string()
+        } else {
+            let owner = pyre_object::gc_roots::shadow_stack_get(slot + 1);
+            unsafe { pyre_object::typeobject::w_type_get_qualname(owner) }.to_string()
+        };
+    let name = pyre_object::gc_roots::shadow_stack_get(slot + 2);
+    let name_text = if !name.is_null() && unsafe { pyre_object::unicodeobject::is_str(name) } {
+        unsafe { pyre_object::w_str_get_wtf8(name) }.to_string()
+    } else {
+        String::new()
+    };
+    let combined = pyre_object::w_str_new_managed(&format!("{owner_text}.{name_text}"));
+    let combined_slot = pyre_object::gc_roots::pin_roots(&[combined]);
+    let obj = pyre_object::gc_roots::shadow_stack_get(slot);
+    let combined = pyre_object::gc_roots::shadow_stack_get(combined_slot);
+    descr_qualname_store(obj, combined);
+    pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
+    combined
 }
 
 fn fget_descr_doc_of(obj: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
@@ -3174,7 +3233,7 @@ fn fget_method_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 }
 
 fn fget_method_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    Ok(stored_method_qualname(require_method_descr(
+    Ok(descr_qualname_get(require_method_descr(
         args,
         "__qualname__",
     )?))
@@ -3202,7 +3261,7 @@ fn fget_classmethod_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
 }
 
 fn fget_classmethod_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    Ok(stored_method_qualname(require_classmethod_descr(
+    Ok(descr_qualname_get(require_classmethod_descr(
         args,
         "__qualname__",
     )?))
@@ -3228,8 +3287,10 @@ fn fget_member_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 }
 
 fn fget_member_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = require_member_descr(args, "__qualname__")?;
-    Ok(pyre_object::w_str_new_managed(&descriptor_qualname(obj)))
+    Ok(descr_qualname_get(require_member_descr(
+        args,
+        "__qualname__",
+    )?))
 }
 
 fn fget_member_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -3248,8 +3309,10 @@ fn fget_getset_name(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>
 }
 
 fn fget_getset_qualname(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    let obj = require_getset_descr(args, "__qualname__")?;
-    Ok(pyre_object::w_str_new_managed(&descriptor_qualname(obj)))
+    Ok(descr_qualname_get(require_getset_descr(
+        args,
+        "__qualname__",
+    )?))
 }
 
 fn fget_getset_doc(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -3266,12 +3329,6 @@ fn fget_getset_objclass(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
 /// The owner's `_PyType_Name` and the descriptor's own name, which is how a
 /// message naming the unbound method spells it.
 fn descriptor_qualname(carrier: PyObjectRef) -> String {
-    if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(carrier) {
-        return str_from_obj(method.qualname);
-    }
-    if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(carrier) {
-        return str_from_obj(method.qualname);
-    }
     let name = descriptor_name(carrier);
     let Some(owner) = descriptor_objclass(carrier) else {
         return name;
@@ -5940,32 +5997,11 @@ fn stamp_objclass_field(descriptor: PyObjectRef, w_type: PyObjectRef) {
     let _roots = pyre_object::gc_roots::push_roots();
     let slot = pyre_object::gc_roots::pin_roots(&[descriptor, w_type]);
     let descriptor = pyre_object::gc_roots::shadow_stack_get(slot);
-    let name = if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor) {
-        method.name
-    } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor) {
-        method.name
-    } else {
-        PY_NULL
-    };
-    let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
-    let qualname = if name.is_null() {
-        PY_NULL
-    } else {
-        super::methodobject::qualname_from_owner(
-            pyre_object::gc_roots::shadow_stack_get(name_slot),
-            pyre_object::gc_roots::shadow_stack_get(slot + 1),
-        )
-    };
-    let qslot = pyre_object::gc_roots::pin_roots(&[qualname]);
-    let descriptor = pyre_object::gc_roots::shadow_stack_get(slot);
     let w_type = pyre_object::gc_roots::shadow_stack_get(slot + 1);
-    let qualname = pyre_object::gc_roots::shadow_stack_get(qslot);
     if let Some(method) = super::methodobject::W_PyCMethodObject::from_obj(descriptor) {
         method.w_objclass = w_type;
-        method.qualname = qualname;
     } else if let Some(method) = super::methodobject::W_PyCClassMethodObject::from_obj(descriptor) {
         method.w_objclass = w_type;
-        method.qualname = qualname;
     } else if let Some(member) = W_MemberDescr::from_obj(descriptor) {
         member.w_type = w_type;
     } else if let Some(getset) = W_GetSetPropertyEx::from_obj(descriptor) {

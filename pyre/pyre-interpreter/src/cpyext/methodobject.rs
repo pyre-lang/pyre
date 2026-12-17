@@ -108,7 +108,7 @@ pub struct W_PyCMethodObject {
     pub w_module: PyObjectRef,
     /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
     pub name: PyObjectRef,
-    /// `W_PyCFunctionObject.qualname`
+    /// `descr_get_qualname` cache (`d_qualname`); null until first read.
     pub qualname: PyObjectRef,
     /// `W_PyCMethodObject.w_objclass`
     pub w_objclass: PyObjectRef,
@@ -128,7 +128,7 @@ pub struct W_PyCClassMethodObject {
     pub w_module: PyObjectRef,
     /// `W_PyCFunctionObject.name` — `charp2str(ml.c_ml_name)` in `__init__`.
     pub name: PyObjectRef,
-    /// `W_PyCFunctionObject.qualname`
+    /// `descr_get_qualname` cache (`d_qualname`); null until first read.
     pub qualname: PyObjectRef,
     /// `W_PyCClassMethodObject.w_objclass`
     pub w_objclass: PyObjectRef,
@@ -217,15 +217,9 @@ impl W_PyCMethodObject {
         let _roots = pyre_object::gc_roots::push_roots();
         let class_slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
         let name = snapshot_ml_name(ml);
-        let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
-        let qualname = qualname_from_owner(
-            pyre_object::gc_roots::shadow_stack_get(name_slot),
-            pyre_object::gc_roots::shadow_stack_get(class_slot),
-        );
         let slot = pyre_object::gc_roots::pin_roots(&[
             pyre_object::gc_roots::shadow_stack_get(class_slot),
-            pyre_object::gc_roots::shadow_stack_get(name_slot),
-            qualname,
+            name,
         ]);
         let _ = super::typeobject::method_descriptor_type();
         Self::allocate(Self {
@@ -235,7 +229,7 @@ impl W_PyCMethodObject {
             w_self: pyre_object::PY_NULL,
             w_module: pyre_object::PY_NULL,
             name: pyre_object::gc_roots::shadow_stack_get(slot + 1),
-            qualname: pyre_object::gc_roots::shadow_stack_get(slot + 2),
+            qualname: pyre_object::PY_NULL,
             w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
         })
     }
@@ -249,15 +243,9 @@ impl W_PyCClassMethodObject {
         let _roots = pyre_object::gc_roots::push_roots();
         let class_slot = pyre_object::gc_roots::pin_roots(&[w_objclass]);
         let name = snapshot_ml_name(ml);
-        let name_slot = pyre_object::gc_roots::pin_roots(&[name]);
-        let qualname = qualname_from_owner(
-            pyre_object::gc_roots::shadow_stack_get(name_slot),
-            pyre_object::gc_roots::shadow_stack_get(class_slot),
-        );
         let slot = pyre_object::gc_roots::pin_roots(&[
             pyre_object::gc_roots::shadow_stack_get(class_slot),
-            pyre_object::gc_roots::shadow_stack_get(name_slot),
-            qualname,
+            name,
         ]);
         let _ = super::typeobject::classmethod_descriptor_type();
         Self::allocate(Self {
@@ -267,7 +255,7 @@ impl W_PyCClassMethodObject {
             w_self: pyre_object::PY_NULL,
             w_module: pyre_object::PY_NULL,
             name: pyre_object::gc_roots::shadow_stack_get(slot + 1),
-            qualname: pyre_object::gc_roots::shadow_stack_get(slot + 2),
+            qualname: pyre_object::PY_NULL,
             w_objclass: pyre_object::gc_roots::shadow_stack_get(slot),
         })
     }
@@ -884,25 +872,6 @@ fn snapshot_ml_name(ml: *mut CPyMethodDef) -> PyObjectRef {
         return pyre_object::w_none();
     }
     text_or_none(unsafe { (*ml).ml_name })
-}
-
-/// `W_PyCFunctionObject.__init__` `type_name + "." + name` when an owner is
-/// known: the owner's `w_type_get_name` after the last dot.  Falls back to
-/// `name` when no owner type is known yet.
-pub(super) fn qualname_from_owner(name: PyObjectRef, w_owner: PyObjectRef) -> PyObjectRef {
-    if w_owner.is_null() || unsafe { !pyre_object::is_type(w_owner) } {
-        return name;
-    }
-    let owner = unsafe { pyre_object::w_type_get_name(w_owner) };
-    let owner = owner.rsplit('.').next().unwrap_or(owner);
-    if owner.is_empty() {
-        return name;
-    }
-    if name.is_null() || unsafe { !pyre_object::unicodeobject::is_str(name) } {
-        return name;
-    }
-    let name_text = unsafe { pyre_object::w_str_get_wtf8(name) }.to_string();
-    pyre_object::w_str_new_managed(&format!("{owner}.{name_text}"))
 }
 
 fn name_text(name: PyObjectRef) -> String {
