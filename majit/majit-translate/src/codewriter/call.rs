@@ -5901,8 +5901,9 @@ pub struct CallControl {
     array_intern: std::cell::RefCell<ArrayIntern>,
     /// Codewriter descr objects keyed by interned ARRAY id. Distinct
     /// ARRAYs get distinct gccache Arcs; `_cache_array` is keyed by
-    /// [`interned_array_gccache_key_of`] (`descr.py get_array_descr`
-    /// `cache[ARRAY]`, `lltype.py` `LowLevelType.__eq__` / `__hash__`).
+    /// [`Self::interned_gccache_array_key`] (`descr.py get_array_descr`
+    /// `cache[ARRAY]`, `lltype.py` `LowLevelType.__eq__`). The first
+    /// probe is [`interned_array_gccache_key_of`].
     array_descrs: std::cell::RefCell<
         rustc_hash::FxHashMap<u64, std::sync::Arc<dyn majit_ir::descr::ArrayDescr>>,
     >,
@@ -8237,11 +8238,29 @@ impl CallControl {
         })
     }
 
-    /// Dense first-seen id for `ARRAY`. `GcCache._cache_array` keys
-    /// `get_array_descr` on the ARRAY object (`LowLevelType.__eq__`).
+    /// Dense first-seen id for `ARRAY`. Upstream `descr.py get_array_descr`
+    /// keys `cache[ARRAY]` on the ARRAY lltype, so a hash collision is
+    /// resolved by `lltype.py` `LowLevelType.__eq__`, never as an error.
+    /// [`interned_array_gccache_key_of`] is the first gccache-key probe;
+    /// the intern table decides equality and stores the unique key in
+    /// `keys[id]` ([`Self::interned_gccache_array_key`]).
     pub(crate) fn intern_array(
         &self,
         array: &crate::translator::rtyper::lltypesystem::lltype::Array,
+    ) -> u64 {
+        self.intern_array_with_first_key(array, interned_array_gccache_key_of(array))
+    }
+
+    /// Intern `array` using `first_key` as the first `_cache_array` probe.
+    ///
+    /// A collision with an unequal ARRAY that is not the canonical
+    /// `GCREF`/`OBJECTPTR` `LIST_OBJ` pair probes until a free key,
+    /// skipping 0 and the `LIST_*_ITEMS_ARRAY` name keys (`descr.py
+    /// get_array_descr`, `lltype.py` `LowLevelType.__eq__`).
+    pub(crate) fn intern_array_with_first_key(
+        &self,
+        array: &crate::translator::rtyper::lltypesystem::lltype::Array,
+        first_key: u64,
     ) -> u64 {
         // `build_number` / `_numbertypes`: 64-bit SignedLongLong is Signed.
         let mut key = array.clone();
@@ -8252,25 +8271,14 @@ impl CallControl {
             debug_assert_eq!(self.interned_array(id), key);
             return id;
         }
-        let cache_key = interned_array_gccache_key_of(&key);
-        for (existing, existing_key) in intern.arrays.iter().zip(intern.keys.iter()) {
-            if *existing_key == cache_key && existing != &key {
-                // `Array::gc(GCREF)` and `Array::gc(OBJECTPTR)` share
-                // `LIST_OBJ_ITEMS_ARRAY` (`state.rs` `pyobject_gcarray_descr`).
-                if !(is_canonical_list_obj_array(existing) && is_canonical_list_obj_array(&key)) {
-                    panic!(
-                        "descr.py get_array_descr: _cache_array key collision between {:?} and {:?}",
-                        existing, key
-                    );
-                }
-            }
-        }
+        let cache_key = resolve_interned_array_gccache_key(&intern, &key, first_key);
         let id = intern.arrays.len() as u64;
         intern.ids.insert(key.clone(), id);
         intern.arrays.push(key.clone());
         intern.keys.push(cache_key);
         drop(intern);
         debug_assert_eq!(self.interned_array(id), key);
+        debug_assert_ne!(cache_key, 0);
         id
     }
 
@@ -8281,8 +8289,11 @@ impl CallControl {
         self.array_intern.borrow().arrays[id as usize].clone()
     }
 
-    /// `_cache_array` key for this interned ARRAY (`descr.py get_array_descr`).
-    fn interned_gccache_array_key(&self, intern_id: u64) -> u64 {
+    /// `_cache_array` key stored at intern time for this interned ARRAY
+    /// (`descr.py get_array_descr` `cache[ARRAY]`). The first probe is
+    /// [`interned_array_gccache_key_of`]; equality is the intern table
+    /// (`lltype.py` `LowLevelType.__eq__`).
+    pub(crate) fn interned_gccache_array_key(&self, intern_id: u64) -> u64 {
         self.array_intern.borrow().keys[intern_id as usize]
     }
 
@@ -8664,7 +8675,7 @@ impl CallControl {
         // `descr.py get_array_descr(gccache, ARRAY_OR_STRUCT)`:
         // PyPy keys `cache[ARRAY_OR_STRUCT]` on the ARRAY lltype
         // (`lltype.py` `LowLevelType.__eq__` / `__hash__`). After intern,
-        // that identity is `interned_array_gccache_key_of` of the interned
+        // that identity is `interned_gccache_array_key` of the interned
         // ARRAY (`cpu.arraydescrof(ARRAY)`). Dump spelling is the gccache
         // key when ARRAY is absent (legacy walker graphs). Without
         // either, skip cache publish.
@@ -8683,7 +8694,7 @@ impl CallControl {
                 let nolength = len_offset.is_none();
                 let length_offset = len_offset.unwrap_or(0);
                 // `descr.py get_array_descr` cache-or-mint:
-                // `LLType::Array(interned_array_gccache_key_of)` cache hit
+                // `LLType::Array(interned_gccache_array_key)` cache hit
                 // returns the runtime `__majit_register_descrs`-or-prior-
                 // analyzer-minted `Arc<SimpleArrayDescr>`; a miss mints
                 // a fresh `Arc<SimpleArrayDescr>` and caches it.  Both
@@ -8702,7 +8713,7 @@ impl CallControl {
                 // wins the cache slot when both paths race.  The
                 // structural identity used for `_cache_array` lookups
                 // is `SimpleArrayDescr.cache_key`
-                // (`interned_array_gccache_key_of`, stamped inside
+                // (`interned_gccache_array_key`, stamped inside
                 // `descr.rs`'s `get_array_descr`), kept fully separate
                 // from `type_id` per the trait doc on `descr.rs`'s
                 // `ArrayDescr::cache_key`.
@@ -21626,8 +21637,14 @@ fn try_array_type_id_of_lltype(
     }
 }
 
-/// `_cache_array` key of an interned ARRAY (`descr.py get_array_descr`
+/// First `_cache_array` key probe for an ARRAY (`descr.py get_array_descr`
 /// `cache[ARRAY]`).
+///
+/// Upstream keeps the ARRAY lltype itself as the dict key, so a hash
+/// collision is resolved by `lltype.py` `LowLevelType.__eq__`, never as
+/// an error. The intern table decides equality: [`CallControl::intern_array`]
+/// stores the unique key in `keys[id]`, and production consumers read
+/// [`CallControl::interned_gccache_array_key`].
 ///
 /// Canonical list-item ARRAYs that are `LowLevelType` equal
 /// (`lltype.py` `LowLevelType.__eq__`) to `Array::gc(Signed)` /
@@ -21690,6 +21707,58 @@ fn interned_array_lltype_hash_key(
     match hasher.finish() {
         0 => 1,
         h => h,
+    }
+}
+
+/// Odd wrapping stride so a collision probe visits the full `u64` space.
+const ARRAY_GCCACHE_KEY_PROBE_STRIDE: u64 = 0x9E3779B97F4A7C15;
+
+fn interned_list_items_name_keys() -> [u64; 3] {
+    use majit_jitcode::codewriter::jtransform::{
+        LIST_FLOAT_ITEMS_ARRAY, LIST_INT_ITEMS_ARRAY, LIST_OBJ_ITEMS_ARRAY,
+    };
+    [
+        majit_ir::descr::interned_array_gccache_key(LIST_INT_ITEMS_ARRAY),
+        majit_ir::descr::interned_array_gccache_key(LIST_FLOAT_ITEMS_ARRAY),
+        majit_ir::descr::interned_array_gccache_key(LIST_OBJ_ITEMS_ARRAY),
+    ]
+}
+
+/// Unique `_cache_array` key for `key`, starting at `first_key`.
+///
+/// Upstream `descr.py get_array_descr` never errors on a hash collision:
+/// `cache[ARRAY]` uses the ARRAY lltype and `lltype.py`
+/// `LowLevelType.__eq__` separates unequal ARRAYs. The intern table is
+/// that equality; this probe only makes the u64 key unique across the
+/// codewriter→runtime boundary.
+fn resolve_interned_array_gccache_key(
+    intern: &ArrayIntern,
+    key: &crate::translator::rtyper::lltypesystem::lltype::Array,
+    first_key: u64,
+) -> u64 {
+    let reserved = interned_list_items_name_keys();
+    let canonical_list = interned_list_items_cache_key(key);
+    let mut candidate = first_key;
+    loop {
+        let skip_reserved = reserved.contains(&candidate) && canonical_list != Some(candidate);
+        if candidate != 0 && !skip_reserved {
+            let collision = intern
+                .arrays
+                .iter()
+                .zip(intern.keys.iter())
+                .find(|(existing, existing_key)| **existing_key == candidate && *existing != key);
+            match collision {
+                None => return candidate,
+                Some((existing, _))
+                    if is_canonical_list_obj_array(existing)
+                        && is_canonical_list_obj_array(key) =>
+                {
+                    return candidate;
+                }
+                Some(_) => {}
+            }
+        }
+        candidate = candidate.wrapping_add(ARRAY_GCCACHE_KEY_PROBE_STRIDE);
     }
 }
 
@@ -25570,6 +25639,63 @@ mod tests {
         let (d_objectptr, _) =
             cc.arraydescrof_keyed(1, &objectptr_arr, majit_ir::value::Type::Ref, Some(0));
         assert!(std::sync::Arc::ptr_eq(&d_gcref, &d_objectptr));
+    }
+
+    /// Unequal ARRAYs that share a first gccache-key probe intern with
+    /// distinct stored keys (`descr.py get_array_descr` `cache[ARRAY]`,
+    /// `lltype.py` `LowLevelType.__eq__`). The intern table decides
+    /// equality; the 64-bit hash is only the first probe.
+    #[test]
+    fn intern_array_resolves_forced_gccache_key_collision() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
+        };
+        let reserved = interned_list_items_name_keys();
+        let first_key = 0x1111_2222_3333_4444;
+        assert_ne!(first_key, 0);
+        assert!(!reserved.contains(&first_key));
+
+        let cc = CallControl::new();
+        let a = Array::gc(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::gc(
+                "intern_array_probe_A",
+                vec![("x".into(), LowLevelType::Signed)],
+            )),
+        })));
+        let b = Array::gc(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::gc(
+                "intern_array_probe_B",
+                vec![("x".into(), LowLevelType::Signed)],
+            )),
+        })));
+        assert_ne!(a, b);
+
+        let id_a = cc.intern_array_with_first_key(&a, first_key);
+        let id_b = cc.intern_array_with_first_key(&b, first_key);
+        assert_ne!(id_a, id_b);
+
+        let key_a = cc.interned_gccache_array_key(id_a);
+        let key_b = cc.interned_gccache_array_key(id_b);
+        assert_eq!(key_a, first_key);
+        assert_ne!(key_b, 0);
+        assert_ne!(key_a, key_b);
+        assert!(!reserved.contains(&key_a));
+        assert!(!reserved.contains(&key_b));
+
+        assert_eq!(cc.intern_array(&a), id_a);
+        assert_eq!(cc.interned_gccache_array_key(id_a), key_a);
+        assert_eq!(cc.intern_array(&b), id_b);
+        assert_eq!(cc.interned_gccache_array_key(id_b), key_b);
+        assert_eq!(cc.intern_array_with_first_key(&a, first_key), id_a);
+        assert_eq!(cc.intern_array_with_first_key(&b, first_key), id_b);
+
+        let da = cc.arraydescrof_array(&a);
+        let db = cc.arraydescrof_array(&b);
+        assert!(!std::sync::Arc::ptr_eq(&da, &db));
+        let ad_a = da.as_array_descr().expect("A ArrayDescr");
+        let ad_b = db.as_array_descr().expect("B ArrayDescr");
+        assert_eq!(ad_a.cache_key(), key_a);
+        assert_eq!(ad_b.cache_key(), key_b);
     }
 
     /// Independently constructed equal ARRAYs hash to the same
