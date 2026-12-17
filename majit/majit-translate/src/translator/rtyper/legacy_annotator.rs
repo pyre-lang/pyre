@@ -262,11 +262,76 @@ fn complete_pending_blocks(
         // `getattr(block.exitswitch.annotation, "knowntypedata", {})`.
         let (knowntypedata, int_keyed) = exitswitch_knowntypedata(&block.exitswitch);
         let n_exits = block.exits.len();
+        // `if block.canraise: s_exception = self.get_exception(op)`, then
+        // each exception link is followed with the part of `s_exception`
+        // its class catches, and that part is taken out for the links
+        // after it.
+        //
+        // `flowin`'s `except BlockedInference` arms are not ported here:
+        // this pass annotates one graph at a time, so an input it was not
+        // handed stays `Impossible` as "not known yet", not as "never
+        // reached". Blocking on it (`consider_op`) would cut exits that the
+        // interprocedural annotator in `annrpython.rs` follows; that
+        // annotator owns BlockedInference.
+        let mut s_exception = if block.canraise() {
+            let bk = match bookkeeper {
+                Some(bk) => bk.clone(),
+                None => owned_bk
+                    .get_or_insert_with(|| Rc::new(Bookkeeper::new()))
+                    .clone(),
+            };
+            Some((
+                crate::annotator::annrpython::exception_annotation(
+                    &bk,
+                    block.operations.last().and_then(legacy_can_only_throw),
+                ),
+                bk,
+            ))
+        } else {
+            None
+        };
         for ei in follow {
             let link = &graph.blocks[idx].exits[ei];
             let target = link.target.0;
-            let link_changed = if link_is_raise_like(link) {
-                follow_raise_link(graph, link, bookkeeper, &mut owned_bk)?
+            let link_changed = if let Some((s_exc, bk)) = s_exception.as_mut()
+                && let Some(case) = link.exitcase.as_ref()
+            {
+                // `if s_exception == s_ImpossibleValue: break`.
+                if matches!(s_exc, SomeValue::Impossible) {
+                    break;
+                }
+                // `s_case = SomeInstance(self.bookkeeper.getuniqueclassdef(case))`.
+                let s_case = SomeValue::Instance(SomeInstance::new(
+                    Some(exitcase_classdef(case, bk)?),
+                    false,
+                    std::collections::BTreeMap::new(),
+                ));
+                let s_matching_exc = crate::annotator::model::intersection(s_exc, &s_case);
+                *s_exc = crate::annotator::model::difference(s_exc, &s_case);
+                if matches!(s_matching_exc, SomeValue::Impossible) {
+                    continue;
+                }
+                follow_raise_link(
+                    graph,
+                    link,
+                    Rc::new(s_matching_exc),
+                    bookkeeper,
+                    &mut owned_bk,
+                )?
+            } else if link_is_raise_like(link) {
+                // A raise-shaped link out of a block whose switch is not
+                // `LastException` names no `raising_op` to read the class
+                // from.
+                follow_raise_link(
+                    graph,
+                    link,
+                    Rc::new(
+                        shell_for(&ValueType::Ref(None), bookkeeper)
+                            .expect("Ref(None) has the ref_fallback_instance shell"),
+                    ),
+                    bookkeeper,
+                    &mut owned_bk,
+                )?
             } else {
                 // `constraints = knowntypedata.get(link.exitcase, {})`.
                 let constraints = exitcase_key(link, int_keyed)
@@ -870,8 +935,20 @@ fn identity_is_fold(c1: &ConstValue, c2: &ConstValue) -> Option<bool> {
     match (c1, c2) {
         (ConstValue::None, ConstValue::None) => Some(true),
         (ConstValue::None, _) | (_, ConstValue::None) => Some(false),
-        // `True` and `False` are singletons.
+        // `True` and `False` are singletons, distinct from every int.
         (ConstValue::Bool(a), ConstValue::Bool(b)) => Some(a == b),
+        (ConstValue::Bool(_), c) | (c, ConstValue::Bool(_))
+            if matches!(
+                c,
+                ConstValue::Int(_)
+                    | ConstValue::UInt(_)
+                    | ConstValue::Int128(_)
+                    | ConstValue::UInt128(_)
+                    | ConstValue::Long(_)
+            ) =>
+        {
+            Some(false)
+        }
         (ConstValue::HostObject(a), ConstValue::HostObject(b)) => Some(a == b),
         _ => None,
     }
@@ -1091,6 +1168,48 @@ fn follow_link(
     Ok(Some(changed))
 }
 
+/// `HLOperation.get_can_only_throw` of a block's `raising_op`: a unary
+/// or binary operation dispatches on its operands' annotations; a call
+/// (`simple_call`) and every other operation carry no `can_only_throw`.
+fn legacy_can_only_throw(
+    op: &crate::model::SpaceOperation,
+) -> Option<Vec<crate::flowspace::operation::BuiltinException>> {
+    let (opname, operands): (&str, Vec<&Variable>) = match &op.kind {
+        OpKind::BinOp { op, lhs, rhs, .. } => (op, vec![lhs, rhs]),
+        OpKind::UnaryOp { op, operand, .. } => (op, vec![operand]),
+        _ => return None,
+    };
+    let kind = crate::flowspace::operation::OpKind::from_opname(opname)?;
+    let args_s: Vec<SomeValue> = operands
+        .into_iter()
+        .filter_map(|v| read_binding_some(v).map(|s| s.as_ref().clone()))
+        .collect();
+    crate::flowspace::operation::can_only_throw_of(kind, &args_s)
+}
+
+/// `self.bookkeeper.getuniqueclassdef(case)` for a canraise link's
+/// exitcase: a host exception class, the error carrier's class, or an
+/// RPython exception class.
+fn exitcase_classdef(
+    case: &ExitCase,
+    bk: &Rc<Bookkeeper>,
+) -> Result<Rc<std::cell::RefCell<ClassDef>>, TyperError> {
+    let host = match case {
+        ExitCase::Const(ConstValue::HostObject(obj)) => obj.clone(),
+        ExitCase::ErrorCarrier => bk.exception_carrier_class().ok_or_else(|| {
+            TyperError::message("ExitCase::ErrorCarrier on a pipeline that named no error carrier")
+        })?,
+        ExitCase::ExceptionClass(class) => class.host_object(),
+        other => {
+            return Err(TyperError::message(format!(
+                "canraise link exitcase must be an exception class, got {other:?}"
+            )));
+        }
+    };
+    bk.getuniqueclassdef(&host)
+        .map_err(|e| TyperError::message(format!("getuniqueclassdef({host:?}): {e:?}")))
+}
+
 /// `annrpython.py follow_raise_link`: `typeof([v_last_exc_value])`
 /// (`model.py typeof` / `unaryop.py type_SomeObject`). Empty args yield
 /// `SomeType()`. Source-side `setbinding` only; dest uses
@@ -1139,23 +1258,44 @@ fn raise_link_dest_etype(
     s_out
 }
 
+/// `annrpython.py setbinding(arg, s_value)`: the new annotation replaces the
+/// old one, which it must contain. Reports whether the binding changed.
+fn setbinding_annotation(var: &Variable, s_value: Rc<SomeValue>) -> bool {
+    let mut slot = var.annotation.borrow_mut();
+    if let Some(existing) = slot.as_ref() {
+        if existing == &s_value {
+            return false;
+        }
+        assert!(
+            s_value.contains(existing.as_ref()),
+            "legacy_annotator::setbinding: non-monotone re-binding at \
+             Variable {var:?}; new value {:?} does not contain previous \
+             value {:?}",
+            s_value,
+            existing.as_ref(),
+        );
+    }
+    *slot = Some(s_value);
+    true
+}
+
+/// `annrpython.py follow_raise_link(graph, link, s_last_exc_value)`:
+/// `setbinding(v_last_exc_value, s_last_exc_value)`, the part of the
+/// raising op's `get_exception` this link's class catches.
 fn follow_raise_link(
     graph: &FunctionGraph,
     link: &Link,
+    s_last_exc_value: Rc<SomeValue>,
     bookkeeper: Option<&Rc<Bookkeeper>>,
     owned_bk: &mut Option<Rc<Bookkeeper>>,
 ) -> Result<bool, TyperError> {
     let mut changed = false;
     if let Some(value) = link.last_exc_value.as_ref().and_then(|a| a.as_variable()) {
-        changed |= merge_value_type(value, ValueType::Ref(None), bookkeeper)?;
+        changed |= setbinding_annotation(value, s_last_exc_value);
     }
     if let Some(value) = link.last_exception.as_ref().and_then(|a| a.as_variable()) {
         // `setbinding(v_last_exc_type, typeof([v_last_exc_value]))`.
-        changed |= merge_binding(
-            value,
-            Incoming::Annotation(typeof_last_exc_value(link)),
-            bookkeeper,
-        )?;
+        changed |= setbinding_annotation(value, typeof_last_exc_value(link));
     }
 
     let renaming = link_renaming(graph, link);
@@ -1165,8 +1305,6 @@ fn follow_raise_link(
             // `s_out = typeof(renaming[v_last_exc_value])` names dest
             // exceptblock value inputargs.
             Incoming::Annotation(Rc::new(raise_link_dest_etype(link, &renaming)))
-        } else if Some(src) == link.last_exc_value.as_ref() {
-            Incoming::Flat(ValueType::Ref(None))
         } else if let Some(s_out) = link_arg_renaming_source(src) {
             let s_out = apply_renaming(s_out, &renaming);
             changed |= merge_binding(dst, Incoming::Annotation(Rc::new(s_out)), bookkeeper)?;
@@ -2491,12 +2629,21 @@ fn merge_binding(
                 return store_annotation_union(var, existing.as_ref(), sv.as_ref());
             }
             match sv.as_ref() {
-                SomeValue::Instance(_) => match read_binding_some(var) {
+                // `SomeException` is the instance annotation `flowin` gives a
+                // raise link's value (`intersection(SomeException, s_case)`);
+                // it unions with a `SomeInstance` (`binaryop.py
+                // pairtype(SomeException, SomeInstance).union`).
+                SomeValue::Instance(_) | SomeValue::Exception(_) => match read_binding_some(var) {
                     None => {
                         *var.annotation.borrow_mut() = Some(sv.clone());
                         Ok(true)
                     }
-                    Some(existing) if matches!(existing.as_ref(), SomeValue::Instance(_)) => {
+                    Some(existing)
+                        if matches!(
+                            existing.as_ref(),
+                            SomeValue::Instance(_) | SomeValue::Exception(_)
+                        ) =>
+                    {
                         Ok(merge_instance_pair(var, existing.as_ref(), sv.as_ref()))
                     }
                     Some(_) => merge_flat(var, somevalue_to_valuetype(&sv), bookkeeper),
@@ -3357,7 +3504,7 @@ mod tests {
     use super::*;
     use crate::model::{
         CallTarget, ExitSwitch, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, ValueType,
-        VecFieldPart, exception_exitcase,
+        VecFieldPart, exception_exitcase, overflowerror_exitcase,
     };
 
     #[test]
@@ -4738,6 +4885,133 @@ mod tests {
         );
     }
 
+    /// A canraise block `entry` whose exits are the normal link and one
+    /// raise link per `cases`, each to its own block.
+    fn canraise_graph(
+        name: &str,
+        raising: impl FnOnce(&mut FunctionGraph) -> Option<OpKind>,
+        cases: Vec<ExitCase>,
+    ) -> (FunctionGraph, Vec<Variable>) {
+        let mut graph = FunctionGraph::new(name);
+        let entry = graph.startblock;
+        if let Some(kind) = raising(&mut graph) {
+            graph.push_op_var(entry, kind, true);
+        }
+        let normal = graph.create_block();
+        graph.set_return(normal, None);
+        let mut links = vec![Link::from_variables(&graph, vec![], normal, None)];
+        let mut exc_values = Vec::new();
+        for case in cases {
+            let (handler, args) = graph.create_block_with_arg_vars(1);
+            graph.set_return(handler, None);
+            let etype = graph.alloc_value_var();
+            let evalue = graph.alloc_value_var();
+            exc_values.push(args[0].clone());
+            links.push(
+                Link::from_variables(&graph, vec![evalue.clone()], handler, Some(case))
+                    .extravars(Some(LinkArg::Value(etype)), Some(LinkArg::Value(evalue))),
+            );
+        }
+        graph.set_control_flow_metadata(entry, Some(ExitSwitch::LastException), links);
+        (graph, exc_values)
+    }
+
+    #[test]
+    fn a_raise_link_after_a_catch_all_is_not_followed() {
+        // `flowin`: `except Exception` takes all of `get_exception`, so
+        // `s_exception` is `s_ImpossibleValue` and the loop breaks before
+        // the `StopIteration` link.
+        let (graph, handlers) = canraise_graph(
+            "catch_all_first",
+            |_| None,
+            vec![
+                exception_exitcase(),
+                ExitCase::Const(ConstValue::builtin("StopIteration")),
+            ],
+        );
+        let followed = annotate(&graph);
+        assert_eq!(
+            followed.followed[graph.startblock.0],
+            vec![true, true, false]
+        );
+        assert_eq!(
+            read_binding(&handlers[0]),
+            ValueType::Ref(Some("Exception".to_string()))
+        );
+        assert!(read_binding_some(&handlers[1]).is_none());
+    }
+
+    #[test]
+    fn setbinding_annotation_replaces_with_a_containing_value() {
+        // `annrpython.py setbinding`: the new annotation is assigned, not
+        // unioned, once it contains the old one.
+        let mut graph = FunctionGraph::new("setbinding_replaces");
+        let v = graph.alloc_value_var();
+        let nonneg = Rc::new(SomeValue::Integer(SomeInteger::new(true, false)));
+        let signed = Rc::new(SomeValue::Integer(SomeInteger::new(false, false)));
+        assert!(setbinding_annotation(&v, nonneg.clone()));
+        assert!(!setbinding_annotation(&v, nonneg));
+        assert!(setbinding_annotation(&v, signed.clone()));
+        assert_eq!(read_binding_some(&v), Some(signed));
+    }
+
+    #[test]
+    #[should_panic(expected = "non-monotone re-binding")]
+    fn setbinding_annotation_refuses_a_value_that_drops_the_old_one() {
+        let mut graph = FunctionGraph::new("setbinding_refuses");
+        let v = graph.alloc_value_var();
+        setbinding_annotation(
+            &v,
+            Rc::new(SomeValue::Integer(SomeInteger::new(false, false))),
+        );
+        setbinding_annotation(
+            &v,
+            Rc::new(SomeValue::Integer(SomeInteger::new(true, false))),
+        );
+    }
+
+    #[test]
+    fn an_ovf_raise_link_takes_only_overflowerror() {
+        // `add_ovf.can_only_throw = [OverflowError]`: `get_exception` is
+        // `SomeException([OverflowError])`, the `OverflowError` link takes
+        // all of it, and the `Exception` link after it is not followed.
+        let mut operands = Vec::new();
+        let (graph, handlers) = canraise_graph(
+            "add_ovf_raise",
+            |graph| {
+                let entry = graph.startblock;
+                for _ in 0..2 {
+                    let v = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                    *v.annotation.borrow_mut() =
+                        Some(Rc::new(SomeValue::Integer(SomeInteger::new(false, false))));
+                    graph.push_inputarg_var(entry, v.clone());
+                    operands.push(v);
+                }
+                Some(OpKind::BinOp {
+                    op: "add_ovf".to_string(),
+                    lhs: operands[0].clone(),
+                    rhs: operands[1].clone(),
+                    result_ty: ValueType::Int,
+                })
+            },
+            vec![overflowerror_exitcase(), exception_exitcase()],
+        );
+        let entry = graph.startblock;
+        let followed = annotate(&graph);
+        assert_eq!(followed.followed[entry.0], vec![true, true, false]);
+        // `intersection(SomeException, SomeInstance)` keeps a
+        // `SomeException` of the caught classdefs.
+        assert!(
+            matches!(
+                read_binding_some(&handlers[0]).as_deref(),
+                Some(SomeValue::Exception(_))
+            ),
+            "{:?}",
+            read_binding_some(&handlers[0])
+        );
+        assert!(read_binding_some(&handlers[1]).is_none());
+    }
+
     #[test]
     fn raise_link_propagates_exception_pair_with_special_types() {
         // `annrpython.py follow_raise_link` binds the type slot with
@@ -4782,7 +5056,13 @@ mod tests {
             "last_exception annotation is typeof([last_exc_value])"
         );
         assert_eq!(read_binding(&last_exception_var), ValueType::Ref(None));
-        assert_eq!(read_binding(&last_exc_value_var), ValueType::Ref(None));
+        // `follow_raise_link(graph, link, s_matching_exc)`: the raising op
+        // carries no `can_only_throw`, so `get_exception` is
+        // `SomeInstance(Exception)` and `except Exception` catches all of it.
+        assert_eq!(
+            read_binding(&last_exc_value_var),
+            ValueType::Ref(Some("Exception".to_string()))
+        );
         assert!(
             matches!(
                 read_binding_some(&etype_var).as_deref(),
@@ -4791,7 +5071,10 @@ mod tests {
             "exceptblock[0] annotation is SomeTypeOf"
         );
         assert_eq!(read_binding(&etype_var), ValueType::Ref(None));
-        assert_eq!(read_binding(&evalue_var), ValueType::Ref(None));
+        assert_eq!(
+            read_binding(&evalue_var),
+            ValueType::Ref(Some("Exception".to_string()))
+        );
 
         legacy_resolve::resolve_types(&graph, &std::collections::HashSet::new());
         assert_eq!(
