@@ -1719,12 +1719,20 @@ impl RefValues {
 /// intervals, and `len` is the peak number of simultaneously bound homes.
 ///
 /// Pinned values keep a dedicated home that is never handed to another
-/// value, because each is read outside its ordinary interval: trace
-/// `inputargs` (entry); CALL_ASSEMBLER args (CA arm allocation before arg
-/// resolution); `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2` fail args (force
-/// publication); `forced_refs` (LABEL resume captures); either side of a
-/// `jump_phi_coalesce_pairs` pair (JUMP→LABEL coalescing); LABEL op args;
-/// `InlinedRegionSpan` input args (region entry).
+/// value: trace `inputargs` (entry); `GUARD_NOT_FORCED_2` fail args
+/// (`HomeLiveness::collect_with_regions` already extends `last_use` to
+/// `ops.len()` for `_finish_gcmap`, so the pin is free); `forced_refs`
+/// (LABEL resume captures); either side of a `jump_phi_coalesce_pairs`
+/// pair (JUMP→LABEL coalescing); LABEL op args; `InlinedRegionSpan`
+/// input args (region entry).
+///
+/// CALL_ASSEMBLER args and `GUARD_NOT_FORCED` fail args stay in the homed
+/// set and take an index from the free list. Their runtime reads sit
+/// inside `[def_pos, last_use]`: `emit_force_arm` and `WasmBackend::force`
+/// run during the preceding call, before the guard; the guard's deopt
+/// read is at the guard index; the CA arm (`emit_resolve` of arg 0)
+/// resolves args at the CA index; `take_free` releases a home only when
+/// `last_use` is strictly less than the current op index.
 ///
 /// Keyed by value id (`OpRef::raw()` / input `index`), which is the dense
 /// `[0, num_vars)` value-id space; a flat vector indexed by that id is the
@@ -1856,17 +1864,7 @@ impl RefHomes {
         for ia in inputargs {
             Self::flag_set(&mut pinned, ia.index);
         }
-        for op in ops.iter().filter(|op| op.opcode.is_call_assembler()) {
-            for arg in op.getarglist() {
-                if let Some(id) = value_box_raw(arg.to_opref()) {
-                    Self::flag_set(&mut pinned, id);
-                }
-            }
-        }
-        for op in ops
-            .iter()
-            .filter(|op| matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2))
-        {
+        for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
             for arg in exit_fail_args(op) {
                 if let Some(id) = value_box_raw(arg) {
                     Self::flag_set(&mut pinned, id);
@@ -1913,20 +1911,7 @@ impl RefHomes {
                 Self::assign(&mut by_id, &mut next, id);
             }
         }
-        if include_ca_collects {
-            for op in ops.iter().filter(|op| op.opcode.is_call_assembler()) {
-                for arg in op.getarglist() {
-                    let arg = arg.to_opref();
-                    if ref_values.contains(arg) {
-                        Self::assign(&mut by_id, &mut next, arg.raw());
-                    }
-                }
-            }
-        }
-        for op in ops
-            .iter()
-            .filter(|op| matches!(op.opcode, OpCode::GuardNotForced | OpCode::GuardNotForced2))
-        {
+        for op in ops.iter().filter(|op| op.opcode == OpCode::GuardNotForced2) {
             for arg in exit_fail_args(op) {
                 if ref_values.contains(arg) {
                     Self::assign(&mut by_id, &mut next, arg.raw());
@@ -1995,6 +1980,20 @@ impl RefHomes {
                 }
                 (false, false) => {}
             }
+        }
+
+        // Homed values that are not an op result, not an inputarg, and not
+        // otherwise pinned never enter the linear scan. Give each a fresh
+        // dedicated index so they still have a home.
+        for (id, flagged) in homed.iter().enumerate() {
+            if !*flagged {
+                continue;
+            }
+            let id = id as u32;
+            if by_id.get(id as usize).copied().unwrap_or(Self::NONE) != Self::NONE {
+                continue;
+            }
+            Self::assign(&mut by_id, &mut next, id);
         }
         RefHomes {
             by_id,
@@ -14219,15 +14218,42 @@ mod tests {
     }
 
     #[test]
-    fn ref_homes_pin_guard_not_forced_fail_arg() {
+    fn ref_homes_recycle_guard_not_forced_fail_arg_after_its_interval() {
         let _cpu = cpu();
         use majit_ir::forwarding::bound_operand_from_opref;
         let arena = CompileArena::new();
         let rb = |r| bound_operand_from_opref(r, &arena);
         let guard = Op::new(OpCode::GuardNotForced, &[]);
         guard.setfailargs(vec![rb(OpRef::ref_op(10))].into());
-        // r10's ordinary last_use is the guard; r20 is defined after that
-        // and lives across dummy 100. Without the pin they would share.
+        // r10's last_use is the guard; r20 is defined after that and lives
+        // across dummy 100. The intervals are disjoint, so they share.
+        let ops = vec![
+            ref_new(10),
+            guard,
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        assert_eq!(
+            homes.home(OpRef::ref_op(10)),
+            homes.home(OpRef::ref_op(20)),
+            "GUARD_NOT_FORCED fail arg reuses its home after last_use"
+        );
+        assert_eq!(homes.len(), 1);
+        assert_eq!(count_ref_homes(&[], &ops), homes.len());
+    }
+
+    #[test]
+    fn ref_homes_pin_guard_not_forced_2_fail_arg() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let guard = Op::new(OpCode::GuardNotForced2, &[]);
+        guard.setfailargs(vec![rb(OpRef::ref_op(10))].into());
+        // r10 is a GUARD_NOT_FORCED_2 fail arg; r20 is defined after that
+        // and lives across dummy 100. The pin keeps them on distinct homes.
         let ops = vec![
             ref_new(10),
             guard,
@@ -14238,7 +14264,7 @@ mod tests {
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         let h_fail = homes
             .home(OpRef::ref_op(10))
-            .expect("GUARD_NOT_FORCED fail arg is homed");
+            .expect("GUARD_NOT_FORCED_2 fail arg is homed");
         let h20 = homes.home(OpRef::ref_op(20)).expect("r20 is homed");
         assert_ne!(h_fail, h20);
         for (id, h) in homes.iter() {
@@ -14249,6 +14275,32 @@ mod tests {
                 );
             }
         }
+        assert_eq!(count_ref_homes(&[], &ops), homes.len());
+    }
+
+    #[test]
+    fn ref_homes_recycle_call_assembler_arg_after_its_interval() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let ca = Op::new(OpCode::CallAssemblerN, &[rb(OpRef::ref_op(10))]);
+        // r10's last_use is the CALL_ASSEMBLER; r20 is defined after that
+        // and lives across dummy 100. The intervals are disjoint, so they share.
+        let ops = vec![
+            ref_new(10),
+            ca,
+            ref_new(20),
+            ref_new(100),
+            ptr_eq(20, 20, 21, &arena),
+        ];
+        let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
+        assert_eq!(
+            homes.home(OpRef::ref_op(10)),
+            homes.home(OpRef::ref_op(20)),
+            "CALL_ASSEMBLER arg reuses its home after last_use"
+        );
+        assert_eq!(homes.len(), 1);
         assert_eq!(count_ref_homes(&[], &ops), homes.len());
     }
 
