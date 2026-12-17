@@ -2839,6 +2839,7 @@ fn drive_middle_frame_from_handler<Sym: WalkSym>(
         crate::jitcode_dispatch::census_record("P2Drain::NoMiddleEntry");
         return None;
     };
+    let middle = &ctx.reconstruct_recipe_with_current_refs(middle);
     let middle_w_globals = crate::state::recover_inline_callee_globals_from_recipe(ctx, middle);
     if middle_w_globals.is_null() {
         crate::jitcode_dispatch::census_record("P2Drain::NoCalleeGlobals");
@@ -3402,6 +3403,7 @@ fn drive_middle_frame_and_thread<Sym: WalkSym>(
         crate::jitcode_dispatch::census_record("P2Drain::NoMiddleEntry");
         return None;
     };
+    let middle = &ctx.reconstruct_recipe_with_current_refs(middle);
     let middle_w_globals = crate::state::recover_inline_callee_globals_from_recipe(ctx, middle);
     if middle_w_globals.is_null() {
         crate::jitcode_dispatch::census_record("P2Drain::NoCalleeGlobals");

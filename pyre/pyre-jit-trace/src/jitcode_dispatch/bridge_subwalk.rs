@@ -1962,6 +1962,15 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
         })
         .collect();
 
+    for (i, slot) in concrete_r.iter_mut().enumerate() {
+        if let Some(box_ref) = regs_r.get(i)
+            && !box_ref.is_none()
+            && let Some(majit_ir::Value::Ref(gcref)) = ctx.concrete_of_opref(box_ref)
+            && gcref != majit_ir::GcRef::NO_CONCRETE
+        {
+            *slot = ConcreteValue::Ref(gcref.as_usize() as pyre_object::PyObjectRef);
+        }
+    }
     let helper_index = callee_pjc.jitcode.try_index();
     let helper_walk =
         helper_index.is_some_and(|i| crate::state::jitcode_is_transparent_helper(i as i32));

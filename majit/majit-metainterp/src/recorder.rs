@@ -2661,10 +2661,12 @@ impl Trace {
         // `id_or_identityhash`). Do not owner-root the slot: `_resref` is
         // traced only while the box is reachable.
         let value = match value {
-            Value::Ref(r)
-                if !r.is_null() && r != GcRef::NO_CONCRETE && majit_gc::gc_owns_object(r.0) =>
-            {
-                let r = GcRef(majit_gc::gc_current_object_address(r.0));
+            Value::Ref(r) if !r.is_null() && r != GcRef::NO_CONCRETE => {
+                let r = if majit_gc::gc_owns_object(r.0) {
+                    GcRef(majit_gc::gc_current_object_address(r.0))
+                } else {
+                    r
+                };
                 majit_gc::assert_stamped_ref_is_live_object(r.0);
                 Value::Ref(r)
             }

@@ -4044,3 +4044,107 @@ assert hits == 400
         "zip StopIteration MRO check and compareop inlining must survive blackhole and nursery collections",
     );
 }
+
+/// Regression for two GC rooting bugs exposed by `test_statistics` under a tight
+/// 64k debug nursery + trace-alloc stress:
+/// 1. `formatting.rs` extracting specialised tuples (`W_SpecialisedTupleObject_ff`/`_ii`)
+///    into an unrooted `Vec` across `w_tuple_getitem` boxing, plus stale `fmt`/`args`/`obj`
+///    across sequential pins and safepoints.
+/// 2. `try_walker_descend_match_signature` and `drive_middle_frame_*` / `bridge_subwalk`
+///    reloading/stamping pre-GC pointers across collecting trace-recording calls when
+///    inlining `CALL_KW` callees entering user/rich compare operations.
+#[test]
+fn formatting_specialised_tuple_and_match_signature_compareop_survive_nursery_flip() {
+    const CHILD: &str = "PYRE_FMT_MATCH_SIG_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "formatting_specialised_tuple_and_match_signature_compareop_survive_nursery_flip",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("PYPY_GC_NURSERY", "64k")
+            .env("PYPY_GC_DEBUG", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated formatting and match_signature GC regression");
+        assert!(
+            output.status.success(),
+            "specialised-tuple percent formatting or CALL_KW compareop hit a stale pointer:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+def churn_percent_formatting():
+    total = 0
+    for i in range(400):
+        x = i * 0.125
+        y = x + 1.5
+        s1 = "%s %s" % (x, y)
+        s2 = "%.6f %.6f" % (x, y)
+        s3 = "%d %d" % (i, i + 7)
+        b1 = b"%r %r" % (x, y)
+        b2 = bytearray(b"%.6f %.6f") % (x, y)
+        d1 = "%(x).2f %(y)s" % {"x": x, "y": y}
+        if len(s1) > 0 and len(s2) > 0 and len(s3) > 0 and len(b1) > 0 and len(b2) > 0 and len(d1) > 0:
+            total += 1
+        _ = [x, y, i]
+    assert total == 400
+
+churn_percent_formatting()
+
+class CustomVal:
+    def __init__(self, v):
+        self.v = v
+    def __eq__(self, other):
+        if isinstance(other, CustomVal):
+            return abs(self.v - other.v) < 1e-6
+        return abs(self.v - other) < 1e-6
+    def __lt__(self, other):
+        if isinstance(other, CustomVal):
+            return self.v < other.v
+        return self.v < other
+
+def cdf(x):
+    return (x + 0.5) * 0.25
+
+def invcdf(p):
+    return p * 4.0 - 0.5
+
+def check_almost_equal(first, second, places=7, msg=None, delta=None):
+    if first == second:
+        return True
+    diff = abs(first - second)
+    if delta is not None:
+        if diff <= delta:
+            return True
+    elif round(diff, places) == 0:
+        return True
+    raise AssertionError("%r != %r (%s)" % (first, second, msg))
+
+def run_kde_like():
+    ok = 0
+    for i in range(400):
+        x = (i % 19 - 9) * 0.25
+        got = invcdf(cdf(x))
+        assert check_almost_equal(got, x, places=6)
+        lhs = CustomVal(got)
+        rhs = CustomVal(x + 1e-8)
+        assert check_almost_equal(lhs, rhs, places=6, delta=1e-4)
+        if lhs < CustomVal(x + 1.0):
+            ok += 1
+        _ = [i, got, [i + 1]]
+    assert ok == 400
+
+run_kde_like()
+"#,
+        "formatting_match_signature_nursery_flip.py",
+        "percent formatting and CALL_KW match_signature GC rooting",
+        "percent formatting on specialised tuples and CALL_KW compareop inlining must survive tight nursery collections",
+    );
+}

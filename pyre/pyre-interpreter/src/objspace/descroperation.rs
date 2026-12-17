@@ -5404,6 +5404,8 @@ pub(crate) fn mod_impl(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> 
             // be a dict and is read back from its slot.
             let _roots = pyre_object::gc_roots::push_roots();
             let operands = pyre_object::gc_roots::pin_roots(&[a, b]);
+            let a = pyre_object::gc_roots::shadow_stack_get(operands);
+            let b = pyre_object::gc_roots::shadow_stack_get(operands + 1);
             if !pyre_object::is_exact_builtin_instance(b)
                 && let (Some(at), Some(bt)) = (crate::typedef::r#type(a), crate::typedef::r#type(b))
                 && at != bt

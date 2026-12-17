@@ -390,9 +390,10 @@ pub(crate) unsafe fn str_format_percent(fmt: PyObjectRef, args: PyObjectRef) -> 
     // is rooted by the frame any more.  A str is immobile and read directly
     // once pinned; `args` may be a dict and is read back from its slot.
     let _roots = pyre_object::gc_roots::push_roots();
-    let fmt = pyre_object::gc_roots::pin_root(fmt);
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let args = pyre_object::gc_roots::pin_root(args);
+    let fmt_slot = pyre_object::gc_roots::pin_roots(&[fmt, args]);
+    let args_slot = fmt_slot + 1;
+    let fmt = pyre_object::gc_roots::shadow_stack_get(fmt_slot);
+    let args = pyre_object::gc_roots::shadow_stack_get(args_slot);
     let fmt_str = w_str_get_wtf8(fmt).to_wtf8_buf();
     let (format, deferred_error) = parse_wtf8_incremental(&fmt_str)?;
 
@@ -406,17 +407,27 @@ pub(crate) unsafe fn str_format_percent(fmt: PyObjectRef, args: PyObjectRef) -> 
     } else {
         None
     };
-    let items: Vec<PyObjectRef> = if args_is_tuple {
-        let n = w_tuple_len(args);
-        (0..n)
-            .filter_map(|i| w_tuple_getitem(args, i as i64))
-            .collect()
+    let (pos_base, pos_len) = if args_is_tuple {
+        // Boxing items of a specialised tuple (`W_SpecialisedTupleObject_ff` / `_ii`)
+        // can minor-collect mid-loop, so re-read the tuple root and push each item
+        // onto the shadow stack immediately (`gctransform/shadowstack.py` `push_roots`).
+        let n = w_tuple_len(pyre_object::gc_roots::shadow_stack_get(args_slot));
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        let mut count = 0usize;
+        for i in 0..n {
+            let tup = pyre_object::gc_roots::shadow_stack_get(args_slot);
+            if let Some(item) = w_tuple_getitem(tup, i as i64) {
+                let _ = pyre_object::gc_roots::pin_root(item);
+                count += 1;
+            }
+        }
+        (base, count)
     } else {
-        vec![args]
+        (args_slot, 1)
     };
     let mut pos = OperandColumn {
-        base: pyre_object::gc_roots::pin_roots(&items),
-        len: items.len(),
+        base: pos_base,
+        len: pos_len,
         cursor: 0,
         is_tuple: args_is_tuple,
     };
@@ -450,13 +461,14 @@ pub(crate) unsafe fn str_format_percent(fmt: PyObjectRef, args: PyObjectRef) -> 
                         pyre_object::gc_roots::shadow_stack_get(key_slot),
                     )?;
                     mapping_key_used = true;
-                    site_key = pyre_object::gc_roots::shadow_stack_get(key_slot);
                     site_idx = None;
                     if spec_has_star(&spec) {
                         return Err(mapping_star_error(fmtstart));
                     }
                     let value_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(w_value);
+                    // `pin_root(w_value)` can normalize an earlier slot; reload `site_key` after it.
+                    site_key = pyre_object::gc_roots::shadow_stack_get(key_slot);
                     if let Some(error) =
                         current_deferred.and_then(DeferredPercentError::before_conversion)
                     {
@@ -529,11 +541,8 @@ pub(crate) unsafe fn bytes_format_percent(fmt: PyObjectRef, args: PyObjectRef) -
     // Pin first: `exports_incref` on a pre-pin pointer would account the
     // stub after a collection, and the release would miss the live copy.
     let _roots = pyre_object::gc_roots::push_roots();
-    let fmt_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _fmt = pyre_object::gc_roots::pin_root(fmt);
-    let args = pyre_object::gc_roots::pin_root(args);
-    // The args pin is a safepoint. `descr_mod` / `mod_format` keep the live
-    // receiver, so the bytearray export count is taken on the moved object.
+    let fmt_slot = pyre_object::gc_roots::pin_roots(&[fmt, args]);
+    let args_slot = fmt_slot + 1;
     let fmt = pyre_object::gc_roots::shadow_stack_get(fmt_slot);
     let receiver_exported = pyre_object::bytearrayobject::is_bytearray(fmt);
     if receiver_exported {
@@ -560,7 +569,10 @@ pub(crate) unsafe fn bytes_format_percent(fmt: PyObjectRef, args: PyObjectRef) -
         slot: fmt_slot,
         exported: receiver_exported,
     };
-    bytes_format_percent_inner(pyre_object::gc_roots::shadow_stack_get(fmt_slot), args)
+    bytes_format_percent_inner(
+        pyre_object::gc_roots::shadow_stack_get(fmt_slot),
+        pyre_object::gc_roots::shadow_stack_get(args_slot),
+    )
 }
 
 unsafe fn bytes_format_percent_inner(fmt: PyObjectRef, args: PyObjectRef) -> PyResult {
@@ -569,26 +581,33 @@ unsafe fn bytes_format_percent_inner(fmt: PyObjectRef, args: PyObjectRef) -> PyR
     // `fmt` moves across a conversion, so the result kind is read from the
     // slot.
     let _roots = pyre_object::gc_roots::push_roots();
-    let fmt_slot = pyre_object::gc_roots::shadow_stack_len();
-    let fmt = pyre_object::gc_roots::pin_root(fmt);
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let args = pyre_object::gc_roots::pin_root(args);
+    let fmt_slot = pyre_object::gc_roots::pin_roots(&[fmt, args]);
+    let args_slot = fmt_slot + 1;
+    let fmt = pyre_object::gc_roots::shadow_stack_get(fmt_slot);
+    let args = pyre_object::gc_roots::shadow_stack_get(args_slot);
     let fmt_bytes = pyre_object::bytesobject::bytes_like_data(fmt).to_vec();
     let (format, deferred_error) = parse_bytes_incremental(&fmt_bytes)?;
     let args_is_tuple = pyre_object::is_tuple(args);
     let is_mapping = bytes_format_is_mapping(args);
     let dict = is_mapping.then_some(args_slot);
-    let items: Vec<PyObjectRef> = if args_is_tuple {
-        let n = pyre_object::w_tuple_len(args);
-        (0..n)
-            .filter_map(|i| pyre_object::w_tuple_getitem(args, i as i64))
-            .collect()
+    let (pos_base, pos_len) = if args_is_tuple {
+        let n = pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(args_slot));
+        let base = pyre_object::gc_roots::shadow_stack_len();
+        let mut count = 0usize;
+        for i in 0..n {
+            let tup = pyre_object::gc_roots::shadow_stack_get(args_slot);
+            if let Some(item) = pyre_object::w_tuple_getitem(tup, i as i64) {
+                let _ = pyre_object::gc_roots::pin_root(item);
+                count += 1;
+            }
+        }
+        (base, count)
     } else {
-        vec![args]
+        (args_slot, 1)
     };
     let mut pos = OperandColumn {
-        base: pyre_object::gc_roots::pin_roots(&items),
-        len: items.len(),
+        base: pos_base,
+        len: pos_len,
         cursor: 0,
         is_tuple: args_is_tuple,
     };
@@ -621,13 +640,13 @@ unsafe fn bytes_format_percent_inner(fmt: PyObjectRef, args: PyObjectRef) -> PyR
                         pyre_object::gc_roots::shadow_stack_get(key_slot),
                     )?;
                     mapping_key_used = true;
-                    site_key = pyre_object::gc_roots::shadow_stack_get(key_slot);
                     site_idx = None;
                     if spec_has_star(&spec) {
                         return Err(mapping_star_error(fmtstart));
                     }
                     let value_slot = pyre_object::gc_roots::shadow_stack_len();
                     let _ = pyre_object::gc_roots::pin_root(w_value);
+                    site_key = pyre_object::gc_roots::shadow_stack_get(key_slot);
                     if let Some(error) =
                         current_deferred.and_then(DeferredPercentError::before_conversion)
                     {
@@ -854,7 +873,8 @@ unsafe fn spec_format_bytes(
         // the two conversions coerce identically; the parser keeps `%b` as its
         // own format type, which is why both spellings reach this one arm.
         CFormatType::Bytes | CFormatType::String(CFormatConversion::Str) => {
-            if let Some(src) = crate::typedef::buffer_as_bytes_like(obj)? {
+            if let Some(src) = pyre_object::with_roots!(obj, site_key => crate::typedef::buffer_as_bytes_like(obj))?
+            {
                 return Ok(spec.format_bytes(pyre_object::bytesobject::bytes_like_data(src)));
             }
             let Some(method) = crate::baseobjspace::lookup(obj, "__bytes__") else {
@@ -896,7 +916,7 @@ unsafe fn spec_format_bytes(
         CFormatType::Float(_) => {
             let roots = pyre_object::gc_roots::push_roots();
             let obj_slot = roots.pin_roots(&[obj, site_key]);
-            let value = crate::baseobjspace::float_w(obj).map_err(|e| {
+            let value = crate::baseobjspace::float_w(roots.get(obj_slot)).map_err(|e| {
                 if e.kind == PyErrorKind::TypeError {
                     format_site_error(
                         roots.get(obj_slot + 1),
@@ -1090,7 +1110,7 @@ unsafe fn spec_format_string(
         CFormatType::Float(_) => {
             let roots = pyre_object::gc_roots::push_roots();
             let obj_slot = roots.pin_roots(&[obj, site_key]);
-            let value = crate::baseobjspace::float_w(obj).map_err(|e| {
+            let value = crate::baseobjspace::float_w(roots.get(obj_slot)).map_err(|e| {
                 if e.kind == PyErrorKind::TypeError {
                     format_site_error(
                         roots.get(obj_slot + 1),
@@ -1144,8 +1164,8 @@ unsafe fn number_arg_decimal(
         )?;
         return Ok(arg_to_bigint(pyint));
     }
-    if let Some(method) = crate::baseobjspace::lookup(obj, "__int__") {
-        let r = pyre_object::with_roots!(obj, site_key => crate::builtins::call_and_check(method, &[obj]))?;
+    if let Some(mut method) = crate::baseobjspace::lookup(obj, "__int__") {
+        let r = pyre_object::with_roots!(obj, method, site_key => crate::builtins::call_and_check(method, &[obj]))?;
         if is_int_like(r) || is_long(r) {
             return Ok(arg_to_bigint(r));
         }
