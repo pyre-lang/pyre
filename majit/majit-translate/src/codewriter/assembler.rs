@@ -2461,12 +2461,14 @@ impl AssemblerEncode for Assembler {
                 );
                 state.code.push(reg);
                 argcodes.push(kc);
+                let gckind = crate::call::array_gckind_or_spelling(array, array_type_id.as_deref());
                 let descr_idx = self.emit_ready_descr(arraydescrof(
                     item_ty,
                     array_type_id,
                     array,
                     Some(0),
                     callcontrol,
+                    gckind,
                 ));
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
@@ -2556,12 +2558,14 @@ impl AssemblerEncode for Assembler {
                 argcodes.push('d');
                 // arraydescr: the length-prefixed items block, identical to
                 // the `NewArrayClear` arm.
+                let gckind = crate::call::array_gckind_or_spelling(array, array_type_id.as_deref());
                 let descr_idx = self.emit_ready_descr(arraydescrof(
                     item_ty,
                     array_type_id,
                     array,
                     Some(0),
                     callcontrol,
+                    gckind,
                 ));
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
@@ -3040,6 +3044,7 @@ impl AssemblerEncode for Assembler {
                     array,
                     len_offset,
                     callcontrol,
+                    *gckind,
                 ));
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
@@ -3172,6 +3177,7 @@ impl AssemblerEncode for Assembler {
                     array,
                     len_offset,
                     callcontrol,
+                    *gckind,
                 ));
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
@@ -3380,6 +3386,7 @@ impl AssemblerEncode for Assembler {
                     array,
                     len_offset,
                     callcontrol,
+                    *gckind,
                 );
                 // `get_array_descr` answers a cache hit with the first
                 // mint of this ARRAY identity and drops a later
@@ -8151,6 +8158,7 @@ fn arraydescrof(
     array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
     len_offset: Option<usize>,
     callcontrol: Option<&CallControl>,
+    gckind: crate::model::ArrayGcKind,
 ) -> crate::jitcode::BhDescr {
     let ir_type = value_type_to_ir_type_for_descr(ty);
     if let Some(cc) = callcontrol {
@@ -8160,7 +8168,7 @@ fn arraydescrof(
         // lands at `ei_index = 0` and aliases distinct ARRAY identities
         // at `force_from_effectinfo` (`heap.py`, `heap.rs`
         // `array_effect_index`).
-        let descr = cc.arraydescrof_for_op(ty, array_type_id, array, ir_type, len_offset);
+        let descr = cc.arraydescrof_for_op(ty, array_type_id, array, ir_type, len_offset, gckind);
         let array_descr = descr
             .as_array_descr()
             .expect("CallControl::arraydescrof must return an ArrayDescr");
@@ -9009,12 +9017,15 @@ mod tests {
             (ArrayFlag::Float, Type::Float, 8)
         );
 
+        let dump = Some("[f32]".to_string());
         let descr = arraydescrof(
             &crate::model::ValueType::Float,
-            &Some("[f32]".to_string()),
+            &dump,
             &None,
             None,
             None,
+            // Spelling-only helper; no op gckind.
+            crate::front::typestr::gckind_from_array_type_id(dump.as_deref()),
         );
         match descr {
             crate::jitcode::BhDescr::Array {
@@ -9202,12 +9213,14 @@ mod tests {
                     }
                     other => panic!("unexpected vec items id {other}"),
                 };
+                let dump = Some(id.to_string());
                 let array = arraydescrof(
                     &ValueType::Int,
-                    &Some(id.to_string()),
+                    &dump,
                     &array_ll,
                     None,
                     Some(&cc),
+                    crate::call::array_gckind_or_spelling(&array_ll, dump.as_deref()),
                 );
                 match array {
                     crate::jitcode::BhDescr::Array {
@@ -9714,12 +9727,15 @@ mod tests {
 
         let cc = CallControl::new();
         let id = crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID;
+        let dump = Some(id.to_string());
         let first = arraydescrof(
             &crate::model::ValueType::Ref(None),
-            &Some(id.to_string()),
+            &dump,
             &None,
             Some(0),
             Some(&cc),
+            // Spelling-only helper; no op gckind.
+            crate::front::typestr::gckind_from_array_type_id(dump.as_deref()),
         );
         let crate::jitcode::BhDescr::Array {
             gc_type_id,
@@ -9740,12 +9756,15 @@ mod tests {
         );
         assert_eq!(array_type_id.as_deref(), Some(id));
 
+        let wrapped_dump = Some("[*mut PyObject]".to_string());
         let wrapped = arraydescrof(
             &crate::model::ValueType::Ref(None),
-            &Some("[*mut PyObject]".to_string()),
+            &wrapped_dump,
             &None,
             Some(0),
             Some(&cc),
+            // Spelling-only helper; no op gckind.
+            crate::front::typestr::gckind_from_array_type_id(wrapped_dump.as_deref()),
         );
         let crate::jitcode::BhDescr::Array {
             gc_type_id: wrapped_tid,
@@ -9793,9 +9812,11 @@ mod tests {
         let descr = arraydescrof(
             &crate::model::ValueType::Int,
             &Some(array_type_id.to_string()),
-            &Some(array),
+            &Some(array.clone()),
             None,
             Some(&cc),
+            // Interned ARRAY is present; dump-id reconstruction is unused.
+            crate::call::effect_array_gckind(&array),
         );
         match descr {
             crate::jitcode::BhDescr::Array {
@@ -9826,6 +9847,8 @@ mod tests {
             &Some(array.clone()),
             Some(0),
             Some(&cc),
+            // Interned ARRAY is present; dump-id reconstruction is unused.
+            crate::call::effect_array_gckind(&array),
         );
         match descr {
             crate::jitcode::BhDescr::Array {

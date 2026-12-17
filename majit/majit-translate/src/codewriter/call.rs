@@ -8336,10 +8336,11 @@ impl CallControl {
 
     /// `cpu.arraydescrof(ARRAY)` for an `OpKind` that already carries the
     /// ARRAY lltype. Layout comes from the ARRAY (`arr._hints`, `arr.OF`)
-    /// when it is present; a dump alloc `Vec<T>` with Raw `_gckind`
-    /// reconstructs `jtransform.rs` `rust_vec_item_array` so emit
-    /// (`rewrite_op_getarrayitem`) and `writeanalyze.py` share one descr.
-    /// Otherwise the dump key.
+    /// when it is present; a dump alloc `Vec<T>` reconstructs
+    /// `jtransform.rs` `rust_vec_item_array` from the op's `_gckind`
+    /// (`rewrite_op_getarrayitem` `ARRAY._gckind`) so emit and
+    /// `writeanalyze.py` `_array_result` share one descr. Otherwise the
+    /// dump key.
     pub fn arraydescrof_for_op(
         &self,
         item_ty: &crate::model::ValueType,
@@ -8347,14 +8348,12 @@ impl CallControl {
         array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
         ir_type: majit_ir::value::Type,
         len_offset: Option<usize>,
+        gckind: crate::model::ArrayGcKind,
     ) -> majit_ir::descr::DescrRef {
         let interned = array.clone().or_else(|| {
-            array_type_id.as_deref().and_then(|id| {
-                rust_vec_item_array_from_dump_id(
-                    id,
-                    crate::front::typestr::gckind_from_array_type_id(Some(id)),
-                )
-            })
+            array_type_id
+                .as_deref()
+                .and_then(|id| rust_vec_item_array_from_dump_id(id, gckind))
         });
         if let Some(arr) = interned.as_ref() {
             let id = self.intern_array(arr);
@@ -8401,6 +8400,8 @@ impl CallControl {
             &Some(array.clone()),
             ir_type,
             array_len_offset_from_hints(array),
+            // Real ARRAY is present; dump-id reconstruction is unused.
+            effect_array_gckind(array),
         )
     }
 
@@ -22191,7 +22192,7 @@ fn effect_array_nolength(arr: &crate::translator::rtyper::lltypesystem::lltype::
 }
 
 /// `ARRAY._gckind` (`Transformer.rewrite_op_getarrayitem`).
-fn effect_array_gckind(
+pub(crate) fn effect_array_gckind(
     arr: &crate::translator::rtyper::lltypesystem::lltype::Array,
 ) -> crate::model::ArrayGcKind {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
@@ -22199,6 +22200,19 @@ fn effect_array_gckind(
         GcKind::Gc => crate::model::ArrayGcKind::Gc,
         GcKind::Raw | GcKind::Prebuilt => crate::model::ArrayGcKind::Raw,
     }
+}
+
+/// `ARRAY._gckind` for an op that carries no array-op gckind
+/// (`NewArray`, `NewListClear`, fixed `newlist_clear`): the ARRAY when
+/// present, else the dump spelling.
+pub(crate) fn array_gckind_or_spelling(
+    array: &Option<crate::translator::rtyper::lltypesystem::lltype::Array>,
+    array_type_id: Option<&str>,
+) -> crate::model::ArrayGcKind {
+    array.as_ref().map_or_else(
+        || crate::front::typestr::gckind_from_array_type_id(array_type_id),
+        effect_array_gckind,
+    )
 }
 
 fn effect_array_op_facts(
@@ -25269,6 +25283,7 @@ mod tests {
             &Some(arr),
             majit_ir::value::Type::Int,
             Some(0),
+            crate::model::ArrayGcKind::Gc,
         );
         let ad = descr
             .as_array_descr()
@@ -25292,6 +25307,7 @@ mod tests {
             &Some(arr),
             majit_ir::value::Type::Int,
             Some(0),
+            crate::model::ArrayGcKind::Gc,
         );
         let ad = descr
             .as_array_descr()
@@ -26168,6 +26184,55 @@ mod tests {
         );
     }
 
+    /// Dump `Vec<char>`: emit `arraydescrof_for_op` uses the op `_gckind`,
+    /// the same input `writeanalyze.py` `_array_result` uses
+    /// (`jtransform.py` `rewrite_op_getarrayitem` `ARRAY._gckind`).
+    #[test]
+    fn arraydescrof_for_op_dump_vec_char_follows_op_gckind() {
+        use crate::codewriter::jtransform::rust_vec_item_array;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let cc = CallControl::new();
+        let dump = Some("Vec<char>".to_string());
+        let item_ty = crate::model::ValueType::Int;
+        let ir_type = majit_ir::value::Type::Int;
+        let gc_descr = cc.arraydescrof_for_op(
+            &item_ty,
+            &dump,
+            &None,
+            ir_type,
+            None,
+            crate::model::ArrayGcKind::Gc,
+        );
+        let gc_ad = gc_descr
+            .as_array_descr()
+            .expect("dump Vec<char> Gc ArrayDescr");
+        assert_eq!(
+            gc_ad.cache_key(),
+            majit_ir::descr::interned_array_gccache_key("Vec<char>")
+        );
+
+        let raw_descr = cc.arraydescrof_for_op(
+            &item_ty,
+            &dump,
+            &None,
+            ir_type,
+            None,
+            crate::model::ArrayGcKind::Raw,
+        );
+        let expected = cc.arraydescrof_array(&rust_vec_item_array(&LowLevelType::UniChar));
+        let raw_ad = raw_descr
+            .as_array_descr()
+            .expect("dump Vec<char> Raw ArrayDescr");
+        let expected_ad = expected
+            .as_array_descr()
+            .expect("rust_vec_item_array(UniChar) ArrayDescr");
+        assert!(
+            std::sync::Arc::ptr_eq(&raw_descr, &expected)
+                || raw_ad.cache_key() == expected_ad.cache_key(),
+            "Raw dump Vec<char> must share rust_vec_item_array(UniChar) descr"
+        );
+    }
+
     /// Dump `ArrayWrite` of `Vec<char>` with Raw `_gckind` reconstructs
     /// `rust_vec_item_array(UniChar)` (`rffi.CArray`). `consider_array`
     /// (`effectinfo.py`) is false for that raw ARRAY, so `add_array`
@@ -26590,6 +26655,7 @@ mod tests {
             &Some(array.clone()),
             majit_ir::value::Type::Ref,
             Some(0),
+            crate::model::ArrayGcKind::Gc,
         );
         let array_descr = descr
             .as_array_descr()
@@ -26640,6 +26706,7 @@ mod tests {
             &Some(array.clone()),
             majit_ir::value::Type::Ref,
             Some(0),
+            crate::model::ArrayGcKind::Gc,
         );
         assert!(
             interned
@@ -26684,6 +26751,7 @@ mod tests {
             &Some(array.clone()),
             majit_ir::value::Type::Ref,
             Some(0),
+            crate::model::ArrayGcKind::Gc,
         );
         assert!(
             !descr
