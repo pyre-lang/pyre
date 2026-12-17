@@ -3498,45 +3498,66 @@ fn emit_ca_reload_caller(sink: &mut PeepSink<'_, '_>, top_addr: u32) {
     sink.i32_add();
 }
 
-/// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
-/// object base returned by `CallMallocNurseryVarsizeFrame`.
-///
-/// The two stores run in the guest when `jf_top` / `jf_limit` are published.
-/// A full shadow stack, or a build that did not publish those cells, calls
-/// `wasm_jit_ca_push_frame`: the stack then lives in host TLS.
 /// Zero the callee's reserved Ref-home region before the frame is a root.
 ///
 /// `build_home_gcmap` marks only the used prefix and the LABEL tail, but a
 /// redirect widens that set up to `home_slots` without reallocating the
 /// frame. Slots past the homes are not in the map. A zero-length region
 /// emits nothing.
+///
+/// Writes the same bytes as a `memory.fill` of
+/// `[object + FIRST_ITEM_OFFSET + home_slot_base, + home_slots*8)` with 0.
+/// Wasmtime implements `memory.fill` as a builtin libcall, so an inline
+/// `i64.store` loop stays in generated code instead of crossing to the host
+/// on every in-wasm CALL_ASSEMBLER.
 fn emit_clear_reserved_homes(
     sink: &mut PeepSink<'_, '_>,
     object_local: u32,
     target_local: u32,
     scratch: u32,
+    end_local: u32,
 ) {
     use crate::failguard::{WASM_CA_TARGET_HOME_SLOT_BASE_OFS, WASM_CA_TARGET_HOME_SLOTS_OFS};
     sink.local_get(target_local);
     sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOTS_OFS));
     sink.i32_const(3);
     sink.i32_shl();
-    sink.local_tee(scratch);
+    sink.local_tee(end_local);
     sink.i32_eqz();
     sink.if_(BlockType::Empty);
     sink.else_();
+    // ptr = start; end = start + bytes. `scratch` walks, `end_local` is fixed.
     sink.local_get(object_local);
     sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
     sink.i32_add();
     sink.local_get(target_local);
     sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOT_BASE_OFS));
     sink.i32_add();
-    sink.i32_const(0);
+    sink.local_tee(scratch);
+    sink.local_get(end_local);
+    sink.i32_add();
+    sink.local_set(end_local);
+    sink.loop_(BlockType::Empty);
     sink.local_get(scratch);
-    sink.memory_fill(0);
+    sink.i64_const(0);
+    sink.i64_store(mem64(0));
+    sink.local_get(scratch);
+    sink.i32_const(8);
+    sink.i32_add();
+    sink.local_tee(scratch);
+    sink.local_get(end_local);
+    sink.i32_lt_u();
+    sink.br_if(0);
+    sink.end();
     sink.end();
 }
 
+/// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
+/// object base returned by `CallMallocNurseryVarsizeFrame`.
+///
+/// The two stores run in the guest when `jf_top` / `jf_limit` are published.
+/// A full shadow stack, or a build that did not publish those cells, calls
+/// `wasm_jit_ca_push_frame`: the stack then lives in host TLS.
 fn emit_ca_push_frame(
     sink: &mut PeepSink<'_, '_>,
     inline: Option<&CaInlineParams>,
@@ -10424,6 +10445,7 @@ fn build_function(
                     ca_cfp_local,
                     ca_target_local,
                     alloc_scratch_local,
+                    alloc_size_local,
                 );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 emit_ca_push_frame(

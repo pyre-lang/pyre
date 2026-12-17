@@ -162,10 +162,11 @@ fn stat_value(stderr: &str, name: &str) -> u64 {
 /// CALL_ASSEMBLER must not refill a frame on the bump path. The inline
 /// bump leaves `jf_gcmap` unset. Expected `memory.fill`s are the entry
 /// home clear of marked slots, leftover `NEW_ARRAY_CLEAR` ZERO_ARRAY,
-/// rewriter `ZeroArray` payload zeros of a freshly allocated Python
-/// array, and the CA caller nulling the callee home range
-/// (`home_slots * SLOT_SIZE` from the dispatch snapshot) before
-/// publishing that snapshot's gcmap.
+/// and rewriter `ZeroArray` payload zeros of a freshly allocated Python
+/// array. The CA caller nulls the callee home range with an inline
+/// `i64.store` loop (`emit_clear_reserved_homes`); a historical
+/// `memory.fill` of `home_slots << 3` is still classified here if a
+/// dump still emits one.
 #[track_caller]
 fn assert_no_call_assembler_frame_fill(stderr: &str) {
     let home_base = format!(
@@ -199,12 +200,13 @@ fn assert_no_call_assembler_frame_fill(stderr: &str) {
             && lines[index - 3].starts_with("local.get ")
             && lines[index - 2] == "i32.const 0"
             && lines[index - 1].starts_with("i32.const ");
-        // `emit_clear_reserved_homes`: size = home_slots << 3, skipped when
-        // zero; dest = frame + FIRST_ITEM_OFFSET + home_slot_base (the
-        // guest's wasm32 offset, not this host's). The three `local.get` of
-        // the dispatch-entry pointer must name the same local, the loads must
-        // be the snapshot home fields, and the fill length must be the local
-        // the size was teed into.
+        // Historical `emit_clear_reserved_homes` `memory.fill`: size =
+        // home_slots << 3, skipped when zero; dest = frame +
+        // FIRST_ITEM_OFFSET + home_slot_base (the guest's wasm32 offset, not
+        // this host's). The three `local.get` of the dispatch-entry pointer
+        // must name the same local, the loads must be the snapshot home
+        // fields, and the fill length must be the local the size was teed
+        // into. Current emission is an `i64.store` loop, not a fill.
         let ca_target = lines[index.saturating_sub(16)]
             .strip_prefix("local.get ")
             .filter(|s| !s.is_empty());
@@ -295,6 +297,9 @@ memory.fill
 
 #[test]
 fn call_assembler_home_range_fill_is_not_a_frame_refill() {
+    // Historical CA home-range `memory.fill` shape, still classified as
+    // allowed if a dump emits it. Current `emit_clear_reserved_homes` uses
+    // an `i64.store` loop (see `call_assembler_clear_reserved_homes_uses_i64_store_loop`).
     assert_no_call_assembler_frame_fill(
         "\
 local.get 267
@@ -3182,6 +3187,148 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
     assert!(
         !fill_lengths.contains(&(frame.ca_frame_bytes as i32)),
         "inline CA bump must not memory.fill ca_frame_bytes; fills were {fill_lengths:?}"
+    );
+}
+
+/// `emit_clear_reserved_homes` zeros `[object + FIRST_ITEM_OFFSET +
+/// home_slot_base, + home_slots*8)` with an `i64.store` loop, not
+/// `memory.fill`.
+#[test]
+fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let token = test_ca_token();
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let call = make_op(
+        OpCode::CallAssemblerI,
+        &[OpRef::input_arg_int(0)],
+        OpRef::int_op(1),
+        &arena,
+    );
+    call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
+        arg_types: vec![Type::Int],
+        result_type: Type::Int,
+        token: std::sync::Arc::clone(&token),
+    }));
+    let ops = vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::fixed(),
+        ca: codegen::CaParams {
+            emit_ca: true,
+            targets: HashMap::from([(
+                token.identity_key(),
+                codegen::CaTarget {
+                    dispatch_entry: 1024,
+                },
+            )]),
+            deopt_helper_slot: 1,
+            ca_push_fn_ptr: 2,
+            ca_pop_fn_ptr: 3,
+            ca_reload_fn_ptr: 4,
+            ca_reload_caller_fn_ptr: 5,
+            ..codegen::CaParams::default()
+        },
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let bytes = codegen::build_wasm_module(&inputs)
+        .expect("CALL_ASSEMBLER home clear should compile")
+        .0;
+    validate_wasm(&bytes);
+
+    let home_slots_ofs = majit_backend_wasm::failguard::WASM_CA_TARGET_HOME_SLOTS_OFS;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scan {
+        Hunt,
+        AfterSlotsLoad,
+        AfterConst3,
+        InClear,
+    }
+    let mut scan = Scan::Hunt;
+    let mut depth = 0i32;
+    let mut saw_clear = false;
+    let mut saw_loop = false;
+    let mut saw_i64_store = false;
+    let mut saw_step_8 = false;
+    let mut saw_lt_u = false;
+    let mut saw_br_if = false;
+    let mut fill_in_clear = false;
+    count_operators(&bytes, |op| {
+        if scan != Scan::InClear {
+            match op {
+                wasmparser::Operator::I32Load { memarg } if memarg.offset == home_slots_ofs => {
+                    scan = Scan::AfterSlotsLoad;
+                }
+                wasmparser::Operator::I32Const { value: 3 } if scan == Scan::AfterSlotsLoad => {
+                    scan = Scan::AfterConst3;
+                }
+                wasmparser::Operator::I32Shl if scan == Scan::AfterConst3 => {
+                    scan = Scan::AfterConst3;
+                }
+                wasmparser::Operator::If { .. } if scan == Scan::AfterConst3 => {
+                    scan = Scan::InClear;
+                    depth = 1;
+                    saw_clear = true;
+                }
+                _ if scan == Scan::AfterSlotsLoad || scan == Scan::AfterConst3 => {}
+                _ => scan = Scan::Hunt,
+            }
+            return;
+        }
+        match op {
+            wasmparser::Operator::Block { .. }
+            | wasmparser::Operator::Loop { .. }
+            | wasmparser::Operator::If { .. } => {
+                depth += 1;
+                if matches!(op, wasmparser::Operator::Loop { .. }) {
+                    saw_loop = true;
+                }
+            }
+            wasmparser::Operator::End => {
+                depth -= 1;
+                if depth == 0 {
+                    scan = Scan::Hunt;
+                }
+            }
+            wasmparser::Operator::MemoryFill { .. } => fill_in_clear = true,
+            wasmparser::Operator::I64Store { .. } => saw_i64_store = true,
+            wasmparser::Operator::I32Const { value: 8 } => saw_step_8 = true,
+            wasmparser::Operator::I32LtU => saw_lt_u = true,
+            wasmparser::Operator::BrIf { .. } => saw_br_if = true,
+            _ => {}
+        }
+    });
+    assert!(saw_clear, "CA arm must emit emit_clear_reserved_homes");
+    assert!(
+        !fill_in_clear,
+        "emit_clear_reserved_homes must not memory.fill"
+    );
+    assert!(
+        saw_loop && saw_i64_store && saw_step_8 && saw_lt_u && saw_br_if,
+        "emit_clear_reserved_homes must be an i64.store loop (loop={saw_loop} store={saw_i64_store} step8={saw_step_8} lt_u={saw_lt_u} br_if={saw_br_if})"
     );
 }
 
