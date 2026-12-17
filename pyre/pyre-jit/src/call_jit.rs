@@ -1652,6 +1652,15 @@ pub extern "C" fn ll_portal_runner_shim(
     frame_ptr: i64,
     _ec: i64,
 ) -> i64 {
+    // `warmspot.py` `ll_portal_runner`: GCREF arguments are livevars.
+    // `shadowstack.py` `push_roots` rewrites them at function entry.
+    // The C ABI copies in x0–x7 are not that list.
+    let mut refs = [_pycode, frame_ptr, _ec];
+    let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+    unsafe {
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut refs);
+    }
+    let frame_ptr = refs[1];
     // The callback loop `compile_tmp_callback` builds (compile.py)
     // passes the callee `frame` red that `emit_new_pyframe_inline_with_params`
     // constructed — a proper `PyFrame` with `locals_cells_stack_w` already
@@ -1666,7 +1675,9 @@ pub extern "C" fn ll_portal_runner_shim(
             frame.set_last_instr_from_next_instr(pc);
         }
     }
-    run_frame_through_portal(frame_ptr, PortalEntry::TracedActivation)
+    let result = run_frame_through_portal(frame_ptr, PortalEntry::TracedActivation);
+    majit_gc::shadow_stack::pop_resume_ref_roots_to(roots_depth);
+    result
 }
 
 /// warmspot.py — assembler_call_helper.

@@ -702,6 +702,63 @@ impl BlackholeAbortBanks {
     pub fn ref_word(&self, index: usize) -> Option<i64> {
         self.registers_r.get(index).copied().flatten()
     }
+
+    /// Append every `Some` Ref word. `_copy_data_from_miframe` copies
+    /// `box.getref_base()` off GC-traced MIFrame boxes; FBW abort banks are a
+    /// host `Vec`, so those words have to sit in a resume-root slice
+    /// (`shadowstack.py` `push_roots`) across any collecting call.
+    pub fn pack_ref_words_into(&self, out: &mut Vec<i64>) {
+        for slot in &self.registers_r {
+            if let Some(value) = *slot {
+                out.push(value);
+            }
+        }
+    }
+
+    /// Write forwarded Ref words back into the `Some` slots this bank packed.
+    pub fn apply_ref_words_from(&mut self, words: &mut impl Iterator<Item = i64>) {
+        for slot in &mut self.registers_r {
+            if slot.is_some() {
+                *slot = Some(words.next().expect("packed abort-bank ref count"));
+            }
+        }
+    }
+}
+
+/// A `None` abort-bank Ref slot with a box on the MIFrame is that box
+/// (`_copy_data_from_miframe` still `getref_base`s it). Copy the word into the
+/// bank so the resume-root slice covers it.
+pub fn fill_abort_bank_ref_fallbacks_frame(bank: &mut BlackholeAbortBanks, frame: &MIFrame) {
+    for (i, slot) in bank.registers_r.iter_mut().enumerate() {
+        if slot.is_none()
+            && let Some(val) = frame.ref_value_for_blackhole(i)
+        {
+            *slot = Some(val);
+        }
+    }
+}
+
+/// [`fill_abort_bank_ref_fallbacks_frame`] for each framestack level.
+pub fn fill_abort_bank_ref_fallbacks(banks: &mut [BlackholeAbortBanks], framestack: &MIFrameStack) {
+    debug_assert_eq!(banks.len(), framestack.frames.len());
+    for (bank, frame) in banks.iter_mut().zip(framestack.frames.iter()) {
+        fill_abort_bank_ref_fallbacks_frame(bank, frame);
+    }
+}
+
+pub fn pack_abort_banks_ref_words(banks: &[BlackholeAbortBanks]) -> Vec<i64> {
+    let mut packed = Vec::new();
+    for bank in banks {
+        bank.pack_ref_words_into(&mut packed);
+    }
+    packed
+}
+
+pub fn apply_abort_banks_ref_words(banks: &mut [BlackholeAbortBanks], packed: &[i64]) {
+    let mut words = packed.iter().copied();
+    for bank in banks {
+        bank.apply_ref_words_from(&mut words);
+    }
 }
 
 /// `history.py` `getint` / `getref_base` / `getfloatstorage` exist only on
@@ -1100,9 +1157,16 @@ impl BlackholeInterpreter {
         reds_f: &[i64],
     ) -> majit_ir::GcRef {
         // blackhole.py:1113-1116: greens + reds merged per kind.
-        let (fnptr, calldescr, all_i, all_r, all_f) = self.portal_runner_call_args(
+        let (fnptr, calldescr, all_i, mut all_r, all_f) = self.portal_runner_call_args(
             jdindex, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
         );
+        // `framework.py` `push_roots` on the merged GCREF list across
+        // `cpu.bh_call_r`. The C ABI copies still need
+        // `ll_portal_runner` function-entry roots (`shadowstack.py`).
+        let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(&mut all_r);
+        }
         self.cpu()
             .bh_call_r(fnptr, &all_i, &all_r, &all_f, &calldescr)
     }
@@ -2879,9 +2943,13 @@ impl BlackholeInterpreter {
         reds_r: &[i64],
         reds_f: &[i64],
     ) -> i64 {
-        let (fnptr, calldescr, all_i, all_r, all_f) = self.portal_runner_call_args(
+        let (fnptr, calldescr, all_i, mut all_r, all_f) = self.portal_runner_call_args(
             jdindex, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
         );
+        let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(&mut all_r);
+        }
         self.cpu()
             .bh_call_i(fnptr, &all_i, &all_r, &all_f, &calldescr)
     }
@@ -2901,9 +2969,13 @@ impl BlackholeInterpreter {
         reds_r: &[i64],
         reds_f: &[i64],
     ) -> f64 {
-        let (fnptr, calldescr, all_i, all_r, all_f) = self.portal_runner_call_args(
+        let (fnptr, calldescr, all_i, mut all_r, all_f) = self.portal_runner_call_args(
             jdindex, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
         );
+        let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(&mut all_r);
+        }
         self.cpu()
             .bh_call_f(fnptr, &all_i, &all_r, &all_f, &calldescr)
     }
@@ -2923,9 +2995,13 @@ impl BlackholeInterpreter {
         reds_r: &[i64],
         reds_f: &[i64],
     ) {
-        let (fnptr, calldescr, all_i, all_r, all_f) = self.portal_runner_call_args(
+        let (fnptr, calldescr, all_i, mut all_r, all_f) = self.portal_runner_call_args(
             jdindex, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
         );
+        let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots(&mut all_r);
+        }
         self.cpu()
             .bh_call_v(fnptr, &all_i, &all_r, &all_f, &calldescr);
     }
@@ -4330,12 +4406,47 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
     }
     let on_enter_level = config.as_ref().and_then(|config| config.on_enter_level);
     let on_leave_level = config.as_ref().and_then(|config| config.on_leave_level);
+    // FBW abort banks are a host Vec, not GC-traced MIFrame boxes
+    // (`_copy_data_from_miframe`). Clone, pack, and root the Ref words so
+    // `acquire_interp` (a collecting call) rewrites them before each
+    // `copy_data_from_abort_banks`.
+    let mut abort_banks_owned = config
+        .as_ref()
+        .and_then(|c| c.abort_banks)
+        .map(|banks| banks.to_vec());
+    if let Some(banks) = abort_banks_owned.as_mut() {
+        fill_abort_bank_ref_fallbacks(banks, framestack);
+    }
+    let mut packed_abort_refs = abort_banks_owned
+        .as_ref()
+        .map(|banks| pack_abort_banks_ref_words(banks))
+        .unwrap_or_default();
+    unsafe {
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut packed_abort_refs);
+    }
+    // `per_frame` / `virtualizable_ptr` are host i64 copies. `acquire_interp`
+    // can collect; `shadowstack.py` `push_roots` rewrites the GCREF words
+    // `convert_and_run_from_pyjitpl` then binds as each level's virtualizable.
+    let mut per_frame_ptrs: Vec<i64> = config
+        .as_ref()
+        .and_then(|c| c.per_frame)
+        .map(|pf| pf.iter().map(|&(ptr, _)| ptr).collect())
+        .unwrap_or_else(|| {
+            config
+                .as_ref()
+                .map(|c| vec![c.virtualizable_ptr])
+                .unwrap_or_default()
+        });
+    unsafe {
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut per_frame_ptrs);
+    }
 
     let Some(mut first_bh) = builder.with_builder(|builder| {
         let mut next_bh: Option<Box<BlackholeInterpreter>> = None;
         for (frame_index, frame) in framestack.frames.iter().enumerate() {
             let mut cur_bh = builder.acquire_interp();
-            if let Some(banks) = config.as_ref().and_then(|c| c.abort_banks) {
+            if let Some(banks) = abort_banks_owned.as_mut() {
+                apply_abort_banks_ref_words(banks, &packed_abort_refs);
                 cur_bh.copy_data_from_abort_banks(frame, &banks[frame_index]);
             } else {
                 cur_bh.copy_data_from_miframe(frame);
@@ -4343,17 +4454,19 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
             if let Some(config) = config.as_ref() {
                 cur_bh.state_field_layout = config.state_field_layout.clone();
                 cur_bh.virtualizable_info = config.virtualizable_info;
-                cur_bh.virtualizable_ptr = config.virtualizable_ptr;
                 cur_bh.virtualizable_stack_base = config.virtualizable_stack_base;
                 if let Some(per_frame) = config.per_frame {
-                    let (frame_ptr, frame_stack_base) = per_frame[frame_index];
+                    let frame_stack_base = per_frame[frame_index].1;
                     // `blackhole.py convert_and_run_from_pyjitpl` copies each
                     // MIFrame independently (`_copy_data_from_miframe`). A helper
                     // jitcode has no portal red; its `(0, 0)` is this level's own
                     // virtualizable, so `on_enter_level` / `on_leave_level` use
                     // that level's frame.
-                    cur_bh.virtualizable_ptr = frame_ptr;
+                    cur_bh.virtualizable_ptr =
+                        per_frame_ptrs.get(frame_index).copied().unwrap_or(0);
                     cur_bh.virtualizable_stack_base = frame_stack_base;
+                } else {
+                    cur_bh.virtualizable_ptr = per_frame_ptrs.first().copied().unwrap_or(0);
                 }
             }
             // Every completed interpreter bank stays rooted while later frames
@@ -14665,9 +14778,14 @@ fn handler_setfield_vable_r(
     code: &[u8],
     p: usize,
 ) -> Result<usize, DispatchError> {
-    let struct_ptr = bh.registers_r[code[p] as usize];
-    let value = bh.registers_r[code[p + 1] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let struct_reg = code[p] as usize;
+    let value_reg = code[p + 1] as usize;
+    let (_, _) = vable_clear_token_and_get_vinfo(bh, bh.registers_r[struct_reg]);
+    // `blackhole.py` `bhimpl_setfield_vable_r`: `newval` is a GC livevar.
+    // `clear_vable_token` / `force_now` can collect; `framework.py`
+    // `pop_roots` rewrites it. Re-read the rooted registers after the force.
+    let struct_ptr = bh.registers_r[struct_reg];
+    let value = bh.registers_r[value_reg];
     let (descr, p) = read_descr_vable_field(bh, code, p + 2);
     let cpu = bh.cpu();
     cpu.bh_setfield_gc_r(struct_ptr, majit_ir::GcRef(value as usize), descr);
@@ -14812,10 +14930,16 @@ fn handler_setarrayitem_vable_r(
     code: &[u8],
     p: usize,
 ) -> Result<usize, DispatchError> {
-    let vable = bh.registers_r[code[p] as usize];
+    let vable_reg = code[p] as usize;
     let index = bh.registers_i[code[p + 1] as usize];
-    let value = bh.registers_r[code[p + 2] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3);
+    let value_reg = code[p + 2] as usize;
+    let (ainfo, p, _) = take_vable_array(bh, bh.registers_r[vable_reg], code, p + 3);
+    // `blackhole.py` `bhimpl_setarrayitem_vable_r`: `newval` is a GC
+    // livevar. `clear_vable_token` / `force_now` can collect;
+    // `framework.py` `pop_roots` rewrites it. Re-read the rooted
+    // registers after the force.
+    let vable = bh.registers_r[vable_reg];
+    let value = bh.registers_r[value_reg];
     unsafe {
         crate::virtualizable::vable_write_array_item(vable as *mut u8, ainfo, index, value);
     }

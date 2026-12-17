@@ -4213,7 +4213,14 @@ pub unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) 
         if *token_ptr == 0 {
             return obj_ptr;
         }
-        vinfo.clear_vable_token(obj_ptr, |_token| {
+        // `force_now` can collect. Upstream `vable` is a GCREF livevar
+        // rewritten by `shadowstack.py` `push_roots` / `pop_roots`. A raw
+        // `*mut u8` does not move; after nursery poison,
+        // `gc_current_object_address` cannot recover the to-space copy.
+        let mut slot = [obj_ptr as i64];
+        let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        majit_gc::shadow_stack::push_resume_ref_roots(&mut slot);
+        vinfo.clear_vable_token(slot[0] as *mut u8, |_token| {
             let clear_vable_ptr = vinfo.clear_vable_ptr.expect(
                 "virtualizable.py force_now: clear_vable_ptr not set for active compiled token",
             );
@@ -4222,10 +4229,12 @@ pub unsafe fn bh_clear_vable_token(vinfo: &VirtualizableInfo, obj_ptr: *mut u8) 
             // spelling the pointee any other way mismatches the wasm32 signature
             // and traps on call.
             let force: unsafe extern "C" fn(i64) = std::mem::transmute(clear_vable_ptr);
-            force(obj_ptr as i64);
+            force(slot[0]);
         });
+        let obj_ptr = follow_forwarded_vable(slot[0] as *mut u8);
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
+        obj_ptr
     }
-    unsafe { follow_forwarded_vable(obj_ptr) }
 }
 
 #[cfg(test)]

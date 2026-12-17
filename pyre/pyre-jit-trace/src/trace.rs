@@ -3876,6 +3876,30 @@ fn cash_multi_frame_blackhole(
     flush_committed: Option<&std::cell::Cell<bool>>,
 ) -> bool {
     let live_root_addr = live_frame as usize;
+    // FBW abort banks are a host Vec. `_copy_data_from_miframe` boxes are
+    // GC fields; root the same words before `enter_recursive_frame`
+    // (`shadowstack.py` `push_roots`).
+    majit_metainterp::blackhole::fill_abort_bank_ref_fallbacks(
+        &mut staged.banks,
+        &staged.framestack,
+    );
+    let mut packed_bank_refs =
+        majit_metainterp::blackhole::pack_abort_banks_ref_words(&staged.banks);
+    let bank_exc_index = (staged.last_exc_value != 0).then(|| {
+        let index = packed_bank_refs.len();
+        packed_bank_refs.push(staged.last_exc_value);
+        index
+    });
+    let _bank_ref_roots = ResumeRefSliceRoots::arm(&mut packed_bank_refs);
+    majit_metainterp::blackhole::apply_abort_banks_ref_words(
+        &mut staged.banks,
+        bank_exc_index
+            .map(|index| &packed_bank_refs[..index])
+            .unwrap_or(&packed_bank_refs),
+    );
+    if let Some(index) = bank_exc_index {
+        staged.last_exc_value = packed_bank_refs[index];
+    }
     let mut per_frame: Vec<(i64, usize)> = staged
         .per_level
         .iter()
@@ -3962,6 +3986,17 @@ fn cash_multi_frame_blackhole(
             })
             .collect::<Vec<_>>(),
     );
+    // `enter_recursive_frame` can collect; write the forwarded words back
+    // before the banks reach `convert_and_run_from_pyjitpl`.
+    majit_metainterp::blackhole::apply_abort_banks_ref_words(
+        &mut staged.banks,
+        bank_exc_index
+            .map(|index| &packed_bank_refs[..index])
+            .unwrap_or(&packed_bank_refs),
+    );
+    if let Some(index) = bank_exc_index {
+        staged.last_exc_value = packed_bank_refs[index];
+    }
     // This closure does not run `return_trace` / `ExecutionContext.leave`.
     // Adopted Python levels finish through `bhimpl_jit_merge_point`'s
     // recursive arm; `ll_portal_runner_shim`'s bracket already ran
