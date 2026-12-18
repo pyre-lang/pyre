@@ -3186,6 +3186,26 @@ pub unsafe fn w_module_dict_setitem_str_storage(
     });
 }
 
+/// `celldict.py ModuleDictStrategy.setdefault` after `try_unwrap_key`.
+/// Returns the stored value, or `w_default` once it is stored.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ModuleDictObject` on `ModuleDictStrategy`;
+/// `key_block` is a live `Utf8Str`.
+pub unsafe fn w_module_dict_setdefault_str_storage(
+    mut obj: PyObjectRef,
+    key_block: *mut Utf8Str,
+    mut w_default: PyObjectRef,
+) -> PyObjectRef {
+    let mut key_block_obj = key_block as PyObjectRef;
+    let existing = crate::with_roots!(obj, key_block_obj, w_default => {
+        let strategy = w_module_dict_module_strategy_mut(obj);
+        strategy.setdefault_str_storage(obj, key_block_obj as *mut Utf8Str, w_default)
+    });
+    // `return w_default` reads the livevar `pop_roots` reloaded.
+    existing.unwrap_or(w_default)
+}
+
 /// `celldict.py getitem_str`.
 ///
 /// # Safety
@@ -4197,20 +4217,20 @@ pub unsafe fn w_dict_setdefault_checked(
     if is_module_dict(obj) {
         if !w_module_dict_is_object_strategy(obj) {
             // `celldict.py ModuleDictStrategy.setdefault`: a str key grabs
-            // the cell and returns its value if set, else stores the default
-            // through the cell.  pyre fetches the cell in the lookup and again
-            // in the store rather than reusing one cell object
-            // (`_setitem_str_cell_known`); a str key's hash runs no user code.
+            // the cell once, returns its value if set, else stores the
+            // default through that cell (`_setitem_str_cell_known`).
             if try_unwrap_key(key).is_some() {
-                if let Some(existing) = w_module_dict_lookup_inner_checked(obj, key)? {
-                    return Ok(existing);
+                let result = w_module_dict_setdefault_str_storage(
+                    obj,
+                    crate::unicodeobject::w_str_storage(key),
+                    value,
+                );
+                // `celldict.py setitem_str` raises MemoryError from the key's
+                // STR allocation; the caller fetches it.
+                if crate::gc_hook::gc_alloc_failed_pending() {
+                    return Err(DictKeyError);
                 }
-                w_module_dict_store_inner_checked(
-                    _dict_guard.root(0),
-                    _dict_guard.root(1),
-                    _dict_guard.root(2),
-                )?;
-                return Ok(_dict_guard.root(2));
+                return Ok(result);
             }
             // `self.switch_to_object_strategy(w_dict)` then
             // `w_dict.setdefault(w_key, w_default)`: the object-strategy
@@ -4297,14 +4317,39 @@ pub unsafe fn w_dict_setdefault_checked(
             _dict_guard.root(2),
         );
     }
-    // `dictmultiobject.py DictStrategy.setdefault` is `getitem`
-    // followed by `setitem`.  Both of those are the infallible spellings here,
-    // and a typed strategy answering either for a key of another type reaches
-    // the object strategy through them -- where a key that cannot be hashed
-    // has nowhere to report itself, so the store went ahead on a key with no
-    // hash.  Run the checked pair, which is the same two steps.  The lookup
-    // can run a probing `__eq__`, so the three by-value words are slotted and
-    // read back after it.
+    // `dictmultiobject.py AbstractTypedStrategy.setdefault`: a key of the
+    // strategy's own type runs the storage's single `setdefault`
+    // (`rordereddict.py ll_dict_setdefault`, one `FLAG_STORE` probe).
+    // Unicode storage is the object storage, whose setdefault helper is that
+    // probe.
+    if strategy_is(dstrategy, StrategyKind::Unicode) {
+        return w_dict_object_setdefault_checked(obj, key, value);
+    }
+    let typed = if strategy_is(dstrategy, StrategyKind::Bytes) {
+        Some(w_dict_setdefault_bytes_strategy(obj, key, value))
+    } else if strategy_is(dstrategy, StrategyKind::Int) {
+        Some(w_dict_setdefault_int_strategy(obj, key, value))
+    } else if strategy_is(dstrategy, StrategyKind::Identity) {
+        let existing = crate::identitydict::w_dict_setdefault_identity_strategy(obj, key, value);
+        if existing.is_none() && !crate::gc_hook::gc_alloc_failed_pending() {
+            let live_obj = _dict_guard.root(0);
+            w_dict_bump_keys_version(live_obj);
+            dict_write_barrier(live_obj);
+        }
+        Some(existing)
+    } else {
+        None
+    };
+    if let Some(existing) = typed {
+        // `return w_default` reads the livevar `pop_roots` reloaded.
+        return Ok(existing.unwrap_or_else(|| _dict_guard.root(2)));
+    }
+    // `classdict.py ClassDictStrategy.setdefault`, and
+    // `mapdict.py MapDictStrategy.setdefault` for a str key, are `getitem`
+    // followed by `setitem`.  Run the checked pair: the infallible spellings
+    // would consume a failing `__hash__`.  The lookup can run a probing
+    // `__eq__`, so the three by-value words are slotted and read back after
+    // it.
     let roots = crate::gc_roots::push_roots();
     let dict_slot = roots.publish(&[obj, key, value]);
     if let Some(existing) = w_dict_lookup_checked(obj, key)? {
@@ -6355,6 +6400,36 @@ pub unsafe fn w_dict_store_int_strategy(obj: PyObjectRef, key: PyObjectRef, valu
     dict_write_barrier(live_obj);
 }
 
+/// Internal helper: `IntDictStrategy::setdefault` body —
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault`
+/// `self.unerase(w_dict.dstorage).setdefault(self.unwrap(w_key), w_default)`.
+/// Caller must have already verified `is_correct_type(w_key)`.
+///
+/// `Some` is the stored value; `None` means the default was stored and the
+/// caller returns its rooted default.
+///
+/// # Safety
+/// Same as [`w_dict_store_int_strategy`].
+pub unsafe fn w_dict_setdefault_int_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj, key, value);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut IntDictStorage);
+    let k = crate::listobject::plain_int_w(key);
+    let existing = entries.setdefault(k, value);
+    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+        return existing;
+    }
+    let live_obj = _dict_guard.root(0);
+    let dict = &mut *(live_obj as *mut W_DictObject);
+    dict.keys_version = dict.keys_version.wrapping_add(1);
+    dict_write_barrier(live_obj);
+    None
+}
+
 /// Internal helper: `IntDictStrategy::getitem` body —
 /// `dictmultiobject.py self.unerase(w_dict.dstorage).get(self.unwrap(w_key), None)`.
 /// Caller must have already verified `is_correct_type(w_key)`.
@@ -6697,6 +6772,35 @@ pub unsafe fn w_dict_store_bytes_strategy(obj: PyObjectRef, key: PyObjectRef, va
         dict.keys_version = dict.keys_version.wrapping_add(1);
     }
     dict_write_barrier(live_obj);
+}
+
+/// Internal helper: `BytesDictStrategy::setdefault` body —
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault`.  Caller must
+/// have already verified `is_correct_type(w_key)`.
+///
+/// `Some` is the stored value; `None` means the default was stored and the
+/// caller returns its rooted default.
+///
+/// # Safety
+/// Same as [`w_dict_store_bytes_strategy`].
+pub unsafe fn w_dict_setdefault_bytes_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    lock_dict_refs!(_dict_guard, obj, key, value);
+    let dict = &mut *(obj as *mut W_DictObject);
+    let entries = &mut *(dict.dstorage as *mut BytesDictStorage);
+    let k = BytesKey(crate::w_bytes_block(key) as *mut crate::bytesobject::BytesBlock);
+    let existing = entries.setdefault(k, value);
+    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+        return existing;
+    }
+    let live_obj = _dict_guard.root(0);
+    let dict = &mut *(live_obj as *mut W_DictObject);
+    dict.keys_version = dict.keys_version.wrapping_add(1);
+    dict_write_barrier(live_obj);
+    None
 }
 
 /// Internal helper: `BytesDictStrategy::getitem` body —

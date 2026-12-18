@@ -194,6 +194,34 @@ pub unsafe fn w_dict_store_identity_strategy(
         .is_none()
 }
 
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault`'s identity-keyed
+/// storage call — `self.unerase(w_dict.dstorage).setdefault(w_key, w_default)`.
+/// `Some` is the stored value; `None` means the default was stored, and the
+/// caller bumps the keys-version and returns its rooted default.
+///
+/// Guarded as [`w_dict_store_identity_strategy`]: the storage call ends in
+/// `_ll_dict_setitem_lookup_done` (`rordereddict.py`).
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+fn w_dict_setdefault_identity_strategy_iff(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    _value: PyObjectRef,
+) -> bool {
+    let storage = unsafe { identity_storage(obj) };
+    majit_rlib::jit::isvirtual(storage) && majit_rlib::jit::isconstant(&key)
+}
+
+#[majit_macros::look_inside_iff(w_dict_setdefault_identity_strategy_iff)]
+pub unsafe fn w_dict_setdefault_identity_strategy(
+    obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    identity_storage_mut(obj).setdefault(IdentityKey(key), value)
+}
+
 /// `dictmultiobject.py AbstractTypedStrategy.switch_to_object_strategy`
 /// instantiation for IdentityDictStrategy — `wrap` is identity (`:26-27`), so
 /// the migration ports each `IdentityKey(obj)` into

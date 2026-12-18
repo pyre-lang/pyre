@@ -77,4 +77,25 @@ for label, target in (
         observed.append((target.setdefault(key, value), CountingHashKey.calls))
     assert observed == [(1, 1), (2, 1), (1, 1)], (label, observed)
 
+# setdefault with a key of the strategy's own type answers the stored value or
+# stores the default, returning the default object itself; a module-global
+# rewritten in place keeps answering its current value.
+own_module = type(builtins)("__parity_module_setdefault_own")
+own_module.__dict__["counter"] = 1
+own_module.__dict__["counter"] = 2
+identity_key = Instance()
+for label, target, key, present, expected in (
+    ("module", own_module.__dict__, "fresh", "counter", 2),
+    ("str", {"a": 1}, "fresh", "a", 1),
+    ("int", {1: 1}, 7, 1, 1),
+    ("bytes", {b"a": 1}, b"fresh", b"a", 1),
+    ("identity", {identity_key: 1}, Instance(), identity_key, 1),
+):
+    default = [label]
+    assert target.setdefault(present, default) == expected, label
+    assert target.setdefault(key, default) is default, label
+    assert target.setdefault(key, [label]) is default, label
+    assert target[key] is default, label
+    assert len(target) >= 2, label
+
 print("OK")
