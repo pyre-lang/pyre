@@ -70105,6 +70105,245 @@ fn sre_engine_marks_clear_truncates_int_marks() {
     }
 }
 
+/// `SreOpcode::try_from_primitive` stores a `TryFromPrimitiveError<SreOpcode>` into the `Err` payload; the payload projection interns that instantiation, not the bare template (`bookkeeper.py` `getuniqueclassdef`).
+#[test]
+fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
+    use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::annotator::classdesc::ClassDef;
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::{
+        derive_subject_inputcells, function_graph_to_flowspace,
+    };
+    use std::rc::Rc;
+
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let path = "rustpython_sre_engine::constants::<Impl>::try_from_primitive";
+    let mut fds: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| fd.has_unstructured_body() && fd.item_meta.name_path_str() == path)
+        .filter(|fd| super::tyref_to_ast_string(&fd.signature.output, llbc).contains("SreOpcode"))
+        .collect();
+    fds.sort_by_key(|fd| fd.def_id);
+    assert!(!fds.is_empty(), "no {path} body for SreOpcode");
+
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &["rustpython_sre_engine"],
+        &["try_from_primitive"],
+    )
+    .expect("build constants try_from_primitive graphs");
+    let fields = Rc::new(program.struct_fields.clone());
+    let enums = Rc::new(program.enum_variant_by_discriminant.clone());
+
+    for fd in fds {
+        let name = crate::front::mir::graph_name_of(llbc, fd);
+        let dump = describe_sre_marks_call_sites(llbc, fd);
+        let output = super::tyref_to_ast_string(&fd.signature.output, llbc);
+        let err_payload_ty = crate::front::semantic::instantiation_type_args(&output)
+            .get(1)
+            .copied()
+            .unwrap_or("");
+        assert!(
+            err_payload_ty.contains("TryFromPrimitiveError"),
+            "{name}: Result Err payload of {output} names TryFromPrimitiveError, got {err_payload_ty}\n{dump}"
+        );
+
+        let graph = program
+            .functions
+            .iter()
+            .find(|function| function.fun_decl_id == Some(fd.def_id))
+            .map(|function| function.graph().clone())
+            .unwrap_or_else(|| {
+                crate::test_support::lower_fun_decl_id_with_static_addrs(
+                    llbc,
+                    fd.def_id,
+                    crate::HostStaticAddrs::default(),
+                )
+                .unwrap_or_else(|err| panic!("lower {name} def_id={}: {err}\n{dump}", fd.def_id))
+            });
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        ann.bookkeeper.set_struct_fields(fields.clone());
+        ann.bookkeeper
+            .set_enum_variant_by_discriminant(enums.clone());
+
+        match ann.bookkeeper.project_struct_field_type(err_payload_ty) {
+            SomeValue::Instance(inst) => {
+                let class_name = inst
+                    .classdef
+                    .as_ref()
+                    .expect("Err payload classdef")
+                    .borrow()
+                    .name
+                    .clone();
+                assert!(
+                    class_name.contains("TryFromPrimitiveError")
+                        && class_name.contains("SreOpcode")
+                        && class_name.contains('<'),
+                    "{name}: Err payload interns TryFromPrimitiveError<SreOpcode>, got {class_name}\n{dump}"
+                );
+            }
+            other => panic!(
+                "{name}: Err payload interns TryFromPrimitiveError<SreOpcode>, got {other:?}\n{dump}"
+            ),
+        }
+
+        let err_variant = format!("{output}::Err");
+        if let Ok(err_cd) = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root(&err_variant)
+        {
+            if let Some(SomeValue::Instance(pos0)) = ClassDef::about_attribute(&err_cd, "__pos_0") {
+                let pos0_name = pos0
+                    .classdef
+                    .as_ref()
+                    .map(|cd| cd.borrow().name.clone())
+                    .unwrap_or_default();
+                assert!(
+                    pos0_name.contains("TryFromPrimitiveError")
+                        && pos0_name.contains("SreOpcode")
+                        && pos0_name.contains('<'),
+                    "{name}: Err.__pos_0 interns TryFromPrimitiveError<SreOpcode>, got {pos0_name}\n{dump}"
+                );
+            }
+        }
+
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        registry.set_struct_fields(fields.clone());
+        registry.set_enum_variant_by_discriminant(enums.clone());
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        for function in &program.functions {
+            let mut paths = Vec::new();
+            if !function.harvest_segments.is_empty() {
+                paths.push(crate::parse::CallPath::from_segments(
+                    function.harvest_segments.clone(),
+                ));
+            }
+            if !function.call_segments.is_empty() {
+                paths.push(crate::parse::CallPath::from_segments(
+                    function.call_segments.clone(),
+                ));
+            }
+            for alias in &function.harvest_aliases {
+                paths.push(crate::parse::CallPath::from_segments(alias.clone()));
+            }
+            for path in paths {
+                graphs.insert(path, function.graph().clone());
+            }
+        }
+        crate::translator::rtyper::cutover::populate_call_registry_from_call_graphs(
+            &graphs,
+            &[],
+            &[],
+            &[],
+            &[],
+            &registry,
+        )
+        .unwrap_or_else(|err| panic!("populate CallRegistry: {err}\n{dump}"));
+        let lifted = function_graph_to_flowspace(&graph, &registry)
+            .unwrap_or_else(|err| panic!("lift {name}: {err}\n{dump}"));
+        crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper))
+            .unwrap_or_else(|err| panic!("inputcells {name}: {err}\n{dump}"));
+        let start = lifted.graph.borrow().startblock.clone();
+        let pending: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+        ann.addpendingblock(&lifted.graph, &start, &pending);
+        ann.complete_pending_blocks().unwrap_or_else(|err| {
+            let msg = err.to_string();
+            panic!(
+                "{name}: try_from_primitive annotates without TryFromPrimitiveError union: {msg}\n{dump}"
+            )
+        });
+    }
+}
+
+/// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
+/// (`u32`); use-site trait refs substitute the clause-bound projection
+/// before the instance row is published (`instantiated_field_size_align`).
+#[test]
+fn try_from_primitive_error_instantiation_resolves_primitive_field() {
+    use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::annotator::classdesc::ClassDef;
+    use crate::annotator::model::SomeValue;
+    use std::rc::Rc;
+
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc],
+        crate::HostStaticAddrs::default(),
+        &["rustpython_sre_engine"],
+        &["try_from_primitive"],
+    )
+    .expect("build constants try_from_primitive graphs");
+
+    let matching: Vec<_> = program
+        .struct_fields
+        .fields
+        .iter()
+        .filter(|(key, _)| key.contains("TryFromPrimitiveError<") && key.contains("SreOpcode"))
+        .collect();
+    let (key, rows) = matching
+        .iter()
+        .copied()
+        .find(|(_, rows)| rows.iter().any(|row| row.name == "number"))
+        .unwrap_or_else(|| {
+            panic!("no TryFromPrimitiveError<SreOpcode> number field; matching={matching:?}")
+        });
+    let number = rows
+        .iter()
+        .find(|row| row.name == "number")
+        .expect("number field");
+    assert_eq!(
+        number.ty, "u32",
+        "{key}: number field is the bound Primitive, got {}",
+        number.ty
+    );
+
+    let interned = program
+        .struct_fields
+        .intern_field_rows("TryFromPrimitiveError<SreOpcode>")
+        .expect("intern_field_rows(TryFromPrimitiveError<SreOpcode>)");
+    let interned_number = interned
+        .iter()
+        .find(|row| row.name == "number")
+        .expect("interned number field");
+    assert_eq!(
+        interned_number.ty, "u32",
+        "intern_field_rows(TryFromPrimitiveError<SreOpcode>): number is the bound Primitive, got {}",
+        interned_number.ty
+    );
+
+    let fields = Rc::new(program.struct_fields.clone());
+    let enums = Rc::new(program.enum_variant_by_discriminant.clone());
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper.set_struct_fields(fields);
+    ann.bookkeeper.set_enum_variant_by_discriminant(enums);
+    let cd = ann
+        .bookkeeper
+        .getuniqueclassdef_for_struct_root("TryFromPrimitiveError<SreOpcode>")
+        .expect("ClassDef for TryFromPrimitiveError<SreOpcode>");
+    match ClassDef::about_attribute(&cd, "number") {
+        Some(SomeValue::Integer(i)) => {
+            assert!(
+                i.unsigned,
+                "number is unsigned Primitive, unsigned={}",
+                i.unsigned
+            );
+        }
+        other => panic!("number attribute is Integer unsigned, got {other:?}"),
+    }
+}
+
 /// `S { v: Vec<Item>, st: Vec<(Vec<Item>, isize)> }` with
 /// `let (v, _) = self.st.pop().unwrap(); self.v = v` annotates `v` as
 /// the Int RustVec from both the field and the tuple item

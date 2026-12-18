@@ -1560,6 +1560,15 @@ pub(crate) fn subst_tyref(
     value_to_tyref(value)
 }
 
+/// Substitutes the clause references of `ty` with `trait_refs` (the
+/// use-site `generics.trait_refs` of the enclosing ADT), leaving type
+/// variables for the caller.
+pub(crate) fn subst_tyref_clauses(ty: &TyRef, llbc: &Llbc, trait_refs: &[Value]) -> TyRef {
+    let mut value = tyref_to_value(ty);
+    substitute_clauses(&mut value, llbc, trait_refs);
+    value_to_tyref(value)
+}
+
 fn subst_tyref_with_clauses(
     ty: &TyRef,
     llbc: &Llbc,

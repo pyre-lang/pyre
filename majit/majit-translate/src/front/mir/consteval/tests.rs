@@ -15,8 +15,8 @@ use majit_charon_reader::{
 use crate::front::mir::tests::{
     const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, interior_adt,
     interior_meta, item_meta_json, llbc_with_types, llbc_with_types_funs_globals,
-    named_const_global, nullary_calls_ending, option_enum, reader_fun, scalar_ty, span_json,
-    u32_ty, unit_fn_ptr, usize_ty,
+    llbc_with_types_impls, named_const_global, nullary_calls_ending, option_enum, reader_fun,
+    scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
 };
 
 /// `Isize`/`Usize` truncate to the target word (`lltype.py` `cast_primitive`).
@@ -5841,7 +5841,7 @@ fn foreign_instantiation_exact_layout_size_from_charon_or_repr_c() {
         Some(&[0, 8]),
     );
     let td = charon.type_by_id(0).expect("Pair");
-    let exact = super::super::foreign_instantiation_exact_layout(&charon, td, &subst)
+    let exact = super::super::foreign_instantiation_exact_layout(&charon, td, &subst, &[])
         .expect("Charon layout publishes exact");
     assert_eq!(
         exact.size,
@@ -5859,7 +5859,7 @@ fn foreign_instantiation_exact_layout_size_from_charon_or_repr_c() {
         super::super::harvest_layout_for_target(td, &repr_c, &super::layout_target()).is_none(),
         "unresolved offsets must decline layout_for_target"
     );
-    let exact = super::super::foreign_instantiation_exact_layout(&repr_c, td, &subst)
+    let exact = super::super::foreign_instantiation_exact_layout(&repr_c, td, &subst, &[])
         .expect("repr(C) walks declaration order");
     assert_eq!(exact.size, Some(16), "repr(C) declaration-order size");
     assert_eq!(exact.align, Some(8));
@@ -5879,7 +5879,7 @@ fn foreign_instantiation_exact_layout_size_from_charon_or_repr_c() {
         vec![],
     );
     let td = no_layout.type_by_id(0).expect("Pair");
-    let exact = super::super::foreign_instantiation_exact_layout(&no_layout, td, &subst);
+    let exact = super::super::foreign_instantiation_exact_layout(&no_layout, td, &subst, &[]);
     assert!(
         exact.is_none(),
         "non-repr(C) without a target layout entry must not publish, got {exact:?}"
@@ -5904,9 +5904,13 @@ fn foreign_instantiation_exact_layout_slice_field_has_length_offset() {
         Some(&[0]),
     );
     let td = llbc.type_by_id(0).expect("Pair");
-    let exact =
-        super::super::foreign_instantiation_exact_layout(&llbc, td, &dummy_instantiation_subst())
-            .expect("Charon layout of a slice field");
+    let exact = super::super::foreign_instantiation_exact_layout(
+        &llbc,
+        td,
+        &dummy_instantiation_subst(),
+        &[],
+    )
+    .expect("Charon layout of a slice field");
     let words = crate::vec_layout::slice_probe();
     assert_eq!(
         exact.field_offsets.get("items").copied(),
@@ -5942,8 +5946,9 @@ fn foreign_instantiation_exact_layout_typevar_slice_has_length_offset() {
         Some(&[0]),
     );
     let td = llbc.type_by_id(0).expect("Pair");
-    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U64")])
-        .expect("Charon layout of a TypeVar slice field");
+    let exact =
+        super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U64")], &[])
+            .expect("Charon layout of a TypeVar slice field");
     let words = crate::vec_layout::slice_probe();
     assert_eq!(
         exact.field_offsets.get("items").copied(),
@@ -5999,8 +6004,9 @@ fn foreign_instantiation_repr_c_nested_slice_ref_is_one_word() {
         c_repr.clone(),
     );
     let td = llbc.type_by_id(0).expect("Pair");
-    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U64")])
-        .expect("repr(C) nested slice ref walks declaration order");
+    let exact =
+        super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U64")], &[])
+            .expect("repr(C) nested slice ref walks declaration order");
     assert_one_word(&exact, "declaration-order");
 
     let resolved = layout_struct_llbc(
@@ -6012,7 +6018,7 @@ fn foreign_instantiation_repr_c_nested_slice_ref_is_one_word() {
     );
     let td = resolved.type_by_id(0).expect("Pair");
     let exact =
-        super::super::foreign_instantiation_exact_layout(&resolved, td, &[scalar_ty("U64")])
+        super::super::foreign_instantiation_exact_layout(&resolved, td, &[scalar_ty("U64")], &[])
             .expect("Charon layout of nested slice ref");
     assert_one_word(&exact, "record_exact_field_offset");
 }
@@ -6033,9 +6039,13 @@ fn foreign_instantiation_exact_layout_repr_c_align32() {
         super::super::harvest_layout_for_target(td, &llbc, &super::layout_target()).is_none(),
         "unresolved offsets must decline layout_for_target"
     );
-    let exact =
-        super::super::foreign_instantiation_exact_layout(&llbc, td, &dummy_instantiation_subst())
-            .expect("repr(C, align(32)) walks declaration order");
+    let exact = super::super::foreign_instantiation_exact_layout(
+        &llbc,
+        td,
+        &dummy_instantiation_subst(),
+        &[],
+    )
+    .expect("repr(C, align(32)) walks declaration order");
     assert_eq!(exact.size, Some(32));
     assert_eq!(exact.align, Some(32));
     assert_eq!(exact.field_offsets.get("a").copied(), Some(0));
@@ -6077,8 +6087,12 @@ fn foreign_instantiation_exact_layout_ignores_foreign_triple_only() {
             "foreign triple is not the target STRUCT"
         );
     }
-    let exact =
-        super::super::foreign_instantiation_exact_layout(&llbc, td, &dummy_instantiation_subst());
+    let exact = super::super::foreign_instantiation_exact_layout(
+        &llbc,
+        td,
+        &dummy_instantiation_subst(),
+        &[],
+    );
     assert!(
         exact.is_none(),
         "foreign-triple-only entry must not publish, got {exact:?}"
@@ -6109,7 +6123,7 @@ fn foreign_instantiation_repr_c_typevar_field_has_substituted_width() {
     let c_repr = serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false});
     let llbc = layout_struct_unresolved_offsets(&[("a", tvar), ("b", u64_ty.clone())], c_repr);
     let td = llbc.type_by_id(0).expect("Pair");
-    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[u64_ty])
+    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[u64_ty], &[])
         .expect("repr(C) TypeVar field walks declaration order");
     assert_eq!(
         exact.field_offsets.type_size("a"),
@@ -6118,6 +6132,81 @@ fn foreign_instantiation_repr_c_typevar_field_has_substituted_width() {
     );
     assert_eq!(exact.field_offsets.get("a").copied(), Some(0));
     assert_eq!(exact.field_offsets.get("b").copied(), Some(8));
+}
+
+/// `repr(C) S<T: Trait> { a: T::Assoc }` with `Assoc = u64`.
+/// Declaration-order packing uses the instantiation's `trait_refs`
+/// (`instantiated_field_size_align` `clauses`; `rclass.py`
+/// `InstanceRepr._setup_repr`). Empty clauses leave the projection
+/// unresolved (`llmemory.sizeof`).
+#[test]
+fn foreign_instantiation_repr_c_clause_assoc_has_exact_layout() {
+    let u64_ty = scalar_ty("U64");
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let assoc_ty = serde_json::json!({
+        "TraitType": [
+            {
+                "kind": {"Clause": {"Bound": [0, 0]}},
+                "trait_decl_ref": {"skip_binder": {"id": 0}}
+            },
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let c_repr = serde_json::json!({"repr_algo": "C", "align_modif": null, "transparent": false});
+    let binding = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": ty}
+        })
+    };
+    let impl_row = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "impl_trait": {"id": 0, "generics": {"types": []}},
+            "types": [binding(ty)],
+            "implied_trait_refs": []
+        })
+    };
+    let decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "Pair"], "", true),
+        "kind": {"Struct": [{"name": "a", "ty": assoc_ty, "attr_info": null}]},
+        "layout": [{
+            "key": charon_layout_key(),
+            "value": {
+                "repr": c_repr,
+                "variant_layouts": [{"field_offsets": [serde_json::json!({"chosen": null})]}]
+            }
+        }]
+    });
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![decl],
+        vec![],
+        vec![impl_row(&u64_ty), impl_row(&bool_ty)],
+    );
+    let td = llbc.type_by_id(0).expect("Pair");
+    let subst = dummy_instantiation_subst();
+    assert!(
+        super::super::harvest_layout_for_target(td, &llbc, &super::layout_target()).is_none(),
+        "unresolved offsets must decline layout_for_target"
+    );
+    assert!(
+        super::super::foreign_instantiation_exact_layout(&llbc, td, &subst, &[]).is_none(),
+        "empty trait_refs leave the clause projection unresolved"
+    );
+    let trait_refs = [serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 0,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }},
+        "trait_decl_ref": {"skip_binder": {"id": 0}}
+    })];
+    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &subst, &trait_refs)
+        .expect("clause-bound Assoc = u64 walks declaration order");
+    assert_eq!(exact.size, Some(8));
+    assert_eq!(exact.align, Some(8));
+    assert_eq!(exact.field_offsets.get("a").copied(), Some(0));
 }
 
 /// `#[repr(C, align(16))] S<T> { a: usize, b: usize, c: T }` with `T = u32`
@@ -6152,8 +6241,9 @@ fn foreign_instantiation_repr_c_align16_size_from_declaration_walk() {
             "foreign triple is not the target STRUCT"
         );
     }
-    let exact = super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U32")])
-        .expect("repr(C, align(16)) walks declaration order");
+    let exact =
+        super::super::foreign_instantiation_exact_layout(&llbc, td, &[scalar_ty("U32")], &[])
+            .expect("repr(C, align(16)) walks declaration order");
     let word = crate::layout::target_word_size() as u64;
     let end = 2 * word + 4;
     let expected_align = 16u64;

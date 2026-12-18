@@ -1059,11 +1059,14 @@ impl StructFieldRegistry {
     /// Exact harvest key first, then a unique crate-prefixed key of a
     /// crate-stripped intern spelling (`celldict::ModuleDictStrategy` vs
     /// `pyre_object::celldict::ModuleDictStrategy` after
-    /// `promote_cross_crate_stripped_keys` drops the stripped alias). The
-    /// bare leaf (`ModuleDictStrategy`) is a suffix of that intern spelling
-    /// and would make [`Self::unique_suffix_owner_key`] ambiguous, so it
-    /// is ignored here. [`Self::lookup_fields`] remains the template-row
-    /// fallback (`RangeInclusive<i64>` → `RangeInclusive`).
+    /// `promote_cross_crate_stripped_keys` drops the stripped alias). A
+    /// concrete instantiation's crate-prefixed key
+    /// (`TryFromPrimitiveError<SreOpcode>` →
+    /// `num_enum::TryFromPrimitiveError<SreOpcode>`) is preferred to its
+    /// template. The bare leaf (`ModuleDictStrategy`) is a suffix of that
+    /// intern spelling and would make [`Self::unique_suffix_owner_key`]
+    /// ambiguous, so it is ignored here. [`Self::lookup_fields`] remains
+    /// the template-row fallback (`RangeInclusive<i64>` → `RangeInclusive`).
     pub(crate) fn intern_field_rows(&self, owner: &str) -> Option<&[FieldRow]> {
         if let Some(rows) = self.fields.get(owner) {
             return Some(rows.as_slice());
@@ -1562,35 +1565,43 @@ impl StructFieldRegistry {
     }
 
     /// Registry key that is a strict path-prefix of `owner` (crate-prefixed
-    /// harvest of a crate-stripped intern spelling). The bare leaf alias is
-    /// a suffix of `owner` and is ignored.
+    /// harvest of a crate-stripped intern spelling). A generic suffix is
+    /// kept on the first pass; the stripped spelling is the fallback when
+    /// that finds no unique match. The bare leaf alias is a suffix of
+    /// `owner` and is ignored.
     fn unique_longer_owner_key<'a>(&'a self, owner: &str) -> Option<&'a str> {
         let stripped = majit_ir::descr::strip_generic_args(owner);
-        let owner = stripped.as_ref();
-        let leaf = owner.rsplit("::").next().unwrap_or(owner);
-        self.ensure_field_path_index();
-        let matched = {
-            let index = self.field_path_index.borrow();
-            let index = index.as_ref().expect("path index built");
-            let mut found: Option<std::sync::Arc<str>> = None;
-            let mut ambiguous = false;
-            if let Some(bucket) = index.by_last.get(leaf) {
-                for key in bucket {
-                    if !is_path_suffix(key, owner) {
-                        continue;
-                    }
-                    if found.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    found = Some(std::sync::Arc::clone(key));
-                }
-            }
-            if ambiguous { None } else { found }
+        let matched = if stripped.as_ref() == owner {
+            self.unique_longer_owner_key_for(owner)
+        } else {
+            self.unique_longer_owner_key_for(owner)
+                .or_else(|| self.unique_longer_owner_key_for(stripped.as_ref()))
         }?;
         self.fields
             .get_key_value(&*matched)
             .map(|(key, _)| key.as_str())
+    }
+
+    fn unique_longer_owner_key_for(&self, owner: &str) -> Option<std::sync::Arc<str>> {
+        let leaf = owner.rsplit("::").next().unwrap_or(owner);
+        self.ensure_field_path_index();
+        let index = self.field_path_index.borrow();
+        let index = index.as_ref().expect("path index built");
+        let mut found: Option<std::sync::Arc<str>> = None;
+        let mut ambiguous = false;
+        if let Some(bucket) = index.by_last.get(leaf) {
+            for key in bucket {
+                if !is_path_suffix(key, owner) {
+                    continue;
+                }
+                if found.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                found = Some(std::sync::Arc::clone(key));
+            }
+        }
+        if ambiguous { None } else { found }
     }
 
     fn unique_suffix_owner_entry<'a>(&'a self, owner: &str) -> Option<(&'a str, &'a [FieldRow])> {

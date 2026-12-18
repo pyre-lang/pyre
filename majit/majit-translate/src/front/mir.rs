@@ -1805,6 +1805,18 @@ fn adt_map_type_args(
         .unwrap_or_default()
 }
 
+/// `generics.trait_refs` of an `Adt` map (`type_decl_ref_generics`).
+fn adt_map_trait_refs(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+) -> Vec<serde_json::Value> {
+    type_decl_ref_generics(adt, llbc)
+        .and_then(|g| g.get("trait_refs"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Whether a rendered payload type is an unboxed scalar rather than a
 /// one-GC-word heap reference.  The textual descr path resolves a scalar's
 /// bank/width from the row type string via `type_flag_from_str`
@@ -3508,6 +3520,7 @@ struct ForeignStructInst {
     suffix: String,
     args: Vec<String>,
     subst: Vec<serde_json::Value>,
+    trait_refs: Vec<serde_json::Value>,
 }
 
 fn foreign_generic_adt_node(
@@ -3550,7 +3563,10 @@ fn consider_foreign_struct_adt(
     adt: &(u64, serde_json::Map<String, serde_json::Value>),
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
-    found: &mut std::collections::BTreeMap<(u64, String, Vec<String>), Vec<serde_json::Value>>,
+    found: &mut std::collections::BTreeMap<
+        (u64, String, Vec<String>),
+        (Vec<serde_json::Value>, Vec<serde_json::Value>),
+    >,
 ) {
     let (def_id, adt) = adt;
     let Some(td) = llbc.type_by_id(*def_id) else {
@@ -3570,7 +3586,9 @@ fn consider_foreign_struct_adt(
         return;
     }
     let subst = adt_map_type_args(adt, llbc);
-    found.entry((*def_id, suffix, args)).or_insert(subst);
+    found
+        .entry((*def_id, suffix, args))
+        .or_insert((subst, adt_map_trait_refs(adt, llbc)));
 }
 
 fn collect_foreign_generic_adt_nodes_compute(
@@ -3665,12 +3683,15 @@ fn collect_foreign_generic_struct_instantiations(
     }
     found
         .into_iter()
-        .map(|((def_id, suffix, args), subst)| ForeignStructInst {
-            def_id,
-            suffix,
-            args,
-            subst,
-        })
+        .map(
+            |((def_id, suffix, args), (subst, trait_refs))| ForeignStructInst {
+                def_id,
+                suffix,
+                args,
+                subst,
+                trait_refs,
+            },
+        )
         .collect()
 }
 
@@ -3692,6 +3713,7 @@ pub(in crate::front::mir) fn foreign_instantiation_exact_layout(
     llbc: &Llbc,
     td: &TypeDecl,
     subst: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
 ) -> Option<crate::front::semantic::ExactLayout> {
     let TypeDeclKind::Struct(fields) = &td.kind else {
         return None;
@@ -3706,7 +3728,7 @@ pub(in crate::front::mir) fn foreign_instantiation_exact_layout(
     if !decl_repr_c_field_offsets(td, &target) {
         return None;
     }
-    declaration_order_instantiation_layout(llbc, td, fields, subst)
+    declaration_order_instantiation_layout(llbc, td, fields, subst, trait_refs)
 }
 
 /// Bound type variables on `ty` become `subst` (`clause_spec::subst_tyref` /
@@ -3761,12 +3783,15 @@ fn transparent_inner_field_layout_spelling(
 /// Storage width is the field's own type: a fat pointer
 /// ([`tyref_is_fat_pointer_storage`]) is two words and publishes
 /// pointer+length offsets (`descr.py` `get_field_descr`); `&&[T]` is one
-/// pointer word (`symbolic.py` `get_size`) and one offset.
+/// pointer word (`symbolic.py` `get_size`) and one offset. Use-site
+/// `trait_refs` are substituted into clause-bound projections before
+/// those shape checks (`rclass.py` `InstanceRepr._setup_repr`).
 fn declaration_order_instantiation_layout(
     llbc: &Llbc,
     td: &TypeDecl,
     fields: &[FieldDecl],
     subst: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
 ) -> Option<crate::front::semantic::ExactLayout> {
     let mut field_offsets = crate::front::semantic::ExactFieldMap::default();
     let mut offset = 0u64;
@@ -3774,13 +3799,18 @@ fn declaration_order_instantiation_layout(
     let target = layout_target();
     for (index, field) in fields.iter().enumerate() {
         let fname = field_decl_name(index, field);
-        let field_ty = subst_field_tyref_if_typevar(&field.ty, subst, llbc);
+        let ty = if trait_refs.is_empty() {
+            field.ty.clone()
+        } else {
+            crate::front::clause_spec::subst_tyref_clauses(&field.ty, llbc, trait_refs)
+        };
+        let field_ty = subst_field_tyref_if_typevar(&ty, subst, llbc);
         let fat = tyref_is_fat_pointer_storage(&field_ty, llbc);
         let (fs, fa) = if fat {
             let word = crate::layout::target_word_size() as u64;
             (2 * word, word)
         } else {
-            instantiated_field_size_align(llbc, &tyref_json(&field.ty), subst, &[], 0)?
+            instantiated_field_size_align(llbc, &tyref_json(&field.ty), subst, trait_refs, 0)?
         };
         let fa = fa.max(1);
         max_align = max_align.max(fa);
@@ -3886,6 +3916,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             fields,
             &inst.args,
             &inst.subst,
+            &inst.trait_refs,
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -3902,7 +3933,9 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
         // one StructId). Minting a second sid would collapse `struct_ids` and
         // `class_identity` to `None`.
         let sid = existing_sid.unwrap_or_else(|| template_sid.instantiate(&inst.suffix));
-        if let Some(exact) = foreign_instantiation_exact_layout(llbc, td, &inst.subst) {
+        if let Some(exact) =
+            foreign_instantiation_exact_layout(llbc, td, &inst.subst, &inst.trait_refs)
+        {
             exact_layouts.entry(sid).or_insert(exact);
         }
         let layout_kind = type_decl_layout_kind(td, llbc, &gc_seeds);
@@ -7752,6 +7785,7 @@ fn register_alias_instantiation_layouts(
             fields,
             &args,
             &subst,
+            &adt_map_trait_refs(adt, llbc),
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -7873,15 +7907,20 @@ fn publish_alias_spelling_keys(
 
 /// Field rows of one alias monomorphization: template field names with
 /// this instance's type arguments substituted into type-variable
-/// positions (`substitute_field_type`). Pair-slice fields split into
-/// pointer and length words the same way the defining TypeDecl does.
-/// A declared `&[T]` is tested after substitution (`views.rs`
-/// `pair_field_parts` / `tyref_pair_field_kind`): `T = u64` is a word
-/// item and publishes `items.len`.
+/// positions (`substitute_field_type`). Use-site trait refs are
+/// substituted into clause-bound projections first, before the pair /
+/// tagged-option shape checks, as `instantiated_field_size_align` does
+/// (`rclass.py` `InstanceRepr._setup_repr` derives field storage from
+/// the resolved attribute repr). Pair-slice fields split into pointer
+/// and length words the same way the defining TypeDecl does. A declared
+/// `&[T]` is tested after substitution (`views.rs` `pair_field_parts` /
+/// `tyref_pair_field_kind`): `T = u64` is a word item and publishes
+/// `items.len`.
 fn alias_instance_field_rows(
     fields: &[majit_charon_reader::ullbc::FieldDecl],
     args: &[String],
     subst: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
@@ -7892,7 +7931,12 @@ fn alias_instance_field_rows(
         .enumerate()
         .flat_map(|(i, f)| {
             let fname = field_decl_name(i, f);
-            let pair_ty = subst_field_tyref_if_typevar(&f.ty, subst, llbc);
+            let ty = if trait_refs.is_empty() {
+                f.ty.clone()
+            } else {
+                crate::front::clause_spec::subst_tyref_clauses(&f.ty, llbc, trait_refs)
+            };
+            let pair_ty = subst_field_tyref_if_typevar(&ty, subst, llbc);
             if tyref_pair_field_kind(&pair_ty, llbc).is_some() {
                 let len = pair_len_field_name(&fname);
                 return vec![
@@ -7900,14 +7944,14 @@ fn alias_instance_field_rows(
                     crate::front::semantic::FieldRow::named(len, "usize"),
                 ];
             }
-            if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc) {
+            if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &ty, llbc) {
                 return rows;
             }
             vec![field_row_from_decl(
                 i,
                 f,
                 substitute_field_type(
-                    &f.ty,
+                    &ty,
                     args,
                     subst,
                     llbc,

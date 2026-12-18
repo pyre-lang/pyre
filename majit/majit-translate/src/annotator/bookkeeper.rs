@@ -8680,14 +8680,21 @@ impl Bookkeeper {
         // layout-present std cell (`is_std_cell_wrapper_path` and a `value`
         // row that holds T inline; MutRef intern shape) keeps it too:
         // template rows name `??TypeVar`, and `project_struct_rows`
-        // substitutes from the suffix. Every other registered struct still
-        // interns the bare template.
+        // substitutes from the suffix. A foreign generic struct whose
+        // type arguments are all concrete (or include a scalar-layout
+        // argument) keeps its instantiation, because the interner gives
+        // such an instantiation its own class (`bookkeeper.py`
+        // `getuniqueclassdef`: one ClassDef per class object). Every
+        // other registered struct still interns the bare template.
         let keep_instantiation = stripped.contains('<')
             && !spelled_instantiation_is_template(stripped)
             && self.struct_fields.borrow().as_ref().is_some_and(|reg| {
                 (reg.template_holds_split_entry_family(stripped)
                     && instantiation_args_all_concrete(stripped))
                     || intern_rows_declare_value_field(Some(reg), stripped)
+                    || (reg.owner_in_foreign_body_crate(stripped)
+                        && (crate::front::semantic::instantiation_has_scalar_layout_arg(stripped)
+                            || instantiation_args_all_concrete(stripped)))
             });
         let class_spelling = if keep_instantiation {
             std::borrow::Cow::Borrowed(stripped)
