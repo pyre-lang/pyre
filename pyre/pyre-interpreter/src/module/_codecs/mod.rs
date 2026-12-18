@@ -680,26 +680,43 @@ fn surrogateescape_errors(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 // phase and calls this function after registering `_codecs`.
 #[majit_macros::not_rpython]
 pub(crate) fn register_builtin_error_handlers() {
-    let _ = codec_state();
+    // `state = space.fromcache(CodecState)` once, ahead of the loop. The
+    // registry slot is re-read after each handler allocation: a plain load,
+    // so nothing collects between the read and the store.
+    let state = codec_state();
+    // `name = error + "_errors"`: the registry key is `error`, the bound
+    // function's name is `name`. [3.15-spec] `_PyCodec_InitRegistry` names
+    // the `surrogatepass` / `surrogateescape` methods without the suffix,
+    // so `codecs.lookup_error(e).__name__` follows that table; the other
+    // six agree with `interp_codecs.py`.
     let handlers: [(
+        &str,
         &str,
         fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
     ); 8] = [
-        ("strict", strict_errors),
-        ("ignore", ignore_errors),
-        ("replace", replace_errors),
-        ("xmlcharrefreplace", xmlcharrefreplace_errors),
-        ("backslashreplace", backslashreplace_errors),
-        ("surrogateescape", surrogateescape_errors),
-        ("surrogatepass", surrogatepass_errors),
-        ("namereplace", namereplace_errors),
+        ("strict", "strict_errors", strict_errors),
+        ("ignore", "ignore_errors", ignore_errors),
+        ("replace", "replace_errors", replace_errors),
+        (
+            "xmlcharrefreplace",
+            "xmlcharrefreplace_errors",
+            xmlcharrefreplace_errors,
+        ),
+        (
+            "backslashreplace",
+            "backslashreplace_errors",
+            backslashreplace_errors,
+        ),
+        ("surrogateescape", "surrogateescape", surrogateescape_errors),
+        ("surrogatepass", "surrogatepass", surrogatepass_errors),
+        ("namereplace", "namereplace_errors", namereplace_errors),
     ];
-    for (name, handler) in handlers {
+    for (error, name, handler) in handlers {
         let w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
         unsafe {
             pyre_object::dictmultiobject::w_dict_setitem_str(
-                codec_error_registry(),
-                name,
+                state.codec_error_registry.load(Ordering::Acquire),
+                error,
                 w_handler,
             );
         }

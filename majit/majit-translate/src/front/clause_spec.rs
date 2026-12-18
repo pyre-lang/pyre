@@ -8,7 +8,8 @@
 //! `Clause` refs. A call whose `generics.trait_refs` are already
 //! `TraitImpl` ids supplies the binding: the copy substitutes each
 //! depth-0 `Clause` with that ref, and a `ParentClause` of a resolved
-//! impl reads that impl's `implied_trait_refs`. Each concrete
+//! impl instantiates that impl's `implied_trait_refs` with the parent
+//! `TraitImpl`'s generic arguments (`specialize_argtype`). Each concrete
 //! instantiation is its own graph (`FunctionDesc.cachedgraph`),
 //! including a look-inside generic whose body names no `Clause`.
 //! The unspecialized body is left unchanged.
@@ -1329,14 +1330,18 @@ fn trait_impl_id(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Option<
 ///
 /// `ClassDesc.lookup` walks `basedesc` until the name is present or the
 /// chain runs out, with no fixed cutoff. Each step is `(impl id, index)`
-/// in that impl's `implied_trait_refs`. The same pair already on `path`
-/// is a cycle and stays unresolved. `FunctionDesc.cachedgraph` has no
-/// numeric depth cutoff.
+/// in that impl's `implied_trait_refs`, instantiated with the parent
+/// `TraitImpl`'s generics (`instantiate_implied_trait_ref`,
+/// `specialize_argtype`). The same pair already on `path` is a cycle and
+/// stays unresolved. `FunctionDesc.cachedgraph` has no numeric depth
+/// cutoff.
 ///
 /// Hops stay on `path`. The caller checks the resolved body before
 /// truncating: this function stops at the outer kind and does not walk
 /// `generics`, so a body that embeds the same `ParentClause` is a cycle
-/// only while the hop is still on `path`.
+/// only while the hop is still on `path`. The parent lookup's hops are
+/// dropped before the `Parent` hop is pushed, and the hop is pushed
+/// before the instantiated entry is followed.
 fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Option<Value> {
     let obj = unwrap_ref(v, llbc, path)?.clone();
     let Some(parent) = obj.get("kind").and_then(|kind| kind.get("ParentClause")) else {
@@ -1347,9 +1352,12 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
     // The parent ref is a sibling lookup, not an ancestor of the implied
     // entry: drop its hops before following `implied_trait_refs`.
     let mark = path.len();
-    let impl_id = resolve_trait_ref(pair.first()?, llbc, path)
-        .and_then(|parent_ref| trait_impl_id(&parent_ref, llbc, path));
+    let parent_ref = resolve_trait_ref(pair.first()?, llbc, path);
+    let impl_id = parent_ref
+        .as_ref()
+        .and_then(|parent_ref| trait_impl_id(parent_ref, llbc, path));
     path.truncate(mark);
+    let parent_ref = parent_ref?;
     let impl_id = impl_id?;
     if parent_on_path(path, impl_id, index) {
         return None;
@@ -1359,8 +1367,112 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
         .get(impl_id as usize)?
         .get("implied_trait_refs")?
         .as_array()?;
+    let implied =
+        instantiate_implied_trait_ref(implied.get(index as usize)?, &parent_ref, impl_id, llbc)?;
     path.push(TraitRefHop::Parent { impl_id, index });
-    resolve_trait_ref(implied.get(index as usize)?, llbc, path)
+    resolve_trait_ref(&implied, llbc, path)
+}
+
+/// Instantiate `implied` with the parent `TraitImpl`'s generic arguments.
+///
+/// `implied_trait_refs` is written in the impl binder.
+/// `specialize_argtype` / `FunctionDesc.cachedgraph` specialize that
+/// binder with the concrete arguments: an impl-level type variable or
+/// const generic becomes `generics.types` / `generics.const_generics`,
+/// and an impl-level `Clause` becomes `generics.trait_refs[i]`.
+///
+/// [`subst_vars`] runs first, then [`substitute_clauses_at`], both at
+/// binder depth 0 in [`Space::TraitRef`]. Depth 0 is the impl item. The
+/// implied ref is a `PolyTraitRef`, so `TraitParam::identity_tref_at_depth`
+/// stores the clause as `Bound(depth.incr(), id)` under `skip_binder`,
+/// and a clause nested in another `PolyTraitRef` is one step further.
+/// The walk increments on each `skip_binder` the same way
+/// [`unwrap_ref_binders`] counts layers. Types are substituted first so a
+/// `Deduplicated` body that mentions a type variable is expanded before
+/// the clause pass; the shared dedup table is not written.
+///
+/// No `generics` on the parent ref leaves `implied` unchanged. So does a
+/// match against an impl with no parameters. Argument counts that differ
+/// from the impl's `types`, `const_generics` and `trait_clauses` stay
+/// unresolved rather than half-substituted.
+fn instantiate_implied_trait_ref(
+    implied: &Value,
+    parent_ref: &Value,
+    impl_id: u64,
+    llbc: &Llbc,
+) -> Option<Value> {
+    let Some(generics) = parent_ref.pointer("/kind/TraitImpl/generics") else {
+        return Some(implied.clone());
+    };
+    let (types, const_generics) = generic_args_lists(generics);
+    let trait_refs = peel_generic_args(generics)
+        .get("trait_refs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !parent_args_match_impl(
+        llbc,
+        impl_id,
+        types.len(),
+        const_generics.len(),
+        trait_refs.len(),
+    ) {
+        return None;
+    }
+    if types.is_empty() && const_generics.is_empty() && trait_refs.is_empty() {
+        return Some(implied.clone());
+    }
+    let mut instantiated = implied.clone();
+    subst_vars(
+        &mut instantiated,
+        llbc,
+        &types,
+        &const_generics,
+        Space::TraitRef,
+        None,
+        0,
+        0,
+    );
+    substitute_clauses_at(
+        &mut instantiated,
+        llbc,
+        &trait_refs,
+        Space::TraitRef,
+        None,
+        0,
+        0,
+    );
+    Some(instantiated)
+}
+
+/// Parent `TraitImpl` argument lists against the impl's declared
+/// parameters. A missing generics lens is a non-generic row: only empty
+/// argument lists match. `trait_clauses` is the clause count;
+/// `generics.trait_refs` is that count when the clause key is absent.
+fn parent_args_match_impl(
+    llbc: &Llbc,
+    impl_id: u64,
+    n_types: usize,
+    n_consts: usize,
+    n_traits: usize,
+) -> bool {
+    let Some(lens) = llbc.trait_impl_generics(impl_id as usize) else {
+        return n_types == 0 && n_consts == 0 && n_traits == 0;
+    };
+    let declared_types = lens.types_len.unwrap_or(0) as usize;
+    let declared_consts = lens.const_generics_len.unwrap_or(0) as usize;
+    let declared_clauses = lens
+        .trait_clauses
+        .as_ref()
+        .map(Vec::len)
+        .or_else(|| {
+            lens.trait_refs
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::len)
+        })
+        .unwrap_or(0);
+    n_types == declared_types && n_consts == declared_consts && n_traits == declared_clauses
 }
 
 /// A trait ref behind its `Deduplicated` / `Value` hash-cons wrapper
@@ -5012,6 +5124,256 @@ mod tests {
         });
         assert!(
             concrete_trait_refs_or_empty(&json!({"trait_refs": [unresolved]}), &llbc).is_none()
+        );
+    }
+
+    /// `impl<T: Ord, const N: usize> Ord for Wrapper<T, N>` stores its
+    /// implied `PartialOrd` ref in the impl binder. `specialize_argtype`
+    /// / `FunctionDesc.cachedgraph` instantiate that ref with the parent
+    /// `TraitImpl`'s arguments. `TraitParam::identity_tref_at_depth`
+    /// writes the clause as `Bound(2, 0)` under the implied `PolyTraitRef`
+    /// plus the clause's own binder; the type and const variables are
+    /// `Bound(1, _)` under the implied binder alone.
+    fn parent_clause_instantiation_llbc() -> Llbc {
+        let empty = empty_generic_args();
+        let poly_clause = json!({
+            "regions": [],
+            "skip_binder": {
+                "kind": {"Clause": [{"Bound": [2, 0]}, {"regions": []}]},
+                "trait_decl_ref": {"id": 1, "generics": empty.clone()}
+            }
+        });
+        let implied_body = json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": 4,
+                    "generics": {
+                        "regions": [],
+                        "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                        "const_generics": [{"kind": {"Var": {"Bound": [1, 0]}}}],
+                        "trait_refs": [poly_clause]
+                    }
+                }
+            },
+            "trait_decl_ref": {"id": 2, "generics": empty.clone()}
+        });
+        let implied_inline = json!({
+            "regions": [],
+            "skip_binder": implied_body.clone()
+        });
+        let implied_dedup = json!({
+            "regions": [],
+            "skip_binder": {"Deduplicated": 40}
+        });
+        let builtin = json!({
+            "kind": {
+                "BuiltinOrAuto": {
+                    "builtin_data": "Sized",
+                    "parent_trait_refs": [],
+                    "types": []
+                }
+            },
+            "trait_decl_ref": {"id": 1, "generics": empty}
+        });
+        let generic_row = json!({
+            "def_id": 0,
+            "generics": {
+                "regions": [],
+                "types": [{"index": 0, "name": "T"}],
+                "const_generics": [{"index": 0, "name": "N"}],
+                "trait_clauses": [{
+                    "clause_id": 0,
+                    "origin": "WhereClauseOnImpl",
+                    "trait_": {
+                        "regions": [],
+                        "skip_binder": {
+                            "id": 1,
+                            "generics": {
+                                "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                                "const_generics": []
+                            }
+                        }
+                    }
+                }]
+            },
+            "impl_trait": {"id": 0},
+            "implied_trait_refs": [
+                implied_inline,
+                implied_dedup,
+                {"Value": [40, implied_body]}
+            ]
+        });
+        let bare_row = json!({
+            "def_id": 1,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_clauses": []
+            },
+            "impl_trait": {"id": 0},
+            "implied_trait_refs": [builtin]
+        });
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "fun_decls": [],
+                "files": [],
+                "trait_impls": [generic_row, bare_row]
+            }
+        });
+        Llbc::from_slice(file.to_string().as_bytes()).expect("parent-clause instantiation fixture")
+    }
+
+    fn parent_clause(impl_id: u64, index: u64, generics: Option<Value>) -> Value {
+        let parent = match generics {
+            Some(generics) => json!({"kind": {"TraitImpl": {"id": impl_id, "generics": generics}}}),
+            None => json!({"kind": {"TraitImpl": {"id": impl_id}}}),
+        };
+        json!({
+            "kind": {"ParentClause": [parent, index, {"regions": []}]},
+            "trait_decl_ref": {"id": 2, "generics": empty_generic_args()}
+        })
+    }
+
+    fn resolved_generics<'a>(resolved: &'a Value) -> &'a Value {
+        resolved
+            .pointer("/kind/TraitImpl/generics")
+            .expect("resolved TraitImpl generics")
+    }
+
+    #[test]
+    fn parent_clause_instantiates_implied_with_parent_generics() {
+        let llbc = parent_clause_instantiation_llbc();
+        let lens = llbc.trait_impl_generics(0).expect("generic impl lens");
+        assert_eq!(lens.types_len, Some(1));
+        assert_eq!(lens.const_generics_len, Some(1));
+        assert_eq!(lens.trait_clauses.as_ref().map(Vec::len), Some(1));
+        assert!(
+            llbc.dedup_trait_body(40).is_some(),
+            "id 40 is the implied TraitImpl body"
+        );
+        let shared = llbc.dedup_trait_body(40).expect("id 40").clone();
+
+        let i64 = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let n4 = usize_const("4");
+        let empty = empty_generic_args();
+        let evidence = json!({
+            "kind": {"TraitImpl": {"id": 7, "generics": empty.clone()}},
+            "trait_decl_ref": {"id": 3, "generics": empty}
+        });
+        let concrete_args = json!({
+            "regions": [],
+            "types": [i64.clone()],
+            "const_generics": [n4.clone()],
+            "trait_refs": [evidence.clone()]
+        });
+        let assert_instantiated = |resolved: &Value, what: &str| {
+            let generics = resolved_generics(resolved);
+            assert_eq!(
+                generics.pointer("/types/0"),
+                Some(&i64),
+                "{what} type: {generics}"
+            );
+            assert_eq!(
+                generics.pointer("/const_generics/0"),
+                Some(&n4),
+                "{what} const: {generics}"
+            );
+            assert_eq!(
+                generics.pointer("/trait_refs/0"),
+                Some(&evidence),
+                "{what} clause: {generics}"
+            );
+        };
+
+        let concrete = parent_clause(0, 0, Some(concrete_args.clone()));
+        let resolved = resolve_trait_ref(&concrete, &llbc, &mut Vec::new())
+            .expect("concrete ParentClause resolves");
+        assert_instantiated(&resolved, "inline");
+        assert!(
+            trait_ref_is_closed(&concrete, &llbc),
+            "concrete parent arguments close the implied ref"
+        );
+
+        let dedup = parent_clause(0, 1, Some(concrete_args));
+        let resolved_dedup = resolve_trait_ref(&dedup, &llbc, &mut Vec::new())
+            .expect("deduped implied ref resolves");
+        assert_instantiated(&resolved_dedup, "dedup");
+        assert!(trait_ref_is_closed(&dedup, &llbc));
+        assert_eq!(
+            llbc.dedup_trait_body(40),
+            Some(&shared),
+            "substitution must not write the shared dedup body"
+        );
+
+        let open_ty = json!({"TypeVar": {"Bound": [0, 3]}});
+        let open_args = json!({
+            "regions": [],
+            "types": [open_ty.clone()],
+            "const_generics": [n4.clone()],
+            "trait_refs": [evidence.clone()]
+        });
+        let open = parent_clause(0, 0, Some(open_args));
+        let resolved_open =
+            resolve_trait_ref(&open, &llbc, &mut Vec::new()).expect("open parent still resolves");
+        assert_eq!(
+            resolved_generics(&resolved_open).pointer("/types/0"),
+            Some(&open_ty),
+            "open parent type is copied into the implied ref"
+        );
+        assert_eq!(
+            resolved_generics(&resolved_open).pointer("/trait_refs/0"),
+            Some(&evidence),
+            "the impl clause is still replaced when the type argument is open"
+        );
+        assert!(
+            !trait_ref_is_closed(&open, &llbc),
+            "an open parent argument stays not closed"
+        );
+
+        let mismatched = parent_clause(
+            0,
+            0,
+            Some(json!({
+                "regions": [],
+                "types": [i64.clone(), i64.clone()],
+                "const_generics": [usize_const("4")],
+                "trait_refs": [evidence.clone()]
+            })),
+        );
+        assert!(
+            resolve_trait_ref(&mismatched, &llbc, &mut Vec::new()).is_none(),
+            "argument counts that differ from the impl stay unresolved"
+        );
+        assert!(!trait_ref_is_closed(&mismatched, &llbc));
+
+        let bare = parent_clause(1, 0, Some(empty_generic_args()));
+        assert!(
+            resolve_trait_ref(&bare, &llbc, &mut Vec::new()).is_some(),
+            "a non-generic impl still resolves"
+        );
+        assert!(
+            trait_ref_is_closed(&bare, &llbc),
+            "a non-generic impl's implied ref stays closed"
+        );
+        let bare_without_generics = parent_clause(1, 0, None);
+        assert!(trait_ref_is_closed(&bare_without_generics, &llbc));
+
+        let generic_without_args = parent_clause(0, 0, None);
+        let unresolved = resolve_trait_ref(&generic_without_args, &llbc, &mut Vec::new())
+            .expect("missing parent generics leave the implied ref");
+        let unresolved_generics = resolved_generics(&unresolved);
+        assert_eq!(
+            unresolved_generics.pointer("/types/0/TypeVar/Bound/0"),
+            Some(&json!(1)),
+            "no parent generics leaves the impl type variable"
+        );
+        assert!(
+            !trait_ref_is_closed(&generic_without_args, &llbc),
+            "the unsubstituted implied ref is not closed"
         );
     }
 }

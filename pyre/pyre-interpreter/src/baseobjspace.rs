@@ -12193,9 +12193,14 @@ unsafe fn mutated_with(w_type: PyObjectRef, key: &str, key_absent: bool) {
         pyre_object::w_type_set_hasuserdel(w_type, true);
     }
     // typeobject.py:288-291 — walk direct subclasses recursively.
+    // `get_subclasses` returns a GC list; the host `Vec` is not traced, so
+    // its items are pinned and each is read back after the previous
+    // recursive call, which can collect on the subclasses lock.
     let subs = pyre_object::typeobject::w_type_get_subclasses(w_type, false);
-    for &w_sub in &subs {
-        mutated_with(w_sub, key, key_absent);
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&subs);
+    for i in 0..subs.len() {
+        mutated_with(roots.get(base + i), key, key_absent);
     }
 }
 
@@ -16442,7 +16447,9 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
                     ))?;
                 } else {
                     pyre_object::with_roots!(obj, value => crate::type_dict_store(obj, name, value));
-                    mutated(obj, name);
+                    // `mutated` can block on the subclasses lock, a
+                    // collection point; `obj` is read again below.
+                    pyre_object::with_roots!(obj => mutated(obj, name));
                 }
                 pyre_object::gc_hook::try_gc_write_barrier(obj as pyre_object::gc_hook::GCREF);
                 if let Some(a) = abstract_flag {

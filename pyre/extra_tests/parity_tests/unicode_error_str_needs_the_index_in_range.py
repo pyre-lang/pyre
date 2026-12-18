@@ -169,4 +169,30 @@ def unicode_error_str_null_slots_differ_from_none():
     translate_deleted_reason_spells_null()
     translate_assigned_none_reason_spells_none()
 unicode_error_str_null_slots_differ_from_none()
+
+
+# builtin_error_handler_names:
+# `test_codeccallbacks` calls the built-in handlers returned by
+# `codecs.lookup_error` but never reads their names. The registry key is the
+# bare error name; `_PyCodec_InitRegistry` names six handlers `<error>_errors`
+# and the two surrogate handlers by the bare error name. pypy3 suffixes all
+# eight, so this section diverges from it on those two.
+def builtin_error_handler_names():
+    import codecs
+
+    for error, expected in (
+        ("strict", "strict_errors"),
+        ("ignore", "ignore_errors"),
+        ("replace", "replace_errors"),
+        ("xmlcharrefreplace", "xmlcharrefreplace_errors"),
+        ("backslashreplace", "backslashreplace_errors"),
+        ("surrogateescape", "surrogateescape"),
+        ("surrogatepass", "surrogatepass"),
+        ("namereplace", "namereplace_errors"),
+    ):
+        name = codecs.lookup_error(error).__name__
+        assert name == expected, (error, name)
+
+
+builtin_error_handler_names()
 print('OK')
