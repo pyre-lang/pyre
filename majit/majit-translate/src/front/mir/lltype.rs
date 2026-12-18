@@ -3523,19 +3523,27 @@ pub(in crate::front::mir) fn one_level_pointer_pointee<'a>(
     node: &'a serde_json::Value,
     llbc: &'a Llbc,
 ) -> Option<std::borrow::Cow<'a, serde_json::Value>> {
-    use std::borrow::Cow;
     // `type T = *mut U` is its own `TypeDecl` (`kind: Alias`). Charon
     // names the alias at use sites (`PyObjectRef`), so a transparent
     // handle field is an `Adt` of the alias until this peel. Then the
     // pointee's `gc_struct_ids` entry decides `history.getkind`.
     // A generic alias substitutes the use site into the body. The child
     // of that denoted pointer is `TO` (`lltype.Ptr`).
-    let peeled = type_node_peel_aliases_subst(node, llbc)?;
-    match peeled {
-        Cow::Borrowed(peeled) => one_level_pointer_child(peeled, llbc).map(Cow::Borrowed),
-        Cow::Owned(peeled) => {
-            one_level_pointer_child(&peeled, llbc).map(|child| Cow::Owned(child.clone()))
-        }
+    peeled_alias_child(node, llbc, one_level_pointer_child)
+}
+
+/// `child` of `node` after [`type_node_peel_aliases_subst`]: borrowed from
+/// `llbc` when no alias hop substituted, cloned out of the substituted
+/// tree when one did. `None` on an arity mismatch or when `child` is.
+fn peeled_alias_child<'a>(
+    node: &'a serde_json::Value,
+    llbc: &'a Llbc,
+    child: for<'x> fn(&'x serde_json::Value, &'x Llbc) -> Option<&'x serde_json::Value>,
+) -> Option<std::borrow::Cow<'a, serde_json::Value>> {
+    use std::borrow::Cow;
+    match type_node_peel_aliases_subst(node, llbc)? {
+        Cow::Borrowed(peeled) => child(peeled, llbc).map(Cow::Borrowed),
+        Cow::Owned(peeled) => child(&peeled, llbc).map(|child| Cow::Owned(child.clone())),
     }
 }
 
@@ -3788,11 +3796,17 @@ pub(in crate::front::mir) fn flavor_raw_adt_node(
 /// (`deref_cast_root`); [`one_word_pointer_bank_pointee`] peels those for
 /// the int/pointer bank only. A fat pointer (`&dyn`, `&[T]`, `&str`,
 /// `Box<dyn>`) is not one word.
+///
+/// The `Atomic` / `AtomicPtr` fallback peels with
+/// [`type_node_peel_aliases_subst`]. A generic alias denotes its concrete
+/// underlying type (`lltype.Typedef`), so `type A<T> = AtomicPtr<T>` at
+/// `A<S>` reads `S`. `Atomic<*mut T>` then reads that pointer's `TO`
+/// (`lltype.Ptr`). [`std::borrow::Cow::Borrowed`] when no hop substituted;
+/// [`std::borrow::Cow::Owned`] when one did. An arity mismatch is `None`.
 pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
     node: &'l serde_json::Value,
     llbc: &'l Llbc,
 ) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
-    use std::borrow::Cow;
     if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
         // The same substituted peel `one_level_pointer_pointee` read the
         // pointee from: `type Id<T> = T` at `Id<&[i64]>` is a borrow.
@@ -3806,7 +3820,16 @@ pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
         }
         return Some(pointee);
     }
-    let node = type_node_peel_aliases(node, llbc)?;
+    peeled_alias_child(node, llbc, atomic_leaf_pointee)
+}
+
+/// Type argument of an `Atomic` / `AtomicPtr` leaf, after alias peel.
+/// `AtomicPtr<T>` is `T` when `T` is sized. `Atomic<*mut T>` is `TO`
+/// (`lltype.Ptr`).
+fn atomic_leaf_pointee<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<&'l serde_json::Value> {
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
     let leaf = match td.item_meta.template_name().next_back()? {
@@ -3828,13 +3851,9 @@ pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
                 .first()?;
             let arg = strip_ty_indirections(arg, llbc).unwrap_or(arg);
             if leaf == "AtomicPtr" {
-                return json_ty_is_statically_sized(arg, llbc).then_some(Cow::Borrowed(arg));
+                return json_ty_is_statically_sized(arg, llbc).then_some(arg);
             }
-            arg.as_object()?
-                .get("RawPtr")?
-                .as_array()?
-                .first()
-                .map(Cow::Borrowed)
+            arg.as_object()?.get("RawPtr")?.as_array()?.first()
         }
         _ => None,
     }
@@ -3843,7 +3862,8 @@ pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
 /// Pointee of one address word for the int/pointer bank (`history.getkind`
 /// / `get_type_flag`). Same as [`one_word_pointer_pointee`], plus a thin
 /// `Arc` / `Rc` whose payload names the bank's flavor owner. The handle
-/// word is still one raw (non-GC) word.
+/// word is still one raw (non-GC) word. The `Arc` / `Rc` pointee keeps the
+/// substituted alias argument (`lltype.Typedef`).
 pub(in crate::front::mir) fn one_word_pointer_bank_pointee<'l>(
     node: &'l serde_json::Value,
     llbc: &'l Llbc,
@@ -3851,7 +3871,7 @@ pub(in crate::front::mir) fn one_word_pointer_bank_pointee<'l>(
     if let Some(pointee) = one_word_pointer_pointee(node, llbc) {
         return Some(pointee);
     }
-    type_node_thin_arc_or_rc_pointee(node, llbc).map(std::borrow::Cow::Borrowed)
+    type_node_thin_arc_or_rc_pointee(node, llbc)
 }
 
 /// Declared gckind of the struct or enum `ty` names, after one pointer peel.
@@ -9089,8 +9109,11 @@ fn registered_gc_ptr_payload_root(
     // newtype of one; the field is that pointer, and
     // `registered_gc_ptr_class_root_with` reads the GC pointee.
     // `rclass.py` `InstanceRepr.convert_const(None)` is `null_instance`.
-    let node = type_node_peel_aliases(node, llbc)?;
-    let field = type_node_peel_one_transparent_field(node, llbc)?;
+    // A generic alias denotes the concrete newtype (`lltype.Typedef`).
+    // `type_node_peel_one_transparent_field` fills the field from that
+    // node's generics (`substitute_spill_typevars`).
+    let peeled = type_node_peel_aliases_subst(node, llbc)?;
+    let field = type_node_peel_one_transparent_field(peeled.as_ref(), llbc)?;
     if !type_node_is_rustc_pointer_niche(&field, llbc) {
         return None;
     }
@@ -15616,11 +15639,23 @@ pub(in crate::front::mir) fn type_node_box_pointee<'l>(
 
 /// Thin `Arc<T>` / `Rc<T>`: one word pointing at the refcount header
 /// (`ArcInner` / `RcBox`). Fat `Arc<[T]>` / `Arc<dyn Trait>` stay out.
-fn type_node_thin_arc_or_rc_pointee<'l>(
+///
+/// [`type_node_peel_aliases_subst`] substitutes a generic alias so the
+/// sized test sees the use site (`lltype.Typedef`). `type A<T> = Arc<T>`
+/// at `A<S>` is the same thin word as `Arc<S>`. [`std::borrow::Cow::Borrowed`]
+/// when no hop substituted; [`std::borrow::Cow::Owned`] when one did. An
+/// arity mismatch is `None`.
+pub(in crate::front::mir) fn type_node_thin_arc_or_rc_pointee<'l>(
+    node: &'l serde_json::Value,
+    llbc: &'l Llbc,
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
+    peeled_alias_child(node, llbc, thin_arc_or_rc_leaf_pointee)
+}
+
+fn thin_arc_or_rc_leaf_pointee<'l>(
     node: &'l serde_json::Value,
     llbc: &'l Llbc,
 ) -> Option<&'l serde_json::Value> {
-    let node = type_node_peel_aliases(node, llbc)?;
     let def_id = adt_node_def_id(node)?;
     let td = llbc.type_by_id(def_id)?;
     let leaf = match td.item_meta.template_name().next_back()? {
@@ -21457,11 +21492,14 @@ fn intern_niche_option_payload_spelling(
         return Some(root);
     }
     let node = tyref_node(&payload, llbc)?;
-    let pointee_cow = one_level_pointer_pointee(node, llbc);
-    let pointee = pointee_cow
-        .as_deref()
-        .or_else(|| type_node_thin_arc_or_rc_pointee(node, llbc))
-        .unwrap_or(node);
+    let level_cow = one_level_pointer_pointee(node, llbc);
+    let arc_cow;
+    let pointee = if let Some(pointee) = level_cow.as_deref() {
+        pointee
+    } else {
+        arc_cow = type_node_thin_arc_or_rc_pointee(node, llbc);
+        arc_cow.as_deref().unwrap_or(node)
+    };
     let inner = intern_type_arg_payload_spelling(
         pointee,
         llbc,

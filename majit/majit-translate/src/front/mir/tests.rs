@@ -17677,6 +17677,132 @@ fn alias_subst_pointer_shape_matches_pointee() {
     );
 }
 
+/// `type A<T> = AtomicPtr<T>` at `A<i64>` denotes `i64`, the same pointee
+/// as `AtomicPtr<i64>` (`lltype.Typedef`). The bank reads that same word.
+#[test]
+fn alias_subst_atomic_ptr_leaf_matches_direct() {
+    use std::borrow::Cow;
+
+    let concrete = i64_ty();
+    let atomic_ptr = type_decl_struct(0, &["core", "sync", "atomic", "AtomicPtr"], vec![]);
+    let direct_llbc = llbc_with_types("fixture", vec![atomic_ptr.clone()], vec![]);
+    let direct = named_adt(0, vec![concrete.clone()]);
+    let direct_pointee =
+        super::one_word_pointer_pointee(&direct, &direct_llbc).expect("AtomicPtr<i64>");
+    assert_eq!(direct_pointee.as_ref(), &concrete);
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "A"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let alias_llbc = llbc_with_types("fixture", vec![atomic_ptr, alias], vec![]);
+    let aliased = named_adt(1, vec![concrete]);
+    let aliased_pointee =
+        super::one_word_pointer_pointee(&aliased, &alias_llbc).expect("A<i64> = AtomicPtr<T>");
+    assert!(matches!(aliased_pointee, Cow::Owned(_)));
+    assert_eq!(aliased_pointee.as_ref(), direct_pointee.as_ref());
+    assert_eq!(
+        super::one_word_pointer_bank_pointee(&aliased, &alias_llbc)
+            .expect("bank A<i64>")
+            .as_ref(),
+        super::one_word_pointer_bank_pointee(&direct, &direct_llbc)
+            .expect("bank AtomicPtr<i64>")
+            .as_ref()
+    );
+}
+
+/// `type A<T> = Atomic<*mut T>` at `A<i64>` denotes `i64`, the `TO` of
+/// that pointer (`lltype.Ptr`, `lltype.Typedef`), the same pointee as
+/// `Atomic<*mut i64>`.
+#[test]
+fn alias_subst_atomic_raw_leaf_matches_direct() {
+    use std::borrow::Cow;
+
+    let concrete = i64_ty();
+    let atomic = type_decl_struct(0, &["core", "sync", "atomic", "Atomic"], vec![]);
+    let direct = named_adt(0, vec![alias_raw_mut(concrete.clone())]);
+    let direct_llbc = llbc_with_types("fixture", vec![atomic.clone()], vec![]);
+    let direct_pointee =
+        super::one_word_pointer_pointee(&direct, &direct_llbc).expect("Atomic<*mut i64>");
+    assert_eq!(direct_pointee.as_ref(), &concrete);
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "A"],
+        &["T"],
+        0,
+        named_adt(0, vec![alias_raw_mut(holder_type_var())]),
+    );
+    let alias_llbc = llbc_with_types("fixture", vec![atomic, alias], vec![]);
+    let aliased = named_adt(1, vec![concrete]);
+    let aliased_pointee =
+        super::one_word_pointer_pointee(&aliased, &alias_llbc).expect("A<i64> = Atomic<*mut T>");
+    assert!(matches!(aliased_pointee, Cow::Owned(_)));
+    assert_eq!(aliased_pointee.as_ref(), direct_pointee.as_ref());
+    assert_eq!(
+        super::one_word_pointer_bank_pointee(&aliased, &alias_llbc)
+            .expect("bank A<i64>")
+            .as_ref(),
+        super::one_word_pointer_bank_pointee(&direct, &direct_llbc)
+            .expect("bank Atomic<*mut i64>")
+            .as_ref()
+    );
+}
+
+fn alias_subst_arc_or_rc_leaf(path: &[&str], label: &str) {
+    use std::borrow::Cow;
+
+    let concrete = i64_ty();
+    let decl = type_decl_struct(0, path, vec![]);
+    let direct_llbc = llbc_with_types("fixture", vec![decl.clone()], vec![]);
+    let direct = named_adt(0, vec![concrete.clone()]);
+    let direct_pointee = super::type_node_thin_arc_or_rc_pointee(&direct, &direct_llbc)
+        .unwrap_or_else(|| panic!("{label}<i64>"));
+    assert_eq!(direct_pointee.as_ref(), &concrete, "{label}<i64>");
+    let alias = type_decl_generic_alias(
+        1,
+        &["fixture", "A"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let alias_llbc = llbc_with_types("fixture", vec![decl, alias], vec![]);
+    let aliased = named_adt(1, vec![concrete]);
+    let aliased_pointee = super::type_node_thin_arc_or_rc_pointee(&aliased, &alias_llbc)
+        .unwrap_or_else(|| panic!("A<i64> = {label}<T>"));
+    assert!(
+        matches!(aliased_pointee, Cow::Owned(_)),
+        "{label} alias owns the substituted argument"
+    );
+    assert_eq!(aliased_pointee.as_ref(), direct_pointee.as_ref(), "{label}");
+    assert_eq!(
+        super::one_word_pointer_bank_pointee(&aliased, &alias_llbc)
+            .unwrap_or_else(|| panic!("bank A = {label}"))
+            .as_ref(),
+        super::one_word_pointer_bank_pointee(&direct, &direct_llbc)
+            .unwrap_or_else(|| panic!("bank {label}"))
+            .as_ref(),
+        "bank {label}"
+    );
+}
+
+/// `type A<T> = Arc<T>` at `A<i64>` is a thin `Arc<i64>` (`lltype.Typedef`),
+/// the same pointee `type_node_thin_arc_or_rc_pointee` and
+/// `one_word_pointer_bank_pointee` read for `Arc<i64>`.
+#[test]
+fn alias_subst_arc_leaf_matches_direct() {
+    alias_subst_arc_or_rc_leaf(&["alloc", "sync", "Arc"], "Arc");
+}
+
+/// `type A<T> = Rc<T>` at `A<i64>` is a thin `Rc<i64>` (`lltype.Typedef`),
+/// the same pointee `type_node_thin_arc_or_rc_pointee` and
+/// `one_word_pointer_bank_pointee` read for `Rc<i64>`.
+#[test]
+fn alias_subst_rc_leaf_matches_direct() {
+    alias_subst_arc_or_rc_leaf(&["alloc", "rc", "Rc"], "Rc");
+}
+
 /// `type P<T> = *mut T` at `P<GCREFOpaque>` is `llmemory.GCREF`
 /// (`lltype.Ptr` of `GCREFOpaque`), the same word as `*mut GCREFOpaque`.
 #[test]
