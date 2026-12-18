@@ -181,10 +181,12 @@ pub(crate) fn rewire_signed_saturating_ovf(
         .cloned()
         .map(LinkArg::Value)
         .collect();
-    let ovf_etype = graph.alloc_value_var();
+    let catch_exitcase = overflowerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let ovf_evalue = graph.alloc_value_var();
-    let mut overflow_link = Link::new_mixed(overflow_args, sign_bb, Some(overflowerror_exitcase()));
-    overflow_link.last_exception = Some(LinkArg::Value(ovf_etype));
+    let mut overflow_link = Link::new_mixed(overflow_args, sign_bb, Some(catch_exitcase));
+    overflow_link.last_exception = Some(last_exception);
     overflow_link.last_exc_value = Some(LinkArg::Value(ovf_evalue));
 
     let block_a = graph.block_mut(a_id);
@@ -739,7 +741,7 @@ fn rewire_one_saturating_sub_site(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::CallTarget;
+    use crate::model::{CallTarget, ExitCase, LinkArg};
 
     fn add_site(result_var: Variable, signed: bool) -> SaturatingAddSite {
         SaturatingAddSite {
@@ -931,6 +933,26 @@ mod tests {
             "A closes with LastException"
         );
         assert_eq!(g.blocks[a.0].exits.len(), 2);
+        let overflow = g.blocks[a.0]
+            .exits
+            .iter()
+            .find(|link| link.exitcase == Some(crate::model::overflowerror_exitcase()))
+            .expect("except OverflowError");
+        let last_exception = overflow
+            .last_exception
+            .as_ref()
+            .expect("OverflowError last_exception extra");
+        let ExitCase::Const(cv) = overflow.exitcase.as_ref().expect("OverflowError exitcase")
+        else {
+            panic!("OverflowError exitcase is Const");
+        };
+        match last_exception {
+            LinkArg::Const(c) => assert_eq!(
+                &c.value, cv,
+                "OverflowError last_exception is Constant(case)"
+            ),
+            other => panic!("OverflowError last_exception is Constant(case), got {other:?}"),
+        }
         let mins = g
             .blocks
             .iter()

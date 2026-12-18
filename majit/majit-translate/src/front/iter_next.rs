@@ -1960,7 +1960,6 @@ fn rewire_one_next_site(
     // propagation edge to `exceptblock` is synthesised (preserving the
     // front graph's "exceptblock edges == MIR unwind terminators"
     // invariant).
-    let stop_etype = graph.alloc_value_var();
     let stop_evalue = graph.alloc_value_var();
     // Derive the low-level exit case for the typed `StopIteration` link in
     // the front, exactly as `SwitchInt` (`mir.rs`) and `set_branch`
@@ -1971,9 +1970,12 @@ fn rewire_one_next_site(
     // otherwise reach the codewriter with an unset case.  The
     // `Constant(HostObject(class))` the exitcase carries is the shape
     // `assembler::emit_llexitcase` encodes via `identity_id()`.
-    let mut stopiter_link = Link::new_mixed(none_args, none_target, Some(stopiteration_exitcase()))
+    let catch_exitcase = stopiteration_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
+    let mut stopiter_link = Link::new_mixed(none_args, none_target, Some(catch_exitcase))
         .with_llexitcase_from_exitcase();
-    stopiter_link.last_exception = Some(LinkArg::Value(stop_etype));
+    stopiter_link.last_exception = Some(last_exception);
     stopiter_link.last_exc_value = Some(LinkArg::Value(stop_evalue));
 
     if from_utf8 && enumerate_site.is_none() && aggregate_payload && payload_positions.len() == 1 {
@@ -2010,6 +2012,7 @@ fn rewire_one_next_site(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ExitCase, LinkArg};
 
     /// A graph holding just the `iter` op the fold anchors on, over a
     /// container that is either the `range()` builtin's result or an
@@ -2753,6 +2756,26 @@ mod tests {
                 Some(ExitSwitch::LastException),
                 "recast_none={recast_none}: rewritten next closes with LastException"
             );
+            let stopiter = next_block
+                .exits
+                .iter()
+                .find(|link| link.exitcase == Some(stopiteration_exitcase()))
+                .expect("except StopIteration");
+            let last_exception = stopiter
+                .last_exception
+                .as_ref()
+                .expect("StopIteration last_exception extra");
+            let ExitCase::Const(cv) = stopiter.exitcase.as_ref().expect("StopIteration exitcase")
+            else {
+                panic!("StopIteration exitcase is Const");
+            };
+            match last_exception {
+                LinkArg::Const(c) => assert_eq!(
+                    &c.value, cv,
+                    "StopIteration last_exception is Constant(case)"
+                ),
+                other => panic!("StopIteration last_exception is Constant(case), got {other:?}"),
+            }
         }
     }
 

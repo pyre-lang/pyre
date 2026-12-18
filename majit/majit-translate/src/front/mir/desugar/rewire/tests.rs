@@ -2115,6 +2115,70 @@ fn raising_result_and_then_calls_the_closure_as_a_raising_call() {
 }
 
 #[test]
+fn raising_and_then_copies_constant_last_exception() {
+    let mut fixture = raising_combinator("and_then", None, true, false);
+    let overflow = crate::model::overflowerror_exitcase();
+    let last_exception = crate::model::last_exception_for_exitcase(&overflow, || {
+        panic!("OverflowError last_exception is Constant(case)")
+    });
+    let combinator = fixture
+        .graph
+        .blocks
+        .iter_mut()
+        .find(|b| {
+            b.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call { target: CallTarget::Method { name, .. }, .. } if name == "and_then"
+                )
+            })
+        })
+        .expect("and_then");
+    let raise = combinator
+        .exits
+        .iter_mut()
+        .find(|link| link.last_exception.is_some())
+        .expect("raise");
+    let old_exc = raise.last_exception.clone();
+    let old_evalue = raise.last_exc_value.clone();
+    for arg in &mut raise.args {
+        if Some(&*arg) == old_exc.as_ref() {
+            *arg = last_exception.clone();
+        }
+    }
+    raise.last_exception = Some(last_exception.clone());
+    raise.exitcase = Some(overflow);
+    let site = raising_site(
+        super::DiscCombinator::ResultAndThen,
+        &mut fixture,
+        None,
+        None,
+    );
+    assert_eq!(rewire_raising(&mut fixture, site), 1);
+    let raise = fixture.graph.blocks[fixture.n.0]
+        .exits
+        .iter()
+        .find(|link| link.last_exception.is_some())
+        .expect("copied raise");
+    assert_eq!(raise.last_exception.as_ref(), Some(&last_exception));
+    assert!(matches!(raise.last_exc_value, Some(LinkArg::Value(_))));
+    assert_ne!(raise.last_exc_value.as_ref(), old_evalue.as_ref());
+    if let Some(evalue) = raise.last_exc_value.as_ref() {
+        assert!(
+            raise.args.iter().any(|arg| arg == evalue),
+            "copied args carry the reminted last_exc_value"
+        );
+    }
+    let ExitCase::Const(cv) = raise.exitcase.as_ref().expect("copied exitcase") else {
+        panic!("copied raise exitcase is Const");
+    };
+    match raise.last_exception.as_ref() {
+        Some(LinkArg::Const(c)) => assert_eq!(&c.value, cv),
+        other => panic!("copied last_exception is Constant(case), got {other:?}"),
+    }
+}
+
+#[test]
 fn raising_result_and_then_calls_the_function_item_as_a_raising_call() {
     let path: &[&str] = &["test", "step"];
     let mut fixture = raising_combinator("and_then", Some(path), true, false);

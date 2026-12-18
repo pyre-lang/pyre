@@ -1060,15 +1060,13 @@ impl<'a> GraphFlattener<'a> {
         // dst is always `Register` (Variable inputarg).
         let mut lst: Vec<(RegOrConst, Register)> = Vec::with_capacity(link.args.len());
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-            // `flatten.py insert_renamings`: skip only a Variable identical to
-            // `link.last_exception` / `link.last_exc_value`. A Constant is
-            // never those extras (`as_variable()` is None); comparing that
-            // None against a missing extra would drop a merge const.
-            let src_var = v.as_variable();
-            if src_var.is_some()
-                && (link.last_exception.as_ref().and_then(LinkArg::as_variable) == src_var
-                    || link.last_exc_value.as_ref().and_then(LinkArg::as_variable) == src_var)
-            {
+            // `flatten.py` `insert_renamings`: skip `v` that is
+            // `link.last_exception` or `link.last_exc_value`, Constant
+            // included. `generate_last_exc` uses the same
+            // `Some(v) == link.last_exception.as_ref()` comparison to
+            // write that extra's destination. A link with no extras
+            // (`None`) keeps merge constants (`Some(v) == None` is false).
+            if Some(v) == link.last_exception.as_ref() || Some(v) == link.last_exc_value.as_ref() {
                 continue;
             }
             // `flatten.py insert_renamings`: `v.concretetype is not
@@ -2920,6 +2918,32 @@ mod tests {
                 dst: int_reg(1),
                 src: RegOrConst::Const(Constant::new(ConstValue::Int(1_000_000))),
             }]
+        );
+    }
+
+    #[test]
+    fn insert_renamings_skips_constant_last_exception() {
+        let mut graph = FunctionGraph::new("renamings_test");
+        let vars: Vec<crate::flowspace::model::Variable> = (0..3)
+            .map(|_| graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed))
+            .collect();
+        let last_exception = LinkArg::Const(Constant::new(ConstValue::builtin("OverflowError")));
+        let other = LinkArg::Value(vars[1].clone());
+        let link = Link::new_mixed(vec![last_exception.clone(), other], BlockId(0), None)
+            .extravars(Some(last_exception), None);
+        let target_input_vars = vec![vars[0].clone(), vars[2].clone()];
+        let regallocs = identity_regallocs_from_vars(&vars, 3);
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.insert_renamings(&link, &target_input_vars);
+        assert_eq!(
+            f.ssarepr.insns,
+            vec![
+                FlatOp::Move {
+                    dst: int_reg(2),
+                    src: RegOrConst::Reg(int_reg(1)),
+                },
+                FlatOp::LastException { dst: int_reg(0) },
+            ]
         );
     }
 
