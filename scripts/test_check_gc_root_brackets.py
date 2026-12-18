@@ -127,6 +127,63 @@ class GcRootParseTests(unittest.TestCase):
     def test_module_is_a_subject(self) -> None:
         self.assertTrue(any("pyre-module" in path for path in CHECKER.SUBJECTS))
 
+    def test_site_lines_name_unbracketed_and_tier15_calls(self) -> None:
+        report = INTERPRETER_WITH_FRAMES + (
+            "       unbracketed call: pyre/pyre-interpreter/src/module/_codecs/mod.rs:701"
+            "  pyre_interpreter::module::_codecs::register_builtin_error_handlers"
+            "  across codec_error_registry  live_non_arg=['w_handler'] live_arg=[]\n"
+            "       unbracketed call: pyre/pyre-interpreter/src/baseobjspace.rs:16445"
+            "  pyre_interpreter::baseobjspace::object_setattr"
+            "  across mutated  live_non_arg=['obj'] live_arg=[]\n"
+            "       tier 1.5 call: pyre/pyre-interpreter/src/module/_codecs/mod.rs:701"
+            "  pyre_interpreter::module::_codecs::register_builtin_error_handlers"
+            "  across codec_error_registry  movable-use=['w_handler']\n"
+        )
+        got = CHECKER.parse(report)
+        self.assertEqual(
+            got["unbracketed_sites"],
+            [
+                (
+                    "pyre_interpreter::module::_codecs::register_builtin_error_handlers"
+                    "  across codec_error_registry"
+                    "  at pyre/pyre-interpreter/src/module/_codecs/mod.rs:701"
+                ),
+                (
+                    "pyre_interpreter::baseobjspace::object_setattr"
+                    "  across mutated"
+                    "  at pyre/pyre-interpreter/src/baseobjspace.rs:16445"
+                ),
+            ],
+        )
+        self.assertEqual(
+            got["tier15_sites"],
+            [
+                (
+                    "pyre_interpreter::module::_codecs::register_builtin_error_handlers"
+                    "  across codec_error_registry"
+                    "  at pyre/pyre-interpreter/src/module/_codecs/mod.rs:701"
+                ),
+            ],
+        )
+
+    def test_compare_prints_sites_on_fail(self) -> None:
+        got = measured(
+            tier15_calls=1,
+            unbracketed_calls=2,
+            unbracketed_sites=[
+                "f  across codec_error_registry  at a.rs:1",
+                "g  across mutated  at b.rs:2",
+            ],
+            tier15_sites=["f  across codec_error_registry  at a.rs:1"],
+        )
+        want = measured()
+        text, rc = run_compare(got, want)
+        self.assertEqual(rc, 1)
+        self.assertIn("across codec_error_registry  at a.rs:1", text)
+        self.assertIn("across mutated  at b.rs:2", text)
+        self.assertNotIn("unbracketed_sites", text)
+        self.assertNotIn("tier15_sites", text)
+
 
 class RealReportParseTests(unittest.TestCase):
     def test_interpreter_with_frames_parses_each_new_column(self) -> None:

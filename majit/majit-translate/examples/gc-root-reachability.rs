@@ -890,6 +890,27 @@ fn main() {
             found.len(),
             by_fn.len()
         );
+        // Named even at zero-count columns: the gate holds `unbracketed_calls`
+        // and `tier15_calls` at zero, and a count without the site is not a
+        // work item. Printed after the tally so `check-gc-root-brackets.py`
+        // can still read that line positionally.
+        let mut unbracketed_sites: Vec<&liveness::Finding> = found.iter().collect();
+        unbracketed_sites.sort_by(|a, b| a.func_name.cmp(&b.func_name).then(a.line.cmp(&b.line)));
+        for f in &unbracketed_sites {
+            println!(
+                "       unbracketed call: {}:{}  {}  across {}  live_non_arg={:?} live_arg={:?}",
+                if f.file.is_empty() {
+                    "<unknown>"
+                } else {
+                    f.file.as_str()
+                },
+                f.line,
+                f.func_name,
+                f.callee_name.rsplit("::").next().unwrap_or(&f.callee_name),
+                f.live_non_arg,
+                f.live_arg
+            );
+        }
         // Same resolved scan as above, with host `alloc_nursery_typed` /
         // `alloc_oldgen_typed` treated as collecting. Those twins do not
         // collect today; this line is the "if host malloc collected"
@@ -1082,6 +1103,20 @@ fn main() {
             tier15.len(),
             t15_fns.len()
         );
+        for f in &tier15 {
+            println!(
+                "       tier 1.5 call: {}:{}  {}  across {}  movable-use={:?}",
+                if f.file.is_empty() {
+                    "<unknown>"
+                } else {
+                    f.file.as_str()
+                },
+                f.line,
+                f.func_name,
+                f.callee_name.rsplit("::").next().unwrap_or(&f.callee_name),
+                f.movable_use
+            );
+        }
         let t15_conservative = found_conservative
             .iter()
             .filter(|f| !seeds.contains(&f.callee_id) && !f.movable_use.is_empty())

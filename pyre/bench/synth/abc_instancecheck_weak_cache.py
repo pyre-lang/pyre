@@ -7,13 +7,19 @@
 # A `register` partway through discards every negative cache by bumping the
 # invalidation counter, so the second half re-walks and refills rather than
 # reading the entries the first half recorded.  Deterministic.
+#
+# `decay=0` pins JitCounter.decay_all_counters, which runs after every 32
+# minor collections: where it lands follows the nursery size and the
+# allocation volume, so guard_failures did too (wasm 391 at the 4MB nursery
+# pin, 401 next to it).  With it pinned the count is one value at every
+# nursery size on every backend.
 import collections.abc as cabc
 from abc import ABCMeta
 
 try:
     import pypyjit
 
-    pypyjit.set_param("threshold=20,function_threshold=20")
+    pypyjit.set_param("threshold=20,function_threshold=20,decay=0")
 except ImportError:
     pass
 

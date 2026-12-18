@@ -319,6 +319,27 @@ def run_analysis(host_malloc_json: str | None = None) -> dict:
     return got
 
 
+# Site lines the analysis prints under the unbracketed / tier-1.5 tallies.
+# Optional: a fixture without them is still a valid report; the gate names
+# the calls when the analyser emitted them.
+UNBRACKETED_SITE = re.compile(
+    r"unbracketed call: (?P<file>\S+):(?P<line>\d+)\s+(?P<func>\S+)\s+across (?P<callee>\S+)"
+)
+TIER15_SITE = re.compile(
+    r"tier 1\.5 call: (?P<file>\S+):(?P<line>\d+)\s+(?P<func>\S+)\s+across (?P<callee>\S+)"
+)
+
+
+def format_site(m: re.Match[str]) -> str:
+    return f"{m['func']}  across {m['callee']}  at {m['file']}:{m['line']}"
+
+
+def parse_sites(report: str) -> tuple[list[str], list[str]]:
+    unbracketed = [format_site(m) for m in UNBRACKETED_SITE.finditer(report)]
+    tier15 = [format_site(m) for m in TIER15_SITE.finditer(report)]
+    return unbracketed, tier15
+
+
 def parse(report: str) -> dict:
     """Read the numbers, and refuse to report a clean run over an empty read.
 
@@ -362,6 +383,9 @@ def parse(report: str) -> dict:
             got[key] = int(m.group("v"))
             if "w" in m.groupdict() and m.group("w") is not None:
                 got[key + "_fns"] = int(m.group("w"))
+    unbracketed_sites, tier15_sites = parse_sites(report)
+    got["unbracketed_sites"] = unbracketed_sites
+    got["tier15_sites"] = tier15_sites
     return got
 
 
@@ -564,8 +588,12 @@ def main() -> int:
 
     if args.update:
         # Only this platform's entry: the others were measured on artefacts
-        # this run never saw and are not ours to rewrite.
-        recorded[key] = got
+        # this run never saw and are not ours to rewrite. Site lists are
+        # diagnostic names of the count columns, not ratchet values.
+        recorded[key] = {
+            k: v for k, v in got.items()
+            if k not in ("unbracketed_sites", "tier15_sites")
+        }
         BASELINE.write_text(json.dumps(recorded, indent=2, sort_keys=True) + "\n")
         print(f"wrote {BASELINE.relative_to(ROOT)} [{key}]")
         for k in sorted(got):
@@ -597,6 +625,16 @@ def compare(got: dict, want: dict) -> int:
     main is fixed on main.
     """
     got = dict(got)
+    unbracketed_sites = got.pop("unbracketed_sites", [])
+    tier15_sites = got.pop("tier15_sites", [])
+    if unbracketed_sites:
+        print("  unbracketed calls:")
+        for site in unbracketed_sites:
+            print(f"    {site}")
+    if tier15_sites:
+        print("  tier15 calls:")
+        for site in tier15_sites:
+            print(f"    {site}")
     for k in sorted(got):
         if k not in want:
             mark = "   (unrecorded)"
@@ -652,6 +690,14 @@ def compare(got: dict, want: dict) -> int:
         print("\nFAIL")
         for b in bad:
             print(f"  - {b}")
+        if unbracketed_sites:
+            print("  unbracketed calls:")
+            for site in unbracketed_sites:
+                print(f"    {site}")
+        if tier15_sites:
+            print("  tier15 calls:")
+            for site in tier15_sites:
+                print(f"    {site}")
         return 1
     print("\nOK — invariants at zero, backlog not raised.")
     return 0
