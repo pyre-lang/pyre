@@ -7311,8 +7311,10 @@ fn build_function(
             guard_idx: fail_index_base + bridge.source_fail_index,
             inputargs: &bridge.inputargs,
             // Blocks open in reverse attach order, making region 0 of each
-            // family innermost. The guard `if` contributes the final +1 in
-            // `emit_guard_if_exit`.
+            // family innermost. The enclosing frame the exit sits in
+            // contributes the final +1: the failing `if` in
+            // `emit_guard_if_exit`, or GuardNonnullClass's `$ok` block in
+            // `emit_guard_exit_after_fail_block`.
             region_ordinal: if region < body_region_count {
                 region as u32
             } else {
@@ -8233,7 +8235,7 @@ fn build_function(
                 );
                 guard_idx += 1;
             }
-            OpCode::GuardClass | OpCode::GuardNonnullClass => {
+            OpCode::GuardClass => {
                 // x86/assembler.py _cmp_guard_class:
                 //   offset = self.cpu.vtable_offset
                 //   if offset is not None: CMP(mem(loc_ptr, offset), classptr)
@@ -8242,60 +8244,19 @@ fn build_function(
                 //       expected_typeid = gc_ll_descr.
                 //           get_typeid_from_classptr_if_gcremovetypeptr(...)
                 //       _cmp_guard_gc_type(loc_ptr, ImmedLoc(expected_typeid))
-                if let Some(off_usize) = vtable_offset {
-                    let off = off_usize as u64;
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    sink.i32_wrap_i64(); // struct ptr (i64) → i32 address
-                    // The typeptr (`ob_type`) is a pointer-width field: 4
-                    // bytes on wasm32. Reading it as i64 would fold in the
-                    // following field's bytes and never match the class
-                    // immediate. Load 4 bytes and zero-extend.
-                    sink.i64_load32_u(memarg(off, 2));
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
-                    sink.i64_ne();
-                } else {
-                    // x86/assembler.py `_cmp_guard_class` hands the
-                    // gcremovetypeptr case to `_cmp_guard_gc_type`, whose
-                    // layout keeps the type id in the object's first word.
-                    // majit keeps it in the GC header word placed immediately
-                    // before the payload — the lower `TYPE_ID_BITS` of
-                    // `majit_gc::header::GcHeader`'s `tid_and_flags`, the
-                    // address the `GuardGcType`, `GuardIsObject` and
-                    // `GuardSubclass` arms read. Under that layout `obj[0]` is
-                    // a payload field, so comparing it against a type id
-                    // answers a different question.
-                    //
-                    // Reading the header instead is not enough on its own
-                    // here: this arm evaluates the class compare
-                    // unconditionally and ORs the null test in afterwards, so
-                    // for a NULL receiver `obj - GcHeader::SIZE` addresses
-                    // below linear memory and traps instead of failing the
-                    // guard — `genop_guard_guard_nonnull_class` avoids that
-                    // with a forward jump this arm does not have. Decline: a
-                    // frontend that emits GUARD_CLASS configures the vtable
-                    // offset (pyre passes `OB_TYPE_OFFSET`), so no trace pays
-                    // for the decline.
-                    return Err(BackendError::Unsupported(format!(
-                        "wasm backend: {:?} with cpu.vtable_offset = None \
-                         (gcremovetypeptr) is unsupported; the type id lives \
-                         in the GC header and this arm has no null-safe \
-                         header compare",
-                        op.opcode
-                    )));
-                }
-                if op.opcode == OpCode::GuardNonnullClass {
-                    // x86/assembler.py genop_guard_guard_nonnull_class wraps
-                    // `_cmp_guard_class` in `CMP(ptr, 1)` plus a forward `B`
-                    // jump, so a NULL receiver reaches the guard already
-                    // failing and never has its class read. Here the class
-                    // compare above has already run — harmlessly, since the
-                    // only shape this arm lowers reads the vtable offset, and
-                    // a NULL receiver puts that read inside the first page —
-                    // so the guard's answer is the disjunction.
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    sink.i64_eqz();
-                    sink.i32_or();
-                }
+                let Some(off_usize) = vtable_offset else {
+                    return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
+                };
+                let off = off_usize as u64;
+                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                sink.i32_wrap_i64(); // struct ptr (i64) → i32 address
+                // The typeptr (`ob_type`) is a pointer-width field: 4
+                // bytes on wasm32. Reading it as i64 would fold in the
+                // following field's bytes and never match the class
+                // immediate. Load 4 bytes and zero-extend.
+                sink.i64_load32_u(memarg(off, 2));
+                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                sink.i64_ne();
                 emit_guard_if_exit(
                     &mut sink,
                     value_types,
@@ -8303,6 +8264,40 @@ fn build_function(
                     op,
                     block_exit_depth,
                     guard_dispatch,
+                );
+                guard_idx += 1;
+            }
+            OpCode::GuardNonnullClass => {
+                // x86/assembler.py genop_guard_guard_nonnull_class:
+                //   CMP(ptr, 1); forward JB to the failure path;
+                //   _cmp_guard_class; success CC is E (class matches).
+                // A NULL receiver never has its class word read. The wasm
+                // shape is the same skip: `$fail` on eqz, `$ok` on class
+                // match, and one shared exit body after the inner block.
+                let Some(off_usize) = vtable_offset else {
+                    return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
+                };
+                let off = off_usize as u64;
+                let ptr = op.arg(0).to_opref();
+                let class = op.arg(1).to_opref();
+                emit_guard_exit_after_fail_block(
+                    &mut sink,
+                    value_types,
+                    guard_idx,
+                    op,
+                    block_exit_depth,
+                    guard_dispatch,
+                    |sink, value_types| {
+                        emit_resolve(sink, value_types, ptr);
+                        sink.i64_eqz();
+                        sink.br_if(0);
+                        emit_resolve(sink, value_types, ptr);
+                        sink.i32_wrap_i64();
+                        sink.i64_load32_u(memarg(off, 2));
+                        emit_resolve(sink, value_types, class);
+                        sink.i64_eq();
+                        sink.br_if(1);
+                    },
                 );
                 guard_idx += 1;
             }
@@ -12608,6 +12603,58 @@ fn emit_guard_if_exit(
     sink.end();
 }
 
+/// GuardNonnullClass skip-the-load shape: `$ok { $fail { tests } exit }`.
+///
+/// `emit_tests` runs inside `$fail`. `br_if 0` is the inner end (fail);
+/// `br_if 1` is `$ok` (success, class matches). After `$fail` closes, the
+/// exit body sits inside `$ok` — the same single enclosing frame
+/// `emit_guard_if_exit` opens with its `if`. `block_exit_depth + 1` and
+/// `enclosing_frames = 1` are therefore the same numbers an `if` would
+/// give, so inlined-bridge `br`, outlined exits, param-dispatch tail
+/// calls, and the guard-value counter all keep their existing depths.
+fn emit_guard_exit_after_fail_block(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    guard_idx: u32,
+    op: &Op,
+    block_exit_depth: u32,
+    dispatch: BridgeDispatch<'_>,
+    emit_tests: impl FnOnce(&mut PeepSink<'_, '_>, &ValueLocals),
+) {
+    sink.block(BlockType::Empty);
+    sink.block(BlockType::Empty);
+    emit_tests(sink, value_types);
+    sink.end();
+    emit_guard_exit(
+        sink,
+        value_types,
+        guard_idx,
+        op,
+        block_exit_depth + 1,
+        dispatch,
+        1,
+    );
+    sink.end();
+}
+
+fn gcremovetypeptr_class_guard_unsupported(opcode: OpCode) -> BackendError {
+    // x86/assembler.py `_cmp_guard_class` hands the gcremovetypeptr case
+    // to `_cmp_guard_gc_type`, whose layout keeps the type id in the
+    // object's first word. majit keeps it in the GC header word placed
+    // immediately before the payload — the lower `TYPE_ID_BITS` of
+    // `majit_gc::header::GcHeader`'s `tid_and_flags`, the address the
+    // `GuardGcType`, `GuardIsObject` and `GuardSubclass` arms read.
+    // Under that layout `obj[0]` is a payload field, so comparing it
+    // against a type id answers a different question. A frontend that
+    // emits GUARD_CLASS configures the vtable offset (pyre passes
+    // `OB_TYPE_OFFSET`), so no trace pays for the decline.
+    BackendError::Unsupported(format!(
+        "wasm backend: {opcode:?} with cpu.vtable_offset = None \
+         (gcremovetypeptr) is unsupported; the type id lives \
+         in the GC header and this arm has no header compare"
+    ))
+}
+
 /// Branch depth from the emitting instruction out to the `block` opened for
 /// `inline`'s region.
 ///
@@ -12617,11 +12664,12 @@ fn emit_guard_if_exit(
 /// own ops, which is what keeps this subtraction from going negative.
 ///
 /// `enclosing_frames` is what the caller opened between those blocks and this
-/// instruction — one for the failing `if` of a conditional guard, none for an
-/// exit emitted at statement level. Assuming the `if` unconditionally sends a
-/// statement-level exit one frame too far out: for a region inside the header
-/// `loop`, to the `loop` itself, which turns the exit into a back edge over the
-/// owner's ops alone and leaves the region unreachable.
+/// instruction — one for the failing `if` of a conditional guard, one for
+/// GuardNonnullClass's `$ok` block around the same exit body, none for an
+/// exit emitted at statement level. Charging a statement-level exit for a
+/// frame it never opened sends the branch one too far out: for a region
+/// inside the header `loop`, to the `loop` itself, which turns the exit into
+/// a back edge over the owner's ops alone and leaves the region unreachable.
 fn inline_region_br_depth(
     inline: &InlineGuard<'_>,
     dispatch: &BridgeDispatch<'_>,
@@ -15010,8 +15058,9 @@ mod tests {
 
     /// A guard exit that jumps into a merged region counts only the frames its
     /// own emission opened. A conditional guard branches from inside its
-    /// failing `if`; `GUARD_ALWAYS_FAILS` and `FINISH` branch at statement
-    /// level, and charging them for an `if` they never open would send the
+    /// failing `if` (or GuardNonnullClass's `$ok` block, the same one
+    /// enclosing frame); `GUARD_ALWAYS_FAILS` and `FINISH` branch at statement
+    /// level, and charging them for a frame they never open would send the
     /// branch to the enclosing `loop` instead of the region's block.
     #[test]
     fn inline_region_br_depth_counts_only_the_frames_the_caller_opened() {
