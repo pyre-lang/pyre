@@ -8058,8 +8058,9 @@ fn region_closing_at_a_non_header_label_reenters_and_runs_the_segment() {
 }
 
 /// The same trace with a Ref label arg carried through both LABELs and rebound
-/// by the region's JUMP, so the region's back edge has to refresh a Ref home
-/// exactly as the resume loader does.
+/// by the region's JUMP. The back edge writes locals only; failarg resolve
+/// reads those locals (`regalloc.py` `locs_for_fail`). The next collecting
+/// site stores the home (`before_call` / `_sync_var_to_stack`).
 #[test]
 fn region_closing_at_a_non_header_label_carries_a_ref_label_arg() {
     assert_eq!(run_non_header_region_repro(true), (5005, 5004, 5003));
@@ -8160,7 +8161,8 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
     )];
     if with_ref {
         // The region rebinds the Ref label arg to its own live-in copy, so the
-        // back edge must move it AND refresh its home.
+        // back edge must move the local. Homes are stored at the next
+        // collecting site (`before_call` / `_sync_var_to_stack`).
         region_ops.push(make_op(
             OpCode::SameAsR,
             &[OpRef::ref_op(13)],
@@ -9660,7 +9662,8 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
 }
 
 /// A region closing at the loop HEADER must rebind the header LABEL's Ref arg
-/// and refresh its home, exactly as the non-header back edge does.
+/// into its local, exactly as the non-header back edge does. Homes are stored
+/// at the next collecting site (`before_call` / `_sync_var_to_stack`).
 ///
 /// `region_closing_at_a_non_header_label_carries_a_ref_label_arg` threads a Ref
 /// that is already zero on entry, so it cannot tell a preserved Ref from a
@@ -9693,8 +9696,8 @@ fn region_closing_at_the_header_exits_through_its_own_guard() {
 }
 
 /// The shape a real loop-closing bridge actually reaches the merge with: the
-/// region's closing JUMP PERMUTES the header LABEL's args, two Refs whose homes
-/// both have to be refreshed cross the back edge, and the region opens with a
+/// region's closing JUMP PERMUTES the header LABEL's args, two Refs whose
+/// locals both have to move across the back edge, and the region opens with a
 /// guard of an inputarg against an inline `ConstPtr` — the extra guard
 /// `_jump_to_existing_trace` prepends when a bridge closes onto an existing
 /// loop.
@@ -12814,6 +12817,278 @@ fn ref_defined_after_last_collect_is_not_stored_to_its_home() {
         !home_then_spill,
         "the guard-exit path must not i64.load the unwritten home at {home}"
     );
+}
+
+/// True when an `i64.store` at `offset` is immediately followed by `br`.
+/// That was the JUMP LABEL-arg refresh and the inlined-bridge region-move
+/// home store; both now write locals only (`before_call` /
+/// `_sync_var_to_stack` store at the next collecting site).
+fn i64_store_immediately_before_br(ops: &[wasmparser::Operator], offset: u64) -> bool {
+    ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Store { memarg },
+                wasmparser::Operator::Br { .. }
+            ) if memarg.offset == offset
+        )
+    })
+}
+
+/// Loop + JUMP that rebinds a Ref LABEL arg, with a collecting
+/// `CallMallocNursery` (`nursery = None`) in the body and the LABEL arg live
+/// across it. Previously asserted a JUMP `i64.store` at `home_ofs` so the
+/// next iteration's helper would see the rebound pointer. That store is gone:
+/// JUMP writes locals only, and the malloc site's `emit_store_site_homes`
+/// publishes the current local (`regalloc.py` `before_call` /
+/// `_sync_var_to_stack` / `get_gcmap`). Iteration 2 of the helper must see
+/// the iteration-2 value, not iteration 1's.
+#[test]
+fn jump_rebind_of_a_ref_label_arg_is_stored_at_the_next_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(1, false);
+    let p0 = OpRef::input_arg_ref(1);
+    let i0 = OpRef::input_arg_int(0);
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let i1 = make_op(
+        OpCode::IntAdd,
+        &[i0, OpRef::const_int(1)],
+        OpRef::int_op(3),
+        &arena,
+    );
+    let cmp = make_op(
+        OpCode::IntLt,
+        &[OpRef::int_op(3), OpRef::const_int(2)],
+        OpRef::int_op(4),
+        &arena,
+    );
+    let guard = make_guard(
+        OpCode::GuardTrue,
+        &[OpRef::int_op(4)],
+        &[OpRef::int_op(3), p0],
+        &arena,
+    );
+    let jump = Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::ref_op(2))]);
+    jump.setdescr(descr);
+    let ops = vec![label, malloc, i1, cmp, guard, jump];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let home_base = home as usize;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(homes, 1, "only the LABEL arg crosses the malloc");
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 2,
+        "entry loader + the malloc site store the LABEL-arg home; JUMP does not"
+    );
+    let bodies = code_bodies(&bytes);
+    assert!(
+        !i64_store_immediately_before_br(&bodies[0], home),
+        "no i64.store at home_ofs {home} between JUMP's parallel move and the br"
+    );
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &0i64.to_le_bytes(),
+        )
+        .unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize + 8,
+            &0x1000i64.to_le_bytes(),
+        )
+        .unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            let home0 = i64::from_le_bytes(bits);
+            if caller.data().is_empty() {
+                assert_eq!(home0, 0x1000, "iteration 1 stores the entry LABEL arg");
+            } else {
+                assert_eq!(
+                    home0, 0x4000,
+                    "iteration 2 must see the JUMP-rebound value, not iteration 1's"
+                );
+            }
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000, 0x5000]);
+}
+
+/// Inlined-bridge region with a Ref region inputarg live across a collecting
+/// call inside the region. Previously asserted `emit_guard_inline_bridge_move`
+/// stored that home so the helper would see the current pointer. The move
+/// writes locals only; the in-region malloc site stores the home
+/// (`before_call` / `_sync_var_to_stack` / `_build_malloc_slowpath`).
+#[test]
+fn inlined_bridge_region_input_is_stored_at_the_first_in_region_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(2, false);
+    let i0 = OpRef::input_arg_int(0);
+    let p0 = OpRef::input_arg_ref(1);
+    // p0 is a LABEL arg (a semantic phi), not a capture. The failing
+    // guard transfers it into the region as input 11.
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let guard = make_guard(OpCode::GuardTrue, &[i0], &[i0, p0], &arena);
+    let jump = Op::new(OpCode::Jump, &[rb(i0), rb(p0)]);
+    jump.setdescr(descr);
+    let owner_ops = vec![label, guard, jump];
+    let malloc = call_malloc_nursery(12, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(11))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(11))]);
+    let region_ops = vec![malloc, finish];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Int, 10),
+                InputArg::from_type_rc(Type::Ref, 11),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let home_base = home as usize;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(
+        homes, 1,
+        "the region input lives across the in-region malloc"
+    );
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 1,
+        "only the in-region malloc stores the region-input home; the move does not"
+    );
+    let bodies = code_bodies(&bytes);
+    assert!(
+        !i64_store_immediately_before_br(&bodies[0], home),
+        "the region move emits no i64.store at home_ofs {home}"
+    );
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &0i64.to_le_bytes(),
+        )
+        .unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize + 8,
+            &0x1000i64.to_le_bytes(),
+        )
+        .unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            assert_eq!(
+                i64::from_le_bytes(bits),
+                0x1000,
+                "the helper must see the current region input, stored at the malloc site"
+            );
+            let result = 0x4000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000]);
 }
 
 fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInputs {
