@@ -577,38 +577,21 @@ pub fn dispatch_via_miframe<Sym: WalkSym>(
             } else {
                 // No handler in the root frame: `finishframe_exception` ran out
                 // of frames to scan and reaches
-                // `compile_exit_frame_with_exception`.  Same shape as the
-                // walk-level top-level arm — record this frame's node for the
-                // recording pass only (`emit_runtime = false`: at runtime the
-                // interpreter records it when the trace hands the exception
-                // back), publish the raise coordinate the interpreter reads it
-                // from, and stash the exception as the FINISH payload.  The
-                // remaining Python frames unwind interpreted, exactly as they
-                // do when the raise surfaces from a residual call.
+                // `compile_exit_frame_with_exception`. `handle_operation_error`
+                // already attached this frame's node in the portal jitcode.
+                // Publish the raise coordinate the interpreter reads and stash
+                // the exception as the FINISH payload. The remaining Python
+                // frames unwind interpreted.
                 //
-                // The store-back belongs to that same shape and is what makes
-                // the unwind readable: this frame keeps running in the
-                // interpreter, which reads its locals out of
+                // The store-back makes the unwind readable: this frame keeps
+                // running in the interpreter, which reads its locals out of
                 // `locals_cells_stack_w`, while the walk held them in the
-                // virtualizable boxes.  `virtualizable.py write_boxes`
-                // writes them on every force with no way to decline, and
-                // `record_top_level_application_traceback` above only performs
-                // it concretely, for the recording pass — so without the
+                // virtualizable boxes. `virtualizable.py write_boxes` writes
+                // them on every force with no way to decline — so without the
                 // emitted store-back the compiled bridge leaves the frame
                 // holding whatever its entry wrote, and a `tb_frame.f_locals`
                 // or `sys._getframe()` on the way out reads every
                 // post-entry local as unbound.
-                if !recording_raise_keeps_existing_traceback(&mut wc, position) {
-                    record_top_level_application_traceback(
-                        &mut wc,
-                        seed.exc,
-                        &mut seed.exc_concrete,
-                        position,
-                        true,
-                        false,
-                        None,
-                    );
-                }
                 fbw_publish_exit_last_instr(&mut wc, position);
                 fbw_store_token_in_vable(&mut wc, position)?;
                 fbw_terminate_with_raise(&wc, seed.exc, seed.exc_concrete);
@@ -2265,34 +2248,9 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 match catch_target {
                     Some(catch_target) => catch_target,
                     None => {
-                        // No `catch_exception` here: the frame is popped with
-                        // its own traceback node, as the walk's sub-frame
-                        // raise arm does, and the exception goes to the
-                        // shallower carrier frames.
-                        if !recording_raise_keeps_existing_traceback(&mut sub_wc, entry) {
-                            let node = match record_prepend_application_traceback(
-                                &mut sub_wc,
-                                value_op,
-                                exc_box,
-                                entry,
-                            ) {
-                                Ok(node) => node,
-                                Err(error) => {
-                                    drop(bank_guard);
-                                    return Some(Err(error));
-                                }
-                            };
-                            let emit_runtime = node.is_none();
-                            record_inline_application_traceback(
-                                &mut sub_wc,
-                                value_op,
-                                &mut exc_box,
-                                entry,
-                                true,
-                                emit_runtime,
-                                node,
-                            );
-                        }
+                        // No `catch_exception` here: leftover of
+                        // `Raise.nomoreblocks`. `handle_operation_error`
+                        // already attached this frame's node in the jitcode.
                         drop(bank_guard);
                         return Some(Ok((
                             DispatchOutcome::SubRaise {

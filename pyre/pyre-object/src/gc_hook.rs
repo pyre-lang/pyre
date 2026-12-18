@@ -446,14 +446,13 @@ pub fn clear_gc_alloc_young_nonmoving_no_collect_hook() {
     GC_ALLOC_YOUNG_NONMOVING_NO_COLLECT_HOOK.set(None);
 }
 
-/// [`try_gc_alloc_young_nonmoving_raw`] on [`try_gc_alloc_stable_raw`]'s
+/// [`try_gc_alloc_young_nonmoving_raw`] on [`try_gc_alloc_nursery_raw`]'s
 /// collection contract: the birth is young and non-moving, and nothing
 /// collects inside it, so a caller may read its field values before the
 /// call and store them after without rooting them across it — the
-/// `malloc_fixedsize` every `#[pyre_class]` constructor and `w_type_new`
-/// take. The threshold `external_malloc` would have answered with a
-/// collection becomes the deferred major request the interpreter safepoint
-/// serves, as it does for the stable twin.
+/// `malloc_fixedsize` every `#[pyre_class]` constructor and `ll_newdict`
+/// take. `malloc_fixedsize` does not ask `threshold_reached`; overflow
+/// is `collect_and_reserve`. This entry does not arm `EB_GC`.
 ///
 /// With no such hook installed this answers exactly as the stable twin.
 ///

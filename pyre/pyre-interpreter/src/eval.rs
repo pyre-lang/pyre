@@ -2250,38 +2250,50 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
 #[inline(never)]
 pub fn handle_operation_error_attach_tb(
     frame: &mut PyFrame,
-    mut err: PyError,
-) -> Result<PyError, PyError> {
+    cell: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
     let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
+    // The cell is `error.py OperationError` or a `W_BaseException`.
+    // A carrier word is already the operr; a W cell is wrapped once.
+    // `record_application_traceback` accepts either spelling
+    // (`exc_cell_application_traceback`). Operate on the cell word: a
+    // `PyError` handle rebuilt around it is `new` + `setfield` of a
+    // receiver cell (`from_raw` / `to_exc_object` / `set_exc_object`),
+    // and that nursery `new` is a safepoint on the portal except.
+    // `handle_bytecode` `except MemoryError` is the portal landing's
+    // [`crate::error::pyerror_from_rpyexc_value_cell`] /
+    // `handle_asynchronous_error`. A non-prebuilt carrier is already
+    // that operr (`from_exc_cell`). A leftover W / prebuilt cell is
+    // wrapped once here.
+    let cell = unsafe { crate::error::PyError::from_exc_cell(cell).as_raw() as PyObjectRef };
     // The trace hooks run arbitrary Python and `record_application_traceback`
     // allocates a `PyTraceback`, so `frame` names the abandoned copy after any
     // of them collect. Anchor it once and re-read at each use. `pin_root` is a
     // safepoint and `getorcreatedebug` may allocate, so neither keeps `frame`
     // valid either.
     let frame_anchor = FrameAnchor::new(frame);
-    let exc_obj = err.to_exc_object();
-    if err.exc_object.is_null() {
-        err.set_exc_object(exc_obj);
-    }
-    // Pin the carrier first — `pin_root` is a safepoint — and reload it; the
-    // instance word is pinned too, because later calls take that word.
+    let instance = if crate::error::is_pyerror_object(cell) {
+        unsafe { (*(cell as *const crate::error::PyErrorObject)).exc_object }
+    } else {
+        cell
+    };
+    // Pin the carrier first — `pin_root` is a safepoint — and the instance
+    // word too, because later calls take that word.
     let _exc_roots = pyre_object::gc_roots::push_roots();
     // `RootScope` primitives rather than `PyError::pin` / `reload`, so the
     // translator's root-bracket erasure can scalar-replace every slot.
     let err_slot = pyre_object::gc_roots::shadow_stack_len();
-    err = PyError::from_raw(_exc_roots.pin_root(err.as_raw() as pyre_object::PyObjectRef));
+    let _ = _exc_roots.pin_root(cell);
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(err.exc_object);
-    err = PyError::from_raw(_exc_roots.get(err_slot));
+    let _ = pyre_object::gc_roots::pin_root(instance);
     let frame = unsafe { &mut *frame_anchor.live() };
     if !ec.is_null() && unsafe { !(*ec).gettrace().is_null() } {
         // The materialized exception is a nursery object and lives only in
-        // the `PyError` field plus the pin above. Publish the forwarded
+        // the carrier field plus the pin above. Publish the forwarded
         // address as the in-flight root before the trace hook runs
         // arbitrary Python. `record_application_traceback` re-publishes
         // the possibly-replaced operr below.
-        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        set_in_flight_exception(err.exc_object);
+        set_in_flight_exception(pyre_object::gc_roots::shadow_stack_get(exc_slot));
         let saved_trace = frame.get_w_f_trace();
         let _trace_roots = pyre_object::gc_roots::push_roots();
         let saved_trace_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2315,32 +2327,27 @@ pub fn handle_operation_error_attach_tb(
                     err_slot,
                     trace_err.as_raw() as pyre_object::PyObjectRef,
                 );
-                err = PyError::from_raw(_exc_roots.get(err_slot));
             }
-            // The hook ran application code, so the field names the
-            // pre-collection address; the pin holds the forwarded one.
-            Ok(_) => {
-                err = PyError::from_raw(_exc_roots.get(err_slot));
-                err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-            }
+            Ok(_) => {}
         }
     }
-    // Record/trace the (possibly tracer-replaced) operr, not the exception
-    // captured before the trace hook ran. Re-derive from `err`: an
-    // unreplaced err returns the cached object; a replaced err materialises
-    // the replacement. Cache it so record and trace share one object.
-    let operr_obj = err.to_exc_object();
-    if err.exc_object.is_null() {
-        err.set_exc_object(operr_obj);
-    }
-    pyre_object::gc_roots::shadow_stack_set(exc_slot, err.exc_object);
+    // Record the (possibly tracer-replaced) cell. A replaced carrier's
+    // instance word is its `exc_object` field; an unreplaced cell keeps
+    // the pin from entry.
+    let cell = pyre_object::gc_roots::shadow_stack_get(err_slot);
+    let instance = if crate::error::is_pyerror_object(cell) {
+        unsafe { (*(cell as *const crate::error::PyErrorObject)).exc_object }
+    } else {
+        cell
+    };
+    pyre_object::gc_roots::shadow_stack_set(exc_slot, instance);
     // `pytraceback.record_application_traceback` prepends a `PyTraceback`
     // wrapping the current frame onto `OperationError._application_traceback`.
     // `w_pytraceback_new` copies this pointer into the node it allocates,
     // so it has to be the address the frame has now.
     let frame = unsafe { &mut *frame_anchor.live() };
     // An unstarted generator still has `last_instr == -1` (PyPy's
-    // not-started sentinel), but CPython's `instr_ptr` already sits on
+    // not-started sentinel), but the `instr_ptr` already sits on
     // the `POP_TOP` after `RETURN_GENERATOR`.  A `throw()` into that
     // frame raises at that coordinate (`gen_send_ex2` + throwflag);
     // record it so `tb_lasti` / `tb_lineno` match.  Regular frames
@@ -2356,15 +2363,13 @@ pub fn handle_operation_error_attach_tb(
     let recorded = unsafe {
         crate::pytraceback::record_application_traceback(
             pyre_object::gc_roots::shadow_stack_get(err_slot),
-            frame as *mut PyFrame,
+            frame,
             last_instruction,
         )
     };
     if !recorded {
         return Err(crate::runtime_ops::fetch_memory_error());
     }
-    err = PyError::from_raw(_exc_roots.get(err_slot));
-    err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
     if !ec.is_null() && unsafe { !(*ec).gettrace().is_null() } {
         // `record_application_traceback` above allocates, so the frame address
         // is re-read from the anchor rather than reused.
@@ -2372,16 +2377,12 @@ pub fn handle_operation_error_attach_tb(
         // `ec.exception_trace(self, operr)` takes the live carrier;
         // `executioncontext.py exception_trace` normalizes it in place to
         // build the `(w_type, w_value, w_traceback)` argument.
+        let mut err = PyError::from_raw(pyre_object::gc_roots::shadow_stack_get(err_slot));
         if let Err(trace_err) = unsafe { (*ec).exception_trace(frame as *mut PyFrame, &mut err) } {
             return Err(trace_err);
         }
-        // `exception_trace` normalizes the carrier in place, which keeps the
-        // same exception, then runs the tracer; the pin, not the field, holds
-        // its forwarded address.
-        err = PyError::from_raw(_exc_roots.get(err_slot));
-        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
     }
-    Ok(err)
+    Ok(pyre_object::gc_roots::shadow_stack_get(err_slot))
 }
 
 /// `pyopcode.py PyFrame.handle_operation_error` after the `if attach_tb:`
@@ -2568,8 +2569,11 @@ pub fn handle_exception_with_context(
     }
     // `pyopcode.py PyFrame.handle_operation_error`: the `if attach_tb:` block.
     if err.attach_tb {
-        match handle_operation_error_attach_tb(unsafe { &mut *frame_anchor.live() }, err.clone()) {
-            Ok(operr) => *err = operr,
+        match handle_operation_error_attach_tb(
+            unsafe { &mut *frame_anchor.live() },
+            err.as_raw() as PyObjectRef,
+        ) {
+            Ok(cell) => *err = PyError::from_raw(cell),
             Err(trace_err) => {
                 *err = trace_err;
                 return false;
@@ -4260,11 +4264,7 @@ impl PyFrame {
             // so the node allocation cannot collect them.
             let frame = unsafe { &mut *anchor.live() };
             let recorded = unsafe {
-                crate::pytraceback::record_application_traceback(
-                    matching(),
-                    frame as *mut PyFrame,
-                    last_instr,
-                )
+                crate::pytraceback::record_application_traceback(matching(), frame, last_instr)
             };
             if !recorded {
                 return Err(crate::runtime_ops::fetch_memory_error());

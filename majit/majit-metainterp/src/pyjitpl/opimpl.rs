@@ -9416,17 +9416,18 @@ where
         self.last_exception_box = Some(opref);
         self.last_exception_value = concrete;
         self.class_of_last_exc_is_const = true;
-        {
-            let frame = self.frames.current_mut();
-            // pyopcode.py raise_varargs: RAISE_VARARGS with an
-            // explicit value records at the raising instruction.
-            super::record_application_traceback(
-                concrete,
-                ctx.virtualizable_heap_ptr().unwrap_or(std::ptr::null()),
-                frame,
-            );
-        }
-        self.pop_exception_frame(ctx);
+        // `pyjitpl.py opimpl_raise` pops then `finishframe_exception`.
+        // That pop is for a helper whose `raise` is `exceptblock` (no
+        // `catch_exception` in that jitcode). Catch-everywhere puts
+        // `handle_bytecode` `except OperationError` as `catch_exception`
+        // on the byte after `raise/r`. `finishframe_exception` takes
+        // that catch in this frame (`record_application_traceback` in
+        // `handle_operation_error`); a helper with no catch is popped.
+        // `BC_INLINE_CALL` publishes `frame.pc = code_cursor` after its
+        // operands so the adjacent catch is visible. Same here: unwind
+        // prefers `frame.pc` when it is non-zero, and the RAISE byte
+        // would miss the catch that sits at `code_cursor`.
+        self.frames.current_mut().pc = self.frames.current_mut().code_cursor;
         self.unwind_to_exception_handler(ctx)
     }
 
@@ -9442,9 +9443,10 @@ where
         if self.last_exception_value == 0 {
             return TraceAction::Abort;
         }
-        // RaiseWithExplicitTraceback is the bare-reraise path and
-        // deliberately skips record_application_traceback.
-        self.pop_exception_frame(ctx);
+        // RaiseWithExplicitTraceback skips record_application_traceback
+        // (`attach_tb=False` on the catch edge). Same-frame
+        // `catch_exception` is still the `handle_bytecode` except.
+        self.frames.current_mut().pc = self.frames.current_mut().code_cursor;
         self.unwind_to_exception_handler(ctx)
     }
 

@@ -3333,23 +3333,10 @@ where
                 }
             }
             if handled {
-                let frame = self.frames.current_mut();
-                if frame.jitcode.code[frame.last_opcode_position] != jitcode::insns::BC_RERAISE {
-                    super::record_application_traceback(
-                        self.last_exception_value,
-                        ctx.virtualizable_heap_ptr().unwrap_or(std::ptr::null()),
-                        frame,
-                    );
-                }
+                // `pyjitpl.py finishframe_exception`: jump to the
+                // `catch_exception` target. The portal catch edge already
+                // inlines `handle_operation_error`.
                 return TraceAction::Continue;
-            }
-            {
-                let frame = self.frames.current_mut();
-                super::record_application_traceback(
-                    self.last_exception_value,
-                    ctx.virtualizable_heap_ptr().unwrap_or(std::ptr::null()),
-                    frame,
-                );
             }
             self.pop_exception_frame(ctx);
         }

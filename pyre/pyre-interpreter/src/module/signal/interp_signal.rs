@@ -694,7 +694,7 @@ fn report_ignored_signal(ec: &mut ExecutionContext, n: i32) {
         let frame = anchor.live();
         let last_instr = unsafe { (*frame).last_instr as i64 };
         unsafe {
-            crate::pytraceback::record_application_traceback(exc, frame, last_instr);
+            crate::pytraceback::record_application_traceback(exc, &mut *frame, last_instr);
         }
         err.reload(&roots, err_slot);
     }
@@ -785,7 +785,11 @@ fn report_wakeup_fd_error(ec: &mut ExecutionContext, errno_val: i32) {
         let frame = anchor.live();
         let last_instr = unsafe { (*frame).last_instr as i64 };
         unsafe {
-            crate::pytraceback::w_pytraceback_for_frame(frame, last_instr, pyre_object::PY_NULL)
+            crate::pytraceback::w_pytraceback_for_frame(
+                &mut *frame,
+                last_instr,
+                pyre_object::PY_NULL,
+            )
         }
     } else {
         pyre_object::w_none()

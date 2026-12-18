@@ -2176,6 +2176,30 @@ pub unsafe fn alloc_mro_block_young_gc(values: &[PyObjectRef]) -> *mut FixedObje
     unsafe { alloc_mro_block_gc_kind(values, true) }
 }
 
+/// `malloc_varsize` for a small `GcArray(OBJECTPTR)` whose holder is not a
+/// GC object (`argument.py` `Arguments` + `make_sure_not_resized`).
+///
+/// The array is born young and does not move, so a raw pointer kept on a
+/// stack `Arguments` stays valid across a later collection. `malloc_varsize`
+/// would put the same size in the nursery (`nonlarge_max`); a moving birth
+/// would leave a forwarded stub in that field. `malloc_varsize` does not
+/// ask `threshold_reached` — [`try_gc_alloc_young_nonmoving_no_collect_raw`]
+/// is that contract with a stable address.
+///
+/// # Safety
+/// Same contract as [`alloc_mro_block_gc`].
+pub unsafe fn alloc_mro_block_young_nonmoving_gc(values: &[PyObjectRef]) -> *mut FixedObjectArray {
+    let len = values.len();
+    let payload = FIXED_ARRAY_ITEMS_OFFSET + std::mem::size_of_val(values);
+    let _roots = crate::gc_roots::push_roots();
+    let save = crate::gc_roots::pin_roots(values);
+    let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
+        PY_OBJECT_ARRAY_GC_TYPE_ID,
+        payload,
+    );
+    unsafe { fill_mro_block_from_slot(save, len, raw) }
+}
+
 unsafe fn alloc_mro_block_gc_kind(values: &[PyObjectRef], young: bool) -> *mut FixedObjectArray {
     let len = values.len();
     let payload = FIXED_ARRAY_ITEMS_OFFSET + std::mem::size_of_val(values);

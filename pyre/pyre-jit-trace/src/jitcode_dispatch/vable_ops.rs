@@ -370,43 +370,6 @@ mod frame_replacement_tests {
                 [middle]
             );
             walker_replace_box(&mut ctx, middle, standard);
-            ctx.registers_r.set(0, old);
-            let info = crate::frame_layout::build_pyframe_virtualizable_info();
-            let initial = ctx.trace_ctx.const_int(0);
-            let pointer = Value::Ref(majit_ir::GcRef(0x1000));
-            ctx.trace_ctx.set_opref_concrete(old, pointer);
-            ctx.trace_ctx.install_virtualizable_info(info.clone());
-            ctx.trace_ctx.set_virtualizable_boxes_with_info(
-                vec![initial, standard],
-                vec![Value::Int(0), pointer],
-                info.as_ref(),
-                &[],
-            );
-            let site = TracebackNodeSite {
-                frame: old,
-                last_instruction: 7,
-                _w_code_pin: None,
-            };
-            let tail = ctx.trace_ctx.const_ref(0);
-            let guards_before = ctx.trace_ctx.num_guards();
-            // ValueError is a `_new_exception` class, so its canonical
-            // instance is the slim `_getusercls` layout. The traceback
-            // descr has to be that group's, the same choice
-            // `record_fresh_application_traceback` makes from `ob_type`.
-            let kind = pyre_object::interp_exceptions::ExcKind::ValueError;
-            emit_traceback_node(
-                &mut ctx,
-                middle,
-                crate::descr::w_exception_traceback_descr_for(
-                    kind,
-                    pyre_object::interp_exceptions::exc_kind_canonical_is_user_layout(kind),
-                ),
-                &site,
-                tail,
-                0,
-            )
-            .unwrap();
-            assert!(ctx.trace_ctx.num_guards() > guards_before);
             assert_eq!(ctx.registers_r.to_vec(), vec![standard]);
             assert_eq!(ctx.frame_state.borrow().outer_active_boxes, vec![standard]);
         }
@@ -1666,31 +1629,6 @@ pub(crate) fn walker_nonstandard_virtualizable<Sym: WalkSym>(
     fielddescr: &majit_ir::DescrRef,
 ) -> Result<bool, DispatchError> {
     walker_nonstandard_virtualizable_promote(ctx, pc, vable, fielddescr, true)
-}
-
-/// Handler-entry traceback writes `last_instr` before the reconstructed
-/// carrier walk has filled the CALL `-live-` window.
-///
-/// `resume.py rebuild_from_resumedata` rebuilt this MIFrame; it is not
-/// `virtualizable_boxes[-1]`. `pyjitpl.py implement_guard_value` would
-/// `generate_guard` then `capture_resumedata` at that CALL pc and abort
-/// the catching frame (`finishframe_exception` /
-/// `pytraceback.record_application_traceback`). A concrete `isstandard==0`
-/// is already the `heapcache.py nonstandard_virtualizables_now_known`
-/// result of the PTR_EQ, so commit without the promote.
-pub(crate) fn walker_nonstandard_virtualizable_handler_entry<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-    vable: OpRef,
-    fielddescr: &majit_ir::DescrRef,
-) -> Result<bool, DispatchError> {
-    walker_nonstandard_virtualizable_promote(
-        ctx,
-        pc,
-        vable,
-        fielddescr,
-        !(ctx.fbw_mode.carrier_resume),
-    )
 }
 
 fn walker_nonstandard_virtualizable_promote<Sym: WalkSym>(

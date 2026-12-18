@@ -1720,13 +1720,6 @@ pub fn jitcode_pc_raise_keeps_existing_traceback(jitcode_index: i32, offset: i32
     raise_at_py_pc_keeps_existing_traceback(unsafe { &*raw_code }, py_pc as usize)
 }
 
-/// Whether the source function behind `jitcode_index` carries a Python
-/// `try`/`except` handler, read from `co_exceptiontable`.
-pub fn jitcode_source_has_exception_handler(jitcode_index: i32) -> Option<bool> {
-    let raw_code = raw_code_for_jitcode_index(jitcode_index)?;
-    Some(!unsafe { &*raw_code }.exceptiontable.is_empty())
-}
-
 /// `framework.py` `root_walker.walk_roots` hook for the boxed `Ref`
 /// constants embedded in live jitcodes' `constants_r` pools.
 ///

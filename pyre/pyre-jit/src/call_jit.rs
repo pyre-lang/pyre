@@ -1121,234 +1121,6 @@ fn publish_residual_traceback_alloc_error() {
     publish_residual_call_error(err);
 }
 
-/// `pytraceback.py record_application_traceback` for a blackhole frame.
-///
-/// `true` when the node was recorded, skipped as a duplicate of a node that
-/// is already the chain head, or skipped as a forwarding reraise. `false`
-/// when `PyTraceback.__init__` failed to allocate; the caller fetches that
-/// exception and replaces the one in flight.
-fn try_record_caught_blackhole_traceback(
-    exc_value: i64,
-    frame_value: i64,
-    jitcode_index: i64,
-    opcode_position: i64,
-) -> bool {
-    let Ok(jitcode_index) = i32::try_from(jitcode_index) else {
-        return true;
-    };
-    let Ok(opcode_position) = i32::try_from(opcode_position) else {
-        return true;
-    };
-    let frame_ptr = frame_value as *mut PyFrame;
-    if frame_ptr.is_null() || exc_value == 0 {
-        return true;
-    }
-    let frame_anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame_ptr) };
-    // `pyopcode.py` `handle_operation_error` records a traceback for an
-    // `OperationError`. The forwards path and the attach below read
-    // `W_BaseException` slots, so a raised value that is not an exception
-    // instance returns before either read. `false` is only an allocation
-    // failure (`PyTraceback.__init__`); this skip must not replace the
-    // value in flight.
-    if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
-        || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
-    {
-        return true;
-    }
-    // Both operands are raw i64 copies of GC refs. The blackhole roots the
-    // interpreter's `virtualizable_ptr` / `exception_last_value` slots, not
-    // these argument copies; a wasm local is invisible to `walk_roots`, and
-    // an inlined-callee `PyFrame` is a nursery object. Pin the pair before
-    // any work that can collect (`decode_instruction_at`, traceback attach).
-    let _roots = pyre_object::gc_roots::push_roots();
-    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(exc_value as pyre_object::PyObjectRef);
-    // Static jitcode shape only: caught edges execute their own pre-landing.
-    let has_catch = pyre_jit_trace::state::pyjitcode_for_jitcode_index(jitcode_index)
-        .and_then(|pjc| {
-            pyre_jit_trace::jitcode_runtime::decoded_ops(&pjc.jitcode.code)
-                .find(|op| op.pc == opcode_position as usize)
-                .and_then(|op| {
-                    pyre_jit_trace::jitcode_dispatch::helper_section_catch_target(
-                        jitcode_index,
-                        op.next_pc as i32,
-                    )
-                })
-        })
-        .is_some();
-    if has_catch {
-        return true;
-    }
-    let forwards_existing = pyre_jit_trace::state::jitcode_pc_raise_keeps_existing_traceback(
-        jitcode_index,
-        opcode_position,
-    );
-    // An explicit reraise preserves even a cleared or shortened traceback.
-    // An iterator exception can instead arrive from an inlined callee whose
-    // traceback does not yet contain this frame.
-    if forwards_existing {
-        let py_pc = pyre_jit_trace::py_coord::exact_py_pc_for_jitcode_pc_public(
-            jitcode_index,
-            opcode_position,
-        )
-        .or_else(|| {
-            pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
-                jitcode_index,
-                opcode_position,
-            )
-        });
-        let explicit_reraise = pyre_jit_trace::state::raw_code_for_jitcode_index(jitcode_index)
-            .zip(py_pc)
-            .and_then(|(code, pc)| unsafe {
-                pyre_interpreter::decode_instruction_at(&*code, pc as usize)
-            })
-            .is_some_and(|(instruction, _)| {
-                matches!(
-                    instruction,
-                    Instruction::RaiseVarargs { .. } | Instruction::Reraise { .. }
-                )
-            });
-        if explicit_reraise {
-            return true;
-        }
-        let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-        let frame_ptr = frame_anchor.live();
-        let (owns_head, head_lasti) = unsafe {
-            let head =
-                pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
-            let owns = !head.is_null()
-                && pyre_interpreter::pytraceback::is_pytraceback(head)
-                && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr;
-            let lasti =
-                owns.then(|| pyre_interpreter::pytraceback::w_pytraceback_get_lasti(head) / 2);
-            (owns, lasti)
-        };
-        if owns_head {
-            // A forwarding raise keeps the existing node, but PyPy's frame
-            // still carries the instruction recorded by that node.  Repair a
-            // resume/escape rollback that ran between the original attach and
-            // this duplicate recorder before returning early.
-            let last_instr = head_lasti.expect("owned traceback head has a lasti");
-            unsafe { (*frame_ptr).last_instr = last_instr as isize };
-            pyre_jit_trace::jitcode_dispatch::finalize_published_last_instr(
-                frame_ptr as usize,
-                last_instr as isize,
-            );
-            return true;
-        }
-    }
-    let resolved = pyre_jit_trace::py_coord::containing_py_pc_for_jitcode_pc_public(
-        jitcode_index,
-        opcode_position,
-    );
-    let exact =
-        pyre_jit_trace::py_coord::exact_py_pc_for_jitcode_pc_public(jitcode_index, opcode_position);
-    let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-    let frame_ptr = frame_anchor.live();
-    let last_instruction = exact
-        .or(resolved)
-        .map_or(unsafe { (*frame_ptr).last_instr as i64 }, i64::from);
-    // `dispatch_bytecode` (pyopcode.py) stamps `self.last_instr` before both
-    // `handle_operation_error` and its traceback attach.  Do the same before
-    // the duplicate-node check below: a first recorder can be followed by an
-    // escape rollback that restores only the old resume coordinate, and the
-    // second recorder must still repair the frame even when it need not add a
-    // second node.
-    unsafe {
-        (*frame_ptr).last_instr = last_instruction as isize;
-        pyre_jit_trace::jitcode_dispatch::finalize_published_last_instr(
-            frame_ptr as usize,
-            last_instruction as isize,
-        );
-    }
-    // One catch can be reached by two recorders: this hook, emitted into the
-    // loop trace by the in-trace handler-entry arm, and the IR-virtual node the
-    // bridge handler-entry arm builds when the exception edge deopts into a
-    // bridge.  Both then run for the same delivery and the frame gets two
-    // adjacent nodes, so the handler reads its own name twice.  Upstream never
-    // has the pair — `pyopcode.py handle_operation_error` is the single attach
-    // point — so drop the second: `record_application_traceback` prepends, and
-    // this exact node already exists exactly when the chain HEAD carries this
-    // frame at this instruction.  A genuine repeat (the same frame raising
-    // again at the same offset) always attaches to a fresh exception, and a
-    // bare reraise, which does legitimately re-record one frame, is skipped
-    // above.  Duplicate suppression is only this already-recorded head; a
-    // failed `PyTraceback.__init__` does not count as a recorded node.
-    unsafe {
-        let head =
-            pyre_interpreter::error::exc_cell_application_traceback(exc_value as PyObjectRef);
-        if !head.is_null()
-            && pyre_interpreter::pytraceback::is_pytraceback(head)
-            && pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) == frame_ptr
-            && pyre_interpreter::pytraceback::w_pytraceback_get_lasti(head) == last_instruction * 2
-        {
-            return true;
-        }
-    }
-    unsafe {
-        pyre_interpreter::pytraceback::record_application_traceback(
-            exc_value as PyObjectRef,
-            frame_ptr,
-            last_instruction,
-        )
-    }
-}
-
-pub(crate) extern "C" fn record_caught_blackhole_traceback(
-    exc_value: i64,
-    frame_value: i64,
-    jitcode_index: i64,
-    opcode_position: i64,
-) {
-    if !try_record_caught_blackhole_traceback(
-        exc_value,
-        frame_value,
-        jitcode_index,
-        opcode_position,
-    ) {
-        publish_residual_traceback_alloc_error();
-    }
-}
-
-/// Record a traceback node for a blackhole frame that is leaving with
-/// `guard_exc` live. Indexed jitcodes go through the guarded recorder;
-/// a frame with no jitcode index uses `record_application_traceback`
-/// directly. `true` unless `PyTraceback.__init__` failed to allocate.
-fn record_blackhole_frame_traceback(
-    guard_exc: i64,
-    frame_ptr: *mut PyFrame,
-    jitcode_index: Option<i32>,
-    last_opcode_position: usize,
-) -> bool {
-    if frame_ptr.is_null() {
-        return true;
-    }
-    match jitcode_index {
-        Some(jitcode_index) => try_record_caught_blackhole_traceback(
-            guard_exc,
-            frame_ptr as i64,
-            i64::from(jitcode_index),
-            last_opcode_position as i64,
-        ),
-        None => unsafe {
-            pyre_interpreter::pytraceback::record_application_traceback(
-                guard_exc as PyObjectRef,
-                frame_ptr,
-                (*frame_ptr).last_instr as i64,
-            )
-        },
-    }
-}
-
-/// `PyTraceback.__init__` raised before `operror.set_traceback`. Park the
-/// fetched allocation exception in `GUARD_EXC_VALUE` so the remainder of
-/// this blackhole unwind propagates MemoryError rather than the original.
-fn install_traceback_alloc_error_as_guard_exc() {
-    let err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
-    majit_metainterp::blackhole::GUARD_EXC_VALUE
-        .with(|c| c.set(error_carrier_for_publication(err) as i64));
-}
-
 /// `pypy/interpreter/error.py record_context` for an exception whose
 /// handler is part of the trace, split so the trace records the store itself.
 ///
@@ -1414,8 +1186,7 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
     if exc_value == 0 || w_code_value == 0 {
         return;
     }
-    // Same cell-domain check as `record_caught_blackhole_traceback`; the
-    // traceback leaf reads the carrier's `_application_traceback` directly.
+    // The traceback leaf reads the carrier's `_application_traceback` directly.
     if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
         || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
     {
@@ -1461,7 +1232,7 @@ pub(crate) extern "C" fn record_inline_traceback_for_recording(
     let recorded = unsafe {
         pyre_interpreter::pytraceback::record_application_traceback(
             w_exc,
-            frame_ptr,
+            &mut *frame_ptr,
             last_instruction,
         )
     };
@@ -1501,8 +1272,7 @@ pub(crate) extern "C" fn record_discarded_level_traceback(
     if exc_value == 0 || w_code_value == 0 || py_pc < 0 {
         return;
     }
-    // Same cell-domain check as `record_caught_blackhole_traceback`; the
-    // traceback leaf reads the carrier's `_application_traceback` directly.
+    // The traceback leaf reads the carrier's `_application_traceback` directly.
     if !(unsafe { pyre_object::is_exception(exc_value as PyObjectRef) }
         || pyre_interpreter::error::is_pyerror_object(exc_value as PyObjectRef))
     {
@@ -1548,7 +1318,7 @@ pub(crate) extern "C" fn record_discarded_level_traceback(
     let recorded = unsafe {
         pyre_interpreter::pytraceback::record_application_traceback(
             w_exc,
-            frame_ptr,
+            &mut *frame_ptr,
             last_instruction,
         )
     };
@@ -2587,7 +2357,9 @@ pub fn publish_pyre_host_hooks() {
         stack_almost_full: Some(stack_almost_full_adapter),
         criticalcode_start: Some(criticalcode_start_adapter),
         criticalcode_stop: Some(criticalcode_stop_adapter),
-        record_application_traceback: Some(record_caught_blackhole_traceback),
+        // `blackhole.py` records nothing; `pyopcode.py handle_operation_error`
+        // in the portal jitcode is the single attach.
+        record_application_traceback: None,
         record_inline_application_traceback: Some(record_inline_traceback_for_recording),
         record_discarded_level_traceback: Some(record_discarded_level_traceback),
         resolve_exception_context: Some(resolve_exception_context),
@@ -3709,7 +3481,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
         let mut current = Some(&mut *bh);
         while let Some(frame) = current {
             frame.virtualizable_info = vinfo;
-            frame.record_caught_exception = Some(record_caught_blackhole_traceback);
+            // `blackhole.py handle_exception_in_frame` has no traceback hook.
+            frame.record_caught_exception = None;
             // Upstream resolves `jitdrivers_sd[jdindex]` through
             // `self.builder.metainterp_sd` (blackhole.py:1079, :1096), so every
             // frame of a chain shares one table.  `BlackholeInterpBuilder`
@@ -3861,9 +3634,9 @@ pub fn blackhole_resume_via_rd_numb<'df>(
         majit_metainterp::blackhole::BlackholeInterpreter::prepare_resume_from_failure(guard_exc);
     if current_exc != 0 {
         loop {
-            // The traceback records below allocate their nodes through the
-            // collecting nursery hook and can move the exception; the park
-            // holds its forwarded address, `guard_exc` the pre-move copy.
+            // `leave_resumed_blackhole_frame` can collect; the park
+            // holds the exception's forwarded address, `guard_exc` the
+            // pre-move copy.
             let guard_exc = guard_exc_root.get();
             if bh.handle_exception_in_frame(guard_exc) {
                 // Handler found in this frame; `position` now points at it.
@@ -3872,14 +3645,6 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             }
             // blackhole.py no handler here → propagate to the caller.
             let next = bh.nextblackholeinterp.take();
-            // `leave_resumed_blackhole_frame` runs `return_trace` / `leave`
-            // and can force a caller vref; both collect. `shadowstack.py`
-            // `push_roots` / `pop_roots` reloads every live GC reference
-            // across that call — park the frame the same way `guard_exc_root`
-            // parks the exception, and read the forwarded address after.
-            let frame_root = (bh.virtualizable_ptr != 0).then(|| {
-                majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(bh.virtualizable_ptr as usize))
-            });
             let jitcode_index = bh.jitcode.try_index().map(|v| v as i32);
             let last_opcode_position = bh.last_opcode_position;
             let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
@@ -3890,54 +3655,17 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                     .with(|c| c.set(error_carrier_for_publication(err) as i64));
             }
             release_bh_rd(bh);
-            let frame_ptr = match &frame_root {
-                Some(root) => root.get().0 as *mut PyFrame,
-                None => std::ptr::null_mut(),
-            };
             match next {
                 Some(caller) => {
-                    // `_run_forever` records a node at every frame boundary it
-                    // propagates through, so a frame the chain merely passes
-                    // over still appears in the traceback.  Only the bottommost
-                    // frame was recorded here, which drops the node of every
-                    // level between the raise and the outermost frame — for an
-                    // inlined callee that is the whole of its presence, since
-                    // no interpreter frame ever runs for it.  The helper
-                    // resolves the raise coordinate and honours a bare reraise,
-                    // as it does for the sibling propagation loop.
-                    // Re-read past `leave_resumed_blackhole_frame`.
-                    if !record_blackhole_frame_traceback(
-                        guard_exc_root.get(),
-                        frame_ptr,
-                        jitcode_index,
-                        last_opcode_position,
-                    ) {
-                        install_traceback_alloc_error_as_guard_exc();
-                    }
+                    // `blackhole.py _run_forever` records nothing and
+                    // passes `current_exc` to `nextblackholeinterp`.
                     bh = caller;
                 }
                 None => {
                     // blackhole.py:1629 bottommost frame, unhandled →
                     // raise ExitFrameWithExceptionRef(exc).
-                    //
-                    // The record allocates its traceback node, so it runs
-                    // before the `OperationError` carrier exists: that carrier
-                    // is a nursery object of its own, and a bare local held
-                    // across the record is left naming the pre-collection
-                    // copy.  The parked exception is read back past the
-                    // record, as the sibling propagation loop reads its pin.
-                    // Every indexed frame recorded during blackhole
-                    // propagation goes through the guarded recorder;
-                    // `pyopcode.py handle_operation_error` is
-                    // upstream's single traceback attach point.
-                    if !record_blackhole_frame_traceback(
-                        guard_exc_root.get(),
-                        frame_ptr,
-                        jitcode_index,
-                        last_opcode_position,
-                    ) {
-                        install_traceback_alloc_error_as_guard_exc();
-                    }
+                    // `pyopcode.py handle_operation_error` is the single
+                    // traceback attach; leftover of `raise/r` just reraise.
                     let err = exit_frame_exception_ref(
                         guard_exc_root.get(),
                         "guard_exc propagation",
@@ -4042,13 +3770,13 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             // `run()` brackets `exception_last_value` with `push_bh_regs` and
             // pops that bracket on return, so from here the propagating
             // exception lives only in a Rust local — and this block
-            // allocates: `record_application_traceback` builds a traceback
-            // node, and so does the caller's `handle_exception_in_frame` →
-            // `route_to_catch`.  The exception is a nursery object
-            // (`w_exception_new_empty` → `alloc_exception_nursery`,
-            // `malloc_fixedsize` → `collect_and_reserve`), so that allocation
-            // moves it.  An unrooted local keeps the pre-move address, which
-            // is what hands `exit_frame_exception_ref` a mapped object of the
+            // allocates: `leave_resumed_blackhole_frame` and the caller's
+            // `handle_exception_in_frame` → `route_to_catch`.  The
+            // exception is a nursery object (`w_exception_new_empty` →
+            // `alloc_exception_nursery`, `malloc_fixedsize` →
+            // `collect_and_reserve`), so that allocation moves it.  An
+            // unrooted local keeps the pre-move address, which is what
+            // hands `exit_frame_exception_ref` a mapped object of the
             // wrong class.
             // `blackhole.py _run_forever` keeps every interp in the chain
             // — and with it `exception_last_value` — transitively traced for
@@ -4058,10 +3786,9 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             let _ = pyre_object::gc_roots::pin_root(bh.exception_last_value as PyObjectRef);
             let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
             let next = bh.nextblackholeinterp.take();
-            // Same `push_roots` / `pop_roots` window as the exception: the
-            // traceback record below and `leave_resumed_blackhole_frame` both
-            // collect, so the frame lives in a rooted slot rather than a
-            // copied `virtualizable_ptr`.
+            // Same `push_roots` / `pop_roots` window as the exception:
+            // `leave_resumed_blackhole_frame` collects, so the frame lives
+            // in a rooted slot rather than a copied `virtualizable_ptr`.
             let frame_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(bh.virtualizable_ptr as PyObjectRef);
             let jitcode_index = bh.jitcode.try_index().map(|v| v as i32);
@@ -4099,44 +3826,9 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 .get(last_opcode_position.saturating_sub(10)..=last_opcode_position + 1)
                 .unwrap_or(&[])
                 .to_vec();
-            // A raise out of `jit_merge_point` comes from the recursive portal
-            // run `bhimpl_jit_merge_point` made for this frame; that run
-            // already recorded the frame's traceback entry.
-            let keeps_existing_traceback = bh_opcode_at.is_some_and(|opcode| {
-                opcode == majit_metainterp::jitcode::insns::BC_RERAISE
-                    || opcode == majit_metainterp::jitcode::insns::BC_JIT_MERGE_POINT
-                    || opcode == majit_metainterp::jitcode::insns::BC_JIT_MERGE_POINT_C
-            }) || jitcode_index.is_some_and(|index| {
-                pyre_jit_trace::state::jitcode_pc_raise_keeps_existing_traceback(
-                    index,
-                    last_opcode_position as i32,
-                )
-            });
-            // blackhole.py _run_forever propagates an unhandled exception one
-            // BlackholeInterpreter frame at a time. Record each exiting
-            // frame before advancing to nextblackholeinterp, matching
-            // pytraceback.py record_application_traceback at every Python
-            // frame boundary. A forwarding raise preserves the existing chain.
-            if !keeps_existing_traceback {
-                let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
-                let frame_ptr = pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut PyFrame;
-                if !record_blackhole_frame_traceback(
-                    exc_value,
-                    frame_ptr,
-                    jitcode_index,
-                    last_opcode_position,
-                ) {
-                    // `PyTraceback.__init__` raised before `operror.set_traceback`.
-                    // Replace the pinned exception so `ExitFrameWithExceptionRef`
-                    // and the caller's `exception_last_value` carry MemoryError
-                    // rather than the original with a missing node.
-                    let err = pyre_interpreter::pytraceback::fetch_traceback_alloc_error();
-                    pyre_object::gc_roots::shadow_stack_set(
-                        exc_slot,
-                        error_carrier_for_publication(err),
-                    );
-                }
-            }
+            // `blackhole.py _run_forever` records nothing: leftover of
+            // `raise/r` just reraise, and `handle_operation_error` in the
+            // portal jitcode is the single attach.
             bh.virtualizable_ptr = pyre_object::gc_roots::shadow_stack_get(frame_slot) as i64;
             let run_hooks = next.is_some() || terminal_owns_execute_frame_hooks;
             if let Err(err) =
@@ -4146,9 +3838,9 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 let _ = pyre_object::gc_roots::pin_root(error_carrier_for_publication(err));
             }
             release_bh_rd(bh);
-            // Re-read through the pin: the records above are allocation
-            // points, so the pinned slot — not the stale local — is the live
-            // value from here on.
+            // Re-read through the pin: `leave_resumed_blackhole_frame` is
+            // an allocation point, so the pinned slot — not the stale
+            // local — is the live value from here on.
             let exc_value = pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
             let Some(mut caller_bh) = next else {
                 let err =
@@ -4160,7 +3852,6 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                              operand_reg={bh_raise_reg:?} registers_r.len={bh_regs_r_len} \
                              regs_holding_exception={:?} \
                              code[-10..]={bh_code_window:?} \
-                             keeps_existing_traceback={keeps_existing_traceback} \
                              guard_exc={guard_exc:x} py_pc={:?} entry_py_pc={:?} \
                              deadframe={deadframe_debug} \
                              registers_r={bh_regs_r:x?}",
@@ -4195,15 +3886,12 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                             }),
                         )
                     });
-                // `attach_tb` deliberately stays true on the way out.  It
-                // suppresses the traceback record of the re-raising frame
-                // only, and this frame's decision was already applied above by
-                // skipping its own record; `handle_exception` clears the flag
-                // for that same reason once a frame is done with it.  Clearing
-                // it here hands the suppression one frame further instead: the
-                // compiled frame never runs `handle_exception` itself, so the
-                // interpreter caller is the first frame to read the flag and
-                // would drop its own node.
+                // `attach_tb` stays true on the way out. This frame's node
+                // was attached in the portal jitcode; `handle_exception`
+                // clears the flag once a frame is done with it. Clearing
+                // it here hands the suppression one frame further: the
+                // compiled frame never runs `handle_exception` itself, so
+                // the interpreter caller would drop its own node.
                 //
                 // A residual helper can publish a raise to both exception
                 // channels.  Blackhole propagation has consumed its own
@@ -4217,8 +3905,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 bh = caller_bh;
                 continue;
             }
-            // `handle_exception_in_frame` records a traceback node on the way
-            // through, so take the pinned value again for the store.
+            // `leave_resumed_blackhole_frame` can collect; take the pinned
+            // value again for the store.
             caller_bh.exception_last_value =
                 pyre_object::gc_roots::shadow_stack_get(exc_slot) as i64;
             caller_bh.got_exception = true;
@@ -9858,6 +9546,17 @@ pub extern "C" fn bh_box_int_fn(value: i64) -> PyObjectRef {
 /// `eval.rs`'s `raise_varargs` (RAISE_VARARGS) normalization for
 /// blackhole/JitCode.
 ///
+/// `pyopcode.py RAISE_VARARGS` raises `OperationError(w_type, w_value)`.
+/// The portal except already has that carrier (`handle_bytecode`
+/// `except OperationError`). This helper returns the same cell.
+fn raise_varargs_operation_error_cell(obj: PyObjectRef) -> PyObjectRef {
+    if pyre_interpreter::error::is_pyerror_object(obj) {
+        obj
+    } else {
+        unsafe { pyre_interpreter::error::PyError::from_exc_object(obj).as_raw() as PyObjectRef }
+    }
+}
+
 /// JitCode's `raise/r` bytecode carries only the final exception object, so
 /// callers normalize `raise Type` and `raise X from Y` through this helper
 /// before emitting `raise/r`.
@@ -9918,9 +9617,9 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
         exc = roots.get(exc_slot);
         match result {
             Ok(cause) => Some(cause),
-            Err(mut err) => {
+            Err(err) => {
                 pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
-                return err.to_exc_object();
+                return error_carrier_for_publication(err);
             }
         }
     };
@@ -9950,22 +9649,24 @@ pub extern "C" fn bh_normalize_raise_varargs_with_frame(
             }
             match result {
                 Ok(obj) if pyre_object::is_exception(obj) => obj,
-                Ok(obj) => pyre_interpreter::error::exception_from_call_type_error(exc, obj)
-                    .to_exc_object(),
-                Err(mut err) => err.to_exc_object(),
+                Ok(obj) => error_carrier_for_publication(
+                    pyre_interpreter::error::exception_from_call_type_error(exc, obj),
+                ),
+                Err(err) => error_carrier_for_publication(err),
             }
         } else {
-            pyre_interpreter::PyError::type_error("exceptions must derive from BaseException")
-                .to_exc_object()
+            error_carrier_for_publication(pyre_interpreter::PyError::type_error(
+                "exceptions must derive from BaseException",
+            ))
         }
     };
 
     pyre_interpreter::call::set_last_exec_ctx(saved_ctx);
 
-    if let Err(mut err) = pyre_interpreter::eval::attach_raise_cause(final_exc, cause) {
-        final_exc = err.to_exc_object();
+    if let Err(err) = pyre_interpreter::eval::attach_raise_cause(final_exc, cause) {
+        return error_carrier_for_publication(err);
     }
-    final_exc
+    raise_varargs_operation_error_cell(final_exc)
 }
 
 /// Truthiness check: PyObjectRef → raw 0 or 1.
@@ -10993,11 +10694,5 @@ mod tests_bh_normalize_raise {
             err.message_text(),
             "exceptions must derive from BaseException"
         );
-    }
-
-    #[test]
-    fn record_caught_blackhole_traceback_ignores_null_operands() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        record_caught_blackhole_traceback(0, 0, 0, 0);
     }
 }

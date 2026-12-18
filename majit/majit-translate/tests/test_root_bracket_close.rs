@@ -2266,6 +2266,85 @@ fn frame_box_new_erases_the_explicit_drop_root_bracket() {
     });
 }
 
+/// Portal attach_tb helpers: one body, no residual rooting CALL. Upstream
+/// `ShadowStackFrameworkGCTransformer.push_roots` / `pop_roots` run after
+/// `make_jitcodes`, so the codewriter never sees the bracket.
+#[test]
+fn attach_tb_helpers_erase_root_brackets() {
+    if !std::path::Path::new(OBJECT_LLBC).is_file()
+        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
+    {
+        eprintln!("skipping: run `python3 scripts/extract-llbc.py`");
+        return;
+    }
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    with_llbc_link_state(interpreter, || {
+        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
+        let context = context_with_extras(interpreter, &[object]);
+        let leaves = [
+            "push_roots",
+            "pin_root",
+            "pin_roots",
+            "shadow_stack_len",
+            "shadow_stack_get",
+            "shadow_stack_set",
+            "root_scope_close",
+            "root_scope_close_word",
+        ];
+        for suffix in [
+            "::error::pyerror_from_exc_object",
+            "::eval::handle_operation_error_attach_tb",
+            "::pytraceback::w_pytraceback_for_frame",
+            "::pytraceback::record_application_traceback",
+        ] {
+            let outcome =
+                majit_translate::front::mir::shadow_stack_erase_named(interpreter, suffix);
+            let leaf = suffix.rsplit("::").next().unwrap();
+            let graph = lower_fun(interpreter, &context, leaf);
+            let leftover: Vec<String> = graph
+                .blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } => {
+                        let last = segments.last().map(String::as_str).unwrap_or("");
+                        leaves.contains(&last).then_some(segments.join("::"))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<String> = graph
+                .blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } => Some(segments.join("::")),
+                    _ => None,
+                })
+                .collect();
+            eprintln!(
+                "[attach-tb-erase] {suffix} erase={outcome} leftover={leftover:?} calls={calls:?}"
+            );
+            assert_eq!(
+                outcome, "erased",
+                "{suffix} bracket must scalar-replace, got {outcome}; leftover={leftover:?} calls={calls:?}"
+            );
+            assert!(
+                leftover.is_empty(),
+                "{suffix} still calls root-bracket leaves after erasure: {leftover:?}"
+            );
+        }
+    });
+}
+
 /// `slice_unpack` pins with free `pin_root` onto a `shadow_stack_len` base.
 /// Scalar replacement refuses it (`calls-stack-sensitive-fn`: `__index__`),
 /// and [`RootBracketPlan`] erases the bracket, including the len call.

@@ -4132,7 +4132,7 @@ impl UserDelAction {
                     let recorded = unsafe {
                         crate::pytraceback::record_application_traceback(
                             pyre_object::gc_roots::shadow_stack_get(err_slot),
-                            frame,
+                            &mut *frame,
                             (*frame).last_instr as i64,
                         )
                     };

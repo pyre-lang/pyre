@@ -365,10 +365,9 @@ pub struct BlackholeInterpreter {
     /// running interpreter so the collector traces it with the interpreter's
     /// other reference fields.
     pending_exc: i64,
-    /// Callback for the interpreter-level traceback record that occurs before
-    /// an exception-table handler is entered.  The generic blackhole carries
-    /// only raw frame/exception references; portal integrations install the
-    /// callback that understands their frame and JitCode-PC layouts.
+    /// Optional host traceback hook. `blackhole.py handle_exception_in_frame`
+    /// does not record; the portal jitcode's `handle_operation_error` does.
+    /// Tests may install a probe to assert the hook is not called.
     pub record_caught_exception: Option<extern "C" fn(i64, i64, i64, i64)>,
     /// Pointer to this level's virtualizable object.
     ///
@@ -376,9 +375,9 @@ pub struct BlackholeInterpreter {
     /// `handler_setfield_vable_*` take the struct as their own `r` operand at
     /// their own pc, the shape `bhimpl_getfield_vable_r` has; correspondingly
     /// the vable handlers never consult this field. This pointer
-    /// serves only readers that have no operand to read — `record_frame_traceback`
-    /// and the `on_enter_level` / `on_leave_level` rooting callbacks — so a
-    /// wrong value here corrupts a traceback or a root, never a vable access.
+    /// serves only readers that have no operand to read — the
+    /// `on_enter_level` / `on_leave_level` rooting callbacks — so a
+    /// wrong value here corrupts a root, never a vable access.
     /// Set during blackhole setup from the guard failure's virtualizable ptr.
     pub virtualizable_ptr: i64,
     /// Pointer to the VirtualizableInfo describing field offsets.
@@ -1479,11 +1478,9 @@ impl BlackholeInterpreter {
     #[cold]
     #[inline(never)]
     fn propagate_frame_exception(&mut self, exc: i64) -> Result<i64, JitException> {
-        // No handler: propagate.  The exception leaves this frame here,
-        // so record its node — see [`Self::record_frame_traceback`].
-        // The record allocates a nursery traceback and the minor moves
-        // the exception; take the forwarded address it returns.
-        let exc = self.record_frame_traceback(exc);
+        // No handler: propagate. `blackhole.py _resume_mainloop` records
+        // nothing; `pyopcode.py handle_operation_error` is the single
+        // attach (`record_application_traceback`).
         self.exception_last_value = exc;
         if self.nextblackholeinterp.is_none() {
             return Err(self.exit_frame_with_exception(exc));
@@ -1795,17 +1792,16 @@ impl BlackholeInterpreter {
             // one.  A residual-call raise is reachable *only* through this cell
             // (`walk_bh_last_exc_value`) until something stores it, and the
             // `RaiseException` arm below routes it into
-            // `handle_exception_in_frame` → `route_to_catch`, which records a
-            // traceback node — an allocation — before it performs that store.
-            // The exception is a nursery object (`w_exception_new_empty` →
-            // `alloc_exception_nursery`, `malloc_fixedsize` →
-            // `collect_and_reserve`), so the traceback allocation moves it.
-            // An unrooted local in that window is left pointing at the
-            // pre-move address.  `route_to_catch` clears the
-            // cell only *after* the record for the same reason
-            // (blackhole.py parity); `exception_last_value` is a
-            // `walk_bh_regs` root, so writing it first keeps the value covered
-            // across the handoff.
+            // `handle_exception_in_frame` → `route_to_catch`, then the
+            // portal jitcode's `handle_operation_error` `attach_tb`
+            // (`pytraceback.py record_application_traceback`) allocates a
+            // node. The exception is a nursery object
+            // (`w_exception_new_empty` → `alloc_exception_nursery`,
+            // `malloc_fixedsize` → `collect_and_reserve`), so that
+            // allocation moves it. An unrooted local in that window is
+            // left pointing at the pre-move address. `route_to_catch`
+            // writes `exception_last_value` (`walk_bh_regs`) first so the
+            // value stays covered across the handoff (`blackhole.py`).
             self.exception_last_value = exc;
             self.last_exc().set(0);
             // `abort_permanent/` carries no operand bytes, so the position the
@@ -1877,13 +1873,10 @@ impl BlackholeInterpreter {
             return false;
         }
         let target = majit_jitcode::jitcode::read_label_at(code, catch_pos + 1);
-        // `record` builds a traceback node, which can move the nursery
-        // exception (`w_exception_new_empty` → `alloc_exception_nursery`); on
-        // the inline-callee path the caller's local is its only handle
-        // (`handler_inline_call_nested_ext` reads `callee.exception_last_value`
-        // after `callee.run()` popped the callee's `push_bh_regs` entry). Store
-        // the forwarded address the record returns.
-        self.exception_last_value = self.record_frame_traceback(exc_value);
+        // `blackhole.py handle_exception_in_frame`: store the exception
+        // and jump to the handler. The portal jitcode's
+        // `handle_operation_error` (`attach_tb`) is the single recorder.
+        self.exception_last_value = exc_value;
         self.position = target;
         self.last_exc().set(0);
         // A residual `bh_call` that raised published the exception into BOTH
@@ -1901,64 +1894,6 @@ impl BlackholeInterpreter {
             cpu.get().clear_stored_exception();
         }
         true
-    }
-
-    /// `pyopcode.py pytraceback.record_application_traceback` for the
-    /// frame this interpreter is leaving with `exc_value` live.
-    ///
-    /// Upstream takes the handler search and the traceback record from one
-    /// `handle_operation_error`, so a frame that raises always gets its node no
-    /// matter which way the search went.  Here the search half is the jitcode
-    /// `catch_exception` scan and the record half has no jitcode counterpart,
-    /// so every arm that ends an exception's stay in this frame has to make the
-    /// call — the caught arm ([`Self::route_to_catch`]) and the two propagate
-    /// arms in [`Self::resume_mainloop`] alike.
-    ///
-    /// `raise_varargs` records the raising instruction before the handler
-    /// lookup; `RaiseWithExplicitTraceback` skips it for a bare reraise. The
-    /// installed hook additionally drops a node the exception's chain head
-    /// already carries, so a second call for one delivery is a no-op.
-    ///
-    /// Returns `exc_value`'s address after the record. The record allocates,
-    /// so the exception rides in a shadow-stack root across it
-    /// (`framework.py push_roots`) and is read back from there; a field of
-    /// `self` is no substitute, since the collector rewrites it through a raw
-    /// root the optimizer does not see behind `&mut self`.
-    fn record_frame_traceback(&self, exc_value: i64) -> i64 {
-        if exc_value == 0 {
-            return exc_value;
-        }
-        if self.jitcode.code.get(self.last_opcode_position) == Some(&jitcode::insns::BC_RERAISE) {
-            return exc_value;
-        }
-        let jitcode_index = self.jitcode.try_index().map_or(-1, |index| index as i32);
-        let position = self.last_opcode_position as i32;
-        let root = self.shadow_slot.push(GcRef(exc_value as usize));
-        match self.record_caught_exception {
-            Some(record) => record(
-                exc_value,
-                self.virtualizable_ptr,
-                i64::from(jitcode_index),
-                i64::from(position),
-            ),
-            // The per-interpreter field is an override a chain builder or a
-            // test installs on the frames it owns.  An interpreter leased
-            // straight from the pool — every one the tracing-abort adoption
-            // drives — has none, and dropping the record there is what left a
-            // frame the blackhole finished out of its own traceback.  The
-            // process-global hook is the same host callback
-            // (`build_jit_driver_pair` installs one function for both) and
-            // no-ops while unset.
-            None => crate::pyjitpl::record_application_traceback_for_recording(
-                exc_value,
-                self.virtualizable_ptr,
-                jitcode_index,
-                position,
-            ),
-        }
-        let exc_value = self.shadow_slot.get(root).0 as i64;
-        self.shadow_slot.pop_to(root);
-        exc_value
     }
 
     /// `blackhole.py` `BlackholeInterpreter.handle_rvmprof_enter`.
@@ -3475,8 +3410,7 @@ impl BlackholeInterpBuilder {
             // `resume_in_blackhole` does not write either field.
             head.virtualizable_ptr = 0;
             head.virtualizable_info = std::ptr::null();
-            // `record_frame_traceback` calls this hook; `resume_in_blackhole`
-            // does not install one (the None arm is the process-global hook).
+            // `blackhole.py` has no traceback hook; pool hits start unset.
             head.record_caught_exception = None;
             // Roots live in a per-thread `BH_INTERP_ROOTS` stack rather than
             // a process-global extra-root walker: extra-root walkers are not
@@ -8065,13 +7999,10 @@ mod tests {
         thread_local! {
             /// Recorder `exc` argument when [`probe_exception_slot_at_record_time`] ran.
             static PROBE_SEEN: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
-            /// Shadow-stack top at that moment (`record_frame_traceback` push).
-            static PROBE_SHADOW: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
         }
 
-        /// Stand-in for pyre's `record_caught_blackhole_traceback`.  The real
-        /// one allocates a `PyTraceback`, i.e. it is a GC safepoint; this one
-        /// samples the shadow-stack slot that covers the exception across it.
+        /// Stand-in host traceback hook. `blackhole.py handle_exception_in_frame`
+        /// must not call it.
         extern "C" fn probe_exception_slot_at_record_time(
             exc: i64,
             _frame: i64,
@@ -8079,28 +8010,14 @@ mod tests {
             _opcode_position: i64,
         ) {
             PROBE_SEEN.with(|c| c.set(exc));
-            let depth = majit_gc::shadow_stack::depth();
-            let seen = if depth == 0 {
-                -1
-            } else {
-                majit_gc::shadow_stack::get(depth - 1).0 as i64
-            };
-            PROBE_SHADOW.with(|c| c.set(seen));
         }
 
-        /// `record_frame_traceback` roots `exc_value` on the shadow stack
-        /// across the recorder (`framework.py push_roots`) and returns the
-        /// (possibly forwarded) address; `route_to_catch` stores that into
-        /// the walked `exception_last_value` slot.
-        ///
-        /// The recorder allocates, and on this path — a `raise` inside an
-        /// inlined callee, caught by the caller — the caller's local is the
-        /// exception's only handle after `callee.run()` popped the callee's
-        /// `push_bh_regs` entry.  The exception is a nursery object, so the
-        /// record moves it; the shadow-stack slot is what the collector
-        /// rewrites, and the returned word is what we store.
+        /// `blackhole.py handle_exception_in_frame` stores the exception
+        /// and jumps to the catch target. It does not call
+        /// `record_application_traceback` (`pyopcode.py handle_operation_error`
+        /// is the single attach).
         #[test]
-        fn test_bh_route_to_catch_roots_the_exception_before_recording() {
+        fn test_bh_route_to_catch_does_not_record_traceback() {
             let _test_gil = crate::test_gil();
             const EXC_VAL: i64 = 0xCAFE_F00D;
 
@@ -8130,23 +8047,16 @@ mod tests {
             bh.record_caught_exception = Some(probe_exception_slot_at_record_time);
 
             PROBE_SEEN.with(|c| c.set(-1));
-            PROBE_SHADOW.with(|c| c.set(-1));
             let _ = bh.run();
 
             assert_eq!(
                 PROBE_SEEN.with(|c| c.get()),
-                EXC_VAL,
-                "the recorder receives the exception word"
-            );
-            assert_eq!(
-                PROBE_SHADOW.with(|c| c.get()),
-                EXC_VAL,
-                "the recorder is a GC safepoint, so the exception must ride \
-                 in a shadow-stack slot when it runs"
+                -1,
+                "blackhole.py handle_exception_in_frame does not record"
             );
             assert_eq!(
                 bh.exception_last_value, EXC_VAL,
-                "route_to_catch stores the forwarded address the record returns"
+                "route_to_catch stores the exception and jumps"
             );
         }
 

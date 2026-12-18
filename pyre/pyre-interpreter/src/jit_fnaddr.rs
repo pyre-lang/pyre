@@ -657,13 +657,13 @@ pub(crate) extern "C" fn pyframe_get_w_globals_word(frame: i64) -> i64 {
 /// The exception edge's `inline_call` target, the graph
 /// `eval::handle_operation_error_attach_tb`. Its Rust `Result` is a different
 /// ABI, so this bridge is the one-word address blackhole calls: `Ok` returns
-/// the carrier word, `Err` publishes the error as the residual exception.
+/// the exception-cell word, `Err` publishes the error as the residual exception.
 pub(crate) extern "C" fn eval_handle_operation_error_attach_tb_word(frame: i64, err: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_attach_tb_word");
     let frame = unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) };
-    let err = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
-    match crate::eval::handle_operation_error_attach_tb(frame, err) {
-        Ok(operr) => operr.as_raw() as usize as i64,
+    let cell = err as usize as pyre_object::PyObjectRef;
+    match crate::eval::handle_operation_error_attach_tb(frame, cell) {
+        Ok(cell) => cell as usize as i64,
         Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
     }
 }
@@ -3575,7 +3575,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     );
     // The exception edge's `inline_call` of `handle_operation_error_attach_tb`.
     // The graph is that function; this bridge is the one-word address
-    // blackhole calls. Argument order is the graph's (frame, err).
+    // blackhole calls. Argument order is the graph's (frame, cell).
     cp2!(
         &mut entries,
         "pyre_interpreter::eval::handle_operation_error_attach_tb",
@@ -5018,8 +5018,8 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::module::sys::state::recursion_limit",
         crate::module::sys::state::recursion_limit,
     );
-    // The dispatch-loop safepoint entry itself paces the poll inline and
-    // dispatches to the threshold and collection hooks.
+    // The dispatch-loop safepoint entry itself: `EB_GC` collects, the
+    // periodic slot does not poll `threshold_reached(0)`.
     pa0!(
         &mut entries,
         "pyre_object::gc_interp::safepoint",
@@ -6554,6 +6554,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::error::pyerror_from_exc_object",
         "pyre_interpreter::pyerror_from_exc_object",
         crate::error::__majit_call_target_pyerror_from_exc_object,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::pyerror_from_rpyexc_value_cell",
+        "pyre_interpreter::pyerror_from_rpyexc_value_cell",
+        crate::error::__majit_call_target_pyerror_from_rpyexc_value_cell,
     );
     cpa1!(
         &mut entries,
@@ -12527,6 +12533,17 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::pyerror_from_exc_object"],
             from_exc
+        );
+        let from_rpyexc: extern "C" fn(i64) -> i64 =
+            crate::error::__majit_call_target_pyerror_from_rpyexc_value_cell;
+        let from_rpyexc = from_rpyexc as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::error::pyerror_from_rpyexc_value_cell"],
+            from_rpyexc
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::pyerror_from_rpyexc_value_cell"],
+            from_rpyexc
         );
         let from_exc_method: extern "C" fn(i64) -> i64 =
             crate::error::from_exc_object_method_jit_abi;

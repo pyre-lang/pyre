@@ -891,17 +891,16 @@ fn fresh_frame_successors(
     match d.opname {
         "ref_return" | "int_return" | "float_return" | "void_return" => Vec::new(),
         "goto" => label.into_iter().collect(),
-        "raise" | "reraise" => crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
-            .into_iter()
-            .collect(),
-        "catch_exception" => {
-            let mut succs = Vec::new();
-            if let Some(target) = label {
-                succs.push(target);
-            }
-            succs.push(d.next_pc);
-            succs
-        }
+        // `pyjitpl.py opimpl_raise` / `opimpl_reraise` pop the frame;
+        // this jitcode's `catch_exception` is not a CFG successor.
+        "raise" | "reraise" => Vec::new(),
+        // `bhimpl_catch_exception` / `opimpl_catch_exception`: no-op on the
+        // run path; `L` is the handler `handle_exception_in_frame` reads
+        // after a raise.  Following `L` here would treat the portal
+        // `handle_operation_error` block (its `goto_if_not` /
+        // `inline_call` attach_tb) as app-level CFG and refuse a
+        // straight-line getter that only `LOAD_ATTR`s.
+        "catch_exception" => vec![d.next_pc],
         "switch" => match descr_operand_index(code, d)
             .and_then(|index| switch_targets_for_body(descr_refs, index))
         {
@@ -1458,6 +1457,24 @@ mod seeded_frame_op_tests {
         assert!(!exception_string_override_straight_line(
             &code, &descrs, None
         ));
+    }
+
+    #[test]
+    fn fresh_frame_ops_do_not_enter_catch_exception_handler() {
+        let live = insn("live/");
+        let catch = insn("catch_exception/L");
+        let ret = insn("ref_return/r");
+        let raise = insn("raise/r");
+        // pc 0: live/
+        // pc 3: catch_exception -> 9
+        // pc 7: ref_return r0
+        // pc 9: raise r0  (handler; portal handle_operation_error)
+        let code = vec![live, 0, 0, catch, 9, 0, 0, ret, 0, raise, 0];
+        let ops = decoded_ops_on_fresh_frame(&code, &[]).expect("body must decode");
+        let names: Vec<&str> = ops.iter().map(|op| op.opname).collect();
+        assert_eq!(names, ["live", "catch_exception", "ref_return"]);
+        assert!(!callee_body_contains_raise(&code, &[]));
+        assert!(exception_string_override_straight_line(&code, &[], None));
     }
 }
 
@@ -10264,6 +10281,13 @@ pub(crate) fn walker_ec_leave(
     // inlined callee's own red frame.  A declined sub-walk or callee-loop
     // handoff has not finished executing and deliberately skips it.
     if got_exception {
+        // `handle_operation_error` attach_tb /
+        // `record_application_traceback` already ran.  That residual CALL
+        // takes this frame as a GCREF (`pytraceback.py
+        // record_application_traceback`, `error.py get_traceback`), so
+        // `_escape_argboxes` plus `invalidate_unescaped` (`heapcache.py`)
+        // dropped a constructor cache of `flags`.  The GETFIELD is then a
+        // recorded load, or a box written earlier in the trace.
         let flags_descr = crate::descr::pyframe_flags_descr();
         let live_flags = crate::state::opimpl_getfield_gc_i(ctx, callee_frame, flags_descr.clone());
         let finished_bit = ctx.const_int(i64::from(pyre_interpreter::PyFrame::FLAG_FRAME_FINISHED));
@@ -10321,6 +10345,15 @@ pub(crate) fn walker_ec_leave(
                 // bit, and the next read of it trips the cache-hit check.
                 let flags_descr = crate::descr::pyframe_flags_descr();
                 if let Some(f_back_box) = caller_frame_box_for(ctx, f_back as usize) {
+                    // `get_traceback` `tb.frame.mark_as_escaped()` writes this
+                    // caller when attach_tb residualizes.  If that CALL did
+                    // not take this box as a Ref, `invalidate_unescaped` keeps
+                    // an unescaped parent's constructor cache; escape it the
+                    // way `_escape_argboxes` would have, then
+                    // `invalidate_caches_for_escaped` (`heapcache.py
+                    // clear_caches`).
+                    ctx.heap_cache_mut()._escape_box(f_back_box);
+                    ctx.heap_cache_mut().invalidate_caches_for_escaped();
                     let live_flags =
                         crate::state::opimpl_getfield_gc_i(ctx, f_back_box, flags_descr.clone());
                     let escaped_bit =
@@ -12789,7 +12822,7 @@ fn inline_caller_py_pc_from_snapshot<Sym: WalkSym>(
 /// doubling the loops that catch without touching the object.  Both slots sit at
 /// one offset for every kind (`W_BaseException` is a single flattened struct), so
 /// the recording kind names the right bytes; only the descr identity the
-/// optimizer aliases on is narrower, as in `record_prepend_application_traceback`.
+/// optimizer aliases on is narrower, as in other exception field stores.
 fn record_inline_attribute_error_context<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -12815,6 +12848,10 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
     if kind != pyre_object::interp_exceptions::ExcKind::AttributeError {
         return Ok(());
     }
+    // Recording below can minor-collect; re-read these through the pins.
+    let exc_pin = residual_call::owner_root_if_gc(exc_ptr as usize);
+    let name_pin = residual_call::owner_root_if_gc(attr.name_concrete as usize);
+    let obj_pin = residual_call::owner_root_if_gc(attr.obj_concrete as usize);
     let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
     let current_name = unsafe { pyre_object::interp_exceptions::w_exception_get_name(exc_ptr) };
     let current_obj = unsafe { pyre_object::interp_exceptions::w_exception_get_attr_obj(exc_ptr) };
@@ -12822,7 +12859,7 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
     // A `Const` exception box freezes the recording iteration's address
     // (`walker_record_guard_exception` pins every raise after the first one in a
     // walk), so a field op through it would reach a stale object on every later
-    // iteration -- the shape `record_prepend_application_traceback` declines for
+    // iteration -- a Const exception box would freeze that address for
     // the same reason.  The concrete write below still runs: this walk is the
     // authoritative execution path.
     if !exc.is_none() && !exc.is_constant() {
@@ -12836,18 +12873,24 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
             exc,
             crate::descr::w_exception_attr_slot_descr_for(kind, Slot::Name, user),
         );
+        let live_exc = pinned_obj(&exc_pin, exc_ptr);
         ctx.trace_ctx.set_opref_concrete(
             read_name,
-            majit_ir::Value::Ref(majit_ir::GcRef(current_name as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(unsafe {
+                pyre_object::interp_exceptions::w_exception_get_name(live_exc)
+            } as usize)),
         );
         let read_obj = crate::state::opimpl_getfield_gc_r(
             ctx.trace_ctx,
             exc,
             crate::descr::w_exception_attr_slot_descr_for(kind, Slot::AttrObj, user),
         );
+        let live_exc = pinned_obj(&exc_pin, exc_ptr);
         ctx.trace_ctx.set_opref_concrete(
             read_obj,
-            majit_ir::Value::Ref(majit_ir::GcRef(current_obj as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(unsafe {
+                pyre_object::interp_exceptions::w_exception_get_attr_obj(live_exc)
+            } as usize)),
         );
         for (read, is_null) in [
             (read_name, current_name.is_null()),
@@ -12875,9 +12918,12 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
         // The setters carry the host-side remembered-set barrier themselves;
         // compiled `SetfieldGc` reference stores get `CondCallGcWb` from
         // majit-gc's rewrite pass.
+        let exc_ptr = pinned_obj(&exc_pin, exc_ptr);
+        let name = pinned_obj(&name_pin, attr.name_concrete);
+        let obj = pinned_obj(&obj_pin, attr.obj_concrete);
         unsafe {
-            pyre_object::interp_exceptions::w_exception_set_name(exc_ptr, attr.name_concrete);
-            pyre_object::interp_exceptions::w_exception_set_attr_obj(exc_ptr, attr.obj_concrete);
+            pyre_object::interp_exceptions::w_exception_set_name(exc_ptr, name);
+            pyre_object::interp_exceptions::w_exception_set_attr_obj(exc_ptr, obj);
         }
     }
     Ok(())
@@ -13445,7 +13491,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
         // `SubRaise`'s concrete word is a Rust copy. `leave` forces the
         // frame vref (`force_vref`). `registers_r` is not a root. Publish
         // the live holder for the leave and write the forwarded address back
-        // before `record_prepend_application_traceback` reads it.
+        // before the exception-edge traceback attach reads it.
         let raised_ptr = if matches!(callee_outcome, Ok((DispatchOutcome::SubRaise { .. }, _))) {
             let from_pin = state
                 .return_pin
@@ -27140,6 +27186,16 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                 && dst_bank != 'v'
                 && super::ensure_resultbox_type_for_bank(ctx, pc, dst_bank, *value).is_err()
             {
+                // Same AccessDirect refusal as the decline arms above: a
+                // plain `fnaddr` residual cannot pass the virtualizable.
+                if sub_body.jitcode_index
+                    == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+                {
+                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                        pc,
+                        symbolic: 0,
+                    });
+                }
                 rewind.cut(ctx);
                 residualize_inline_call_via_fnaddr_if_callee(
                     ctx,

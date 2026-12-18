@@ -343,7 +343,7 @@ pub unsafe extern "C" fn PyTraceBack_Here(frame: *mut CPyFrameObject) -> c_int {
     let recorded = unsafe {
         crate::pytraceback::record_application_traceback(
             w_exception,
-            w_frame as *mut crate::pyframe::PyFrame,
+            &mut *(w_frame as *mut crate::pyframe::PyFrame),
             0,
         )
     };

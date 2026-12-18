@@ -1466,7 +1466,7 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
     // `is_exception` / `chain_context` run after the walk has already
     // appended to `opencoder.py Trace._ops`. The Copy is not
     // `history.py *FrontendOp.value`; pin it the way
-    // `record_prepend_application_traceback` reads the box / WalkSession
+    // the exception-edge attach reads the box / WalkSession
     // holder (`pin_exc_from_holder`).
     let from_holder = match ctx.concrete_of_opref(exc) {
         Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
@@ -1495,7 +1495,26 @@ fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete:
     // allocation the optimizer had removed.  `raise_catch_loop.py` and
     // `synth/raise_bare_class_slot_kinds.py` both catch without touching the
     // object, so that forcing alone doubled their execution time.
+    //
+    // Catch-everywhere then wraps the instance in a PyError carrier
+    // (`from_exc_object`) before the CALL catch sees it. The chained set
+    // names the instance box, so match that concrete too.
     if fbw_context_chained_contains(exc) {
+        return;
+    }
+    let instance_ptr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
+        unsafe { (*(exc_ptr as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
+    } else {
+        exc_ptr
+    };
+    if !instance_ptr.is_null()
+        && fbw_context_chained_any(|chained| {
+            matches!(
+                ctx.concrete_of_opref(chained),
+                Some(majit_ir::Value::Ref(r)) if r.0 != 0 && r.0 == instance_ptr as usize
+            )
+        })
+    {
         return;
     }
     let carrier = pyre_interpreter::error::is_pyerror_object(exc_ptr);
@@ -1559,83 +1578,6 @@ fn record_carrier_context_latch(ctx: &mut TraceCtx, exc: OpRef, carrier: pyre_ob
     ctx.heapcache_setfield_cached(exc, descr.index(), one);
 }
 
-fn record_top_level_application_traceback<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    exc_concrete: &mut ConcreteValue,
-    opcode_position: usize,
-    execute_concrete: bool,
-    emit_runtime: bool,
-    node: Option<OpRef>,
-) {
-    if !ctx.is_top_level {
-        return;
-    }
-    let copied = match *exc_concrete {
-        ConcreteValue::Ref(ptr) => ptr,
-        _ => return,
-    };
-    let (exc_pin, mut exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null() {
-        return;
-    }
-    *exc_concrete = ConcreteValue::Ref(exc_ptr);
-    let _exc_pin = exc_pin;
-    let (frame_ptr, jitcode_index) = {
-        let session = ctx.session.borrow();
-        (session.recording_frame_ptr, session.recording_jitcode_index)
-    };
-    if execute_concrete {
-        // Attaching the live frame to a traceback escapes the virtualizable, so
-        // publish the walk's locals first.  `virtualizable.py write_boxes`
-        // makes that write unconditional, and `pyopcode.py` performs it
-        // before attaching the application traceback.  Both that flush and
-        // `w_pytraceback_new` collect; the exception word stays on the
-        // shadow stack `journaled_concrete_traceback_attach` publishes.
-        let old = exc_ptr;
-        // `flush_locals_region_to_frame` and `w_pytraceback_new` collect.
-        // `walk_session_roots` traces `recording_frame_ptr`; the Copy here
-        // is not that slot. Pin and re-read across the flush and attach.
-        let frame_pin = (frame_ptr != 0)
-            .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(frame_ptr)));
-        let live_frame = || frame_pin.as_ref().map(|pin| pin.get().0).unwrap_or(0);
-        journaled_concrete_traceback_attach(&mut exc_ptr, |slot| {
-            crate::state::flush_locals_region_to_frame(ctx.trace_ctx, live_frame());
-            let live = pyre_object::gc_roots::shadow_stack_get(slot);
-            majit_metainterp::record_application_traceback_for_recording(
-                live as usize as i64,
-                live_frame() as i64,
-                jitcode_index,
-                opcode_position as i32,
-            );
-        });
-        note_forwarded_exc(ctx, exc_concrete, old, exc_ptr);
-        stamp_traceback_node_concrete(
-            ctx,
-            node,
-            exc_ptr,
-            live_frame() as *mut pyre_interpreter::PyFrame,
-        );
-    }
-    let hook = majit_metainterp::record_application_traceback_hook_address();
-    let frame = crate::state::pyjitcode_for_jitcode_index(jitcode_index)
-        .and_then(|jitcode| {
-            ctx.registers_r
-                .get(jitcode.metadata.portal_frame_reg as usize)
-        })
-        .unwrap_or(OpRef::NONE);
-    if emit_runtime && !hook.is_null() && !exc.is_none() && !frame.is_none() {
-        let jitcode = ctx.trace_ctx.const_int(i64::from(jitcode_index));
-        let opcode = ctx.trace_ctx.const_int(opcode_position as i64);
-        ctx.trace_ctx.call_void_typed_with_effect(
-            hook,
-            &[exc, frame, jitcode, opcode],
-            &[Type::Ref, Type::Ref, Type::Int, Type::Int],
-            default_effect_info(),
-        );
-    }
-}
-
 /// One node per inlined level the exception-edge bridge resumed PAST, for the
 /// frames `set_exc_edge_discarded_levels` parked before the walk began.
 ///
@@ -1696,179 +1638,6 @@ fn record_exc_edge_discarded_tracebacks<Sym: WalkSym>(
     }
 }
 
-/// Give the node box its object.  `execute_new_with_vtable` is record plus
-/// allocate in one step (history.py `RefFrontendOp`: the box holds the
-/// object), and pyre splits the two: the recorded `NewWithVtable` above, the
-/// allocation in the concrete attach.  The head the attach leaves on the
-/// exception is that object, provided it names the attaching frame (the
-/// attach dedups against a node already there).
-fn stamp_traceback_node_concrete<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    node: Option<OpRef>,
-    exc_ptr: pyre_object::PyObjectRef,
-    frame_ptr: *mut pyre_interpreter::PyFrame,
-) {
-    let Some(node) = node else {
-        return;
-    };
-    if exc_ptr.is_null() || frame_ptr.is_null() {
-        return;
-    }
-    let frame_pin = residual_call::owner_root_if_gc(frame_ptr as usize);
-    let frame_ptr = frame_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as *mut pyre_interpreter::PyFrame)
-        .unwrap_or(frame_ptr);
-    let head = pyre_interpreter::error::exc_cell_application_traceback(exc_ptr);
-    if head.is_null()
-        || unsafe { !pyre_interpreter::pytraceback::is_pytraceback(head) }
-        || unsafe { pyre_interpreter::pytraceback::w_pytraceback_get_frame(head) } != frame_ptr
-    {
-        return;
-    }
-    ctx.trace_ctx
-        .set_opref_concrete(node, Value::Ref(majit_ir::GcRef(head as usize)));
-}
-
-fn record_inline_application_traceback<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    exc_concrete: &mut ConcreteValue,
-    opcode_position: usize,
-    execute_concrete: bool,
-    emit_runtime: bool,
-    node: Option<OpRef>,
-) {
-    if ctx.is_top_level {
-        return;
-    }
-    let Some(consts) = ctx.inline_callee_consts else {
-        return;
-    };
-    // A non-standard virtualizable frame in a bridge sub-walk carries the
-    // `GcRef(usize::MAX)` sentinel (or null) as `w_code` instead of a real
-    // `PyCode` — a synthetic frame with no Python code to anchor a node on.
-    // The host adapter (`record_inline_traceback_for_recording`) dereferences
-    // `w_code` through `createframe_obj`, so a sentinel / garbage pointer would
-    // SIGSEGV.  Skip null / sentinel / non-code; the null + sentinel checks run
-    // before `is_code`, whose `py_type_check` would deref the raw sentinel
-    // (`CAN_BE_TAGGED` is off).
-    let w_code = ctx.inline_w_code();
-    if w_code == 0 || w_code == usize::MAX {
-        return;
-    }
-    if !unsafe { pyre_interpreter::pycode::is_code(w_code as pyre_object::PyObjectRef) } {
-        return;
-    }
-    let copied = match *exc_concrete {
-        ConcreteValue::Ref(ptr) => ptr,
-        _ => return,
-    };
-    let (exc_pin, mut exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null() {
-        return;
-    }
-    *exc_concrete = ConcreteValue::Ref(exc_ptr);
-    let _exc_pin = exc_pin;
-    if execute_concrete {
-        // `pytraceback.py record_application_traceback(space, operror,
-        // frame, last_instruction)` anchors the node on the frame that is
-        // executing. Every admitted inline level has one: the sub-walk runs
-        // the callee on it, and the emitted node names the very same
-        // object, since [`traceback_node_site`] resolves its frame operand from
-        // this register and the seed stamps the concrete frame onto that
-        // operand's box (`inline_call.rs`).
-        //
-        let node_frame = crate::py_coord::containing_py_pc_for_jitcode_pc_public(
-            consts.jitcode_index,
-            opcode_position as i32,
-        )
-        .map(|py_pc| {
-            let frame = concrete_portal_frame(ctx, consts.jitcode_index)
-                .expect("an inlined MIFrame must carry its own concrete PyFrame");
-            (frame, py_pc)
-        });
-        let old = exc_ptr;
-        journaled_concrete_traceback_attach(&mut exc_ptr, |slot| {
-            if let Some((frame_ptr, _py_pc)) = node_frame {
-                // `dispatch_bytecode` publishes the executing instruction through
-                // the frame field before handling the exception.  Keep all three
-                // views in step here as well: emitted IR, the recording-time frame,
-                // and heapcache knowledge used by a following `f_lasti` read.
-                // Attaching the live frame to a traceback escapes the
-                // virtualizable, so publish this callee's walk-time locals
-                // first.  `virtualizable.py write_boxes` makes that
-                // write unconditional before `pyopcode.py` attaches the
-                // application traceback.  The flush boxes locals and can
-                // collect; the exception stays in `slot` and the frame
-                // stays on this bracket.
-                let _frame_roots = pyre_object::gc_roots::push_roots();
-                let frame_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(frame_ptr as pyre_object::PyObjectRef);
-                residual_call::record_and_publish_inline_callee_last_instr(ctx, opcode_position);
-                flush_callee_locals_region_to_frame(
-                    ctx,
-                    pyre_object::gc_roots::shadow_stack_get(frame_slot)
-                        as *mut pyre_interpreter::PyFrame,
-                );
-                let frame_ptr = pyre_object::gc_roots::shadow_stack_get(frame_slot)
-                    as *mut pyre_interpreter::PyFrame;
-                let live = pyre_object::gc_roots::shadow_stack_get(slot);
-                majit_metainterp::record_application_traceback_for_recording(
-                    live as usize as i64,
-                    frame_ptr as i64,
-                    consts.jitcode_index,
-                    opcode_position as i32,
-                )
-            }
-        });
-        note_forwarded_exc(ctx, exc_concrete, old, exc_ptr);
-        if let Some((frame_ptr, _py_pc)) = node_frame {
-            stamp_traceback_node_concrete(ctx, node, exc_ptr, frame_ptr);
-        }
-    }
-    let frame = crate::state::pyjitcode_for_jitcode_index(consts.jitcode_index)
-        .and_then(|jitcode| {
-            ctx.registers_r
-                .get(jitcode.metadata.portal_frame_reg as usize)
-        })
-        .unwrap_or(OpRef::NONE);
-    let frame_hook = majit_metainterp::record_application_traceback_hook_address();
-    if emit_runtime && !frame_hook.is_null() && !exc.is_none() {
-        assert!(
-            !frame.is_none(),
-            "an inlined MIFrame must carry its own red PyFrame"
-        );
-        let jitcode = ctx.trace_ctx.const_int(i64::from(consts.jitcode_index));
-        let opcode = ctx.trace_ctx.const_int(opcode_position as i64);
-        ctx.trace_ctx.call_void_typed_with_effect(
-            frame_hook,
-            &[exc, frame, jitcode, opcode],
-            &[Type::Ref, Type::Ref, Type::Int, Type::Int],
-            default_effect_info(),
-        );
-    }
-}
-
-/// The concrete `PyFrame` this level's portal frame register holds, or `None`
-/// when the level is not a materialized inline MIFrame.
-fn concrete_portal_frame<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    jitcode_index: i32,
-) -> Option<*mut pyre_interpreter::PyFrame> {
-    let jitcode = crate::state::pyjitcode_for_jitcode_index(jitcode_index)?;
-    let ConcreteValue::Ref(frame) = ctx
-        .frame_state
-        .borrow()
-        .concrete_registers_r
-        .get(jitcode.metadata.portal_frame_reg as usize)
-        .copied()?
-    else {
-        return None;
-    };
-    (!frame.is_null()).then_some(frame as *mut pyre_interpreter::PyFrame)
-}
-
 /// Whether `shadow` can reproduce every locals slot of `frame`.
 ///
 /// `virtualizable.py write_boxes` writes every locals-array element
@@ -1913,22 +1682,11 @@ fn callee_locals_written_slots_have_concrete(shadow: &CalleeLocalsShadow, nlocal
     })
 }
 
-/// [`crate::state::flush_locals_region_to_frame`]'s twin for an inlined level.
-///
-/// The top-level frame's slots come from the seeded `virtualizable_boxes`; a
-/// fresh inlined callee has no seeded frame and owns [`CalleeLocalsShadow`]
-/// instead, so the escape write reads the locals region out of that shadow.
-/// Only entries recorded against `frame` itself belong to it (`write_box_at`).
-fn flush_callee_locals_region_to_frame<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    frame: *mut pyre_interpreter::PyFrame,
-) -> bool {
-    flush_callee_locals_region(&ctx.frame_state, frame)
-}
-
-/// [`flush_callee_locals_region_to_frame`] against a shadow reached without a
-/// `WalkContext`.  The escape force runs from `force_pyframe`, which only has
-/// the `TraceCtx`, so the level's shadow is published for the duration of the
+/// Escape write of an inlined callee's locals region from
+/// [`CalleeLocalsShadow`]. The top-level frame's slots come from the
+/// seeded `virtualizable_boxes`; a fresh inlined callee has no seeded
+/// frame. The escape force runs from `force_pyframe`, which only has the
+/// `TraceCtx`, so the level's shadow is published for the duration of the
 /// residual instead (`residual_call.rs`).
 pub(crate) fn flush_callee_locals_region(
     state: &WalkFrameState,
@@ -2043,352 +1801,6 @@ fn recording_raise_keeps_existing_traceback<Sym: WalkSym>(
             .map_or(-1, |consts| consts.jitcode_index)
     };
     crate::state::jitcode_pc_raise_keeps_existing_traceback(jitcode_index, opcode_position as i32)
-}
-
-/// The frame identity and instruction coordinate one `PyTraceback` node
-/// needs, resolved from the walk's current frame.
-struct TracebackNodeSite {
-    /// `PyTraceback.frame`.  `OpRef::NONE` when the walk has no materialized
-    /// frame for this level — a branchless leaf inlined without one leaves
-    /// the color unseeded.  Recording NONE as a `SetfieldGc` operand would
-    /// put a bogus box in the trace, so every caller has to DECLINE on it and
-    /// leave the node to the frame-fabricating hook.
-    frame: OpRef,
-    last_instruction: i32,
-    /// Live `frame.pycode` (`pytraceback.py PyTraceback.__init__` reads it
-    /// off the frame, not a node snapshot).  Pin it across `is_code` /
-    /// `hidden_applevel` and `emit_traceback_node`'s `execute_new_with_vtable`.
-    _w_code_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
-}
-
-/// Resolve the `PyTraceback` fields of the frame the walk is currently in.
-///
-/// `None` means no node can be built here: `w_code` is missing, is the
-/// `GcRef(usize::MAX)` sentinel a non-standard virtualizable sub-walk
-/// carries, is not a code object, or is `hidden_applevel`
-/// (`pytraceback.py record_application_traceback`'s first line — such a
-/// frame contributes no node at all).  The null / sentinel tests run before
-/// `is_code`, whose `py_type_check` would dereference the raw sentinel.
-fn traceback_node_site<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    opcode_position: usize,
-) -> Option<TracebackNodeSite> {
-    let (jitcode_index, w_code) = if ctx.is_top_level {
-        let session = ctx.session.borrow();
-        let frame = session.recording_frame_ptr as *const pyre_interpreter::PyFrame;
-        let w_code = if frame.is_null() {
-            0
-        } else {
-            unsafe { (*frame).pycode as usize }
-        };
-        (session.recording_jitcode_index, w_code)
-    } else {
-        ctx.inline_callee_consts.map_or((-1, 0), |consts| {
-            (consts.jitcode_index, ctx.inline_w_code())
-        })
-    };
-    if w_code == 0 || w_code == usize::MAX {
-        return None;
-    }
-    // `is_code` / `hidden_applevel` dereference `W_Code`; later
-    // `pyjitcode_for_jitcode_index` / `disarm_folded_inline_callee_after_escape`
-    // can collect. Pin the live object first and re-read after each use
-    // (`gctransform/shadowstack.py` push_roots).
-    let w_code_pin = residual_call::owner_root_if_gc(w_code);
-    let w_code = w_code_pin.as_ref().map(|p| p.get().0).unwrap_or(w_code);
-    if !unsafe { pyre_interpreter::pycode::is_code(w_code as pyre_object::PyObjectRef) } {
-        return None;
-    }
-    if unsafe {
-        pyre_interpreter::pycode::w_code_hidden_applevel(w_code as pyre_object::PyObjectRef)
-    } {
-        return None;
-    }
-    let jitcode = crate::state::pyjitcode_for_jitcode_index(jitcode_index)?;
-    let last_instruction = crate::py_coord::containing_py_pc_for_jitcode_pc_public(
-        jitcode_index,
-        opcode_position as i32,
-    )?;
-    let frame = ctx
-        .registers_r
-        .get(jitcode.metadata.portal_frame_reg as usize)
-        .unwrap_or(OpRef::NONE);
-    // Storing this box into the node's `frame` field lets the traceback
-    // outlive the frame, so folded inline-callee locals have to reach the
-    // array first.  A `STORE_FAST` on the callee's own fresh frame is folded
-    // to an SSA register and emits no array store; without replaying that fold,
-    // the escaping frame carries only its seeded parameters and every
-    // `tb_frame.f_locals` consumer loses the callee's non-parameter locals.
-    // Upstream needs no replay because `STORE_FAST` writes
-    // `locals_cells_stack_w` itself and virtualization removes the store while
-    // the frame stays virtual (`pypy/interpreter/pyframe.py`,
-    // `rpython/jit/metainterp/virtualizable.py`).  Declining on `Err` leaves
-    // the node to the opaque fabricating hook, the same disposition both
-    // callers already take for an unresolved frame.
-    if !frame.is_none()
-        && residual_call::disarm_folded_inline_callee_after_escape(ctx, opcode_position).is_err()
-    {
-        return None;
-    }
-    Some(TracebackNodeSite {
-        frame,
-        last_instruction,
-        _w_code_pin: w_code_pin,
-    })
-}
-
-/// Emit the `NewWithVtable` + field stores that build one `PyTraceback`
-/// node, and stamp it as `exc`'s traceback.  `w_next` is the node's tail.
-fn emit_traceback_node<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    traceback_descr: DescrRef,
-    site: &TracebackNodeSite,
-    w_next: OpRef,
-    opcode_position: usize,
-) -> Result<OpRef, DispatchError> {
-    let traceback = ctx
-        .trace_ctx
-        .execute_new_with_vtable(crate::descr::pytraceback_size_descr(), None);
-    let fields = [
-        (site.frame, 0),
-        // Field 1 is `lasti`, which the slot holds in bytes.
-        (
-            ctx.trace_ctx
-                .const_int(i64::from(site.last_instruction) * 2),
-            1,
-        ),
-        (w_next, 2),
-        // `record_application_traceback` leaves `lineno` at
-        // `LINENO_NOT_COMPUTED`; the `tb_lineno` getter resolves it from
-        // `self.frame.pycode` (`pytraceback.py PyTraceback.get_lineno`).
-        (
-            ctx.trace_ctx
-                .const_int(pyre_interpreter::pytraceback::LINENO_NOT_COMPUTED),
-            3,
-        ),
-    ];
-    for (value, index) in fields {
-        let descr = crate::descr::pytraceback_field_descr(index);
-        ctx.trace_ctx
-            .record_op_with_descr(OpCode::SetfieldGc, &[traceback, value], descr.clone());
-        ctx.trace_ctx
-            .heapcache_setfield_cached(traceback, descr.index(), value);
-    }
-    let header_class = ctx
-        .trace_ctx
-        .const_ref(pyre_object::pyobject::get_instantiate(
-            &pyre_interpreter::pytraceback::PYTRACEBACK_TYPE,
-        ) as i64);
-    let header_descr = crate::descr::w_class_descr();
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[traceback, header_class],
-        header_descr.clone(),
-    );
-    ctx.trace_ctx
-        .heapcache_setfield_cached(traceback, header_descr.index(), header_class);
-
-    // `f_lineno` resolves through `offset2lineno(pycode, last_instr)` on every
-    // read, so the frame itself has to carry the coordinate — the node's own
-    // `tb_lasti` answers a different question and is frozen.  Preserve the
-    // exact operation PyPy traces from `pyopcode.py`'s per-opcode
-    // `self.last_instr = ...`: `pyjitpl.py:1188-1199
-    // _opimpl_setfield_vable` updates the shadow for the standard frame and
-    // falls through to SETFIELD_GC only for a nonstandard/inlined frame.  A raw
-    // SETFIELD_GC here wrote the root frame on every caught-exception bridge,
-    // even though `last_instr` is declared virtualizable by
-    // `interp_jit.py:25-30`.
-    let last_instr_value = ctx.trace_ctx.const_int(i64::from(site.last_instruction));
-    let unavailable = || DispatchError::TracebackNodeVableFieldUnavailable {
-        pc: opcode_position,
-        field: "last_instr",
-    };
-    let vinfo = ctx.trace_ctx.virtualizable_info().ok_or_else(unavailable)?;
-    let last_instr_index = vinfo
-        .static_field_index_by_name("last_instr")
-        .ok_or_else(unavailable)?;
-    let last_instr_descr = vinfo.static_field_descr(last_instr_index);
-    // A traceback node names an inlined callee's frame as often as the walk's
-    // own. `walker_nonstandard_virtualizable_handler_entry` still records the
-    // `isstandard` `PTR_EQ`; on a reconstructed carrier it commits the known
-    // `isstandard==0` without `implement_guard_value`, because that promote
-    // would `capture_resumedata` at the CALL pc before the `-live-` window is
-    // filled (`pytraceback.record_application_traceback`).
-    let write = vable_ops::with_replace_frames(ctx, |ctx| {
-        let nonstandard = vable_ops::walker_nonstandard_virtualizable_handler_entry(
-            ctx,
-            opcode_position,
-            site.frame,
-            &last_instr_descr,
-        )?;
-        Ok(ctx.trace_ctx.vable_setfield_checked(
-            nonstandard,
-            site.frame,
-            last_instr_descr.clone(),
-            last_instr_value,
-            Value::Int(i64::from(site.last_instruction)),
-        ))
-    })?;
-    let _ = write;
-
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[exc, traceback],
-        traceback_descr.clone(),
-    );
-    ctx.trace_ctx
-        .heapcache_setfield_cached(exc, traceback_descr.index(), traceback);
-    Ok(traceback)
-}
-
-/// IR-virtual PREPEND of one `PyTraceback` node — the general-case sibling
-/// of [`record_fresh_application_traceback`].
-///
-/// `pytraceback.py record_application_traceback`:
-///
-/// ```text
-///     tb = operror.get_traceback()
-///     tb = PyTraceback(space, frame, last_instruction, tb)
-///     operror.set_traceback(tb)
-/// ```
-///
-/// The fresh variant hard-codes `w_next = NULL`, sound only for an exception
-/// the walk just built.  Here `get_traceback()` is emitted as a real
-/// `GETFIELD_GC_R` on the per-kind `w_traceback` descr and threaded into
-/// `w_next`, so the node prepends instead of truncating the chain a callee
-/// already contributed to.
-///
-/// Every op is optimizer-visible, so escape analysis deletes the node when
-/// the exception never escapes.  The opaque
-/// `record_{,inline_,top_level_}application_traceback` hooks cannot be: they
-/// carry `default_effect_info()` — `EffectInfo::MOST_GENERAL`, i.e. random
-/// effects — so the optimizer escapes every argument, forces all lazy sets
-/// and drops the whole heapcache, and the top-level one additionally passes
-/// the virtualizable frame box, forcing the vable.
-///
-/// Returns `false` when nothing was emitted; the caller then keeps the
-/// opaque hook.
-fn record_prepend_application_traceback<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    exc_concrete: ConcreteValue,
-    opcode_position: usize,
-) -> Result<Option<OpRef>, DispatchError> {
-    if exc.is_none() || exc.is_constant() {
-        // A `Const` exception box freezes the RECORDING iteration's address
-        // (`walker_record_guard_exception` pins every raise after the first
-        // one in a walk), so reading and writing `w_traceback` through it
-        // would chain onto a stale object on every later iteration.  The
-        // opaque hook takes the live exception as an argument instead.
-        return Ok(None);
-    }
-    let copied = match exc_concrete {
-        ConcreteValue::Ref(ptr) => ptr,
-        _ => pyre_object::PY_NULL,
-    };
-    // `error.py` `OperationError` is a GCREF local across
-    // `opimpl_getfield_gc_r` / `emit_traceback_node`, which append to
-    // `opencoder.py Trace._ops`. Pin before `is_exception`.
-    let (exc_pin, exc_ptr) = pin_exc_from_holder(ctx, exc, copied);
-    if exc_ptr.is_null()
-        || !(unsafe { pyre_object::is_exception(exc_ptr) }
-            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
-    {
-        return Ok(None);
-    }
-    let Some(site) = traceback_node_site(ctx, opcode_position) else {
-        return Ok(None);
-    };
-    if site.frame.is_none() {
-        // No materialized frame for this level.  The opaque inline hook
-        // fabricates one from the promoted callee metadata
-        // (`record_inline_traceback_for_recording`), so `tb_frame` keeps
-        // answering a real frame there; a null here would lose it.
-        //
-        // Top level has no such hook fallback: `record_top_level_application_
-        // traceback` resolves its frame operand from the same unseeded color
-        // and declines too, so that level contributes no node at all.  A
-        // shorter traceback than `record_application_traceback` would build is
-        // the deliberate trade — the frame box a node needs is exactly what
-        // this walk lacks, and the vable box is not a substitute (a traceback
-        // outlives the frame, so storing it demands the escape marking this
-        // path does not perform).
-        return Ok(None);
-    }
-    let exc_ptr = exc_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(exc_ptr);
-    // `tb = operror.get_traceback()`.  MUST precede the node's own store, or
-    // the heapcache answers with the node being built and `w_next` self-links.
-    let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
-        crate::descr::pyerror_application_traceback_descr()
-    } else {
-        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
-        crate::descr::w_exception_traceback_descr_for(kind, user)
-    };
-    let w_next = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, exc, traceback_descr.clone());
-    // `record_application_traceback` reads the chain through
-    // `operror.get_traceback()`, which marks the node's frame escaped
-    // (error.py `OperationError.get_traceback`). The concrete attach that
-    // follows this emission performs that write, so the trace records it.
-    emit_previous_traceback_frame_escape(ctx, w_next);
-    let node = emit_traceback_node(ctx, exc, traceback_descr, &site, w_next, opcode_position)?;
-    Ok(Some(node))
-}
-
-/// error.py `OperationError.get_traceback`: `tb.frame.mark_as_escaped()` when
-/// the exception already carries a `PyTraceback`.
-///
-/// Emitted only for a node this walk knows: one it built (a class-known
-/// box), whose `frame` the heapcache answers with the frame box the node
-/// was built from.  Tracing the `if tb is not None` on a node loaded at run
-/// time would need a guard, and a guard here has no position the blackhole
-/// can resume from — the read sits inside the synthesized exception
-/// dispatch, not in the frame's body.  That frame belongs to a level that
-/// ran as real frames and left with the exception, so it is forced already.
-fn emit_previous_traceback_frame_escape<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    w_next: OpRef,
-) {
-    if w_next.is_none() || w_next.is_constant() {
-        return;
-    }
-    let Some(Value::Ref(prev_tb)) = ctx.trace_ctx.concrete_of_opref(w_next) else {
-        return;
-    };
-    let prev_tb = prev_tb.0 as pyre_object::PyObjectRef;
-    if prev_tb.is_null()
-        || unsafe { !pyre_interpreter::pytraceback::is_pytraceback(prev_tb) }
-        || !ctx.trace_ctx.heap_cache().is_class_known(w_next)
-    {
-        return;
-    }
-    let tb_frame = crate::state::opimpl_getfield_gc_r(
-        ctx.trace_ctx,
-        w_next,
-        crate::descr::pytraceback_frame_descr(),
-    );
-    // pyframe.py `mark_as_escaped`: `self.escaped = True`, one bit of the
-    // packed `flags` byte here.
-    let flags_descr = crate::descr::pyframe_flags_descr();
-    let live_flags =
-        crate::state::opimpl_getfield_gc_i(ctx.trace_ctx, tb_frame, flags_descr.clone());
-    let escaped_bit = ctx
-        .trace_ctx
-        .const_int(i64::from(pyre_interpreter::PyFrame::FLAG_ESCAPED));
-    let new_flags = ctx
-        .trace_ctx
-        .record_op(OpCode::IntOr, &[live_flags, escaped_bit]);
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[tb_frame, new_flags],
-        flags_descr.clone(),
-    );
-    ctx.trace_ctx
-        .heapcache_setfield_cached(tb_frame, flags_descr.index(), new_flags);
 }
 
 /// Compile-time-constant frame fields of an inlined callee.
@@ -3566,22 +2978,37 @@ fn surface_inline_subloop_after_back_edge(
     ))
 }
 
-/// Live pycode of the walk frame executing this merge point.
+/// Pycode of this `jit_merge_point`.
 ///
-/// `WalkFrameStateData.inline_w_code` is the current frame's own code
-/// (inlined Python callee, or the generator body `walk_generator_resume`
-/// seeded). Nested helper walks leave it zero; those fall back to
-/// the innermost Python inline frame (`WalkSession::last_python_inline`), which skips transparent helper frames.
-fn current_walk_frame_pycode<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> Option<usize> {
-    let inline = ctx.inline_w_code();
-    if inline != 0 {
-        Some(inline)
-    } else {
-        ctx.session
-            .borrow()
-            .last_python_inline()
-            .map(|frame| frame.w_code)
+/// `portal_jit_merge_point_graph_args` passes a Constant of this
+/// per-code jitcode as the `pycode` green (`promote_greens` skips it).
+/// Leftover `next_instr` is that jitcode's PC, so the green is this
+/// merge's pycode. `inline_w_code` is only the fallback when the green
+/// has no Ref shadow (nested helper). `last_python_inline` is the
+/// enclosing Python frame — leftover `next_instr` can numerically match
+/// that caller's loop header, so it is not this merge's pycode.
+fn merge_switch_pycode<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    code_green: OpRef,
+) -> Option<usize> {
+    match ctx.trace_ctx.concrete_of_opref(code_green) {
+        Some(Value::Ref(gcref)) if gcref.0 != 0 => Some(gcref.0),
+        _ => {
+            let inline = ctx.inline_w_code();
+            (inline != 0).then_some(inline)
+        }
     }
+}
+
+/// Leftover EggBlock continue (`unsimplify.py split_block`) re-enters
+/// `PyFrame.dispatch` `jit_merge_point`. SWITCH-on-pc leftover STORE/LOAD
+/// is also a merge. `opimpl_jit_merge_point` closes a loop only at a
+/// `loop_header` (`jump_absolute` `can_enter_jit`) or auto-stamps a
+/// compiled green at that same header. A leftover `next_instr` that is
+/// not a header of this pycode is the rest of the opcode.
+fn dispatch_merge_is_loop_crossing(no_loop_header: bool, code: usize, next_instr: usize) -> bool {
+    no_loop_header
+        || pyre_interpreter::code_pc_is_loop_header(code as pyre_object::PyObjectRef, next_instr)
 }
 
 /// Shared inlined-frame loop-cut: `opimpl_jit_merge_point` depth>0
@@ -4158,16 +3585,6 @@ pub enum DispatchError {
     /// would repeat the concrete effects the walk already executed. `cause`
     /// preserves the snapshot builder's original decline class for diagnosis.
     SegmentTraceSnapshotUnavailable { pc: usize, cause: &'static str },
-    /// The traceback node's `last_instr` store could not resolve the
-    /// virtualizable static field named `field`: either the trace carries no
-    /// `VirtualizableInfo` at all, or the registered one declares no such
-    /// field.  `interp_jit.py:25-30` declares `last_instr` virtualizable and
-    /// `pyjitpl.py _opimpl_setfield_vable` routes the write through
-    /// it, so an unresolvable descr means the walk is recording against a
-    /// frame layout the jitdriver never registered.  Abort rather than fall
-    /// back to a raw SETFIELD_GC, which writes the root frame's shadow on
-    /// every caught-exception bridge.
-    TracebackNodeVableFieldUnavailable { pc: usize, field: &'static str },
 }
 
 impl DispatchError {
@@ -4250,7 +3667,6 @@ impl DispatchError {
             Self::ExcEdgeNoInFrameCatch { .. } => "ExcEdgeNoInFrameCatch",
             Self::TraceTooLong { .. } => "TraceTooLong",
             Self::SegmentTraceSnapshotUnavailable { .. } => "SegmentTraceSnapshotUnavailable",
-            Self::TracebackNodeVableFieldUnavailable { .. } => "TracebackNodeVableFieldUnavailable",
         }
     }
 
@@ -4315,8 +3731,7 @@ impl DispatchError {
             | Self::InplaceContainerMutationUnsupported { pc, .. }
             | Self::ExcEdgeNoInFrameCatch { pc, .. }
             | Self::TraceTooLong { pc, .. }
-            | Self::SegmentTraceSnapshotUnavailable { pc, .. }
-            | Self::TracebackNodeVableFieldUnavailable { pc, .. } => *pc,
+            | Self::SegmentTraceSnapshotUnavailable { pc, .. } => *pc,
         }
     }
 
@@ -6779,14 +6194,23 @@ pub fn walk<Sym: WalkSym>(
                 // getitem raises) skipped its own handler and recorded
                 // `exit_frame_with_exception`, letting the exception escape a
                 // frame that actually catches it.
+                //
+                // Portal `raise/r` is `pyopcode.py RAISE_VARARGS` caught by
+                // `handle_bytecode` `except OperationError`. Catch-everywhere
+                // puts that except on the raise as `catch_exception` →
+                // `handle_operation_error` (`attach_tb` then table lookup or
+                // `Raise.nomoreblocks`). Take it. Residual CALL SubRaise is
+                // `handle_possible_exception` → `finishframe_exception`
+                // looking at the CALL's adjacent catch. `pyjitpl.py
+                // opimpl_raise` pops a helper whose raise is `exceptblock`
+                // (no catch in that jitcode).
+                let raised_in_this_frame = decode_op_at(code, opcode_position)
+                    .is_some_and(|op| matches!(op.key, "raise/r" | "reraise/"));
                 if let Some(target) = try_catch_exception_at(code, pc) {
                     latch_caught_handler_pc(ctx, target);
-                    // `op.key` carries the full `opname/argcodes` spelling;
-                    // `op.opname` is only the part before the `/`.
-                    let raised_in_this_frame = decode_op_at(code, opcode_position)
-                        .is_some_and(|op| matches!(op.key, "raise/r" | "reraise/"));
                     if let Some(pin) = &exc_pin {
-                        exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+                        exc_concrete =
+                            ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
                     if raised_in_this_frame
                         && recording_raise_keeps_existing_traceback(ctx, opcode_position)
@@ -6796,7 +6220,8 @@ pub fn walk<Sym: WalkSym>(
                         record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                     }
                     if let Some(pin) = &exc_pin {
-                        exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
+                        exc_concrete =
+                            ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
                     ctx.set_last_exc_value(exc, exc_concrete);
                     residual_call::discard_residual_pc_advanced(ctx);
@@ -6842,58 +6267,11 @@ pub fn walk<Sym: WalkSym>(
                     if let Some(pin) = &exc_pin {
                         exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
-                    // Prefer the IR-virtual
-                    // `NewWithVtable` node (`record_prepend_application_traceback`)
-                    // so a function-entry raise (`thrower` / `raise KeyError(i)`)
-                    // keeps the exception and frame virtual through
-                    // `Finish(ExitFrameWithExceptionDescrRef)`.  The opaque
-                    // hook is `EffectInfo::MOST_GENERAL` and forces both.
-                    // Same fallback the in-frame catch arm above already uses.
-                    if !recording_raise_keeps_existing_traceback(ctx, opcode_position) {
-                        // The prepend reads `get_traceback()` off the live
-                        // exception, so it runs BEFORE the concrete attach
-                        // of this frame's node: attached first, the read
-                        // answers this frame's own node, and the guard the
-                        // escape mark derives from it fails on every
-                        // compiled run, whose exception carries no such
-                        // node yet.
-                        //
-                        // Emit at runtime too when the prepend declines, not
-                        // only for the recording pass.  Leaving the node to
-                        // the interpreter holds only for a trace the
-                        // interpreter entered: `CALL_ASSEMBLER` enters this
-                        // trace from another trace's compiled code, and the
-                        // `exit_frame_with_exception` it finishes with
-                        // dispatches to `handle_fail_exit_frame_with_
-                        // exception`, which republishes the value and
-                        // returns into the caller's machine code.  No
-                        // interpreter sees the error, so this frame
-                        // contributes no node and the traceback is one frame
-                        // short per `CALL_ASSEMBLER` entry.  The
-                        // interpreter-entry case stays single-node: the
-                        // second record is screened by
-                        // `screen_frame_already_recorded` clearing
-                        // `attach_tb` for a frame the chain head names.
-                        let node = record_prepend_application_traceback(
-                            ctx,
-                            exc,
-                            exc_concrete,
-                            recording_opcode_position,
-                        )?;
-                        if let Some(pin) = &exc_pin {
-                            exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
-                        }
-                        let emit_runtime = node.is_none();
-                        record_top_level_application_traceback(
-                            ctx,
-                            exc,
-                            &mut exc_concrete,
-                            recording_opcode_position,
-                            true,
-                            emit_runtime,
-node,
-                        );
-                    }
+                    // `pyjitpl.py opimpl_raise` pops before this frame's
+                    // `handle_operation_error` runs. The real PyFrame
+                    // attaches when `exit_frame_with_exception` surfaces.
+                    // `handle_operation_error` stores
+                    // `frame_finished_execution` before that leave.
                     commit_top_level_frame_unwound(ctx);
                     // RPython parity: framestack exhausted with no handler
                     // match → `compile_exit_frame_with_exception(last_exc_box)`.
@@ -6929,35 +6307,9 @@ node,
                         pc,
                     ));
                 } else {
-                    if !recording_raise_keeps_existing_traceback(ctx, opcode_position) {
-                        // Emit the node at runtime as well as applying it for
-                        // the recording pass, for the same reason the top-level
-                        // arm above does — here because an inlined callee has
-                        // no frame to return to at all: the walk pops it
-                        // symbolically, so unless the trace carries the record
-                        // itself the callee contributes no node once the trace
-                        // runs compiled, and the exception reaches its handler
-                        // one frame short.
-                        let node = record_prepend_application_traceback(
-                            ctx,
-                            exc,
-                            exc_concrete,
-                            opcode_position,
-                        )?;
-                        if let Some(pin) = &exc_pin {
-                            exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
-                        }
-                        let emit_runtime = node.is_none();
-                        record_inline_application_traceback(
-                            ctx,
-                            exc,
-                            &mut exc_concrete,
-                            opcode_position,
-                            true,
-                            emit_runtime,
-node,
-                        );
-                    }
+                    // `pyjitpl.py finishframe_exception`: no catch in this
+                    // frame, so pop and let the caller's `inline_call`
+                    // SubRaise arm scan the CALL's adjacent catch.
                     if let Some(pin) = &exc_pin {
                         exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
@@ -14456,6 +13808,13 @@ fn walker_record_getfield_gc_r_uncached<Sym: WalkSym>(
 /// paired `load_method_self(obj, attr, code, name_idx)` residual emitted for
 /// `LOAD_METHOD`.  Plain `LOAD_ATTR` of a function descriptor must keep the
 /// normal bound-method semantics and cannot be rewritten to the raw function.
+///
+/// Catch-everywhere splits the opcode after the last can-raise
+/// (`emit_frontend_getattr`); `flatten.py insert_exits` then plants
+/// `catch_exception/L` and a success `goto/L` (or inlined successor) before
+/// the moved `load_method_self`.  Those are no-ops on the run path
+/// (`bhimpl_catch_exception`, `bhimpl_goto`) — walk them the same way the
+/// walker would, without following the catch's exception target.
 fn next_op_is_load_method_self_for_attr<Sym: WalkSym>(
     code: &[u8],
     op: &DecodedOp,
@@ -14465,14 +13824,41 @@ fn next_op_is_load_method_self_for_attr<Sym: WalkSym>(
     let Some(mut next) = crate::jitcode_runtime::decode_op_at(code, op.next_pc) else {
         return false;
     };
-    while next.opname == "live"
-        || next.opname.starts_with("setarrayitem_vable")
-        || next.opname.starts_with("setfield_vable")
-    {
-        let Some(after_live) = crate::jitcode_runtime::decode_op_at(code, next.next_pc) else {
+    let mut visited: Vec<usize> = Vec::new();
+    for _ in 0..32 {
+        if visited.contains(&next.pc) {
             return false;
-        };
-        next = after_live;
+        }
+        visited.push(next.pc);
+        let skip_straight = next.opname == "live"
+            || next.opname == "catch_exception"
+            || next.opname.starts_with("setarrayitem_vable")
+            || next.opname.starts_with("setfield_vable")
+            || next.opname == "int_copy"
+            || next.opname == "ref_copy"
+            || next.opname == "float_copy"
+            || next.opname == "int_push"
+            || next.opname == "ref_push"
+            || next.opname == "float_push"
+            || next.opname == "int_pop"
+            || next.opname == "ref_pop"
+            || next.opname == "float_pop";
+        if skip_straight {
+            let Some(after) = crate::jitcode_runtime::decode_op_at(code, next.next_pc) else {
+                return false;
+            };
+            next = after;
+            continue;
+        }
+        if next.opname == "goto" {
+            let target = read_label(code, &next, 0);
+            let Some(after) = crate::jitcode_runtime::decode_op_at(code, target) else {
+                return false;
+            };
+            next = after;
+            continue;
+        }
+        break;
     }
     if next.key != "residual_call_ir_r/iIRd>r" {
         return false;
@@ -18429,12 +17815,10 @@ fn handle<Sym: WalkSym>(
             ctx.set_last_exc_value(exc, concrete_exc);
             ctx.fbw_mode.class_of_last_exc_is_const = true;
             let _ = fbw_built_exc_take(exc);
-            // Route the top-level raise through `SubRaise` so walk()'s
-            // SubRaise arm runs the in-frame
-            // `catch_exception/L` lookahead (`finishframe_lookahead_at`) and
-            // jumps into the handler instead of recording the top-level
-            // exit-frame finish (which escapes a try/except as a no-payload
-            // Terminate abort).
+            // `pyjitpl.py opimpl_raise` pops a helper whose raise is
+            // exceptblock (no catch in that jitcode). Catch-everywhere puts
+            // `handle_bytecode` except as `catch_exception` after `raise/r`;
+            // walk() SubRaise takes it (`try_catch_exception_at`).
             Ok((
                 DispatchOutcome::SubRaise {
                     exc,
@@ -19170,76 +18554,54 @@ fn handle<Sym: WalkSym>(
             {
                 return Ok((DispatchOutcome::Continue, op.next_pc));
             }
-            // Current walk frame's pycode: `inline_w_code` when this frame
-            // owns one (inlined Python callee, generator resume body);
-            // otherwise `WalkSession::last_python_inline`'s `w_code`. Nested helpers leave
-            // `inline_w_code` empty (`run_sub_jitcode_walk_from` takes that
-            // argument only from `walk_generator_resume`).
-            let callee_code = (!ctx.is_top_level
-                && (ctx.fbw_mode.transparent_helper_jitcode_index.is_none()
-                    || ctx.inline_w_code() != 0))
-                .then(|| current_walk_frame_pycode(ctx))
-                .flatten();
-            // `opimpl_jit_merge_point` (`pyjitpl.py`) depth>0 arm: a nested
-            // merge never `reached_loop_header`. The jd0 portal walked as a
-            // `recursive_call` helper (`SubwalkFrameKind::Helper`,
-            // `inline_w_code == 0`) takes the same `do_recursive_call(...,
-            // assembler_call=True)` surface as an inlined Python frame.
-            let nested_code = match callee_code {
-                Some(code) => Some(code),
-                None if !ctx.is_top_level => match ctx.trace_ctx.concrete_of_opref(code_green) {
-                    Some(Value::Ref(gcref)) if gcref.0 != 0 => Some(gcref.0),
-                    _ => current_walk_frame_pycode(ctx).filter(|&c| c != 0),
-                },
-                None => None,
-            };
-            if let Some(code) = nested_code {
-                let carrier_resume = carrier_resume_at(code);
-                if ctx.trace_ctx.seen_loop_header_for_jdindex >= 0 || no_loop_header {
-                    if let Some(outcome) = try_surface_inline_subloop_for_pycode(
-                        ctx,
-                        code,
-                        next_instr,
-                        is_being_profiled,
-                        carrier_resume,
-                        op.pc,
-                        op.next_pc,
-                        no_loop_header,
-                        jdindex,
-                    ) {
-                        return Ok(outcome);
+            // Nested leftover continue is a SWITCH-on-pc merge of this
+            // jitcode's dispatch (`PyFrame.dispatch` `jit_merge_point`).
+            // `opimpl_jit_merge_point` depth>0 never `reached_loop_header`.
+            // `merge_switch_pycode` prefers the pycode green (this
+            // jitcode's Constant) so leftover `next_instr` is not tested
+            // against an outer `inline_w_code` whose header can share
+            // that PC (`GET_ITER`/`FOR_ITER` 40 vs `STORE expected` 40).
+            // Unresolved green falls back to `inline_w_code`; leftover
+            // is not keyed by `last_python_inline`.
+            if !ctx.is_top_level {
+                if let Some(code) = merge_switch_pycode(ctx, code_green) {
+                    if !dispatch_merge_is_loop_crossing(no_loop_header, code, next_instr) {
+                        return Ok((DispatchOutcome::Continue, op.next_pc));
                     }
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
-                } else {
-                    // Fall-through onto a loop header in an inlined frame:
-                    // `opimpl_jit_merge_point` `if not jitdriver_sd.no_loop_header:
-                    // if portal_call_depth: return`. Continue here so an
-                    // unresolved callee pycode green does not abort the walk;
-                    // the body records until the first backward jump stamps
-                    // `loop_header`.
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
+                    let carrier_resume = carrier_resume_at(code);
+                    if ctx.trace_ctx.seen_loop_header_for_jdindex >= 0 || no_loop_header {
+                        if let Some(outcome) = try_surface_inline_subloop_for_pycode(
+                            ctx,
+                            code,
+                            next_instr,
+                            is_being_profiled,
+                            carrier_resume,
+                            op.pc,
+                            op.next_pc,
+                            no_loop_header,
+                            jdindex,
+                        ) {
+                            return Ok(outcome);
+                        }
+                    }
                 }
-            } else if !ctx.is_top_level {
-                return Err(DispatchError::JitMergePointGreenKeyUnresolved { pc: op.pc });
+                return Ok((DispatchOutcome::Continue, op.next_pc));
             }
             let code_ptr = match ctx.trace_ctx.concrete_of_opref(code_green) {
                 Some(Value::Ref(gcref)) if gcref.0 != 0 => gcref.0 as *const (),
                 _ => {
-                    // Inside a multi-frame inline sub-walk the callee's own
-                    // `jit_merge_point` (its loop header) carries a pycode green
-                    // with no live Ref shadow, so this resolution fails and the
-                    // enclosing trace would decline. Recover
-                    // the callee code from the FBW inline stack; if a compiled
-                    // loop token already exists for (callee_code, next_instr),
-                    // surface a recursive CALL_ASSEMBLER request to the caller's
-                    // inline return site (mirror `opimpl_recursive_call_
-                    // assembler`, metainterp.rs).
-                    // Same carrier rule as the arm above: a resume with no
-                    // token still leaves the loop body via `direct_call_may_force`.
-                    let callee_code = current_walk_frame_pycode(ctx);
-                    if let Some(callee_code) = callee_code {
-                        let carrier_resume = carrier_resume_at(callee_code);
-                        if ctx.trace_ctx.seen_loop_header_for_jdindex >= 0 || no_loop_header {
+                    // `code_green` has no live Ref shadow. Nested walks
+                    // already returned; this is the top-level merge.
+                    // Recover only `inline_w_code` (same as
+                    // `merge_switch_pycode`) for a CALL_ASSEMBLER surface.
+                    // `last_python_inline` is not this merge's pycode.
+                    // A leftover that is not a loop header of that code
+                    // still falls through to `top_level_live_code`.
+                    if let Some(callee_code) = merge_switch_pycode(ctx, code_green) {
+                        if dispatch_merge_is_loop_crossing(no_loop_header, callee_code, next_instr)
+                            && (ctx.trace_ctx.seen_loop_header_for_jdindex >= 0 || no_loop_header)
+                        {
+                            let carrier_resume = carrier_resume_at(callee_code);
                             if let Some(outcome) = try_surface_inline_subloop_for_pycode(
                                 ctx,
                                 callee_code,
@@ -19253,8 +18615,6 @@ fn handle<Sym: WalkSym>(
                             ) {
                                 return Ok(outcome);
                             }
-                        } else {
-                            return Ok((DispatchOutcome::Continue, op.next_pc));
                         }
                     }
                     top_level_live_code(ctx)
@@ -19271,6 +18631,10 @@ fn handle<Sym: WalkSym>(
                 _merge_code_roots.pin_roots(&[code_ptr as pyre_object::PyObjectRef]);
             let code_ptr = pyre_object::gc_roots::shadow_stack_get(merge_code_slot) as *const ();
             let key = crate::driver::make_green_key(code_ptr, next_instr, is_being_profiled);
+
+            if !dispatch_merge_is_loop_crossing(no_loop_header, code_ptr as usize, next_instr) {
+                return Ok((DispatchOutcome::Continue, op.next_pc));
+            }
 
             // pyjitpl.py: a jit_merge_point is a loop CROSSING
             // only when a `loop_header` op (the lowered `can_enter_jit`

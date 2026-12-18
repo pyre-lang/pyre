@@ -11,7 +11,8 @@
 //! [`crate::gc_hook::try_gc_alloc_nursery_raw`] (`w_int_gc_alloc`): a no-collect
 //! nursery bump that spills to old-gen when the nursery is full and arms
 //! `EB_GC`. The allocator itself does not collect; the dispatch-loop safepoint
-//! does.
+//! does, and only when that bit is armed — incminimark.py has no bytecode-loop
+//! poll on `threshold_reached(0)`.
 //!
 //! Automatic collection at that safepoint is `incminimark.py`
 //! `minor_collection_with_major_progress` with `force_enabled=False`
@@ -19,12 +20,10 @@
 //! `major_collection_step`. The depth ≤ 2 gate ([`at_outermost_activation`])
 //! admits the module frame and one nested activation; a callback from a
 //! depth-1 opcode handler runs at depth 2 with that handler suspended.
-//! Assembler frames are rooted by gcmap. When to collect is not decided here:
-//! the safepoint asks the collector's own `threshold_reached` (incminimark.py),
-//! which weighs everything the collector is responsible for against the
-//! threshold `set_major_threshold_from` (incminimark.py) derived from the last
-//! major's survivors. Upstream asks that question in the allocator; pyre asks
-//! it here because here is where it can act on the answer.
+//! Assembler frames are rooted by gcmap. When to collect is the allocator's
+//! question (`collect_and_reserve`, `external_malloc`); pyre defers the
+//! old-gen answer through `EB_GC` because the allocator cannot root a Rust
+//! caller's locals.
 //!
 //! Enabled by default on every target. `PYRE_GC_INTERP=0` remains the explicit
 //! rollback switch.
@@ -265,35 +264,26 @@ pub fn would_collect() -> bool {
         && at_outermost_activation()
 }
 
-/// Dispatch-loop safepoint: when the collector says it has reached the
-/// threshold it set for its next major, run a moving minor plus one bounded
-/// major step. A no-op when the flag is off or no collection hook is installed.
+/// Dispatch-loop safepoint: if the old-gen allocator armed `EB_GC`, run a
+/// moving minor plus one bounded major step. A no-op when the flag is off or
+/// no collection hook is installed.
 ///
-/// The decision is entirely the collector's. `threshold_reached`
-/// (incminimark.py) compares `get_total_memory_used()` — every byte
-/// the collector is responsible for, headers included, whatever allocated them
-/// — against the threshold `set_major_threshold_from` (incminimark.py)
-/// derived from the last major's survivors under `major_collection_threshold`,
-/// `growth_rate_max`, `max_delta`, `min_heap_size` and `max_heap_size`. Running
-/// the collection may re-derive it, because a major step that finishes a cycle
-/// calls `finish_incremental_cycle` and sets the next threshold there.
+/// incminimark.py calls `minor_collection_with_major_progress` only from
+/// `collect_and_reserve` and `external_malloc`. A no-collect old-gen birth
+/// cannot root a Rust caller's locals, so it arms `EB_GC` instead and this
+/// safepoint is the stand-in for that `external_malloc` collection. There is
+/// no bytecode-loop poll on `threshold_reached(0)`.
 ///
-/// The safepoint deliberately keeps no counter of its own. Upstream asks this
-/// question in the allocator, where every allocation passes; a second tally
-/// kept beside the collector could only ever see the subset of allocations
-/// that remembered to report, and would answer for a heap that is not the one
-/// being collected.
-///
-/// Nursery-spill allocations ask it in the allocator too, as `external_malloc`
-/// (incminimark.py) does, and hand the answer here through the
-/// eval-breaker word (`majit_gc::collector::take_deferred_major_request`).
-/// That path is what reaches compiled code: a trace runs its loop without
-/// returning to this dispatch loop, so a poll placed here alone is never
-/// executed while one is hot, and old-gen allocations made from inside it
-/// would go unanswered until the loop exited. The armed bit fails the trace's
-/// back-edge poll instead, which deopts to this loop and lands on the taker
-/// above. The allocator arms it only when [`would_collect`] holds, so the
-/// request cannot outlive the conditions that let this safepoint answer it.
+/// Nursery-spill allocations that cannot collect in the allocator hand the
+/// answer here through the eval-breaker word
+/// (`majit_gc::collector::take_deferred_major_request`). That path is what
+/// reaches compiled code: a trace runs its loop without returning to this
+/// dispatch loop, so a request placed here alone is never executed while one
+/// is hot, and old-gen allocations made from inside it would go unanswered
+/// until the loop exited. The armed bit fails the trace's back-edge poll
+/// instead, which deopts to this loop and lands on the taker above. The
+/// allocator arms it only when [`would_collect`] holds, so the request cannot
+/// outlive the conditions that let this safepoint answer it.
 ///
 /// The automatic collection is `try_gc_minor_with_major_progress` —
 /// `incminimark.py` `minor_collection_with_major_progress` with
@@ -341,28 +331,12 @@ pub fn safepoint() {
         }
     }
     // The request already carries the collector's threshold answer — it was
-    // armed by `external_malloc`'s equivalent in the allocator — so it does
-    // not wait for the poll interval. Recheck the semantic gates because
-    // `gc.disable()` or a callback activation may have appeared since the
-    // allocator armed it.
-    if requested {
-        if would_collect() {
-            crate::gc_hook::try_gc_minor_with_major_progress();
-        }
-        return;
+    // armed by `external_malloc`'s equivalent in the allocator. Recheck the
+    // semantic gates because `gc.disable()` or a callback activation may have
+    // appeared since the allocator armed it.
+    if requested && would_collect() {
+        crate::gc_hook::try_gc_minor_with_major_progress();
     }
-
-    // incminimark asks the comparatively expensive `gcflag_extra` / heap
-    // threshold questions from allocation, not from every interpreter
-    // dispatch. Pyre's dispatch safepoint is the safe stepping stone until
-    // the translated shadow-stack pass lets the allocator collect directly,
-    // but its polling interval must retain that shape: check the two cached
-    // feature switches, then spend the GC hook and activation queries only on
-    // the one dispatch that actually polls.
-    if !enabled() || !collect_enabled() || !poll_due() {
-        return;
-    }
-    collect_if_threshold_reached();
 }
 
 /// `executioncontext.py bytecode_trace` for the dispatch loops: decrement the
@@ -370,11 +344,13 @@ pub fn safepoint() {
 /// `actionflag.decrement_ticker(decr_by) < 0` → `action_dispatcher`.
 ///
 /// `breaker` is the dispatch's own read of the eval-breaker word. An armed
-/// request (`EB_GC`) goes to [`safepoint`] at once, as before: it carries the
+/// request (`EB_GC`) goes to [`safepoint`] at once: it carries the
 /// allocator's threshold answer, and an explicit request always travels with
 /// it ([`request_oldgen_collection`], [`note_eval_activation_exit`]).
 /// Otherwise `EB_GC_INTERP` is the process-stable "poll armed" switch, and
-/// only the dispatch that crosses the ticker pays a call.
+/// only the dispatch that crosses the ticker pays a call. That call is not a
+/// collection: incminimark.py has no bytecode-loop poll on
+/// `threshold_reached(0)`.
 #[inline]
 pub fn dispatch_safepoint(breaker: usize) {
     if breaker & majit_ir::eval_breaker_word::EB_GC != 0 {
@@ -387,7 +363,9 @@ pub fn dispatch_safepoint(breaker: usize) {
 /// Periodic half of `executioncontext.py action_dispatcher`: the action
 /// ticker has wrapped, or an urgent `EB_GC` fired it. Runs next to the
 /// other `PeriodicAsyncAction`s. `poll_due` is not decremented here; the
-/// bytecode countdown is `ActionFlag.decrement_ticker`.
+/// bytecode countdown is `ActionFlag.decrement_ticker`. Collection happens
+/// only for `EB_GC`; the `EB_GC_INTERP` arm is the periodic slot, not a
+/// `threshold_reached(0)` driver.
 #[cold]
 pub fn on_ticker_wrap() {
     let breaker = majit_ir::eval_breaker_word::load();
@@ -399,23 +377,18 @@ pub fn on_ticker_wrap() {
 }
 
 /// The `action_dispatcher` half of [`dispatch_safepoint`]: the ticker has
-/// already crossed zero, so ask the collector without decrementing it again.
+/// already crossed zero. Upstream's `action_dispatcher` has no GC periodic
+/// action — collection is `collect_and_reserve`, `external_malloc`, or the
+/// `EB_GC` bit the caller already routed to [`safepoint`]. This residual
+/// stays so the wrap still occupies the periodic slot next to the other
+/// `PeriodicAsyncAction`s (STW is `service_eval_breaker`).
 #[majit_macros::dont_look_inside]
 #[cold]
 pub fn poll_safepoint() {
     if !enabled() || !collect_enabled() {
         return;
     }
-    collect_if_threshold_reached();
-}
-
-fn collect_if_threshold_reached() {
-    if crate::gc_hook::try_gc_isenabled()
-        && at_outermost_activation()
-        && crate::gc_hook::try_gc_major_threshold_reached()
-    {
-        crate::gc_hook::try_gc_minor_with_major_progress();
-    }
+    // Collection is `EB_GC` → [`safepoint`], not `threshold_reached(0)`.
 }
 
 /// Ask the next root-complete bytecode dispatch to run a non-moving old-gen
@@ -445,8 +418,8 @@ pub fn collect_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::collect_if_threshold_reached;
     use super::enabled_from_env;
+    use super::safepoint;
     use majit_gc::GcAllocator;
     use majit_gc::collector::{GcConfig, MiniMarkGC};
     use majit_gc::trace::TypeInfo;
@@ -473,10 +446,6 @@ mod tests {
         });
     }
 
-    fn safepoint_test_threshold_true() -> bool {
-        true
-    }
-
     struct SafepointHookGuard;
 
     impl Drop for SafepointHookGuard {
@@ -492,8 +461,12 @@ mod tests {
         SAFEPOINT_TEST_GC.with(|cell| *cell.borrow_mut() = Some(gc));
         crate::gc_hook::register_gc_collect_oldgen_hook(safepoint_test_collect_oldgen);
         crate::gc_hook::register_gc_minor_with_major_progress_hook(safepoint_test_collect_nursery);
-        crate::gc_hook::register_gc_major_threshold_reached_hook(safepoint_test_threshold_true);
         SafepointHookGuard
+    }
+
+    fn collect_at_safepoint() {
+        majit_gc::collector::request_deferred_major_collection();
+        safepoint();
     }
 
     fn with_safepoint_test_gc<R>(f: impl FnOnce(&mut MiniMarkGC) -> R) -> R {
@@ -521,7 +494,7 @@ mod tests {
     }
 
     /// Unreferenced nursery objects are reclaimed when the dispatch-loop
-    /// safepoint collects. Invokes [`collect_if_threshold_reached`], not
+    /// safepoint collects an `EB_GC` request. Invokes [`safepoint`], not
     /// `do_collect_oldgen_nonmoving`.
     #[test]
     fn safepoint_collect_empties_nursery_of_dead_objects() {
@@ -541,7 +514,7 @@ mod tests {
         );
 
         let _hooks = install_safepoint_test_hooks(gc);
-        collect_if_threshold_reached();
+        collect_at_safepoint();
 
         with_safepoint_test_gc(|gc| {
             let used_after = gc.heap_byte_stats().1;
@@ -574,7 +547,7 @@ mod tests {
         let major_before = gc.major_collections;
 
         let _hooks = install_safepoint_test_hooks(gc);
-        collect_if_threshold_reached();
+        collect_at_safepoint();
 
         with_safepoint_test_gc(|gc| {
             assert_eq!(

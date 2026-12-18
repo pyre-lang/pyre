@@ -1636,6 +1636,51 @@ pub(crate) fn abort_latch_resume_pc<Sym: WalkSym>(
     resume
 }
 
+/// When convert has no standing exception, do not resume at
+/// `last_exception` / `last_exc_value`.
+///
+/// `blackhole.py convert_and_run_from_pyjitpl` with
+/// `raising_exception=False` seeds `exception_last_value` from this
+/// latch. `bhimpl_last_exception` asserts that slot. `handle_exception_in_frame`
+/// is what jumps to the catch landing with the cell set; an abort inside
+/// `handle_operation_error_attach_tb` has already cleared it
+/// (`execute_varargs` `clear_exception`). Resume at the prefix end — the
+/// `inline_call` of attach_tb — matching `generate_guard(resumepc=orgpc)`
+/// past `flatten.py generate_last_exc`.
+fn abort_resume_pc_past_unseeded_last_exception<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    resume_pc: usize,
+    last_exc_value: i64,
+) -> usize {
+    if last_exc_value != 0 {
+        return resume_pc;
+    }
+    let Some(index) = ctx.walk_jitcode_index() else {
+        return resume_pc;
+    };
+    let Ok(index) = i32::try_from(index) else {
+        return resume_pc;
+    };
+    let Some(payload) = crate::state::pyjitcode_for_jitcode_index(index) else {
+        return resume_pc;
+    };
+    super::resume_snapshot::resume_pc_skip_last_exception_prefix(&payload, resume_pc)
+}
+
+fn latched_last_exc_value<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> i64 {
+    match ctx.last_exc_value_concrete() {
+        ConcreteValue::Ref(value) if !value.is_null() => value as i64,
+        _ => ctx
+            .last_exc_value()
+            .and_then(|op| ctx.trace_ctx.lookup_opref_concrete(op))
+            .and_then(|value| match value {
+                majit_ir::Value::Ref(gcref) if gcref.0 != 0 => Some(gcref.0 as i64),
+                _ => None,
+            })
+            .unwrap_or(0),
+    }
+}
+
 /// Whether a helper abort / `blackhole_if_trace_too_long` (`pyjitpl.py`)
 /// must resume the enclosing Python CALL instead of this helper.
 ///
@@ -1692,10 +1737,8 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
         latchdbg!("origin={origin} call-entry-helper");
         return false;
     }
-    let last_exc_value = match ctx.last_exc_value_concrete() {
-        ConcreteValue::Ref(value) => value as i64,
-        _ => 0,
-    };
+    let last_exc_value = latched_last_exc_value(ctx);
+    let resume_pc = abort_resume_pc_past_unseeded_last_exception(ctx, resume_pc, last_exc_value);
 
     if ctx.session.borrow().at_portal()
         && !ctx.fbw_mode.inline_subwalk
@@ -2934,10 +2977,7 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
     if !multi_frame_blackhole_preflight(ctx, &framestack, &banks, origin) {
         return false;
     }
-    let last_exc_value = match ctx.last_exc_value_concrete() {
-        ConcreteValue::Ref(value) => value as i64,
-        _ => 0,
-    };
+    let last_exc_value = latched_last_exc_value(ctx);
     FBW_MULTI_FRAME_BLACKHOLE.with(|slot| {
         *slot.borrow_mut() = Some(LatchedMultiFrameBlackhole {
             framestack,
@@ -3217,10 +3257,7 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
     if caller.is_some() && !multi_frame_blackhole_preflight(ctx, &framestack, &banks, origin) {
         return None;
     }
-    let last_exc_value = match ctx.last_exc_value_concrete() {
-        ConcreteValue::Ref(value) => value as i64,
-        _ => 0,
-    };
+    let last_exc_value = latched_last_exc_value(ctx);
     let image = LatchedMultiFrameBlackhole {
         framestack,
         banks,
@@ -6842,9 +6879,9 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                     // Record under `cpu.fielddescrof(VTYPE, name)`, the listed
                     // SizeDescr row `VirtualizableInfo.__init__` stores in
                     // `static_field_descrs`. That is the same Arc an ordinary
-                    // `setfield_gc` carries, so this publish and
-                    // `emit_traceback_node`'s store — same frame, same offset —
-                    // supersede each other.
+                    // `setfield_gc` carries, so this publish and the
+                    // `handle_operation_error` last_instr vable write —
+                    // same frame, same offset — supersede each other.
                     let descr = info.static_field_struct_descr(idx);
                     ctx.trace_ctx
                         .vable_setfield_descr(vable_ref, last_instr, descr);

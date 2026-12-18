@@ -199,24 +199,39 @@ fn w_bytearray_alloc(buf: Vec<u8>) -> PyObjectRef {
     };
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
-    // `ByteBuffer.__init__` is a GC list malloc; `external_malloc` tests
-    // `threshold_reached(raw_malloc_usage(totalsize))` then
-    // `minor_collection_with_major_progress(totalsize + nursery_size/2)`
-    // with `force_enabled=False`. The `Vec` payload sits outside
-    // `get_total_memory_used`, so that check runs here before
-    // `raw_malloc_memory_pressure` charges it. Explicit `collect(0)`
-    // would pass `force_enabled=True` and advance a major while
-    // `gc.disable()` is in effect.
+    // `ByteBuffer.__init__` is `resizable_list_supporting_raw_ptr(['\0'] * n)`,
+    // a `malloc_varsize` of a char array. `external_malloc` is only that
+    // function's oversized arm (`raw_malloc_usage(totalsize) > nonlarge_max`).
+    // The `Vec` payload sits outside `get_total_memory_used`, so a request
+    // that would have taken that arm still runs the collect-first here
+    // before `raw_malloc_memory_pressure` charges it. A sub-threshold
+    // buffer is a nursery malloc there and does not collect first.
+    // Explicit `collect(0)` would pass `force_enabled=True` and advance a
+    // major while `gc.disable()` is in effect.
     //
     // `major_collection_step` raises `MemoryError` out of `external_malloc`
     // when the heap limit is hit. The body is already allocated here, so
     // there is no allocation to fail: the exception is owed at the next
     // dispatch, as for any collection with none waiting.
-    if alloc > 0 && majit_gc::maybe_collect_for_external_malloc(alloc) {
+    if maybe_collect_bytearray_buffer(alloc) {
         majit_ir::eval_breaker_word::set_memory_error();
     }
     account_buffer_growth(crate::gc_roots::shadow_stack_get(obj_slot), alloc);
     crate::gc_roots::shadow_stack_get(obj_slot)
+}
+
+/// `ByteBuffer.__init__` counterpart of `malloc_varsize`'s oversized arm.
+///
+/// `rgc.NONLARGE_MAX` is `nonlarge_max`; 0 means no collector is installed
+/// (`_alloc_buffer_nonlarge_max`). A request at or below it is a nursery
+/// malloc in `malloc_varsize` / `malloc_fixedsize` and must not run
+/// `external_malloc`'s collect-first.
+fn maybe_collect_bytearray_buffer(alloc: usize) -> bool {
+    let nonlarge_max = majit_gc::active_gc_memory_stats().nonlarge_max;
+    alloc > 0
+        && nonlarge_max > 0
+        && alloc > nonlarge_max
+        && majit_gc::maybe_collect_for_external_malloc(alloc)
 }
 
 /// Charge `bytes` of buffer to the collector's major-collection threshold.
@@ -325,7 +340,7 @@ pub fn w_bytearray_subclass_from_bytes(bytes: &[u8], w_class: PyObjectRef) -> Py
     };
     let obj_slot = crate::gc_roots::shadow_stack_len();
     let _ = crate::gc_roots::pin_root(obj);
-    if alloc > 0 && majit_gc::maybe_collect_for_external_malloc(alloc) {
+    if maybe_collect_bytearray_buffer(alloc) {
         majit_ir::eval_breaker_word::set_memory_error();
     }
     account_buffer_growth(crate::gc_roots::shadow_stack_get(obj_slot), alloc);

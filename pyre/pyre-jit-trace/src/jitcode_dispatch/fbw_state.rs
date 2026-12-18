@@ -408,6 +408,16 @@ pub(crate) fn fbw_context_chained_contains(op: OpRef) -> bool {
     FBW_CONTEXT_CHAINED.with(|s| s.borrow().contains(&op))
 }
 
+/// Whether any already-chained box satisfies `pred`.
+///
+/// `from_exc_object` wraps a folded instance in a new PyError carrier, and
+/// the catch-side compensation then unwraps that carrier to a fresh
+/// GetfieldGcR box. Exact OpRef match misses both, so the compensation
+/// must also look at boxes that name the same concrete instance.
+pub(crate) fn fbw_context_chained_any(mut pred: impl FnMut(OpRef) -> bool) -> bool {
+    FBW_CONTEXT_CHAINED.with(|s| s.borrow().iter().copied().any(&mut pred))
+}
+
 /// Clear the store journal and residual-call census before a walk begins.
 pub(crate) fn fbw_store_journal_reset() {
     FBW_STORE_JOURNAL.with(|j| j.borrow_mut().clear());

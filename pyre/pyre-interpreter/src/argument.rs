@@ -876,15 +876,16 @@ pub(crate) use scope_load;
 
 /// `make_sure_not_resized` list stored as a raw pointer on this non-GC
 /// `Arguments` struct. Empty is PyPy's `None` / `_ll_prebuilt_empty_array`.
-/// Non-empty uses the stable (non-moving) path so the pointer stays valid
-/// across later collections; a young collecting twin would leave a
-/// forwarded stub in the field. A refused malloc returns null with
-/// MemoryError pending.
+/// Non-empty is `malloc_varsize` (`GcArray(OBJECTPTR)`), born young and
+/// non-moving so the pointer stays valid across a later collection — a
+/// moving nursery twin would leave a forwarded stub in the field.
+/// `malloc_varsize` does not ask `threshold_reached`. A refused malloc
+/// returns null with MemoryError pending.
 fn freeze_one_gc_array(values: &[PyObjectRef]) -> *mut pyre_object::FixedObjectArray {
     if values.is_empty() {
         pyre_object::object_array::prebuilt_empty_object_array()
     } else {
-        unsafe { pyre_object::object_array::alloc_mro_block_gc(values) }
+        unsafe { pyre_object::object_array::alloc_mro_block_young_nonmoving_gc(values) }
     }
 }
 

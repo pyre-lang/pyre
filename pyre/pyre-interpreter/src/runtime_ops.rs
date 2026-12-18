@@ -367,35 +367,68 @@ pub(crate) fn take_owed_memory_error() -> bool {
     majit_ir::eval_breaker_word::take_memory_error()
 }
 
-/// Identity of `compile.py memory_error` / `exceptiondata.py
-/// get_standard_ll_exc_instance` against a fetched rpyexc value.
+/// `exceptiondata.py ExceptionData.get_standard_ll_exc_instance` for the
+/// low-level MemoryError cell (`compile.py memory_error`) when startup has
+/// already filled it. Null before that.
 ///
-/// The fetched value is either that singleton or its prebuilt carrier when
-/// this arrival is the
-/// allocation-driven MemoryError (`incminimark.py major_collection_step`
-/// `raise MemoryError`). Taking the owed breaker is that raise.
+/// `@jit.elidable`: the cell is written once and never relocated. A
+/// look-inside [`is_standard_ll_memory_error_value`] ptr-eq against
+/// the baked constant (`rewrite.py _optimize_oois_ooisnot`) folds a virtual
+/// exception to false without forcing the box; the true arm residualizes
+/// [`take_owed_memory_error`].
+#[majit_macros::elidable_cannot_raise]
+fn standard_ll_memory_error_instance() -> pyre_object::PyObjectRef {
+    pyre_object::interp_exceptions::memory_error_singleton_prebuilt()
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Pure identity of `compile.py memory_error` /
+/// `exceptiondata.py ExceptionData.get_standard_ll_exc_instance`.
 ///
-/// Compare the prebuilt cell only (`memory_error_singleton_prebuilt`).
+/// No take: [`take_owed_memory_error`] is RandomEffects, and a look-inside
+/// helper that contains it poisons every `inline_call` of
+/// [`crate::error::pyerror_from_exc_object`] (`FOR_ITER` `e.match`). The
+/// portal except landing inlines [`crate::error::pyerror_from_rpyexc_value_cell`],
+/// which residualizes the take only on the true arm
+/// (`rewrite.py _optimize_oois_ooisnot`). Compare the prebuilt W and its
+/// paired carrier ([`standard_ll_memory_error_instance`],
+/// [`standard_ll_memory_error_carrier`]); `CHECK_MEMORY_ERROR` publishes
+/// the carrier (`register_memory_error_provider`).
+///
 /// `memory_error_singleton()` would allocate as a side effect of the
 /// identity test, and before `register_exc_class` that occupancy is a slim
 /// `W_BaseException` with no map.
-///
-/// Opaque with [`rpyexc_fetch_exception`]: the OnceLock static is not a
-/// CallRegistry path. `exception_object_matches_stop_iteration` is the same
-/// `dont_look_inside` identity test against a process cell.
-#[majit_macros::dont_look_inside]
-pub(crate) fn rpyexc_fetched_is_memory_error_singleton(value: PyObjectRef) -> bool {
-    let w_value = if crate::error::is_pyerror_object(value) {
-        unsafe { (*(value as *const crate::error::PyErrorObject)).exc_object }
+#[majit_macros::elidable_cannot_raise]
+fn standard_ll_memory_error_carrier() -> pyre_object::PyObjectRef {
+    crate::error::memory_error_carrier_prebuilt().unwrap_or(std::ptr::null_mut())
+}
+
+#[inline]
+pub(crate) fn is_standard_ll_memory_error_value(value: PyObjectRef) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    let singleton = standard_ll_memory_error_instance();
+    if value == singleton || value == standard_ll_memory_error_carrier() {
+        return true;
+    }
+    if crate::error::is_pyerror_object(value) {
+        let w_value = unsafe { (*(value as *const crate::error::PyErrorObject)).exc_object };
+        !w_value.is_null() && w_value == singleton
     } else {
-        value
-    };
-    // `exceptiondata.py ExceptionData.get_standard_ll_exc_instance` identity
-    // checks an existing prebuilt value. Do not construct one while checking
-    // an unrelated bootstrap error: before `ObjSpace.make_builtins` registers
-    // MemoryError, its W would receive the realbase layout without USER slots,
-    // and the process-global singleton would retain that incomplete layout.
-    if pyre_object::interp_exceptions::memory_error_singleton_prebuilt() == Some(w_value) {
+        false
+    }
+}
+
+/// Identity of `compile.py memory_error` against a fetched rpyexc value.
+///
+/// `pyopcode.py handle_bytecode` `except MemoryError`: the fetched value is
+/// either that singleton or its prebuilt carrier when this arrival is the
+/// allocation-driven MemoryError (`incminimark.py major_collection_step`
+/// `raise MemoryError`). Taking the owed breaker is that raise.
+#[inline]
+pub(crate) fn rpyexc_fetched_is_memory_error_singleton(value: PyObjectRef) -> bool {
+    if is_standard_ll_memory_error_value(value) {
         let _ = take_owed_memory_error();
         true
     } else {
@@ -418,19 +451,19 @@ pub(crate) fn asynchronous_memory_error() -> crate::PyError {
 
 /// A fetched rpyexc value as a `PyError`.
 ///
-/// The low-level MemoryError singleton (`compile.py memory_error`) or its
-/// prebuilt cell carrier (including the zero-word case of
-/// [`rpyexc_fetch_exception`]) becomes a fresh unnormalized
-/// `OperationError(w_MemoryError, w_None)` (`pyopcode.py
-/// handle_asynchronous_error`). Recognising the singleton is the raise, so
-/// the owed breaker is consumed there. Any other pending exception is
-/// returned through the dual-domain exception-cell reader (`from_exc_cell`).
+/// `pyopcode.py handle_bytecode` `except MemoryError` then
+/// `handle_asynchronous_error`: the low-level MemoryError singleton
+/// (`compile.py memory_error`) or its prebuilt cell carrier (including the
+/// zero-word case of [`rpyexc_fetch_exception`]) becomes a fresh
+/// unnormalized `OperationError(w_MemoryError, w_None)`. Recognising the
+/// singleton is the raise, so the owed breaker is consumed there. Any other
+/// pending exception is the `except OperationError` wrap
+/// ([`crate::error::pyerror_from_exc_object`]). The portal except landing
+/// inlines the word form ([`crate::error::pyerror_from_rpyexc_value_cell`]).
 #[inline]
 pub fn pyerror_from_rpyexc_value(value: PyObjectRef) -> crate::PyError {
-    if rpyexc_fetched_is_memory_error_singleton(value) {
-        asynchronous_memory_error()
-    } else {
-        unsafe { crate::PyError::from_exc_cell(value) }
+    unsafe {
+        crate::PyError::from_raw(crate::error::pyerror_from_rpyexc_value_cell(value) as PyObjectRef)
     }
 }
 

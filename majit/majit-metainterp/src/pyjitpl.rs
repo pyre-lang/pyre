@@ -3239,18 +3239,6 @@ pub fn record_discarded_level_traceback_hook_address() -> *const () {
         .map_or(std::ptr::null(), |f| f as *const ())
 }
 
-fn record_application_traceback(exc_value: i64, frame_ptr: *const u8, frame: &MIFrame) {
-    if exc_value == 0 || frame_ptr.is_null() || frame.inline_frame {
-        return;
-    }
-    record_application_traceback_for_recording(
-        exc_value,
-        frame_ptr as usize as i64,
-        frame.jitcode.try_index().map_or(-1, |index| index as i32),
-        frame.last_opcode_position as i32,
-    );
-}
-
 /// Invoke the host traceback callback for a recording frame represented by a
 /// crate-external walker. The caller must supply the concrete frame identity.
 pub fn record_application_traceback_for_recording(
@@ -18930,19 +18918,10 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
             if handled {
-                // No node for the catching frame here: the executor that
-                // enters the handler records it, reading `get_traceback()`
-                // off the live exception first and attaching after
-                // (`record_bridge_handler_entry_traceback`).  A node
-                // attached ahead of that read makes the read answer this
-                // frame's own node, at a coordinate the rebuilt frame does
-                // not carry yet.
+                // `pyjitpl.py finishframe_exception`: jump to the catch
+                // target. The portal catch edge already inlines
+                // `handle_operation_error`.
                 return Err(FinishframeExceptionSignal::ChangeFrame);
-            }
-            {
-                let vable = self.unwrap_standard_virtualizable();
-                let frame = self.framestack.current_mut();
-                record_application_traceback(self.last_exc_value, vable, frame);
             }
             self.popframe(true);
         }

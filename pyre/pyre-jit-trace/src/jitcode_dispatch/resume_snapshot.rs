@@ -737,6 +737,17 @@ fn last_exception_prefix_end(payload: &crate::PyJitCode, live_pc: usize) -> Opti
     saw.then_some(pc)
 }
 
+/// Catch-entry `-live-` and first byte after `last_exception` /
+/// `last_exc_value` when `pc` is that landing or one of those reads.
+fn last_exception_prefix_bounds(payload: &crate::PyJitCode, pc: usize) -> Option<(usize, usize)> {
+    if let Some(end) = last_exception_prefix_end(payload, pc) {
+        return Some((pc, end));
+    }
+    let live = live_marker_at_or_before(payload, pc)?;
+    let end = last_exception_prefix_end(payload, live)?;
+    (pc < end && pc >= live).then_some((live, end))
+}
+
 /// When `chosen` is a catch-entry landing, resume at the recording op's
 /// own `-live-` (`pyjitpl.py generate_guard(resumepc=orgpc)`).
 ///
@@ -745,6 +756,11 @@ fn last_exception_prefix_end(payload: &crate::PyJitCode, live_pc: usize) -> Opti
 /// before jumping there. A guard captured after `flatten.py
 /// generate_last_exc` already sits past those reads; remapping back to
 /// the landing starts `bhimpl_last_exception` with a null slot.
+///
+/// Capture at the landing itself keeps that `-live-`: it is a decodable
+/// startpoint, and `handle_exception_in_frame` seeds the cell before the
+/// jump. Abort convert with a null latch uses
+/// [`resume_pc_skip_last_exception_prefix`].
 pub(crate) fn resume_pc_past_last_exception(
     payload: &crate::PyJitCode,
     op_pc: usize,
@@ -764,6 +780,15 @@ pub(crate) fn resume_pc_past_last_exception(
         return m as i32;
     }
     chosen
+}
+
+/// Abort convert with `raising_exception=False` and a null latch must not
+/// resume inside `flatten.py generate_last_exc`. `bhimpl_last_exception`
+/// asserts `exception_last_value`. Skip to the first byte after those reads.
+pub(crate) fn resume_pc_skip_last_exception_prefix(payload: &crate::PyJitCode, pc: usize) -> usize {
+    last_exception_prefix_bounds(payload, pc)
+        .map(|(_, end)| end)
+        .unwrap_or(pc)
 }
 
 /// The last `-live-` at or before `op_pc`.
@@ -6585,8 +6610,12 @@ fn walker_capture_transparent_helper_snapshot<Sym: WalkSym>(
     // length differs from that window refuses the capture.
     let mut captured: Vec<(u32, u32, u32, Vec<OpRef>)> = Vec::with_capacity(parent_frames.len());
     for frame in &parent_frames {
-        let pc_word = parent_resume_pc_word(frame)
-            .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
+        let pc_word = match parent_resume_pc_word(frame) {
+            Some(word) => word,
+            None => {
+                return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
+            }
+        };
         let py_pc = if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32)
             || crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32)
                 .is_some_and(|pjc| pjc.code_ptr.is_null())

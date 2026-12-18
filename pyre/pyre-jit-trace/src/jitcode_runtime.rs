@@ -792,6 +792,7 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 /// Leaf name is unique in the translated helper closure.
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static FROM_RPYEXC_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
 static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
@@ -1059,6 +1060,16 @@ pub fn from_exc_object_jitcode_index() -> Option<usize> {
     *FROM_EXC_OBJECT_JITCODE_INDEX.get_or_init(|| {
         compute_pathed_jitcode_index("pyre_interpreter::error::pyerror_from_exc_object")
             .or_else(|| compute_named_jitcode_index("pyerror_from_exc_object"))
+    })
+}
+
+/// `pyopcode.py handle_bytecode` `except MemoryError` then
+/// `handle_asynchronous_error`, else the `except OperationError` wrap.
+/// Portal except landing of `last_exc_value`.
+pub fn from_rpyexc_value_jitcode_index() -> Option<usize> {
+    *FROM_RPYEXC_VALUE_JITCODE_INDEX.get_or_init(|| {
+        compute_pathed_jitcode_index("pyre_interpreter::error::pyerror_from_rpyexc_value_cell")
+            .or_else(|| compute_named_jitcode_index("pyerror_from_rpyexc_value_cell"))
     })
 }
 
@@ -3763,12 +3774,17 @@ pub(crate) fn switch_arm_targets(
 /// [`reachable_starts_from`] with a catch-handler policy.
 ///
 /// `bhimpl_catch_exception` is a no-op on `run()`; `handle_exception_in_frame`
-/// takes the `L` target. `follow_catch(catch_pc, &seen)` is asked after the
+/// takes the `L` target. `follow_catch(catch_pc, &landings)` is asked after the
 /// `run()` successors from `pc` have been recorded, and again each time a
-/// newly followed handler reaches another catch. Existing callers pass
-/// `|_, _| true` so every visited catch's `L` is still followed. A `raise` /
-/// `reraise` queues the landing handler on its own: `handle_exception_in_frame`
-/// sets `position` to the `L` target, and that edge is taken unconditionally.
+/// newly followed handler reaches another catch. `landings` is the set of
+/// exception-landing positions of visited ops other than `live` and
+/// `catch_exception` (each op's `next_pc`, advanced past one `live`). The
+/// outer loop grows `seen` and `landings` together, so a catch skipped on an
+/// earlier pass is re-checked once a later handler visits a predecessor.
+/// Existing callers pass `|_, _| true` so every visited catch's `L` is still
+/// followed. A `raise` / `reraise` queues the landing handler on its own:
+/// `handle_exception_in_frame` sets `position` to the `L` target, and that
+/// edge is taken unconditionally.
 pub fn reachable_starts_from_catch(
     code: &[u8],
     pc: usize,
@@ -3776,6 +3792,7 @@ pub fn reachable_starts_from_catch(
     switch_targets: impl Fn(usize) -> Option<Vec<usize>>,
 ) -> Option<Vec<usize>> {
     let mut seen = std::collections::BTreeSet::new();
+    let mut landings = std::collections::BTreeSet::new();
     let mut work = vec![pc];
     let mut catch_handlers = Vec::new();
     loop {
@@ -3784,6 +3801,11 @@ pub fn reachable_starts_from_catch(
                 continue;
             }
             let op = decode_op_at(code, pc)?;
+            if op.opname != "live" && op.opname != "catch_exception" {
+                // The catch itself is not recorded, so a later membership
+                // test is always from a pc other than that catch.
+                landings.insert(position_after_one_live(code, op.next_pc));
+            }
             let mut cursor = pc + 1;
             if op.opname != "live" {
                 let mut chars = op.argcodes.chars();
@@ -3847,7 +3869,7 @@ pub fn reachable_starts_from_catch(
             if handler >= code.len() || seen.contains(&handler) {
                 continue;
             }
-            if follow_catch(catch_pc, &seen) {
+            if follow_catch(catch_pc, &landings) {
                 work.push(handler);
                 added = true;
             }
@@ -3875,8 +3897,8 @@ pub fn blackhole_resume_reachable_starts(
     reachable_starts_from_catch(
         code,
         pc,
-        |catch_pc, seen| {
-            catch_predecessor_is_reachable(code, catch_pc, seen)
+        |catch_pc, landings| {
+            catch_predecessor_is_reachable(catch_pc, landings)
                 || (in_flight_callee_may_raise && catch_at_landing_pc(code, pc, catch_pc))
         },
         |descr_index| jitcode.and_then(|jitcode| switch_arm_targets(jitcode, descr_index)),
@@ -3885,33 +3907,15 @@ pub fn blackhole_resume_reachable_starts(
 
 /// `handle_exception_in_frame` skips a leading `live` and then reads
 /// `catch_exception`. The raising instruction is the CALL (or `raise`) in
-/// front of that pair, not the `live` itself.
+/// front of that pair, not the `live` itself. `landings` is filled by
+/// [`reachable_starts_from_catch`] with those exception-landing positions
+/// from visited ops other than `live` and `catch_exception`, so a hit is
+/// always from a pc other than `catch_pc`.
 pub(crate) fn catch_predecessor_is_reachable(
-    code: &[u8],
     catch_pc: usize,
-    seen: &std::collections::BTreeSet<usize>,
+    landings: &std::collections::BTreeSet<usize>,
 ) -> bool {
-    for &pc in seen {
-        if pc == catch_pc {
-            continue;
-        }
-        let Some(op) = decode_op_at(code, pc) else {
-            continue;
-        };
-        if op.opname == "live" || op.opname == "catch_exception" {
-            continue;
-        }
-        let mut landing = op.next_pc;
-        if let Some(next) = decode_op_at(code, landing) {
-            if next.opname == "live" {
-                landing = next.next_pc;
-            }
-        }
-        if landing == catch_pc {
-            return true;
-        }
-    }
-    false
+    landings.contains(&catch_pc)
 }
 
 /// `handle_exception_in_frame` skips one `live` before reading the landing

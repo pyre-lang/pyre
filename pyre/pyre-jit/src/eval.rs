@@ -15501,6 +15501,36 @@ fn unpack_into_w_portal_runner(
     }
 }
 
+/// Leftover continue (`unsimplify.py split_block`) re-enters
+/// `PyFrame.dispatch` `jit_merge_point`. SWITCH-on-pc leftover can
+/// leave `valuestackdepth` past the live operand depth. Guard-fail
+/// decode recovers that depth (`depth_based_vsd_for_wcode`); a leftover
+/// recursive portal whose compiled entry missed must too before
+/// `eval_loop_jit` runs. Compiled entry (`maybe_compile_and_run`) keeps
+/// the vable depth `write_boxes` published. ContinueRunningNormally
+/// keeps `bhimpl_setfield_vable_i`.
+fn recover_dispatch_vsd_for_interpreter(frame: &mut PyFrame) {
+    let pc = frame.next_instr();
+    let code = frame.pycode as pyre_object::PyObjectRef;
+    // Compiled loop tokens live at a loop header (`jump_absolute`
+    // `can_enter_jit`). Recovering there would trim boxes the token
+    // preamble still names, and would rewrite the vsd
+    // `bhimpl_setfield_vable_i` published on ContinueRunningNormally.
+    // Leftover continue (`unsimplify.py split_block`) is not a header.
+    if pyre_interpreter::code_pc_is_loop_header(code, pc) {
+        return;
+    }
+    let Some(vsd) = pyre_jit_trace::state::depth_based_vsd_for_wcode(code as usize, pc) else {
+        return;
+    };
+    if frame.valuestackdepth > vsd {
+        // Lower only: leftover pad is above the live depth. Do not
+        // `clear_stack_above` — that NULLed live leftover operands
+        // (`type_name_str` on PY_NULL) when `stack_depth_at` was low.
+        frame.valuestackdepth = vsd;
+    }
+}
+
 /// Native portal entry, corresponding to warmspot.py handle_jitexception.
 ///
 /// RPython: CRN → portal_ptr(*args) re-invokes the interpreter. The dispatch
@@ -15964,6 +15994,12 @@ fn portal_runner_dispatch(frame_root: &mut FrameRoot) -> PyResult {
     if let Some(result) = try_function_entry_jit(frame_root.frame()) {
         result
     } else {
+        // Leftover continue re-enters this portal with a padded vsd.
+        // Recover after compiled entry misses so a loop-header token
+        // still sees the vable depth `write_boxes` published
+        // (`warmspot.py` `maybe_compile_and_run`). ContinueRunningNormally
+        // keeps `bhimpl_setfield_vable_i`.
+        recover_dispatch_vsd_for_interpreter(frame_root.frame());
         handle_jitexception(frame_root.frame())
     }
 }
@@ -16024,9 +16060,9 @@ macro_rules! portal_handle_operation_error {
             if $err.attach_tb {
                 match pyre_interpreter::eval::handle_operation_error_attach_tb(
                     unsafe { &mut *$f },
-                    $err.clone(),
+                    $err.as_raw() as pyre_object::PyObjectRef,
                 ) {
-                    Ok(operr) => $err = operr,
+                    Ok(cell) => $err = pyre_interpreter::PyError::from_raw(cell),
                     Err(trace_err) => {
                         $err = trace_err;
                         attach_ok = false;
@@ -18326,11 +18362,9 @@ fn compile_and_run_once(
                 // the blackhole exits without running its `finally`.
                 let mut err = finish_concrete_raise_error(cv);
                 // This frame's traceback node is already on the chain: the
-                // walk's own uncaught-raise arm records it
-                // (`record_top_level_application_traceback`) and a blackhole
-                // that finished the frame records it on the way out
-                // (`record_frame_traceback`).  `attach_tb` is exactly the flag
-                // that says so — `pyopcode.py:91-94` routes
+                // portal jitcode's `handle_operation_error` recorded it
+                // (`pyopcode.py handle_bytecode` except).  `attach_tb` is
+                // exactly the flag that says so — `handle_bytecode` routes
                 // `RaiseWithExplicitTraceback` through the `attach_tb=False`
                 // branch for the same reason — so the delivery below runs the
                 // handler search without adding a second node.

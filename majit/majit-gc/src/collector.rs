@@ -2169,20 +2169,18 @@ impl MiniMarkGC {
             return self.finish_nursery_object(ptr, type_id);
         }
 
-        // Nursery full: trigger minor collection and retry. Carry the triggering
-        // allocation size so a bounded major collection applies the
-        // PYPY_GC_MAX out-of-memory policy against it (threshold_reached).
-        // incminimark.py collect_and_reserve: one minor_collection_with_major_progress,
-        // retry the bump, then at most one bare _minor_collection, retry, then assert.
+        // incminimark.py `collect_and_reserve`: one
+        // `minor_collection_with_major_progress()` (default extrasize 0),
+        // retry the bump, then at most one bare `_minor_collection`, retry,
+        // then assert. `reserving_size` / extrasize `totalsize + nursery_size/2`
+        // is `external_malloc`, not this path.
         if crate::rgil::gil_disabled() {
             debug_assert!(
                 crate::gc_sync::mutators_quiesced(),
                 "pending_reserving_size is set only under STW ownership when the GIL is off"
             );
         }
-        self.pending_reserving_size = total_size;
         self.do_collect_nursery();
-        self.pending_reserving_size = 0;
         // incminimark.py `major_collection_step` — a bounded major collection
         // that leaves the heap over `max_heap_size` asks this allocation to
         // fail so the caller raises MemoryError. `transform.py`
@@ -2477,20 +2475,21 @@ impl MiniMarkGC {
             return self.finish_nursery_object(ptr, type_id);
         }
 
-        // incminimark.py collect_and_reserve: one minor_collection_with_major_progress,
-        // retry the bump, then at most one bare _minor_collection, retry, then assert.
+        // incminimark.py `collect_and_reserve`: one
+        // `minor_collection_with_major_progress()` (default extrasize 0),
+        // retry the bump, then at most one bare `_minor_collection`, retry,
+        // then assert. `reserving_size` / extrasize `totalsize + nursery_size/2`
+        // is `external_malloc`, not this path.
         if crate::rgil::gil_disabled() {
             debug_assert!(
                 crate::gc_sync::mutators_quiesced(),
                 "pending_reserving_size is set only under STW ownership when the GIL is off"
             );
         }
-        self.pending_reserving_size = total_size;
         for i in 0..root_count {
             unsafe { self.roots.add(roots.add(i)) };
         }
         self.do_collect_nursery();
-        self.pending_reserving_size = 0;
         if std::mem::take(&mut self.oom_pending) {
             crate::raise_memory_error_if_installed();
             for i in (0..root_count).rev() {
@@ -4550,6 +4549,10 @@ impl MiniMarkGC {
     /// 1. Scan roots and evacuate the nursery.
     /// 2. Advance the incremental major until both target invariants hold.
     /// 3. Schedule rawrefcount work queued by either collection.
+    ///
+    /// `collect_and_reserve` leaves `pending_reserving_size` at its default
+    /// extrasize 0. `external_malloc` sets `totalsize + nursery_size/2`
+    /// around the call (`do_maybe_collect_for_external_malloc`).
     pub fn do_collect_nursery(&mut self) {
         self.debug_assert_cursor_owner();
         let _stw = self.quiesce_for_collection();
@@ -9513,12 +9516,10 @@ impl MiniMarkGC {
         let total_memory_used = self
             .get_total_memory_used()
             .saturating_sub(self.kept_alive_by_finalizer) as f64;
-        // incminimark.py:2574-2577 — capped next-major threshold. `reserving_size`
-        // is the byte size of the allocation that triggered this collection,
-        // carried on the collector across `do_collect_nursery` (see
-        // `pending_reserving_size`), matching the argument
-        // `major_collection_step(reserving_size)` threads to both
-        // `set_major_threshold_from` and `threshold_reached`.
+        // `set_major_threshold_from` — capped next-major threshold.
+        // `reserving_size` is `major_collection_step(reserving_size)`:
+        // 0 from `collect_and_reserve` (default extrasize), and
+        // `totalsize + nursery_size/2` from `external_malloc`.
         let reserving_size = self.pending_reserving_size;
         let bounded = self.set_major_threshold_from(
             (total_memory_used * self.major_collection_threshold)
@@ -10101,9 +10102,7 @@ impl MiniMarkGC {
         }
     }
 
-    /// incminimark.py `max_heap_size_already_raised`, read from outside this
-    /// module.  See `crate::gc_max_heap_already_raised` for what the answer is
-    /// used to decide.
+    /// incminimark.py `max_heap_size_already_raised`.
     pub fn max_heap_already_raised(&self) -> bool {
         self.max_heap_size_already_raised
     }
@@ -11371,16 +11370,17 @@ impl GcAllocator for MiniMarkGC {
         let Some(total_size) = GcHeader::SIZE.checked_add(size) else {
             return GcRef(0);
         };
-        // The same young birth without `external_malloc`'s
-        // `minor_collection_with_major_progress` in front of it, for the
-        // reason `alloc_oldgen_typed` gives: the host callers this entry
-        // exists for hold the fields they are about to store on the Rust
-        // stack, where a collection run here would leave them stale. The
-        // threshold question is still asked — this raises the deferred major
-        // request, and the interpreter safepoint answers it where the root set
-        // is known; `finish_alloc_in_oldgen` records why pyre can only defer
-        // the answer.
-        if self.threshold_reached(total_size) {
+        // `malloc_fixedsize` / `malloc_varsize`: up to `nonlarge_max` the
+        // birth is a nursery bump, with `collect_and_reserve` only on
+        // overflow, and does not ask `threshold_reached`. This entry is that
+        // bump for a host caller that cannot root across a collection and
+        // needs the address to stay put (`ll_newdict` dicttables,
+        // `#[pyre_class] allocate`). Above `nonlarge_max` upstream calls
+        // `external_malloc(..., alloc_young=True)`, whose threshold question
+        // becomes the deferred major request here, for the reason
+        // `alloc_oldgen_typed` gives. A refused young birth falls through to
+        // `alloc_oldgen_typed`, which asks it as well.
+        if total_size >= self.config.large_object_threshold && self.threshold_reached(total_size) {
             arm_deferred_major_if_wanted();
         }
         if let Some(obj) = self.try_alloc_young_nonmoving_clear(type_id, total_size) {

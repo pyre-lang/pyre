@@ -1866,8 +1866,8 @@ fn setup_dispatch_loop(
     }
     max_case_depth = max_case_depth.min(max_stackdepth);
     let mut head_locals = Vec::with_capacity(nlocals);
-    for live in live_local {
-        if live {
+    for live in &live_local {
+        if *live {
             head_locals.push(Some(graph.fresh_variable(Kind::Ref).into()));
         } else {
             head_locals.push(None);
@@ -1920,9 +1920,14 @@ fn setup_dispatch_loop(
             .flatten()
             .or_else(|| lv.stack_depth_at(py_pc).map(|d| d as u16))
             .unwrap_or(0);
+        // Same locals as the dispatch head: a continue whose pc does not
+        // list a slot as live-in still has to pass the loop-carried box
+        // (`interp_jit.py PyFrame.dispatch` red frame). Seeding only
+        // `is_local_live(py_pc)` made `dispatch_link_args` pad
+        // `null_stack_sentinel` and force stored None.
         let mut locals_w = vec![None; nlocals];
         for i in 0..nlocals {
-            if lv.is_local_live(py_pc, i) {
+            if live_local[i] {
                 locals_w[i] = Some(graph.fresh_variable(Kind::Ref).into());
             }
         }
@@ -2518,8 +2523,20 @@ fn null_stack_sentinel() -> super::flow::FlowValue {
 /// still needs those Variables so a guard resume can name pre-pop
 /// depths.  Portal reds (`portal_extras`) and the exception-edge pair
 /// stay.
-fn forget_ssa_across_instruction(state: &mut FrameState) {
-    for slot in &mut state.locals_w {
+///
+/// Locals the dispatch head already carries (union of instruction-start
+/// live sets in `setup_dispatch_loop`) stay on the continue: omitting
+/// them made `dispatch_link_args` pass `null_stack_sentinel`, and
+/// virtualizable force stored None over the vable slot
+/// (`virtualizable.py write_boxes`, `interp_jit.py PyFrame.dispatch`).
+fn forget_ssa_across_instruction(state: &mut FrameState, head: &FrameState) {
+    for (i, slot) in state.locals_w.iter_mut().enumerate() {
+        if matches!(
+            head.locals_w.get(i),
+            Some(Some(super::flow::FlowValue::Variable(_)))
+        ) {
+            continue;
+        }
         if matches!(slot, Some(super::flow::FlowValue::Variable(_))) {
             *slot = None;
         }
@@ -3290,17 +3307,6 @@ fn emit_ptr_iszero_split(
     (nonnull_arm, ptr_in)
 }
 
-/// True when any instruction-start pc is covered by the exception table.
-fn dispatch_head_has_catch_sites(code: &CodeObject, catch_for_pc: &[Option<u16>]) -> bool {
-    (0..code.instructions.len()).any(|py_pc| {
-        is_python_instruction_start(code, py_pc) && {
-            let lasti = dispatch_last_instr_pc(code, py_pc);
-            catch_for_pc.get(lasti).copied().flatten().is_some()
-                || catch_for_pc.get(py_pc).copied().flatten().is_some()
-        }
-    })
-}
-
 /// `PyFrame.handle_operation_error` unrolls `lookup_exceptiontable` as a
 /// switch on `last_instr` read from the frame after the hook raised.
 /// Cases are keyed by both the instruction start (where `fset_f_lineno`
@@ -3312,7 +3318,9 @@ fn dispatch_head_has_catch_sites(code: &CodeObject, catch_for_pc: &[Option<u16>]
 /// `PyFrame.handle_bytecode` wraps `dispatch_bytecode` in try/except
 /// `OperationError`. A trace callback may have written `last_instr`
 /// (`fset_f_lineno`); the switch therefore reads the frame rather than
-/// the green captured before the hook.
+/// the green captured before the hook. An empty exception table still
+/// runs `attach_tb` then `Raise.nomoreblocks`;
+/// `normalize_exception` runs only when a handler will push the value.
 fn emit_trace_arm_exception_dispatch(
     code: &CodeObject,
     graph: &mut super::flow::FunctionGraph,
@@ -3329,9 +3337,6 @@ fn emit_trace_arm_exception_dispatch(
     arm_blocks: &mut Vec<super::flow::BlockRef>,
     trace_arm_blocks: &mut Vec<super::flow::BlockRef>,
 ) {
-    if !dispatch_head_has_catch_sites(code, catch_for_pc) {
-        return;
-    }
     let seeded = exception_landing_state(graph, armed_state);
     // Seeded state must already carry the guessexception pair
     // (`flowcontext.py guessexception`). Check before creating
@@ -3370,6 +3375,7 @@ fn emit_trace_arm_exception_dispatch(
         }
     };
     let first_preamble_block = all_walker_blocks.len();
+    let has_handler = catch_for_pc.iter().any(Option::is_some);
     let (dispatch_x, x_state, _) = emit_operation_error_preamble(
         graph,
         &ingress,
@@ -3380,10 +3386,26 @@ fn emit_trace_arm_exception_dispatch(
         offset,
         all_walker_blocks,
         None,
+        has_handler,
     );
     for block in &all_walker_blocks[first_preamble_block..] {
         arm_blocks.push(block.block());
         trace_arm_blocks.push(block.block());
+    }
+    if !has_handler {
+        // Empty `co_exceptiontable`: `lookup_exceptiontable` is
+        // `depth < 0`, so `handle_operation_error` attaches then raises
+        // `operr` without `normalize_exception`.
+        append_exit(
+            &dispatch_x.block(),
+            super::flow::Link::new(
+                exceptblock_link_args(&x_state),
+                Some(graph.exceptblock.clone()),
+                None,
+            )
+            .into_ref(),
+        );
+        return;
     }
     // `handle_operation_error`: `lookup_exceptiontable(self.last_instr)`
     // reads the frame after the hook raised, so a trace callback that
@@ -3915,7 +3937,8 @@ fn emit_exc_cell_w_value_inline_call(
 
 /// `error.py OperationError` catch: `from_exc_object(last_exc_value)`.
 /// Identity for a non-prebuilt carrier so `pyopcode.py FOR_ITER` `e.match`
-/// can read `e.w_type` without `normalize_exception`.
+/// can read `e.w_type` without `normalize_exception`. `handle_bytecode`
+/// `except MemoryError` is `pyerror_from_rpyexc_value` on the portal landing.
 fn emit_from_exc_object_inline_call(
     graph: &mut super::flow::FunctionGraph,
     block: &super::flow::BlockRef,
@@ -4056,6 +4079,17 @@ fn emit_jump_absolute_slow_residual(
             unwind_memo,
             depth_at_pc,
             true,
+        );
+    } else {
+        emit_operation_error_propagate(
+            code,
+            graph,
+            &slow.block(),
+            &slow_state,
+            unwind_memo,
+            depth_at_pc,
+            py_pc,
+            0,
         );
     }
     // The residual call is canraise (`flatten.py insert_exits`); reload
@@ -5447,8 +5481,9 @@ fn new_shadow_graph(code: &CodeObject) -> super::flow::FunctionGraph {
 }
 
 /// The callees of `pyopcode.py PyFrame.handle_bytecode`'s except arm that
-/// the dispatch jitcode inlines: `from_exc_object`, the AccessDirect
-/// `handle_operation_error_attach_tb`, and the
+/// the dispatch jitcode inlines: `pyerror_from_rpyexc_value` (`except
+/// MemoryError` / `handle_asynchronous_error`, else the OperationError wrap),
+/// the AccessDirect `handle_operation_error_attach_tb`, and the
 /// `operation_error_normalize_exception` jitcode.
 #[derive(Clone, Copy)]
 struct OperationErrorPreambleFns {
@@ -5461,7 +5496,10 @@ fn resolve_operation_error_preamble_fns(
     _assembler: &mut SSAReprEmitter,
 ) -> Option<OperationErrorPreambleFns> {
     use pyre_jit_trace::jitcode_runtime as rt;
-    let from_index = rt::error_from_exc_object_jitcode_index()?;
+    // `pyopcode.py handle_bytecode` `except MemoryError` then
+    // `handle_asynchronous_error`: looked-inside `pyerror_from_rpyexc_value`.
+    // `FOR_ITER` `e.match` keeps `pyerror_from_exc_object`.
+    let from_index = rt::from_rpyexc_value_jitcode_index()?;
     let attach_index = rt::operation_error_attach_tb_access_directly_jitcode_index()?;
     let normalize_index = rt::operation_error_normalize_exception_jitcode_index()?;
     rt::install_global_build_descr_pool();
@@ -5482,6 +5520,12 @@ fn resolve_operation_error_preamble_fns(
     })
 }
 
+/// `lookup_exceptiontable` miss: `handle_bytecode` still runs
+/// `handle_operation_error` then `Raise.nomoreblocks`. Memo key only —
+/// `InlineCallContinuation.py_pc` is the raising `lasti_py_pc` so attach_tb's
+/// overlay is that opcode's frame image (`generate_guard` resumepc=orgpc).
+const NOMOREBLOCKS_HANDLER_PC: usize = usize::MAX;
+
 /// One shared exception-unwind block per `(handler, table depth, push_lasti,
 /// raising depth)`.
 ///
@@ -5490,7 +5534,9 @@ fn resolve_operation_error_preamble_fns(
 /// block per predecessor. Catch edges that agree on this key therefore share
 /// the `setarrayitem_vable_r` / `setfield_vable_i` unwind body. The per-edge
 /// `lasti` integer is a link arg into `lasti_int`, an extra Int inputarg
-/// that is not a Python-stack slot.
+/// that is not a Python-stack slot.  Uncovered can-raise ops share a
+/// `NOMOREBLOCKS_HANDLER_PC` landing only when they agree on raising lasti
+/// (`flowcontext.py` EggBlock per raise site).
 #[derive(Clone)]
 struct SharedUnwindEntry {
     handler_py_pc: usize,
@@ -5498,6 +5544,7 @@ struct SharedUnwindEntry {
     push_lasti: bool,
     raising_depth: u16,
     attach_tb: bool,
+    lasti_py_pc: usize,
     lasti_int: Option<super::flow::Variable>,
     landing: SpamBlockRef,
     pre_landing: Option<SpamBlockRef>,
@@ -5529,6 +5576,8 @@ fn lookup_or_create_shared_unwind(
             && entry.push_lasti == site.push_lasti
             && entry.raising_depth == raising_depth
             && entry.attach_tb == attach_tb
+            && (site.handler_py_pc != NOMOREBLOCKS_HANDLER_PC
+                || entry.lasti_py_pc == site.lasti_py_pc)
     }) {
         let old = memo[index].entry_block();
         let old_lasti = memo[index].lasti_int;
@@ -5601,6 +5650,7 @@ fn lookup_or_create_shared_unwind(
         push_lasti: site.push_lasti,
         raising_depth,
         attach_tb,
+        lasti_py_pc: site.lasti_py_pc,
         lasti_int,
         landing,
         pre_landing,
@@ -5687,6 +5737,101 @@ fn emit_preamble_inline_ref_call(
     )
 }
 
+/// Stack slots `pushvalue` wrote after the raising op (`pyframe.py
+/// pushvalue` → leftover `setarrayitem_vable_r`). Those stores sit in
+/// the success successor (`unsimplify.py split_block`); a raise never
+/// performed them.
+fn leftover_stack_pushes(code: &CodeObject, moved: &[super::flow::SpaceOperation]) -> u16 {
+    let stack_base = (code.varnames.len() + pyre_interpreter::pyframe::ncells(code)) as i64;
+    let mut n = 0u16;
+    for op in moved {
+        if !op.opname.starts_with("setarrayitem_vable") {
+            continue;
+        }
+        let Some(idx) = op.args.get(1).and_then(|arg| match arg {
+            super::flow::SpaceOperationArg::Value(super::flow::FlowValue::Constant(c)) => {
+                match c.value {
+                    super::flow::ConstantValue::Signed(i) => Some(i),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        if idx >= stack_base {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// `PyFrame.handle_bytecode` except around `dispatch_bytecode` when
+/// `lookup_exceptiontable` finds no handler: attach the exception edge to
+/// that raise site's nomoreblocks landing. The post-walk unwind loop emits
+/// `attach_tb`, then `Raise.nomoreblocks` (`flowcontext.py`).
+/// `pyerror_from_rpyexc_value` is `except MemoryError` then the
+/// OperationError wrap; `normalize_exception` runs only when a
+/// handler will push the value (`handle_operation_error` `depth >= 0`).
+///
+/// `Raise.nomoreblocks` does not drop the operand stack; truncating the
+/// edge to depth 0 and coalescing every uncovered site onto one landing
+/// made abort/guard resume restore `valuestackdepth` 0 and `py_pc` 0.
+/// Every can-raise op has this adjacent catch whether or not the Python
+/// exception table covers the pc.
+fn emit_operation_error_propagate(
+    code: &CodeObject,
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    source_state: &FrameState,
+    unwind_memo: &mut Vec<SharedUnwindEntry>,
+    depth_at_pc: &[u16],
+    lasti_py_pc: usize,
+    leftover_pushes: u16,
+) {
+    // Raise-point stack: POST minus leftover `pushvalue` stores
+    // (`unsimplify.py split_block`). ENTRY `depth_at_pc` is the other
+    // bound after a pop (POP_JUMP / guessbool).
+    let pre_depth = depth_at_pc
+        .get(lasti_py_pc)
+        .copied()
+        .unwrap_or(source_state.stack.len() as u16);
+    let at_raise = (source_state.stack.len() as u16)
+        .saturating_sub(leftover_pushes)
+        .min(pre_depth);
+    let target = unwind_memo
+        .iter()
+        .find(|entry| {
+            entry.handler_py_pc == NOMOREBLOCKS_HANDLER_PC
+                && entry.lasti_py_pc == lasti_py_pc
+                && entry.site_stack_depth == at_raise
+        })
+        .map(|entry| entry.landing.clone())
+        .unwrap_or_else(|| SpamBlockRef::new(graph.new_block(Vec::new()), None));
+    let site = ExceptionCatchSite {
+        landing_label: 0,
+        handler_py_pc: NOMOREBLOCKS_HANDLER_PC,
+        stack_depth: at_raise,
+        push_lasti: false,
+        lasti_py_pc,
+        landing: target.clone(),
+    };
+    let seeded = exception_landing_state(graph, source_state);
+    let mut edge_state = unwind_landing_state_from_catch_site(code, graph, &seeded, &site);
+    // Opcode-case sites carry `dispatch_next_instr`; a miss does not.
+    edge_state.dispatch_next_instr = None;
+    let (landing, _) = lookup_or_create_shared_unwind(
+        graph,
+        unwind_memo,
+        &site,
+        &edge_state,
+        &target,
+        at_raise,
+        true,
+    );
+    attach_materialized_exception_edge(graph, block, &landing, &edge_state, &[]);
+}
+
 fn emit_operation_error_preamble(
     graph: &mut super::flow::FunctionGraph,
     ingress: &SpamBlockRef,
@@ -5697,8 +5842,13 @@ fn emit_operation_error_preamble(
     offset: i64,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
     mut continuations: Option<(&mut Vec<InlineCallContinuation>, usize)>,
+    normalize: bool,
 ) -> (SpamBlockRef, FrameState, Option<super::flow::Variable>) {
     let (_, caught_value) = exception_edge_extravars(ingress_state);
+    // `handle_bytecode` `except MemoryError` then `except OperationError`:
+    // `pyerror_from_rpyexc_value` of `last_exc_value`. Nomoreblocks still
+    // runs that arm (`Raise.nomoreblocks` after `handle_operation_error`);
+    // it skips only `normalize_exception` when `depth < 0`.
     let (attach, attach_state, carrier_in, attach_lasti) = preamble_continuation(
         graph,
         ingress_state,
@@ -5764,6 +5914,13 @@ fn emit_operation_error_preamble(
         &value,
         &value_state,
     );
+    if !normalize {
+        let mut value_state = value_state;
+        if let Some((etype, _)) = value_state.last_exception.clone() {
+            value_state.last_exception = Some((etype, carrier2_in.into()));
+        }
+        return (value, value_state, value_lasti);
+    }
     let (done, mut done_state, converted_in, done_lasti) = preamble_continuation(
         graph,
         &value_state,
@@ -10273,21 +10430,50 @@ impl CodeWriter {
                         &depth_at_pc,
                         $attach_tb,
                     );
+                } else if $attach_tb {
+                    // `pyopcode.py handle_bytecode` `except OperationError`:
+                    // RAISE_VARARGS / `_load_fast_failed` raise inside
+                    // `dispatch_bytecode` and still run `handle_operation_error`
+                    // with `attach_tb=True`, then `Raise.nomoreblocks` when
+                    // `lookup_exceptiontable` is empty. Dedicated raise block
+                    // so `insert_exits` sees a single canraise exit after
+                    // `raise` (`flatten.rs` one-exit canraise →
+                    // `catch_exception` adjacent to `raise/r`).
+                    let raise_block =
+                        SpamBlockRef::new(graph.new_block(Vec::new()), Some(current_state.clone()));
+                    all_walker_blocks.push(raise_block.clone());
+                    let inputargs: Vec<super::flow::FlowValue> = current_state.getvariables();
+                    raise_block.block().borrow_mut().inputargs = inputargs.clone();
+                    append_exit(
+                        &current_block.block(),
+                        super::flow::Link::new(inputargs, Some(raise_block.block()), None)
+                            .into_ref(),
+                    );
+                    record_graph_op(
+                        &raise_block.block(),
+                        "raise",
+                        vec![evalue_fv.into()],
+                        None,
+                        offset,
+                    );
+                    emit_operation_error_propagate(
+                        code,
+                        &mut graph,
+                        &raise_block.block(),
+                        &current_state,
+                        &mut unwind_memo,
+                        &depth_at_pc,
+                        py_pc_for_catch,
+                        0,
+                    );
                 } else {
-                    // `flowcontext.py Raise.nomoreblocks` shape:
+                    // `RaiseWithExplicitTraceback` (`RAISE_VARARGS` 0 /
+                    // `RERAISE`): `handle_bytecode` calls
+                    // `handle_operation_error(attach_tb=False)`. No Python
+                    // handler → `Raise.nomoreblocks` without a new node.
+                    // `flowcontext.py Raise.nomoreblocks`:
                     //   link = Link([w_exc.w_type, w_exc.w_value],
                     //               ctx.graph.exceptblock)
-                    // `w_exc.w_value` is the actual trace-level FlowValue
-                    // of the raised exception instance; `w_exc.w_type`
-                    // upstream is a statically-known Constant because flow
-                    // analysis sees the `raise SomeError(...)` source form.
-                    //
-                    // pyre still emits a single runtime `raise/r`, but the
-                    // shadow graph can mirror `flowcontext.py`
-                    // exactly by recording `w_type = type(w_value)` and
-                    // routing that result through the explicit raise edge.
-                    // Like upstream `Raise.nomoreblocks`, this edge does
-                    // NOT use `link.extravars`.
                     let edge_state = explicit_raise_state(
                         &mut graph,
                         &current_block.block(),
@@ -10455,6 +10641,53 @@ impl CodeWriter {
                 all_walker_blocks.push(next_block.clone());
                 // Identity split: every surviving Variable passes through
                 // unchanged, so `link_args` mirrors `inputargs`.
+                let mut inputargs: Vec<super::flow::FlowValue> = next_state.getvariables();
+                for value in $threaded {
+                    let value: super::flow::FlowValue = value.into();
+                    if let Some(variable) = value.as_variable()
+                        && !inputargs.iter().any(|arg| arg == &value)
+                    {
+                        inputargs.push(variable.into());
+                    }
+                }
+                next_block.block().borrow_mut().inputargs = inputargs.clone();
+                append_exit(
+                    &current_block.block(),
+                    super::flow::Link::new(inputargs, Some(next_block.block()), None).into_ref(),
+                );
+                restore_canraise_exit_order(&current_block.block());
+                current_block = next_block;
+            }};
+        }
+
+        // `pyopcode.py handle_bytecode` `except OperationError` around a
+        // can-raise op that also closes the block (`guessbool`, FOR_ITER
+        // exhaustion, mid-display `set_add`). Covered pc → the Python
+        // handler landing; empty `co_exceptiontable` → `handle_operation_error`
+        // then `Raise.nomoreblocks`.
+        macro_rules! emit_handle_bytecode_except_and_split {
+            ($catch_opt:expr, $py_pc:expr, $threaded:expr, $attach_tb:expr) => {{
+                let py_pc = $py_pc;
+                if let Some(catch_label) = $catch_opt {
+                    emit_catch_exception!(catch_label, $attach_tb);
+                } else if $attach_tb {
+                    emit_operation_error_propagate(
+                        code,
+                        &mut graph,
+                        &current_block.block(),
+                        &current_state,
+                        &mut unwind_memo,
+                        &depth_at_pc,
+                        py_pc,
+                        0,
+                    );
+                }
+                let mut next_state = current_state.clone();
+                next_state.next_offset = py_pc;
+                next_state.blocklist = frame_blocks_for_offset(code, py_pc);
+                let next_block =
+                    SpamBlockRef::new(graph.new_block(Vec::new()), Some(next_state.clone()));
+                all_walker_blocks.push(next_block.clone());
                 let mut inputargs: Vec<super::flow::FlowValue> = next_state.getvariables();
                 for value in $threaded {
                     let value: super::flow::FlowValue = value.into();
@@ -11667,7 +11900,7 @@ impl CodeWriter {
                     // and an arm that aborts has usually already modelled the
                     // opcode's stack effect on `current_state`.
                     pre_opcode_stack.clear();
-                    forget_ssa_across_instruction(&mut current_state);
+                    forget_ssa_across_instruction(&mut current_state, &dispatch_loop.head_state);
                     pre_opcode_stack.extend(current_state.stack.iter().cloned());
 
                     // RPython jtransform.py: rewrite_operation() dispatches per opname.
@@ -12051,19 +12284,17 @@ impl CodeWriter {
                                 cond_value,
                                 py_pc as i64,
                             );
-                            // `bool` runs the operand's `__bool__`, so inside a
-                            // `try` range it needs its own exception edge before
-                            // `guessbool` closes the block with the two Bool
-                            // exits.
-                            if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(
-                                    catch_label,
-                                    py_pc,
-                                    [bool_value],
-                                    true
-                                );
-                                exception_edge_handled = true;
-                            }
+                            // `bool` runs the operand's `__bool__`, so
+                            // `guessexception` closes the block before
+                            // `guessbool` sets the two Bool exits — handler
+                            // or `handle_operation_error` / `Raise.nomoreblocks`.
+                            emit_handle_bytecode_except_and_split!(
+                                catch_for_pc[py_pc],
+                                py_pc,
+                                [bool_value],
+                                true
+                            );
+                            exception_edge_handled = true;
                             // flowcontext.py `block.exitswitch = w_cond`.
                             current_block.block().borrow_mut().exitswitch =
                                 Some(super::flow::ExitSwitch::Value(bool_value.into()));
@@ -12137,17 +12368,15 @@ impl CodeWriter {
                                 py_pc as i64,
                             );
                             // See PopJumpIfFalse — the `bool` can raise out of
-                            // `__bool__`, so cut the block here when the PC is
-                            // covered by a `try` range.
-                            if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(
-                                    catch_label,
-                                    py_pc,
-                                    [bool_value],
-                                    true
-                                );
-                                exception_edge_handled = true;
-                            }
+                            // `__bool__`, so cut the block here for
+                            // `handle_bytecode` except, handler or not.
+                            emit_handle_bytecode_except_and_split!(
+                                catch_for_pc[py_pc],
+                                py_pc,
+                                [bool_value],
+                                true
+                            );
+                            exception_edge_handled = true;
                             // flowcontext.py `block.exitswitch = w_cond`.
                             current_block.block().borrow_mut().exitswitch =
                                 Some(super::flow::ExitSwitch::Value(bool_value.into()));
@@ -12855,33 +13084,14 @@ impl CodeWriter {
                                 let exc_fv = pop_ref_or_fresh(&mut current_state, &mut graph);
                                 let exc_reg = emit_popvalue_ref!(current_depth, py_pc);
                                 // pyopcode.py:711 `exception_is_valid_obj_as_class_w`
-                                // normalization + `set_cause` attachment.  Call ABI
-                                // reads inputs before writing the result; the
-                                // popped stack slot is the natural result
-                                // destination, so the call writes the normalized
-                                // exception directly into `exc_reg` and
-                                // `emit_raise!` reads the same register as its
-                                // source. Pattern matches the
-                                // Call/UnaryNegative/CheckExcMatch input-side.
-                                // RaiseVarargs
-                                // normalize_raise_varargs_fn factor
-                                // refactor.  The prior `emit_residual_call(
-                                // normalize_raise_varargs_fn_idx, ...)` is
-                                // replaced by a single direct push of
-                                // `build_normalize_raise_varargs_fn_residual_call_r_r_insn`,
-                                // which produces the same `residual_call_r_r(
-                                // ConstInt(fn_idx), ListR([Reg(frame),
-                                // Reg(exc), cause]), Descr) → Reg(exc)`
-                                // Insn shape.
-                                // Helper hardcodes `CallFlavor::MayForce`
-                                // matching the production source at
-                                // `register_helper_fn_pointers`.  The polymorphic
-                                // `cause` Operand (Reg or ConstRef) is
-                                // built inline above.
-                                // Graph-side `residual_call_r_r` dual-write so the
-                                // canonical `flatten_graph` driver sees the same
-                                // op via passthrough.  `normalize_raise_varargs_fn`
-                                // takes `(frame:Ref, exc:Ref, cause:Ref) → Ref` MayForce.
+                                // + `space.call_function` + `OperationError`.
+                                // Residual `bh_normalize_raise_varargs_with_frame`
+                                // (`CallFlavor::MayForce`): the class call
+                                // runs user `__init__`, and `force_plain_eval`
+                                // keeps that constructor off the portal.
+                                // Looking the helper inside residualizes it
+                                // as `CallMayForce` without that guard, and
+                                // the constructor re-enters the portal.
                                 let normalized_var = residual_call!(
                                     normalize_raise_varargs_fn_idx,
                                     CallFlavor::MayForce,
@@ -12902,16 +13112,12 @@ impl CodeWriter {
                                 // `handle_exception_in_frame` sees
                                 // `catch_exception` immediately after the
                                 // residual `-live-` rather than the `raise/r`.
-                                if let Some(catch_label) =
-                                    catch_for_pc.get(py_pc).copied().flatten()
-                                {
-                                    emit_catch_exception_and_split!(
-                                        catch_label,
-                                        py_pc,
-                                        [normalized_exc_fv.clone()],
-                                        true
-                                    );
-                                }
+                                emit_handle_bytecode_except_and_split!(
+                                    catch_for_pc.get(py_pc).copied().flatten(),
+                                    py_pc,
+                                    [normalized_exc_fv.clone()],
+                                    true
+                                );
                                 // RAISE_VARARGS argc>=1: explicit
                                 // `raise X` source form. When inside
                                 // a try/except range, `catch_for_pc`
@@ -14066,35 +14272,17 @@ impl CodeWriter {
                             // discover a different runtime arity.  Split the
                             // successful continuation before emitting the item
                             // reads so blackhole exception dispatch sees the
-                            // validator's own exception edge.
-                            if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label, true);
-                                exception_edge_handled = true;
-
-                                // Carry the normalized tuple across the graph
-                                // edge as a temporary FrameState value.  It is
-                                // not part of the Python operand stack, so remove
-                                // it again as soon as the continuation starts.
-                                current_state.stack.push(tuple_value.clone());
-                                let mut next_state = current_state.clone();
-                                next_state.next_offset = py_pc;
-                                next_state.blocklist = frame_blocks_for_offset(code, py_pc);
-                                let next_block = SpamBlockRef::new(
-                                    graph.new_block(Vec::new()),
-                                    Some(next_state.clone()),
-                                );
-                                all_walker_blocks.push(next_block.clone());
-                                next_block.block().borrow_mut().inputargs =
-                                    next_state.getvariables();
-                                append_exit(
-                                    &current_block.block(),
-                                    output_link(&current_state, &next_state, next_block.block()),
-                                );
-                                restore_canraise_exit_order(&current_block.block());
-                                current_block = next_block;
-                                current_state = next_state;
-                                current_state.stack.pop();
-                            }
+                            // validator's own exception edge.  Thread the
+                            // normalized tuple as a temporary (not a Python
+                            // stack slot) — `unsimplify.py split_block`
+                            // varmap for a live-across-split value.
+                            emit_handle_bytecode_except_and_split!(
+                                catch_for_pc[py_pc],
+                                py_pc,
+                                [tuple_value.clone()],
+                                true
+                            );
+                            exception_edge_handled = true;
                             // Push the items in reverse so the stack top is item[0]
                             // (opcode_unpack_sequence pushes `items.into_iter().rev()`).
                             for k in (0..n).rev() {
@@ -14393,50 +14581,44 @@ impl CodeWriter {
                                 Some(super::flow::ExitSwitch::Value(matched.into()));
 
                             // False re-raises the value materialized at this
-                            // landing, forwarded as an ordinary SSA value. A PC
-                            // covered by a Python handler pairs the raise with a
-                            // byte-adjacent `catch_exception`; an uncovered one
-                            // leaves the frame through `exceptblock`.
-                            let mismatch_link = if let Some(catch_label) = catch_for_pc[py_pc] {
+                            // landing, forwarded as an ordinary SSA value.
+                            // `OperationError.match` is a residual that
+                            // `execute_varargs` clears the metainterp
+                            // exception slot for, so the arm cannot jump
+                            // into a `last_exception` landing. Raise the
+                            // forwarded cell; a covered pc pairs that
+                            // raise with the Python handler, an uncovered
+                            // pc with `handle_bytecode` except then
+                            // `Raise.nomoreblocks` (`emit_raise!`).
+                            let mismatch_block = SpamBlockRef::new(
+                                graph.new_block(Vec::new()),
+                                Some(stop_match_state.clone()),
+                            );
+                            all_walker_blocks.push(mismatch_block.clone());
+                            let inputargs: Vec<super::flow::FlowValue> =
+                                stop_match_state.getvariables();
+                            mismatch_block.block().borrow_mut().inputargs = inputargs.clone();
+                            let mismatch_link = super::flow::Link::new(
+                                inputargs,
+                                Some(mismatch_block.block()),
+                                None,
+                            )
+                            .into_ref();
+                            append_exit(&stop_match.block(), mismatch_link.clone());
+                            let (_, exc_value) = exception_edge_extravars(&stop_match_state);
+                            record_graph_op(
+                                &mismatch_block.block(),
+                                "raise",
+                                vec![exc_value.into()],
+                                None,
+                                py_pc as i64,
+                            );
+                            if let Some(catch_label) = catch_for_pc[py_pc] {
                                 let site = catch_sites
                                     .iter()
                                     .find(|site| site.landing_label == catch_label)
                                     .expect("catch_sites entry for catch_label")
                                     .clone();
-                                // `pyopcode.py:1310` re-raises the caught `e`
-                                // when it is not a StopIteration, so the
-                                // ordinary handler machinery delivers it.  The
-                                // match residual already drained the exception
-                                // slot, and the catch landing materializes its
-                                // exception from that slot, so the arm cannot
-                                // jump into the landing directly.  Raise the
-                                // forwarded value from its own block and let
-                                // the byte-adjacent `catch_exception` route it
-                                // — the covered-raise shape of `emit_raise!`.
-                                let mismatch_block = SpamBlockRef::new(
-                                    graph.new_block(Vec::new()),
-                                    Some(stop_match_state.clone()),
-                                );
-                                all_walker_blocks.push(mismatch_block.clone());
-                                let inputargs: Vec<super::flow::FlowValue> =
-                                    stop_match_state.getvariables();
-                                mismatch_block.block().borrow_mut().inputargs = inputargs.clone();
-                                let link = super::flow::Link::new(
-                                    inputargs,
-                                    Some(mismatch_block.block()),
-                                    None,
-                                )
-                                .into_ref();
-                                append_exit(&stop_match.block(), link.clone());
-
-                                let (_, exc_value) = exception_edge_extravars(&stop_match_state);
-                                record_graph_op(
-                                    &mismatch_block.block(),
-                                    "raise",
-                                    vec![exc_value.into()],
-                                    None,
-                                    py_pc as i64,
-                                );
                                 attach_catch_exception_edge(
                                     code,
                                     &mut graph,
@@ -14448,53 +14630,18 @@ impl CodeWriter {
                                     &depth_at_pc,
                                     true,
                                 );
-                                link
                             } else {
-                                // `PyFrame.FOR_ITER` re-raises only after
-                                // `OperationError.match` rejects StopIteration.
-                                // Run `PyFrame.handle_operation_error` on that
-                                // mismatch, not on the raw opcode-local catch,
-                                // because the true edge consumes the exception.
-                                let mismatch_block = SpamBlockRef::new(
-                                    graph.new_block(Vec::new()),
-                                    Some(stop_match_state.clone()),
-                                );
-                                mismatch_block.block().borrow_mut().inputargs =
-                                    stop_match_state.getvariables();
-                                all_walker_blocks.push(mismatch_block.clone());
-                                let link = super::flow::Link::new(
-                                    stop_match_state.getoutputargs(&stop_match_state),
-                                    Some(mismatch_block.block()),
-                                    None,
-                                )
-                                .into_ref();
-                                append_exit(&stop_match.block(), link.clone());
-
-                                let (done, done_state, _) = emit_operation_error_preamble(
+                                emit_operation_error_propagate(
+                                    code,
                                     &mut graph,
-                                    &mismatch_block,
+                                    &mismatch_block.block(),
                                     &stop_match_state,
-                                    None,
-                                    frame_var,
-                                    operation_error_preamble_fns,
-                                    py_pc as i64,
-                                    &mut all_walker_blocks,
-                                    Some((&mut inline_call_continuations, py_pc)),
+                                    &mut unwind_memo,
+                                    &depth_at_pc,
+                                    py_pc,
+                                    0,
                                 );
-                                // `PyFrame.FOR_ITER` re-raises the converted value: the
-                                // `raise` of `flowcontext.py Raise.nomoreblocks` carries
-                                // `[w_type, w_value]` as plain exceptblock args, so
-                                // `flatten.py make_link` emits `raise` rather than
-                                // `generate_last_exc` (no exception is in flight after the
-                                // preamble).
-                                let except_link = super::flow::Link::new(
-                                    exceptblock_link_args(&done_state),
-                                    Some(graph.exceptblock.clone()),
-                                    None,
-                                );
-                                append_exit(&done.block(), except_link.into_ref());
-                                link
-                            };
+                            }
                             {
                                 let false_case: super::flow::FlowValue =
                                     super::flow::Constant::bool(false).into();
@@ -14971,17 +15118,15 @@ impl CodeWriter {
                                         py_pc as i64,
                                     );
                                     // Same cut as BUILD_SET.
-                                    if i + 1 < pairs.len()
-                                        && let Some(catch_label) = catch_for_pc[py_pc]
-                                    {
+                                    if i + 1 < pairs.len() {
                                         let mut threaded: Vec<super::flow::FlowValue> =
                                             vec![super::flow::FlowValue::Variable(dict_value)];
                                         for remaining in pairs.iter().skip(i + 1) {
                                             threaded.push(remaining[0].clone());
                                             threaded.push(remaining[1].clone());
                                         }
-                                        emit_catch_exception_and_split!(
-                                            catch_label,
+                                        emit_handle_bytecode_except_and_split!(
+                                            catch_for_pc[py_pc],
                                             py_pc,
                                             threaded,
                                             true
@@ -15190,14 +15335,12 @@ impl CodeWriter {
                                         ],
                                         py_pc as i64,
                                     );
-                                    if i + 1 < items.len()
-                                        && let Some(catch_label) = catch_for_pc[py_pc]
-                                    {
+                                    if i + 1 < items.len() {
                                         let mut threaded: Vec<super::flow::FlowValue> =
                                             vec![super::flow::FlowValue::Variable(set_value)];
                                         threaded.extend(items.iter().skip(i + 1).cloned());
-                                        emit_catch_exception_and_split!(
-                                            catch_label,
+                                        emit_handle_bytecode_except_and_split!(
+                                            catch_for_pc[py_pc],
                                             py_pc,
                                             threaded,
                                             true
@@ -16051,30 +16194,13 @@ impl CodeWriter {
                             // residuals belong to the successful continuation.
                             // This is the starred-unpack sibling of the
                             // UNPACK_SEQUENCE split above.
-                            if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label, true);
-                                exception_edge_handled = true;
-
-                                current_state.stack.push(tuple_value.clone());
-                                let mut next_state = current_state.clone();
-                                next_state.next_offset = py_pc;
-                                next_state.blocklist = frame_blocks_for_offset(code, py_pc);
-                                let next_block = SpamBlockRef::new(
-                                    graph.new_block(Vec::new()),
-                                    Some(next_state.clone()),
-                                );
-                                all_walker_blocks.push(next_block.clone());
-                                next_block.block().borrow_mut().inputargs =
-                                    next_state.getvariables();
-                                append_exit(
-                                    &current_block.block(),
-                                    output_link(&current_state, &next_state, next_block.block()),
-                                );
-                                restore_canraise_exit_order(&current_block.block());
-                                current_block = next_block;
-                                current_state = next_state;
-                                current_state.stack.pop();
-                            }
+                            emit_handle_bytecode_except_and_split!(
+                                catch_for_pc[py_pc],
+                                py_pc,
+                                [tuple_value.clone()],
+                                true
+                            );
+                            exception_edge_handled = true;
                             // Push the slots in reverse so the stack top is
                             // slot[0] (unpack_ex pushes head items last).
                             for k in (0..total).rev() {
@@ -17267,18 +17393,16 @@ impl CodeWriter {
                         }
                     }
 
-                    if !exception_edge_handled && let Some(catch_label) = catch_for_pc[py_pc] {
-                        // RPython `flowcontext.py guessexception`
-                        // attaches an exception edge only to **canraise**
-                        // ops — control-flow opcodes (POP_JUMP_IF_*,
-                        // JUMP_*, RETURN_*, RAISE_*, RERAISE) do not
-                        // canraise and close the block with their own
-                        // explicit exits.  Pyre's catch_for_pc map covers
-                        // every PC inside a Python exception_table range
-                        // (a coarser over-approximation), so without this
-                        // gate `emit_catch_exception!` would append a
-                        // stray catch link to a block whose exits the
-                        // just-emitted opcode already closed.
+                    if !exception_edge_handled {
+                        // `flowcontext.py guessexception` attaches an
+                        // exception edge only to **canraise** ops —
+                        // control-flow opcodes (POP_JUMP_IF_*, JUMP_*,
+                        // RETURN_*, RAISE_*, RERAISE) close the block
+                        // with their own explicit exits. `PyFrame.handle_bytecode`
+                        // wraps every `dispatch_bytecode` can-raise in
+                        // `except OperationError`, so the adjacent catch is
+                        // `handle_operation_error` whether or not
+                        // `lookup_exceptiontable` finds a handler.
                         let block_already_closed = !current_block.block().borrow().exits.is_empty();
                         // `guessexception` closes the block AT the caught
                         // can-raise operation, so the block tail is
@@ -17286,7 +17410,7 @@ impl CodeWriter {
                         // later operation belongs to the normal-flow
                         // successor.  Find the last can-raise op this
                         // opcode recorded (`record_graph_op` appended its
-                        // `-live-`); a covered PC whose opcode recorded no
+                        // `-live-`); a PC whose opcode recorded no
                         // can-raise op attaches no exception edge — same
                         // set of catch edges the flatten early-return used
                         // to drop post-hoc.
@@ -17326,7 +17450,20 @@ impl CodeWriter {
                                 .borrow_mut()
                                 .operations
                                 .split_off(split_at);
-                            emit_catch_exception!(catch_label, true);
+                            if let Some(catch_label) = catch_for_pc[py_pc] {
+                                emit_catch_exception!(catch_label, true);
+                            } else {
+                                emit_operation_error_propagate(
+                                    code,
+                                    &mut graph,
+                                    &current_block.block(),
+                                    &current_state,
+                                    &mut unwind_memo,
+                                    &depth_at_pc,
+                                    py_pc,
+                                    leftover_stack_pushes(code, &moved),
+                                );
+                            }
                             // Successor continuation: identity split — same
                             // Variables, no freshening (the UNPACK_SEQUENCE /
                             // FOR_ITER split precedent).  The block's own
@@ -17450,6 +17587,18 @@ impl CodeWriter {
                 emitted_catch_landing = true;
                 let landing = unwind_memo[entry_index].landing.clone();
                 let handler_py_pc = unwind_memo[entry_index].handler_py_pc;
+                let nomoreblocks = handler_py_pc == NOMOREBLOCKS_HANDLER_PC;
+                // Handler attach continues at the handler pc.
+                // Nomoreblocks attach_tb is still an `inline_call`: its
+                // overlay `py_pc` is the raising opcode (`lasti`), the
+                // `generate_guard` orgpc, so abort/guard resume restores
+                // that opcode's locals/stack. py_pc 0 restored entry
+                // locals (unbound `STORE_FAST` dests).
+                let continuation_pc = if nomoreblocks {
+                    unwind_memo[entry_index].lasti_py_pc
+                } else {
+                    handler_py_pc
+                };
                 let site_stack_depth = unwind_memo[entry_index].site_stack_depth;
                 let push_lasti = unwind_memo[entry_index].push_lasti;
                 let ingress_lasti = unwind_memo[entry_index].lasti_int;
@@ -17465,8 +17614,21 @@ impl CodeWriter {
                         operation_error_preamble_fns,
                         -1,
                         &mut all_walker_blocks,
-                        Some((&mut inline_call_continuations, handler_py_pc)),
+                        Some((&mut inline_call_continuations, continuation_pc)),
+                        !nomoreblocks,
                     );
+                    if nomoreblocks {
+                        append_exit(
+                            &done.block(),
+                            super::flow::Link::new(
+                                exceptblock_link_args(&done_state),
+                                Some(graph.exceptblock.clone()),
+                                None,
+                            )
+                            .into_ref(),
+                        );
+                        continue;
+                    }
                     let landing_lasti = push_lasti.then(|| graph.fresh_variable(Kind::Int));
                     if let Some(lasti) = landing_lasti {
                         landing.block().borrow_mut().inputargs.push(lasti.into());
@@ -21358,42 +21520,42 @@ mod tests {
             .enumerate()
             .filter_map(|(index, op)| (op.key == "catch_exception/L").then_some(index))
             .collect();
-        // The internal FOR_ITER catch, then one per can-raise call of the
-        // operation-error preamble on the uncovered StopIteration mismatch.
-        assert_eq!(
-            catch_positions.len(),
-            4,
-            "a loop outside a Python try has the FOR_ITER catch plus the three preamble catches"
-        );
-        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
         let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
-        let normalize =
-            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
-                .unwrap();
-        for &position in &catch_positions[1..] {
-            assert_eq!(ops[position - 1].key, "live/");
-        }
-        assert!(inline_call_names_jitcode(
-            &pyjit.jitcode,
-            &ops[catch_positions[1] - 2],
-            from
-        ));
-        assert!(inline_call_names_jitcode(
-            &pyjit.jitcode,
-            &ops[catch_positions[2] - 2],
-            attach
-        ));
-        assert!(
-            ops[catch_positions[3] - 2].key.starts_with("inline_call_"),
-            "the catch-arm preamble's third step is an inline_call of operation_error_normalize_exception"
-        );
-        assert!(inline_call_names_jitcode(
-            &pyjit.jitcode,
-            &ops[catch_positions[3] - 2],
-            normalize
-        ));
-        let catch_index = catch_positions[0];
+            operation_error_attach_tb_access_directly_jitcode_index()
+            .unwrap();
+        // `handle_bytecode` except is adjacent to every can-raise op, so
+        // GET_ITER / BINARY_OP / JUMP_BACKWARD residual also carry the
+        // preamble + `Raise.nomoreblocks` landing. Identify the FOR_ITER
+        // residual catch: its landing materializes `last_exc_value` then
+        // the Python-level matcher residual, before `attach_tb`. The
+        // matcher wrap calls the looked-inside `from_exc_object`; the
+        // nomoreblocks preamble attaches the catch cell.
+        let catch_index = catch_positions
+            .iter()
+            .copied()
+            .find(|&idx| {
+                if !ops
+                    .get(idx.saturating_sub(2))
+                    .is_some_and(|op| op.key.starts_with("residual_call_"))
+                {
+                    return false;
+                }
+                let window = &ops[idx + 1..];
+                let last_exc = window.iter().position(|op| op.key == "last_exc_value/>r");
+                let match_res = window
+                    .iter()
+                    .position(|op| op.key.starts_with("residual_call_") && op.key.ends_with(">i"));
+                let attach_call = window.iter().position(|op| {
+                    op.opname == "inline_call_r_r"
+                        && inline_call_names_jitcode(&pyjit.jitcode, op, attach)
+                });
+                match (last_exc, match_res, attach_call) {
+                    (Some(le), Some(mr), Some(ac)) => le < mr && mr < ac,
+                    (Some(le), Some(mr), None) => le < mr,
+                    _ => false,
+                }
+            })
+            .expect("FOR_ITER residual must have an adjacent catch_exception");
         assert_eq!(ops[catch_index - 1].key, "live/");
         assert!(
             ops[catch_index - 2].key.starts_with("residual_call_"),
@@ -21408,7 +21570,9 @@ mod tests {
             .expect("FOR_ITER must retain its existing exhaustion split");
         let last_exc_value_index = ops
             .iter()
-            .position(|op| op.key == "last_exc_value/>r")
+            .enumerate()
+            .skip(catch_index + 1)
+            .find_map(|(index, op)| (op.key == "last_exc_value/>r").then_some(index))
             .expect("FOR_ITER catch must materialize the caught exception value");
         let match_call_index = ops
             .iter()
@@ -21438,7 +21602,7 @@ mod tests {
         assert!(match_call_index < bool_split_index);
         assert!(bool_split_index < raise_index);
         assert!(
-            !ops[match_call_index + 1..]
+            !ops[match_call_index + 1..raise_index]
                 .iter()
                 .any(|op| matches!(op.key, "last_exception/>i" | "last_exc_value/>r")),
             "the match residual clears the active exception, so its boolean arms must forward the materialized pair"
@@ -21447,6 +21611,15 @@ mod tests {
             !ops.iter()
                 .any(|op| op.key == "goto_if_exception_mismatch/iL"),
             "FOR_ITER must not use the RPython-class typed catch opcode"
+        );
+        // StopIteration mismatch shares the uncovered `handle_bytecode`
+        // except (`attach_tb` then `Raise.nomoreblocks`).
+        // Flatten may emit that landing earlier and `goto` it from this arm.
+        uncovered_from_attach_skips_normalize(&pyjit.jitcode, &ops);
+        assert!(
+            catch_positions.len() >= 8,
+            "GET_ITER / BINARY_OP / JUMP residual also emit handle_bytecode except, got {}",
+            catch_positions.len()
         );
 
         // `FOR_ITER` (`pyopcode.py`) pushes only on the success path.
@@ -21492,16 +21665,18 @@ mod tests {
             .expect("uncovered FOR_ITER must produce a jitcode");
         let bytes = pyjit.jitcode.code.as_slice();
         let ops: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(bytes).collect();
-        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let from = pyre_jit_trace::jitcode_runtime::from_exc_object_jitcode_index().unwrap();
         let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+            operation_error_attach_tb_access_directly_jitcode_index()
+            .unwrap();
+        let landing = pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
         let normalize =
             pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
                 .unwrap();
         let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
             (op.opname == "inline_call_r_r")
                 .then(|| {
-                    [from, attach, normalize]
+                    [from, landing, attach, normalize]
                         .into_iter()
                         .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
                 })
@@ -21509,7 +21684,24 @@ mod tests {
         };
         let last_exc_value_index = ops
             .iter()
-            .position(|op| op.key == "last_exc_value/>r")
+            .enumerate()
+            .find_map(|(index, op)| {
+                if op.key != "last_exc_value/>r" {
+                    return None;
+                }
+                let match_res = ops[index + 1..]
+                    .iter()
+                    .position(|op| op.key.starts_with("residual_call_") && op.key.ends_with(">i"));
+                let attach_call = ops[index + 1..].iter().position(|op| {
+                    op.opname == "inline_call_r_r"
+                        && inline_call_names_jitcode(&pyjit.jitcode, op, attach)
+                });
+                match (match_res, attach_call) {
+                    (Some(mr), Some(ac)) if mr < ac => Some(index),
+                    (Some(_), None) => Some(index),
+                    _ => None,
+                }
+            })
             .expect("FOR_ITER catch must materialize its exception value");
         let match_call_index = ops
             .iter()
@@ -21531,46 +21723,20 @@ mod tests {
             .iter()
             .position(|op| op.pc == mismatch_pc)
             .expect("the false target must be an instruction boundary");
-        let preamble_start = ops
+        let mismatch_op = ops[mismatch_index..]
             .iter()
-            .enumerate()
-            .skip(mismatch_index)
-            .find_map(|(index, op)| (op.opname != "live").then_some(index))
-            .expect("the false target must reach an operation past its live marker");
+            .find(|op| op.opname != "live")
+            .expect("uncovered mismatch arm must reach an operation past its live marker");
         assert_eq!(
-            inline_target(&ops[preamble_start]),
-            Some(from),
-            "the post-match false target runs from_exc_object first"
+            mismatch_op.key,
+            "raise/r",
+            "uncovered mismatch re-raises the forwarded cell; nearby: {:?}",
+            ops[mismatch_index..mismatch_index.saturating_add(8).min(ops.len())]
+                .iter()
+                .map(|op| op.key)
+                .collect::<Vec<_>>()
         );
-
-        let attach_index = ops
-            .iter()
-            .enumerate()
-            .skip(preamble_start + 1)
-            .find_map(|(index, op)| (inline_target(op) == Some(attach)).then_some(index))
-            .expect("from_exc_object must flow to handle_operation_error_attach_tb");
-        let convert_index = ops
-            .iter()
-            .enumerate()
-            .skip(attach_index + 1)
-            .find_map(|(index, op)| (inline_target(op) == Some(normalize)).then_some(index))
-            .expect("attach_tb must flow to operation_error_normalize_exception");
-        let guard_class_index = ops
-            .iter()
-            .enumerate()
-            .skip(convert_index + 1)
-            .find_map(|(index, op)| op.key.starts_with("guard_class/r>").then_some(index))
-            .expect("operation_error_normalize_exception must rebuild the exception class");
-        let exceptblock_raise_index = ops
-            .iter()
-            .enumerate()
-            .skip(guard_class_index + 1)
-            .find_map(|(index, op)| (op.key == "raise/r").then_some(index))
-            .expect("the converted mismatch must leave through exceptblock");
-        assert!(preamble_start < attach_index);
-        assert!(attach_index < convert_index);
-        assert!(convert_index < guard_class_index);
-        assert!(guard_class_index < exceptblock_raise_index);
+        uncovered_from_attach_skips_normalize(&pyjit.jitcode, &ops);
 
         let true_pc = split.next_pc;
         let mut cursor = ops
@@ -21585,7 +21751,11 @@ mod tests {
             assert!(
                 !matches!(
                     inline_target(op),
-                    Some(index) if index == from || index == attach || index == normalize
+                    Some(index)
+                        if index == from
+                            || index == landing
+                            || index == attach
+                            || index == normalize
                 ),
                 "the StopIteration-true edge must not enter the operation-error preamble (pc={})",
                 op.pc
@@ -21741,6 +21911,73 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             ops.iter().map(|op| op.key).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn uncovered_explicit_raise_runs_handle_operation_error() {
+        // `pyopcode.py handle_bytecode` `except OperationError`: RAISE_VARARGS
+        // with an empty `co_exceptiontable` still runs `handle_operation_error`
+        // (`attach_tb=True`) then `Raise.nomoreblocks`.
+        let code = first_nested_function_code("def f():\n    raise ValueError(\"v\")\n");
+        let entries: Vec<_> =
+            pyre_interpreter::pycode::decode_exceptiontable(&code.exceptiontable).collect();
+        assert!(entries.is_empty());
+        let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+        let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+        let writer = CodeWriter::new();
+        writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+            portal_graph: code_ptr,
+            mainjitcode: None,
+        });
+        writer.make_jitcodes();
+        let pyjit = writer
+            .callcontrol()
+            .find_compiled_jitcode_arc(code_ptr)
+            .expect("uncovered explicit raise must produce a jitcode");
+        let ops: Vec<_> =
+            pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
+        let raise_positions: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.key == "raise/r").then_some(index))
+            .collect();
+        assert!(
+            !raise_positions.is_empty(),
+            "explicit raise must lower to raise/r; ops={:?}",
+            ops.iter().map(|op| op.key).collect::<Vec<_>>()
+        );
+        let adjacent = raise_positions.iter().copied().any(|raise_index| {
+            let mut idx = raise_index + 1;
+            if ops.get(idx).is_some_and(|op| op.key == "live/") {
+                idx += 1;
+            }
+            ops.get(idx).is_some_and(|op| op.key == "catch_exception/L")
+        });
+        assert!(
+            adjacent,
+            "uncovered raise/r must be followed by catch_exception/L \
+             (`handle_operation_error` / `Raise.nomoreblocks`); raise sites: {:?}; nearby: {:?}",
+            raise_positions
+                .iter()
+                .map(|&i| {
+                    let end = (i + 6).min(ops.len());
+                    (i, ops[i..end].iter().map(|op| op.key).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>(),
+            ops.iter().map(|op| op.key).collect::<Vec<_>>()
+        );
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index()
+            .unwrap();
+        let attach_calls = ops
+            .iter()
+            .filter(|op| inline_call_names_jitcode(&pyjit.jitcode, op, attach))
+            .count();
+        assert!(
+            attach_calls <= 4,
+            "leftover-split of LOAD_GLOBAL, CALL, RAISE_VARARGS, plus \
+             the bytecode_only_trace arm; attach_tb count={attach_calls}"
         );
     }
 
@@ -23677,9 +23914,16 @@ mod tests {
             pyjit.metadata.dispatch_switch_pc.is_some(),
             "while-loop portal has a next_instr switch"
         );
+        let bot_index =
+            pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index();
         let arm_calls: Vec<usize> =
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code)
-                .filter(|op| op.opname == "inline_call_r_r")
+                .filter(|op| {
+                    op.opname == "inline_call_r_r"
+                        && bot_index.is_some_and(|index| {
+                            inline_call_names_jitcode(&pyjit.jitcode, op, index)
+                        })
+                })
                 .map(|op| op.pc)
                 .collect();
         assert_eq!(
@@ -23794,6 +24038,88 @@ mod tests {
                 std::sync::Arc::ptr_eq(callee, &expected) || callee.name() == expected.name()
             },
         )
+    }
+
+    fn skip_live_and_catch(
+        ops: &[pyre_jit_trace::jitcode_runtime::DecodedOp],
+        mut index: usize,
+    ) -> usize {
+        if ops.get(index).is_some_and(|op| op.key == "live/") {
+            index += 1;
+        }
+        if ops
+            .get(index)
+            .is_some_and(|op| op.key == "catch_exception/L")
+        {
+            index += 1;
+        }
+        if ops.get(index).is_some_and(|op| op.key == "live/") {
+            index += 1;
+        }
+        index
+    }
+
+    fn uncovered_from_attach_skips_normalize(
+        jitcode: &majit_metainterp::jitcode::JitCode,
+        ops: &[pyre_jit_trace::jitcode_runtime::DecodedOp],
+    ) {
+        let from = pyre_jit_trace::jitcode_runtime::from_exc_object_jitcode_index().unwrap();
+        let from_rpyexc =
+            pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index()
+            .unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
+        let names = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp, index| {
+            op.opname == "inline_call_r_r" && inline_call_names_jitcode(jitcode, op, index)
+        };
+        let mut saw_attach = false;
+        for (index, op) in ops.iter().enumerate() {
+            if !names(op, attach) {
+                continue;
+            }
+            saw_attach = true;
+            let mut prev = index;
+            while prev > 0 {
+                prev -= 1;
+                let key = ops[prev].key;
+                if key == "live/" || key == "catch_exception/L" {
+                    continue;
+                }
+                break;
+            }
+            assert!(
+                ops.get(prev).is_some_and(|op| names(op, from_rpyexc)),
+                "nomoreblocks still runs handle_bytecode except MemoryError \
+                 (`pyerror_from_rpyexc_value`); prev={:?}",
+                ops.get(prev).map(|op| op.key)
+            );
+            assert!(
+                !ops.get(prev).is_some_and(|op| names(op, from)),
+                "from_exc_object is FOR_ITER e.match, not the handle_bytecode landing"
+            );
+            let after = skip_live_and_catch(ops, index + 1);
+            assert!(
+                !ops.get(after)
+                    .is_some_and(|op| names(op, normalize) || op.key.starts_with("guard_class/r>")),
+                "nomoreblocks raises operr without normalize_exception; after attach: {:?}",
+                ops.get(index..after.saturating_add(3))
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|op| op.key)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            saw_attach,
+            "uncovered handle_bytecode except must run attach_tb"
+        );
+        assert!(
+            !ops.iter().any(|op| names(op, normalize)),
+            "empty co_exceptiontable never calls normalize_exception"
+        );
     }
 
     fn vable_field_index(
@@ -25315,7 +25641,7 @@ def f(x):
     }
 
     #[test]
-    fn armed_trace_hook_without_exception_table_has_no_arm_catch() {
+    fn armed_trace_hook_without_exception_table_still_runs_handle_bytecode_except() {
         let _test_gil = crate::TestGilGuard::acquire();
         let source = "\
 def f(x):
@@ -25359,8 +25685,8 @@ def f(x):
             .take_while(|&name| name != "getfield_vable_i")
             .collect();
         assert!(
-            !after.contains(&"catch_exception"),
-            "arm with no exception table must not grow catch_exception, got {after:?}"
+            after.contains(&"catch_exception"),
+            "empty exception table still runs handle_bytecode except (`Raise.nomoreblocks`), got {after:?}"
         );
     }
 
@@ -25739,6 +26065,7 @@ def f(x):
             0,
             &mut blocks,
             None,
+            true,
         );
         assert_eq!(blocks.len(), 4);
         assert!(lasti.is_some());
@@ -25871,7 +26198,7 @@ def f(x):
             .unwrap();
         let ops: Vec<_> =
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
-        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let from = pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
         let attach = pyre_jit_trace::jitcode_runtime::
             operation_error_attach_tb_access_directly_jitcode_index().unwrap();
         let mut from_count = 0;

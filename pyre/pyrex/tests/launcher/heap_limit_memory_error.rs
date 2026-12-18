@@ -118,6 +118,27 @@ for _ in range(ROUNDS):
 print('completed')
 ";
 
+/// After a caught bounded-heap `MemoryError` and a drop of the live set, a
+/// later ordinary exception still reaches a custom `sys.excepthook`.
+///
+/// `app_main.py display_exception` sets `sys.last_*` and calls the live hook;
+/// `excepthook` writes to live `sys.stderr`.
+const AFTER_CAUGHT: &str = "\
+import sys
+data = []
+try:
+    for _ in range(ROUNDS):
+        data.append([0] * WORDS)
+    print('completed')
+except MemoryError:
+    del data
+    def hook(typ, val, tb):
+        sys.stderr.write('CUSTOM_EXCEPTHOOK\\n')
+        sys.__excepthook__(typ, val, tb)
+    sys.excepthook = hook
+    raise RuntimeError('after MemoryError')
+";
+
 /// One child at a time: four debug `pyre-dynasm` processes on a 7 GiB
 /// runner make `malloc_typed` of the MemoryError singleton
 /// (`compile.py` `memory_error`) return null, and `handle_alloc_error`
@@ -140,15 +161,21 @@ fn run(env: &[(&str, &str)], args: &[&str]) -> Output {
 /// fresh name: the rust test threads still race the writes, so a shared name
 /// would let one arm read a file another is still writing.
 fn run_shape(env: &[(&str, &str)], args: &[&str], rounds: usize, words: usize) -> Output {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
     let src = GROW
         .replace("ROUNDS", &rounds.to_string())
         .replace("WORDS", &words.to_string());
+    run_source(env, args, &src, &format!("heap_limit_{rounds}_{words}"))
+}
+
+/// Write `src` to a unique scratch file and run it. `stem` distinguishes
+/// programs that share a shape so concurrent arms do not clobber each other.
+fn run_source(env: &[(&str, &str)], args: &[&str], src: &str, stem: &str) -> Output {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    path.push(format!("heap_limit_{rounds}_{words}_{serial}.py"));
-    std::fs::write(&path, &src).expect("write the program under test");
+    path.push(format!("{stem}_{serial}.py"));
+    std::fs::write(&path, src).expect("write the program under test");
 
     // One child at a time: four debug `pyre-dynasm` processes on a 7 GiB
     // runner make `malloc_typed` of the MemoryError singleton
@@ -304,16 +331,26 @@ fn assert_caught(what: &str, out: &Output) {
             out
         )
     );
-    // `MemoryError` and not merely `Traceback`: the fatal rung below prints
-    // `using too much memory, aborting`, and a run that reaches only that one
-    // has skipped the rung this test is about. The two can both appear — the
-    // report is written first, and whatever the process does afterwards on a
-    // heap still at its limit is not this test's business.
+    // Stdlib `traceback.TracebackException` is the default renderer
+    // (`pypy/module/sys/app.py` `excepthook`). The fatal rung below prints
+    // `using too much memory, aborting` with no traceback header; a run that
+    // reaches only that one has skipped the rung this test is about. The two
+    // can both appear — the report is written first, and whatever the process
+    // does afterwards on a heap still at its limit is not this test's business.
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("MemoryError"),
+        stderr.contains("MemoryError"),
         "{}",
         report(
             &format!("{what}: the limit never became a Python exception"),
+            out
+        )
+    );
+    assert!(
+        stderr.contains("Traceback (most recent call last)"),
+        "{}",
+        report(
+            &format!("{what}: the report did not go through the stdlib renderer"),
             out
         )
     );
@@ -398,4 +435,52 @@ fn the_plain_evaluator_reports_it_too() {
     let limit = HEAP_LIMIT.to_string();
     let out = run(&[("PYRE_JIT", "0")], &["--heapsize", &limit]);
     assert_caught("plain loop", &out);
+}
+
+/// See [`AFTER_CAUGHT`].
+#[test]
+fn a_custom_excepthook_runs_after_a_caught_memory_error() {
+    let src = AFTER_CAUGHT
+        .replace("ROUNDS", &ROUNDS.to_string())
+        .replace("WORDS", &WORDS.to_string());
+    let limit = HEAP_LIMIT.to_string();
+    for env in [&[][..], &[("PYRE_JIT", "0")][..]] {
+        let out = run_source(
+            env,
+            &["--heapsize", &limit],
+            &src,
+            "heap_limit_after_caught",
+        );
+        let what = if env.is_empty() {
+            "custom hook after MemoryError, jit loop"
+        } else {
+            "custom hook after MemoryError, plain loop"
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains("completed"),
+            "{}",
+            report(
+                &format!("{what}: the limited run was not bounded at all"),
+                &out
+            )
+        );
+        assert!(
+            stderr.contains("CUSTOM_EXCEPTHOOK"),
+            "{}",
+            report(
+                &format!("{what}: custom sys.excepthook was not called"),
+                &out
+            )
+        );
+        assert!(
+            stderr.contains("RuntimeError"),
+            "{}",
+            report(
+                &format!("{what}: the ordinary exception was not reported"),
+                &out
+            )
+        );
+    }
 }

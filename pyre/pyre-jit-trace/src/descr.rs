@@ -10299,10 +10299,6 @@ pub fn pytraceback_size_descr() -> DescrRef {
     PYTRACEBACK_DESCR_GROUP.size_descr.clone()
 }
 
-pub fn pytraceback_field_descr(index: usize) -> DescrRef {
-    field_descr_from_group(&PYTRACEBACK_DESCR_GROUP, index)
-}
-
 /// Field descriptor for `PyTraceback.frame`, the node's own frame slot read by
 /// `typedef.py interp_attrproperty_w('frame')`.
 pub fn pytraceback_frame_descr() -> DescrRef {

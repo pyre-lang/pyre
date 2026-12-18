@@ -289,8 +289,10 @@ pub fn w_module_new_aliasing_dict(w_name: PyObjectRef, w_dict_object: PyObjectRe
 /// after that point must therefore be collectible when its cache entry and
 /// every application reference disappear; in particular its
 /// module -> dict -> builtin function -> module cycle is not a process root.
-/// Stable allocation preserves the address assumptions of promoted module
-/// constants while still letting a major collection reclaim the cycle.
+/// `allocate_and_init_instance` is `malloc_fixedsize`; the young-nonmoving
+/// birth keeps the address stable for `load_source_module`'s raw locals
+/// without asking `threshold_reached` (`malloc_fixedsize` only collects on
+/// nursery overflow via `collect_and_reserve`).
 /// Shares [`module_aliasing_dict_value`] with the immortal constructor, so the
 /// wrapped-name parameter is the same (`Module.__init__` `w_name`).
 #[majit_macros::dont_look_inside]
@@ -308,7 +310,7 @@ pub fn w_module_new_aliasing_dict_managed(
         crate::gc_roots::shadow_stack_get(base),
         crate::gc_roots::shadow_stack_get(base + 1),
     );
-    crate::lltype::malloc_typed_stable(value) as PyObjectRef
+    crate::lltype::malloc_typed_young_nonmoving(value) as PyObjectRef
 }
 
 /// `Module.__init__` `if w_name is not None: space.setitem(w_dict, '__name__', w_name)`.

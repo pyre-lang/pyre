@@ -4417,6 +4417,76 @@ fn collapsed_parent_skips_catch_entry_last_exception() {
         ),
         Some(live_before_call),
     );
+
+    // Catch-everywhere plants `generate_last_exc` on the landing, then
+    // `handle_operation_error_attach_tb` with no intervening `-live-`.
+    // Guard capture at that landing keeps the decodable `-live-`
+    // (`generate_guard(resumepc=orgpc)`); the CALL is not a live-vars
+    // startpoint. Abort convert with a null latch uses
+    // `resume_pc_skip_last_exception_prefix`.
+    let adjacent = vec![
+        live, 0, 0, last_exc, 0, last_val, 1, residual, 0, 0, 0, 0, 0, live, 0, 0,
+    ];
+    let adj_landing = 0usize;
+    let adj_last_exc = 3usize;
+    let adj_call = 7usize;
+    let adj_after = 13usize;
+    let adj_jc = majit_metainterp::jitcode::JitCode::new("handler_last_exc_adjacent_call");
+    adj_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code: adjacent,
+        startpoints: Some(
+            [adj_landing, adj_last_exc, 5, adj_call, adj_after]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    });
+    let mut adj_pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    adj_pyjit.jitcode = std::sync::Arc::new(adj_jc);
+    adj_pyjit.metadata.resume_marker_pred_by_jit_pc = vec![
+        (0, Some(adj_landing)),
+        (3, Some(adj_landing)),
+        (5, Some(adj_landing)),
+        (7, Some(adj_landing)),
+        (13, Some(adj_landing)),
+    ];
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_last_exception(
+            &adj_pyjit,
+            adj_landing,
+            adj_landing as i32,
+        ),
+        adj_landing as i32,
+        "capture at the catch landing keeps the decodable -live-",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_last_exception(
+            &adj_pyjit,
+            adj_call,
+            adj_landing as i32,
+        ),
+        adj_landing as i32,
+        "CALL with no intervening -live- still resumes at the landing live",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_past_last_exception(
+            &adj_pyjit,
+            adj_last_exc,
+            adj_last_exc as i32,
+        ),
+        adj_last_exc as i32,
+        "a chosen last_exception stays; handle_exception_in_frame seeds it",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_skip_last_exception_prefix(&adj_pyjit, adj_last_exc),
+        adj_call,
+        "unseeded abort convert skips generate_last_exc to the CALL",
+    );
+    assert_eq!(
+        super::resume_snapshot::resume_pc_skip_last_exception_prefix(&adj_pyjit, adj_landing),
+        adj_call,
+        "unseeded abort at the landing live also skips to the CALL",
+    );
 }
 
 #[test]
@@ -17344,6 +17414,83 @@ fn helper_resume_scan_dump(index: usize, pc: usize) -> String {
         helper_resume_carrier_section_reaches_blocker(index, pc, None),
         helper_resume_can_reach_abort(index, pc),
     )
+}
+
+/// Fork-free attach_tb helpers: root-bracket leaves must not remain as
+/// residual CALLs. `ShadowStackFrameworkGCTransformer.push_roots` runs
+/// after `make_jitcodes`.
+#[test]
+fn attach_tb_helpers_have_no_rooting_residuals() {
+    let jcs = [
+        (
+            "pyerror_from_exc_object",
+            crate::jitcode_runtime::pathed_jitcode(
+                "pyre_interpreter::error::pyerror_from_exc_object",
+            )
+            .or_else(|| named_jitcode("pyerror_from_exc_object")),
+        ),
+        (
+            "handle_operation_error_attach_tb",
+            named_jitcode("handle_operation_error_attach_tb__AccessDirect_None")
+                .or_else(|| named_jitcode("handle_operation_error_attach_tb"))
+                .or_else(|| {
+                    crate::jitcode_runtime::pathed_jitcode(
+                        "pyre_interpreter::eval::handle_operation_error_attach_tb",
+                    )
+                }),
+        ),
+        (
+            "w_pytraceback_for_frame",
+            crate::jitcode_runtime::pathed_jitcode(
+                "pyre_interpreter::pytraceback::w_pytraceback_for_frame",
+            )
+            .or_else(|| named_jitcode("w_pytraceback_for_frame")),
+        ),
+        (
+            "record_application_traceback",
+            crate::jitcode_runtime::pathed_jitcode(
+                "pyre_interpreter::pytraceback::record_application_traceback",
+            )
+            .or_else(|| named_jitcode("record_application_traceback")),
+        ),
+    ];
+    let forbidden = [
+        "pin_root",
+        "pin_roots",
+        "push_roots",
+        "shadow_stack_len",
+        "shadow_stack_get",
+        "shadow_stack_set",
+        "root_scope_close",
+    ];
+    for (label, jc) in jcs {
+        let jc = jc.unwrap_or_else(|| panic!("{label} must be a discovered jitcode"));
+        let dump = jc.dump();
+        let calls = jitcode_named_calls(&jc.code);
+        let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|o| format!("{}@{}", o.key, o.pc))
+            .collect();
+        eprintln!(
+            "[attach-tb-jitcode] {label} name={} dump_has={} calls={calls:?} ops={ops:?}",
+            jc.name,
+            !dump.starts_with("<no dump")
+        );
+        if !dump.starts_with("<no dump") {
+            eprintln!("[attach-tb-jitcode-dump] {label}\n{dump}");
+        }
+        for needle in forbidden {
+            assert!(
+                !dump.contains(needle),
+                "{label} jitcode dump still names {needle}:\n{dump}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|(op, name)| !name.contains(needle) && !op.contains(needle)),
+                "{label} residual call still names {needle}: calls={calls:?}"
+            );
+        }
+    }
 }
 
 /// SSA `last_exc` reconstructs through `pyerror_from_exc_object`
@@ -38640,6 +38787,21 @@ fn test_pycode_ptr() -> *const () {
     w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ()
 }
 
+/// A real `PyCode` whose bytecode has a JUMP_BACKWARD header, plus that
+/// header PC. Merge-point CloseLoop tests must land `next_instr` on a
+/// header: leftover continue at a non-header is Continue
+/// (`dispatch_merge_is_loop_crossing` / `code_pc_is_loop_header`).
+fn test_loop_pycode() -> (*const (), usize) {
+    use pyre_interpreter::{compile_exec, find_loop_header_pcs, w_code_new};
+    let code = compile_exec("i = 0\nwhile i < 1:\n    i += 1").expect("test loop should compile");
+    let header = find_loop_header_pcs(&code)
+        .into_iter()
+        .min()
+        .expect("test loop has a header pc");
+    let ptr = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
+    (ptr, header)
+}
+
 /// `jit_merge_point/cIRFIRF` reached_loop_header behaviour: first
 /// visit of a (green key, red shape) registers the merge point and
 /// continues unrolling; the second visit with the same key + shape
@@ -38668,8 +38830,8 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
     // `current_merge_points = [(original_boxes, start)]`
     // (`pyjitpl.py` `_compile_and_run_once`); the first matching header visit closes.
     // Recorder inputargs are the two reds the header live-args carry.
-    let pycode_ptr = test_pycode_ptr();
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, header_pc, false);
     let green_key = green_key_typed.get_uhash();
     let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
     tc.set_green_key_values(green_key_typed.clone());
@@ -38678,7 +38840,7 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
         tc.has_merge_point_with_shape_assert(&green_key_typed, 2),
         "seed must match header live-arg length so the first visit closes"
     );
-    let next_instr = tc.const_int(42); // gi[0] = Python pc
+    let next_instr = tc.const_int(header_pc as i64); // gi[0] = Python pc
     let pycode = tc.const_ref(pycode_ptr as i64); // gr[0] = PyCode ptr
     let red0 = tc.const_ref(0x2_0000); // rr[0]
     let red1 = tc.const_ref(0x3_0000); // rr[1]
@@ -38740,7 +38902,7 @@ fn jit_merge_point_first_visit_continues_then_closes_loop() {
             loop_header_pc,
             ..
         } => {
-            assert_eq!(loop_header_pc, 42);
+            assert_eq!(loop_header_pc, header_pc);
             assert_eq!(jump_args.len(), 2);
             for arg in &jump_args {
                 assert!(!arg.is_constant(), "const red must be same_as-wrapped");
@@ -38771,13 +38933,14 @@ fn jit_merge_point_empty_history_stays_inert_when_compiled_targets_exist() {
         0x02, 0x01, 0x02, // rr: [frame, ec]
         0x00, // rf
     ];
-    let green_key = crate::driver::make_green_key(0x1_0000 as *const (), 42, false);
+    let pycode_ptr = test_pycode_ptr();
+    let green_key = crate::driver::make_green_key(pycode_ptr, 42, false);
     let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
     tc.portal_call_depth_fn = Some(Box::new(|| 0));
     tc.has_compiled_targets_fn = Some(Box::new(|_| true));
     assert_eq!(tc.num_ops(), 0);
     let next_instr = tc.const_int(42);
-    let pycode = tc.const_ref(0x1_0000);
+    let pycode = tc.const_ref(pycode_ptr as i64);
     let red0 = tc.const_ref(0x2_0000);
     let red1 = tc.const_ref(0x3_0000);
     let is_being_profiled = tc.const_int(0);
@@ -38874,10 +39037,10 @@ fn jit_merge_point_continue_puts_back_same_as_reds() {
         0x02, 0x01, 0x02, // rr: len=2, [r1, r2]
         0x00, // rf: len=0
     ];
-    let pycode_ptr = test_pycode_ptr();
-    let green_key = crate::driver::make_green_key(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key = crate::driver::make_green_key(pycode_ptr, header_pc, false);
     let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
-    let next_instr = tc.const_int(42);
+    let next_instr = tc.const_int(header_pc as i64);
     let pycode = tc.const_ref(pycode_ptr as i64);
     let red0 = tc.const_ref(0x2_0000);
     let red1 = tc.const_ref(0x3_0000);
@@ -38943,15 +39106,15 @@ fn jit_merge_point_consumes_prepared_bridge_exception_resume() {
         0x02, 0x01, 0x02, // rr: len=2, [r1, r2]
         0x00, // rf: len=0
     ];
-    let pycode_ptr = test_pycode_ptr();
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, header_pc, false);
     let green_key = green_key_typed.get_uhash();
     let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
     tc.set_green_key_values(green_key_typed.clone());
     tc.seed_compile_and_run_once_merge_point();
     let saved = tc.save_exception();
     tc.seed_bridge_exception_resume(saved);
-    let next_instr = tc.const_int(42);
+    let next_instr = tc.const_int(header_pc as i64);
     let pycode = tc.const_ref(pycode_ptr as i64);
     let red0 = tc.const_ref(0x2_0000);
     let red1 = tc.const_ref(0x3_0000);
@@ -39394,8 +39557,8 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         0x02, 0x01, 0x02, // rr: [frame, ec]
         0x00, // rf
     ];
-    let pycode_ptr = test_pycode_ptr();
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, header_pc, false);
     let green_key = green_key_typed.get_uhash();
 
     {
@@ -39403,7 +39566,7 @@ fn jit_merge_point_nested_except_handler_continues_after_resume_at_position_cons
         tc.set_green_key_values(green_key_typed.clone());
         tc.seed_compile_and_run_once_merge_point();
         tc.bridge_resume_at_position = true;
-        let next_instr = tc.const_int(42);
+        let next_instr = tc.const_int(header_pc as i64);
         let pycode = tc.const_ref(pycode_ptr as i64);
         let red0 = tc.const_ref(0x2_0000);
         let red1 = tc.const_ref(0x3_0000);
@@ -39547,12 +39710,12 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
         0x02, 0x01, 0x02, // rr: [frame, ec]
         0x00, // rf
     ];
-    let pycode_ptr = test_pycode_ptr();
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, header_pc, false);
     let green_key = green_key_typed.get_uhash();
     let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
     tc.set_green_key_values(green_key_typed);
-    let next_instr = tc.const_int(42);
+    let next_instr = tc.const_int(header_pc as i64);
     let pycode = tc.const_ref(pycode_ptr as i64);
     let red0 = tc.const_ref(0x2_0000);
     let red1 = tc.const_ref(0x3_0000);
@@ -39599,7 +39762,7 @@ fn jit_merge_point_nested_helper_stamped_surfaces_call_assembler() {
     assert!(wc.trace_ctx.seen_loop_header_jit_pc.is_none());
     match outcome {
         DispatchOutcome::SubLoopCalleeCallAssembler { target_pc, .. } => {
-            assert_eq!(target_pc, 42);
+            assert_eq!(target_pc, header_pc);
         }
         other => panic!("stamped nested helper merge must CALL_ASSEMBLER, got {other:?}"),
     }
@@ -40064,8 +40227,10 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
     assert!(!installed.is_null());
     let code = pyjit.jitcode.code.as_slice();
 
-    let pycode_ptr = test_pycode_ptr() as usize;
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr as *const (), 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let pycode_ptr = pycode_ptr as usize;
+    let green_key_typed =
+        crate::driver::make_green_key_typed(pycode_ptr as *const (), header_pc, false);
     let green_key = green_key_typed.get_uhash();
     let mut tc = TraceCtx::for_test_types_with_green_key(&[], green_key);
     tc.set_green_key_values(green_key_typed.clone());
@@ -40074,7 +40239,7 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
         tc.has_merge_point_with_shape_assert(&green_key_typed, 0),
         "seed must match the empty red list so the merge point closes"
     );
-    let next_instr = tc.const_int(42);
+    let next_instr = tc.const_int(header_pc as i64);
     let is_being_profiled = tc.const_int(0);
     let jdindex = tc.const_int(0);
     let pycode = tc.const_ref(pycode_ptr as i64);
@@ -40152,7 +40317,7 @@ fn loop_header_stamp_is_consumed_by_jit_merge_point() {
             loop_header_pc,
             ..
         } => {
-            assert_eq!(loop_header_pc, 42);
+            assert_eq!(loop_header_pc, header_pc);
             assert_eq!(jump_args.len(), 0);
         }
         other => panic!("expected CloseLoop from jit_merge_point, got {other:?}"),
@@ -40173,8 +40338,8 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
         0x00, // rr
         0x00, // rf
     ];
-    let pycode_ptr = test_pycode_ptr();
-    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, 42, false);
+    let (pycode_ptr, header_pc) = test_loop_pycode();
+    let green_key_typed = crate::driver::make_green_key_typed(pycode_ptr, header_pc, false);
     let green_key = green_key_typed.get_uhash();
     // Header live args are the reds only (none on this form). Seed the
     // same empty shape production `_compile_and_run_once` seeds
@@ -40186,7 +40351,7 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
         tc.has_merge_point_with_shape_assert(&green_key_typed, 0),
         "seed must match header live-arg length so the first visit closes"
     );
-    let next_instr = tc.const_int(42);
+    let next_instr = tc.const_int(header_pc as i64);
     let is_being_profiled = tc.const_int(0);
     let jdindex = tc.const_int(0);
     let pycode = tc.const_ref(pycode_ptr as i64);
@@ -40233,7 +40398,7 @@ fn jit_merge_point_int_form_resolves_jdindex_from_the_int_bank() {
             loop_header_pc,
             ..
         } => {
-            assert_eq!(loop_header_pc, 42);
+            assert_eq!(loop_header_pc, header_pc);
             assert_eq!(jump_args.len(), 0);
         }
         other => {

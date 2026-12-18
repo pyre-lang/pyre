@@ -968,9 +968,10 @@ pub trait GcAllocator: Send {
     /// cannot be made here: an RPython caller's locals are shadow-stack roots,
     /// so upstream may collect mid-allocation, while the callers this entry
     /// exists for are holding the raw pointer on the Rust stack precisely
-    /// because it is not a root. Old-gen growth is instead answered by the
-    /// interpreter safepoint's `threshold_reached` poll, which runs where the
-    /// root set is known (`pyre-object`'s `gc_interp::safepoint`).
+    /// because it is not a root. Old-gen growth is instead answered by arming
+    /// `EB_GC`; the interpreter safepoint runs
+    /// `minor_collection_with_major_progress` where the root set is known
+    /// (`pyre-object`'s `gc_interp::safepoint`).
     fn alloc_oldgen_typed(&mut self, type_id: u32, size: usize) -> GcRef {
         self.alloc_nursery_no_collect_typed(type_id, size)
     }
@@ -994,7 +995,7 @@ pub trait GcAllocator: Send {
     /// of the birth, on [`Self::alloc_oldgen_typed`]'s reasoning: the caller
     /// holds the words it is about to store on the Rust stack rather than in
     /// a root, so the threshold is answered by the deferred major request and
-    /// the interpreter safepoint's poll instead of here. A collector without
+    /// the interpreter safepoint instead of here. A collector without
     /// a young non-moving arm answers with [`Self::alloc_oldgen_typed`].
     fn alloc_young_nonmoving_typed_no_collect(&mut self, type_id: u32, size: usize) -> GcRef {
         self.alloc_oldgen_typed(type_id, size)
@@ -5435,19 +5436,6 @@ pub fn gc_set_max_heap_size(size: i64) {
 pub use process_ceiling::{
     arm_process_memory_ceiling, note_alloc_refused, process_memory_ceiling, try_charge, uncharge,
 };
-
-/// incminimark.py `max_heap_size_already_raised` — whether the program has
-/// already been handed the one `MemoryError` a bounded heap owes it.
-///
-/// The next breach after that one ends the process, so this is what a caller
-/// asks before running Python on its behalf: a module body, a finalizer or any
-/// other nested dispatch collects on a heap that is by definition at its limit,
-/// and the abort takes away whatever the caller had not finished writing.
-/// Unbounded heaps never set it, so the question answers `false` unless a limit
-/// is in force.
-pub fn gc_max_heap_already_raised() -> bool {
-    gc_sync::gc_op(|gc| gc.max_heap_already_raised())
-}
 
 /// rgc.py `move_out_of_nursery` — "Returns another object which is a copy of
 /// obj; but at any point (either now or in the future) the returned object
