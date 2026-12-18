@@ -4003,8 +4003,56 @@ impl GcCache {
 
     /// descr.py get_call_descr(gccache, ARGS, RESULT, extrainfo).
     ///
-    /// descr.py: key = (arg_classes, result_type, result_signed,
-    ///   RESULT_ERASED, extrainfo)
+    /// `arg_classes` is `''.join(map_type_to_argclass(ARG))` and
+    /// `result_class` is `map_type_to_argclass(RESULT, accept_void=True)`,
+    /// the raw classes including `'S'` (SingleFloat) and `'L'`
+    /// (longlong-as-float). Key:
+    /// `(arg_classes, result_type, result_signed, RESULT_ERASED, extrainfo)`.
+    pub fn get_call_descr_with_classes(
+        &mut self,
+        arg_classes: &str,
+        arg_types: Vec<Type>,
+        result_type: Type,
+        result_class: char,
+        result_signed: bool,
+        result_size: usize,
+        result_erased: CallResultErasedKey,
+        effect: Arc<crate::effectinfo::EffectInfoCell>,
+    ) -> DescrRef {
+        let key = LLType::func_key(
+            arg_classes,
+            result_type,
+            result_class,
+            result_signed,
+            result_size,
+            result_erased,
+            &effect,
+        );
+        // descr.py:667-668: cache hit
+        if let Some(descr) = self._cache_call.get(&key) {
+            return descr.clone();
+        }
+        // descr.py: CallDescr(arg_classes, result_type, result_signed,
+        //   result_size, extrainfo)
+        let descr = make_call_descr_full_with_classes_and_cell(
+            next_call_descr_heapcache_index(),
+            arg_classes.to_string(),
+            arg_types,
+            result_type,
+            result_class,
+            result_signed,
+            result_size,
+            result_erased,
+            effect,
+        );
+        self._cache_call.insert(key, descr.clone());
+        descr
+    }
+
+    /// Type-only entry that cannot express `'S'`/`'L'`. Derives
+    /// `arg_classes_of` / `result_class_of` /
+    /// `CallResultErasedKey::from_ir_layout` and the interned effect, then
+    /// delegates to [`Self::get_call_descr_with_classes`].
     pub fn get_call_descr(
         &mut self,
         arg_types: Vec<Type>,
@@ -4017,32 +4065,16 @@ impl GcCache {
         let arg_classes = arg_classes_of(&arg_types);
         let result_erased =
             CallResultErasedKey::from_ir_layout(result_type, result_signed, result_size);
-        let key = LLType::func_key(
+        self.get_call_descr_with_classes(
             &arg_classes,
+            arg_types,
             result_type,
             result_class_of(result_type),
             result_signed,
             result_size,
             result_erased,
-            &effect,
-        );
-        // descr.py:667-668: cache hit
-        if let Some(descr) = self._cache_call.get(&key) {
-            return descr.clone();
-        }
-        // descr.py: CallDescr(arg_classes, result_type, result_signed,
-        //   result_size, extrainfo)
-        let descr: DescrRef = Arc::new(SimpleCallDescr::new_with_effect_cell(
-            next_call_descr_heapcache_index(),
-            arg_types,
-            result_type,
-            result_signed,
-            result_size,
-            result_erased,
             effect,
-        ));
-        self._cache_call.insert(key, descr.clone());
-        descr
+        )
     }
 
     //
@@ -9810,29 +9842,6 @@ impl SimpleCallDescr {
         )
     }
 
-    fn new_with_effect_cell(
-        index: u32,
-        arg_types: Vec<Type>,
-        result_type: Type,
-        result_signed: bool,
-        result_size: usize,
-        result_erased: CallResultErasedKey,
-        effect: Arc<crate::effectinfo::EffectInfoCell>,
-    ) -> Self {
-        let arg_classes = arg_classes_of(&arg_types);
-        Self::new_with_effect_cell_and_result_class(
-            index,
-            arg_types,
-            arg_classes,
-            result_type,
-            result_class_of(result_type),
-            result_signed,
-            result_size,
-            result_erased,
-            effect,
-        )
-    }
-
     fn new_with_effect_cell_and_result_class(
         index: u32,
         arg_types: Vec<Type>,
@@ -14093,6 +14102,86 @@ mod tests {
         let snap = cache.snapshot_calls();
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &memcpy)));
         assert!(snap.iter().any(|d| Arc::ptr_eq(d, &malloc_array)));
+    }
+
+    /// `descr.py get_call_descr` keys on the raw `map_type_to_argclass`
+    /// result char, so `'S'`/`'L'` do not share a descr with `'i'`/`'f'`.
+    #[test]
+    fn get_call_descr_keeps_s_and_l_result_classes_apart() {
+        let mut cache = gc_cache().lock();
+        let effect = crate::effectinfo::intern_effect_info(EffectInfo::new(
+            ExtraEffect::CannotRaise,
+            OopSpecIndex::None,
+        ));
+        let s = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Int,
+            'S',
+            false,
+            4,
+            CallResultErasedKey::from_result_class('S', Type::Int, false, 4),
+            effect.clone(),
+        );
+        let i = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Int,
+            'i',
+            false,
+            4,
+            CallResultErasedKey::from_result_class('i', Type::Int, false, 4),
+            effect.clone(),
+        );
+        assert!(!Arc::ptr_eq(&s, &i));
+        assert_eq!(s.as_call_descr().unwrap().result_class(), 'S');
+        assert_eq!(i.as_call_descr().unwrap().result_class(), 'i');
+        let s_again = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Int,
+            'S',
+            false,
+            4,
+            CallResultErasedKey::from_result_class('S', Type::Int, false, 4),
+            effect.clone(),
+        );
+        assert!(Arc::ptr_eq(&s, &s_again));
+
+        let l = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Float,
+            'L',
+            false,
+            8,
+            CallResultErasedKey::from_result_class('L', Type::Float, false, 8),
+            effect.clone(),
+        );
+        let f = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Float,
+            'f',
+            false,
+            8,
+            CallResultErasedKey::from_result_class('f', Type::Float, false, 8),
+            effect.clone(),
+        );
+        assert!(!Arc::ptr_eq(&l, &f));
+        assert_eq!(l.as_call_descr().unwrap().result_class(), 'L');
+        assert_eq!(f.as_call_descr().unwrap().result_class(), 'f');
+        let l_again = cache.get_call_descr_with_classes(
+            "",
+            vec![],
+            Type::Float,
+            'L',
+            false,
+            8,
+            CallResultErasedKey::from_result_class('L', Type::Float, false, 8),
+            effect,
+        );
+        assert!(Arc::ptr_eq(&l, &l_again));
     }
 
     #[test]
