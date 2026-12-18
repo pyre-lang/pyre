@@ -337,13 +337,14 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
     /// of type `ty`, i.e. `r_to.convert_const(None)`.
     ///
     /// `annotation` is the consumer's own annotation where it has one (a
-    /// callee parameter); one outside `accepts_none` names a repr that
-    /// refuses `None`. `dest` is the committed formal's lowleveltype where
-    /// the consumer has one (the direct callee's, or an indirect call
-    /// family's witness graph's): a primitive (`rmodel.py
-    /// Repr.convert_const` of a number, a character, an address) refuses
-    /// `None`, except the `Char` of a `SomePBC` function set
-    /// (`SmallFunctionSetPBCRepr`).
+    /// callee parameter, an instance field's `attrdef.s_value`); one outside
+    /// `accepts_none` names a repr that refuses `None`. `dest` is the
+    /// committed formal's lowleveltype where the consumer has one (the
+    /// direct callee's, or an indirect call family's witness graph's): a
+    /// primitive (`rmodel.py Repr.convert_const` of a number, a character,
+    /// an address) refuses `None`, except the `Char` of a nullable `SomePBC`
+    /// function set (`SmallFunctionSetPBCRepr`) and the `Address` of a
+    /// `SomePBC` of unrelated frozen PBCs (`MultipleUnrelatedFrozenPBCRepr`).
     ///
     /// Otherwise the type decides: an instance or string repr (null GC
     /// pointer), a raw instance pointer word (`rclass.py
@@ -355,8 +356,8 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
     /// `Repr.convert_const`, which raises), and a `Ptr` lowleveltype is
     /// shared by the raw instance and the `PtrRepr`. So an `Int`
     /// destination takes the null word only when an annotation accepting
-    /// `None` names the repr; a store, which carries no annotation of its
-    /// field or item, refuses it.
+    /// `None` names the repr: a callee parameter's, or an instance field's
+    /// `attrdef.s_value`. A store with neither refuses it.
     /// A type that only a number repr spells refuses `None`; a Void or
     /// `Unknown` type names no repr to convert into.
     fn none_constant(
@@ -373,17 +374,23 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
                 graph.name
             );
         }
-        // `rpbc.py SmallFunctionSetPBCRepr.convert_const(None)` is `chr(0)`:
-        // a `SomePBC` function set whose lowleveltype is `Char`, and whose
-        // slot 0 is `None` (`descriptions.insert(0, None)` when
-        // `s_pbc.can_be_None`; otherwise `chr(0)` names a real function).
-        let small_funcset = matches!(dest, Some(LowLevelType::Char))
-            && matches!(
-                annotation,
-                Some(crate::annotator::model::SomeValue::PBC(pbc)) if pbc.can_be_none
-            );
-        if let Some(t) =
-            dest.filter(|t| !small_funcset && t.is_primitive() && **t != LowLevelType::Void)
+        // Two `SomePBC` reprs have a primitive lowleveltype and still take
+        // `None`:
+        // - `rpbc.py SmallFunctionSetPBCRepr.convert_const(None)` is
+        //   `chr(0)`: a function set whose lowleveltype is `Char`, and whose
+        //   slot 0 is `None` (`descriptions.insert(0, None)` when
+        //   `s_pbc.can_be_None`; otherwise `chr(0)` names a real function).
+        // - `rpbc.py MultipleFrozenPBCReprBase.convert_const(None)` is
+        //   `null_instance()`; `MultipleUnrelatedFrozenPBCRepr`'s
+        //   lowleveltype is `llmemory.Address`, whose null is `NULL`.
+        let pbc_null = match (dest, annotation) {
+            (Some(LowLevelType::Char), Some(crate::annotator::model::SomeValue::PBC(pbc))) => {
+                pbc.can_be_none
+            }
+            (Some(LowLevelType::Address), Some(crate::annotator::model::SomeValue::PBC(_))) => true,
+            _ => false,
+        };
+        if let Some(t) = dest.filter(|t| !pbc_null && t.is_primitive() && **t != LowLevelType::Void)
         {
             panic!(
                 "TyperError: convert_const(None) into a {t:?} destination ({})",
@@ -557,8 +564,35 @@ fn convert_none_operands(graph: &mut FunctionGraph, callcontrol: &CallControl) {
                         continue;
                     }
                     let ty = ty.clone();
-                    let Some(var) = none_constant(graph, callcontrol, &ty, None, None, &mut nulls)
-                    else {
+                    // `rclass.py InstanceRepr.rtype_setattr`:
+                    // `hop.inputargs(self, Void, r_value)` with `r_value` the
+                    // repr of the attribute's `attrdef.s_value`, so the
+                    // instance field's annotation names the repr `None`
+                    // converts into.
+                    let field_annotation = match &graph.blocks[idx].operations[i].kind {
+                        OpKind::FieldWrite { base, field, .. } => {
+                            match base.annotation.borrow().as_deref() {
+                                Some(crate::annotator::model::SomeValue::Instance(inst)) => {
+                                    inst.classdef.as_ref().and_then(|classdef| {
+                                        crate::annotator::classdesc::ClassDef::about_attribute(
+                                            classdef,
+                                            &field.name,
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(var) = none_constant(
+                        graph,
+                        callcontrol,
+                        &ty,
+                        field_annotation.as_ref(),
+                        None,
+                        &mut nulls,
+                    ) else {
                         continue;
                     };
                     match &mut graph.blocks[idx].operations[i].kind {
@@ -4030,6 +4064,86 @@ mod skip_arm_tdc_order_tests {
         super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
     }
 
+    /// A `None` stored into the `Int` field `f` of a `SomeInstance` base whose
+    /// classdef annotates `f` as `attr`.
+    fn none_store_into_an_instance_attribute(
+        attr: crate::annotator::model::SomeValue,
+    ) -> FunctionGraph {
+        use crate::annotator::classdesc::{Attribute, ClassDef, ClassDesc};
+        use crate::annotator::model::{SomeInstance, SomeValue};
+        use crate::flowspace::model::HostObject;
+        use std::cell::RefCell;
+        let bk = Rc::new(Bookkeeper::new());
+        let desc = Rc::new(RefCell::new(ClassDesc::new_shell(
+            &bk,
+            HostObject::new_class("Owner", vec![]),
+            "Owner".into(),
+        )));
+        let classdef = ClassDef::new(&bk, &desc);
+        let mut attrdef = Attribute::new("f");
+        attrdef.s_value = attr;
+        classdef.borrow_mut().attrs.insert("f".into(), attrdef);
+
+        let mut graph = FunctionGraph::new("none_attr_store");
+        let entry = graph.startblock;
+        let base = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        *base.annotation.borrow_mut() = Some(Rc::new(SomeValue::Instance(SomeInstance::new(
+            Some(classdef),
+            false,
+            Default::default(),
+        ))));
+        graph.push_inputarg_var(entry, base.clone());
+        let x = none_repr_var(&mut graph);
+        graph.push_inputarg_var(entry, x.clone());
+        let _ = graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("f", Some("Owner".to_string())),
+                value: crate::model::LinkArg::Value(x),
+                ty: crate::model::ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        super::convert_none_operands(&mut graph, &crate::codewriter::call::CallControl::new());
+        graph
+    }
+
+    #[test]
+    fn none_repr_store_into_a_function_pointer_attribute_is_a_null_word() {
+        // `rclass.py InstanceRepr.rtype_setattr` converts into the repr of
+        // the attribute's `s_value`; a `SomePBC` attribute is a
+        // `FunctionsPBCRepr`, whose `convert_const(None)` is
+        // `nullptr(FUNCTYPE)`.
+        let graph = none_store_into_an_instance_attribute(crate::annotator::model::s_none());
+        let ops = &graph.block(graph.startblock).operations;
+        let Some(OpKind::FieldWrite {
+            value: crate::model::LinkArg::Value(stored),
+            ..
+        }) = ops
+            .iter()
+            .map(|op| &op.kind)
+            .find(|k| matches!(k, OpKind::FieldWrite { .. }))
+        else {
+            panic!("FieldWrite survives");
+        };
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ConstInt(0))
+                    && op.result.as_ref() == Some(stored))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "TyperError: convert_const(None)")]
+    fn none_repr_store_into_an_integer_attribute_is_refused() {
+        // `rint.py IntegerRepr.convert_const` raises for `None`.
+        none_store_into_an_instance_attribute(crate::annotator::model::SomeValue::Integer(
+            crate::annotator::model::SomeInteger::new(false, false),
+        ));
+    }
+
     #[test]
     #[should_panic(expected = "TyperError: convert_const(None)")]
     fn none_repr_into_an_integer_repr_is_refused() {
@@ -4371,6 +4485,46 @@ mod skip_arm_tdc_order_tests {
         // `SmallFunctionSetPBCRepr.convert_const` asserts
         // `self.descriptions[0] is None`.
         none_call_into_a_small_function_set(false);
+    }
+
+    /// A caller passing `None` to an `Address` formal annotated `annotation`.
+    fn none_call_into_an_address(
+        annotation: Option<crate::annotator::model::SomeValue>,
+    ) -> FunctionGraph {
+        none_call_into(
+            annotation,
+            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address),
+        )
+    }
+
+    #[test]
+    fn none_repr_call_into_an_unrelated_frozen_pbc_set_parameter_is_a_null_word() {
+        // `rpbc.py MultipleFrozenPBCReprBase.convert_const(None)` is
+        // `null_instance()`; `MultipleUnrelatedFrozenPBCRepr` spells the set
+        // `{a, b}` as an `llmemory.Address`.
+        use crate::annotator::description::{DescEntry, FrozenDesc};
+        use crate::flowspace::model::HostObject;
+        use std::cell::RefCell;
+        let bk = Rc::new(Bookkeeper::new());
+        let desc = |name: &str| {
+            DescEntry::Frozen(Rc::new(RefCell::new(
+                FrozenDesc::new(bk.clone(), HostObject::new_module(name)).unwrap(),
+            )))
+        };
+        let frozen_set = crate::annotator::model::SomeValue::PBC(
+            crate::annotator::model::SomePBC::new(vec![desc("a"), desc("b")], true),
+        );
+        assert!(passes_a_null_word(&none_call_into_an_address(Some(
+            frozen_set
+        ))));
+    }
+
+    #[test]
+    #[should_panic(expected = "TyperError: convert_const(None)")]
+    fn none_repr_call_into_an_unannotated_address_parameter_is_refused() {
+        // Only a `SomePBC` annotation names `MultipleUnrelatedFrozenPBCRepr`;
+        // an `Address` alone is `llmemory.Address`'s own repr.
+        none_call_into_an_address(None);
     }
 
     #[test]
