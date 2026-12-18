@@ -417,7 +417,14 @@ pub type BuiltinActivationRunFn = fn(scope_w: PyObjectRef) -> Result<PyObjectRef
 /// plus its `behavior` field are one generated function per builtin here:
 /// each Rust behaviour is a distinct typed fn item, so `run` is that
 /// FunDecl (`BuiltinActivation._run`) rather than a `dyn` vtable.
+///
+/// `gateway.py BuiltinActivation._immutable_ = True` and the generated
+/// `activation_cls._immutable_ = True`. `run` is stamped once in the
+/// static `BuiltinActivation { run: __run_*, ... }` and never written
+/// again, so a constant activation folds `(*activation).run` to that
+/// FunDecl.
 #[repr(C)]
+#[majit_macros::jit_immutable_fields("run")]
 pub struct BuiltinActivation {
     pub run: BuiltinActivationRunFn,
 }
@@ -1091,20 +1098,35 @@ pub struct WrapperCall {
 /// `self.docstring = doc or func.__doc__`). It is consulted by
 /// `BuiltinCode::getdocstring`, which is the lazy fallback used by
 /// `Function.fget_func_doc` (function.py).
+///
+/// `gateway.py BuiltinCode._immutable_ = True` (the class flag, not
+/// `_immutable_fields_`). The listed fields are written during
+/// registration — `builtin_code_new_full` plus the `builtin_code_set_*`
+/// / `stamp_method_owners` stamps — before the Function is published.
+/// `Function.getcode` then `_get_immutable_code` promotes the code object,
+/// and these loads become constants (`activation` and then
+/// `(*activation).run`). `ob` is the object header, not listed.
+/// `module` (`with_module`) and `new_self` (`builtin_code_set_new_self`
+/// from `ensure_static_new`, which also runs when a user class is built)
+/// are first-writer stamps that can land after the function is reachable,
+/// so they stay ordinary fields.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields(
     "name",
     "func",
     "func_args0",
     "func_args1",
+    "fastfunc_0",
+    "fastfunc_1",
     "fastfunc_2",
+    "fastfunc_3",
+    "fastfunc_4",
     "docstring",
     "fast_natural_arity",
     "sig",
     "owner",
-    "module",
     "wrapper",
-    "new_self"
+    "activation"
 )]
 pub struct BuiltinCode {
     pub ob: PyObject,
