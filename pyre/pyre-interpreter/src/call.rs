@@ -2134,8 +2134,9 @@ pub fn builtin_code_call_positional(
                     }
                 };
             // `funcrun_obj` hands `activation._run` the `_parse` array.
-            // Pin it before the gateway residual; `builtin_code_call_scope`
-            // forms the host view only inside that helper.
+            // Pin it before the gateway; stamped fastfunc codes take the
+            // look-inside `run` path, unstamped / wrapper / passthrough
+            // stay on `builtin_code_call_scope`.
             let bound_slot = {
                 let n = pyre_object::gc_roots::shadow_stack_len();
                 let _ = roots.pin_root(bound);
@@ -2143,7 +2144,7 @@ pub fn builtin_code_call_positional(
             };
             let code_now = unsafe { crate::getcode(roots.get(fn_slot)) } as PyObjectRef;
             return unsafe {
-                crate::gateway::builtin_code_call_scope(code_now, roots.get(bound_slot))
+                crate::gateway::builtin_code_funcrun_obj(code_now, roots.get(bound_slot))
             };
         }
     }
@@ -2177,7 +2178,7 @@ pub extern "C" fn call_builtin_code_positional_jit_abi(
 /// Host entry for the residual array word. The view of `scope_w` is local
 /// and is never returned; [`builtin_code_call_positional`] publishes it
 /// before any collecting call, and a bind hands the `_parse` array to
-/// [`crate::gateway::builtin_code_call_scope`].
+/// [`crate::gateway::builtin_code_funcrun_obj`].
 #[majit_macros::not_rpython]
 fn call_builtin_code_positional_from_scope(
     callable: PyObjectRef,
@@ -6723,6 +6724,87 @@ mod pack_varargs_tests {
                 2
             );
         }
+    }
+}
+
+/// A young object in a bound scope slot survives a collection inside the
+/// stamped `BuiltinActivation.run` callee.
+#[cfg(test)]
+mod builtin_activation_run_gc_tests {
+    use crate::test_hooks::collect_on_alloc;
+
+    fn identity_run(
+        scope_w: pyre_object::PyObjectRef,
+    ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+        let roots = pyre_object::gc_roots::push_roots();
+        let scope_slot = roots.pin_roots(&[scope_w]);
+        let arr = pyre_object::gc_roots::shadow_stack_get(scope_slot)
+            as *mut pyre_object::FixedObjectArray;
+        let w1 = if arr.is_null() || unsafe { (*arr).len() } == 0 {
+            pyre_object::PY_NULL
+        } else {
+            unsafe { (*arr).as_slice()[0] }
+        };
+        let item_slot = roots.pin_roots(&[w1]);
+        if collect_on_alloc::is_armed() {
+            let _ = majit_gc::gc_sync::gc_op(|gc| {
+                gc.alloc_with_type(0, collect_on_alloc::PROBE_PAYLOAD)
+            });
+        }
+        Ok(roots.get(item_slot))
+    }
+
+    fn identity_func(
+        args: &[pyre_object::PyObjectRef],
+    ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
+        Ok(args.first().copied().unwrap_or(pyre_object::PY_NULL))
+    }
+
+    static IDENTITY_ACTIVATION: crate::gateway::BuiltinActivation =
+        crate::gateway::BuiltinActivation { run: identity_run };
+
+    #[test]
+    fn young_scope_slot_survives_collect_inside_run() {
+        let _hook_lock = pyre_object::gc_hook::hook_test_guard();
+        let _signal_lock =
+            crate::module::signal::signalstate::test_support::signal_eval_breaker_test_guard();
+        crate::typedef::init_typeobjects();
+        collect_on_alloc::install_collecting_heap();
+        let func = crate::gateway::make_builtin_function_with_arity_and_maybe_sig(
+            "g234_identity",
+            identity_func,
+            crate::HOPELESS,
+            Some(crate::gateway::Signature::new(vec!["x"], None, None, 0, 0)),
+        );
+        let code = unsafe { crate::getcode(func) } as pyre_object::PyObjectRef;
+        unsafe {
+            crate::gateway::builtin_code_set_activation(code, &IDENTITY_ACTIVATION);
+        }
+        let (roots, slot) = collect_on_alloc::young_probe_in_a_tight_nursery();
+        let before = roots.get(slot);
+        assert!(
+            majit_gc::gc_is_nursery_object(before as usize),
+            "probe left the nursery before the bind path"
+        );
+        let fn_slot = {
+            let n = pyre_object::gc_roots::shadow_stack_len();
+            let _ = roots.pin_root(func);
+            n
+        };
+        let _clear = collect_on_alloc::arm();
+        let result = super::builtin_code_call_positional(roots.get(fn_slot), &[before])
+            .expect("stamped bind path");
+        drop(_clear);
+        let after = roots.get(slot);
+        assert_ne!(
+            before, after,
+            "the callee allocation did not collect, so the test did not run"
+        );
+        assert_eq!(
+            result, after,
+            "scope slot kept the pre-collection address {:p}, live address is {:p}",
+            before, after
+        );
     }
 }
 

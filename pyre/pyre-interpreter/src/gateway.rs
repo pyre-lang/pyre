@@ -408,8 +408,19 @@ pub struct UnwrapSpec_FastFunc_Unwrap;
 #[derive(Debug, Clone)]
 pub struct FastFuncNotSupported;
 
-#[derive(Debug, Clone)]
-pub struct BuiltinActivation;
+/// Generated `_run(self, space, scope_w)` FunDecl. The formal is the
+/// `_parse` / `parse_obj` `FixedObjectArray` header as one GCREF, not a
+/// host slice. Pyre wrappers do not take `space` (TLS / implicit).
+pub type BuiltinActivationRunFn = fn(scope_w: PyObjectRef) -> Result<PyObjectRef, crate::PyError>;
+
+/// PyPy's per-unwrap-spec activation class (`UnwrapSpec_EmitRun._make_unwrap_activation_class`)
+/// plus its `behavior` field are one generated function per builtin here:
+/// each Rust behaviour is a distinct typed fn item, so `run` is that
+/// FunDecl (`BuiltinActivation._run`) rather than a `dyn` vtable.
+#[repr(C)]
+pub struct BuiltinActivation {
+    pub run: BuiltinActivationRunFn,
+}
 
 pub struct GatewayCache {
     base: crate::baseobjspace::SpaceCache<usize, usize, crate::baseobjspace::SpaceHandle>,
@@ -1161,6 +1172,12 @@ pub struct BuiltinCode {
     /// is not one.  `'static` like the rest, so it is neither a Drop
     /// obligation nor a GC pointer.
     pub wrapper: *const WrapperCall,
+    /// `UnwrapSpec_EmitRun.make_activation` / `BuiltinCode.activation`.
+    /// Null until a fastfunc-eligible registration stamps it. The pointee
+    /// is a leaked `'static` `BuiltinActivation`, so the raw pointer
+    /// carries no Drop obligation and is not a GC pointer, matching `sig`
+    /// / `wrapper`.
+    pub activation: *const BuiltinActivation,
     /// `tp_new_wrapper`'s `self` — the type whose `tp_new` this code is, or
     /// null for every builtin that is not a `__new__` carrier.  It is the same
     /// value `Function::w_new_self` holds, stamped from the same place, and it
@@ -1356,6 +1373,7 @@ fn builtin_code_new_full(
         owner: std::ptr::null(),
         module: "",
         wrapper: std::ptr::null(),
+        activation: std::ptr::null(),
         new_self: pyre_object::PY_NULL,
     }) as PyObjectRef;
     // `fastfunc_N` stays `None` here. `BuiltinCode.__init__` `make_fastfunc`
@@ -1491,6 +1509,23 @@ builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_1, fastfunc_1, BuiltinFas
 builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_2, fastfunc_2, BuiltinFastFn2);
 builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_3, fastfunc_3, BuiltinFastFn3);
 builtin_code_set_fastfunc_n!(builtin_code_set_fastfunc_4, fastfunc_4, BuiltinFastFn4);
+
+/// Stamp `BuiltinCode.activation` (`gateway.py` `BuiltinCode.__init__`
+/// `UnwrapSpec_EmitRun.make_activation`). The stored value is a `'static`
+/// `BuiltinActivation` whose `run` field is a typed fn item so the
+/// annotator PBC of the field is the FunDecl set (`FunctionReprBase.call`
+/// `descs = list(s_pbc.descriptions)`).
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+pub unsafe fn builtin_code_set_activation(
+    code: PyObjectRef,
+    activation: &'static BuiltinActivation,
+) {
+    unsafe {
+        (*(code as *mut BuiltinCode)).activation = activation;
+    }
+}
 
 /// `BuiltinCode0.fastcall_0`.
 ///
@@ -1856,6 +1891,55 @@ pub unsafe fn builtin_code_call(
     }
     let wrapper = unsafe { &*wrapper };
     crate::host_seam::catch_sandbox_stub(|| (wrapper.call)(wrapper.slot, &live_args))
+}
+
+/// Whether [`builtin_code_call`] would dispatch straight to `((*code).func)(args)`
+/// rather than `wrapper.call`. Passthrough `func_args0` / `func_args1` are
+/// not read by [`builtin_code_call`]; they override `funcrun_obj` upstream
+/// (`BuiltinCodePassThroughArguments0.funcrun` / `Arguments1.funcrun_obj`)
+/// and need an `Arguments` object, not a bound scope.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode`.
+#[inline]
+unsafe fn builtin_code_activation_can_run(code: *const BuiltinCode) -> bool {
+    let activation = unsafe { (*code).activation };
+    !activation.is_null()
+        && unsafe { (*code).wrapper }.is_null()
+        && unsafe { (*code).func_args0 }.is_none()
+        && unsafe { (*code).func_args1 }.is_none()
+}
+
+/// `gateway.py BuiltinCode.funcrun_obj` after `args.parse_obj`:
+/// `activation._run(space, scope_w)`. Look-inside (no `dont_look_inside`,
+/// no `not_rpython`). `scope_w` is the bound `_parse` array as one GCREF.
+///
+/// The run route is taken only when [`builtin_code_call`] would go
+/// straight to `func`: a stamped `activation`, no slot `wrapper`, no
+/// passthrough `func_args0`/`func_args1`. Those leftover shapes need a
+/// host slice of the bound scope (`wrapper.call`, arity-on-slice) and stay
+/// on [`builtin_code_call_scope`]. Receiver / `new_self` checks already ran
+/// on the positional bind path (`builtin_code_check_receiver`); a stamped
+/// `__fastfunc_*` repeats the owner `descr_check` on named slots. The `run`
+/// call sits inside `host_seam::catch_sandbox_stub`, the same closure shape
+/// `builtin_code_fastcall_1` uses around `fastfunc`. Nothing between entry
+/// and `run` / `call_scope` can collect (`BuiltinCode.funcrun_obj` holds no
+/// roots there).
+///
+/// # Safety
+/// `obj` must point to a valid `BuiltinCode`. `scope_w` is null or a
+/// `FixedObjectArray`.
+pub unsafe fn builtin_code_funcrun_obj(
+    obj: PyObjectRef,
+    scope_w: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let code = obj as *const BuiltinCode;
+    if unsafe { builtin_code_activation_can_run(code) } {
+        let activation = unsafe { (*code).activation };
+        crate::host_seam::catch_sandbox_stub(|| unsafe { ((*activation).run)(scope_w) })
+    } else {
+        unsafe { builtin_code_call_scope(obj, scope_w) }
+    }
 }
 
 /// `gateway.py BuiltinCode.funcrun_obj`: `scope_w = args.parse_obj(...)`;
@@ -4025,6 +4109,67 @@ mod tests {
         );
         let encode_errors = unsafe { crate::function::function_list_getitem(encode_defs, 1) };
         assert!(encode_errors.is_null());
+    }
+
+    #[crate::pyre_function]
+    fn g234_pair(a: i64, #[default(2i64)] b: i64) -> i64 {
+        a + b
+    }
+
+    fn register_g234_pair() -> PyObjectRef {
+        g234_pair_pyre_apply_kwonly_defaults(function_set_null_positional_defaults(
+            make_builtin_function_with_arity_and_maybe_sig(
+                "g234_pair",
+                g234_pair,
+                g234_pair_pyre_arity(),
+                g234_pair_pyre_sig(),
+            ),
+            g234_pair_pyre_ndef(),
+        ))
+    }
+
+    fn activation_ptr(func: PyObjectRef) -> *const BuiltinActivation {
+        let code = unsafe { crate::function::getcode(func) } as PyObjectRef;
+        unsafe { (*(code as *const BuiltinCode)).activation }
+    }
+
+    /// A stamped fastfunc builtin called through the HOPELESS/arity-mismatch
+    /// bind path with an omitted default returns the same result as the
+    /// wrapper filling that slot.
+    #[test]
+    fn stamped_fastfunc_bind_path_fills_omitted_default() {
+        crate::typedef::init_typeobjects();
+        let func = register_g234_pair();
+        assert!(!activation_ptr(func).is_null());
+        let result = crate::call::builtin_code_call_positional(func, &[pyre_object::w_int_new(40)])
+            .expect("bind path with omitted default");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(result) }, 42);
+        let both = crate::call::builtin_code_call_positional(
+            func,
+            &[pyre_object::w_int_new(40), pyre_object::w_int_new(3)],
+        )
+        .expect("exact arity still works");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(both) }, 43);
+    }
+
+    /// An unstamped builtin still goes through `builtin_code_call_scope`
+    /// (`activation` stays null; the bind path still returns).
+    #[test]
+    fn unstamped_builtin_bind_path_uses_call_scope() {
+        crate::typedef::init_typeobjects();
+        fn body(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+            Ok(args.first().copied().unwrap_or(pyre_object::PY_NULL))
+        }
+        let func = make_builtin_function_with_arity_and_maybe_sig(
+            "g234_unstamped",
+            body,
+            HOPELESS,
+            Some(Signature::new(vec!["x"], None, None, 0, 0)),
+        );
+        assert!(activation_ptr(func).is_null());
+        let result = crate::call::builtin_code_call_positional(func, &[pyre_object::w_int_new(7)])
+            .expect("unstamped bind path");
+        assert_eq!(unsafe { pyre_object::w_int_get_value(result) }, 7);
     }
 }
 
