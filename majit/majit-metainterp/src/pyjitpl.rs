@@ -3539,12 +3539,12 @@ impl<M: Clone> MetaInterp<M> {
     /// same shared values. The backend `Arc` is cloned, matching
     /// `pyjitpl.py MetaInterp.__init__` `self.cpu = staticdata.cpu`.
     /// Everything else is constructor-fresh per-trace state.
-    pub fn new_for_attempt(&self) -> Self {
-        let mut fresh = Self::new_shell(
+    pub fn new_for_attempt(&self) -> Box<Self> {
+        let mut fresh = Box::new(Self::new_shell(
             std::sync::Arc::clone(&self.backend),
             std::sync::Arc::clone(&self.staticdata),
-        );
-        fresh.cpu = Arc::clone(&self.cpu);
+            Arc::clone(&self.cpu),
+        ));
         fresh.result_type = self.result_type;
         fresh.issubclass = self.issubclass;
         fresh.guard_failure_diag_enabled = self.guard_failure_diag_enabled;
@@ -4586,6 +4586,7 @@ impl<M: Clone> MetaInterp<M> {
     fn new_shell(
         backend: std::sync::Arc<BackendImpl>,
         staticdata: std::sync::Arc<MetaInterpStaticData>,
+        cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
     ) -> Self {
         MetaInterp {
             backend,
@@ -4632,7 +4633,7 @@ impl<M: Clone> MetaInterp<M> {
             keep_tracing_after_close: false,
             pending_frontend_boxes: None,
             pending_frontend_box_types: None,
-            cpu: crate::cpu::default_cpu(),
+            cpu,
             issubclass: Some(default_issubclass),
             staticdata,
             framestack: crate::pyjitpl::MIFrameStack::empty(),
@@ -4670,7 +4671,11 @@ impl<M: Clone> MetaInterp<M> {
     pub fn new(threshold: u32) -> Self {
         let mut sd = MetaInterpStaticData::new();
         sd.host = host_hooks();
-        let mut this = Self::new_shell(Arc::new(BackendImpl::new()), std::sync::Arc::new(sd));
+        let mut this = Self::new_shell(
+            Arc::new(BackendImpl::new()),
+            std::sync::Arc::new(sd),
+            crate::cpu::default_cpu(),
+        );
         // `pyjitpl.py` `make_and_attach_done_descrs([self, cpu])` —
         // now that both sides of the pair exist, publish the
         // `MetaInterpStaticData`-side `DoneWithThisFrameDescr*` Arcs
@@ -5637,13 +5642,14 @@ impl<M: Clone> MetaInterp<M> {
         // `self.jitdriver_sd`); fall back to scanning when an
         // init-time / test caller has not yet elected one.
         let idx = self.resolve_active_jitdriver_sd_with_vinfo()?;
-        let jd_sd = self.staticdata.jitdriver_sd(idx)?;
-        let info = std::sync::Arc::clone(
-            jd_sd
-                .virtualizable_info
-                .as_ref()
-                .expect("resolve_active_jitdriver_sd_with_vinfo returned a slot without vinfo"),
-        );
+        let (info, index_of_virtualizable_i32) = self.staticdata.with_jitdriver_sd(idx, |jd| {
+            (
+                jd.virtualizable_info.as_ref().map(std::sync::Arc::clone),
+                jd.index_of_virtualizable,
+            )
+        })?;
+        let info =
+            info.expect("resolve_active_jitdriver_sd_with_vinfo returned a slot without vinfo");
         // pyjitpl.py:3317-3319:
         //     index = (self.jitdriver_sd.num_green_args +
         //              self.jitdriver_sd.index_of_virtualizable)
@@ -5667,12 +5673,12 @@ impl<M: Clone> MetaInterp<M> {
         // The trace inputargs / entry stay reds-only, so the virtualizable's
         // ref-bank index (`box_ref_index`) decouples from the flat `index`.
         assert!(
-            jd_sd.index_of_virtualizable >= 0,
+            index_of_virtualizable_i32 >= 0,
             "pyjitpl.py:3317: jitdriver with virtualizable_info must have \
              index_of_virtualizable set (got {})",
-            jd_sd.index_of_virtualizable,
+            index_of_virtualizable_i32,
         );
-        let index_of_virtualizable = jd_sd.index_of_virtualizable as usize;
+        let index_of_virtualizable = index_of_virtualizable_i32 as usize;
         let index = num_green_args + index_of_virtualizable;
         // original_boxes = [green placeholders ++ live_values]; identical to
         // `live_values` when there are no green args. Read by `index` for the
@@ -5963,26 +5969,27 @@ impl<M: Clone> MetaInterp<M> {
         } else {
             return;
         };
-        let vable_oprefs: Vec<OpRef> = if has_expanded_tail {
-            (0..total_vable)
-                .map(|i| OpRef::input_arg_typed((num_reds + i) as u32, vable_values[i].get_type()))
-                .collect()
+        let mut vable_oprefs = Vec::with_capacity(total_vable);
+        if has_expanded_tail {
+            for i in 0..total_vable {
+                vable_oprefs.push(OpRef::input_arg_typed(
+                    (num_reds + i) as u32,
+                    vable_values[i].get_type(),
+                ));
+            }
         } else {
-            vable_values
-                .iter()
-                .map(|value| {
-                    let opref = ctx.recorder.record_input_arg(value.get_type());
-                    // history.py/268/314 — Const{Int,Float,Ptr}.value
-                    // is inline on the Box itself; snapshot the value as an
-                    // inline-const OpRef (a ConstPtr gcref is GC-forwarded
-                    // in place by walk_active_trace_refs).
-                    ctx.initial_inputarg_consts
-                        .push(OpRef::const_inline_from_value(value));
-                    ctx.set_opref_concrete(opref, *value);
-                    opref
-                })
-                .collect()
-        };
+            for value in &vable_values {
+                let opref = ctx.recorder.record_input_arg(value.get_type());
+                // history.py/268/314 — Const{Int,Float,Ptr}.value
+                // is inline on the Box itself; snapshot the value as an
+                // inline-const OpRef (a ConstPtr gcref is GC-forwarded
+                // in place by walk_active_trace_refs).
+                ctx.initial_inputarg_consts
+                    .push(OpRef::const_inline_from_value(value));
+                ctx.set_opref_concrete(opref, *value);
+                vable_oprefs.push(opref);
+            }
+        }
         // pyjitpl.py:3330: virtualizable_boxes.append(virtualizable_box)
         // is folded inside init_virtualizable_boxes (it pushes vable_ref
         // at the end of the list).
@@ -6862,11 +6869,11 @@ impl<M: Clone> MetaInterp<M> {
         }
 
         live_greenkey_after_collect(pin, typed_values);
-        let mut ctx = TraceCtx::with_green_key(
+        let mut ctx = TraceCtx::new_with_cpu(
             recorder,
             green_key,
-            typed_values.clone(),
             self.staticdata.clone(),
+            std::sync::Arc::clone(&self.cpu),
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, typed_values);
@@ -6900,45 +6907,10 @@ impl<M: Clone> MetaInterp<M> {
         // `clear_vable_token` can minor-collect, and
         // `walk_active_trace_refs` only sees `self.tracing`.
         self.publish_trace_start(ctx, live_values, force_finish);
-        // pyjitpl.py:1547-1556 auto-stamp gate inputs — see
-        // `setup_tracing` for rationale.  Bridge-trace
-        // distinction now flows through
-        // `TraceCtx::is_bridge_trace` rather than
-        // `has_compiled_targets_fn` presence, so the parallel
-        // entry installs both fns unconditionally.
-        let self_ptr = self as *const Self as *const ();
-        let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();
-        let depth_ptr = std::ptr::addr_of_mut!(self.portal_call_depth);
-        if let Some(ref mut ctx) = self.tracing {
-            ctx.has_compiled_targets_fn = Some(Box::new(move |gk: u64| -> bool {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.has_compiled_targets(gk)
-            }));
-            ctx.compiled_key_for_greens_fn = Some(Box::new(
-                move |greens: &(Vec<i64>, Vec<i64>, Vec<i64>)| -> Option<u64> {
-                    let meta = unsafe { &*(self_ptr as *const Self) };
-                    meta.compiled_key_for_greens(greens)
-                },
-            ));
-            ctx.portal_call_depth_fn = Some(Box::new(move || -> i32 {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.portal_call_depth
-            }));
-            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| unsafe {
-                *depth_ptr += delta;
-            }));
-            ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.unique_id_for_greenkey(jd_no, greenkey)
-            }));
-            ctx.current_call_id_fn = Some(Box::new(move || -> u64 {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.call_ids.last().copied().unwrap_or(0)
-            }));
-            ctx.portal_trace_push_fn = Some(Box::new(move |jd, key, pos| {
-                Self::push_portal_trace_position_into(positions_ptr, jd, key, pos);
-            }));
-        }
+        // pyjitpl.py `self.metainterp` on the walker's history: one
+        // back-pointer instead of seven `Box<dyn Fn>` allocations per
+        // attempt (`opimpl_jit_merge_point` reads these live).
+        self.bind_tracing_metainterp();
         self.pending_green_key = Some(green_key);
         self.staticdata.on_trace_start(green_key);
         BackEdgeAction::StartedTracing
@@ -7522,9 +7494,61 @@ impl<M: Clone> MetaInterp<M> {
     /// `set_metainterp_cpu` and `set_force_finish` do not allocate.
     /// Bridges go through `start_retrace_from_guard` and do not use this
     /// helper, so their merge-point list stays empty.
+    fn bind_tracing_metainterp(&mut self) {
+        let meta = self as *const Self as *const ();
+        if let Some(ctx) = self.tracing.as_mut() {
+            ctx.bind_meta_hooks(crate::trace_ctx::TraceMetaHooks {
+                meta,
+                has_compiled_targets: Self::hook_has_compiled_targets,
+                compiled_key_for_greens: Self::hook_compiled_key_for_greens,
+                portal_call_depth: Self::hook_portal_call_depth,
+                adjust_portal_call_depth: Self::hook_adjust_portal_call_depth,
+                unique_id_for_greenkey: Self::hook_unique_id_for_greenkey,
+                current_call_id: Self::hook_current_call_id,
+                portal_trace_push: Self::hook_portal_trace_push,
+            });
+        }
+    }
+
+    fn hook_has_compiled_targets(p: *const (), green_key: u64) -> bool {
+        unsafe { (*(p as *const Self)).has_compiled_targets(green_key) }
+    }
+
+    fn hook_compiled_key_for_greens(
+        p: *const (),
+        greens: &(Vec<i64>, Vec<i64>, Vec<i64>),
+    ) -> Option<u64> {
+        unsafe { (*(p as *const Self)).compiled_key_for_greens(greens) }
+    }
+
+    fn hook_portal_call_depth(p: *const ()) -> i32 {
+        unsafe { (*(p as *const Self)).portal_call_depth }
+    }
+
+    fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
+        unsafe { (*(p as *mut Self)).portal_call_depth += delta }
+    }
+
+    fn hook_unique_id_for_greenkey(p: *const (), jd_no: usize, greenkey: &PortalGreenKey) -> u64 {
+        unsafe { (*(p as *const Self)).unique_id_for_greenkey(jd_no, greenkey) }
+    }
+
+    fn hook_current_call_id(p: *const ()) -> u64 {
+        unsafe { (*(p as *const Self)).call_ids.last().copied().unwrap_or(0) }
+    }
+
+    fn hook_portal_trace_push(
+        p: *const (),
+        jd_no: usize,
+        green_key: Option<PortalGreenKey>,
+        pos: crate::recorder::TracePosition,
+    ) {
+        unsafe { (*(p as *mut Self)).push_portal_trace_position(jd_no, green_key, pos) }
+    }
+
     fn publish_trace_start(
         &mut self,
-        mut ctx: TraceCtx,
+        mut ctx: Box<TraceCtx>,
         live_values: &[Value],
         force_finish: bool,
     ) {
@@ -7539,7 +7563,7 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py `MetaInterp.cpu` for `execute_and_record` /
         // `executor.execute` (`model.py AbstractCPU`).
         ctx.set_metainterp_cpu(self.cpu.clone());
-        self.tracing = Some(Box::new(ctx));
+        self.tracing = Some(ctx);
         self.initialize_virtualizable(live_values);
         if let Some(ctx) = self.tracing.as_mut() {
             ctx.attach_live_byte_recorder();
@@ -7595,11 +7619,11 @@ impl<M: Clone> MetaInterp<M> {
             .elect_active_jitdriver_sd(driver_descriptor.as_deref())
             .unwrap_or(0);
         live_greenkey_after_collect(pin, &mut green_key_values);
-        let mut ctx = TraceCtx::with_green_key(
+        let mut ctx = TraceCtx::new_with_cpu(
             recorder,
             green_key,
-            green_key_values.clone(),
             self.staticdata.clone(),
+            std::sync::Arc::clone(&self.cpu),
         );
         ctx.jitcell = Some(crate::warmstate::TracingCellMark::new(jitcell));
         live_greenkey_after_collect(pin, &mut green_key_values);
@@ -7636,48 +7660,10 @@ impl<M: Clone> MetaInterp<M> {
         // `clear_vable_token` can minor-collect, and
         // `walk_active_trace_refs` only sees `self.tracing`.
         self.publish_trace_start(ctx, live_values, force_finish);
-        // pyjitpl.py `opimpl_jit_merge_point` auto-stamp
-        // gate inputs.  Both `portal_call_depth` and
-        // `has_compiled_targets(ptoken)` feed the primary-trace gate;
-        // mirror `start_bridge_tracing`'s install (jitdriver.rs)
-        // at the primary path so the gate sees consistent state
-        // regardless of which entry started this trace.  The
-        // `has_compiled_targets_fn` presence is no longer overloaded
-        // as a bridge marker — `TraceCtx::is_bridge_trace` carries
-        // that distinction explicitly.
-        let self_ptr = self as *const Self as *const ();
-        let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();
-        let depth_ptr = std::ptr::addr_of_mut!(self.portal_call_depth);
-        if let Some(ref mut ctx) = self.tracing {
-            ctx.has_compiled_targets_fn = Some(Box::new(move |gk: u64| -> bool {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.has_compiled_targets(gk)
-            }));
-            ctx.compiled_key_for_greens_fn = Some(Box::new(
-                move |greens: &(Vec<i64>, Vec<i64>, Vec<i64>)| -> Option<u64> {
-                    let meta = unsafe { &*(self_ptr as *const Self) };
-                    meta.compiled_key_for_greens(greens)
-                },
-            ));
-            ctx.portal_call_depth_fn = Some(Box::new(move || -> i32 {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.portal_call_depth
-            }));
-            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| unsafe {
-                *depth_ptr += delta;
-            }));
-            ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.unique_id_for_greenkey(jd_no, greenkey)
-            }));
-            ctx.current_call_id_fn = Some(Box::new(move || -> u64 {
-                let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.call_ids.last().copied().unwrap_or(0)
-            }));
-            ctx.portal_trace_push_fn = Some(Box::new(move |jd, key, pos| {
-                Self::push_portal_trace_position_into(positions_ptr, jd, key, pos);
-            }));
-        }
+        // pyjitpl.py `self.metainterp` on the walker's history: one
+        // back-pointer instead of seven `Box<dyn Fn>` allocations per
+        // attempt (`opimpl_jit_merge_point` reads these live).
+        self.bind_tracing_metainterp();
         self.pending_green_key = Some(green_key);
         self.staticdata.on_trace_start(green_key);
         BackEdgeAction::StartedTracing
@@ -17260,7 +17246,12 @@ impl<M: Clone> MetaInterp<M> {
         self.force_finish_trace = source_jct.retraced_count.get()
             & majit_backend::JitCellToken::FORCE_BRIDGE_SEGMENTING
             != 0;
-        let mut ctx = crate::trace_ctx::TraceCtx::new(recorder, green_key, self.staticdata.clone());
+        let mut ctx = crate::trace_ctx::TraceCtx::new_with_cpu(
+            recorder,
+            green_key,
+            self.staticdata.clone(),
+            std::sync::Arc::clone(&self.cpu),
+        );
         if let Some(index) = source_jitdriver_index {
             let descriptor = self
                 .staticdata
@@ -17283,7 +17274,7 @@ impl<M: Clone> MetaInterp<M> {
         let jd_no = source_jitdriver_index.unwrap_or(self.active_jitdriver_sd.unwrap_or(0));
         ctx.set_trace_limit(self.warm_state_for_driver(jd_no).trace_limit() as usize);
         ctx.callinfocollection = self.callinfocollection();
-        self.tracing = Some(Box::new(ctx));
+        self.tracing = Some(ctx);
         self.arm_portal_trace_positions();
         let self_ptr = self as *const Self as *const ();
         let positions_ptr = std::ptr::addr_of_mut!(self.portal_trace_positions) as *mut ();
@@ -22465,7 +22456,7 @@ impl SharedLiveness {
 pub(crate) struct LivenessCache {
     source_id: usize,
     generation: u64,
-    bytes: std::sync::Arc<[u8]>,
+    bytes: Option<std::sync::Arc<[u8]>>,
 }
 
 impl Default for LivenessCache {
@@ -22473,7 +22464,7 @@ impl Default for LivenessCache {
         Self {
             source_id: 0,
             generation: 0,
-            bytes: std::sync::Arc::<[u8]>::from([]),
+            bytes: None,
         }
     }
 }
@@ -22483,16 +22474,16 @@ impl LivenessCache {
     pub(crate) fn slice<'a>(&'a mut self, shared: &SharedLiveness) -> &'a [u8] {
         let id = shared.identity();
         let generation = shared.generation();
-        if self.source_id != id || self.generation != generation {
+        if self.bytes.is_none() || self.source_id != id || self.generation != generation {
             self.refresh(shared, id, generation);
         }
-        &self.bytes
+        self.bytes.as_deref().unwrap_or(&[])
     }
 
     #[cold]
     #[inline(never)]
     fn refresh(&mut self, shared: &SharedLiveness, id: usize, generation: u64) {
-        self.bytes = shared.snapshot_arc();
+        self.bytes = Some(shared.snapshot_arc());
         self.source_id = id;
         self.generation = generation;
     }

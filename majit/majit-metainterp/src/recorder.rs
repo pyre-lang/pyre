@@ -328,7 +328,7 @@ pub struct Trace {
     /// per input arg (`from_bound_inputarg` carries the `Rc<InputArg>`
     /// directly), and the same `Rc<InputArg>` flows through `into_parts` /
     /// `from_oprc` into `TreeLoop.inputargs` unchanged.
-    inputargs: Box<Vec<InputArgRc>>,
+    inputargs: Vec<InputArgRc>,
     /// `opencoder.py Trace.__init__(max_num_inputargs)` reserved prefix.
     /// The byte stream's `_start` / `_count` / `_index` baseline; live
     /// `inputargs` may be shorter when a bridge drops dead fail args.
@@ -373,7 +373,7 @@ pub struct Trace {
     /// Value-producing FrontendOps, dense in box id after the inputarg
     /// prefix. Append-only: index = box id - prefix. `OpRef.raw()` for a
     /// front-end value op *is* that box id.
-    value_slots: Box<Vec<ValueSlot>>,
+    value_slots: Vec<ValueSlot>,
     /// Per-compile keepalive for the boxes this trace mints; `get_iter_for_optimizer` hands the same arena to the
     /// optimizer. `opencoder.py` boxes are GC objects; this arena is their owner here.
     pub(crate) arena: Rc<CompileArena>,
@@ -625,7 +625,7 @@ impl Trace {
     pub fn new() -> Self {
         Trace {
             ops: Vec::new(),
-            inputargs: Box::new(Vec::new()),
+            inputargs: Vec::new(),
             max_num_inputargs: 0,
             op_count: 0,
             box_count: 0,
@@ -635,7 +635,7 @@ impl Trace {
             pending_quasi_descrs: Vec::new(),
             trb: None,
             slots: Vec::new(),
-            value_slots: Box::new(Vec::new()),
+            value_slots: Vec::new(),
             arena: CompileArena::new(),
             inputarg_heapc: Vec::new(),
             young_ref_slots: RefCell::new(Vec::new()),
@@ -703,12 +703,13 @@ impl Trace {
         }
         let n = self.max_num_inputargs;
         let mut trb = TraceRecordBuffer::new(n, metainterp_sd);
-        trb.set_inputargs(
+        let mut inputargs = Vec::with_capacity(self.inputargs.len());
+        inputargs.extend(
             self.inputargs
                 .iter()
-                .map(|ia| InputArg::from_type(ia.tp.get(), ia.index))
-                .collect(),
+                .map(|ia| InputArg::from_type(ia.tp.get(), ia.index)),
         );
+        trb.set_inputargs(inputargs);
         self.trb = Some(Box::new(trb));
         self.ensure_const_ptr_area();
     }
@@ -2277,7 +2278,7 @@ impl Trace {
         self.materialize_into_ops();
         // `History.set_inputargs` already stores the hole-filtered list
         // (`initialize_state_from_guard_failure` drops dead failargs).
-        (self.inputargs.as_ref().clone(), self.ops.clone())
+        (self.inputargs.clone(), self.ops.clone())
     }
 
     pub fn into_parts(mut self) -> (Vec<InputArgRc>, Vec<OpRc>) {
@@ -2285,7 +2286,7 @@ impl Trace {
         // stream, not a `Vec<Op>` that an earlier `materialize_into_ops`
         // may have filled before `close_loop` recorded JUMP.
         self.materialize_into_ops();
-        (*self.inputargs, self.ops)
+        (self.inputargs, self.ops)
     }
 
     /// Materialize the history's live input box list without consuming it.
@@ -2295,7 +2296,7 @@ impl Trace {
     /// retains its original position in the recorder's reserved coordinate
     /// space.  This is the pre-`into_parts` view used while closing a bridge.
     pub fn live_inputargs_cloned(&self) -> Vec<InputArgRc> {
-        self.inputargs.as_ref().clone()
+        self.inputargs.clone()
     }
 
     /// Convenience: consume the recorder and produce a `TreeLoop`.

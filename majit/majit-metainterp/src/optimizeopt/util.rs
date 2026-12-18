@@ -87,8 +87,27 @@ impl Hash for ArgsKey {
 /// not independent snapshots. Clone retains that identity and its roots.
 /// Collection updates only the independently owned Const slots, never this
 /// map through a borrowed TraceCtx/Optimizer. No GC-time clear or rehash.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct ArgsDict(RefCell<Option<Rc<RefCell<indexmap::IndexMap<ArgsKey, CachedConst>>>>>);
+
+impl Clone for ArgsDict {
+    fn clone(&self) -> Self {
+        {
+            let slot = self.0.borrow();
+            if let Some(rc) = slot.as_ref() {
+                return ArgsDict(RefCell::new(Some(Rc::clone(rc))));
+            }
+        }
+        // `compile.py` / `optimizer.py` share one dict. A Default-empty
+        // TraceCtx has no map until the first clone or insert; cloning
+        // installs that identity so later inserts stay shared.
+        let mut slot = self.0.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Rc::new(RefCell::new(indexmap::IndexMap::new())));
+        }
+        ArgsDict(RefCell::new(slot.clone()))
+    }
+}
 
 impl std::fmt::Debug for ArgsDict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

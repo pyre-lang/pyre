@@ -365,6 +365,26 @@ pub struct AbortedWalkImage {
     pub banks: Vec<crate::BlackholeAbortBanks>,
 }
 
+/// Fn-pointer view of `pyjitpl.py` `self.metainterp` for a walker that
+/// holds `&TraceCtx` only. Each hook is a `fn` item from
+/// `impl<M> MetaInterp<M>`, so binding does not heap-allocate.
+#[derive(Clone, Copy)]
+pub(crate) struct TraceMetaHooks {
+    pub meta: *const (),
+    pub has_compiled_targets: fn(*const (), u64) -> bool,
+    pub compiled_key_for_greens: fn(*const (), &(Vec<i64>, Vec<i64>, Vec<i64>)) -> Option<u64>,
+    pub portal_call_depth: fn(*const ()) -> i32,
+    pub adjust_portal_call_depth: fn(*const (), i32),
+    pub unique_id_for_greenkey: fn(*const (), usize, &crate::pyjitpl::PortalGreenKey) -> u64,
+    pub current_call_id: fn(*const ()) -> u64,
+    pub portal_trace_push: fn(
+        *const (),
+        usize,
+        Option<crate::pyjitpl::PortalGreenKey>,
+        crate::recorder::TracePosition,
+    ),
+}
+
 /// Tracing context: wraps the recorder Trace with a convenience API.
 ///
 /// The interpreter uses this during trace recording to:
@@ -544,10 +564,16 @@ pub struct TraceCtx {
     /// already has compiled targets.  A close carrying this JUMPs into the existing
     /// loop instead of compiling a new one, and is read-and-cleared by the driver.
     pub(crate) close_jump_into_key: Option<u64>,
+    /// `pyjitpl.py` `self.metainterp` for a walker that holds `&TraceCtx` only.
+    /// Set after this ctx is stored in `MetaInterp.tracing`. Fn pointers,
+    /// not `Box<dyn Fn>`, so a primary attempt does not heap-allocate seven
+    /// closures (`opimpl_jit_merge_point`).
+    pub(crate) meta_hooks: Option<TraceMetaHooks>,
     /// pyjitpl.py reached_loop_header parity: callback to check
     /// has_compiled_targets(ptoken) for a given green key. Bridge traces
     /// skip loop headers without compiled targets. Live lookup (not snapshot)
     /// matches RPython's get_procedure_token(greenboxes) + has_compiled_targets.
+    /// Tests and dispatch fixtures set this; production binds [`Self::metainterp`].
     pub has_compiled_targets_fn: Option<Box<dyn Fn(u64) -> bool>>,
     /// pyjitpl.py `ptoken = self.get_procedure_token(greenboxes)` for the
     /// greens of the merge point just reached, in the same `(ints, refs,
@@ -1235,6 +1261,40 @@ impl TraceCtx {
         HeapCacheViewMut::new(&mut self.heap_cache, &mut self.recorder)
     }
 
+    /// `pyjitpl.py` `self.metainterp` — the owner that stored this ctx in
+    /// `tracing`. Walkers that cannot borrow MetaInterp call through here.
+    pub(crate) fn bind_meta_hooks(&mut self, hooks: TraceMetaHooks) {
+        self.meta_hooks = Some(hooks);
+    }
+
+    /// pyjitpl.py `MetaInterp.has_compiled_targets`.
+    pub fn has_compiled_targets(&self, green_key: u64) -> bool {
+        if let Some(f) = &self.has_compiled_targets_fn {
+            return f(green_key);
+        }
+        self.meta_hooks
+            .is_some_and(|h| (h.has_compiled_targets)(h.meta, green_key))
+    }
+
+    /// pyjitpl.py `MetaInterp.get_procedure_token` / `compiled_key_for_greens`.
+    pub fn compiled_key_for_greens(&self, greens: &(Vec<i64>, Vec<i64>, Vec<i64>)) -> Option<u64> {
+        if let Some(f) = &self.compiled_key_for_greens_fn {
+            return f(greens);
+        }
+        self.meta_hooks
+            .and_then(|h| (h.compiled_key_for_greens)(h.meta, greens))
+    }
+
+    /// pyjitpl.py `self.metainterp.call_ids[-1]` at `debug_merge_point`.
+    pub fn current_call_id(&self) -> u64 {
+        if let Some(f) = &self.current_call_id_fn {
+            return f();
+        }
+        self.meta_hooks
+            .map(|h| (h.current_call_id)(h.meta))
+            .unwrap_or(0)
+    }
+
     /// pyjitpl.py `newframe` / `popframe` log half for a JitCodeMachine
     /// that cannot borrow `MetaInterp`. Forwards to the MetaInterp log.
     pub fn push_portal_trace_event(
@@ -1245,18 +1305,31 @@ impl TraceCtx {
     ) {
         if let Some(ref push) = self.portal_trace_push_fn {
             push(jd_no, green_key, pos);
+            return;
+        }
+        if let Some(h) = self.meta_hooks {
+            (h.portal_trace_push)(h.meta, jd_no, green_key, pos);
         }
     }
 
     /// pyjitpl.py `MetaInterp.portal_call_depth` sample.
     pub fn portal_call_depth(&self) -> i32 {
-        self.portal_call_depth_fn.as_ref().map(|f| f()).unwrap_or(0)
+        if let Some(f) = &self.portal_call_depth_fn {
+            return f();
+        }
+        self.meta_hooks
+            .map(|h| (h.portal_call_depth)(h.meta))
+            .unwrap_or(0)
     }
 
     /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1.
     pub fn adjust_portal_call_depth(&self, delta: i32) {
         if let Some(f) = &self.portal_call_depth_adjust_fn {
             f(delta);
+            return;
+        }
+        if let Some(h) = self.meta_hooks {
+            (h.adjust_portal_call_depth)(h.meta, delta);
         }
     }
 
@@ -1266,9 +1339,11 @@ impl TraceCtx {
         jd_no: usize,
         greenkey: &crate::pyjitpl::PortalGreenKey,
     ) -> u64 {
-        self.unique_id_for_greenkey_fn
-            .as_ref()
-            .map(|f| f(jd_no, greenkey))
+        if let Some(f) = &self.unique_id_for_greenkey_fn {
+            return f(jd_no, greenkey);
+        }
+        self.meta_hooks
+            .map(|h| (h.unique_id_for_greenkey)(h.meta, jd_no, greenkey))
             .unwrap_or(0)
     }
 
@@ -2580,12 +2655,26 @@ impl TraceCtx {
         green_key: u64,
         metainterp_sd: std::sync::Arc<crate::MetaInterpStaticData>,
     ) -> Self {
+        *Self::new_with_cpu(
+            recorder,
+            green_key,
+            metainterp_sd,
+            crate::cpu::default_cpu(),
+        )
+    }
+
+    pub(crate) fn new_with_cpu(
+        recorder: Trace,
+        green_key: u64,
+        metainterp_sd: std::sync::Arc<crate::MetaInterpStaticData>,
+        cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
+    ) -> Box<Self> {
         // pyjitpl.py `self.current_merge_points = []` at MetaInterp
         // init and again in `handle_guard_failure`. The first header
         // visit appends; a seed entry here made every scan look like a
         // prior visit and forced a length filter in
         // `same_greenkey`.
-        TraceCtx {
+        Box::new(TraceCtx {
             recorder,
             metainterp_sd,
             green_key,
@@ -2626,6 +2715,7 @@ impl TraceCtx {
             close_green_pc: None,
             close_typed_key: None,
             close_jump_into_key: None,
+            meta_hooks: None,
             heap_cache: HeapCache::new(),
             force_finish: false,
             last_traced_pc: 0,
@@ -2660,13 +2750,13 @@ impl TraceCtx {
             merge_point_resumed: false,
             walk_resume_pc: None,
             callinfocollection: None,
-            call_pure_results: crate::optimizeopt::util::args_dict(),
+            call_pure_results: crate::optimizeopt::util::ArgsDict::default(),
             trace_limit: DEFAULT_TRACE_LIMIT,
             snapshots: Vec::new(),
             resumekey_original_loop_token: None,
             cpu: None,
             cut_observer: None,
-            metainterp_cpu: crate::cpu::default_cpu(),
+            metainterp_cpu: cpu,
             bridge_exception_resume_prepared: false,
             bridge_exception_source_pc: None,
             bridge_exception_source_jitcode: None,
@@ -2684,116 +2774,26 @@ impl TraceCtx {
             bridge_source_is_exception_guard: false,
             bridge_replay_incomplete: false,
             trace_continuation_suspended: std::cell::Cell::new(false),
-        }
+        })
     }
 
-    /// Create a TraceCtx with a structured green key.
+    /// Create a TraceCtx with a structured green key. Production starts
+    /// set the key with `set_green_key_values` after building the ctx.
+    #[cfg(test)]
     pub(crate) fn with_green_key(
         recorder: Trace,
         green_key: u64,
         green_key_values: GreenKey,
         metainterp_sd: std::sync::Arc<crate::MetaInterpStaticData>,
     ) -> Self {
-        TraceCtx {
+        let mut ctx = Self::new_with_cpu(
             recorder,
-            metainterp_sd,
             green_key,
-            jitcell: None,
-            root_green_key: green_key,
-            green_key_code: majit_ir::RetainedGreens::default(),
-            green_key_pc: 0,
-            green_key_code_fallback: 0,
-            root_green_key_code: majit_ir::RetainedGreens::default(),
-            root_green_key_pc: 0,
-            root_green_key_code_fallback: 0,
-            inline_frames: Vec::new(),
-            green_key_values: Some(green_key_values),
-            driver_descriptor: None,
-            virtualizable_boxes: None,
-            virtualizable_live_null_slots: None,
-            virtualizable_info: None,
-            embedded_array_parent_descrs: Vec::new(),
-            virtualizable_array_lengths: None,
-            virtualizable_heap_ptr: None,
-            virtualizable_heap_root: None,
-            raw_vable_base_escape_pending: false,
-            header_pc: 0,
-            cut_inner_green_key: None,
-            inline_loop_abort_pending: false,
-            recursive_call_assembler_pending: None,
-            current_merge_points: Vec::new(),
-            header_greens: None,
-            close_greens: None,
-            live_portal_greens: None,
-            portal_green_regs_i: Vec::new(),
-            portal_green_regs_r: Vec::new(),
-            portal_green_regs_f: Vec::new(),
-            portal_red_regs_i: Vec::new(),
-            portal_red_regs_r: Vec::new(),
-            portal_red_regs_f: Vec::new(),
-            live_portal_reds: None,
-            close_green_pc: None,
-            close_typed_key: None,
-            close_jump_into_key: None,
-            heap_cache: HeapCache::new(),
-            force_finish: false,
-            last_traced_pc: 0,
-            initial_inputarg_consts: vec![],
-            walk_final_pc: None,
-            last_mp_green_pc: None,
-            abort_after_panic: false,
-            symbolic_residual_abort: false,
-            deterministic_bridge_abort: false,
-            aborted_framestack: None,
-            aborted_walk: None,
-            walk_final_reds: Vec::new(),
-            close_jump_boxes: None,
-            close_scalar_values: None,
-            close_ref_scalar_values: None,
-            walk_finish_values: Vec::new(),
-            pending_guard_not_invalidated_pc: None,
-            forced_virtualizable: None,
-            has_compiled_targets_fn: None,
-            compiled_key_for_greens_fn: None,
-            is_bridge_trace: false,
-            reads_module_global: false,
-            bridge_target_header_pc: None,
-            portal_call_depth_fn: None,
-            portal_call_depth_adjust_fn: None,
-            unique_id_for_greenkey_fn: None,
-            current_call_id_fn: None,
-            portal_trace_push_fn: None,
-            seen_loop_header_for_jdindex: -1,
-            seen_loop_header_jit_pc: None,
-            bridge_resume_at_position: false,
-            merge_point_resumed: false,
-            walk_resume_pc: None,
-            callinfocollection: None,
-            call_pure_results: crate::optimizeopt::util::args_dict(),
-            trace_limit: DEFAULT_TRACE_LIMIT,
-            snapshots: Vec::new(),
-            resumekey_original_loop_token: None,
-            cpu: None,
-            cut_observer: None,
-            metainterp_cpu: crate::cpu::default_cpu(),
-            bridge_exception_resume_prepared: false,
-            bridge_exception_source_pc: None,
-            bridge_exception_source_jitcode: None,
-            bridge_exception_resume_pc: None,
-            bridge_exception_resume_jitcode: None,
-            bridge_saved_exc_op: None,
-            replace_frames: None,
-            virtualref_boxes: Vec::new(),
-            liveness_cache: crate::pyjitpl::LivenessCache::default(),
-            bridge_inline_carrier: None,
-            active_bridge_inline_carrier: None,
-            bridge_reg_indices: None,
-            bridge_virtual_ops: Vec::new(),
-            bridge_resume_data: None,
-            bridge_source_is_exception_guard: false,
-            bridge_replay_incomplete: false,
-            trace_continuation_suspended: std::cell::Cell::new(false),
-        }
+            metainterp_sd,
+            crate::cpu::default_cpu(),
+        );
+        ctx.green_key_values = Some(green_key_values);
+        *ctx
     }
 
     /// Stash the decoded inline-callee carrier for the bridge currently

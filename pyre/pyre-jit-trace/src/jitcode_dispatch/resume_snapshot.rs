@@ -42,6 +42,19 @@ pub(crate) fn walked_snapshot_jitcode<Sym: WalkSym>(
     if index < 0 {
         return None;
     }
+    let snapshot_sym = ctx.fbw_mode.snapshot_sym;
+    if !snapshot_sym.is_null() {
+        let sym = unsafe { &*snapshot_sym };
+        if !sym.jitcode().is_null() {
+            let jc = unsafe { &*sym.jitcode() };
+            if jc.index == index {
+                return Some(crate::state::JitCode {
+                    index,
+                    payload: std::sync::Arc::clone(&jc.payload),
+                });
+            }
+        }
+    }
     let payload = crate::state::pyjitcode_for_jitcode_index(index)?;
     Some(crate::state::JitCode { index, payload })
 }
@@ -99,9 +112,18 @@ fn after_pops_of_trailing_live_uncached(
     {
         return None;
     }
-    payload
-        .decoded_ops()
-        .iter()
+    let ops = payload.decoded_ops();
+    if let Ok(i) = ops.binary_search_by_key(&jit_pc, |op| op.pc)
+        && i > 0
+    {
+        let prev = &ops[i - 1];
+        if prev.opname.starts_with("residual_call")
+            && trailing_live_marker(payload, prev.pc) == Some(jit_pc)
+        {
+            return preceding_live_marker(payload, prev.pc);
+        }
+    }
+    ops.iter()
         .find(|op| {
             op.opname.starts_with("residual_call")
                 && trailing_live_marker(payload, op.pc) == Some(jit_pc)
@@ -794,22 +816,33 @@ pub(crate) fn resume_pc_skip_last_exception_prefix(payload: &crate::PyJitCode, p
 
 /// The last `-live-` at or before `op_pc`.
 fn live_marker_at_or_before(payload: &crate::PyJitCode, op_pc: usize) -> Option<usize> {
-    payload
-        .decoded_ops()
+    if let Some(op) = payload.decoded_op_at(op_pc)
+        && op.opname == "live"
+    {
+        return Some(op.pc);
+    }
+    if let Some(marker) = preceding_live_marker(payload, op_pc) {
+        return Some(marker);
+    }
+    let ops = payload.decoded_ops();
+    let end = ops.partition_point(|op| op.pc <= op_pc);
+    ops[..end]
         .iter()
-        .take_while(|op| op.pc <= op_pc)
-        .filter(|op| op.opname == "live")
-        .last()
+        .rev()
+        .find(|op| op.opname == "live")
         .map(|op| op.pc)
 }
 
 /// Whether a `jit_merge_point` sits in `[op_pc, marker)`.
 fn merge_point_between(payload: &crate::PyJitCode, op_pc: usize, marker: usize) -> bool {
-    payload
-        .decoded_ops()
+    if marker <= op_pc {
+        return false;
+    }
+    let ops = payload.decoded_ops();
+    let start = ops.partition_point(|op| op.pc < op_pc);
+    let end = ops.partition_point(|op| op.pc < marker);
+    ops[start..end]
         .iter()
-        .skip_while(|op| op.pc < op_pc)
-        .take_while(|op| op.pc < marker)
         .any(|op| op.opname == "jit_merge_point")
 }
 
@@ -933,20 +966,34 @@ fn forward_snapshot_py_pc(jitcode_index: u32, pc: u32) -> Result<u32, DispatchEr
     }
     let payload = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32)
         .ok_or(DispatchError::GuardResumeCoordinateUnavailable { pc: pc as usize })?;
+    forward_snapshot_py_pc_on(&payload, jitcode_index, pc)
+}
+
+fn forward_snapshot_py_pc_on(
+    payload: &crate::PyJitCode,
+    jitcode_index: u32,
+    pc: u32,
+) -> Result<u32, DispatchError> {
+    if pc == majit_ir::resumedata::NO_JITCODE_PC as u32 {
+        return Ok(u32::MAX);
+    }
     // A level with no Python code object has no Python pc, and so no entry in
     // a table keyed by one. Helper bodies and `descr_call`'s tail
     // (`crate::ctor_continuation`) are such levels; `u32::MAX` is the same
     // "no coordinate" answer the sentinel arm above gives, and what every
     // reader of this field already treats as absent.
-    if payload.code_ptr.is_null()
-        || crate::state::jitcode_is_transparent_helper(jitcode_index as i32)
-    {
+    // `jitcode_is_transparent_helper` requires `code_ptr.is_null()`, so a
+    // non-null payload never takes that arm (`||` short-circuits on null).
+    if payload.code_ptr.is_null() {
         return Ok(u32::MAX);
     }
     // Same reconstruction rebuild uses (`resume_py_pc_for_jitcode_word`): a
     // trailing `-live-` after a Python-call jitcode op is the CALL's
     // fallthrough, not the containing CALL / cache word.
-    Ok(crate::py_coord::resume_py_pc_for_jitcode_word(jitcode_index as i32, pc as i32) as u32)
+    Ok(
+        crate::py_coord::resume_py_pc_for_jitcode_word_on(payload, jitcode_index as i32, pc as i32)
+            as u32,
+    )
 }
 
 fn snapshot_typed_ref(value: OpRef) -> Option<OpRef> {
@@ -1006,10 +1053,21 @@ pub(crate) fn publish_frame_array_slots_for_snapshot<Sym: WalkSym>(
     live_ref_colors: &[u32],
     async_force_result_slot: Option<usize>,
     async_force_result_color: Option<u8>,
-) -> Vec<(usize, Option<OpRef>)> {
+    saved: &mut Vec<(usize, Option<OpRef>)>,
+) {
     let nvs = crate::virtualizable_gen::NUM_VABLE_SCALARS;
     let stack_end = nlocals + depth;
-    let mut saved = Vec::with_capacity(stack_end);
+    saved.clear();
+    saved.reserve(stack_end);
+    let mut live_ref = [false; 256];
+    for &color in live_ref_colors {
+        if let Some(slot) = live_ref.get_mut(color as usize) {
+            *slot = true;
+        }
+    }
+    let mut hole = [false; 256];
+    let mut hole_live_null = [false; 256];
+    let mut any_hole = false;
     for slot in 0..stack_end {
         let vable_index = nvs + slot;
         saved.push((vable_index, ctx.trace_ctx.virtualizable_box_at(vable_index)));
@@ -1033,6 +1091,12 @@ pub(crate) fn publish_frame_array_slots_for_snapshot<Sym: WalkSym>(
             value = Some(existing);
         }
         if value.is_none() && slot >= nlocals {
+            if slot < 256 {
+                hole[slot] = true;
+                hole_live_null[slot] = live_null;
+                any_hole = true;
+                continue;
+            }
             // A pcdep Ref register may fill a hole. A ConstPtr(NULL) fills
             // only a stored live NULL (`PUSH_NULL`); a color the `-live-`
             // bitmap marks dead (`get_list_of_active_boxes`) must not.
@@ -1040,7 +1104,7 @@ pub(crate) fn publish_frame_array_slots_for_snapshot<Sym: WalkSym>(
                 if bank == 1
                     && mapped as usize == slot
                     && Some(color as u8) != async_force_result_color
-                    && live_ref_colors.contains(&(color as u32))
+                    && live_ref.get(color as usize).copied().unwrap_or(false)
                 {
                     if let Some(reg) = ctx
                         .registers_r
@@ -1060,11 +1124,42 @@ pub(crate) fn publish_frame_array_slots_for_snapshot<Sym: WalkSym>(
                 .set_virtualizable_box_at(vable_index, OpRef::NONE);
         }
     }
+    if any_hole {
+        for &(bank, color, mapped) in pcdep_entries {
+            let s = mapped as usize;
+            if bank != 1 || s >= stack_end || s >= 256 || !hole[s] {
+                continue;
+            }
+            if Some(color as u8) == async_force_result_color {
+                continue;
+            }
+            if !live_ref.get(color as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(reg) = ctx
+                .registers_r
+                .get(color as usize)
+                .and_then(|v| snapshot_stack_box(v, hole_live_null[s]))
+            {
+                ctx.trace_ctx.set_virtualizable_box_at(nvs + s, reg);
+                hole[s] = false;
+            }
+        }
+        for slot in nlocals..stack_end.min(256) {
+            if !hole[slot] {
+                continue;
+            }
+            let existing = saved[slot].1.unwrap_or(OpRef::NONE);
+            if !const_ptr_is_null(existing) {
+                ctx.trace_ctx
+                    .set_virtualizable_box_at(nvs + slot, OpRef::NONE);
+            }
+        }
+    }
     debug_assert!(
         ctx.trace_ctx
             .virtualizable_boxes_declared_through(stack_end)
     );
-    saved
 }
 
 /// `valuestackdepth` currently in `virtualizable_boxes` — the last
@@ -1121,6 +1216,7 @@ struct CaptureScratch<'a> {
     vref: Vec<majit_metainterp::recorder::SnapshotTagged>,
     stack_sync: Vec<(usize, OpRef)>,
     saved_shadow: Vec<(usize, Option<OpRef>)>,
+    live_ref: Vec<u32>,
 }
 
 impl<'a> CaptureScratch<'a> {
@@ -1133,6 +1229,7 @@ impl<'a> CaptureScratch<'a> {
             vref: std::mem::take(&mut s.snapshot_vref),
             stack_sync: std::mem::take(&mut s.snapshot_stack_sync),
             saved_shadow: std::mem::take(&mut s.snapshot_saved_shadow),
+            live_ref: std::mem::take(&mut s.snapshot_live_ref),
         }
     }
 }
@@ -1144,12 +1241,14 @@ impl Drop for CaptureScratch<'_> {
         self.vref.clear();
         self.stack_sync.clear();
         self.saved_shadow.clear();
+        self.live_ref.clear();
         let mut s = self.session.borrow_mut();
         s.snapshot_active = std::mem::take(&mut self.active);
         s.snapshot_vable = std::mem::take(&mut self.vable);
         s.snapshot_vref = std::mem::take(&mut self.vref);
         s.snapshot_stack_sync = std::mem::take(&mut self.stack_sync);
         s.snapshot_saved_shadow = std::mem::take(&mut self.saved_shadow);
+        s.snapshot_live_ref = std::mem::take(&mut self.live_ref);
     }
 }
 
@@ -1987,6 +2086,11 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
             // condition. Specialization and after-residual guards keep the
             // marker construction below so encoder banks and decoder
             // liveness stay on one coordinate.
+            let op_live = crate::state::op_live();
+            let op_pc_decodable = walked_owned
+                .payload
+                .jitcode
+                .can_decode_live_vars(op_pc, op_live);
             let guard_jitcode_pc: i32 = if let Some(carried) = scope.carried_resume_jit_pc {
                 // Bridge-entry flavor guard: re-carry the source guard's own
                 // resume word verbatim (see `GuardCaptureScope`).  It is a
@@ -1995,7 +2099,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 carried as i32
             } else if !after_residual_call
                 && matches!(
-                    ctx.trace_ctx.last_guard_opcode(),
+                    last_guard,
                     Some(
                         OpCode::GuardValue
                             | OpCode::GuardClass
@@ -2030,12 +2134,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // A mid-opcode GuardClass on `inline_call` / `int_sub_jump_if_ovf`
                 // must keep orgpc so leftover-fill does not treat the
                 // adjacent after-pops `-live-` as opcode-entry.
-                let op_live = crate::state::op_live();
-                if (&walked_owned)
-                    .payload
-                    .jitcode
-                    .can_decode_live_vars(op_pc, op_live)
-                {
+                if op_pc_decodable {
                     op_pc as i32
                 } else {
                     let live_before_decodable = ctx.live_before_jit_pc != usize::MAX
@@ -2115,14 +2214,13 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // a guard resumes at the `-live-` before it,
                 // `generate_guard(resumepc=orgpc)` (`pyjitpl.py`).
                 let payload = &walked_owned.payload;
-                let op_live = crate::state::op_live();
                 // `generate_guard(resumepc=orgpc)`: GuardNoOverflow on
                 // `int_sub_jump_if_ovf` / the inlined BINARY_SUBTRACT call
                 // resumes at that op. `get_list_of_active_boxes` reads the
                 // adjacent `-live-` (`flatten.py` / `rewrite_op_int_sub_ovf`).
                 // The opcode-entry twin is only for a guard whose own pc is
                 // not a decode startpoint.
-                if payload.jitcode.can_decode_live_vars(op_pc, op_live) {
+                if op_pc_decodable {
                     op_pc as i32
                 } else {
                     // A guard in the shared dispatch-loop head resumes at that
@@ -2158,26 +2256,34 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     resume_pc_past_call_pops(&walked_owned.payload, op_pc, guard_jitcode_pc);
                 resume_pc_past_last_exception(&walked_owned.payload, op_pc, past_pops)
             };
-            let liveness_py_pc = py_pc;
             let payload = &walked_owned.payload;
-            let resolved = payload
-                .resolve_resume_pc_with_jitcode_pc(guard_jitcode_pc, crate::state::op_live());
+            let resolved = payload.resolve_resume_pc_with_jitcode_pc(guard_jitcode_pc, op_live);
             let Some(resolved_offset) = resolved else {
                 return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc });
             };
+            let all_liveness = crate::state::liveness_info_snapshot();
             // `get_list_of_active_boxes` covers jitcode REGISTERS only.
             // Frame-array state is `virtualizable_boxes` for the portal
             // (`_add_virtualizable`): every slot `0..valuestackdepth`, taken
             // from the tracer's current values, independent of `-live-`.
-            let saved_shadow: Vec<(usize, Option<OpRef>)> = if sym.owns_virtualizable_shadow() {
-                let maps = crate::state::bridge_semantic_maps_at_with_jitcode_pc(
-                    jitcode_index as i32,
-                    Some(liveness_py_pc as i32),
-                    guard_jitcode_pc,
-                );
-                let banks = crate::state::frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
-                    jitcode_index as i32,
-                    guard_jitcode_pc,
+            if sym.owns_virtualizable_shadow() {
+                let overlay_pcdep: Vec<(u8, u16, u16)> = if guard_jitcode_pc >= 0
+                    && payload
+                        .jitcode
+                        .can_decode_live_vars(guard_jitcode_pc as usize, op_live)
+                {
+                    payload
+                        .pcdep_for_jitcode_pc(guard_jitcode_pc as usize)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                crate::state::fill_live_ref_bank_at(
+                    payload,
+                    resolved_offset,
+                    op_live,
+                    &all_liveness,
+                    &mut scratch.live_ref,
                 );
                 let nlocals = sym.nlocals();
                 // Operand depth for the capture-only array overlay. Cap at
@@ -2189,25 +2295,22 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // can be 0 there, which would leave TOS outside `0..stack_end`
                 // so a ConstPtr(NULL) hole survives into
                 // `write_from_resume_data_partial`.
-                let twin_depth = {
-                    let jc = &walked_owned;
-                    if jc.payload.code_ptr.is_null() {
-                        (sym.valuestackdepth() as usize).saturating_sub(nlocals)
-                    } else {
-                        match resume_depth_twin {
-                            Some(d) => d as usize,
-                            None => crate::liveness::liveness_for(jc.payload.code_ptr)
-                                .depth_at_py_pc()
-                                .get(py_pc as usize)
-                                .copied()
-                                .map(|d| d as usize)
-                                .unwrap_or_else(|| {
-                                    (sym.valuestackdepth() as usize).saturating_sub(nlocals)
-                                }),
-                        }
+                let twin_depth = if payload.code_ptr.is_null() {
+                    (sym.valuestackdepth() as usize).saturating_sub(nlocals)
+                } else {
+                    match resume_depth_twin {
+                        Some(d) => d as usize,
+                        None => crate::liveness::liveness_for(payload.code_ptr)
+                            .depth_at_py_pc()
+                            .get(py_pc as usize)
+                            .copied()
+                            .map(|d| d as usize)
+                            .unwrap_or_else(|| {
+                                (sym.valuestackdepth() as usize).saturating_sub(nlocals)
+                            }),
                     }
                 };
-                let span = crate::state::pcdep_ref_stack_span(nlocals, &maps.pcdep_entries);
+                let span = crate::state::pcdep_ref_stack_span(nlocals, &overlay_pcdep);
                 // Walk `valuestackdepth` can sit below the resume `-live-`
                 // (the walker already popped a named TOS the marker still
                 // holds in `registers_r`). Floor at the pcdep span so every
@@ -2216,10 +2319,15 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 let depth = snapshot_stack_publish_limit(ctx.trace_ctx, nlocals + twin_depth)
                     .saturating_sub(nlocals)
                     .max(span);
-                let residual_op = crate::jitcode_runtime::decode_op_at(
-                    walked_owned.payload.jitcode.code.as_slice(),
-                    op_pc,
-                );
+                let residual_op = if after_residual_call
+                    && last_guard == Some(OpCode::GuardNotForced)
+                {
+                    payload.decoded_op_at(op_pc).cloned().or_else(|| {
+                        crate::jitcode_runtime::decode_op_at(payload.jitcode.code.as_slice(), op_pc)
+                    })
+                } else {
+                    None
+                };
                 let residual_result_argcode = residual_op.as_ref().map(|op| op.result_argcode());
                 let async_force_result_slot = self::async_force_result_slot(
                     last_guard,
@@ -2233,8 +2341,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 // image back.
                 let async_force_result_color = if async_force_result_slot.is_some() {
                     residual_op.as_ref().and_then(|op| {
-                        walked_owned
-                            .payload
+                        payload
                             .jitcode
                             .code
                             .as_slice()
@@ -2248,18 +2355,19 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     ctx,
                     nlocals,
                     depth,
-                    &maps.pcdep_entries,
-                    &banks.ref_,
+                    &overlay_pcdep,
+                    &scratch.live_ref,
                     async_force_result_slot,
                     async_force_result_color,
-                )
+                    &mut scratch.saved_shadow,
+                );
             } else {
-                Vec::new()
-            };
+                scratch.saved_shadow.clear();
+            }
             fill_vable_vref_into(ctx.trace_ctx, &mut scratch.vable, &mut scratch.vref);
-            for (idx, old) in saved_shadow {
-                if let Some(old) = old {
-                    ctx.trace_ctx.set_virtualizable_box_at(idx, old);
+            for (idx, old) in scratch.saved_shadow.iter() {
+                if let Some(old) = *old {
+                    ctx.trace_ctx.set_virtualizable_box_at(*idx, old);
                 }
             }
             let (entry_jitcode_pc, entry_twin) = if let Some(live_pc) =
@@ -2310,10 +2418,13 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 guard_jitcode_pc,
                 entry_jitcode_pc,
                 entry_twin,
+                &all_liveness,
+                op_live,
+                Some(resolved_offset),
                 &mut scratch.active,
             );
             let pc_word = resolved_offset as u32;
-            let forward_py_pc = forward_snapshot_py_pc(jitcode_index, pc_word)?;
+            let forward_py_pc = forward_snapshot_py_pc_on(payload, jitcode_index, pc_word)?;
             debug_assert_eq!(
                 ctx.trace_ctx.num_recorded_ops(),
                 ops_at_guard,
