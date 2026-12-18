@@ -2562,7 +2562,7 @@ fn init_dict_dict_pairtype(
 //         return s_dict.dictdef.read_value(position)
 //     getitem_SomeDict.can_only_throw = _dict_can_only_throw_keyerror
 
-fn dict_can_only_throw_keyerror(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
+pub(crate) fn dict_can_only_throw_keyerror(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
     match args_s.first() {
         Some(SomeValue::Dict(d)) => {
             if d.dictdef.custom_eq_hash() {
@@ -2575,7 +2575,7 @@ fn dict_can_only_throw_keyerror(args_s: &[SomeValue]) -> Option<Vec<BuiltinExcep
     }
 }
 
-fn dict_can_only_throw_nothing(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
+pub(crate) fn dict_can_only_throw_nothing(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
     match args_s.first() {
         Some(SomeValue::Dict(d)) => {
             if d.dictdef.custom_eq_hash() {
