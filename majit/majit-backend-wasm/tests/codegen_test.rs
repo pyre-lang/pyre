@@ -11207,11 +11207,13 @@ fn cond_call_n_reloads_when_effectinfo_cannot_collect() {
     );
 }
 
-/// x86/assembler.py `genop_guard_guard_nonnull_class` guards the class compare
-/// with `CMP(ptr, 1)`; sharing the GUARD_CLASS arm let a NULL receiver be
-/// decided by a read of linear-memory address 0, which on wasm does not trap.
+/// x86/assembler.py `genop_guard_guard_nonnull_class` is `CMP(ptr, 1)`,
+/// forward `JB` to the failure path, then `_cmp_guard_class`. The wasm
+/// shape is `$ok { $fail { eqz br_if 0; load; eq br_if 1 } exit }`: the
+/// class load sits after the null branch, and the exit body is emitted
+/// once.
 #[test]
-fn guard_nonnull_class_also_tests_for_null() {
+fn guard_nonnull_class_branches_on_null_before_the_class_load() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let build = |opcode: OpCode| {
@@ -11227,23 +11229,253 @@ fn guard_nonnull_class_also_tests_for_null() {
         ];
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
-        let (mut eqz, mut ors) = (0, 0);
+        let mut seq = Vec::new();
         count_operators(&bytes, |op| match op {
-            wasmparser::Operator::I64Eqz => eqz += 1,
-            wasmparser::Operator::I32Or => ors += 1,
+            wasmparser::Operator::I64Eqz => seq.push("eqz"),
+            wasmparser::Operator::BrIf { relative_depth } => {
+                seq.push(if *relative_depth == 0 {
+                    "br_if0"
+                } else if *relative_depth == 1 {
+                    "br_if1"
+                } else {
+                    "br_if"
+                });
+            }
+            wasmparser::Operator::I64Load32U { .. } => seq.push("load32"),
+            wasmparser::Operator::I64Eq => seq.push("eq"),
+            wasmparser::Operator::I64Ne => seq.push("ne"),
+            wasmparser::Operator::I32Or => seq.push("or"),
+            wasmparser::Operator::If { .. } => seq.push("if"),
             _ => {}
         });
-        (eqz, ors)
+        seq
     };
+    let class = build(OpCode::GuardClass);
+    assert!(
+        !class.iter().any(|s| *s == "eqz" || *s == "or"),
+        "GUARD_CLASS is the class compare alone: {class:?}"
+    );
+    assert!(
+        class.windows(2).any(|w| w == ["ne", "if"]),
+        "GUARD_CLASS still fails through `if`: {class:?}"
+    );
+
+    let gnc = build(OpCode::GuardNonnullClass);
+    assert!(
+        !gnc.iter().any(|s| *s == "or" || *s == "if"),
+        "GUARD_NONNULL_CLASS must not OR or open an `if`: {gnc:?}"
+    );
+    let eqz = gnc.iter().position(|s| *s == "eqz").expect("null test");
+    let br0 = gnc
+        .iter()
+        .position(|s| *s == "br_if0")
+        .expect("NULL -> $fail");
+    // The entry loader already used `i64.load32_u` for the Ref input.
+    let load = br0
+        + 1
+        + gnc[br0 + 1..]
+            .iter()
+            .position(|s| *s == "load32")
+            .expect("class load after the null branch");
+    let eq = gnc.iter().position(|s| *s == "eq").expect("class match");
+    let br1 = gnc
+        .iter()
+        .position(|s| *s == "br_if1")
+        .expect("match -> $ok");
+    assert!(
+        eqz < br0 && br0 < load && load < eq && eq < br1,
+        "eqz + br_if must precede the class load: {gnc:?}"
+    );
+}
+
+fn gnc_trace_bytes() -> Vec<u8> {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let ops = vec![
+        make_guard(
+            OpCode::GuardNonnullClass,
+            &[OpRef::input_arg_ref(0), OpRef::const_int(0x55)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]),
+    ];
+    let (bytes, _) = build_module(
+        &inputargs,
+        &ops,
+        Some(16),
+        &codegen::GuardGcTypeInfo::default(),
+    );
+    validate_wasm(&bytes);
+    bytes
+}
+
+fn run_gnc_trace(ptr: i64, class_at_off: Option<u32>, poison_at_off: Option<u32>) -> (i64, i64) {
+    const OBJ: usize = 0x100;
+    const OFF: usize = 16;
+    let bytes = gnc_trace_bytes();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).expect("generated trace should compile");
+    let mut store = Store::new(&engine, ());
+    let memory =
+        Memory::new(&mut store, MemoryType::new(1, None)).expect("test memory should allocate");
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &ptr.to_le_bytes(),
+        )
+        .unwrap();
+    if let Some(class) = class_at_off {
+        memory
+            .write(&mut store, OBJ + OFF, &class.to_le_bytes())
+            .unwrap();
+    }
+    if let Some(poison) = poison_at_off {
+        // Address `off` from a NULL pointer. Today's OR-form would load
+        // this word; the skip-the-load shape must not.
+        memory
+            .write(&mut store, OFF, &poison.to_le_bytes())
+            .unwrap();
+    }
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .expect("generated trace should instantiate");
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .expect("generated trace should execute");
+    let mut fail_index = [0; 8];
+    let mut slot0 = [0; 8];
+    memory.read(&store, 0, &mut fail_index).unwrap();
+    memory
+        .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut slot0)
+        .unwrap();
+    (i64::from_le_bytes(fail_index), i64::from_le_bytes(slot0))
+}
+
+/// A GNC on NULL exits the guard without reading `ptr+off`. A wrong class
+/// exits; the matching class falls through to Finish.
+#[test]
+fn guard_nonnull_class_null_wrong_and_matching_class() {
+    const OBJ: i64 = 0x100;
+    const CLASS: u32 = 0x55;
+    let (fail, spilled) = run_gnc_trace(0, None, Some(CLASS));
+    assert_eq!(fail, 0, "NULL must take the guard exit");
+    assert_eq!(spilled, 0, "NULL failarg is the pointer");
+
+    let (fail, spilled) = run_gnc_trace(OBJ, Some(0x11), None);
+    assert_eq!(fail, 0, "a wrong class must take the guard exit");
+    assert_eq!(spilled, OBJ);
+
+    let (fail, spilled) = run_gnc_trace(OBJ, Some(CLASS), None);
+    assert_eq!(fail, 1, "the matching class falls through to Finish");
+    assert_eq!(spilled, OBJ);
+}
+
+/// A GNC source guard of an inlined-bridge region uses the `$ok` enclosing
+/// frame the same way a failing `if` does: NULL enters the region, a
+/// matching class continues in the owner.
+#[test]
+fn guard_nonnull_class_source_of_inlined_bridge() {
+    const OBJ: i64 = 0x100;
+    const CLASS: i64 = 0x55;
+    const OFF: usize = 0;
+
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(10, false);
+    let label = Op::new(OpCode::Label, &[rb(OpRef::input_arg_ref(0))]);
+    label.setdescr(descr.clone());
+    let jump = Op::new(OpCode::Jump, &[rb(OpRef::input_arg_ref(0))]);
+    jump.setdescr(descr);
+    let owner_ops = vec![
+        label,
+        make_guard(
+            OpCode::GuardNonnullClass,
+            &[OpRef::input_arg_ref(0), OpRef::const_int(CLASS)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::const_int(0)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        jump,
+    ];
+    let region_finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(10))]);
+    region_finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(10))]);
+    let region_ops = vec![region_finish];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![InputArg::from_type_rc(Type::Ref, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("GNC region merges");
+    validate_wasm(&bytes);
+
+    let run = |ptr: i64, class_word: Option<u32>| {
+        let engine = Engine::default();
+        let module = Module::new(&engine, &bytes).expect("generated trace should compile");
+        let mut store = Store::new(&engine, ());
+        let memory =
+            Memory::new(&mut store, MemoryType::new(1, None)).expect("test memory should allocate");
+        memory
+            .write(
+                &mut store,
+                codegen::FRAME_SLOT_BASE as usize,
+                &ptr.to_le_bytes(),
+            )
+            .unwrap();
+        if let Some(class) = class_word {
+            memory
+                .write(&mut store, ptr as usize + OFF, &class.to_le_bytes())
+                .unwrap();
+        }
+        let mut linker = Linker::new(&engine);
+        linker.define("env", "memory", memory).unwrap();
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .expect("generated trace should instantiate");
+        instance
+            .get_typed_func::<i32, i32>(&store, "trace")
+            .unwrap()
+            .call(&mut store, 0)
+            .expect("generated trace should execute");
+        let mut fail_index = [0; 8];
+        memory.read(&store, 0, &mut fail_index).unwrap();
+        i64::from_le_bytes(fail_index)
+    };
+
     assert_eq!(
-        build(OpCode::GuardClass),
-        (0, 0),
-        "GUARD_CLASS is the class compare alone"
+        run(0, None),
+        2,
+        "NULL GNC must `br` into the region, whose Finish is fail index 2"
     );
     assert_eq!(
-        build(OpCode::GuardNonnullClass),
-        (1, 1),
-        "GUARD_NONNULL_CLASS ors in a null test"
+        run(OBJ, Some(CLASS as u32)),
+        1,
+        "matching class continues in the owner and hits GuardTrue(0)"
     );
 }
 
