@@ -7366,6 +7366,96 @@ impl<S: JitState> JitDriver<S> {
         self.discard_single_pass_resume();
     }
 
+    /// `pyjitpl.py MetaInterp.handle_guard_failure` after
+    /// `initialize_state_from_guard_failure`: a `SwitchToBlackhole` is
+    /// `run_blackhole_interp_to_cancel_tracing` →
+    /// `blackhole.py convert_and_run_from_pyjitpl` on the live framestack.
+    /// The applying reader has already stored the guard's deferred writes, so
+    /// the answer is a `PortalResume` from that stack, never `None`
+    /// (`ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply them
+    /// a second time).
+    fn cancel_applied_guard_resume_bridge(&mut self, state: &mut S, env: &S::Env) -> PortalResume {
+        self.attempt_mut()
+            .meta
+            .stage_abort_reason(crate::counters::ABORT_BRIDGE);
+        self.attempt_mut().meta.interpret_framestack_for_abort = true;
+        self.attempt_mut().meta.abort_trace(false);
+        if let Some(resume) = self.run_pending_abort_blackhole(state, env) {
+            self.finish_cancel_tracing_handoff(&resume, state, env);
+            return resume;
+        }
+        // Empty framestack: `convert_and_run_from_pyjitpl` has nothing to run.
+        // The pending fields are already on the heap. Ending the dispatch loop
+        // is the no-pc answer (`drive_pending_abort_blackhole` when a merge
+        // point reports no green pc).
+        self.clear_tracing_session_state();
+        self.attempt_mut().resume_data_result = None;
+        self.attempt_mut().last_bridge_is_exception_guard = false;
+        self.attempt_mut().meta.single_pass_finish = true;
+        state.recover_after_compiled_run();
+        PortalResume::DoneWithThisFrame(None)
+    }
+
+    /// Whether `rebuild_portal_framestack_from_resumedata` would fail, or
+    /// panic on a missing jitcode / live-count mismatch, from the guard's
+    /// rebuilt sections, the jitcode registry, and liveness alone. No
+    /// allocation, no heap write, no trace recording.
+    ///
+    /// `rebuild_portal_framestack_from_resumedata` returns false on a
+    /// negative section pc (`NO_JITCODE_PC`). An unregistered
+    /// `jitcode_index` panics (`jitcodes[pos] index error`); a live-register
+    /// count that disagrees with the encoded values asserts in
+    /// `consume_portal_resume_section`. Those three are properties of the
+    /// resume stream and the registry, so the bridge entry declines here
+    /// rather than applying and then aborting.
+    fn guard_resume_framestack_rebuild_decline(
+        &self,
+        descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
+        state: &S,
+        env: &S::Env,
+        target_pc: usize,
+    ) -> Option<GuardResumeDecline> {
+        // Same store aim `start_bridge_tracing` does before
+        // `rebuild_from_resumedata`, so the numbering split sees this
+        // driver's liveness.
+        self.republish_state_field_fvc();
+        let fd = descr_arc.as_fail_descr()?;
+        let storage = crate::resume::get_resumestorage(descr_arc);
+        let mut peek_meta = state.build_meta(target_pc, env);
+        let peek =
+            S::rebuild_from_resumedata(&mut peek_meta, fd.fail_arg_types(), storage.as_ref())?;
+        let op_live = self.attempt().meta.staticdata.op_live() as u8;
+        let liveness = self
+            .attempt()
+            .meta
+            .staticdata
+            .liveness_info()
+            .snapshot_arc();
+        for section in peek.frames.iter() {
+            let Some(index) = usize::try_from(section.jitcode_index).ok() else {
+                return Some(GuardResumeDecline::UnregisteredJitcode);
+            };
+            let Some(jitcode) = S::resolve_resume_jitcode(index)
+                .or_else(|| self.attempt().meta.staticdata.jitcode(index))
+            else {
+                return Some(GuardResumeDecline::UnregisteredJitcode);
+            };
+            let Ok(pc) = usize::try_from(section.pc) else {
+                return Some(GuardResumeDecline::NoResumeState);
+            };
+            let indices = crate::resume::read_frame_liveness_reg_indices(
+                &jitcode,
+                pc,
+                op_live,
+                liveness.as_ref(),
+            );
+            if indices.total_len() != section.values.len() {
+                return Some(GuardResumeDecline::RegCountMismatch);
+            }
+        }
+        None
+    }
+
     /// `compile.py handle_fail`'s bridging arm.
     ///
     /// Upstream's `handle_fail` is an if/else: a guard that `must_compile()`
@@ -7462,6 +7552,19 @@ impl<S: JitState> JitDriver<S> {
                     "[bridge] guard-resume entry declined: {}",
                     crate::MC_DIAG_LABELS[85]
                 );
+            }
+            return None;
+        }
+        // `rebuild_portal_framestack_from_resumedata` runs after
+        // `apply_state_independent_bridge_resume` has stored pending fields.
+        // Decline here when the rebuilt sections cannot be seated, so that
+        // apply never starts and the deadframe blackhole is the only applier.
+        if let Some(why) =
+            self.guard_resume_framestack_rebuild_decline(descr_arc, state, env, target_pc)
+        {
+            crate::mc_diag_bump(why.diag_slot());
+            if crate::majit_log_enabled() {
+                eprintln!("[bridge] guard-resume entry declined: {}", why.label());
             }
             return None;
         }
@@ -7865,16 +7968,7 @@ impl<S: JitState> JitDriver<S> {
                 // `SwitchToBlackhole` is `run_blackhole_interp_to_cancel_tracing`
                 // → `blackhole.py convert_and_run_from_pyjitpl` on the live
                 // framestack. Same consumer as the walk-abort path below.
-                self.attempt_mut().meta.interpret_framestack_for_abort = true;
-                self.attempt_mut().meta.abort_trace(false);
-                if let Some(resume) = self.run_pending_abort_blackhole(state, env) {
-                    self.finish_cancel_tracing_handoff(&resume, state, env);
-                    return Some(resume);
-                }
-                self.clear_tracing_session_state();
-                self.attempt_mut().resume_data_result = None;
-                self.attempt_mut().last_bridge_is_exception_guard = false;
-                return None;
+                return Some(self.cancel_applied_guard_resume_bridge(state, env));
             }
         };
 
@@ -7987,30 +8081,22 @@ impl<S: JitState> JitDriver<S> {
             state.recover_after_compiled_run();
             return Some(continue_with_args(args));
         }
-        // `ResumeGuardDescr.handle_fail` / `resume_in_blackhole` from the
-        // caller's deadframe. Reached only when `merge_point` never invoked
-        // the walk (`entered` stays false): a live `TraceCtx` with no
-        // dispatch jitcode already returned above, and every
-        // `TraceAction::Abort` / `SwitchToBlackhole` after
-        // `start_bridge_tracing` stages `pending_abort_blackhole` for
-        // `MetaInterp.aborted_tracing` → `convert_and_run_from_pyjitpl`.
-        debug_assert!(
-            !entered,
-            "guard-resume walk started; MetaInterp.aborted_tracing must convert \
-             the live framestack (blackhole.py convert_and_run_from_pyjitpl) \
-             rather than ResumeGuardDescr.handle_fail resume_in_blackhole"
-        );
+        // `_trace_and_compile_from_bridge` has already applied resume data.
+        // `ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply it
+        // again. Cancel from the rebuilt framestack, the same way the seeded
+        // ladder's Err arm does (`pyjitpl.py
+        // run_blackhole_interp_to_cancel_tracing`).
         if crate::majit_log_enabled() {
             eprintln!(
                 "[bridge] no-handoff: compile_trace_success={} single_pass_finish={} \
-                 interpret_abort={:?} → resume_in_blackhole",
+                 interpret_abort={:?} entered={} → cancel from rebuilt framestack",
                 self.attempt().compile_trace_success,
                 self.attempt().meta.single_pass_finish,
                 self.attempt().meta.last_interpret_abort_reason,
+                entered,
             );
         }
-        state.recover_after_compiled_run();
-        None
+        Some(self.cancel_applied_guard_resume_bridge(state, env))
     }
 
     /// Table-slot load `warmstate.py maybe_compile_and_run` keeps, without
@@ -14398,6 +14484,12 @@ impl<S: JitState> JitDriver<S> {
                                 &mut reader,
                             );
                             if !rebuilt {
+                                debug_assert!(
+                                    false,
+                                    "rebuild_portal_framestack_from_resumedata failed after apply; \
+                                     the section/liveness pre-check should have declined before \
+                                     start_bridge_tracing"
+                                );
                                 drop(reader);
                                 attempt
                                     .meta
@@ -22556,6 +22648,249 @@ mod tests {
         ]));
     }
 
+    /// One heap setfield the applying reader can finish. Used to reach the
+    /// post-apply exits that the incomplete-pending pre-check (slot 85) would
+    /// otherwise decline before `start_bridge_tracing`.
+    fn attach_completable_pending_setfield(
+        descr: &std::sync::Arc<dyn majit_ir::Descr>,
+        heap_ptr: i64,
+        value: i64,
+    ) {
+        let fd = descr
+            .as_fail_descr()
+            .expect("compiled guard is a FailDescr");
+        let field = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            0,
+            0,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let mut consts = fd.rd_consts().unwrap_or(&[]).to_vec();
+        let target_i = consts.len() as i32;
+        consts.push(majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)));
+        let value_i = consts.len() as i32;
+        consts.push(majit_ir::Const::Int(value));
+        fd.set_rd_consts(Some(consts));
+        let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
+        let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
+        fd.set_rd_pendingfields(Some(vec![majit_ir::GuardPendingFieldEntry {
+            descr: Some(field),
+            item_index: -1,
+            target: Operand::None,
+            value: Operand::None,
+            target_tagged,
+            value_tagged,
+        }]));
+    }
+
+    /// Resume sections whose `jitcode_index` / `pc` are const parameters so a
+    /// test can name a dispatch root, a negative pc, or an unregistered index.
+    struct PendingApplyState<const ROOT: i32, const PC: i32>;
+    impl<const ROOT: i32, const PC: i32> JitState for PendingApplyState<ROOT, PC> {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            assert!(fail_arg_types.is_empty());
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: ROOT,
+                    pc: PC,
+                    values: vec![],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: 0,
+                fail_arg_types: vec![].into(),
+            })
+        }
+    }
+
+    struct RegCountMismatchPendingState;
+    impl JitState for RegCountMismatchPendingState {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            assert!(fail_arg_types.is_empty());
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: 0,
+                    pc: 0,
+                    values: vec![majit_ir::resumedata::RebuiltValue::Const(
+                        majit_ir::Const::Int(1),
+                    )],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: 0,
+                fail_arg_types: vec![].into(),
+            })
+        }
+    }
+
+    fn count_completable_pending_setfield_applies<S>(
+        mut state: S,
+        install_foreign: bool,
+    ) -> (usize, usize, i64, Option<PortalResume>)
+    where
+        S: JitState<Meta = (), Sym = (), Env = ()>,
+    {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let last_value = Arc::new(AtomicI64::new(0));
+        let heap: &'static mut i64 = Box::leak(Box::new(0i64));
+        let heap_ptr = heap as *mut i64 as i64;
+        const STORED: i64 = 42;
+
+        let mut driver = JitDriver::<S>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+        driver.register_blackhole_allocator(PendingSetfieldCounter {
+            writes: Arc::clone(&writes),
+            last_value: Arc::clone(&last_value),
+        });
+
+        let mut asm = crate::Assembler::new();
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let foreign = install_foreign.then(|| {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        });
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            if let Some(foreign) = foreign {
+                driver.attempt().meta.staticdata.push_jitcode(foreign);
+            }
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(431);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        attach_completable_pending_setfield(&descr, heap_ptr, STORED);
+
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let writes_during_bridge = writes.load(Ordering::SeqCst);
+        if resume.is_none() {
+            let fd = descr
+                .as_fail_descr()
+                .expect("compiled guard is a FailDescr");
+            let _ = driver.resume_in_blackhole_control(fd, None, None, None, 0, &mut state, &());
+        }
+        (
+            writes_during_bridge,
+            writes.load(Ordering::SeqCst),
+            last_value.load(Ordering::SeqCst),
+            resume,
+        )
+    }
+
     fn count_incomplete_pending_setfield_applies<const ROOT: i32>(
         install_foreign: bool,
     ) -> (usize, i64) {
@@ -22693,6 +23028,113 @@ mod tests {
             "a foreign-root guard whose pending replay cannot finish must \
              still be served by exactly one applier; got {writes} writes, \
              last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_no_handoff_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        // Dispatch root, empty live banks: the seeded ladder admits the
+        // guard, `trace_from_guard_resume_position` defaults to Abort, and
+        // the no-handoff tail is reached after apply.
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(PendingApplyState::<0, 0>, false);
+        assert_eq!(
+            during, 1,
+            "start_bridge_tracing must apply the pending setfield once"
+        );
+        assert!(
+            resume.is_some(),
+            "no-handoff after apply must cancel from the rebuilt framestack, \
+             not return None; got {resume:?}"
+        );
+        assert_eq!(
+            total, 1,
+            "a pending setfield applied by the bridge entry must not be \
+             applied again; got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_negative_pc_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        // `rebuild_portal_framestack_from_resumedata` returns false on
+        // `NO_JITCODE_PC`. The pre-check must decline before apply so the
+        // deadframe blackhole is the only applier.
+        let decline_before = crate::mc_diag(83);
+        let (during, total, last, resume) = count_completable_pending_setfield_applies(
+            PendingApplyState::<0, { majit_ir::resumedata::NO_JITCODE_PC }>,
+            false,
+        );
+        assert_eq!(
+            during, 0,
+            "a section pc that cannot rebuild must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(
+            resume.is_none(),
+            "the pre-check decline is before apply, so None hands the \
+             original deadframe to resume_in_blackhole"
+        );
+        assert!(
+            crate::mc_diag(83) > decline_before,
+            "negative section pc is GuardResumeDecline::NoResumeState"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_unregistered_jitcode_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let decline_before = crate::mc_diag(88);
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(PendingApplyState::<99, 0>, false);
+        assert_eq!(
+            during, 0,
+            "an unregistered jitcode_index must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(resume.is_none());
+        assert!(
+            crate::mc_diag(88) > decline_before,
+            "unresolved jitcode_index is GuardResumeDecline::UnregisteredJitcode"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_regcount_mismatch_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let decline_before = crate::mc_diag(86);
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(RegCountMismatchPendingState, false);
+        assert_eq!(
+            during, 0,
+            "a liveness/value-count mismatch must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(resume.is_none());
+        assert!(
+            crate::mc_diag(86) > decline_before,
+            "live-register count != rebuilt-value count is \
+             GuardResumeDecline::RegCountMismatch"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
         );
         assert_eq!(last, 42);
     }
