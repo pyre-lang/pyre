@@ -434,10 +434,13 @@ thread_local! {
 
 /// Translated stack roots for a tracing attempt. Nested attempts retain their
 /// outer roots without reaching back through a borrowed PyreSym.
+/// create_sym-armed `PyreSym.exception_roots` already owns the root
+/// (`MetaInterp.last_exc_value`), so TraceRoots plants only for an unarmed
+/// owner.
 pub struct TraceRoots {
     prev: ActiveTrace,
     _register_roots: [crate::jitcode_dispatch::RegisterListRoot; 4],
-    _exception_roots: [ExceptionRoot; 2],
+    _exception_roots: Option<[ExceptionRoot; 2]>,
 }
 
 impl TraceRoots {
@@ -456,10 +459,16 @@ impl TraceRoots {
             owner.bridge_local_oprefs.root_with(resref),
             owner.bridge_stack_oprefs.root_with(resref),
         ];
-        let exception_roots = [
-            ExceptionRoot::new(&owner.last_exc_value),
-            ExceptionRoot::new(&owner.current_exc_value),
-        ];
+        // create_sym-armed PyreSym.exception_roots already owns the root
+        // (`MetaInterp.last_exc_value`); plant only for an unarmed sym.
+        let exception_roots = if !owner.exception_roots.is_armed() {
+            Some([
+                ExceptionRoot::new(&owner.last_exc_value),
+                ExceptionRoot::new(&owner.current_exc_value),
+            ])
+        } else {
+            None
+        };
         let prev = ACTIVE_TRACE.with(|c| {
             c.replace(ActiveTrace {
                 armed: true,
@@ -8757,6 +8766,17 @@ mod tests {
             seen.contains(&(exc as usize)),
             "current_exc_value must be extra-area rooted from create_sym; seen={seen:?}"
         );
+        let roots = super::TraceRoots::enter(&sym);
+        seen.clear();
+        majit_gc::shadow_stack::walk_my_extra_areas(|root| {
+            seen.push(root.0);
+        });
+        assert_eq!(
+            seen.iter().filter(|&&addr| addr == exc as usize).count(),
+            1,
+            "armed exception cell must appear once under TraceRoots; seen={seen:?}"
+        );
+        drop(roots);
     }
 
     #[test]
