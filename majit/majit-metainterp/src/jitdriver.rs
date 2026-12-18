@@ -2860,9 +2860,6 @@ enum GuardResumeDecline {
     /// offset into the jitcode the frame NAMES, so entering a different one
     /// there lands mid-instruction in unrelated code.
     ForeignJitcode,
-    /// The applying reader met a write it has no applying twin for, so the
-    /// trace records a store the heap did not receive.
-    ReplayIncomplete,
     /// The register-index count and the rebuilt-value count disagree, so the
     /// two sides read different liveness and no per-register pairing off them
     /// is trustworthy.
@@ -2896,7 +2893,6 @@ impl GuardResumeDecline {
         match self {
             GuardResumeDecline::NoResumeState => 83,
             GuardResumeDecline::ForeignJitcode => 84,
-            GuardResumeDecline::ReplayIncomplete => 85,
             GuardResumeDecline::RegCountMismatch => 86,
             GuardResumeDecline::UnreadableRegister => 87,
             GuardResumeDecline::UnregisteredJitcode => 88,
@@ -4219,56 +4215,72 @@ impl<S: JitState> JitDriver<S> {
             .as_ref()
             .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
         let root = framestack.frames.first_mut()?;
-        if let Some(slot) = layout.vable_identity_ref_slot()
-            && slot < root.ref_regs.len()
-        {
-            root.ref_regs[slot] = Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(
-                virtualizable_ptr as usize,
-            )));
-        }
-        // `scalar_values` is `[int scalars.., float scalars..]` — the order
-        // `collect_scalar_state_field_values` builds and
-        // `writeback_scalar_state_fields_from_values` consumes.
-        for (field_idx, value) in scalar_values.iter().take(layout.num_scalars).enumerate() {
-            let slot = layout.scalar_slot(field_idx);
-            if slot < root.int_regs.len() {
-                root.int_regs[slot] = Some(majit_ir::OpRef::const_int(*value));
+        // Skip portal-layout substitutions only for a rebuilt foreign
+        // root whose jitcode index is known and differs from the
+        // dispatch index (`GuardResumeDecline::ForeignJitcode`). Matching
+        // indices are not matching fields; `blackhole.py
+        // _copy_data_from_miframe` copies each frame's registers
+        // unchanged. Any other root — walk-abort
+        // (`initialize_state_from_start` `newframe(mainjitcode)`), a
+        // missing dispatch, an unset index — keeps the substitutions.
+        let root_is_foreign = self.dispatch_jitcode().is_some_and(|dispatch| {
+            dispatch
+                .try_index()
+                .zip(root.jitcode.try_index())
+                .is_some_and(|(dispatch_index, root_index)| dispatch_index != root_index)
+        });
+        if !root_is_foreign {
+            if let Some(slot) = layout.vable_identity_ref_slot()
+                && slot < root.ref_regs.len()
+            {
+                root.ref_regs[slot] = Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(
+                    virtualizable_ptr as usize,
+                )));
             }
-        }
-        // Dispatch `getarrayitem_raw_i` reads the ptr register, so a
-        // re-executed root frame needs the ptr/len identity slots seeded.
-        // `extract_live` already emits that prefix (scalars, then ptr then
-        // len per plain `[int]`).
-        if layout.num_plain_int_arrays > 0 {
-            let meta = state.build_meta(0, env);
-            let live = state.extract_live(&meta);
-            for k in 0..layout.num_plain_int_arrays {
-                let (ptr_slot, len_slot) = layout.array_identity_slots(k);
-                let live_base = layout.num_scalars + 2 * k;
-                if let Some(&ptr) = live.get(live_base)
-                    && ptr_slot < root.int_regs.len()
-                {
-                    root.int_regs[ptr_slot] = Some(majit_ir::OpRef::const_int(ptr));
-                }
-                if let Some(&len) = live.get(live_base + 1)
-                    && len_slot < root.int_regs.len()
-                {
-                    root.int_regs[len_slot] = Some(majit_ir::OpRef::const_int(len));
+            // `scalar_values` is `[int scalars.., float scalars..]` — the order
+            // `collect_scalar_state_field_values` builds and
+            // `writeback_scalar_state_fields_from_values` consumes.
+            for (field_idx, value) in scalar_values.iter().take(layout.num_scalars).enumerate() {
+                let slot = layout.scalar_slot(field_idx);
+                if slot < root.int_regs.len() {
+                    root.int_regs[slot] = Some(majit_ir::OpRef::const_int(*value));
                 }
             }
-        }
-        for (field_idx, value) in scalar_values.iter().skip(layout.num_scalars).enumerate() {
-            let slot = layout.float_scalar_slot(field_idx);
-            if slot < root.float_regs.len() {
-                root.float_regs[slot] =
-                    Some(majit_ir::OpRef::const_float(f64::from_bits(*value as u64)));
+            // Dispatch `getarrayitem_raw_i` reads the ptr register, so a
+            // re-executed root frame needs the ptr/len identity slots seeded.
+            // `extract_live` already emits that prefix (scalars, then ptr then
+            // len per plain `[int]`).
+            if layout.num_plain_int_arrays > 0 {
+                let meta = state.build_meta(0, env);
+                let live = state.extract_live(&meta);
+                for k in 0..layout.num_plain_int_arrays {
+                    let (ptr_slot, len_slot) = layout.array_identity_slots(k);
+                    let live_base = layout.num_scalars + 2 * k;
+                    if let Some(&ptr) = live.get(live_base)
+                        && ptr_slot < root.int_regs.len()
+                    {
+                        root.int_regs[ptr_slot] = Some(majit_ir::OpRef::const_int(ptr));
+                    }
+                    if let Some(&len) = live.get(live_base + 1)
+                        && len_slot < root.int_regs.len()
+                    {
+                        root.int_regs[len_slot] = Some(majit_ir::OpRef::const_int(len));
+                    }
+                }
             }
-        }
-        for (field_idx, value) in ref_scalar_values.iter().enumerate() {
-            let slot = layout.ref_scalar_slot(field_idx);
-            if slot < root.ref_regs.len() {
-                root.ref_regs[slot] =
-                    Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(*value as usize)));
+            for (field_idx, value) in scalar_values.iter().skip(layout.num_scalars).enumerate() {
+                let slot = layout.float_scalar_slot(field_idx);
+                if slot < root.float_regs.len() {
+                    root.float_regs[slot] =
+                        Some(majit_ir::OpRef::const_float(f64::from_bits(*value as u64)));
+                }
+            }
+            for (field_idx, value) in ref_scalar_values.iter().enumerate() {
+                let slot = layout.ref_scalar_slot(field_idx);
+                if slot < root.ref_regs.len() {
+                    root.ref_regs[slot] =
+                        Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(*value as usize)));
+                }
             }
         }
 
@@ -4442,9 +4454,9 @@ impl<S: JitState> JitDriver<S> {
                 writeback(state, usize::MAX);
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
-                Some(PortalResume::DoneWithThisFrame(Some(
+                Some(PortalResume::DoneWithThisFrame(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
-                )))
+                ))
             }
             // `blackhole.py _exit_frame_with_exception` → the exception
             // escaped every converted frame.  Hand it to the interpreter's own
@@ -4486,16 +4498,13 @@ impl<S: JitState> JitDriver<S> {
                 );
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
-                Some(PortalResume::BailToInterpreter(Some(
+                Some(PortalResume::BailToInterpreter(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
-                )))
+                ))
             }
             crate::jitexc::JitException::ExitFrameWithExceptionRef(exc) => {
                 let portal = self.dispatch_jitcode();
-                let args = Some(greens_from_blackhole_registers(
-                    portal.as_deref(),
-                    terminal.as_ref(),
-                ));
+                let args = greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref());
                 let Some(resume_pc) = state.deliver_blackhole_exception(exc) else {
                     // `convert_and_run_from_pyjitpl` raises
                     // `ExitFrameWithExceptionRef`; PortalResume does not
@@ -7107,9 +7116,9 @@ impl<S: JitState> JitDriver<S> {
     /// `greenargs` is this invocation's greens when the caller holds them
     /// (`warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)`).
     /// A door holding the invocation's greens passes `Some`; hash-only doors
-    /// pass `None` and compiled-entry confirm falls back to
-    /// `cell.current_greens()`. `function_entry_internal` confirms in its
-    /// decision and enters through [`Self::run_confirmed_entry`].
+    /// pass `None` and compiled-entry confirm has no invocation tuple
+    /// (`confirm_compiled_entry` stored greens). `function_entry_internal`
+    /// confirms in its decision and enters through [`Self::run_confirmed_entry`].
     ///
     /// `cell_key` must be a [`Self::resolve_cell_key`] result and
     /// `procedure_token` must be the token read from THAT key — normally
@@ -7357,6 +7366,96 @@ impl<S: JitState> JitDriver<S> {
         self.discard_single_pass_resume();
     }
 
+    /// `pyjitpl.py MetaInterp.handle_guard_failure` after
+    /// `initialize_state_from_guard_failure`: a `SwitchToBlackhole` is
+    /// `run_blackhole_interp_to_cancel_tracing` →
+    /// `blackhole.py convert_and_run_from_pyjitpl` on the live framestack.
+    /// The applying reader has already stored the guard's deferred writes, so
+    /// the answer is a `PortalResume` from that stack, never `None`
+    /// (`ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply them
+    /// a second time).
+    fn cancel_applied_guard_resume_bridge(&mut self, state: &mut S, env: &S::Env) -> PortalResume {
+        self.attempt_mut()
+            .meta
+            .stage_abort_reason(crate::counters::ABORT_BRIDGE);
+        self.attempt_mut().meta.interpret_framestack_for_abort = true;
+        self.attempt_mut().meta.abort_trace(false);
+        if let Some(resume) = self.run_pending_abort_blackhole(state, env) {
+            self.finish_cancel_tracing_handoff(&resume, state, env);
+            return resume;
+        }
+        // Empty framestack: `convert_and_run_from_pyjitpl` has nothing to run.
+        // The pending fields are already on the heap. Ending the dispatch loop
+        // is the no-pc answer (`drive_pending_abort_blackhole` when a merge
+        // point reports no green pc).
+        self.clear_tracing_session_state();
+        self.attempt_mut().resume_data_result = None;
+        self.attempt_mut().last_bridge_is_exception_guard = false;
+        self.attempt_mut().meta.single_pass_finish = true;
+        state.recover_after_compiled_run();
+        PortalResume::DoneWithThisFrame(None)
+    }
+
+    /// Whether `rebuild_portal_framestack_from_resumedata` would fail, or
+    /// panic on a missing jitcode / live-count mismatch, from the guard's
+    /// rebuilt sections, the jitcode registry, and liveness alone. No
+    /// allocation, no heap write, no trace recording.
+    ///
+    /// `rebuild_portal_framestack_from_resumedata` returns false on a
+    /// negative section pc (`NO_JITCODE_PC`). An unregistered
+    /// `jitcode_index` panics (`jitcodes[pos] index error`); a live-register
+    /// count that disagrees with the encoded values asserts in
+    /// `consume_portal_resume_section`. Those three are properties of the
+    /// resume stream and the registry, so the bridge entry declines here
+    /// rather than applying and then aborting.
+    fn guard_resume_framestack_rebuild_decline(
+        &self,
+        descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
+        state: &S,
+        env: &S::Env,
+        target_pc: usize,
+    ) -> Option<GuardResumeDecline> {
+        // Same store aim `start_bridge_tracing` does before
+        // `rebuild_from_resumedata`, so the numbering split sees this
+        // driver's liveness.
+        self.republish_state_field_fvc();
+        let fd = descr_arc.as_fail_descr()?;
+        let storage = crate::resume::get_resumestorage(descr_arc);
+        let mut peek_meta = state.build_meta(target_pc, env);
+        let peek =
+            S::rebuild_from_resumedata(&mut peek_meta, fd.fail_arg_types(), storage.as_ref())?;
+        let op_live = self.attempt().meta.staticdata.op_live() as u8;
+        let liveness = self
+            .attempt()
+            .meta
+            .staticdata
+            .liveness_info()
+            .snapshot_arc();
+        for section in peek.frames.iter() {
+            let Some(index) = usize::try_from(section.jitcode_index).ok() else {
+                return Some(GuardResumeDecline::UnregisteredJitcode);
+            };
+            let Some(jitcode) = S::resolve_resume_jitcode(index)
+                .or_else(|| self.attempt().meta.staticdata.jitcode(index))
+            else {
+                return Some(GuardResumeDecline::UnregisteredJitcode);
+            };
+            let Ok(pc) = usize::try_from(section.pc) else {
+                return Some(GuardResumeDecline::NoResumeState);
+            };
+            let indices = crate::resume::read_frame_liveness_reg_indices(
+                &jitcode,
+                pc,
+                op_live,
+                liveness.as_ref(),
+            );
+            if indices.total_len() != section.values.len() {
+                return Some(GuardResumeDecline::RegCountMismatch);
+            }
+        }
+        None
+    }
+
     /// `compile.py handle_fail`'s bridging arm.
     ///
     /// Upstream's `handle_fail` is an if/else: a guard that `must_compile()`
@@ -7425,7 +7524,44 @@ impl<S: JitState> JitDriver<S> {
             return None;
         }
         if guard_resume_refuse_pending_fields() && self.guard_carries_pending_fields(descr_arc) {
-            let why = GuardResumeDecline::ReplayIncomplete;
+            crate::mc_diag_bump(85);
+            if crate::majit_log_enabled() {
+                eprintln!(
+                    "[bridge] guard-resume entry declined: {}",
+                    crate::MC_DIAG_LABELS[85]
+                );
+            }
+            return None;
+        }
+        // `resume.py AbstractResumeDataReader._prepare_pendingfields` applies
+        // every pending field before any frame runs, and
+        // `compile.py AbstractResumeGuardDescr.handle_fail` runs either the
+        // bridge or the blackhole. Decline here when the applying reader
+        // would not finish, so `start_bridge_tracing` never writes a prefix
+        // of the guard's deferred stores and the deadframe blackhole is the
+        // only applier.
+        let allocator_present = self.blackhole_allocator.is_some();
+        let storage = crate::compile::get_resumestorage(descr_arc);
+        if storage
+            .as_fail_descr()
+            .is_some_and(|fd| crate::bridge_replay_would_be_incomplete(fd, allocator_present))
+        {
+            crate::mc_diag_bump(85);
+            if crate::majit_log_enabled() {
+                eprintln!(
+                    "[bridge] guard-resume entry declined: {}",
+                    crate::MC_DIAG_LABELS[85]
+                );
+            }
+            return None;
+        }
+        // `rebuild_portal_framestack_from_resumedata` runs after
+        // `apply_state_independent_bridge_resume` has stored pending fields.
+        // Decline here when the rebuilt sections cannot be seated, so that
+        // apply never starts and the deadframe blackhole is the only applier.
+        if let Some(why) =
+            self.guard_resume_framestack_rebuild_decline(descr_arc, state, env, target_pc)
+        {
             crate::mc_diag_bump(why.diag_slot());
             if crate::majit_log_enabled() {
                 eprintln!("[bridge] guard-resume entry declined: {}", why.label());
@@ -7490,28 +7626,6 @@ impl<S: JitState> JitDriver<S> {
                     eprintln!("[bridgeB] DECLINE root frame does not name the dispatch jitcode");
                 }
                 return Err(Decline::ForeignJitcode);
-            }
-            // `resume.py _prepare_pendingfields` replays the guard's deferred
-            // heap writes through `execute_and_record`, which applies them to
-            // the heap AND puts them in the trace. This entry asked for that
-            // applying reader, so a guard carrying deferred writes is served
-            // here rather than declined — but only as far as the reader has an
-            // applying twin for what it meets. Where it did not, it recorded a
-            // write it could not perform, and resuming would run against a heap
-            // that half-describes what the trace says.
-            //
-            // Decline exactly there. The blackhole arm applies all of them,
-            // which is where these guards were served before.
-            if attempt
-                .meta
-                .tracing
-                .as_ref()
-                .is_some_and(|ctx| ctx.bridge_replay_incomplete())
-            {
-                if crate::bridge_debug_enabled() {
-                    eprintln!("[bridgeB] DECLINE the guard carries pending fields");
-                }
-                return Err(Decline::ReplayIncomplete);
             }
             let fail_types = resume.fail_arg_types.clone();
             let rd_consts = resume
@@ -7849,28 +7963,12 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut()
                     .meta
                     .stage_abort_reason(crate::counters::ABORT_BRIDGE);
-                // ReplayIncomplete: deadframe re-read is still a double apply for this rung
-                // (`compile.py AbstractResumeGuardDescr.handle_fail`).
-                let cancel_from_framestack = !matches!(why, GuardResumeDecline::ReplayIncomplete);
-                if cancel_from_framestack {
-                    // `pyjitpl.py MetaInterp.handle_guard_failure`: after
-                    // `initialize_state_from_guard_failure` rebuilt the frames, a
-                    // `SwitchToBlackhole` is `run_blackhole_interp_to_cancel_tracing`
-                    // → `blackhole.py convert_and_run_from_pyjitpl` on the live
-                    // framestack. Same consumer as the walk-abort path below.
-                    self.attempt_mut().meta.interpret_framestack_for_abort = true;
-                }
-                self.attempt_mut().meta.abort_trace(false);
-                if cancel_from_framestack
-                    && let Some(resume) = self.run_pending_abort_blackhole(state, env)
-                {
-                    self.finish_cancel_tracing_handoff(&resume, state, env);
-                    return Some(resume);
-                }
-                self.clear_tracing_session_state();
-                self.attempt_mut().resume_data_result = None;
-                self.attempt_mut().last_bridge_is_exception_guard = false;
-                return None;
+                // `pyjitpl.py MetaInterp.handle_guard_failure`: after
+                // `initialize_state_from_guard_failure` rebuilt the frames, a
+                // `SwitchToBlackhole` is `run_blackhole_interp_to_cancel_tracing`
+                // → `blackhole.py convert_and_run_from_pyjitpl` on the live
+                // framestack. Same consumer as the walk-abort path below.
+                return Some(self.cancel_applied_guard_resume_bridge(state, env));
             }
         };
 
@@ -7983,30 +8081,22 @@ impl<S: JitState> JitDriver<S> {
             state.recover_after_compiled_run();
             return Some(continue_with_args(args));
         }
-        // `ResumeGuardDescr.handle_fail` / `resume_in_blackhole` from the
-        // caller's deadframe. Reached only when `merge_point` never invoked
-        // the walk (`entered` stays false): a live `TraceCtx` with no
-        // dispatch jitcode already returned above, and every
-        // `TraceAction::Abort` / `SwitchToBlackhole` after
-        // `start_bridge_tracing` stages `pending_abort_blackhole` for
-        // `MetaInterp.aborted_tracing` → `convert_and_run_from_pyjitpl`.
-        debug_assert!(
-            !entered,
-            "guard-resume walk started; MetaInterp.aborted_tracing must convert \
-             the live framestack (blackhole.py convert_and_run_from_pyjitpl) \
-             rather than ResumeGuardDescr.handle_fail resume_in_blackhole"
-        );
+        // `_trace_and_compile_from_bridge` has already applied resume data.
+        // `ResumeGuardDescr.handle_fail` `resume_in_blackhole` would apply it
+        // again. Cancel from the rebuilt framestack, the same way the seeded
+        // ladder's Err arm does (`pyjitpl.py
+        // run_blackhole_interp_to_cancel_tracing`).
         if crate::majit_log_enabled() {
             eprintln!(
                 "[bridge] no-handoff: compile_trace_success={} single_pass_finish={} \
-                 interpret_abort={:?} → resume_in_blackhole",
+                 interpret_abort={:?} entered={} → cancel from rebuilt framestack",
                 self.attempt().compile_trace_success,
                 self.attempt().meta.single_pass_finish,
                 self.attempt().meta.last_interpret_abort_reason,
+                entered,
             );
         }
-        state.recover_after_compiled_run();
-        None
+        Some(self.cancel_applied_guard_resume_bridge(state, env))
     }
 
     /// Table-slot load `warmstate.py maybe_compile_and_run` keeps, without
@@ -10559,14 +10649,23 @@ impl<S: JitState> JitDriver<S> {
             }
         };
         let matched = Some(resolved.clone());
+        let confirm_greenargs = if had_caller_pin || had_greenargs {
+            Some((
+                decision_live.values.as_slice(),
+                decision_live.types.as_slice(),
+            ))
+        } else {
+            None
+        };
         match self
             .attempt_mut()
             .meta
-            .maybe_compile_and_run_step_on_driver(
+            .maybe_compile_and_run_step_on_driver_with_greenargs(
                 jd_no,
                 resolved,
                 decision_slot,
                 target_pc,
+                confirm_greenargs,
                 &confirm_reds,
             )
             .0
@@ -14286,6 +14385,11 @@ impl<S: JitState> JitDriver<S> {
                                 || !storage.rd_virtuals().is_none_or(<[_]>::is_empty)
                         })
                     {
+                        debug_assert!(
+                            false,
+                            "applying bridge entry has no allocator for pendingfields/virtuals; \
+                             the storage pre-check should have declined before start_bridge_tracing"
+                        );
                         ctx.mark_bridge_replay_incomplete();
                     }
                 }
@@ -14389,6 +14493,12 @@ impl<S: JitState> JitDriver<S> {
                                 &mut reader,
                             );
                             if !rebuilt {
+                                debug_assert!(
+                                    false,
+                                    "rebuild_portal_framestack_from_resumedata failed after apply; \
+                                     the section/liveness pre-check should have declined before \
+                                     start_bridge_tracing"
+                                );
                                 drop(reader);
                                 attempt
                                     .meta
@@ -14596,18 +14706,22 @@ fn greens_from_named_registers(
 fn greens_from_blackhole_registers(
     portal_jitcode: Option<&crate::jitcode::JitCode>,
     terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
-) -> ContinueRunningNormallyArgs {
-    let jitcode = portal_jitcode.expect(
-        "ContinueRunningNormally banks need the portal JitCode \
-         (blackhole.py bhimpl_jit_merge_point)",
-    );
-    let terminal = terminal.expect(
-        "ContinueRunningNormally banks need the terminal register file \
-         (blackhole.py bhimpl_jit_merge_point)",
-    );
+) -> Option<ContinueRunningNormallyArgs> {
+    // `blackhole.py _done_with_this_frame` raises `DoneWithThisFrame*` with
+    // no merge-point greens; `warmspot.py handle_jitexception` propagates
+    // that exception and never reads a terminal register image. A rebuilt
+    // jitcode that only `void_return`s publishes none. Missing portal
+    // jitcode is the same gap. `None` greens, matching
+    // `PortalResume::DoneWithThisFrame(None)`: `Some(empty)` would panic in
+    // `green_local_assigns` for a mutable non-pc green.
+    // `ContinueRunningNormally` already holds its six lists on the
+    // exception (`bhimpl_jit_merge_point`) and does not use this helper.
+    let (Some(jitcode), Some(terminal)) = (portal_jitcode, terminal) else {
+        return None;
+    };
     let mut args = ContinueRunningNormallyArgs::default();
     let Some((gi, gr, gf)) = jitcode.merge_point_green_regs() else {
-        return args;
+        return Some(args);
     };
     args.fill_greens_from_named_registers(
         gi,
@@ -14617,7 +14731,7 @@ fn greens_from_blackhole_registers(
         &terminal.registers_r,
         &terminal.registers_f,
     );
-    args
+    Some(args)
 }
 
 fn continue_at_pc(pc: usize) -> PortalResume {
@@ -22012,10 +22126,11 @@ mod tests {
             jc.set_index(0);
             Arc::new(jc)
         };
-        // `void_return` alone raises `DoneWithThisFrameVoid` with no
-        // terminal image; `drive_pending_abort_blackhole` then panics in
-        // `greens_from_blackhole_registers`. A merge point with a green pc
-        // is `bhimpl_jit_merge_point` → `ContinueRunningNormally`.
+        // A merge point with a green pc is `bhimpl_jit_merge_point` →
+        // `ContinueRunningNormally`. `void_return` alone is
+        // `blackhole.py _done_with_this_frame` with no terminal image;
+        // `seeded_ladder_decline_void_return_finishes_done_with_this_frame`
+        // covers that Halt.
         let foreign = {
             let mut b = crate::jitcode::JitCodeBuilder::new();
             b.load_const_i_value(0, 0);
@@ -22099,6 +22214,938 @@ mod tests {
             "run_pending_abort_blackhole consumes the staged convert image"
         );
         assert!(!driver.is_tracing());
+    }
+
+    #[test]
+    fn seeded_ladder_decline_foreign_root_keeps_rebuilt_registers() {
+        let _test_gil = crate::test_gil();
+        // Same ForeignJitcode decline as
+        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`.
+        // The rebuilt foreign root has int r0 live; that index is also the
+        // portal layout's plain-[int] identity ptr slot. `drive_pending_abort_blackhole`
+        // must not substitute `extract_live` into a foreign root
+        // (`blackhole.py _copy_data_from_miframe` copies registers unchanged).
+        use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
+
+        const REBUILT: i64 = 42;
+        const PORTAL_LIVE: i64 = 999;
+
+        struct SeededDeclineState;
+        impl JitState for SeededDeclineState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![PORTAL_LIVE]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn state_field_layout(&self) -> crate::blackhole::StateFieldLayout {
+                // One plain [int]: ptr at int slot 0, len at 1. Slot 0 collides
+                // with the foreign root's int_return source register.
+                crate::blackhole::StateFieldLayout::new(0, 1, 0, 0)
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![RebuiltFrame {
+                        jitcode_index: 1,
+                        pc: 0,
+                        values: vec![RebuiltValue::Const(majit_ir::Const::Int(REBUILT))],
+                    }]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<SeededDeclineState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let mut asm = crate::Assembler::new();
+        let foreign = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            // `-live-` at pc 0 names int r0 so consume_boxes writes the rebuilt
+            // Const; `int_return` then yields that register.
+            b.live(&mut asm, &[0], &[], &[]);
+            b.int_return(0);
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            driver.attempt().meta.staticdata.push_jitcode(foreign);
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let decline_before = crate::mc_diag(84);
+        let mut state = SeededDeclineState;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        assert!(
+            crate::mc_diag(84) > decline_before,
+            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
+        );
+        assert!(
+            matches!(resume, Some(PortalResume::DoneWithThisFrame(_))),
+            "int_return Halt must finish as DoneWithThisFrame; got {resume:?}"
+        );
+        assert_eq!(
+            driver.take_single_pass_finish_int(),
+            Some(REBUILT),
+            "the rebuilt foreign-root register must survive portal-layout substitution"
+        );
+        assert!(
+            driver.pending_abort_blackhole_mut().is_none(),
+            "run_pending_abort_blackhole consumes the staged convert image"
+        );
+        assert!(!driver.is_tracing());
+    }
+
+    #[test]
+    fn seeded_ladder_decline_void_return_finishes_done_with_this_frame() {
+        let _test_gil = crate::test_gil();
+        // Same ForeignJitcode decline as
+        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`,
+        // but the rebuilt root is only `void_return`. That Halt is
+        // `blackhole.py _done_with_this_frame` → `DoneWithThisFrameVoid`
+        // with no terminal register image; `warmspot.py handle_jitexception`
+        // reads no merge-point greens.
+        use majit_ir::resumedata::RebuiltFrame;
+
+        struct SeededDeclineVoidState;
+        impl JitState for SeededDeclineVoidState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![0]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![RebuiltFrame {
+                        jitcode_index: 1,
+                        pc: 0,
+                        values: vec![],
+                    }]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<SeededDeclineVoidState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let foreign = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            driver.attempt().meta.staticdata.push_jitcode(foreign);
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let decline_before = crate::mc_diag(84);
+        let no_handoff_before = crate::mc_diag(79);
+        let mut state = SeededDeclineVoidState;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        assert!(
+            crate::mc_diag(84) > decline_before,
+            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
+        );
+        assert_eq!(
+            crate::mc_diag(79),
+            no_handoff_before,
+            "cancel-tracing must not fall through to guard_resume_bridge_no_handoff"
+        );
+        assert_eq!(
+            resume,
+            Some(PortalResume::DoneWithThisFrame(None)),
+            "void_return Halt must finish as DoneWithThisFrame(None); got {resume:?}"
+        );
+        assert!(
+            driver.pending_abort_blackhole_mut().is_none(),
+            "run_pending_abort_blackhole consumes the staged convert image"
+        );
+        assert!(!driver.is_tracing());
+    }
+
+    /// A pending setfield the applying reader can write, followed by one
+    /// whose virtual target has no descr so `replay_pending_fields` returns
+    /// false. `handle_fail` then runs `resume_in_blackhole` over the original
+    /// deadframe when the bridge entry returns `None`.
+    struct IncompletePendingState<const ROOT: i32>;
+    impl<const ROOT: i32> JitState for IncompletePendingState<ROOT> {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            assert!(fail_arg_types.is_empty());
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: ROOT,
+                    pc: 0,
+                    values: vec![],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: 0,
+                fail_arg_types: vec![].into(),
+            })
+        }
+    }
+
+    struct PendingSetfieldCounter {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        last_value: Arc<std::sync::atomic::AtomicI64>,
+    }
+    impl crate::resume::BlackholeAllocator for PendingSetfieldCounter {
+        fn bh_setfield_gc_i(
+            &self,
+            struct_ptr: i64,
+            value: i64,
+            _descr_info: &majit_ir::FieldDescrInfo,
+        ) {
+            if struct_ptr == 0 {
+                return;
+            }
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.last_value
+                .store(value, std::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                *(struct_ptr as *mut i64) = value;
+            }
+        }
+    }
+
+    /// Guard resume storage whose first pending field is a heap setfield and
+    /// whose second names a virtual with no descr — `replay_pending_fields`
+    /// returns false after the first write when the applying reader runs.
+    fn attach_half_completable_pending_setfield(
+        descr: &std::sync::Arc<dyn majit_ir::Descr>,
+        heap_ptr: i64,
+        value: i64,
+    ) {
+        let fd = descr
+            .as_fail_descr()
+            .expect("compiled guard is a FailDescr");
+        let field = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            0,
+            0,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let mut consts = fd.rd_consts().unwrap_or(&[]).to_vec();
+        let target_i = consts.len() as i32;
+        consts.push(majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)));
+        let value_i = consts.len() as i32;
+        consts.push(majit_ir::Const::Int(value));
+        fd.set_rd_consts(Some(consts));
+        fd.set_rd_virtuals(Some(vec![std::rc::Rc::new(
+            majit_ir::RdVirtualInfo::VirtualInfo {
+                descr: None,
+                type_id: 1,
+                known_class: None,
+                fielddescrs: vec![],
+                fieldnums: vec![],
+                descr_size: 16,
+            },
+        )]));
+        let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
+        let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
+        let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
+        fd.set_rd_pendingfields(Some(vec![
+            majit_ir::GuardPendingFieldEntry {
+                descr: Some(field.clone()),
+                item_index: -1,
+                target: Operand::None,
+                value: Operand::None,
+                target_tagged,
+                value_tagged,
+            },
+            majit_ir::GuardPendingFieldEntry {
+                descr: Some(field),
+                item_index: -1,
+                target: Operand::None,
+                value: Operand::None,
+                target_tagged: virt_tagged,
+                value_tagged,
+            },
+        ]));
+    }
+
+    /// One heap setfield the applying reader can finish. Used to reach the
+    /// post-apply exits that the incomplete-pending pre-check (slot 85) would
+    /// otherwise decline before `start_bridge_tracing`.
+    fn attach_completable_pending_setfield(
+        descr: &std::sync::Arc<dyn majit_ir::Descr>,
+        heap_ptr: i64,
+        value: i64,
+    ) {
+        let fd = descr
+            .as_fail_descr()
+            .expect("compiled guard is a FailDescr");
+        let field = std::sync::Arc::new(majit_ir::descr::SimpleFieldDescr::new(
+            0,
+            0,
+            8,
+            Type::Int,
+            false,
+        )) as majit_ir::DescrRef;
+        let mut consts = fd.rd_consts().unwrap_or(&[]).to_vec();
+        let target_i = consts.len() as i32;
+        consts.push(majit_ir::Const::from_gcref(GcRef(heap_ptr as usize)));
+        let value_i = consts.len() as i32;
+        consts.push(majit_ir::Const::Int(value));
+        fd.set_rd_consts(Some(consts));
+        let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
+        let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
+        fd.set_rd_pendingfields(Some(vec![majit_ir::GuardPendingFieldEntry {
+            descr: Some(field),
+            item_index: -1,
+            target: Operand::None,
+            value: Operand::None,
+            target_tagged,
+            value_tagged,
+        }]));
+    }
+
+    /// Resume sections whose `jitcode_index` / `pc` are const parameters so a
+    /// test can name a dispatch root, a negative pc, or an unregistered index.
+    struct PendingApplyState<const ROOT: i32, const PC: i32>;
+    impl<const ROOT: i32, const PC: i32> JitState for PendingApplyState<ROOT, PC> {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            assert!(fail_arg_types.is_empty());
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: ROOT,
+                    pc: PC,
+                    values: vec![],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: 0,
+                fail_arg_types: vec![].into(),
+            })
+        }
+    }
+
+    struct RegCountMismatchPendingState;
+    impl JitState for RegCountMismatchPendingState {
+        type Meta = ();
+        type Sym = ();
+        type Env = ();
+        fn build_meta(&self, _: usize, _: &()) {}
+        fn extract_live(&mut self, _: &()) -> Vec<i64> {
+            vec![0]
+        }
+        fn create_sym(_: &(), _: usize) {}
+        fn is_compatible(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &(), _: &[i64]) {}
+        fn collect_jump_args(_: &()) -> Vec<OpRef> {
+            vec![]
+        }
+        fn validate_close(_: &(), _: &()) -> bool {
+            true
+        }
+        fn rebuild_from_resumedata(
+            _: &mut (),
+            fail_arg_types: &[Type],
+            storage: Option<&Arc<crate::resume::ResumeStorage>>,
+        ) -> Option<crate::ResumeDataResult> {
+            assert!(fail_arg_types.is_empty());
+            Some(crate::ResumeDataResult {
+                frames: vec![majit_ir::resumedata::RebuiltFrame {
+                    jitcode_index: 0,
+                    pc: 0,
+                    values: vec![majit_ir::resumedata::RebuiltValue::Const(
+                        majit_ir::Const::Int(1),
+                    )],
+                }]
+                .into(),
+                virtualizable_boxes: vec![].into(),
+                virtualref_values: vec![].into(),
+                storage: storage.cloned(),
+                num_failargs: 0,
+                fail_arg_types: vec![].into(),
+            })
+        }
+    }
+
+    fn count_completable_pending_setfield_applies<S>(
+        mut state: S,
+        install_foreign: bool,
+    ) -> (usize, usize, i64, Option<PortalResume>)
+    where
+        S: JitState<Meta = (), Sym = (), Env = ()>,
+    {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let last_value = Arc::new(AtomicI64::new(0));
+        let heap: &'static mut i64 = Box::leak(Box::new(0i64));
+        let heap_ptr = heap as *mut i64 as i64;
+        const STORED: i64 = 42;
+
+        let mut driver = JitDriver::<S>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+        driver.register_blackhole_allocator(PendingSetfieldCounter {
+            writes: Arc::clone(&writes),
+            last_value: Arc::clone(&last_value),
+        });
+
+        let mut asm = crate::Assembler::new();
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let foreign = install_foreign.then(|| {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        });
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            if let Some(foreign) = foreign {
+                driver.attempt().meta.staticdata.push_jitcode(foreign);
+            }
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(431);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        attach_completable_pending_setfield(&descr, heap_ptr, STORED);
+
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        let writes_during_bridge = writes.load(Ordering::SeqCst);
+        if resume.is_none() {
+            let fd = descr
+                .as_fail_descr()
+                .expect("compiled guard is a FailDescr");
+            let _ = driver.resume_in_blackhole_control(fd, None, None, None, 0, &mut state, &());
+        }
+        (
+            writes_during_bridge,
+            writes.load(Ordering::SeqCst),
+            last_value.load(Ordering::SeqCst),
+            resume,
+        )
+    }
+
+    fn count_incomplete_pending_setfield_applies<const ROOT: i32>(
+        install_foreign: bool,
+    ) -> (usize, i64) {
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let last_value = Arc::new(AtomicI64::new(0));
+        let heap: &'static mut i64 = Box::leak(Box::new(0i64));
+        let heap_ptr = heap as *mut i64 as i64;
+        const STORED: i64 = 42;
+
+        let mut driver = JitDriver::<IncompletePendingState<ROOT>>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+        driver.register_blackhole_allocator(PendingSetfieldCounter {
+            writes: Arc::clone(&writes),
+            last_value: Arc::clone(&last_value),
+        });
+
+        let mut asm = crate::Assembler::new();
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let foreign = install_foreign.then(|| {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        });
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            if let Some(foreign) = foreign {
+                driver.attempt().meta.staticdata.push_jitcode(foreign);
+            }
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(421);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        attach_half_completable_pending_setfield(&descr, heap_ptr, STORED);
+
+        let mut state = IncompletePendingState::<ROOT>;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        if resume.is_none() {
+            // `compile.py AbstractResumeGuardDescr.handle_fail`: the blackhole
+            // arm is the other branch, reading the original deadframe.
+            let fd = descr
+                .as_fail_descr()
+                .expect("compiled guard is a FailDescr");
+            let _ = driver.resume_in_blackhole_control(fd, None, None, None, 0, &mut state, &());
+        }
+        (
+            writes.load(Ordering::SeqCst),
+            last_value.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn incomplete_pending_replay_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let (writes, last) = count_incomplete_pending_setfield_applies::<0>(false);
+        assert_eq!(
+            writes, 1,
+            "a pending setfield that the applying reader started must be \
+             served by exactly one applier (bridge replay or deadframe \
+             blackhole), not zero or two; got {writes} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn incomplete_pending_replay_foreign_root_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let (writes, last) = count_incomplete_pending_setfield_applies::<1>(true);
+        assert_eq!(
+            writes, 1,
+            "a foreign-root guard whose pending replay cannot finish must \
+             still be served by exactly one applier; got {writes} writes, \
+             last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_no_handoff_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        // Dispatch root, empty live banks: the seeded ladder admits the
+        // guard, `trace_from_guard_resume_position` defaults to Abort, and
+        // the no-handoff tail is reached after apply.
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(PendingApplyState::<0, 0>, false);
+        assert_eq!(
+            during, 1,
+            "start_bridge_tracing must apply the pending setfield once"
+        );
+        assert!(
+            resume.is_some(),
+            "no-handoff after apply must cancel from the rebuilt framestack, \
+             not return None; got {resume:?}"
+        );
+        assert_eq!(
+            total, 1,
+            "a pending setfield applied by the bridge entry must not be \
+             applied again; got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_negative_pc_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        // `rebuild_portal_framestack_from_resumedata` returns false on
+        // `NO_JITCODE_PC`. The pre-check must decline before apply so the
+        // deadframe blackhole is the only applier.
+        let decline_before = crate::mc_diag(83);
+        let (during, total, last, resume) = count_completable_pending_setfield_applies(
+            PendingApplyState::<0, { majit_ir::resumedata::NO_JITCODE_PC }>,
+            false,
+        );
+        assert_eq!(
+            during, 0,
+            "a section pc that cannot rebuild must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(
+            resume.is_none(),
+            "the pre-check decline is before apply, so None hands the \
+             original deadframe to resume_in_blackhole"
+        );
+        assert!(
+            crate::mc_diag(83) > decline_before,
+            "negative section pc is GuardResumeDecline::NoResumeState"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_unregistered_jitcode_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let decline_before = crate::mc_diag(88);
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(PendingApplyState::<99, 0>, false);
+        assert_eq!(
+            during, 0,
+            "an unregistered jitcode_index must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(resume.is_none());
+        assert!(
+            crate::mc_diag(88) > decline_before,
+            "unresolved jitcode_index is GuardResumeDecline::UnregisteredJitcode"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
+    }
+
+    #[test]
+    fn completable_pending_regcount_mismatch_is_applied_once() {
+        let _test_gil = crate::test_gil();
+        let decline_before = crate::mc_diag(86);
+        let (during, total, last, resume) =
+            count_completable_pending_setfield_applies(RegCountMismatchPendingState, false);
+        assert_eq!(
+            during, 0,
+            "a liveness/value-count mismatch must decline before apply; \
+             got {during} writes during bridge_from_guard_resume_position"
+        );
+        assert!(resume.is_none());
+        assert!(
+            crate::mc_diag(86) > decline_before,
+            "live-register count != rebuilt-value count is \
+             GuardResumeDecline::RegCountMismatch"
+        );
+        assert_eq!(
+            total, 1,
+            "the deadframe blackhole must apply the pending setfield once; \
+             got {total} writes, last={last}"
+        );
+        assert_eq!(last, 42);
     }
 
     #[test]
