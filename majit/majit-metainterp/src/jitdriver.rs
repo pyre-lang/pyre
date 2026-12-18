@@ -4219,56 +4219,72 @@ impl<S: JitState> JitDriver<S> {
             .as_ref()
             .map_or(std::ptr::null(), std::sync::Arc::as_ptr);
         let root = framestack.frames.first_mut()?;
-        if let Some(slot) = layout.vable_identity_ref_slot()
-            && slot < root.ref_regs.len()
-        {
-            root.ref_regs[slot] = Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(
-                virtualizable_ptr as usize,
-            )));
-        }
-        // `scalar_values` is `[int scalars.., float scalars..]` — the order
-        // `collect_scalar_state_field_values` builds and
-        // `writeback_scalar_state_fields_from_values` consumes.
-        for (field_idx, value) in scalar_values.iter().take(layout.num_scalars).enumerate() {
-            let slot = layout.scalar_slot(field_idx);
-            if slot < root.int_regs.len() {
-                root.int_regs[slot] = Some(majit_ir::OpRef::const_int(*value));
+        // Skip portal-layout substitutions only for a rebuilt foreign
+        // root whose jitcode index is known and differs from the
+        // dispatch index (`GuardResumeDecline::ForeignJitcode`). Matching
+        // indices are not matching fields; `blackhole.py
+        // _copy_data_from_miframe` copies each frame's registers
+        // unchanged. Any other root — walk-abort
+        // (`initialize_state_from_start` `newframe(mainjitcode)`), a
+        // missing dispatch, an unset index — keeps the substitutions.
+        let root_is_foreign = self.dispatch_jitcode().is_some_and(|dispatch| {
+            dispatch
+                .try_index()
+                .zip(root.jitcode.try_index())
+                .is_some_and(|(dispatch_index, root_index)| dispatch_index != root_index)
+        });
+        if !root_is_foreign {
+            if let Some(slot) = layout.vable_identity_ref_slot()
+                && slot < root.ref_regs.len()
+            {
+                root.ref_regs[slot] = Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(
+                    virtualizable_ptr as usize,
+                )));
             }
-        }
-        // Dispatch `getarrayitem_raw_i` reads the ptr register, so a
-        // re-executed root frame needs the ptr/len identity slots seeded.
-        // `extract_live` already emits that prefix (scalars, then ptr then
-        // len per plain `[int]`).
-        if layout.num_plain_int_arrays > 0 {
-            let meta = state.build_meta(0, env);
-            let live = state.extract_live(&meta);
-            for k in 0..layout.num_plain_int_arrays {
-                let (ptr_slot, len_slot) = layout.array_identity_slots(k);
-                let live_base = layout.num_scalars + 2 * k;
-                if let Some(&ptr) = live.get(live_base)
-                    && ptr_slot < root.int_regs.len()
-                {
-                    root.int_regs[ptr_slot] = Some(majit_ir::OpRef::const_int(ptr));
-                }
-                if let Some(&len) = live.get(live_base + 1)
-                    && len_slot < root.int_regs.len()
-                {
-                    root.int_regs[len_slot] = Some(majit_ir::OpRef::const_int(len));
+            // `scalar_values` is `[int scalars.., float scalars..]` — the order
+            // `collect_scalar_state_field_values` builds and
+            // `writeback_scalar_state_fields_from_values` consumes.
+            for (field_idx, value) in scalar_values.iter().take(layout.num_scalars).enumerate() {
+                let slot = layout.scalar_slot(field_idx);
+                if slot < root.int_regs.len() {
+                    root.int_regs[slot] = Some(majit_ir::OpRef::const_int(*value));
                 }
             }
-        }
-        for (field_idx, value) in scalar_values.iter().skip(layout.num_scalars).enumerate() {
-            let slot = layout.float_scalar_slot(field_idx);
-            if slot < root.float_regs.len() {
-                root.float_regs[slot] =
-                    Some(majit_ir::OpRef::const_float(f64::from_bits(*value as u64)));
+            // Dispatch `getarrayitem_raw_i` reads the ptr register, so a
+            // re-executed root frame needs the ptr/len identity slots seeded.
+            // `extract_live` already emits that prefix (scalars, then ptr then
+            // len per plain `[int]`).
+            if layout.num_plain_int_arrays > 0 {
+                let meta = state.build_meta(0, env);
+                let live = state.extract_live(&meta);
+                for k in 0..layout.num_plain_int_arrays {
+                    let (ptr_slot, len_slot) = layout.array_identity_slots(k);
+                    let live_base = layout.num_scalars + 2 * k;
+                    if let Some(&ptr) = live.get(live_base)
+                        && ptr_slot < root.int_regs.len()
+                    {
+                        root.int_regs[ptr_slot] = Some(majit_ir::OpRef::const_int(ptr));
+                    }
+                    if let Some(&len) = live.get(live_base + 1)
+                        && len_slot < root.int_regs.len()
+                    {
+                        root.int_regs[len_slot] = Some(majit_ir::OpRef::const_int(len));
+                    }
+                }
             }
-        }
-        for (field_idx, value) in ref_scalar_values.iter().enumerate() {
-            let slot = layout.ref_scalar_slot(field_idx);
-            if slot < root.ref_regs.len() {
-                root.ref_regs[slot] =
-                    Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(*value as usize)));
+            for (field_idx, value) in scalar_values.iter().skip(layout.num_scalars).enumerate() {
+                let slot = layout.float_scalar_slot(field_idx);
+                if slot < root.float_regs.len() {
+                    root.float_regs[slot] =
+                        Some(majit_ir::OpRef::const_float(f64::from_bits(*value as u64)));
+                }
+            }
+            for (field_idx, value) in ref_scalar_values.iter().enumerate() {
+                let slot = layout.ref_scalar_slot(field_idx);
+                if slot < root.ref_regs.len() {
+                    root.ref_regs[slot] =
+                        Some(majit_ir::OpRef::const_ptr(majit_ir::GcRef(*value as usize)));
+                }
             }
         }
 
@@ -22095,6 +22111,171 @@ mod tests {
             "a post-start seeded decline must convert the rebuilt framestack \
              (`run_pending_abort_blackhole`) rather than return None for a \
              deadframe re-read; got {resume:?}"
+        );
+        assert!(
+            driver.pending_abort_blackhole_mut().is_none(),
+            "run_pending_abort_blackhole consumes the staged convert image"
+        );
+        assert!(!driver.is_tracing());
+    }
+
+    #[test]
+    fn seeded_ladder_decline_foreign_root_keeps_rebuilt_registers() {
+        let _test_gil = crate::test_gil();
+        // Same ForeignJitcode decline as
+        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`.
+        // The rebuilt foreign root has int r0 live; that index is also the
+        // portal layout's plain-[int] identity ptr slot. `drive_pending_abort_blackhole`
+        // must not substitute `extract_live` into a foreign root
+        // (`blackhole.py _copy_data_from_miframe` copies registers unchanged).
+        use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
+
+        const REBUILT: i64 = 42;
+        const PORTAL_LIVE: i64 = 999;
+
+        struct SeededDeclineState;
+        impl JitState for SeededDeclineState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![PORTAL_LIVE]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn state_field_layout(&self) -> crate::blackhole::StateFieldLayout {
+                // One plain [int]: ptr at int slot 0, len at 1. Slot 0 collides
+                // with the foreign root's int_return source register.
+                crate::blackhole::StateFieldLayout::new(0, 1, 0, 0)
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![RebuiltFrame {
+                        jitcode_index: 1,
+                        pc: 0,
+                        values: vec![RebuiltValue::Const(majit_ir::Const::Int(REBUILT))],
+                    }]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<SeededDeclineState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let mut asm = crate::Assembler::new();
+        let foreign = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            // `-live-` at pc 0 names int r0 so consume_boxes writes the rebuilt
+            // Const; `int_return` then yields that register.
+            b.live(&mut asm, &[0], &[], &[]);
+            b.int_return(0);
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            driver.attempt().meta.staticdata.push_jitcode(foreign);
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let decline_before = crate::mc_diag(84);
+        let mut state = SeededDeclineState;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        assert!(
+            crate::mc_diag(84) > decline_before,
+            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
+        );
+        assert!(
+            matches!(resume, Some(PortalResume::DoneWithThisFrame(_))),
+            "int_return Halt must finish as DoneWithThisFrame; got {resume:?}"
+        );
+        assert_eq!(
+            driver.take_single_pass_finish_int(),
+            Some(REBUILT),
+            "the rebuilt foreign-root register must survive portal-layout substitution"
         );
         assert!(
             driver.pending_abort_blackhole_mut().is_none(),
