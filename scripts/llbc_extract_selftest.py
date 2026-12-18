@@ -182,6 +182,22 @@ def run_fingerprint(engine) -> int:
             "effective layout configuration moves the key",
             fingerprint(make_engine(rustflags="--cfg changed")) != before_stage,
         )
+        manifest = root / "Cargo.toml"
+        manifest_text = manifest.read_text()
+        manifest.write_text(manifest_text + "# a comment\n")
+        expect("manifest comment stays outside the source key", fingerprint(eng) == before_stage)
+        manifest.write_text(manifest_text + "\n[profile.release]\ncodegen-units = 16\n")
+        expect("release profile stays outside the source key", fingerprint(eng) == before_stage)
+        manifest.write_text(manifest_text + "\n[profile.jit-core]\ninherits = 'release'\n")
+        expect("custom profile stays outside the source key", fingerprint(eng) == before_stage)
+        manifest.write_text(manifest_text + "\n[profile.dev]\ndebug-assertions = true\n")
+        expect("dev profile moves the source key", fingerprint(eng) != before_stage)
+        manifest.write_text(manifest_text + "\n[profile.dev.build-override]\nopt-level = 1\n")
+        expect("dev build-override moves the source key", fingerprint(eng) != before_stage)
+        manifest.write_text(manifest_text + "\n[dependencies]\nserde = '1'\n")
+        expect("manifest dependencies move the source key", fingerprint(eng) != before_stage)
+        manifest.write_text(manifest_text)
+        expect("restored manifest restores the source key", fingerprint(eng) == before_stage)
         return failures
     finally:
         shutil.rmtree(root, ignore_errors=True)

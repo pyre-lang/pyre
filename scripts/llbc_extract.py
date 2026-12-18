@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -45,7 +46,7 @@ def install_charon():
 # only when the fingerprint algorithm or the meaning of its input set changes.
 # Ordinary refactors, diagnostics and comments in this file do not change what
 # Charon compiles and must not invalidate every multi-minute LLBC artefact.
-FINGERPRINT_SCHEMA = "4"
+FINGERPRINT_SCHEMA = "5"
 
 
 @dataclass
@@ -1409,6 +1410,23 @@ def artefacts_fingerprint(eng: Engine, spec: CrateSpec, dest_dir: Path) -> str:
 PACKED_FIELD_DIFFS = {"external": external_diff, "artefacts": artefact_diff}
 
 
+def _fingerprint_manifest_bytes(data: bytes) -> bytes:
+    """Return the workspace-root manifest as the LLBC fingerprint sees it.
+
+    Extraction always compiles under the dev profile, so every other
+    `[profile.*]` table cannot change the LLBC. Those tables are dropped, and
+    the rest is re-serialised from the parsed TOML so comments and layout do
+    not move the key either.
+    """
+    manifest = tomllib.loads(data.decode("utf-8"))
+    profiles = manifest.pop("profile", None)
+    if isinstance(profiles, dict) and "dev" in profiles:
+        manifest["profile"] = {"dev": profiles["dev"]}
+    return json.dumps(
+        manifest, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+
+
 def _repo_fingerprint(
     eng: Engine,
     crates: list[str],
@@ -1457,7 +1475,10 @@ def _repo_fingerprint(
         digest.update(b"\0")
         full_path = eng.root / path
         if full_path.is_file():
-            digest.update(read_input_bytes(eng.root, path))
+            data = read_input_bytes(eng.root, path)
+            if path.as_posix() == "Cargo.toml":
+                data = _fingerprint_manifest_bytes(data)
+            digest.update(data)
         elif full_path.exists():
             # A directory in the input list is never a source file. Hashing it
             # below would fold it to one constant token that no edit inside it
