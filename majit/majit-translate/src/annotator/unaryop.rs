@@ -989,6 +989,20 @@ fn init_someobject_defaults(
             can_only_throw: CanOnlyThrow::Absent,
         },
     );
+    // `SingleDispatchMixin.get_specialization` takes
+    // `getattr(s_arg, cls.opname)` before the registry: a
+    // `SomeBuiltinMethod` has its own `simple_call`
+    // (`self.analyser(self.s_self, *args)`, the result `s_func.call`
+    // gives) carrying `simple_call.can_only_throw = _can_only_throw`.
+    register(
+        reg,
+        OpKind::SimpleCall,
+        SomeValueTag::BuiltinMethod,
+        Specialization {
+            apply: Box::new(simple_call_SomeObject),
+            can_only_throw: CanOnlyThrow::Callable(Box::new(builtin_method_can_only_throw)),
+        },
+    );
     // unaryop.py — `@op.call_args.register(SomeObject)`.
     register(
         reg,
@@ -4112,22 +4126,56 @@ fn init_someiterator_overrides(
                 };
                 someiterator_next(ann, &it)
             }),
-            can_only_throw: CanOnlyThrow::Callable(Box::new(|args_s| {
-                // upstream `_can_only_throw` (unaryop.py):
-                //   can_throw = [StopIteration]
-                //   if isinstance(self.s_container, SomeDict):
-                //       can_throw.append(RuntimeError)
-                //   return can_throw
-                let mut throws = vec![BuiltinException::StopIteration];
-                if let Some(SomeValue::Iterator(i)) = args_s.first()
-                    && matches!(&*i.s_container, SomeValue::Dict(_))
-                {
-                    throws.push(BuiltinException::RuntimeError);
-                }
-                Some(throws)
-            })),
+            can_only_throw: CanOnlyThrow::Callable(Box::new(someiterator_can_only_throw)),
         },
     );
+}
+
+/// RPython `SomeIterator._can_only_throw(self)` (`unaryop.py`), the
+/// `can_only_throw` of `next` and of its alias `method_next`.
+fn someiterator_can_only_throw(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
+    //   can_throw = [StopIteration]
+    //   if isinstance(self.s_container, SomeDict):
+    //       can_throw.append(RuntimeError)
+    //   return can_throw
+    let mut throws = vec![BuiltinException::StopIteration];
+    if let Some(SomeValue::Iterator(i)) = args_s.first()
+        && matches!(&*i.s_container, SomeValue::Dict(_))
+    {
+        throws.push(BuiltinException::RuntimeError);
+    }
+    Some(throws)
+}
+
+/// RPython `SomeBuiltinMethod._can_only_throw(self, *args)` (`unaryop.py`),
+/// the `can_only_throw` of `SomeBuiltinMethod.simple_call`: the analyser's
+/// own `can_only_throw`, a list as is or a function called with
+/// `self.s_self` first. `args_s[0]` is the method.
+fn builtin_method_can_only_throw(args_s: &[SomeValue]) -> Option<Vec<BuiltinException>> {
+    let Some(SomeValue::BuiltinMethod(method)) = args_s.first() else {
+        return None;
+    };
+    let mut analyser_args = vec![(*method.s_self).clone()];
+    analyser_args.extend_from_slice(&args_s[1..]);
+    match method.analyser_name.as_str() {
+        // `SomeList.method_pop.can_only_throw = [IndexError]`.
+        "list_method_pop" => Some(vec![BuiltinException::IndexError]),
+        // `SomeDict.method_contains_with_hash` / `method_setitem_with_hash`:
+        // `_dict_can_only_throw_nothing`.
+        "dict_method_contains_with_hash" | "dict_method_setitem_with_hash" => {
+            super::binaryop::dict_can_only_throw_nothing(&analyser_args)
+        }
+        // `SomeDict.method_getitem_with_hash` / `method_delitem_with_hash`,
+        // `SomeOrderedDict.method_move_to_end`: `_dict_can_only_throw_keyerror`.
+        "dict_method_getitem_with_hash"
+        | "dict_method_delitem_with_hash"
+        | "dict_method_move_to_end" => {
+            super::binaryop::dict_can_only_throw_keyerror(&analyser_args)
+        }
+        // `SomeIterator.method_next = next`.
+        "iterator_method_next" => someiterator_can_only_throw(&analyser_args),
+        _ => None,
+    }
 }
 
 /// RPython `SomeIterator.next(self)` (`unaryop.py`). Extracted
@@ -6803,6 +6851,29 @@ mod tests {
         let (hl, ann) = hl1(OpKind::Pos, SomeValue::object());
         let r = hl.consider(&ann).unwrap().unwrap();
         assert!(matches!(r, SomeValue::Impossible), "got {:?}", r);
+    }
+
+    #[test]
+    fn simple_call_on_a_builtin_method_reads_the_analyser_can_only_throw() {
+        // `SingleDispatchMixin.get_specialization`: `SomeBuiltinMethod`'s
+        // own `simple_call` carries `_can_only_throw`, which reads
+        // `method_pop.can_only_throw = [IndexError]`. A method whose
+        // analyser declares none (`append`) leaves it unset.
+        use crate::flowspace::operation::{BuiltinException, can_only_throw_of};
+        let lst = SomeValue::List(mk_list_of(SomeValue::Integer(SomeInteger::default())));
+        let method =
+            |name: &str| SomeValue::BuiltinMethod(find_method(&lst, name).expect("list method"));
+        assert_eq!(
+            can_only_throw_of(OpKind::SimpleCall, &[method("pop")]),
+            Some(vec![BuiltinException::IndexError])
+        );
+        assert_eq!(
+            can_only_throw_of(
+                OpKind::SimpleCall,
+                &[method("append"), SomeValue::Integer(SomeInteger::default())]
+            ),
+            None
+        );
     }
 
     fn mk_list_of(item: SomeValue) -> super::super::model::SomeList {
