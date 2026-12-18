@@ -194,6 +194,32 @@ pub unsafe fn w_dict_store_identity_strategy(
         .is_none()
 }
 
+/// Internal helper: `IdentityDictStrategy::setdefault` body —
+/// `dictmultiobject.py AbstractTypedStrategy.setdefault`
+/// `self.unerase(w_dict.dstorage).setdefault(w_key, w_default)`.  Caller must
+/// have already verified `is_correct_type(w_key)`.
+///
+/// `Some` is the stored value; `None` means the default was stored and the
+/// caller returns its rooted default.
+///
+/// # Safety
+/// `obj` must point to a valid `W_DictObject` on [`IDENTITY_DICT_STRATEGY`].
+pub unsafe fn w_dict_setdefault_identity_strategy(
+    mut obj: PyObjectRef,
+    key: PyObjectRef,
+    value: PyObjectRef,
+) -> Option<PyObjectRef> {
+    let existing = crate::with_roots!(obj => {
+        identity_storage_mut(obj).setdefault(IdentityKey(key), value)
+    });
+    if existing.is_some() || crate::gc_hook::gc_alloc_failed_pending() {
+        return existing;
+    }
+    crate::dictmultiobject::w_dict_bump_keys_version(obj);
+    crate::dictmultiobject::dict_write_barrier(obj);
+    None
+}
+
 /// `dictmultiobject.py AbstractTypedStrategy.switch_to_object_strategy`
 /// instantiation for IdentityDictStrategy — `wrap` is identity (`:26-27`), so
 /// the migration ports each `IdentityKey(obj)` into
