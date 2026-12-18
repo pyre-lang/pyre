@@ -45104,6 +45104,45 @@ fn dict_delitem_post_checked_resume_is_blackhole_runnable() {
     );
 }
 
+/// Catch-side `record_context` records `GETFIELD_GC` of the
+/// `sys_exc_info` slots (`executioncontext.py sys_exc_info`) rather than a
+/// residual that receives the exception instance. A numbered helper push
+/// after catch allocations is illegal inside SubWalkDriver, so the
+/// canonical EC field descrs are the walkable graphs. The generator-chain
+/// arm is residual `sys_exc_info_from_generator_chain(ec)`.
+#[test]
+fn sys_exc_info_getters_are_walkable_field_reads() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    assert!(
+        crate::jitcode_runtime::named_jitcode("resolve_exception_context").is_none(),
+        "the retired exception-context residual must not be a jitcode"
+    );
+    let sys_exc = crate::descr::ec_sys_exc_value_descr();
+    let gen_descr = crate::descr::ec_current_gen_or_coroutine_descr();
+    let sys_field = sys_exc.as_field_descr().expect("sys_exc_value FieldDescr");
+    let gen_field = gen_descr
+        .as_field_descr()
+        .expect("current_gen_or_coroutine FieldDescr");
+    assert!(
+        sys_field.field_name().contains("sys_exc_value"),
+        "sys_exc_info first slot: {}",
+        sys_field.field_name()
+    );
+    assert!(
+        gen_field.field_name().contains("current_gen_or_coroutine"),
+        "sys_exc_info generator slot: {}",
+        gen_field.field_name()
+    );
+    let gen_chain = pyre_interpreter::residual_word_addr!(
+        fn 1,
+        pyre_interpreter::error::sys_exc_info_from_generator_chain,
+    );
+    assert!(
+        !gen_chain.is_null(),
+        "sys_exc_info generator residual must have a call target"
+    );
+}
+
 /// `pyjitpl.py capture_resumedata` must retain the normalization helper
 /// sections and the bytecode caller paused after the landing's inline call.
 /// A cold normalization branch must not collapse a hot-path class guard

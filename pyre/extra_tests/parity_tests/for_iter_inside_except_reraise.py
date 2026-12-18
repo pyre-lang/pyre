@@ -140,4 +140,113 @@ try:
 except TypeError as e:
     assert context_name(e) == "IndexError", context_name(e)
 
+
+def swallow():
+    try:
+        raise ValueError("inner")
+    except ValueError as e:
+        return e
+
+
+def gen_handled_context(n):
+    """Yield swallowed exceptions while this generator's handler is live."""
+    try:
+        raise KeyError("outer")
+    except KeyError:
+        for _ in range(n):
+            yield swallow()
+
+
+# A raise caught while a generator's handler is live must chain that
+# handled exception (`executioncontext.py sys_exc_info` /
+# `_get_topmost_exception`).
+for _ in range(3000):
+    got = list(gen_handled_context(8))
+    assert len(got) == 8
+    for e in got:
+        assert type(e.__context__).__name__ == "KeyError", context_name(e)
+
+
+# The cases above need `threshold=1`. Defect 1 is `t143-ctx2`: a same-frame
+# `//` catch under a live generator must chain `_get_topmost_exception`
+# (`executioncontext.py sys_exc_info`). Default threshold, not a one-shot
+# trace: `plain` / `g` / `outer` / `drive` match that script.
+try:
+    pypyjit.set_param("default")
+except NameError:
+    pass
+
+
+def ctx2_f(i):
+    try:
+        1 // (i - i)
+    except ZeroDivisionError as z:
+        c = z.__context__
+        return 0 if c is None else 1
+
+
+def ctx2_plain(n):
+    s = 0
+    for i in range(n):
+        if i % 4 == 0:
+            try:
+                raise KeyError(i)
+            except KeyError:
+                s += ctx2_f(i) * 10
+        else:
+            s += ctx2_f(i)
+    return s
+
+
+def ctx2_g(n):
+    for i in range(n):
+        if i % 3 == 0:
+            try:
+                raise KeyError(i)
+            except KeyError:
+                yield ctx2_f(i)
+        else:
+            yield ctx2_f(i)
+
+
+def ctx2_outer(n):
+    try:
+        raise IndexError
+    except IndexError:
+        return sum(ctx2_g(n))
+
+
+def ctx2_h(i):
+    try:
+        1 // (i - i)
+    except ZeroDivisionError as z:
+        return type(z.__context__).__name__
+
+
+def ctx2_gen2(n):
+    try:
+        raise LookupError
+    except LookupError:
+        for i in range(n):
+            yield ctx2_h(i)
+
+
+def ctx2_drive(n):
+    out = {}
+    for i in range(n):
+        if i % 2:
+            v = ctx2_h(i)
+        else:
+            v = next(ctx2_gen2(1))
+        out[v] = out.get(v, 0) + 1
+    return sorted(out.items())
+
+
+assert ctx2_plain(20000) == 50000, ctx2_plain(20000)
+assert sum(ctx2_g(20000)) == 6667, sum(ctx2_g(20000))
+assert ctx2_outer(20000) == 20000, ctx2_outer(20000)
+assert ctx2_drive(20000) == [("LookupError", 10000), ("NoneType", 10000)], ctx2_drive(
+    20000
+)
+
 print("OK")

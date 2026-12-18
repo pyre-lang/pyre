@@ -1,11 +1,8 @@
 # Nested `@contextmanager` `__exit__` does `next(self.gen)`, which raises
-# StopIteration into `except StopIteration: return False`. Synthesizing
-# `record_context`'s `guard_isnull` on `sys_exc_operror` /
-# `current_gen_or_coroutine` fails when the compiled `__exit__` body is
-# reused under an outer generator; resume is at the CALL of `next(self.gen)`
-# whose valuestack was consumed (`TypeError: call on null callable`).
-# Residual-call `resolve_exception_context` instead; it reads
-# `get_sys_exception` at run time (`error.py record_context`).
+# StopIteration into `except StopIteration: return False`. Catch compensation
+# records `GETFIELD_GC(ec.sys_exc_value)` + `SETFIELD_GC(exc.w_context)` as
+# IR (`error.py record_context` / `executioncontext.py sys_exc_info`), so a
+# same-frame caught raise stays virtual when the handler does not observe it.
 #
 # Expected: N
 # No `max-pypy-ratio`: this is a shape oracle, not a workload.

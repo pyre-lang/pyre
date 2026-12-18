@@ -17931,7 +17931,11 @@ mod tests {
             } else {
                 (std::mem::size_of::<pyre_object::PyObjectRef>(), Type::Ref)
             };
-            for owner in ["ExecutionContext", "executioncontext::ExecutionContext"] {
+            for owner in [
+                "ExecutionContext",
+                "executioncontext::ExecutionContext",
+                "pyre_interpreter::executioncontext::ExecutionContext",
+            ] {
                 let descr = make_descr_from_bh(&BhDescr::Field {
                     offset,
                     field_size,
@@ -20899,7 +20903,9 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
             // `PyObject.w_class` bridge above already does.
             if matches!(
                 owner.as_str(),
-                "ExecutionContext" | "executioncontext::ExecutionContext"
+                "ExecutionContext"
+                    | "executioncontext::ExecutionContext"
+                    | "pyre_interpreter::executioncontext::ExecutionContext"
             ) {
                 let canonical = match name.as_str() {
                     "sys_exc_value" => Some(ec_sys_exc_value_descr()),

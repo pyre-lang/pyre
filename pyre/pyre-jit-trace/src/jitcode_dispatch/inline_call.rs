@@ -12279,8 +12279,8 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already emitted the
-                // context call (`resolve_exception_context`); a second call would duplicate it.
+                // The helper body's own `walk()` catch already recorded
+                // `exc.w_context`; a second store would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
@@ -12665,8 +12665,8 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                // The helper body's own `walk()` catch already emitted the
-                // context call (`resolve_exception_context`); a second call would duplicate it.
+                // The helper body's own `walk()` catch already recorded
+                // `exc.w_context`; a second store would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
                 residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
@@ -14173,7 +14173,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     )))
                 } else {
                     latch_caught_handler_pc(ctx, target);
-                    record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
+                    record_inline_exception_context(ctx, op.pc, exc, exc_concrete)?;
                     ctx.set_last_exc_value(exc, exc_concrete);
                     residual_call::discard_residual_pc_advanced(ctx);
                     Ok(Some((DispatchOutcome::Continue, target)))
@@ -33940,7 +33940,7 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
+                record_inline_exception_context(ctx, op.pc, exc, exc_concrete)?;
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -34428,7 +34428,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
+                record_inline_exception_context(ctx, op.pc, exc, exc_concrete)?;
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -34655,7 +34655,7 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 latch_caught_handler_pc(ctx, target);
-                record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
+                record_inline_exception_context(ctx, op.pc, exc, exc_concrete)?;
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
