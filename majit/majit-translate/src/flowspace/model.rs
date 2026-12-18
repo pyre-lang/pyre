@@ -3712,6 +3712,22 @@ fn python_seq_eq(a: &[ConstValue], b: &[ConstValue]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || x.python_eq(y))
 }
 
+/// `dictmultiobject.py DictStrategy.eq` / `_eq`: equal lengths, then each
+/// key's value in `b` (`w_other.getitem(w_key)`, a lookup by hash and `==`)
+/// is `space.eq_w` to the value in `a`.
+fn python_dict_eq(
+    a: &IndexMap<ConstValue, ConstValue>,
+    b: &IndexMap<ConstValue, ConstValue>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(w_key, w_val)| {
+            let w_rightval = b
+                .get(w_key)
+                .or_else(|| b.iter().find(|(k, _)| w_key.python_eq(k)).map(|(_, v)| v));
+            w_rightval.is_some_and(|w_rightval| w_val == w_rightval || w_val.python_eq(w_rightval))
+        })
+}
+
 /// `float.__eq__(int)`: a finite float with no fractional part that
 /// holds exactly the integer `n`.
 fn float_equals_int(f: f64, n: &BigInt) -> bool {
@@ -4692,6 +4708,7 @@ impl ConstValue {
             // `tuple.__eq__` / `list.__eq__`: same length, items by `==`.
             (ConstValue::Tuple(a), ConstValue::Tuple(b)) => python_seq_eq(a, b),
             (ConstValue::List(a), ConstValue::List(b)) => python_seq_eq(a, b),
+            (ConstValue::Dict(a), ConstValue::Dict(b)) => python_dict_eq(a, b),
             // `str.__eq__(unicode)` decodes the byte string with the
             // default (ascii) codec; a byte string that does not decode
             // compares unequal.
@@ -7827,6 +7844,28 @@ mod tests {
         let nan = ConstValue::float(f64::NAN);
         assert!(!nan.python_eq(&nan));
         assert!(t(vec![nan.clone()]).python_eq(&t(vec![nan])));
+    }
+
+    #[test]
+    fn python_eq_compares_dict_keys_and_values_by_python_eq() {
+        // `{1: True} == {True: 1.0}`: `getitem` finds the key by `==` and
+        // `space.eq_w` compares the values; lengths must agree.
+        let d = |items: Vec<(ConstValue, ConstValue)>| {
+            ConstValue::Dict(Arc::new(items.into_iter().collect()))
+        };
+        assert!(
+            d(vec![(ConstValue::Int(1), ConstValue::Bool(true))])
+                .python_eq(&d(vec![(ConstValue::Bool(true), ConstValue::float(1.0))]))
+        );
+        assert!(
+            !d(vec![(ConstValue::Int(1), ConstValue::Int(2))])
+                .python_eq(&d(vec![(ConstValue::Int(1), ConstValue::Int(3))]))
+        );
+        assert!(
+            !d(vec![(ConstValue::Int(1), ConstValue::Int(2))])
+                .python_eq(&d(vec![(ConstValue::Int(2), ConstValue::Int(2))]))
+        );
+        assert!(!d(vec![(ConstValue::Int(1), ConstValue::Int(2))]).python_eq(&d(vec![])));
     }
 
     #[test]
