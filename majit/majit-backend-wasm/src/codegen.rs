@@ -6663,8 +6663,11 @@ fn emit_dynamic_exit_header(sink: &mut PeepSink<'_, '_>, field: u64, word_byte: 
     sink.i32_store(memarg(field, 2));
 }
 
-/// Byte offset of a fail arg `emit_resolve_failarg` would load from a Ref
-/// home, or `None` when the exit resolves it any other way.
+/// Byte offset of a homed Ref fail arg the outlined helper copies home →
+/// spill (`outline_guard_record` / `build_guard_exit_helper`), or `None`
+/// when that exit rematerializes from the GC table or has no home and
+/// stays inline. Inline failarg values themselves go through
+/// [`emit_resolve_failarg`] (the wasm local).
 fn home_load_offset(
     opref: OpRef,
     gc_table_slots: &HashMap<u32, (u32, i64)>,
@@ -6674,7 +6677,8 @@ fn home_load_offset(
     if opref.is_none() || opref.is_constant() {
         return None;
     }
-    // `emit_resolve_failarg` prefers a preamble `LoadFromGcTable` over the home.
+    // Outlined copy skips a preamble `LoadFromGcTable` the same way
+    // `emit_resolve_failarg` rematerializes it instead of the home.
     if gc_table_slots.contains_key(&opref.raw()) {
         return None;
     }
@@ -11611,17 +11615,20 @@ fn emit_gc_table_load(sink: &mut PeepSink<'_, '_>, base: u32, index: i64) {
 
 /// Failarg counterpart of cranelift `resolve_failarg_opref`: rematerialize a
 /// preamble `LoadFromGcTable` (or SameAs of one) instead of spilling the
-/// local the back edge does not refresh. A Ref with a home is loaded from
-/// that slot — the same contract `emit_force_arm` uses — because the local
-/// can be a stale from-space pointer after a collecting call, and
-/// `build_home_gcmap` only traces homes.
+/// local the back edge does not refresh. A homed Ref is read from its wasm
+/// local (`emit_resolve`), matching x86 `regalloc.py` `locs_for_fail` /
+/// `assembler.py` `genop_guard_*` / `_build_failure_recovery`: failargs are
+/// read from their current locations. After a collecting site,
+/// `emit_reload_refs_from_homes` has already rewritten that local. GC-table
+/// / `ConstPtr` rematerialize as before. Outlined exits still copy home →
+/// spill (`outline_guard_record` / `build_guard_exit_helper`).
 fn emit_resolve_failarg(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     opref: OpRef,
     gc_table_slots: &HashMap<u32, (u32, i64)>,
-    ref_homes: &RefHomes,
-    frame: FrameGeometry,
+    _ref_homes: &RefHomes,
+    _frame: FrameGeometry,
     const_tables: &ConstPtrTables,
     const_table_base: u32,
 ) {
@@ -11640,14 +11647,6 @@ fn emit_resolve_failarg(
         && let Some(&(base, index)) = gc_table_slots.get(&opref.raw())
     {
         emit_gc_table_load(sink, base, index);
-        return;
-    }
-    if !opref.is_none()
-        && !opref.is_constant()
-        && let Some(home) = ref_homes.home(opref)
-    {
-        sink.local_get(0);
-        sink.i64_load(mem64(frame.home_ofs(home as u64)));
         return;
     }
     emit_resolve(sink, value_types, opref);
