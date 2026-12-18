@@ -4381,9 +4381,16 @@ impl PyFrame {
             // Old-gen frame → nursery `debugdata` is an old-to-young
             // field store (`incminimark.py write_barrier`). Remembering
             // only the payload leaves the frame off
-            // `old_objects_pointing_to_young`.
+            // `old_objects_pointing_to_young`. A frame the collector does
+            // not own (a by-value frame on the Rust stack before
+            // `FrameBox::new` moves it) is not a GC object, so the store
+            // takes no barrier, as in `remember_frame_debug_data`.
             let live_frame = frame_anchor.live() as *mut Self;
-            pyre_object::gc_hook::try_gc_write_barrier(live_frame as pyre_object::gc_hook::GCREF);
+            if pyre_object::gc_hook::try_gc_owns_object(live_frame as pyre_object::gc_hook::GCREF) {
+                pyre_object::gc_hook::try_gc_write_barrier(
+                    live_frame as pyre_object::gc_hook::GCREF,
+                );
+            }
             let debugdata = unsafe { (*live_frame).debugdata };
             remember_frame_debug_data(debugdata);
             return Ok(unsafe { &mut *debugdata });
