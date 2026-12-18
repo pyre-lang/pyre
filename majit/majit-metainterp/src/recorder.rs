@@ -320,9 +320,60 @@ pub fn fill_vref_snapshot_from_trace(ctx: &crate::TraceCtx, out: &mut Vec<Snapsh
     crate::pyjitpl::dispatch::fill_vref_snapshot_boxes(&ctx.virtualref_boxes, out);
 }
 
+/// `MIFrame.parent_snapshot` (`opencoder.py Trace._ensure_parent_resumedata`).
+/// The memo contains byte offsets, never untraced GC words. A new recorder
+/// or a different enclosing chain cannot reuse another trace's offsets.
+#[derive(Default)]
+pub struct ParentSnapshotMemo(RefCell<Option<ParentSnapshotPosition>>);
+
+#[derive(Clone)]
+struct ParentSnapshotPosition {
+    owner: std::rc::Weak<()>,
+    previous: Option<i32>,
+    coordinate: (u32, u32),
+    position: i32,
+}
+
+impl Clone for ParentSnapshotMemo {
+    fn clone(&self) -> Self {
+        Self(RefCell::new(self.0.borrow().clone()))
+    }
+}
+
+impl ParentSnapshotMemo {
+    pub fn invalidate(&self) {
+        self.0.borrow_mut().take();
+    }
+}
+
+/// A live or paused `MIFrame` image, read only when its parent snapshot
+/// has not yet been encoded (`MIFrame.get_list_of_active_boxes`).
+/// Live boxes remain rooted by their frame while callbacks run; the memo
+/// contains only positions in the recorder's traced snapshot storage.
+pub trait SnapshotFrameSource {
+    type Error;
+    fn snapshot_coordinate(&self) -> Result<(u32, u32), Self::Error>;
+    fn snapshot_boxes(&self) -> Result<&[OpRef], Self::Error>;
+    fn parent_snapshot(&self) -> &ParentSnapshotMemo;
+}
+
+impl<F: SnapshotFrameSource + ?Sized> SnapshotFrameSource for &F {
+    type Error = F::Error;
+    fn snapshot_coordinate(&self) -> Result<(u32, u32), Self::Error> {
+        (**self).snapshot_coordinate()
+    }
+    fn snapshot_boxes(&self) -> Result<&[OpRef], Self::Error> {
+        (**self).snapshot_boxes()
+    }
+    fn parent_snapshot(&self) -> &ParentSnapshotMemo {
+        (**self).parent_snapshot()
+    }
+}
+
 pub struct Trace {
     /// The extra-root walkers enter this struct by address.
     _gc_aliased: majit_ir::GcAliased,
+    snapshot_owner: Rc<()>,
     /// Recorded operations. Stored as `Rc<Op>` so a single `Op` identity
     /// flows from the recorder through the `TreeLoop` handoff into the
     /// optimizer (`AbstractValue` object identity).
@@ -651,6 +702,7 @@ impl Trace {
     pub fn new() -> Self {
         Trace {
             _gc_aliased: majit_ir::GcAliased::new(),
+            snapshot_owner: Rc::new(()),
             ops: Vec::new(),
             inputargs: Vec::new(),
             max_num_inputargs: 0,
@@ -1076,6 +1128,105 @@ impl Trace {
         }
         self.release_const_indexes(held);
         s as i32
+    }
+
+    /// `Trace._ensure_parent_resumedata`: a paused caller's node and its
+    /// enclosing chain are shared by all subsequent callee guards. Encode
+    /// parents outermost-first so the memo also checks the enclosing node.
+    pub fn encode_snapshot_from_frames<F: SnapshotFrameSource>(
+        &mut self,
+        frames: &[F],
+        vable_boxes: &[SnapshotTagged],
+        vref_boxes: &[SnapshotTagged],
+    ) -> Result<i32, F::Error> {
+        let Some((top, parents)) = frames.split_last() else {
+            return Ok(self.encode_snapshot_from_oprefs(&[], vable_boxes, vref_boxes));
+        };
+        let coordinate = top.snapshot_coordinate()?;
+        let active = top.snapshot_boxes()?;
+        let patch_last = self.last_guard_has_descr_placeholder();
+        let held = self.hold_const_indexes(active);
+        self.hold_tagged_const_indexes(vable_boxes);
+        self.hold_tagged_const_indexes(vref_boxes);
+        let result = (|| {
+            let mut previous = None;
+            let mut pending = Vec::new();
+            for parent in parents {
+                let coordinate = parent.snapshot_coordinate()?;
+                let cached = if pending.is_empty() {
+                    parent
+                        .parent_snapshot()
+                        .0
+                        .borrow()
+                        .as_ref()
+                        .and_then(|memo| {
+                            (memo.owner.as_ptr() == Rc::as_ptr(&self.snapshot_owner)
+                                && memo.previous == previous
+                                && memo.coordinate == coordinate)
+                                .then_some(memo.position)
+                        })
+                } else {
+                    None
+                };
+                if let Some(position) = cached {
+                    previous = Some(position);
+                    continue;
+                }
+                let active = parent.snapshot_boxes()?;
+                self.hold_const_indexes(active);
+                pending.push((parent, coordinate, active));
+            }
+            // `Trace._ensure_parent_resumedata` keeps every frame's boxes
+            // alive while snapshot arrays grow. Pin all new ConstPtr indexes
+            // before encoding any array; cached nodes already own theirs.
+            for (parent, coordinate, active) in pending {
+                let array = self.write_opref_array(active);
+                let trb = self
+                    .trb
+                    .as_mut()
+                    .expect("parent snapshot requires byte buffer");
+                trb._total_snapshots += 1;
+                let position = trb._encode_snapshot(
+                    Self::encode_jitcode_index(coordinate.0),
+                    i64::from(coordinate.1),
+                    array,
+                    previous.is_none(),
+                ) as i32;
+                if let Some(previous) = previous {
+                    trb.snapshot_add_prev(previous);
+                }
+                *parent.parent_snapshot().0.borrow_mut() = Some(ParentSnapshotPosition {
+                    owner: Rc::downgrade(&self.snapshot_owner),
+                    previous,
+                    coordinate,
+                    position,
+                });
+                previous = Some(position);
+            }
+            let array = self.write_opref_array(active);
+            let vable_array = self.write_tagged_array(vable_boxes);
+            let vref_array = self.write_tagged_array(vref_boxes);
+            let position = self.finish_encode_top_snapshot(
+                vable_array,
+                vref_array,
+                Self::encode_jitcode_index(coordinate.0),
+                i64::from(coordinate.1),
+                array,
+                previous.is_none(),
+            );
+            if let Some(previous) = previous {
+                self.trb.as_mut().unwrap().snapshot_add_prev(previous);
+            }
+            if patch_last {
+                self.trb
+                    .as_mut()
+                    .unwrap()
+                    .patch_last_guard_descr_slot(position);
+            }
+            Ok(position as i32)
+        })();
+        self.release_const_indexes(held);
+        result
     }
 
     /// `opencoder.py create_top_snapshot` / `create_snapshot` from a
@@ -3946,6 +4097,111 @@ mod tests {
         assert_eq!(tagged.vref_boxes, direct.vref_boxes);
     }
 
+    struct PausedSnapshotTestFrame {
+        coordinate: (u32, u32),
+        boxes: Vec<OpRef>,
+        memo: ParentSnapshotMemo,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl SnapshotFrameSource for PausedSnapshotTestFrame {
+        type Error = std::convert::Infallible;
+        fn snapshot_coordinate(&self) -> Result<(u32, u32), Self::Error> {
+            Ok(self.coordinate)
+        }
+        fn snapshot_boxes(&self) -> Result<&[OpRef], Self::Error> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(&self.boxes)
+        }
+        fn parent_snapshot(&self) -> &ParentSnapshotMemo {
+            &self.memo
+        }
+    }
+
+    fn paused_snapshot_test_frames() -> Vec<PausedSnapshotTestFrame> {
+        (0..3)
+            .map(|i| PausedSnapshotTestFrame {
+                coordinate: (i + 1, i * 10),
+                boxes: vec![OpRef::const_int(i as i64 + 7)],
+                memo: Default::default(),
+                reads: std::cell::Cell::new(0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paused_parent_memo_decodes_like_uncached_capture_and_reads_parents_once() {
+        let mut rec = Trace::new();
+        rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+        let frames = paused_snapshot_test_frames();
+        let mut offsets = Vec::new();
+        for _ in 0..2 {
+            rec.record_guard(OpCode::GuardTrue, &[OpRef::const_int(1)], None);
+            offsets.push(rec.encode_snapshot_from_frames(&frames, &[], &[]).unwrap());
+        }
+        assert_eq!(frames[0].reads.get(), 1);
+        assert_eq!(frames[1].reads.get(), 1);
+        assert_eq!(frames[2].reads.get(), 2);
+        assert_eq!(rec.trb.as_ref().unwrap()._total_snapshots, 4);
+        rec.record_guard(OpCode::GuardTrue, &[OpRef::const_int(1)], None);
+        let uncached = rec.encode_snapshot_from_oprefs(
+            &frames
+                .iter()
+                .map(|f| (f.coordinate.0, f.coordinate.1, 0, f.boxes.as_slice()))
+                .collect::<Vec<_>>(),
+            &[],
+            &[],
+        );
+        let decoded = rec.decode_captured_snapshots().unwrap();
+        let expected = Snapshot::by_resume_position(&decoded, uncached).unwrap();
+        for offset in offsets {
+            let actual = Snapshot::by_resume_position(&decoded, offset).unwrap();
+            assert_eq!(actual.frames.len(), expected.frames.len());
+            for (actual, expected) in actual.frames.iter().zip(&expected.frames) {
+                assert_eq!(
+                    (actual.jitcode_index, actual.pc),
+                    (expected.jitcode_index, expected.pc)
+                );
+                assert_eq!(actual.boxes, expected.boxes);
+            }
+        }
+    }
+
+    #[test]
+    fn changed_parent_invalidates_descendant_chain_and_other_recorders_do_not_reuse_it() {
+        let mut rec = Trace::new();
+        rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+        let mut frames = paused_snapshot_test_frames();
+        rec.record_guard(OpCode::GuardTrue, &[OpRef::const_int(1)], None);
+        let original = rec.encode_snapshot_from_frames(&frames, &[], &[]).unwrap();
+        frames[0].coordinate.1 = 99;
+        frames[0].boxes[0] = OpRef::const_int(42);
+        frames[0].memo.invalidate();
+        rec.record_guard(OpCode::GuardTrue, &[OpRef::const_int(1)], None);
+        let changed = rec.encode_snapshot_from_frames(&frames, &[], &[]).unwrap();
+        assert_eq!(
+            frames[1].reads.get(),
+            2,
+            "changed enclosing node invalidates the child link"
+        );
+        let decoded = rec.decode_captured_snapshots().unwrap();
+        let old = Snapshot::by_resume_position(&decoded, original).unwrap();
+        let new = Snapshot::by_resume_position(&decoded, changed).unwrap();
+        assert_eq!(old.frames[0].pc, 0);
+        assert_eq!(new.frames[0].pc, 99);
+        assert_eq!(
+            new.frames[0].boxes,
+            vec![SnapshotTagged::Const(42, Type::Int)]
+        );
+        let mut other = Trace::new();
+        other.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+        other
+            .encode_snapshot_from_frames(&frames, &[], &[])
+            .unwrap();
+        assert_eq!(frames[0].reads.get(), 3);
+        assert_eq!(frames[1].reads.get(), 3);
+    }
+
     #[test]
     fn cut_then_record_guard_resumes_at_byte_offsets() {
         // Cross-step blocker 3: after resume positions are byte offsets,
@@ -4308,6 +4564,31 @@ mod tests {
             let stored = rec.trb.as_ref().expect("byte buffer").current_ref(2);
             assert_eq!(stored, forwarded_b.0 as u64);
         }
+    }
+
+    #[test]
+    fn memoized_parent_consts_resolve_forwarded_slots_and_stay_in_trace_storage() {
+        let _const_ptr_table = crate::CONST_PTR_TABLE_TEST_LOCK.lock();
+        let (first, _restore_first) = intern_const_ptr(GcRef(0x96E3_1000));
+        let (later, _restore_later) = intern_const_ptr(GcRef(0x96E3_2000));
+        let forwarded = GcRef(0x96E3_3000);
+        let mut rec = Trace::new();
+        rec.attach_byte_buffer(Arc::new(crate::MetaInterpStaticData::new()));
+        let mut frames = paused_snapshot_test_frames();
+        frames[0].boxes = vec![first];
+        frames[1].boxes = vec![later];
+        frames[2].boxes.clear();
+        BUMP_LATER_CONST.with(|cell| {
+            cell.set((later.const_ptr_index().unwrap(), forwarded.0));
+        });
+        crate::opencoder::set_after_encode_hook_for_test(Some(bump_later_const_slot));
+        for _ in 0..2 {
+            rec.encode_snapshot_from_frames(&frames, &[], &[]).unwrap();
+            assert_eq!(rec.trb.as_ref().unwrap().current_ref(2), forwarded.0 as u64);
+        }
+        assert_eq!(frames[0].reads.get(), 1);
+        assert_eq!(frames[1].reads.get(), 1);
+        assert_eq!(rec.trb.as_ref().unwrap()._total_snapshots, 4);
     }
 
     /// Byte TAGCONSTPTR numbering: `_refs[v]` goes to `getconst_ref` as

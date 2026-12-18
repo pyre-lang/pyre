@@ -2775,21 +2775,6 @@ pub(crate) fn with_frame_liveness_reg_indices_cached<R>(
 }
 
 /// True when `jitcode_index` resolves to a published `PyJitCode` whose
-/// `code_ptr` is null, without cloning the `Arc<PyJitCode>`.
-#[inline]
-pub(crate) fn jitcode_has_null_code_ptr(jitcode_index: i32) -> bool {
-    if jitcode_index < 0 {
-        return false;
-    }
-    METAINTERP_SD.with(|r| {
-        let sd = r.borrow();
-        sd.jitcodes
-            .get(jitcode_index as usize)
-            .is_some_and(|entry| entry.payload.code_ptr.is_null())
-    })
-}
-
-/// True when `jitcode_index` resolves to a published `PyJitCode` whose
 /// `code_ptr` is non-null, without cloning the `Arc<PyJitCode>`.
 #[inline]
 pub(crate) fn jitcode_has_nonnull_code_ptr(jitcode_index: i32) -> bool {

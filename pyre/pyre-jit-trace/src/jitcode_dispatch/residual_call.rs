@@ -4070,7 +4070,9 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
         };
         *slot = Some(value);
     }
-    for &(color, value) in &concrete.ref_values {
+    for (color, value) in &concrete.ref_values {
+        let color = *color;
+        let value = value.get();
         let bank_len = banks.num_refs();
         if color >= bank_len {
             if fbw_debug_abort_enabled() {

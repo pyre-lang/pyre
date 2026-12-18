@@ -3195,6 +3195,35 @@ impl TraceCtx {
         self.set_last_guard_resume_position(snapshot_id);
     }
 
+    /// `opencoder.py Trace.capture_resumedata` over the walker's frame
+    /// objects, retaining each paused caller's `parent_snapshot` memo.
+    pub fn capture_snapshot_for_last_guard_from_frames<F: crate::recorder::SnapshotFrameSource>(
+        &mut self,
+        frames: &[F],
+        vable: &[crate::recorder::SnapshotTagged],
+        vref: &[crate::recorder::SnapshotTagged],
+    ) -> Result<(), F::Error> {
+        if self.recorder.has_byte_buffer() {
+            let position = self
+                .recorder
+                .encode_snapshot_from_frames(frames, vable, vref)?;
+            self.snapshots.clear();
+            self.set_last_guard_resume_position(position);
+        } else {
+            let captured: Vec<_> = frames
+                .iter()
+                .map(|frame| {
+                    let (index, pc) = frame.snapshot_coordinate()?;
+                    Ok((index, pc, 0, frame.snapshot_boxes()?))
+                })
+                .collect::<Result<_, F::Error>>()?;
+            self.capture_snapshot_for_last_guard_multi_frame_with_vable_vref(
+                &captured, vable, vref,
+            );
+        }
+        Ok(())
+    }
+
     /// Like [`Self::capture_snapshot_for_last_guard_multi_frame_with_vable_vref`] but
     /// stamps the resume position on the guard op `from_end` guards back from
     /// the most recent one rather than the last recorded op — the multi-frame

@@ -9317,7 +9317,60 @@ const FBW_REC_CA_MAX_PARAMS: usize = 8;
 /// register banks are still in scope — and read back at guard-capture time
 /// (where the walk context is the callee's, so the caller banks are gone).
 #[derive(Clone)]
-struct InlineParentFrame {
+struct InlineParentFrame(std::rc::Rc<PausedCaller>);
+
+#[derive(Clone)]
+struct PausedCaller {
+    data: InlineParentFrameData,
+    memo: majit_metainterp::recorder::ParentSnapshotMemo,
+    deferred_boxes: bool,
+    captured_boxes: std::cell::OnceCell<Result<Vec<OpRef>, DispatchError>>,
+    coordinate: std::cell::OnceCell<Option<u32>>,
+}
+
+impl From<InlineParentFrameData> for InlineParentFrame {
+    fn from(data: InlineParentFrameData) -> Self {
+        Self(std::rc::Rc::new(PausedCaller {
+            data,
+            memo: Default::default(),
+            deferred_boxes: false,
+            captured_boxes: std::cell::OnceCell::new(),
+            coordinate: std::cell::OnceCell::new(),
+        }))
+    }
+}
+
+impl std::ops::Deref for InlineParentFrame {
+    type Target = InlineParentFrameData;
+    fn deref(&self) -> &Self::Target {
+        &self.0.data
+    }
+}
+
+impl std::ops::DerefMut for InlineParentFrame {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // `MIFrame.setup` resets `parent_snapshot`. A changed/resumed
+        // image is a new pause; guards retaining the old image keep its node.
+        let paused = std::rc::Rc::make_mut(&mut self.0);
+        paused.memo.invalidate();
+        paused.deferred_boxes = false;
+        paused.captured_boxes.take();
+        paused.coordinate.take();
+        &mut paused.data
+    }
+}
+
+fn frame_ref_cells(
+    values: Vec<(usize, pyre_object::PyObjectRef)>,
+) -> Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)> {
+    values
+        .into_iter()
+        .map(|(color, value)| (color, std::cell::Cell::new(value)))
+        .collect()
+}
+
+#[derive(Clone)]
+struct InlineParentFrameData {
     /// The caller's jitcode index (`(*JitCode).index`).
     jitcode_index: u32,
     /// Caller CALL opcode's JitCode pc. `Some` when the parent is paused in
@@ -9336,7 +9389,7 @@ struct InlineParentFrame {
     resume_pc: Option<usize>,
     /// Concrete operand-stack slots at the caller CALL, keyed by absolute
     /// `locals_cells_stack_w` index. Used only by the abort-point flush.
-    call_stack_overrides: Vec<(usize, pyre_object::PyObjectRef)>,
+    call_stack_overrides: Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)>,
     /// Complete concrete image needed to turn this paused caller into an
     /// `MIFrame` if a force aborts in a descendant residual call.  Captured
     /// while the caller's register banks are still live; `None` is a
@@ -9592,7 +9645,7 @@ struct InlineParentBlackhole {
     /// `(register color, value)`, read out of the color-indexed
     /// `concrete_registers_r` shadow and restored into the MIFrame's
     /// color-indexed Ref bank.
-    ref_values: Vec<(usize, pyre_object::PyObjectRef)>,
+    ref_values: Vec<(usize, std::cell::Cell<pyre_object::PyObjectRef>)>,
     /// Float values have no concrete shadow bank; retain their OpRefs and
     /// resolve them at force time while the trace context is still live.
     float_values: Vec<(usize, OpRef)>,
@@ -9625,7 +9678,7 @@ enum ParentResumeCoord {
 pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlineParentFrame> {
     let jitcode_index = crate::ctor_continuation::jitcode_index()?;
     let resume_pc = crate::ctor_continuation::resume_pc()?;
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9646,7 +9699,7 @@ pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlinePa
         // `__init__`'s result register is pending, not live, at the resume
         // pc, so `boxes` has no place for a finished `__init__`'s result.
         result_slot: CallResultSlot::Unknown,
-    })
+    }))
 }
 
 /// `descr_call`'s tail after a constructor `CALL_ASSEMBLER`: `__init__` has
@@ -9662,7 +9715,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
 ) -> Option<InlineParentFrame> {
     let jitcode_index = crate::ctor_continuation::jitcode_index()?;
     let resume_pc = crate::ctor_continuation::assembler_resume_pc()?;
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9678,7 +9731,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    })
+    }))
 }
 
 /// An operator's own tail, paused between the caller's opcode and the
@@ -9715,7 +9768,7 @@ pub(crate) fn operator_continuation_parent_frame(
         *slot = extra;
     }
     let result_slot = call_result_slot(jitcode_index as u32, resume_pc, boxes.len());
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -9734,7 +9787,7 @@ pub(crate) fn operator_continuation_parent_frame(
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 /// RAII guard for one framestack level. Pop on drop so `?` and nested
@@ -9801,13 +9854,23 @@ fn walk_inline_parent_frame(
 ) {
     // history.py ConstPtr.value remains reachable through each
     // paused frame's active boxes, including constructor tails.
-    for value in &mut parent.boxes {
-        walk_frontend_box(value, owner, visitor);
+    // OpRefs retain box/ConstPtr identities. Forward their owners, without
+    // copying a shared paused image during the collector's walk.
+    let walk_boxes = |boxes: &[OpRef], visitor: &mut dyn FnMut(&mut majit_ir::GcRef)| {
+        for &value in boxes {
+            let mut forwarded = value;
+            walk_frontend_box(&mut forwarded, owner, visitor);
+            debug_assert_eq!(value, forwarded);
+        }
+    };
+    walk_boxes(&parent.boxes, visitor);
+    if let Some(Ok(boxes)) = parent.0.captured_boxes.get() {
+        walk_boxes(boxes, visitor);
     }
-    for (_, value) in &mut parent.call_stack_overrides {
-        let mut root = majit_ir::GcRef(*value as usize);
+    for (_, value) in &parent.call_stack_overrides {
+        let mut root = majit_ir::GcRef(value.get() as usize);
         visitor(&mut root);
-        *value = root.0 as pyre_object::PyObjectRef;
+        value.set(root.0 as pyre_object::PyObjectRef);
     }
     // `MIFrame.registers_*` on a bridge root hold ConstPtr boxes,
     // including nulls. Forward those slots in place.
@@ -9817,11 +9880,11 @@ fn walk_inline_parent_frame(
     if let Some(state) = parent.frame_state.as_ref() {
         state.walk_gc_roots(owner, visitor);
     }
-    if let Some(blackhole) = parent.blackhole.as_mut() {
-        for (_, value) in &mut std::rc::Rc::make_mut(blackhole).ref_values {
-            let mut root = majit_ir::GcRef(*value as usize);
+    if let Some(blackhole) = parent.blackhole.as_ref() {
+        for (_, value) in &blackhole.ref_values {
+            let mut root = majit_ir::GcRef(value.get() as usize);
             visitor(&mut root);
-            *value = root.0 as pyre_object::PyObjectRef;
+            value.set(root.0 as pyre_object::PyObjectRef);
         }
     }
 }

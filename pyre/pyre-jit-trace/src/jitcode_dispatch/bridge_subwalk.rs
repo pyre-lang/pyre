@@ -798,7 +798,7 @@ fn capture_reconstructed_parent_blackhole(
     Some(std::rc::Rc::new(InlineParentBlackhole {
         resume_pc,
         int_values,
-        ref_values,
+        ref_values: frame_ref_cells(ref_values),
         float_values,
     }))
 }
@@ -962,12 +962,12 @@ pub(crate) fn compute_bridge_root_parent_frame<Sym: WalkSym>(
         })
         .collect();
 
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
         resume_pc: root_word,
-        call_stack_overrides,
+        call_stack_overrides: frame_ref_cells(call_stack_overrides),
         blackhole,
         resume_coord: ParentResumeCoord::Backxlat(root_pc),
         // Parent-frame words are never branch-tagged; negative tags belong to
@@ -993,7 +993,7 @@ pub(crate) fn compute_bridge_root_parent_frame<Sym: WalkSym>(
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 pub(crate) fn recipe_parent_frame_from_recipe(
@@ -1189,7 +1189,7 @@ pub(crate) fn recipe_parent_frame_from_recipe(
         &bh_float,
     );
 
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: recipe.jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -1207,7 +1207,7 @@ pub(crate) fn recipe_parent_frame_from_recipe(
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 /// `opimpl_jit_merge_point` when `portal_call_depth` is non-zero, for a
@@ -1898,7 +1898,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             let resume_pc = parent_recipe.jitcode_pc as usize;
             let boxes = crate::state::recipe_live_boxes(parent_recipe);
             let nboxes = boxes.len();
-            pending_tails.push(InlineParentFrame {
+            pending_tails.push(InlineParentFrame::from(InlineParentFrameData {
                 jitcode_index: parent_recipe.jitcode_index as u32,
                 call_jitcode_pc: None,
                 helper_entry_call_pc: None,
@@ -1920,7 +1920,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                     resume_pc,
                     nboxes,
                 ),
-            });
+            }));
             continue;
         }
         // Preserve the wrapper identity for frame-local metadata, but not a

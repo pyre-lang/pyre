@@ -135,7 +135,30 @@ impl Drop for OperandBoxGuard<'_> {
 }
 
 fn replace_box_in_parent_frame(parent: &mut InlineParentFrame, oldbox: OpRef, newbox: OpRef) {
-    replace_slots(&mut parent.boxes, oldbox, newbox);
+    // `MetaInterp.replace_box` changes register bindings, not the paused
+    // frame's `parent_snapshot`. Its encoded SSA boxes remain valid.
+    let captured_contains = parent
+        .0
+        .captured_boxes
+        .get()
+        .and_then(|boxes| boxes.as_ref().ok())
+        .is_some_and(|boxes| boxes.contains(&oldbox));
+    let floats_contain = parent
+        .blackhole
+        .as_ref()
+        .is_some_and(|image| image.float_values.iter().any(|(_, value)| *value == oldbox));
+    if parent.boxes.contains(&oldbox) || captured_contains || floats_contain {
+        let paused = std::rc::Rc::make_mut(&mut parent.0);
+        replace_slots(&mut paused.data.boxes, oldbox, newbox);
+        if let Some(Ok(boxes)) = paused.captured_boxes.get_mut() {
+            replace_slots(boxes, oldbox, newbox);
+        }
+        if let Some(blackhole) = paused.data.blackhole.as_mut() {
+            for (_, value) in &mut std::rc::Rc::make_mut(blackhole).float_values {
+                replace_slots(std::slice::from_mut(value), oldbox, newbox);
+            }
+        }
+    }
     if let Some(state) = parent.frame_state.as_ref() {
         state.replace_active_box(oldbox, newbox);
     }
@@ -153,11 +176,6 @@ fn replace_box_in_parent_frame(parent: &mut InlineParentFrame, oldbox: OpRef, ne
     };
     if let Some(bank) = bank {
         bank.replace_active_box(oldbox, newbox);
-    }
-    if let Some(blackhole) = parent.blackhole.as_mut() {
-        for (_, value) in &mut std::rc::Rc::make_mut(blackhole).float_values {
-            replace_slots(std::slice::from_mut(value), oldbox, newbox);
-        }
     }
 }
 
@@ -354,7 +372,7 @@ mod frame_replacement_tests {
             recursion_greenkey: true,
             call_id: 1,
             debug_merge_point_py_pc: None,
-            parents: vec![InlineParentFrame {
+            parents: vec![InlineParentFrame::from(InlineParentFrameData {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
                 helper_entry_call_pc: None,
@@ -370,7 +388,7 @@ mod frame_replacement_tests {
                 frame_state: Some(parent_state.clone()),
                 caller_py_pc: None,
                 result_slot: CallResultSlot::Unknown,
-            }],
+            })],
             entry_executed_effects: 0,
             entry_heap_writing_effects: 0,
             entry_journal_mark: fbw_effect_journal_mark(),
@@ -476,7 +494,7 @@ mod frame_replacement_tests {
             recursion_greenkey: true,
             call_id: 1,
             debug_merge_point_py_pc: None,
-            parents: vec![InlineParentFrame {
+            parents: vec![InlineParentFrame::from(InlineParentFrameData {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
                 helper_entry_call_pc: None,
@@ -492,7 +510,7 @@ mod frame_replacement_tests {
                 frame_state: Some(parent_state.clone()),
                 caller_py_pc: None,
                 result_slot: CallResultSlot::Unknown,
-            }],
+            })],
             entry_executed_effects: 0,
             entry_heap_writing_effects: 0,
             entry_journal_mark: fbw_effect_journal_mark(),

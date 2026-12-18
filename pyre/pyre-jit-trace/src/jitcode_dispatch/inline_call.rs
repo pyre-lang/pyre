@@ -7354,7 +7354,7 @@ pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
         EntryPyPc::Py(_) => return None,
     };
     Some(
-        InlineParentFrame {
+        InlineParentFrame::from(InlineParentFrameData {
             jitcode_index,
             call_jitcode_pc: Some(call_jit_pc),
             helper_entry_call_pc: None,
@@ -7370,7 +7370,7 @@ pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Unknown,
-        }
+        })
         .with_caller_py_pc(jitcode_index, call_jit_pc),
     )
 }
@@ -23742,7 +23742,7 @@ pub(crate) fn send_ex_continuation_parent_frame(generator: OpRef) -> Option<Inli
     let pending = OpRef::const_ptr(majit_ir::GcRef::NULL);
     let boxes = vec![pending, generator];
     let result_slot = super::call_result_slot(jitcode_index as u32, resume_pc, boxes.len());
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -23758,7 +23758,7 @@ pub(crate) fn send_ex_continuation_parent_frame(generator: OpRef) -> Option<Inli
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 /// `_send_ex` paused past `frame_is_finished()`: the after-teardown `-live-`
@@ -23773,7 +23773,7 @@ pub(crate) fn send_ex_finished_after_teardown_parent_frame(
     }
     let boxes = Vec::new();
     let result_slot = super::call_result_slot(jitcode_index as u32, after_teardown, boxes.len());
-    Some(InlineParentFrame {
+    Some(InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -23789,7 +23789,7 @@ pub(crate) fn send_ex_finished_after_teardown_parent_frame(
         frame_state: None,
         caller_py_pc: None,
         result_slot,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -34101,7 +34101,7 @@ pub(crate) fn python_portal_subwalk_site<Sym: WalkSym>(
                 // Converted helper CALL image (`publish_helper_outer_call_image`).
                 // `get_list_of_active_boxes` already ran on that MIFrame.
                 return PythonPortalSubwalkSite {
-                    outer_active_boxes: parent.boxes,
+                    outer_active_boxes: parent.boxes.clone(),
                     entry_py_pc: ctx.entry_py_pc,
                     outer_jitcode_index: parent.jitcode_index,
                     outer_resume_marker_jit_pc: parent.resume_marker_jit_pc,

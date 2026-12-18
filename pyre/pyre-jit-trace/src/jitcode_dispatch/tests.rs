@@ -11,6 +11,128 @@ static STATIC_REFUSAL_PREFIX_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[test]
+fn paused_caller_image_mutation_invalidates_its_parent_memo() {
+    use majit_metainterp::recorder::{ParentSnapshotMemo, Snapshot, SnapshotFrameSource, Trace};
+    struct View<'a> {
+        frame: &'a InlineParentFrame,
+        reads: &'a std::cell::Cell<usize>,
+    }
+    impl SnapshotFrameSource for View<'_> {
+        type Error = std::convert::Infallible;
+        fn snapshot_coordinate(&self) -> Result<(u32, u32), Self::Error> {
+            Ok((
+                self.frame.jitcode_index,
+                self.frame.resume_pc.unwrap_or(0) as u32,
+            ))
+        }
+        fn snapshot_boxes(&self) -> Result<&[OpRef], Self::Error> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(&self.frame.boxes)
+        }
+        fn parent_snapshot(&self) -> &ParentSnapshotMemo {
+            &self.frame.0.memo
+        }
+    }
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut parent = dummy_parent_frame(3);
+    parent.resume_pc = Some(10);
+    parent.boxes = vec![OpRef::const_int(7)];
+    let retained = parent.clone();
+    assert!(std::rc::Rc::ptr_eq(&parent.0, &retained.0));
+    let mut top = dummy_parent_frame(4);
+    top.boxes = vec![OpRef::const_int(9)];
+    let reads = std::cell::Cell::new(0);
+    let top_reads = std::cell::Cell::new(0);
+    let mut rec = Trace::new();
+    rec.attach_byte_buffer(std::sync::Arc::new(
+        majit_metainterp::MetaInterpStaticData::new(),
+    ));
+    let mut capture = |parent: &InlineParentFrame| {
+        rec.record_guard(majit_ir::OpCode::GuardTrue, &[OpRef::const_int(1)], None);
+        rec.encode_snapshot_from_frames(
+            &[
+                View {
+                    frame: parent,
+                    reads: &reads,
+                },
+                View {
+                    frame: &top,
+                    reads: &top_reads,
+                },
+            ],
+            &[],
+            &[],
+        )
+        .unwrap()
+    };
+    let original = capture(&parent);
+    parent.boxes[0] = OpRef::const_int(42);
+    assert!(!std::rc::Rc::ptr_eq(&parent.0, &retained.0));
+    let changed = capture(&parent);
+    let old_again = capture(&retained);
+    assert_eq!(
+        reads.get(),
+        2,
+        "the retained image reuses its original encoded node"
+    );
+    let decoded = rec.decode_captured_snapshots().unwrap();
+    for (position, value) in [(original, 7), (changed, 42), (old_again, 7)] {
+        let frame = &Snapshot::by_resume_position(&decoded, position)
+            .unwrap()
+            .frames[0];
+        assert_eq!(
+            frame.boxes,
+            vec![majit_metainterp::recorder::SnapshotTagged::Const(
+                value,
+                Type::Int
+            )]
+        );
+    }
+}
+
+#[test]
+fn helper_pause_defers_liveness_capture_and_does_not_clear_the_live_call_result() {
+    use majit_metainterp::recorder::SnapshotFrameSource;
+    let _test_gil = crate::TestGilGuard::acquire();
+    let body = named_jitcode("w_module_dict_is_object_strategy").expect("strategy helper");
+    let pjc = crate::state::pyjitcode_for_jitcode_index(body.index() as i32).unwrap();
+    let call = pjc
+        .decoded_ops()
+        .iter()
+        .find(|op| {
+            op.opname.starts_with("inline_call")
+                && super::resume_snapshot::helper_parent_call_live(&pjc, op.pc).is_some()
+        })
+        .unwrap();
+    let registers_i = RegisterBank::new(vec![OpRef::const_int(7); body.num_regs_and_consts_i()]);
+    let registers_r = RegisterBank::new(vec![
+        OpRef::const_ptr(majit_ir::GcRef::NULL);
+        body.num_regs_and_consts_r()
+    ]);
+    let registers_f =
+        RegisterBank::new(vec![OpRef::const_float(0.0); body.num_regs_and_consts_f()]);
+    let before = registers_i.to_vec();
+    let state = WalkFrameState::new(Default::default());
+    let mut tc = TraceCtx::for_test_types(&[]);
+    let parent = super::resume_snapshot::paused_helper_caller_frame_from_banks(
+        &mut tc,
+        body.index(),
+        call.pc,
+        &registers_i,
+        &registers_r,
+        &registers_f,
+        &state,
+    )
+    .unwrap();
+    assert!(parent.boxes.is_empty());
+    assert!(parent.0.captured_boxes.get().is_none());
+    let first = parent.snapshot_boxes().unwrap();
+    assert!(parent.0.captured_boxes.get().is_some());
+    assert_eq!(first, parent.snapshot_boxes().unwrap());
+    assert_eq!(before, registers_i.to_vec());
+}
+
+#[test]
 fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
     let _test_gil = crate::TestGilGuard::acquire();
     const BASE: usize = 0x95_0000_0000;
@@ -24,27 +146,29 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
     let inner = std::cell::RefCell::new(WalkSession::default());
     let outer_roots = WalkSessionRoots::new(&outer);
     let inner_roots = WalkSessionRoots::new(&inner);
-    let parent = |word: usize| InlineParentFrame {
-        jitcode_index: 0,
-        call_jitcode_pc: None,
-        helper_entry_call_pc: None,
-        resume_pc: None,
-        call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
-            resume_pc: 0,
-            int_values: Vec::new(),
-            ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
-            float_values: Vec::new(),
-        })),
-        resume_coord: ParentResumeCoord::Backxlat(0),
-        resume_marker_jit_pc: None,
-        boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
-        registers_r: None,
-        registers_i: None,
-        registers_f: None,
-        frame_state: None,
-        caller_py_pc: None,
-        result_slot: CallResultSlot::Unknown,
+    let parent = |word: usize| {
+        InlineParentFrame::from(InlineParentFrameData {
+            jitcode_index: 0,
+            call_jitcode_pc: None,
+            helper_entry_call_pc: None,
+            resume_pc: None,
+            call_stack_overrides: frame_ref_cells(vec![(0, word as pyre_object::PyObjectRef)]),
+            blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
+                resume_pc: 0,
+                int_values: Vec::new(),
+                ref_values: frame_ref_cells(vec![(0, (word + 0x10) as pyre_object::PyObjectRef)]),
+                float_values: Vec::new(),
+            })),
+            resume_coord: ParentResumeCoord::Backxlat(0),
+            resume_marker_jit_pc: None,
+            boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
+            registers_r: None,
+            registers_i: None,
+            registers_f: None,
+            frame_state: None,
+            caller_py_pc: None,
+            result_slot: CallResultSlot::Unknown,
+        })
     };
     let a = BASE + 0x1000;
     let b = BASE + 0x2000;
@@ -130,27 +254,29 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let _stw = majit_gc::gc_sync::quiesce_mutators();
     let session = std::cell::RefCell::new(WalkSession::default());
     let roots = WalkSessionRoots::new(&session);
-    let parent = |word: usize| InlineParentFrame {
-        jitcode_index: 0,
-        call_jitcode_pc: None,
-        helper_entry_call_pc: None,
-        resume_pc: None,
-        call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
-        blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
-            resume_pc: 0,
-            int_values: Vec::new(),
-            ref_values: vec![(0, (word + 0x10) as pyre_object::PyObjectRef)],
-            float_values: Vec::new(),
-        })),
-        resume_coord: ParentResumeCoord::Backxlat(0),
-        resume_marker_jit_pc: None,
-        boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
-        registers_r: None,
-        registers_i: None,
-        registers_f: None,
-        frame_state: None,
-        caller_py_pc: None,
-        result_slot: CallResultSlot::Unknown,
+    let parent = |word: usize| {
+        InlineParentFrame::from(InlineParentFrameData {
+            jitcode_index: 0,
+            call_jitcode_pc: None,
+            helper_entry_call_pc: None,
+            resume_pc: None,
+            call_stack_overrides: frame_ref_cells(vec![(0, word as pyre_object::PyObjectRef)]),
+            blackhole: Some(std::rc::Rc::new(InlineParentBlackhole {
+                resume_pc: 0,
+                int_values: Vec::new(),
+                ref_values: frame_ref_cells(vec![(0, (word + 0x10) as pyre_object::PyObjectRef)]),
+                float_values: Vec::new(),
+            })),
+            resume_coord: ParentResumeCoord::Backxlat(0),
+            resume_marker_jit_pc: None,
+            boxes: vec![OpRef::const_ptr(majit_ir::GcRef(word + 0x20))],
+            registers_r: None,
+            registers_i: None,
+            registers_f: None,
+            frame_state: None,
+            caller_py_pc: None,
+            result_slot: CallResultSlot::Unknown,
+        })
     };
     // A sibling `Wave` would skip `trace_index` on an already-marked slot;
     // enter one here so the holder walk forwards this intern.
@@ -165,10 +291,10 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
             root.0 += 0x80;
         }
     });
-    assert_eq!(stale.call_stack_overrides[0].1 as usize, word);
+    assert_eq!(stale.call_stack_overrides[0].1.get() as usize, word + 0x80);
     assert_eq!(
-        stale.blackhole.as_ref().unwrap().ref_values[0].1 as usize,
-        word + 0x10
+        stale.blackhole.as_ref().unwrap().ref_values[0].1.get() as usize,
+        word + 0x90
     );
     // The cloned `OpRef` still names the intern. Holder walk forwarded
     // `ConstPtr.value`, so the same index now reads the to-space word.
@@ -180,9 +306,9 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let live = frame
         .rooted_immediate_caller()
         .expect("the level stores the immediate caller");
-    assert_eq!(live.call_stack_overrides[0].1 as usize, word + 0x80);
+    assert_eq!(live.call_stack_overrides[0].1.get() as usize, word + 0x80);
     assert_eq!(
-        live.blackhole.as_ref().unwrap().ref_values[0].1 as usize,
+        live.blackhole.as_ref().unwrap().ref_values[0].1.get() as usize,
         word + 0x90
     );
     assert_eq!(live.boxes[0], interned);
@@ -887,7 +1013,7 @@ fn send_ex_finished_helper_level_is_foriter_then_after_teardown() {
 }
 
 fn dummy_foriter_caller_parent() -> InlineParentFrame {
-    InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: 0xF0_11_E5,
         call_jitcode_pc: Some(4),
         helper_entry_call_pc: None,
@@ -903,7 +1029,7 @@ fn dummy_foriter_caller_parent() -> InlineParentFrame {
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::At(0),
-    }
+    })
 }
 
 #[test]
@@ -1121,7 +1247,7 @@ fn generator_resume_finished_arm_descends_frame_is_finished() {
 }
 
 fn dummy_operator_tail_caller() -> InlineParentFrame {
-    InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: 0,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -1137,7 +1263,7 @@ fn dummy_operator_tail_caller() -> InlineParentFrame {
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
 }
 
 /// A paused Python caller whose resume image matches
@@ -1147,7 +1273,7 @@ fn constructor_assembler_caller_frame(jitcode_index: u32) -> InlineParentFrame {
         .and_then(|payload| payload.resolve_resume_pc_with_jitcode_pc(0, crate::state::op_live()))
         .expect("caller resume pc");
     let nboxes = crate::state::frame_value_count_at(jitcode_index as i32, caller_pc_word as i32);
-    InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -1163,7 +1289,7 @@ fn constructor_assembler_caller_frame(jitcode_index: u32) -> InlineParentFrame {
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
 }
 
 fn dummy_parent_frame(jitcode_index: u32) -> InlineParentFrame {
@@ -6594,7 +6720,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
     );
     // The same callee under a paused caller has a whole chain to publish.
     let jitcode_index = unsafe { (*installed).index } as u32;
-    let parent = InlineParentFrame {
+    let parent = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -6610,7 +6736,7 @@ fn parentless_populated_callee_does_not_publish_a_lone_resume_frame() {
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    };
+    });
     session.borrow_mut().framestack.last_mut().unwrap().parents = vec![parent];
     assert_eq!(
         super::resume_snapshot::walker_capture_snapshot_for_last_guard(&mut wc, 0),
@@ -6779,7 +6905,7 @@ fn portal_may_force_records_the_callee_execution_context() {
         0,
         false,
         false,
-        vec![InlineParentFrame {
+        vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -6795,7 +6921,7 @@ fn portal_may_force_records_the_callee_execution_context() {
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Dead,
-        }],
+        })],
         0,
     );
     let regs_r = Vec::new();
@@ -7116,7 +7242,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         0,
         false,
         false,
-        vec![InlineParentFrame {
+        vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7132,7 +7258,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Dead,
-        }],
+        })],
         0,
     );
     let r0 = tc.const_ref(1);
@@ -7285,7 +7411,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
         0,
         false,
         false,
-        vec![InlineParentFrame {
+        vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7301,7 +7427,7 @@ fn loop_callee_portal_call_assembler_guard_no_exception_snapshot_is_assembler_re
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Dead,
-        }],
+        })],
         0,
     );
     let r0 = tc.const_ref(1);
@@ -7911,7 +8037,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
         w_code as usize,
         false,
         false,
-        vec![InlineParentFrame {
+        vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index,
             call_jitcode_pc: None,
             helper_entry_call_pc: None,
@@ -7927,7 +8053,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Unknown,
-        }],
+        })],
         0,
     );
     (jitcode_index, guard)
@@ -12164,7 +12290,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                 recursion_greenkey: false,
                 call_id: 0,
                 debug_merge_point_py_pc: None,
-                parents: vec![InlineParentFrame {
+                parents: vec![InlineParentFrame::from(InlineParentFrameData {
                     jitcode_index,
                     call_jitcode_pc: None,
                     helper_entry_call_pc: None,
@@ -12180,7 +12306,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                     frame_state: None,
                     caller_py_pc: None,
                     result_slot: CallResultSlot::Unknown,
-                }],
+                })],
                 entry_executed_effects: 0,
                 entry_heap_writing_effects: 0,
                 entry_journal_mark: fbw_effect_journal_mark(),
@@ -27042,7 +27168,7 @@ fn release_gil_forcing_stores_precede_call() {
         outer_active_boxes: Vec::new(),
         ..Default::default()
     });
-    let parent = InlineParentFrame {
+    let parent = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: 0,
         call_jitcode_pc: None,
         helper_entry_call_pc: None,
@@ -27058,7 +27184,7 @@ fn release_gil_forcing_stores_precede_call() {
         frame_state: Some(parent_state),
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    };
+    });
     let session = std::cell::RefCell::new(WalkSession::default());
     let _inline = InlineFrameGuard::enter(&session, 1, false, false, vec![parent], 0);
     let mut effect = majit_ir::EffectInfo::default();
@@ -28703,7 +28829,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
         recursion_greenkey: false,
         call_id: 0,
         debug_merge_point_py_pc: None,
-        parents: vec![InlineParentFrame {
+        parents: vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 1,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,
@@ -28719,7 +28845,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Unknown,
-        }],
+        })],
         entry_executed_effects: 0,
         entry_heap_writing_effects: 0,
         entry_journal_mark: fbw_effect_journal_mark(),
@@ -35606,7 +35732,7 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
 }
 
 fn numbered_helper_parent(jitcode_index: u32, resume_pc: usize) -> InlineParentFrame {
-    InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(resume_pc),
         helper_entry_call_pc: None,
@@ -35622,7 +35748,7 @@ fn numbered_helper_parent(jitcode_index: u32, resume_pc: usize) -> InlineParentF
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
 }
 
 fn numbered_helper_level(parents: Vec<InlineParentFrame>) -> InlineFrame {
@@ -36537,7 +36663,7 @@ fn paused_helper_parent_for_activation(
     call_pc: usize,
     frame_state: WalkFrameState,
 ) -> InlineParentFrame {
-    InlineParentFrame {
+    InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(call_pc),
         helper_entry_call_pc: None,
@@ -36553,7 +36679,7 @@ fn paused_helper_parent_for_activation(
         frame_state: Some(frame_state),
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    }
+    })
 }
 
 fn dummy_miframe(name: &str, pc: usize) -> majit_metainterp::MIFrame {
@@ -44633,7 +44759,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
     mode.snapshot_sym = &snapshot_sym;
     mode.inline_subwalk = true;
 
-    let parent = InlineParentFrame {
+    let parent = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: Some(CALL_JIT_PC),
         helper_entry_call_pc: None,
@@ -44649,7 +44775,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
         frame_state: None,
         caller_py_pc: Some(CALL_PY_PC as u32),
         result_slot: CallResultSlot::Unknown,
-    };
+    });
     let session = std::cell::RefCell::new(WalkSession::default());
     session.borrow_mut().framestack.push(InlineFrame {
         is_portal: false,
@@ -47127,7 +47253,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
         w_code: 0,
         is_being_profiled: false,
         recursion_greenkey: false,
-        parents: vec![InlineParentFrame {
+        parents: vec![InlineParentFrame::from(InlineParentFrameData {
             jitcode_index: 0,
             call_jitcode_pc: Some(0),
             helper_entry_call_pc: None,
@@ -47143,7 +47269,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
             frame_state: None,
             caller_py_pc: None,
             result_slot: CallResultSlot::Unknown,
-        }],
+        })],
         entry_trace_index: 0,
         concrete_frame: 0,
         jd_no: None,
@@ -48074,7 +48200,7 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         live_after_jit_pc: POST_LIVE_PC,
     };
 
-    let call_entry_parent = InlineParentFrame {
+    let call_entry_parent = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index,
         call_jitcode_pc: None,
         helper_entry_call_pc: Some(CALL_JIT_PC),
@@ -48090,7 +48216,7 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         frame_state: None,
         caller_py_pc: Some(CALL_PY_PC as u32),
         result_slot: CallResultSlot::Unknown,
-    };
+    });
     let advanced =
         super::resume_snapshot::parent_frame_at_call_return(&mut wc, call_entry_parent, None, true)
             .expect("CallEntry parent must advance to post-call marker");
@@ -48107,7 +48233,7 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         "advanced parent must resolve post-call result_slot"
     );
 
-    let unadvancable = InlineParentFrame {
+    let unadvancable = InlineParentFrame::from(InlineParentFrameData {
         jitcode_index: u32::MAX,
         call_jitcode_pc: None,
         helper_entry_call_pc: Some(CALL_JIT_PC),
@@ -48123,7 +48249,7 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         frame_state: None,
         caller_py_pc: None,
         result_slot: CallResultSlot::Unknown,
-    };
+    });
     let err =
         super::resume_snapshot::parent_frame_at_call_return(&mut wc, unadvancable, None, true)
             .err()
