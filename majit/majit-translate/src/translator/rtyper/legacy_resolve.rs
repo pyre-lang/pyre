@@ -587,6 +587,7 @@ fn const_value_to_concrete(value: &ConstValue) -> ConcreteType {
         | ConstValue::Code(_)
         | ConstValue::Function(_)
         | ConstValue::HostObject(_)
+        | ConstValue::ErrorCarrierClass
         | ConstValue::Opaque(_) => ConcreteType::GcRef,
         // `history.getkind` of `Ptr(FuncType)` is `'int'`. Other `LLPtr`
         // pointees stay `GcRef` here.

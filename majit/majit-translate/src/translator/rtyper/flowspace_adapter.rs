@@ -6142,6 +6142,21 @@ fn exitcase_to_hlvalue(
     })
 }
 
+/// `BlockRecorder.guessexception` `last_exc = Constant(case)`: the
+/// symbolic carrier-class constant is the same object as the resolved
+/// [`ExitCase::ErrorCarrier`].
+fn resolve_error_carrier_class_hlvalue(hl: Hlvalue, exitcase: &Option<Hlvalue>) -> Hlvalue {
+    match &hl {
+        Hlvalue::Constant(c) if matches!(c.value, ConstValue::ErrorCarrierClass) => {
+            match exitcase {
+                Some(resolved) => resolved.clone(),
+                None => hl,
+            }
+        }
+        _ => hl,
+    }
+}
+
 fn constant_from_constvalue(value: ConstValue) -> Constant {
     match value {
         ConstValue::Int(n) => Constant::with_concretetype(ConstValue::Int(n), LowLevelType::Signed),
@@ -8547,6 +8562,7 @@ fn function_graph_to_flowspace_inner(
             Vec::with_capacity(legacy_block.exits.len());
         for (exit_index, legacy_link) in legacy_block.exits.iter().enumerate() {
             let mut link_value_map = value_map.clone();
+            let exitcase = exitcase_to_hlvalue(legacy_link.exitcase.as_ref(), call_registry)?;
             let last_exception = legacy_link
                 .last_exception
                 .as_ref()
@@ -8558,7 +8574,8 @@ fn function_graph_to_flowspace_inner(
                         &mut value_to_var,
                     )
                 })
-                .transpose()?;
+                .transpose()?
+                .map(|hl| resolve_error_carrier_class_hlvalue(hl, &exitcase));
             let last_exc_value = legacy_link
                 .last_exc_value
                 .as_ref()
@@ -8590,6 +8607,7 @@ fn function_graph_to_flowspace_inner(
                         legacy_link.target,
                         idx,
                     )
+                    .map(|hl| resolve_error_carrier_class_hlvalue(hl, &exitcase))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             restore_exceptblock_link_shape(
@@ -8601,7 +8619,6 @@ fn function_graph_to_flowspace_inner(
                 &last_exc_value,
                 &mut args,
             );
-            let exitcase = exitcase_to_hlvalue(legacy_link.exitcase.as_ref(), call_registry)?;
             let mut link = FlowspaceLink::new(args, Some(target), exitcase);
             // RPython `Link.__init__` (`flowspace/model.rs:Link::new`) leaves
             // `llexitcase` unset; `RPythonTyper._convert_link`
@@ -20999,6 +21016,81 @@ mod tests {
         drop(startblock);
         drop(flowspace_graph);
         flowspace_model::checkgraph(&output.graph.borrow());
+    }
+
+    #[test]
+    fn function_graph_to_flowspace_error_carrier_last_exception_matches_exitcase() {
+        let mut graph = LegacyGraph::new("carrier_last_exception_const");
+        let vars = mint_vars(&mut graph, 8);
+        let last_exception = crate::model::error_carrier_last_exception();
+        let evalue = vars[3].clone();
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![SpaceOperation {
+                result: Some(vars[4].clone()),
+                kind: OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs: vars[1].clone(),
+                    rhs: vars[2].clone(),
+                    result_ty: ValueType::Int,
+                },
+            }],
+            exitswitch: Some(crate::model::ExitSwitch::LastException),
+            exits: vec![
+                link_to_returnblock(vec![LinkArg::Value(vars[4].clone())], graph.returnblock),
+                crate::model::Link::new_mixed(
+                    vec![last_exception.clone(), LinkArg::Value(evalue.clone())],
+                    graph.exceptblock,
+                    Some(crate::model::error_carrier_exitcase()),
+                )
+                .extravars(Some(last_exception), Some(LinkArg::Value(evalue))),
+            ],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[5]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        let exceptblock = Block {
+            id: graph.exceptblock,
+            inputargs: block_inputargs(&vars, &[6, 7]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock, exceptblock];
+
+        let registry = empty_call_registry();
+        registry.set_exception_carrier("pyre_interpreter::error::PyError");
+        let output =
+            function_graph_to_flowspace(&graph, &registry).expect("ErrorCarrier graph assembles");
+        let flowspace_graph = output.graph.borrow();
+        let startblock = flowspace_graph.startblock.borrow();
+        let exc_link = startblock.exits[1].borrow();
+        assert_eq!(
+            exc_link.last_exception.as_ref(),
+            exc_link.exitcase.as_ref(),
+            "ErrorCarrierClass last_exception resolves to the same HostObject as the exitcase"
+        );
+        match exc_link.exitcase.as_ref() {
+            Some(Hlvalue::Constant(c)) => {
+                assert!(
+                    matches!(c.value, ConstValue::HostObject(_)),
+                    "resolved exitcase is HostObject, got {:?}",
+                    c.value
+                );
+            }
+            other => panic!("exitcase is Constant(HostObject), got {other:?}"),
+        }
     }
 
     #[test]

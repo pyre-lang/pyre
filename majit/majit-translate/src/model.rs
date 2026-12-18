@@ -10,7 +10,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::annotator::classdesc::ClassDef;
-use crate::flowspace::model::{ConstValue, HostObject};
+use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
 use crate::front::repr_binding::FieldInteriorDictKey;
 
 /// `binding(graph.getreturnvar())` after `recursivecall`, interned as the
@@ -2643,9 +2643,11 @@ pub enum ExitCase {
     /// OperationError as e` catches with this exitcase, and `e` is the
     /// carrier.  The class object is minted by the annotator's bookkeeper
     /// (`Bookkeeper::set_exception_carrier`), which the front does not
-    /// reach, so the link names it symbolically; the flowspace adapter
-    /// resolves it to that class and the codewriter's
-    /// `error_carrier_edges` rewrites it to the runtime domain.
+    /// reach, so the link names it symbolically; `last_exception` is
+    /// `Constant` of that same class (`error_carrier_last_exception`).
+    /// The flowspace adapter resolves both together, and the
+    /// codewriter's `error_carrier_edges` rewrites the link to the
+    /// runtime domain.
     ErrorCarrier,
     /// RPython exception class (`ClassDef` / `ClassDesc`). Not a builtin
     /// host class (`ExitCase::Const` of `StopIteration` / `OverflowError`)
@@ -2780,6 +2782,33 @@ pub fn exception_exitcase() -> ExitCase {
 /// `except OperationError` — see [`ExitCase::ErrorCarrier`].
 pub fn error_carrier_exitcase() -> ExitCase {
     ExitCase::ErrorCarrier
+}
+
+/// Front-time stand-in for the carrier class object. Resolved with
+/// [`ExitCase::ErrorCarrier`] by `exitcase_to_hlvalue` /
+/// `exitcase_classdef`.
+pub fn error_carrier_class_const() -> ConstValue {
+    ConstValue::ErrorCarrierClass
+}
+
+/// `flowcontext.py` `BlockRecorder.guessexception`: `last_exception` is
+/// `Constant(case)` for the carrier class.
+pub fn error_carrier_last_exception() -> LinkArg {
+    LinkArg::Const(Constant::new(error_carrier_class_const()))
+}
+
+/// `BlockRecorder.guessexception`: the carrier class carries
+/// `Constant(case)`; every other exitcase this helper sees still mints
+/// a Variable (`case is Exception`, or a specific class minted at its
+/// own site).
+pub fn last_exception_for_exitcase(
+    exitcase: &ExitCase,
+    fresh_variable: impl FnOnce() -> Variable,
+) -> LinkArg {
+    match exitcase {
+        ExitCase::ErrorCarrier => error_carrier_last_exception(),
+        _ => LinkArg::Value(fresh_variable()),
+    }
 }
 
 /// `except OverflowError`. `ConstValue::builtin` resolves the class to a

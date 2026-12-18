@@ -443,6 +443,7 @@ pub(crate) fn const_truthy(value: &ConstValue) -> bool {
         | ConstValue::Vtable { .. }
         | ConstValue::SpecTag(_)
         | ConstValue::HostObject(_)
+        | ConstValue::ErrorCarrierClass
         | ConstValue::Opaque(_)
         | ConstValue::Repr(_)
         | ConstValue::Desc(_) => true,

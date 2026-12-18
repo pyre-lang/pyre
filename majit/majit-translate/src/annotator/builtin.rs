@@ -1363,6 +1363,7 @@ pub fn builtin_bool(
             // override metadata in the Rust port, so take Python's
             // default `True`.
             ConstValue::HostObject(_)
+            | ConstValue::ErrorCarrierClass
             | ConstValue::Opaque(_)
             | ConstValue::Repr(_)
             | ConstValue::Desc(_)

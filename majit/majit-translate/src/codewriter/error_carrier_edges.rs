@@ -75,7 +75,19 @@ fn lower_carrier_catches(graph: &mut FunctionGraph, from_exc_object: Option<&[St
                     graph.blocks[bi].exits[li].target = landing;
                 }
             }
+            // `BlockRecorder.guessexception`: catch-all `Exception` mints a
+            // Variable `last_exception`. The carrier class's `Constant(case)`
+            // is rewritten here with the exitcase.
+            let last_exception = LinkArg::Value(graph.alloc_value_var());
             let link = &mut graph.blocks[bi].exits[li];
+            if let Some(old) = link.last_exception.clone() {
+                for arg in &mut link.args {
+                    if *arg == old {
+                        *arg = last_exception.clone();
+                    }
+                }
+            }
+            link.last_exception = Some(last_exception);
             link.exitcase = Some(crate::model::exception_exitcase());
             link.llexitcase = None;
         }
@@ -593,17 +605,14 @@ mod tests {
         graph.set_return(normal, None);
         let (handler, handler_in) = graph.create_block_with_arg_vars(2);
         graph.set_return(handler, Some(handler_in[1].clone()));
-        let etype = graph.alloc_value_var();
+        let last_exception = crate::model::error_carrier_last_exception();
         let evalue = graph.alloc_value_var();
         let mut exc = Link::new_mixed(
-            vec![
-                LinkArg::Value(etype.clone()),
-                LinkArg::Value(evalue.clone()),
-            ],
+            vec![last_exception.clone(), LinkArg::Value(evalue.clone())],
             handler,
             Some(crate::model::error_carrier_exitcase()),
         );
-        exc.last_exception = Some(LinkArg::Value(etype));
+        exc.last_exception = Some(last_exception);
         exc.last_exc_value = Some(LinkArg::Value(evalue));
         graph.set_control_flow_metadata(
             entry,
@@ -614,6 +623,10 @@ mod tests {
 
         let link = &graph.blocks[entry.0].exits[1];
         assert!(link.catches_all_exceptions());
+        assert!(
+            matches!(link.last_exception, Some(LinkArg::Value(_))),
+            "catch-all last_exception is a Variable (`case is Exception`)"
+        );
         let landing = &graph.blocks[link.target.0];
         assert_eq!(landing.operations.len(), 1);
         assert_eq!(
@@ -653,7 +666,7 @@ mod tests {
             handler,
             Some(crate::model::error_carrier_exitcase()),
         );
-        exc.last_exception = Some(LinkArg::Value(graph.alloc_value_var()));
+        exc.last_exception = Some(crate::model::error_carrier_last_exception());
         exc.last_exc_value = Some(LinkArg::Value(graph.alloc_value_var()));
         graph.set_control_flow_metadata(
             entry,
@@ -665,6 +678,10 @@ mod tests {
 
         let link = &graph.blocks[entry.0].exits[1];
         assert!(link.catches_all_exceptions());
+        assert!(
+            matches!(link.last_exception, Some(LinkArg::Value(_))),
+            "catch-all last_exception is a Variable (`case is Exception`)"
+        );
         assert_eq!(link.target, handler);
         assert_eq!(graph.blocks.len(), nblocks);
     }
