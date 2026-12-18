@@ -322,7 +322,7 @@ export CHARON_TARGET_DIR=$HOME/Projects/.pyre-build/charon-target-<worktree>
 pyre/scripts/build-jit-core.sh           # extract the 4 core crates, pyre-dynasm without pyre-module (`jit-core` profile)
 pyre/scripts/build-jit-core.sh --check   # same extraction, `cargo check` only
 python3 pyre/check.py --backend cranelift   # check.py's cranelift leg is the core build
-cargo test -p pyre-jit --no-default-features --features dynasm,prepass
+cargo test -p pyre-jit --no-default-features --features dynasm,cpyext,prepass
 ```
 
 - **Core-green is not product-green.** The core compiles nothing behind
@@ -396,8 +396,8 @@ changed since the last green signal, local or CI:
 
 ## The full gate
 
-- `cargo test --all --no-default-features --features dynasm,pyre-module,prepass-module`
-  (or `dynasm,pyre-module,cache-restore` when reusing a warm prepass cache to
+- `cargo test --all --no-default-features --features dynasm,cpyext,pyre-module,prepass-module`
+  (or `dynasm,cpyext,pyre-module,cache-restore` when reusing a warm prepass cache to
   skip compiling host `majit-translate` / `pyre-interpreter` / `pyre-module`).
   All parts matter. `--features dynasm` selects a backend;
   `--no-default-features` is what keeps the selection consistent across crates.

@@ -48,6 +48,14 @@ def install_charon():
 # Charon compiles and must not invalidate every multi-minute LLBC artefact.
 FINGERPRINT_SCHEMA = "5"
 
+# Default native extract matches `pypyoption.py working_modules`: `cpyext` is
+# on, so the JIT is generated from the same cfg the product binary compiles.
+# `dynasm` is the lighter backend; `dynasm` and `cranelift` extraction yield
+# byte-identical generated code, so this skips compiling the cranelift-codegen
+# tree. wasm32 layout sidecars strip `cpyext` in the driver. Override with
+# `CARGO_FEATURES`.
+DEFAULT_CARGO_FEATURES = "dynasm,cpyext"
+
 
 @dataclass
 class CrateSpec:
@@ -4961,13 +4969,8 @@ def run_cli(
     )
     args = parser.parse_args()
 
-    # Default feature set is `dynasm`, matching the default JIT backend. The
-    # ULLBC that feeds trace codegen is backend-agnostic — `dynasm` and
-    # `cranelift` extraction yield byte-identical generated code — so the
-    # lighter backend skips compiling the cranelift-codegen tree (~33 crates)
-    # the dynasm build never needs. A driver whose crates ignore `{features}`
-    # is unaffected by this default. Override with `CARGO_FEATURES`.
-    cargo_features = os.environ.get("CARGO_FEATURES", "dynasm")
+    # Default feature set is `dynasm,cpyext`. See `DEFAULT_CARGO_FEATURES`.
+    cargo_features = os.environ.get("CARGO_FEATURES", DEFAULT_CARGO_FEATURES)
     # `LLBC_LAYOUT_TARGETS` overrides the driver's cross-target layout set
     # (comma-separated); the empty string or `none` extracts host layouts only.
     layout_override = os.environ.get("LLBC_LAYOUT_TARGETS")
