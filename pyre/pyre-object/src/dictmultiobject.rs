@@ -4330,13 +4330,9 @@ pub unsafe fn w_dict_setdefault_checked(
     } else if strategy_is(dstrategy, StrategyKind::Int) {
         Some(w_dict_setdefault_int_strategy(obj, key, value))
     } else if strategy_is(dstrategy, StrategyKind::Identity) {
-        let existing = crate::identitydict::w_dict_setdefault_identity_strategy(obj, key, value);
-        if existing.is_none() && !crate::gc_hook::gc_alloc_failed_pending() {
-            let live_obj = _dict_guard.root(0);
-            w_dict_bump_keys_version(live_obj);
-            dict_write_barrier(live_obj);
-        }
-        Some(existing)
+        Some(crate::identitydict::w_dict_setdefault_identity_strategy(
+            obj, key, value,
+        ))
     } else {
         None
     };
