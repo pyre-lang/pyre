@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Trace-time JIT for pyre — MIFrame and tracing logic"
 
 [features]
-default = ["dynasm", "prepass", "pyre-module", "prepass-module"]
+default = ["dynasm", "prepass", "pyre-module", "prepass-module", "cpyext"]
 cranelift = ["dep:majit-backend-cranelift", "majit-metainterp/cranelift"]
 dynasm = ["dep:majit-backend-dynasm", "majit-metainterp/dynasm"]
 # Pure marker: controls whether `pyre-module` is part of the translated LLBC
@@ -43,6 +43,11 @@ prepass-module = ["prepass", "pyre-module", "dep:pyre-module"]
 # Keep JIT-side module references in lockstep with the interpreter's sandbox
 # build, which drops the modules that reach the OS directly.
 sandbox = ["pyre-interpreter/sandbox", "pyre-module?/sandbox"]
+# Native default matches `pypyoption.py working_modules`: cpyext is translated
+# into the LLBC the prepass reads. The marker is what sets
+# `CARGO_FEATURE_CPYEXT` on this crate's build script, including
+# `cache-restore` (no host interpreter). wasm32 builds leave it off.
+cpyext = ["pyre-interpreter/cpyext", "pyre-module?/cpyext"]
 test-support = []
 
 [dependencies]

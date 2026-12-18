@@ -675,6 +675,16 @@ fn fail_if_llbc_stale(repo_root: &std::path::Path) {
     // FOR: a wasm or cross build legitimately reads this host's artefacts.
     let host_platform = platform_key(std::env::consts::OS, std::env::consts::ARCH);
     let mut checks = Vec::new();
+    // Native consumer vs stamp `features=` for interpreter/module only.
+    // `--check` still replays stamp `features=`; this xor is the consumer
+    // gate that replay cannot be. wasm32 stays without cpyext, and the
+    // shared host artefact still names it in `features=` because native
+    // extraction follows `pypyoption.py working_modules`.
+    let mut cpyext_mismatches: Vec<(&str, String, bool)> = Vec::new();
+    let consumer_cpyext = std::env::var_os("CARGO_FEATURE_CPYEXT").is_some();
+    let wasm_target = std::env::var("CARGO_CFG_TARGET_ARCH")
+        .map(|arch| arch == "wasm32")
+        .unwrap_or(false);
     for &crate_name in LLBC_CRATES {
         // An absent artefact is the bootstrap case, already reported by the
         // prepass; only an artefact that EXISTS can be silently trusted, so
@@ -728,6 +738,12 @@ fn fail_if_llbc_stale(repo_root: &std::path::Path) {
             continue;
         }
         let features = stamp_field(&stamp, "features=").unwrap_or_default();
+        if !wasm_target && matches!(crate_name, "pyre-interpreter" | "pyre-module") {
+            let stamp_cpyext = features.split(',').any(|f| f.trim() == "cpyext");
+            if stamp_cpyext != consumer_cpyext {
+                cpyext_mismatches.push((crate_name, features.clone(), stamp_cpyext));
+            }
+        }
         let layout_targets = stamp_field(&stamp, "layout_targets=").unwrap_or_default();
         checks.push((
             fingerprint_oracle::OracleRequest {
@@ -742,6 +758,31 @@ fn fail_if_llbc_stale(repo_root: &std::path::Path) {
                 artefacts: recorded_artefacts,
             },
         ));
+    }
+    if !cpyext_mismatches.is_empty() {
+        let extract_features = if consumer_cpyext {
+            "dynasm,cpyext"
+        } else {
+            "dynasm"
+        };
+        for (crate_name, features, stamp_cpyext) in &cpyext_mismatches {
+            let stamp_side = if *stamp_cpyext { "contains" } else { "lacks" };
+            let build_side = if consumer_cpyext {
+                "sets"
+            } else {
+                "does not set"
+            };
+            println!(
+                "cargo::error=LLBC FEATURE MISMATCH: {crate_name}.ullbc stamp \
+                 features={features} {stamp_side} cpyext, this build {build_side} \
+                 CARGO_FEATURE_CPYEXT"
+            );
+        }
+        println!(
+            "cargo::error=re-extract with: CARGO_FEATURES={extract_features} \
+             python3 scripts/extract-llbc.py --force pyre-interpreter pyre-module"
+        );
+        std::process::exit(1);
     }
     let requests: Vec<_> = checks.iter().map(|(request, _)| request.clone()).collect();
     let currents =
@@ -1134,15 +1175,17 @@ pub(super) fn codegen_cache_key(
     // Only what the prepass reads. HOST and TARGET select the layout
     // sidecars and the target word size (`CARGO_CFG_TARGET_*` is a function
     // of TARGET); `pyre-module` selects the LLBC crate set and the sampled
-    // wrappers, and `sandbox` reaches the interpreter this script links.
-    // PROFILE, OPT_LEVEL, the backend features, and `prepass` vs
-    // `cache-restore` leave the outputs unchanged, so profiles, backends, and
-    // restore-only builds of one tree share an entry.
+    // wrappers, `sandbox` reaches the interpreter this script links, and
+    // `cpyext` is the same cfg inside those graphs (`pypyoption.py
+    // working_modules`). PROFILE, OPT_LEVEL, the backend features, and
+    // `prepass` vs `cache-restore` leave the outputs unchanged, so profiles,
+    // backends, and restore-only builds of one tree share an entry.
     for key in [
         "HOST",
         "TARGET",
         "CARGO_FEATURE_PYRE_MODULE",
         "CARGO_FEATURE_SANDBOX",
+        "CARGO_FEATURE_CPYEXT",
     ] {
         h.write_str(key);
         h.write_os(std::env::var_os(key));
