@@ -2417,11 +2417,10 @@ pub(in crate::front::mir) fn rewire_result_map_last_exception(
         .find(|link| link.exitcase.is_some())
         .cloned()
         .ok_or_else(|| format!("{name}: {method} has no exception exit"))?;
-    if raise
-        .last_exception
-        .as_ref()
-        .and_then(LinkArg::as_variable)
-        .is_none()
+    // `flowcontext.py` `BlockRecorder.guessexception`: `last_exception`
+    // is `Constant(case)` for a specific class; `last_exc_value` is
+    // always a Variable.
+    if raise.last_exception.is_none()
         || raise
             .last_exc_value
             .as_ref()
@@ -2617,27 +2616,43 @@ impl CombinatorArmExits<'_> {
             graph.set_control_flow_metadata(block, None, vec![normal]);
             return Ok(());
         }
-        let etype = graph.alloc_value_var();
-        let evalue = graph.alloc_value_var();
-        let raise_args = self
-            .raise
-            .args
-            .iter()
-            .map(|arg| {
-                remap_arg(
-                    arg,
-                    &[
-                        (&self.raise.last_exception, &etype),
-                        (&self.raise.last_exc_value, &evalue),
-                    ],
-                )
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| format!("{name}: combinator exception exit arg not threaded"))?;
+        // `flowcontext.py` `BlockRecorder.guessexception` mints a
+        // Variable extra per link; a Constant is shared by value and
+        // is copied as is. Remint only `LinkArg::Value` and substitute
+        // that same extra in the copied args.
+        let etype = match &self.raise.last_exception {
+            Some(LinkArg::Value(_)) => Some(graph.alloc_value_var()),
+            _ => None,
+        };
+        let evalue = match &self.raise.last_exc_value {
+            Some(LinkArg::Value(_)) => Some(graph.alloc_value_var()),
+            _ => None,
+        };
+        let raise_args = {
+            let mut fresh: Vec<(&Option<LinkArg>, &Variable)> = Vec::new();
+            if let Some(v) = etype.as_ref() {
+                fresh.push((&self.raise.last_exception, v));
+            }
+            if let Some(v) = evalue.as_ref() {
+                fresh.push((&self.raise.last_exc_value, v));
+            }
+            self.raise
+                .args
+                .iter()
+                .map(|arg| remap_arg(arg, &fresh))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("{name}: combinator exception exit arg not threaded"))?
+        };
         let mut raise = Link::new_mixed(raise_args, self.raise.target, self.raise.exitcase.clone());
         raise.llexitcase = self.raise.llexitcase.clone();
-        raise.last_exception = Some(LinkArg::Value(etype));
-        raise.last_exc_value = Some(LinkArg::Value(evalue));
+        raise.last_exception = match (&self.raise.last_exception, etype) {
+            (Some(LinkArg::Value(_)), Some(v)) => Some(LinkArg::Value(v)),
+            (other, _) => other.clone(),
+        };
+        raise.last_exc_value = match (&self.raise.last_exc_value, evalue) {
+            (Some(LinkArg::Value(_)), Some(v)) => Some(LinkArg::Value(v)),
+            (other, _) => other.clone(),
+        };
         graph.set_control_flow_metadata(
             block,
             Some(ExitSwitch::LastException),

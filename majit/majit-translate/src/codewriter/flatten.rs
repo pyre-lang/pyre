@@ -1005,12 +1005,12 @@ impl<'a> GraphFlattener<'a> {
                 return;
             }
         }
-        // `self.insert_renamings(link); self.make_bytecode_block(link.target, handling_ovf)`.
-        self.insert_renamings(link, &target.inputargs);
+        // `self.insert_renamings(link, handling_ovf); self.make_bytecode_block(link.target, handling_ovf)`.
+        self.insert_renamings(link, &target.inputargs, handling_ovf);
         self.make_bytecode_block(link.target, handling_ovf);
     }
 
-    /// `flatten.py def insert_renamings(self, link)`.
+    /// `flatten.py def insert_renamings(self, link, handling_ovf)`.
     ///
     /// Emits the ordered series of `%s_copy` / `%s_push` / `%s_pop`
     /// ops that resolve a link's argument-to-inputarg renaming,
@@ -1018,7 +1018,7 @@ impl<'a> GraphFlattener<'a> {
     /// upstream's structure line-by-line:
     ///
     /// ```py
-    /// def insert_renamings(self, link):
+    /// def insert_renamings(self, link, handling_ovf):
     ///     renamings = {}
     ///     lst = [(self.getcolor(v), self.getcolor(link.target.inputargs[i]))
     ///            for i, v in enumerate(link.args)
@@ -1042,9 +1042,14 @@ impl<'a> GraphFlattener<'a> {
     ///                     self.emitline('%s_pop' % kind, "->", w)
     ///                 else:
     ///                     self.emitline('%s_copy' % kind, v, "->", w)
-    ///     self.generate_last_exc(link, link.target.inputargs)
+    ///     self.generate_last_exc(link, link.target.inputargs, handling_ovf)
     /// ```
-    pub fn insert_renamings(&mut self, link: &Link, target_inputargs: &[Variable]) {
+    pub fn insert_renamings(
+        &mut self,
+        link: &Link,
+        target_inputargs: &[Variable],
+        handling_ovf: bool,
+    ) {
         // `flatten.py:308` requires equal-length link args + inputargs.
         assert_eq!(
             link.args.len(),
@@ -1060,15 +1065,13 @@ impl<'a> GraphFlattener<'a> {
         // dst is always `Register` (Variable inputarg).
         let mut lst: Vec<(RegOrConst, Register)> = Vec::with_capacity(link.args.len());
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-            // `flatten.py insert_renamings`: skip only a Variable identical to
-            // `link.last_exception` / `link.last_exc_value`. A Constant is
-            // never those extras (`as_variable()` is None); comparing that
-            // None against a missing extra would drop a merge const.
-            let src_var = v.as_variable();
-            if src_var.is_some()
-                && (link.last_exception.as_ref().and_then(LinkArg::as_variable) == src_var
-                    || link.last_exc_value.as_ref().and_then(LinkArg::as_variable) == src_var)
-            {
+            // `flatten.py` `insert_renamings`: skip `v` that is
+            // `link.last_exception` or `link.last_exc_value`, Constant
+            // included. `generate_last_exc` uses the same
+            // `Some(v) == link.last_exception.as_ref()` comparison to
+            // write that extra's destination. A link with no extras
+            // (`None`) keeps merge constants (`Some(v) == None` is false).
+            if Some(v) == link.last_exception.as_ref() || Some(v) == link.last_exc_value.as_ref() {
                 continue;
             }
             // `flatten.py insert_renamings`: `v.concretetype is not
@@ -1156,8 +1159,8 @@ impl<'a> GraphFlattener<'a> {
                 }
             }
         }
-        // `flatten.py self.generate_last_exc(link, link.target.inputargs)`.
-        self.generate_last_exc(link, target_inputargs);
+        // `flatten.py self.generate_last_exc(link, link.target.inputargs, handling_ovf)`.
+        self.generate_last_exc(link, target_inputargs, handling_ovf);
     }
 
     /// `flatten.py:189-204` overflow-arithmetic guard rewrite.
@@ -1199,11 +1202,46 @@ impl<'a> GraphFlattener<'a> {
         })
     }
 
-    /// `flatten.py def generate_last_exc(self, link, inputargs)`.
-    pub fn generate_last_exc(&mut self, link: &Link, target_inputargs: &[Variable]) {
+    /// `flatten.py def generate_last_exc(self, link, inputargs, handling_ovf)`.
+    pub fn generate_last_exc(
+        &mut self,
+        link: &Link,
+        target_inputargs: &[Variable],
+        handling_ovf: bool,
+    ) {
         if link.last_exception.is_none() && link.last_exc_value.is_none() {
             return;
         }
+        if handling_ovf {
+            // this link is reached by int_xxx_jump_if_ovf, which jumps
+            // without writing the exception slots, so read a constant
+            // OverflowError instead of reading them
+            let c_class = overflow_error_class();
+            let c_inst = overflow_error_instance();
+            for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
+                if Some(v) == link.last_exception.as_ref() {
+                    let dst = self.getcolor(dst_var);
+                    self.emitline(FlatOp::Move {
+                        dst,
+                        src: RegOrConst::Const(c_class.clone()),
+                    });
+                }
+            }
+            for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
+                if Some(v) == link.last_exc_value.as_ref() {
+                    let dst = self.getcolor(dst_var);
+                    self.emitline(FlatOp::Move {
+                        dst,
+                        src: RegOrConst::Const(c_inst.clone()),
+                    });
+                }
+            }
+            return;
+        }
+        // Upstream `generate_last_exc` writes `v is link.last_exception`
+        // (identity). A Rust `Constant` has no object identity, so both
+        // `insert_renamings` and this method compare by value; that writes
+        // every destination `insert_renamings` skipped.
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
             if Some(v) == link.last_exception.as_ref() {
                 let dst = self.getcolor(dst_var);
@@ -1222,9 +1260,10 @@ impl<'a> GraphFlattener<'a> {
     pub fn make_exception_link(&mut self, link: &Link, handling_ovf: bool) {
         debug_assert!(link.last_exception.is_some());
         debug_assert!(link.last_exc_value.is_some());
-        let target = self.graph.block(link.target);
         // `if link.target.operations == () and link.args == [link.last_exception, link.last_exc_value]:`
-        if target.operations.is_empty()
+        // `operations == ()` is the final-block tuple sentinel
+        // (`Block.is_final_block`); an ordinary empty block is `[]`.
+        if link.target == self.graph.exceptblock
             && link.args
                 == vec![
                     link.last_exception.clone().unwrap(),
@@ -1574,7 +1613,7 @@ fn lookup_kind_color(
 
 // `generate_last_exc` is a method on [`GraphFlattener`] (see
 // `impl<'a> GraphFlattener<'a>::generate_last_exc`).  Mirrors
-// `flatten.py def generate_last_exc(self, link, inputargs)`
+// `flatten.py def generate_last_exc(self, link, inputargs, handling_ovf)`
 // line-by-line.
 
 /// `flatten.py:325` — kind char for a Variable derived from the
@@ -1706,9 +1745,28 @@ fn overflow_error_instance() -> Constant {
     )
 }
 
+fn overflow_error_class() -> Constant {
+    // `flatten.py generate_last_exc`: `c_class = Constant(ll_ovf.typeptr,
+    // lltype.typeOf(ll_ovf.typeptr))`. The instance is the HOST_ENV
+    // prebuilt OverflowError `overflow_error_instance` already builds;
+    // its class is the vtable word last_exception stores. `CLASSTYPE` is
+    // `lltype.typeOf(ll_ovf.typeptr)` so `getkind` is `'int'`.
+    let inst = overflow_error_instance();
+    let class = match &inst.value {
+        ConstValue::HostObject(obj) => obj
+            .class_of()
+            .expect("OverflowError instance carries a class"),
+        other => panic!("overflow_error_instance is HostObject, got {other:?}"),
+    };
+    Constant::with_concretetype(
+        ConstValue::HostObject(class),
+        crate::translator::rtyper::rclass::CLASSTYPE.clone(),
+    )
+}
+
 // `insert_renamings` is a method on [`GraphFlattener`] (see
 // `impl<'a> GraphFlattener<'a>::insert_renamings`).  Mirrors
-// `flatten.py def insert_renamings(self, link)` line-by-line.
+// `flatten.py def insert_renamings(self, link, handling_ovf)` line-by-line.
 
 pub use majit_jitcode::codewriter::flatten::reorder_renaming_list;
 
@@ -2746,7 +2804,7 @@ mod tests {
             target_inputargs.iter().map(|&v| vars[v].clone()).collect();
         let regallocs = identity_regallocs_from_vars(&vars, max_id + 1);
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &target_input_vars);
+        f.insert_renamings(&link, &target_input_vars, false);
         f.ssarepr.insns
     }
 
@@ -2765,7 +2823,7 @@ mod tests {
             target_inputargs.iter().map(|&v| vars[v].clone()).collect();
         let regallocs = identity_regallocs_from_vars(&vars, max_id + 1);
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &target_input_vars);
+        f.insert_renamings(&link, &target_input_vars, false);
         f.ssarepr.insns
     }
 
@@ -2840,7 +2898,7 @@ mod tests {
         let target_input_vars: Vec<crate::flowspace::model::Variable> =
             target_inputargs.iter().map(|&v| vars[v].clone()).collect();
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &target_input_vars);
+        f.insert_renamings(&link, &target_input_vars, false);
         f.ssarepr.insns
     }
 
@@ -2900,7 +2958,7 @@ mod tests {
             target_inputargs.iter().map(|&v| vars[v].clone()).collect();
         let regallocs = identity_regallocs_from_vars(&vars, max_id + 1);
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &target_input_vars);
+        f.insert_renamings(&link, &target_input_vars, false);
         f.ssarepr.insns
     }
 
@@ -2924,6 +2982,32 @@ mod tests {
     }
 
     #[test]
+    fn insert_renamings_skips_constant_last_exception() {
+        let mut graph = FunctionGraph::new("renamings_test");
+        let vars: Vec<crate::flowspace::model::Variable> = (0..3)
+            .map(|_| graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed))
+            .collect();
+        let last_exception = LinkArg::Const(Constant::new(ConstValue::builtin("OverflowError")));
+        let other = LinkArg::Value(vars[1].clone());
+        let link = Link::new_mixed(vec![last_exception.clone(), other], BlockId(0), None)
+            .extravars(Some(last_exception), None);
+        let target_input_vars = vec![vars[0].clone(), vars[2].clone()];
+        let regallocs = identity_regallocs_from_vars(&vars, 3);
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.insert_renamings(&link, &target_input_vars, false);
+        assert_eq!(
+            f.ssarepr.insns,
+            vec![
+                FlatOp::Move {
+                    dst: int_reg(2),
+                    src: RegOrConst::Reg(int_reg(1)),
+                },
+                FlatOp::LastException { dst: int_reg(0) },
+            ]
+        );
+    }
+
+    #[test]
     fn insert_renamings_skips_only_last_exception_variable() {
         let mut graph = FunctionGraph::new("renamings_test");
         let vars: Vec<crate::flowspace::model::Variable> = (0..3)
@@ -2936,7 +3020,7 @@ mod tests {
         let target_input_vars = vec![vars[0].clone(), vars[2].clone()];
         let regallocs = identity_regallocs_from_vars(&vars, 3);
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &target_input_vars);
+        f.insert_renamings(&link, &target_input_vars, false);
         assert_eq!(
             f.ssarepr.insns,
             vec![
@@ -2948,6 +3032,154 @@ mod tests {
                 // the renaming list (`flatten.py`).
                 FlatOp::LastException { dst: int_reg(0) },
             ]
+        );
+    }
+
+    /// Link whose args are the exception extras, with Int dest for
+    /// `last_exception` and Ref dest for `last_exc_value`.
+    fn run_last_exc_pair(handling_ovf: bool) -> Vec<FlatOp> {
+        let mut graph = FunctionGraph::new("last_exc_ovf");
+        let etype = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let evalue = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        let last_exception = LinkArg::Value(etype.clone());
+        let last_exc_value = LinkArg::Value(evalue.clone());
+        let link = Link::new_mixed(
+            vec![last_exception.clone(), last_exc_value.clone()],
+            BlockId(0),
+            None,
+        )
+        .extravars(Some(last_exception), Some(last_exc_value));
+        let mut int_coloring = crate::regalloc::Coloring::default();
+        int_coloring.insert(etype.clone(), 0);
+        let mut ref_coloring = crate::regalloc::Coloring::default();
+        ref_coloring.insert(evalue.clone(), 0);
+        let mut regallocs = HashMap::new();
+        regallocs.insert(
+            RegKind::Int,
+            crate::regalloc::RegAllocator {
+                coloring: int_coloring,
+                num_regs: 1,
+            },
+        );
+        regallocs.insert(
+            RegKind::Ref,
+            crate::regalloc::RegAllocator {
+                coloring: ref_coloring,
+                num_regs: 1,
+            },
+        );
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.insert_renamings(&link, &[etype, evalue], handling_ovf);
+        f.ssarepr.insns
+    }
+
+    #[test]
+    fn generate_last_exc_handling_ovf_emits_constant_copies() {
+        let ops = run_last_exc_pair(true);
+        assert_eq!(
+            ops,
+            vec![
+                FlatOp::Move {
+                    dst: int_reg(0),
+                    src: RegOrConst::Const(overflow_error_class()),
+                },
+                FlatOp::Move {
+                    dst: ref_reg(0),
+                    src: RegOrConst::Const(overflow_error_instance()),
+                },
+            ]
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                op,
+                FlatOp::LastException { .. } | FlatOp::LastExcValue { .. }
+            )),
+            "handling_ovf must not read the exception slots: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn generate_last_exc_without_handling_ovf_emits_last_exc_ops() {
+        let ops = run_last_exc_pair(false);
+        assert_eq!(
+            ops,
+            vec![
+                FlatOp::LastException { dst: int_reg(0) },
+                FlatOp::LastExcValue { dst: ref_reg(0) },
+            ]
+        );
+    }
+
+    fn exception_pair_link(graph: &FunctionGraph, target: BlockId) -> Link {
+        let block = graph.block(target);
+        let etype = block.inputargs[0].clone();
+        let evalue = block.inputargs[1].clone();
+        let last_exception = LinkArg::Value(etype);
+        let last_exc_value = LinkArg::Value(evalue);
+        Link::new_mixed(
+            vec![last_exception.clone(), last_exc_value.clone()],
+            target,
+            None,
+        )
+        .extravars(Some(last_exception), Some(last_exc_value))
+    }
+
+    #[test]
+    fn make_exception_link_ordinary_empty_block_does_not_reraise() {
+        let mut graph = FunctionGraph::new("empty_handler");
+        let handler = graph.create_block();
+        let etype = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let evalue = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        graph.push_inputarg_var(handler, etype.clone());
+        graph.push_inputarg_var(handler, evalue.clone());
+        assert!(graph.block(handler).operations.is_empty());
+        assert_ne!(handler, graph.exceptblock);
+        let link = exception_pair_link(&graph, handler);
+        let mut int_coloring = crate::regalloc::Coloring::default();
+        int_coloring.insert(etype, 0);
+        let mut ref_coloring = crate::regalloc::Coloring::default();
+        ref_coloring.insert(evalue, 0);
+        let mut regallocs = HashMap::new();
+        regallocs.insert(
+            RegKind::Int,
+            crate::regalloc::RegAllocator {
+                coloring: int_coloring,
+                num_regs: 1,
+            },
+        );
+        regallocs.insert(
+            RegKind::Ref,
+            crate::regalloc::RegAllocator {
+                coloring: ref_coloring,
+                num_regs: 1,
+            },
+        );
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.make_exception_link(&link, false);
+        assert!(
+            !f.ssarepr
+                .insns
+                .iter()
+                .any(|op| matches!(op, FlatOp::Reraise)),
+            "ordinary empty handler must keep its continuation: {:?}",
+            f.ssarepr.insns
+        );
+    }
+
+    #[test]
+    fn make_exception_link_exceptblock_emits_reraise() {
+        let graph = FunctionGraph::new("exceptblock_reraise");
+        let link = exception_pair_link(&graph, graph.exceptblock);
+        let regallocs = HashMap::new();
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.make_exception_link(&link, false);
+        assert!(
+            f.ssarepr
+                .insns
+                .iter()
+                .any(|op| matches!(op, FlatOp::Reraise)),
+            "exceptblock with the exception pair reraises: {:?}",
+            f.ssarepr.insns
         );
     }
 
@@ -3050,7 +3282,7 @@ mod tests {
         );
         let link = Link::new_mixed(vec![LinkArg::Value(src)], BlockId(0), None);
         let mut f = GraphFlattener::new(&graph, &regallocs, false);
-        f.insert_renamings(&link, &[dst]);
+        f.insert_renamings(&link, &[dst], false);
     }
 
     /// A variable passed on a link into a block whose only use of it is

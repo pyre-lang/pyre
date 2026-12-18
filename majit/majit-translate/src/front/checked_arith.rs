@@ -554,10 +554,12 @@ fn rewire_one_checked_arith_site(
     // propagation edge to `exceptblock` is synthesised (preserving the
     // front graph's "exceptblock edges == MIR unwind terminators"
     // invariant).
-    let ovf_etype = graph.alloc_value_var();
+    let catch_exitcase = overflowerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let ovf_evalue = graph.alloc_value_var();
-    let mut overflow_link = Link::new_mixed(none_args, none_target, Some(overflowerror_exitcase()));
-    overflow_link.last_exception = Some(LinkArg::Value(ovf_etype));
+    let mut overflow_link = Link::new_mixed(none_args, none_target, Some(catch_exitcase));
+    overflow_link.last_exception = Some(last_exception);
     overflow_link.last_exc_value = Some(LinkArg::Value(ovf_evalue));
 
     let block_a = &mut graph.blocks[a];
@@ -892,14 +894,13 @@ fn rewire_checked_arith_ok_or_else(
             other => other.clone(),
         })
         .collect();
-    let ovf_etype = graph.alloc_value_var();
+    let catch_exitcase = overflowerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let ovf_evalue = graph.alloc_value_var();
-    let mut overflow_link = Link::new_mixed(
-        overflow_args,
-        graph.blocks[c].id,
-        Some(overflowerror_exitcase()),
-    );
-    overflow_link.last_exception = Some(LinkArg::Value(ovf_etype));
+    let mut overflow_link =
+        Link::new_mixed(overflow_args, graph.blocks[c].id, Some(catch_exitcase));
+    overflow_link.last_exception = Some(last_exception);
     overflow_link.last_exc_value = Some(LinkArg::Value(ovf_evalue));
     graph.set_control_flow_metadata(
         graph.blocks[a].id,
@@ -1103,10 +1104,22 @@ mod tests {
                 .any(|arg| matches!(arg, LinkArg::Value(v) if *v == opt)),
             "overflow link must not carry the raising op result"
         );
-        assert!(
-            exits[1].last_exception.is_some() && exits[1].last_exc_value.is_some(),
-            "overflow link carries the last_exception / last_exc_value pair"
-        );
+        assert!(exits[1].last_exc_value.is_some());
+        let last_exception = exits[1]
+            .last_exception
+            .as_ref()
+            .expect("OverflowError last_exception extra");
+        let ExitCase::Const(cv) = exits[1].exitcase.as_ref().expect("OverflowError exitcase")
+        else {
+            panic!("OverflowError exitcase is Const");
+        };
+        match last_exception {
+            LinkArg::Const(c) => assert_eq!(
+                &c.value, cv,
+                "OverflowError last_exception is Constant(case)"
+            ),
+            other => panic!("OverflowError last_exception is Constant(case), got {other:?}"),
+        }
     }
 
     /// `_int_add`'s None arm is `return _int_add_ovf(...)`: a Result

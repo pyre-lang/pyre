@@ -182,10 +182,12 @@ fn indexerror_handler_link(
     args: Vec<LinkArg>,
     target: crate::model::BlockId,
 ) -> Link {
-    let idx_etype = graph.alloc_value_var();
+    let catch_exitcase = indexerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let idx_evalue = graph.alloc_value_var();
-    let mut index_link = Link::new_mixed(args, target, Some(indexerror_exitcase()));
-    index_link.last_exception = Some(LinkArg::Value(idx_etype));
+    let mut index_link = Link::new_mixed(args, target, Some(catch_exitcase));
+    index_link.last_exception = Some(last_exception);
     index_link.last_exc_value = Some(LinkArg::Value(idx_evalue));
     index_link
 }
@@ -735,7 +737,7 @@ fn rewire_discarded_vec_pop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FieldDescriptor, UnknownKind, ValueType};
+    use crate::model::{ExitCase, FieldDescriptor, LinkArg, UnknownKind, ValueType};
 
     fn pop_target() -> CallTarget {
         CallTarget::FunctionPath {
@@ -910,10 +912,20 @@ mod tests {
                 .any(|arg| matches!(arg, LinkArg::Value(v) if *v == opt)),
             "IndexError link must not carry the raising op result"
         );
-        assert!(
-            exits[1].last_exception.is_some() && exits[1].last_exc_value.is_some(),
-            "IndexError link carries the last_exception / last_exc_value pair"
-        );
+        assert!(exits[1].last_exc_value.is_some());
+        let last_exception = exits[1]
+            .last_exception
+            .as_ref()
+            .expect("IndexError last_exception extra");
+        let ExitCase::Const(cv) = exits[1].exitcase.as_ref().expect("IndexError exitcase") else {
+            panic!("IndexError exitcase is Const");
+        };
+        match last_exception {
+            LinkArg::Const(c) => {
+                assert_eq!(&c.value, cv, "IndexError last_exception is Constant(case)")
+            }
+            other => panic!("IndexError last_exception is Constant(case), got {other:?}"),
+        }
 
         // Some arm's `opt.__pos_0` collapsed onto the pop result (the
         // inherited inputarg, which the normal link now sources from `opt`).
