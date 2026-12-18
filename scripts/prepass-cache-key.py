@@ -37,6 +37,15 @@ LOWERING_GATE_ENV = (
     "PYRE_TUPLE_PER_SHAPE_CLASSDEF",
 )
 
+# Mirrors `codegen_cache_key`. CI runs this script outside cargo, so
+# `CARGO_FEATURE_CPYEXT` is usually unset; stamp `features=` is what splits
+# a dynasm-only artefact from `dynasm,cpyext` (`source=` ignores features).
+FEATURE_ENV = (
+    "CARGO_FEATURE_PYRE_MODULE",
+    "CARGO_FEATURE_SANDBOX",
+    "CARGO_FEATURE_CPYEXT",
+)
+
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
@@ -114,6 +123,23 @@ def extract_cache_version(root: Path) -> str:
     if not m:
         raise RuntimeError("CODEGEN_CACHE_VERSION not found in cache_restore.rs")
     return m.group(1)
+
+
+def stamp_features_token(root: Path) -> str:
+    """Per-crate stamp `features=`; `source=` does not distinguish cpyext."""
+    parts: list[str] = []
+    for crate in LLBC_CRATES:
+        fp = root / "target/llbc" / f"{crate}.ullbc.fingerprint"
+        if not fp.is_file():
+            parts.append(f"{crate}:missing")
+            continue
+        features = ""
+        for line in read_text(fp).splitlines():
+            if line.startswith("features="):
+                features = line[len("features=") :]
+                break
+        parts.append(f"{crate}:{features}")
+    return "\n".join(parts)
 
 
 def rustc_version_string() -> str:
@@ -219,6 +245,15 @@ def compute_key(root: Path, include_llbc: bool = True) -> str:
         h.update(env_key.encode("utf-8"))
         h.update(b"=")
         h.update(os.environ.get(env_key, "").encode("utf-8"))
+        h.update(b"\0")
+    for env_key in FEATURE_ENV:
+        h.update(env_key.encode("utf-8"))
+        h.update(b"=")
+        h.update(os.environ.get(env_key, "").encode("utf-8"))
+        h.update(b"\0")
+    if include_llbc:
+        h.update(b"stamp-features\0")
+        h.update(stamp_features_token(root).encode("utf-8"))
         h.update(b"\0")
 
     root_resolved = root.resolve()

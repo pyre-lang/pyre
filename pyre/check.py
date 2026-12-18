@@ -432,9 +432,11 @@ CARGO_CONFIG = {
     },
     "cranelift": {
         # The core: no `pyre-module`, so its build neither compiles nor
-        # translates the builtin modules that crate owns.  `mimalloc` for the
-        # reason the dynasm leg gives, and so both legs measure one allocator.
-        "extra": ["--no-default-features", "--features", "cranelift,prepass,mimalloc"],
+        # translates the builtin modules that crate owns.  `cpyext` matches
+        # the native LLBC (`pypyoption.py working_modules`); `--no-default-features`
+        # drops pyrex's default.  `mimalloc` for the reason the dynasm leg
+        # gives, and so both legs measure one allocator.
+        "extra": ["--no-default-features", "--features", "cranelift,cpyext,prepass,mimalloc"],
         "bin": "pyre-cranelift",
     },
     # The wasm backend is not a `pyrex` binary: it is the wasm32 build of
@@ -3569,7 +3571,7 @@ def build_recipe_digest():
     """A digest of the options an artefact is built *with*.
 
     The input set above is the files a build reads; this is the command run
-    over them. `--no-default-features --features dynasm`, the wasm link args,
+    over them. `--no-default-features --features dynasm,cpyext`, the wasm link args,
     the toolchain and the build-std flags each select what lands in the
     artefact, and none of them is a file under a member directory — this
     script is a build input by no path rule, so editing `--growable-table` out

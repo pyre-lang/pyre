@@ -89,9 +89,9 @@ jobs:
           target/llbc/majit-rlib.ullbc.fingerprint
           target/llbc/majit-rlib.ullbc.readfiles
           target/llbc/majit-rlib.*.layouts.ullbc
-        key: llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
+        key: llbc5-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
         restore-keys: |
-          llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-object)
       id: llbc-cache-object
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -101,9 +101,9 @@ jobs:
           target/llbc/pyre-object.ullbc.fingerprint
           target/llbc/pyre-object.ullbc.readfiles
           target/llbc/pyre-object.*.layouts.ullbc
-        key: llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
+        key: llbc5-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
         restore-keys: |
-          llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-interpreter)
       id: llbc-cache-interpreter
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -113,9 +113,9 @@ jobs:
           target/llbc/pyre-interpreter.ullbc.fingerprint
           target/llbc/pyre-interpreter.ullbc.readfiles
           target/llbc/pyre-interpreter.*.layouts.ullbc
-        key: llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
+        key: llbc5-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
         restore-keys: |
-          llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-module)
       id: llbc-cache-module
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -125,9 +125,9 @@ jobs:
           target/llbc/pyre-module.ullbc.fingerprint
           target/llbc/pyre-module.ullbc.readfiles
           target/llbc/pyre-module.*.layouts.ullbc
-        key: llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
+        key: llbc5-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
         restore-keys: |
-          llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-jit)
       id: llbc-cache-jit
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -137,9 +137,9 @@ jobs:
           target/llbc/pyre-jit.ullbc.fingerprint
           target/llbc/pyre-jit.ullbc.readfiles
           target/llbc/pyre-jit.*.layouts.ullbc
-        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        key: llbc5-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
         restore-keys: |
-          llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
       if: >-
         steps.llbc-cache-rlib.outputs.cache-hit != 'true' ||
@@ -164,14 +164,14 @@ jobs:
         key: jit-trace-cache-${{ runner.os }}-${{ runner.arch }}-dynasm-${{ steps.jit-trace-cache-key.outputs.key }}
     - name: Build the dynasm backend
       id: build-dynasm
-      run: cargo build --release -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,pyre-module,prepass-module
+      run: cargo build --release -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,cpyext,pyre-module,prepass-module
     - name: Build the cranelift backend
       id: build-cranelift
       # `!cancelled()` so a dynasm-only break does not also cost the run its
       # cranelift report: the two share the sources but not the feature set.
       # The price is that a failed setup step no longer stops this build.
       if: ${{ !cancelled() }}
-      run: cargo build --release -p pyrex --bin pyre-cranelift --no-default-features --features cranelift,pyre-module,prepass-module
+      run: cargo build --release -p pyrex --bin pyre-cranelift --no-default-features --features cranelift,cpyext,pyre-module,prepass-module
     # Each lane names the build whose binary it runs, so no lane depends on
     # where the other builds and lanes sit in the list.
     - name: dynasm (JIT on)
@@ -254,9 +254,9 @@ jobs:
           target/llbc/majit-rlib.ullbc.fingerprint
           target/llbc/majit-rlib.ullbc.readfiles
           target/llbc/majit-rlib.*.layouts.ullbc
-        key: llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
+        key: llbc5-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}
         restore-keys: |
-          llbc3-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-majit-rlib-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-object)
       id: llbc-cache-object
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -266,9 +266,9 @@ jobs:
           target/llbc/pyre-object.ullbc.fingerprint
           target/llbc/pyre-object.ullbc.readfiles
           target/llbc/pyre-object.*.layouts.ullbc
-        key: llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
+        key: llbc5-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}
         restore-keys: |
-          llbc3-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-object-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-interpreter)
       id: llbc-cache-interpreter
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -278,9 +278,9 @@ jobs:
           target/llbc/pyre-interpreter.ullbc.fingerprint
           target/llbc/pyre-interpreter.ullbc.readfiles
           target/llbc/pyre-interpreter.*.layouts.ullbc
-        key: llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
+        key: llbc5-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}
         restore-keys: |
-          llbc3-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-interpreter-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-module)
       id: llbc-cache-module
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -290,9 +290,9 @@ jobs:
           target/llbc/pyre-module.ullbc.fingerprint
           target/llbc/pyre-module.ullbc.readfiles
           target/llbc/pyre-module.*.layouts.ullbc
-        key: llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
+        key: llbc5-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}
         restore-keys: |
-          llbc3-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-module-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Restore LLBC (pyre-jit)
       id: llbc-cache-jit
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -302,9 +302,9 @@ jobs:
           target/llbc/pyre-jit.ullbc.fingerprint
           target/llbc/pyre-jit.ullbc.readfiles
           target/llbc/pyre-jit.*.layouts.ullbc
-        key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        key: llbc5-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
         restore-keys: |
-          llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+          llbc5-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
       if: >-
         steps.llbc-cache-rlib.outputs.cache-hit != 'true' ||
