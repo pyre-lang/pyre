@@ -12639,6 +12639,183 @@ fn consecutive_allocations_home_and_reload_before_each_collection() {
     }
 }
 
+/// Two `CallMallocNursery` helpers (`nursery = None`). The first result is
+/// live across the second: it is stored from its local immediately before
+/// site 2 (`before_call` / `_sync_var_to_stack`), not at the def. The second
+/// helper therefore sees home 0 already holding the first result.
+#[test]
+fn two_malloc_helpers_store_the_prior_result_from_the_local_at_the_second_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let refs = [OpRef::ref_op(1), OpRef::ref_op(2)];
+    let mut ops: Vec<_> = refs
+        .iter()
+        .map(|&result| call_malloc_nursery(result.raw(), 32, &arena))
+        .collect();
+    ops.push(Op::new(OpCode::Finish, &[rb(refs[0])]));
+    let mut inputs = inline_region_inputs(&[], ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 1, 0, 0);
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    let home_base = inputs.frame.home_ofs(0) as usize;
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(
+        homes, 1,
+        "only the first object crosses the second allocation"
+    );
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 1,
+        "the first result is stored once, at the second site, not at its def"
+    );
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            let home0 = i64::from_le_bytes(bits);
+            if caller.data().is_empty() {
+                assert_eq!(home0, 0, "site 1 does not store its own result");
+            } else {
+                assert_eq!(
+                    home0, 0x4000,
+                    "site 2 stores the first result from its local"
+                );
+                let moved = home0 + 0x100;
+                memory
+                    .write(&mut caller, home_base, &moved.to_le_bytes())
+                    .unwrap();
+                caller.data_mut()[0] = moved;
+            }
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().len(), 2);
+}
+
+/// A Ref defined after the last collecting site and used only as a
+/// `GUARD_NOT_FORCED` failarg is homed, but nothing writes that home. The
+/// inline guard exit spills it from the wasm local (`locs_for_fail`).
+#[test]
+fn ref_defined_after_last_collect_is_not_stored_to_its_home() {
+    use majit_ir::descr::SimpleFieldDescr;
+    use std::sync::Arc;
+
+    let arena = CompileArena::new();
+    let malloc = call_malloc_nursery(1, 32, &arena);
+    let getfield = make_op(
+        OpCode::GetfieldGcR,
+        &[OpRef::ref_op(1)],
+        OpRef::ref_op(2),
+        &arena,
+    );
+    getfield.setdescr(Arc::new(SimpleFieldDescr::new(0, 8, 4, Type::Ref, false)));
+    let guard = make_guard(OpCode::GuardNotForced, &[], &[OpRef::ref_op(2)], &arena);
+    let finish = Op::new(OpCode::Finish, &[]);
+    let ops = vec![malloc, getfield, guard, finish];
+    let homes = codegen::count_ref_homes(&[], &ops);
+    assert_eq!(
+        homes, 1,
+        "the GNF failarg is homed and the malloc result is not"
+    );
+    let force_slots = codegen::frame_force_slots(&[], &ops);
+    let frame = codegen::FrameGeometry::compact(8, homes.max(1), 0, force_slots);
+    let home = frame.home_ofs(0);
+    let spill = frame.spill_slot_ofs(0);
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: vec![],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers {
+            new_fn_ptr: 1,
+            ..codegen::AllocHelpers::default()
+        },
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_key: 0,
+        frame,
+        ca: codegen::CaParams::default(),
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let (bytes, _, emitted_homes, _) =
+        codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
+    assert_eq!(emitted_homes, 1);
+    validate_wasm(&bytes);
+    assert!(
+        !i64_store_offsets(&bytes).contains(&home),
+        "a Ref never live across a later collect must not be stored to home_ofs {home}"
+    );
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == spill
+        )),
+        "the inline GNF exit spills the failarg from its local"
+    );
+    let home_then_spill = ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Load { memarg: load },
+                wasmparser::Operator::I64Store { memarg: store }
+            ) if load.offset == home && store.offset == spill
+        )
+    });
+    assert!(
+        !home_then_spill,
+        "the guard-exit path must not i64.load the unwritten home at {home}"
+    );
+}
+
 fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInputs {
     let mut plain_tids = std::collections::HashSet::new();
     plain_tids.insert(plain_tid);
@@ -14218,6 +14395,116 @@ fn collecting_call_stores_live_ref_home_before_the_call() {
     assert!(
         stored,
         "live Ref home_ofs {home} must be stored between IntAdd and the call"
+    );
+}
+
+/// `CallMayForceN` is `VoidOp(_count)`. `skip_raw` must be `result_value_raw`
+/// (None), not `pos().raw()`. `_count` shares the u32 space with a value
+/// box `_index`, so `skip = Some(void_count)` drops a live `RefOp(N)` home
+/// at the pre-call store and the true-void reload (`skip_raw = None`) then
+/// reads that never-written slot — the `call_ex_kwargs_bound_by_name` step-3
+/// guest clobber.
+#[test]
+fn void_force_call_store_does_not_skip_a_live_ref_whose_id_equals_the_void_count() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let malloc = call_malloc_nursery(1, 32, &arena);
+    let call = make_op(
+        OpCode::CallMayForceN,
+        &[OpRef::const_int(2)],
+        OpRef::void_op(1),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Void,
+        false,
+        0,
+        EffectInfo::default(),
+    ));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(1))]);
+    let ops = vec![malloc, call, finish];
+    let homes = codegen::count_ref_homes(&[], &ops);
+    assert_eq!(
+        homes, 1,
+        "the malloc result lives across the void force call"
+    );
+    let force_slots = codegen::frame_force_slots(&[], &ops);
+    let frame = codegen::FrameGeometry::compact(5, homes.max(1), 0, force_slots);
+    let home = frame.home_ofs(0);
+    let home_base = home as usize;
+    let mut inputs = inline_region_inputs(&[], ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = frame;
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    let (bytes, _, emitted_homes, _) =
+        codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(emitted_homes, 1);
+    validate_wasm(&bytes);
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    let first_home = ops.iter().find_map(|op| match op {
+        wasmparser::Operator::I64Store { memarg } if memarg.offset == home => Some(true),
+        wasmparser::Operator::I64Load { memarg } if memarg.offset == home => Some(false),
+        _ => None,
+    });
+    assert_eq!(
+        first_home,
+        Some(true),
+        "home_ofs {home} must be stored from the malloc local before any reload reads it"
+    );
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let void_callee = wasmi::Func::wrap(&mut store, move |caller: wasmi::Caller<'_, Vec<i64>>| {
+        let mut bits = [0; 8];
+        memory.read(&caller, home_base, &mut bits).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(bits),
+            0x4000,
+            "CallMayForceN must store the live malloc result before the call"
+        );
+    });
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 3, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    table.set(&mut store, 2, Val::from(void_callee)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000]);
+    let mut bits = [0; 8];
+    memory
+        .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut bits)
+        .unwrap();
+    assert_eq!(
+        i64::from_le_bytes(bits),
+        0x4000,
+        "FINISH must see the malloc result, not a stale empty home"
     );
 }
 

@@ -7205,7 +7205,8 @@ impl majit_backend::Backend for WasmBackend {
             // Host-buffer frame path, for an embedder that registered no
             // `JitFrame` type id: fail_index at item[0], inputs/outputs at
             // item[1 + i]. A home slot only ever holds null (entry init) or a
-            // valid GcRef (store-on-def), so forwarding is safe. No collection
+            // valid GcRef (`emit_store_site_homes` / entry loader), so
+            // forwarding is safe. No collection
             // moves this buffer; a body reload simply reads the same stack
             // root. The release below is straight-line and the wasm32 build is
             // `panic=abort`, so `glue::execute` cannot unwind past the pop.
