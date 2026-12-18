@@ -22731,6 +22731,51 @@ mod tests {
         assert!(gc_roots::prebuilt_roots_dirty());
     }
 
+    /// A frame the collector does not own (built by value before
+    /// `FrameBox::new` moves it) takes no write barrier when
+    /// `getorcreatedebug` publishes its debug block. The word in front of
+    /// such a frame is not a GC header; when it happens to read as a
+    /// `PYFRAME` header with `TRACK_YOUNG_PTRS`, the barrier would put the
+    /// frame's address on `old_objects_pointing_to_young`, and the next minor
+    /// collection would trace whatever the address holds by then.
+    #[test]
+    fn getorcreatedebug_on_an_unowned_frame_takes_no_write_barrier() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_gc::GcFlags;
+        use majit_gc::header::GcHeader;
+        use pyre_interpreter::compile_exec;
+        use pyre_interpreter::pyframe::{GC_HEADER_SIZE, PYFRAME_GC_TYPE_ID};
+
+        let _ = driver_pair();
+        let module = compile_exec("def f(x):\n    return x\n").expect("test code should compile");
+        let code = function_code_from_module(&module, "f");
+        let mut owned = PyFrame::new(code).expect("frame allocation");
+
+        #[repr(C)]
+        struct HeaderedFrame {
+            header: GcHeader,
+            frame: std::mem::ManuallyDrop<PyFrame>,
+        }
+        assert_eq!(std::mem::offset_of!(HeaderedFrame, frame), GC_HEADER_SIZE);
+        // A byte copy of the frame behind a forged `PYFRAME` header with
+        // `TRACK_YOUNG_PTRS`: the shape stale stack bytes can take. The copy
+        // shares the original's arrays, so it is never dropped.
+        let copy = Box::leak(Box::new(HeaderedFrame {
+            header: GcHeader::with_flags(PYFRAME_GC_TYPE_ID, GcFlags::GCFLAG_TRACK_YOUNG_PTRS),
+            frame: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(owned.as_mut_ptr()) }),
+        }));
+        copy.frame.debugdata = std::ptr::null_mut();
+        let copy_frame: *mut PyFrame = &mut *copy.frame;
+        assert!(!majit_gc::gc_owns_object(copy_frame as usize));
+
+        unsafe { (*copy_frame).getorcreatedebug(-1) }.expect("debug data");
+
+        assert!(
+            copy.header.has_flag(GcFlags::GCFLAG_TRACK_YOUNG_PTRS),
+            "the barrier enrolled a frame the collector does not own"
+        );
+    }
+
     #[test]
     fn driver_finish_setup_installs_blackhole_control_opcodes() {
         let _test_gil = crate::TestGilGuard::acquire();

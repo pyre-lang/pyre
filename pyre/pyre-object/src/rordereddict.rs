@@ -608,9 +608,11 @@ impl<K, V, S> RDict<K, V, S> {
         if !entries.is_null() {
             crate::gc_hook::try_gc_write_barrier(entries as crate::gc_hook::GCREF);
         }
+        // A stack table is not a GC object: only a collector-owned table
+        // takes the barrier (`framework.py` emits it for GC stores alone).
         let table = self as *const Self as crate::gc_hook::GCREF;
-        crate::gc_hook::try_gc_write_barrier(table);
         if crate::gc_hook::try_gc_owns_object(table) {
+            crate::gc_hook::try_gc_write_barrier(table);
             let _ = crate::gc_roots::pin_root(table as crate::PyObjectRef);
         }
         entries_slot
