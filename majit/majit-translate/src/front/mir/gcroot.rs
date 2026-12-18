@@ -633,6 +633,7 @@ impl<'a> Lowering<'a> {
                             nolength: false,
                             gckind: crate::model::ArrayGcKind::Gc,
                             pure: false,
+                            taken_by_address: false,
                         },
                     });
                     Some(loaded)
@@ -4588,7 +4589,7 @@ pub(in crate::front::mir) fn function_is_root_slot_getter(
 ) -> Option<RootSlotGetter> {
     let fd = llbc.fn_by_id(fun_id)?;
     let raw = fd.body.as_ref()?;
-    if raw.get().len() > 16 * 1024 {
+    if raw.len() > 16 * 1024 {
         return None;
     }
     let body = fd.unstructured()?;
@@ -5522,6 +5523,11 @@ pub fn harvest_published_structs(llbc: &Llbc) -> Vec<PublishedStructBody> {
 /// stripping applies to the declaration path, not to `::` inside
 /// generic arguments. An existing `Struct` is left alone. A path that does not
 /// resolve to a destination decl stays a `{"Path": ...}` id.
+///
+/// A destination already classified by `transparent_scalar_kind` or
+/// `is_raw_struct_path` stays `Opaque`: the linked `getkind` is the
+/// defining crate's layout, and a copied field list would be walked as
+/// if it were that layout.
 pub fn apply_published_structs(llbc: &mut Llbc, rows: &[PublishedStructBody]) {
     if rows.is_empty() {
         return;
@@ -5561,6 +5567,14 @@ pub fn apply_published_structs(llbc: &mut Llbc, rows: &[PublishedStructBody]) {
         std::collections::HashMap::new();
     for td in llbc.iter_type_decls() {
         if !matches!(td.kind, TypeDeclKind::Opaque | TypeDeclKind::Unknown) {
+            continue;
+        }
+        // A linked raw / transparent path already has `getkind`. Copying
+        // fields onto that hole makes `adt_def_is_raw_storage` walk a
+        // remap that can leave a GC field in a raw owner (`jtransform.py`
+        // `rewrite_op_getfield` refuses `getfield_raw_r`).
+        let path = td.item_meta.name_path();
+        if llbc.transparent_scalar_kind(&path).is_some() || llbc.is_raw_struct_path(&path) {
             continue;
         }
         let Some(key) = dest_key_by_id.get(&td.def_id) else {
@@ -8321,7 +8335,7 @@ pub(in crate::front::mir) fn gc_root_scope_open_path(name: &str) -> bool {
     if !segments.contains(&"gc_roots") {
         return false;
     }
-    matches!(segments.last(), Some(&"push_roots"))
+    matches!(segments.last(), Some(&"push_roots" | &"push_roots_jit_abi"))
         || (matches!(segments.last(), Some(&"new"))
             && segments.iter().any(|s| s.contains(ROOT_SCOPE_TYPE)))
 }

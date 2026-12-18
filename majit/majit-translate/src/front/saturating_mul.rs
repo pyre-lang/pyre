@@ -1,12 +1,13 @@
-//! `{u64,usize}::saturating_mul(a, b)` → unsigned clamp diamond.
+//! `{u64,usize}::saturating_mul(a, b)` → unsigned clamp diamond;
+//! `{i64,isize}::saturating_mul(a, b)` → `mul_ovf` + MIN/MAX by sign xor.
 //!
 //! ## Positioning
 //!
 //! `core::num::<Impl>::saturating_mul` is a foreign leaf whose body is Opaque
 //! in the LLBC, so the caller emits a residual `saturating_mul` call.  Portal-
-//! reachable sites (`W_ListObject` / unicode grow, `str::repeat`, buffer
-//! nbytes, `_ast` offsets) are the 8-byte JIT int bank.  Wrapping mul in
-//! that bank plus a high-half test is the overflow check.  `uint_mul_high`
+//! reachable unsigned sites (`W_ListObject` / unicode grow, `str::repeat`,
+//! buffer nbytes, `_ast` offsets) are the 8-byte JIT int bank.  Wrapping mul
+//! in that bank plus a high-half test is the overflow check.  `uint_mul_high`
 //! is the high 64 bits of a 64×64 product.  Signed narrower than 8 is
 //! not that bank (`(lo >> 32) | hi` leaves the low product unmasked), so
 //! the rewrite declines and the residual call stays.  The overflow arm
@@ -18,20 +19,27 @@
 //! gate in `front::mir`; this pass only rewrites residual calls whose result
 //! Variable was recorded there.
 //!
-//! Signed `saturating_mul` clamps at `TYPE_MIN`/`TYPE_MAX` with a different
-//! diamond (`mul_ovf` + sign) and is left residual, as are `saturating_div`
-//! / `saturating_neg` / `saturating_abs` / `saturating_pow` (no word-sized
+//! Signed `{i64,isize}::saturating_mul` is `mul_ovf` plus OverflowError
+//! (`rint.py` `rtype_mul_ovf`), clamping to MIN when the operand signs
+//! differ and to MAX otherwise (`intutils.py` `saturating_mul` / `same_sign`).
+//! An overflowing product is never zero.  The clamp reuses
+//! `rewire_signed_saturating_ovf` with `SaturatingOvfClamp::DifferingSigns`.
+//! Narrower signed widths stay residual — the same `is_ovf_width_int_atom`
+//! gate as saturating add/sub.  `saturating_div` / `saturating_neg` /
+//! `saturating_abs` / `saturating_pow` stay residual (no word-sized
 //! unsigned clamp, or not observed in the interpreter).
 //!
 //! ## The rewrite
 //!
-//! Block A holds the residual `saturating_mul` call producing `r`.  The
-//! rewrite:
+//! Block A holds the residual `saturating_mul` call producing `r`.
+//! Unsigned:
 //! 1. drops the call and emits `lo = a * b`, `hi = uint_mul_high(a, b)`,
 //!    and `ovf` from the word-width high half;
 //! 2. the true arm (`ovf`) builds `r = Unsigned max`;
 //! 3. the false arm builds `r = lo`;
 //! 4. both arms forward to B.
+//! Signed: drops the call, emits `mul_ovf`, OverflowError → xor-sign
+//! diamond (MIN / MAX), normal exit forwards the product.
 //!
 //! Fail-safe: a site whose producer is not a 2-arg `saturating_mul` Call
 //! is left untouched.
@@ -70,11 +78,35 @@ fn is_saturating_mul_target(target: &CallTarget) -> bool {
         && segments.iter().any(|s| s.as_str() == "num")
 }
 
+fn saturating_mul_call_is_signed(graph: &FunctionGraph, result_var: &Variable) -> bool {
+    graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        op.result.as_ref() == Some(result_var)
+            && matches!(
+                &op.kind,
+                OpKind::Call {
+                    result_ty: ValueType::Int,
+                    target,
+                    args,
+                    ..
+                } if args.len() == 2 && is_saturating_mul_target(target)
+            )
+    })
+}
+
 fn rewire_one_saturating_mul_site(
     graph: &mut FunctionGraph,
     result_var: &Variable,
     word_bytes: usize,
 ) -> Result<(), String> {
+    if saturating_mul_call_is_signed(graph, result_var) {
+        return crate::front::saturating_intrinsic::rewire_signed_saturating_ovf(
+            graph,
+            result_var,
+            "mul_ovf",
+            "saturating_mul",
+            crate::front::saturating_intrinsic::SaturatingOvfClamp::DifferingSigns,
+        );
+    }
     let name = graph.name.clone();
     // `uint_mul_high` is bits [64, 128) of a 64×64 product. Signed
     // narrower than 8 is not that bank: `(lo >> 32) | hi` still leaves
@@ -232,6 +264,15 @@ mod tests {
     use crate::model::CallTarget;
 
     fn emit_call(g: &mut FunctionGraph, a: crate::model::BlockId, args: Vec<Variable>) -> Variable {
+        emit_call_ty(g, a, args, ValueType::Unsigned)
+    }
+
+    fn emit_call_ty(
+        g: &mut FunctionGraph,
+        a: crate::model::BlockId,
+        args: Vec<Variable>,
+        result_ty: ValueType,
+    ) -> Variable {
         g.push_op_var(
             a,
             OpKind::Call {
@@ -244,15 +285,37 @@ mod tests {
                     ],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
                 args: crate::model::call_args(args),
-                result_ty: ValueType::Unsigned,
+                result_ty,
             },
             true,
         )
         .unwrap()
+    }
+
+    fn emit_signed_graph() -> (FunctionGraph, crate::model::BlockId, Variable) {
+        let mut g = FunctionGraph::new("test_saturating_mul_signed");
+        let a = g.startblock;
+        let av = g.push_op_var(a, OpKind::ConstInt(7), true).unwrap();
+        let bv = g.push_op_var(a, OpKind::ConstInt(3), true).unwrap();
+        let r = emit_call_ty(&mut g, a, vec![av, bv], ValueType::Int);
+        let (b, _) = g.create_block_with_arg_vars(1);
+        g.set_return(b, None);
+        g.set_goto(a, b, vec![r.clone()]);
+        (g, a, r)
+    }
+
+    /// `intutils.py` `saturating_mul`: product, or MAX if same sign, else MIN.
+    fn saturating_mul_i64(a: i64, b: i64) -> i64 {
+        match a.checked_mul(b) {
+            Some(v) => v,
+            None if (a ^ b) < 0 => i64::MIN,
+            None => i64::MAX,
+        }
     }
 
     #[test]
@@ -358,6 +421,7 @@ mod tests {
                         ],
                         resolved_path: None,
                         fun_decl_id: None,
+                        generic_rust_args: Vec::new(),
                         specialization: crate::parse::GraphSpecialization::Regular,
                         is_closure_body: false,
                     },
@@ -380,6 +444,120 @@ mod tests {
                     if segments.last().map(String::as_str) == Some("saturating_add")
             )),
             "residual saturating_add call is left untouched"
+        );
+    }
+
+    #[test]
+    fn rewrite_lifts_signed_saturating_mul_to_mul_ovf_clamp() {
+        let (mut g, a, r) = emit_signed_graph();
+        let rewritten = rewire_saturating_mul_call_sites(&mut g, std::slice::from_ref(&r));
+        assert_eq!(rewritten, 1);
+        assert!(
+            !g.blocks[a.0].operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if segments.last().map(String::as_str) == Some("saturating_mul")
+            )),
+            "residual saturating_mul call removed from A"
+        );
+        assert!(
+            g.blocks[a.0].operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BinOp { op, .. } if op == "mul_ovf"
+            )),
+            "A signed-muls with overflow"
+        );
+        assert!(
+            matches!(
+                g.blocks[a.0].exitswitch,
+                Some(crate::model::ExitSwitch::LastException)
+            ),
+            "A closes with LastException"
+        );
+        assert_eq!(g.blocks[a.0].exits.len(), 2);
+        let mins = g
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.operations)
+            .filter(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::MIN))
+            .count();
+        let maxes = g
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.operations)
+            .filter(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::MAX))
+            .count();
+        assert!(mins >= 1, "overflow differing-sign arm builds i64::MIN");
+        assert!(maxes >= 1, "overflow same-sign arm builds i64::MAX");
+    }
+
+    #[test]
+    fn signed_saturating_mul_overflow_arm_xors_signs_then_clamps() {
+        let (mut g, a, r) = emit_signed_graph();
+        assert_eq!(
+            rewire_saturating_mul_call_sites(&mut g, std::slice::from_ref(&r)),
+            1
+        );
+        let overflow = g.blocks[a.0]
+            .exits
+            .iter()
+            .find(|e| e.exitcase.is_some())
+            .expect("OverflowError exit");
+        let sign_bb = overflow.target;
+        let sign_ops = &g.block(sign_bb).operations;
+        assert!(
+            sign_ops
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "xor")),
+            "overflow arm xors the operands (same_sign)"
+        );
+        assert!(
+            sign_ops
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "lt")),
+            "overflow arm tests (a ^ b) < 0"
+        );
+        let sign_exits = &g.block(sign_bb).exits;
+        assert_eq!(sign_exits.len(), 2);
+        // `set_branch`: exits[0] is false (MAX), exits[1] is true (MIN).
+        let false_ops = &g.block(sign_exits[0].target).operations;
+        let true_ops = &g.block(sign_exits[1].target).operations;
+        assert!(
+            false_ops
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::MAX)),
+            "same-sign overflow clamps to MAX"
+        );
+        assert!(
+            true_ops
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstInt(n) if *n == i64::MIN)),
+            "differing-sign overflow clamps to MIN"
+        );
+    }
+
+    #[test]
+    fn saturating_mul_i64_clamp_rule_matches_intutils() {
+        assert_eq!(saturating_mul_i64(i64::MAX, 2), i64::MAX);
+        assert_eq!(saturating_mul_i64(i64::MIN, 2), i64::MIN);
+        assert_eq!(saturating_mul_i64(i64::MIN, -1), i64::MAX);
+        assert_eq!(saturating_mul_i64(-3, i64::MAX), i64::MIN);
+        assert_eq!(saturating_mul_i64(3, 4), 12);
+        assert_eq!(saturating_mul_i64(0, i64::MIN), 0);
+        assert_eq!(saturating_mul_i64(i64::MAX, 2), i64::MAX.saturating_mul(2));
+        assert_eq!(saturating_mul_i64(i64::MIN, 2), i64::MIN.saturating_mul(2));
+        assert_eq!(
+            saturating_mul_i64(i64::MIN, -1),
+            i64::MIN.saturating_mul(-1)
+        );
+        assert_eq!(
+            saturating_mul_i64(-3, i64::MAX),
+            (-3i64).saturating_mul(i64::MAX)
+        );
+        assert_eq!(saturating_mul_i64(3, 4), 3i64.saturating_mul(4));
+        assert_eq!(
+            saturating_mul_i64(0, i64::MIN),
+            0i64.saturating_mul(i64::MIN)
         );
     }
 }

@@ -188,7 +188,7 @@ type RecursionHome = *mut crate::PyExecutionContext;
 /// execution context; this Rust TLS is only the pre-context fallback and has
 /// no source-translatable object graph.
 #[majit_macros::dont_look_inside]
-fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
+pub fn detached_recursion_state_get() -> (usize, *mut PyFrame) {
     DETACHED_RECURSION.with(|c| c.get())
 }
 
@@ -304,6 +304,38 @@ pub fn enter_recursive_frame(frame: *const PyFrame) -> RecursionDepthGuard {
     let guard = RecursionDepthGuard::arm(home, accounted, saved_depth);
     recursion_state_set(home, saved_depth + 1, key);
     guard
+}
+
+/// Heap budget [`enter_recursive_frame`] will charge: the execution
+/// context, `py_recursion_depth`, and `accounted_activation`.
+///
+/// `pyframe.py` `execute_frame` keeps the values `finally` needs as
+/// ordinary locals (`ExecutionContext.leave`). The RAII guard still
+/// roots the displaced claim for host `?` edges.
+#[inline]
+pub fn recursion_charge_snapshot() -> (*mut crate::PyExecutionContext, usize, *mut PyFrame) {
+    let home = recursion_home();
+    let (saved_depth, accounted) = recursion_state_get(home);
+    (home, saved_depth, accounted)
+}
+
+/// Give back the unit [`enter_recursive_frame`] spent.
+///
+/// `pyframe.py` `execute_frame` restores the frame chain from a `finally`
+/// (`ExecutionContext.leave`, `FinallyBlock.handle`). This is the matching
+/// restore of the heap budget as ordinary stores so the translator records
+/// them on those same modelled exits. It does not consume
+/// [`RecursionDepthGuard`]: that guard is a raw owned-root leftover whose
+/// Drop is the paired `pop_to` (`shadowstack.py` `pop_roots`), and a call
+/// that takes the guard is that Drop. [`RecursionDepthGuard`]'s `Drop` is
+/// the host twin for `?` edges this call does not reach.
+#[inline]
+pub fn leave_recursive_frame(
+    home: *mut crate::PyExecutionContext,
+    saved_depth: usize,
+    accounted: *mut PyFrame,
+) {
+    recursion_state_set(home, saved_depth, accounted);
 }
 
 /// Spend one unit of the recursion budget on a dispatch level that pushes no
@@ -1838,7 +1870,7 @@ fn call_builtin_code_positional_from_scope(
     builtin_code_call_positional(callable, view)
 }
 
-fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
+pub fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> PyResult {
     // `gateway.py BuiltinCode.funcrun` is translated with both its code
     // object and `Arguments.arguments_w` live across gateway dispatch.  A
     // collection between the outer `space.call_function` reload and this
@@ -1899,7 +1931,7 @@ fn call_builtin_code_positional(callable: PyObjectRef, args: &[PyObjectRef]) -> 
 /// (method / type / staticmethod / classmethod / instance-`__call__`) is
 /// identical for both — only the leaf executor differs — so the two entry
 /// points share one body instead of a stripped-down copy.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, majit_macros::FieldlessEnumArg)]
 enum CallMode {
     Jit,
     Plain,
@@ -2718,6 +2750,17 @@ pub fn call_kw_in_ctx(
     )
 }
 
+/// True when `type(callable) is type`. This is the first test
+/// `metaclass_call_override` makes, and it cannot collect: `r#type` and
+/// `w_type` are pointer reads. It is a subset of "no override" — a class
+/// whose metaclass is exactly `type` uses `type.__call__`, the default
+/// constructor.
+#[inline]
+fn metaclass_is_type(callable: PyObjectRef) -> bool {
+    crate::typedef::r#type(callable)
+        .is_some_and(|m| std::ptr::eq(m.as_ptr(), crate::typedef::w_type()))
+}
+
 /// `typeobject.c type_call` is the metaclass's `tp_call`; calling a class
 /// dispatches through `type(cls).__call__`.  The base `type` has no
 /// `__call__` dict entry — the implicit `__new__`/`__init__` path below is
@@ -2910,11 +2953,100 @@ fn call_callable_with_mode(
         }
         return call_callable_with_mode(execution_context, func, &call_args, mode, profile_frame);
     }
+    // One-arg type call (`ValueError("v")`) is a word residual so the
+    // exception-bridge walk can construct the instance instead of
+    // residualising the slice-ABI generic dispatcher.
+    // `descroperation.py call` looks up `type(w_obj).__call__`; when
+    // `type(w_obj) is type` that lookup is `type.__call__`, the default
+    // constructor.  The predicate is a pointer-identity test and cannot
+    // collect, so `callable` and `args` may stay unrooted here.  Any other
+    // metaclass (ABCMeta, EnumType, a metaclass with `__call__`) falls
+    // through to `call_non_function_callable_with_mode`, which performs
+    // the override check with roots.
+    if unsafe { pyre_object::is_type(callable) } && args.len() == 1 && metaclass_is_type(callable) {
+        let value = call_type_one_arg(execution_context, callable, args[0]);
+        if value.is_null() {
+            return Err(
+                take_call_error().unwrap_or_else(|| PyError::type_error("constructor failed"))
+            );
+        }
+        return Ok(value);
+    }
     call_non_function_callable_with_mode(execution_context, callable, args, mode, profile_frame)
 }
 
+/// Zero-arg CALL as two word values (`frame`, callable). Portal jitcode
+/// must not carry a `&[]` slice operand — that serializes as a non-GC
+/// `Array<*mut PyObject;0>` Ref and `ARRAYLEN_GC` faults on it.
+/// `descroperation.py get_and_call_function(w_descr, w_obj)` has no extra
+/// `*args_w` list at arity 0; this is that specialized graph.
+/// Errors go through [`set_call_error`]; a null return is the failure.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
+pub extern "C" fn call_zero_arg_in_frame(
+    frame: *mut PyFrame,
+    callable: PyObjectRef,
+) -> PyObjectRef {
+    if frame.is_null() {
+        set_call_error(PyError::type_error("call failed"));
+        return pyre_object::PY_NULL;
+    }
+    match call_callable(unsafe { &mut *frame }, callable, &[]) {
+        Ok(value) => value,
+        Err(err) => {
+            set_call_error(err);
+            pyre_object::PY_NULL
+        }
+    }
+}
+
+/// One-arg CALL as three word values (`frame`, callable, arg). Portal
+/// interpret cannot rebuild a `&[T]` from residual boxes — that SIGBUS'd
+/// in `pin_roots` — so `opcode_call` nargs=1 residual-calls this instead.
+/// Errors go through [`set_call_error`]; a null return is the failure.
+///
+/// `extern "C"` plus `inline(never)`: a Rust `fn(&mut PyFrame, …)` was
+/// emitted as an extract-time code address (not a symbolic path hash),
+/// which SIGSEGV'd at runtime. The C ABI matches `cpa3` remapping.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub extern "C" fn call_one_arg_in_frame(
+    frame: *mut PyFrame,
+    callable: PyObjectRef,
+    arg: PyObjectRef,
+) -> PyObjectRef {
+    if frame.is_null() {
+        set_call_error(PyError::type_error("call failed"));
+        return pyre_object::PY_NULL;
+    }
+    match call_callable(unsafe { &mut *frame }, callable, std::slice::from_ref(&arg)) {
+        Ok(value) => value,
+        Err(err) => {
+            set_call_error(err);
+            pyre_object::PY_NULL
+        }
+    }
+}
+
+/// Word ABI for `Type(arg)`. The generic dispatcher takes a slice and
+/// returns `Result`, which cannot be a residual.
+#[majit_macros::dont_look_inside]
+pub fn call_type_one_arg(
+    execution_context: *const crate::PyExecutionContext,
+    w_type: PyObjectRef,
+    w_arg: PyObjectRef,
+) -> PyObjectRef {
+    match type_descr_call_with_mode(execution_context, w_type, &[w_arg], CallMode::Plain) {
+        Ok(value) => value,
+        Err(err) => {
+            set_call_error(err);
+            pyre_object::PY_NULL
+        }
+    }
+}
+
+#[inline(never)]
+#[majit_macros::dont_look_inside(word_enums(CallMode))]
 fn call_non_function_callable_with_mode(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
@@ -3855,7 +3987,7 @@ fn call_with_minted_keyword_names(
 /// Residual: the flatten arm of `call_args` would otherwise walk an
 /// unregistered `FunctionPath`.
 #[majit_macros::dont_look_inside]
-pub(crate) fn call_with_kwargs_in_ctx_impl(
+pub fn call_with_kwargs_in_ctx_impl(
     execution_context: *const crate::PyExecutionContext,
     callable: PyObjectRef,
     pos_args: &[PyObjectRef],

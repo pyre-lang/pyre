@@ -3,10 +3,11 @@
 //! Recorded from `lower_call` next to `core::intrinsics::transmute`
 //! (`lloperation.py` `LL_OPERATIONS`) and rewritten after the body
 //! lowers — the same post-pass contract as `saturating_mul`.
-//! Signed overflow uses `add_ovf` / `sub_ovf` (`rint.py` `rtype_add_ovf` /
-//! `rtype_sub_ovf`) then MIN/MAX by the receiver sign. Unsigned clamps:
-//! word-sized add wraps and tests `uint_lt(sum, a)`; narrower unsigned add
-//! tests `a > MAX - b`; sub floors at zero via `a < b`.
+//! Signed overflow uses `add_ovf` / `sub_ovf` / `mul_ovf` (`rint.py`
+//! `rtype_add_ovf` / `rtype_sub_ovf` / `rtype_mul_ovf`) then MIN/MAX by
+//! [`SaturatingOvfClamp`]. Unsigned clamps: word-sized add wraps and
+//! tests `uint_lt(sum, a)`; narrower unsigned add tests `a > MAX - b`;
+//! sub floors at zero via `a < b`.
 
 use crate::flowspace::model::Variable;
 use crate::front::option_variant::{close_goto_mixed, map_source, reproduce_exit_args};
@@ -83,14 +84,24 @@ fn overflowerror_exitcase() -> ExitCase {
     crate::model::overflowerror_exitcase()
 }
 
-/// Signed `{i64,isize}::saturating_{add,sub}`: `*_ovf` + OverflowError
-/// handler that clamps to `i64::MIN` / `i64::MAX` by the receiver's sign.
-/// Shared by saturating add and sub.
+/// Overflow-arm clamp for signed saturating `*_ovf`.
+#[derive(Clone, Copy)]
+pub(crate) enum SaturatingOvfClamp {
+    /// MIN iff the first operand is negative (`saturating_{add,sub}`).
+    ReceiverSign,
+    /// MIN iff the operand signs differ (`saturating_mul`). An overflowing
+    /// product is never zero (`intutils.py` `saturating_mul` / `same_sign`).
+    DifferingSigns,
+}
+
+/// Signed `{i64,isize}::saturating_{add,sub,mul}`: `*_ovf` + OverflowError
+/// handler that clamps to `i64::MIN` / `i64::MAX` by [`SaturatingOvfClamp`].
 pub(crate) fn rewire_signed_saturating_ovf(
     graph: &mut FunctionGraph,
     result_var: &Variable,
     ovf_op: &str,
     leaf: &str,
+    clamp: SaturatingOvfClamp,
 ) -> Result<(), String> {
     let name = graph.name.clone();
     let a = graph
@@ -157,7 +168,7 @@ pub(crate) fn rewire_signed_saturating_ovf(
         kind: OpKind::BinOp {
             op: ovf_op.to_string(),
             lhs: recv.clone(),
-            rhs: other,
+            rhs: other.clone(),
             result_ty: ValueType::Int,
         },
     });
@@ -165,6 +176,9 @@ pub(crate) fn rewire_signed_saturating_ovf(
     let mut overflow_sources = carried.clone();
     if !overflow_sources.contains(&recv) {
         overflow_sources.push(recv.clone());
+    }
+    if matches!(clamp, SaturatingOvfClamp::DifferingSigns) && !overflow_sources.contains(&other) {
+        overflow_sources.push(other.clone());
     }
     let (sign_bb, sign_inputs) = graph.create_block_with_arg_vars(overflow_sources.len());
 
@@ -205,12 +219,32 @@ pub(crate) fn rewire_signed_saturating_ovf(
         result: Some(zero.clone()),
         kind: OpKind::ConstInt(0),
     });
+    let lt_lhs = match clamp {
+        SaturatingOvfClamp::ReceiverSign => recv_in_sign,
+        SaturatingOvfClamp::DifferingSigns => {
+            let other_in_sign =
+                map_source(&overflow_sources, &sign_inputs, &other).ok_or_else(|| {
+                    format!("{name}: other operand not threaded into {leaf} overflow arm")
+                })?;
+            let xored = graph.alloc_value_var();
+            graph.block_mut(sign_bb).operations.push(SpaceOperation {
+                result: Some(xored.clone()),
+                kind: OpKind::BinOp {
+                    op: "xor".to_string(),
+                    lhs: recv_in_sign,
+                    rhs: other_in_sign,
+                    result_ty: ValueType::Int,
+                },
+            });
+            xored
+        }
+    };
     let neg = graph.alloc_value_var();
     graph.block_mut(sign_bb).operations.push(SpaceOperation {
         result: Some(neg.clone()),
         kind: OpKind::BinOp {
             op: "lt".to_string(),
-            lhs: recv_in_sign,
+            lhs: lt_lhs,
             rhs: zero,
             result_ty: ValueType::Int,
         },
@@ -266,7 +300,13 @@ fn rewire_one_saturating_add_site(
     word_bytes: usize,
 ) -> Result<(), String> {
     if site.signed {
-        return rewire_signed_saturating_ovf(graph, &site.result_var, "add_ovf", "saturating_add");
+        return rewire_signed_saturating_ovf(
+            graph,
+            &site.result_var,
+            "add_ovf",
+            "saturating_add",
+            SaturatingOvfClamp::ReceiverSign,
+        );
     }
     if let Some(max) = site.unsigned_max {
         return rewire_unsigned_saturating_add_to_max(graph, site, max);
@@ -589,7 +629,13 @@ fn rewire_one_saturating_sub_site(
     site: &SaturatingSubSite,
 ) -> Result<(), String> {
     if site.signed {
-        return rewire_signed_saturating_ovf(graph, &site.result_var, "sub_ovf", "saturating_sub");
+        return rewire_signed_saturating_ovf(
+            graph,
+            &site.result_var,
+            "sub_ovf",
+            "saturating_sub",
+            SaturatingOvfClamp::ReceiverSign,
+        );
     }
     let name = graph.name.clone();
     // Block A: the `saturating_sub` residual call producing `result_var`.
@@ -763,6 +809,7 @@ mod tests {
                     segments: vec!["core".into(), "intrinsics".into(), leaf.into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -945,6 +992,13 @@ mod tests {
             .count();
         assert!(mins >= 1, "overflow negative arm builds i64::MIN");
         assert!(maxes >= 1, "overflow non-negative arm builds i64::MAX");
+        assert!(
+            !g.blocks
+                .iter()
+                .flat_map(|blk| &blk.operations)
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "xor")),
+            "add overflow arm tests receiver sign, not operand xor"
+        );
     }
 
     #[test]
@@ -1129,5 +1183,12 @@ mod tests {
             .count();
         assert!(mins >= 1);
         assert!(maxes >= 1);
+        assert!(
+            !g.blocks
+                .iter()
+                .flat_map(|blk| &blk.operations)
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "xor")),
+            "sub overflow arm tests receiver sign, not operand xor"
+        );
     }
 }

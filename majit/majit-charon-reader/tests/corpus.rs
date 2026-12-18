@@ -119,6 +119,9 @@ fn loads_fixture_corpus() {
     // `option_raw_struct_from_int`. `SomeRawStruct` is a type, so it
     // contributes no body.
     //
+    // + 1 for `CastCcharpToVoidP::ccharp_to_voidp`, the `*const u8` to
+    // VOIDP trait method (`cast_into_ccharp_to_voidp_stays_int`).
+    //
     // + 2 for the one-level `*mut bool` actuals, `cell_ptr_forward` and
     // `cell_ptr_from_local`.
     //
@@ -138,8 +141,8 @@ fn loads_fixture_corpus() {
     //
     // Measured on Charon 0.1.325 (nightly-2026.11.25) with
     // `--reconstruct-panic-calls --inline-anon-consts`: drop glue is no
-    // longer its own local item, and this artefact holds 115.
-    assert_eq!(local_count, 115, "115 local fns expected");
+    // longer its own local item, and this artefact holds 116.
+    assert_eq!(local_count, 116, "116 local fns expected");
 }
 
 #[test]

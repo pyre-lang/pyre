@@ -266,6 +266,8 @@ pub(crate) struct SliceGetSite {
     pub niche: bool,
     /// Repr projection of this receiver's niche null; see `FunctionGraph::push_niche_null`.
     pub niche_null_cast: Option<(String, ValueType)>,
+    /// Int-bank null of a Vec-header / raw-address niche (`option_niche_int_null`).
+    pub int_null: Option<crate::model::NicheIntNull>,
     /// Concrete payload class for a niche reference.  In particular,
     /// `<[*mut PyObject]>::get` returns `Option<&PyObjectRef>`: the successful
     /// list item and the null arm must both retain the `PyObject` ClassDef.
@@ -482,6 +484,7 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
                     site.array_type_id.as_deref(),
                 ),
                 pure: false,
+                taken_by_address: false,
             },
         });
         elem
@@ -511,7 +514,11 @@ fn rewire_one_slice_get_site(graph: &mut FunctionGraph, site: &SliceGetSite) -> 
 
     // `else_bb`: opt = None.
     let else_result = if site.niche {
-        let null = graph.push_niche_null(else_bb, site.niche_null_cast.as_ref());
+        let null = if let Some(int_null) = site.int_null.as_ref() {
+            int_null.push(graph, else_bb)
+        } else {
+            graph.push_niche_null(else_bb, site.niche_null_cast.as_ref())
+        };
         emit_narrow(graph, else_bb, null, &site.payload_narrow_root)
     } else {
         let none_var =
@@ -618,6 +625,7 @@ mod tests {
             object_array_type_id: None,
             niche: false,
             niche_null_cast: None,
+            int_null: None,
             payload_narrow_root: None,
             payload_is_element_addr: false,
             element_byte_size: 0,
@@ -650,6 +658,7 @@ mod tests {
                     segments: vec!["core".into(), "slice".into(), "<Impl>".into(), leaf.into()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -1189,6 +1198,7 @@ mod tests {
             segments: segs(&["core", "result", "<Impl>", "ok"]),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         };
@@ -1196,6 +1206,7 @@ mod tests {
             segments: segs(&["core", "result", "Result", "ok"]),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         };
@@ -1210,6 +1221,7 @@ mod tests {
             segments: segs(&["core", "option", "<Impl>", "ok"]),
             resolved_path: None,
             fun_decl_id: None,
+            generic_rust_args: Vec::new(),
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
         };

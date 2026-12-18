@@ -310,9 +310,29 @@ fn std_extern_path_predicates_match_exact_full_paths_only() {
         "core::ptr::mut_ptr::<Impl>::add"
     ));
 
+    assert!(super::is_core_ptr_offset_from_path(
+        "core::ptr::mut_ptr::<Impl>::offset_from"
+    ));
+    assert!(super::is_core_ptr_offset_from_path(
+        "core::ptr::const_ptr::<Impl>::offset_from"
+    ));
+    assert!(super::is_core_ptr_offset_from_path(
+        "core::ptr::mut_ptr::<Impl>::offset_from::<*mut u8>"
+    ));
+    assert!(!super::is_core_ptr_offset_from_path(
+        "core::ptr::mut_ptr::<Impl>::offset"
+    ));
+    assert!(!super::is_core_ptr_add_path(
+        "core::ptr::mut_ptr::<Impl>::offset_from"
+    ));
+
     assert!(super::is_core_ptr_write_path("core::ptr::write"));
+    assert!(super::is_core_ptr_write_path("core::ptr::write::<usize>"));
     assert!(super::is_core_ptr_write_path(
         "core::ptr::mut_ptr::<Impl>::write"
+    ));
+    assert!(super::is_core_ptr_write_path(
+        "core::ptr::mut_ptr::<Impl>::write::<usize>"
     ));
     assert!(!super::is_core_ptr_write_path("core::ptr::write_unaligned"));
     assert!(!super::is_core_ptr_write_path("core::ptr::write_bytes"));
@@ -2466,6 +2486,8 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         by_value_struct: None,
         option_of_rust_vec: false,
         declared_value_type: None,
+        ty: ValueType::Int,
+        skip_signed_paint: false,
     }
 }
 
@@ -2500,6 +2522,7 @@ fn emit_aggregate_ctor_splits_tagged_raw_option_field() {
             scalar_aggregate_field("w_value"),
             traceback,
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[w_type, w_value, none]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -2555,6 +2578,7 @@ fn emit_aggregate_ctor_stores_option_of_rust_vec_as_unsigned() {
         owner_path: vec!["argument".into()],
         ctor_name: "Arguments".into(),
         fields: vec![scalar_aggregate_field("arguments_w"), names],
+        raw: false,
     };
     let none_id = none.id();
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[args_w, none]).expect("ctor");
@@ -2645,7 +2669,9 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         by_value_struct: None,
         option_of_rust_vec: false,
         pair_slice: false,
-        declared_value_type: Some(ty),
+        declared_value_type: Some(ty.clone()),
+        ty,
+        skip_signed_paint: false,
     }
 }
 
@@ -2682,6 +2708,7 @@ fn named_struct_ctor_field_write_uses_declared_field_types() {
                 ValueType::Ref(Some("pyobject::PyObject".into())),
             ),
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, entry, &ctor, &[ratio, flag, obj])
         .expect("named struct ctor");
@@ -2744,6 +2771,7 @@ fn nested_pair_items_use_the_inner_tuple_owner() {
             scalar_aggregate_field("__pos_0"),
             scalar_aggregate_field("__pos_1"),
         ],
+        raw: false,
     };
     super::emit_aggregate_ctor_with_pairs(
         &mut graph,

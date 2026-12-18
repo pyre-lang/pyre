@@ -6,10 +6,10 @@
 //! the generic LLBC meta-tracer, via [`UnpackIntoJitState`]'s [`JitState`]
 //! implementation.
 //!
-//! * [`UnpackIntoSym`] — the extracted `reds='auto'` of the split portal:
-//!   `root_base`, `list_slot`, and `RootScope.save_point`. The source pins
-//!   `[w_gen, w_list, pycode]`. `split_portal` copies the loop to
-//!   `unpack_into_w_portal_portal`.
+//! * [`UnpackIntoSym`] — the extracted `reds='auto'` of the split portal
+//!   in merge-point Int order: `save_point`, `list_slot`, `root_base`.
+//!   The source pins `[w_gen, w_list, pycode]`. `split_portal` copies the
+//!   loop to `unpack_into_w_portal_portal`.
 //! * [`UnpackIntoJitState`] — `Meta = PyreMeta`, `Sym = UnpackIntoSym`,
 //!   `Env = PyreEnv`.
 //!
@@ -34,8 +34,9 @@ pub const UNPACK_INTO_JD_INDEX: usize = 6;
 ///
 /// `generator.py` `reds='auto'` names `self` and `results`. The extracted
 /// Rust portal cannot keep those objects as traced locals, so they live
-/// on the shadow stack and `reds='auto'` names `root_base`, `list_slot`,
-/// and `RootScope.save_point`.
+/// on the shadow stack and `reds='auto'` names `save_point`, `list_slot`,
+/// and `root_base` in that extracted merge-point order. JUMP / enter must
+/// match those banks.
 pub struct UnpackIntoSym {
     /// `generator.py` `jit_merge_point(pycode=pycode)` green.
     pub pycode: PyObjectRef,
@@ -68,10 +69,10 @@ impl JitCodeSym for UnpackIntoSym {
             self.save_point = op;
         }
         if let Some(&(op, _)) = redboxes.get(1) {
-            self.root_base = op;
+            self.list_slot = op;
         }
         if let Some(&(op, _)) = redboxes.get(2) {
-            self.list_slot = op;
+            self.root_base = op;
         }
     }
 }
@@ -93,14 +94,15 @@ pub fn jd5_root_base() -> i64 {
 
 /// Loop-carried reds in merge-point bank order (three Ints).
 ///
-/// `jtransform.py` `sort_vars` keeps declaration order when every red is
-/// the int bank. The portal declares `_roots` / `root_base` / `list_slot`,
-/// so the extracted registers are save_point, root_base, list_slot.
+/// Extracted `unpack_into_w_portal_portal` Ints are save_point, list_slot
+/// (`root_base + 1`), root_base. `reds='auto'` live-in after the
+/// root-bracket strip emits that order; `save_point == root_base` because
+/// `pin_roots` follows `push_roots` with nothing in between.
 pub fn unpack_into_live_values_at(root_base: i64) -> Vec<Value> {
     vec![
         Value::Int(root_base),
-        Value::Int(root_base),
         Value::Int(root_base + 1),
+        Value::Int(root_base),
     ]
 }
 
@@ -135,15 +137,15 @@ pub fn unpack_into_resolve_jit_cell(
 impl UnpackIntoJitState {
     /// jd6 (`unpack_into`) portal descriptor.
     /// `generator.py` `greens=['pycode'], reds='auto', name='unpack_into'`.
-    /// The extracted body names `root_base`, `list_slot`, and
-    /// `RootScope.save_point`.
+    /// The extracted body names `save_point`, `list_slot`, and
+    /// `root_base`.
     pub fn unpack_into_driver_descriptor() -> JitDriverStaticData {
         let mut sd = JitDriverStaticData::new(
             vec![("pycode", Type::Ref)],
             vec![
                 ("save_point", Type::Int),
-                ("root_base", Type::Int),
                 ("list_slot", Type::Int),
+                ("root_base", Type::Int),
             ],
         );
         // generator.py jitdriver = jit.JitDriver(name='unpack_into', ...)
@@ -188,8 +190,8 @@ impl JitState for UnpackIntoJitState {
         UnpackIntoSym {
             pycode: PY_NULL,
             save_point: OpRef::input_arg_typed(0, Type::Int),
-            root_base: OpRef::input_arg_typed(1, Type::Int),
-            list_slot: OpRef::input_arg_typed(2, Type::Int),
+            list_slot: OpRef::input_arg_typed(1, Type::Int),
+            root_base: OpRef::input_arg_typed(2, Type::Int),
         }
     }
 
@@ -203,7 +205,7 @@ impl JitState for UnpackIntoJitState {
     }
 
     fn collect_jump_args(sym: &Self::Sym) -> Vec<OpRef> {
-        vec![sym.save_point, sym.root_base, sym.list_slot]
+        vec![sym.save_point, sym.list_slot, sym.root_base]
     }
 
     fn validate_close(sym: &Self::Sym, meta: &Self::Meta) -> bool {

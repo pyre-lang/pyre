@@ -168,7 +168,35 @@ pub(in crate::front::mir) fn is_core_ptr_sub_path(path: &str) -> bool {
     is_core_ptr_offset_path(path, "sub")
 }
 
+/// `<*mut T>::offset_from` / `<*const T>::offset_from`.
+///
+/// Charon `name_path` may keep the monomorph as a trailing Instantiated
+/// segment (`offset_from::<*mut T>`); residual FunctionPath / fnaddr keys
+/// use that spelling. Strip it the way [`is_core_ptr_write_path`] does.
+pub(in crate::front::mir) fn is_core_ptr_offset_from_path(path: &str) -> bool {
+    let path = match path.rsplit_once("::") {
+        Some((parent, last)) if last.starts_with('<') && last.ends_with('>') => parent,
+        _ => path,
+    };
+    matches!(
+        path.split("::").collect::<Vec<_>>().as_slice(),
+        [
+            "core",
+            "ptr",
+            "mut_ptr" | "const_ptr",
+            "<Impl>",
+            "offset_from"
+        ]
+    )
+}
+
 pub(in crate::front::mir) fn is_core_ptr_write_path(path: &str) -> bool {
+    // Charon `name_path` drops Instantiated (`write`); residual
+    // FunctionPath / fnaddr keys keep the monomorph (`write::<usize>`).
+    let path = match path.rsplit_once("::") {
+        Some((parent, last)) if last.starts_with('<') && last.ends_with('>') => parent,
+        _ => path,
+    };
     path == "core::ptr::write" || path == "core::ptr::mut_ptr::<Impl>::write"
 }
 
@@ -500,23 +528,6 @@ pub(crate) enum AggregateShape {
     Ctor(AggregateCtor),
 }
 
-/// Unsuffixed `core::ops::range::{leaf}` aggregate. Accepts both the
-/// historical `["core","ops","range"]` + `Range<T>` split and the class
-/// identity split `["core"]` + `ops::range::Range<T>`.
-pub(in crate::front::mir) fn is_core_ops_range_adt_ctor(
-    owner_path: &[String],
-    ctor_name: &str,
-    leaf: &str,
-) -> bool {
-    let joined = if owner_path.is_empty() {
-        ctor_name.to_string()
-    } else {
-        format!("{}::{ctor_name}", owner_path.join("::"))
-    };
-    let base = joined.split_once('<').map_or(joined.as_str(), |(b, _)| b);
-    base == format!("core::ops::range::{leaf}")
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AggregateCtor {
     pub(in crate::front::mir) target: CallTarget,
@@ -526,6 +537,13 @@ pub(crate) struct AggregateCtor {
     pub(in crate::front::mir) ctor_name: String,
     /// One row per operand.
     pub(in crate::front::mir) fields: Vec<AggregateField>,
+    /// The destination is a by-value raw struct
+    /// (`lltype.malloc(T, flavor='raw')`), not an interned GC instance
+    /// (`tyref_interned_as_gc_instance` / `InstanceRepr.lowleveltype`).
+    /// The annotator result is `SomePtr`; `history.py` `getkind` `'int'`
+    /// is the JIT kind (`get_type_flag`). `raw` selects that malloc
+    /// flavor so `rewrite_op_malloc` does not emit `new(GcStruct)`.
+    pub(in crate::front::mir) raw: bool,
 }
 
 /// Mix-level conversion of a store into a harvested low-level struct
@@ -616,6 +634,15 @@ pub(in crate::front::mir) struct AggregateField {
     /// is `inst_` + name. `None` when the aggregate has no field TyRef
     /// (tuple/array placeholder).
     pub(in crate::front::mir) declared_value_type: Option<ValueType>,
+    /// Register kind of this operand (`history.py` `getkind` of the
+    /// item lltype). `rewrite_op_setfield` and
+    /// `coerce_gcref_null_store` take the kind from the field
+    /// (`CONST_NULL` vs `CONST_0`), not from a host `0`.
+    pub(in crate::front::mir) ty: ValueType,
+    /// Field lltype is a raw-flavored `Ptr` (`rclass.py getgcflavor`).
+    /// Dual-gate stamps that `Ptr`; painting `Signed` first makes the
+    /// annotator `SomeInteger`.
+    pub(in crate::front::mir) skip_signed_paint: bool,
 }
 
 /// Owner of a constructor `setfield`.
@@ -633,6 +660,24 @@ fn ctor_field_write_owner(
         Some(owner) if owner != ctor.result_owner.as_str() => (owner.to_string(), None),
         Some(owner) => (owner.to_string(), ctor.owner_id),
         None => (ctor.result_owner.clone(), ctor.owner_id),
+    }
+}
+
+pub(in crate::front::mir) fn aggregate_ctor_result_bank(
+    ctor: &AggregateCtor,
+) -> (ValueType, crate::model::ConcreteType, Option<bool>) {
+    if ctor.raw {
+        (
+            ValueType::Ref(None),
+            crate::model::ConcreteType::Unknown,
+            Some(false),
+        )
+    } else {
+        (
+            ValueType::Ref(Some(ctor.result_owner.clone())),
+            crate::model::ConcreteType::Unknown,
+            None,
+        )
     }
 }
 
@@ -655,13 +700,14 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
     if pair_lens.iter().all(Option::is_none) {
         return emit_aggregate_ctor(graph, block, ctor, args);
     }
-    let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let (result_ty, concrete, owner_declared_gc) = aggregate_ctor_result_bank(ctor);
+    let res = graph.alloc_value_var_with_type(concrete);
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(res.clone()),
         kind: OpKind::Call {
             target: ctor.target.clone().with_allocated_struct_id(ctor.owner_id),
             args: Vec::new(),
-            result_ty: ValueType::Ref(Some(ctor.result_owner.clone())),
+            result_ty,
         },
     });
     for (i, field) in ctor.fields.iter().enumerate() {
@@ -781,13 +827,15 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             let len_name = pair_len_field_name(&field.name);
             let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
             for (name, value) in [(field.name.clone(), value.clone()), (len_name, len.clone())] {
+                let value = field_store_value(value, &ValueType::Unsigned);
                 graph.block_mut(block).operations.push(SpaceOperation {
                     result: None,
                     kind: OpKind::FieldWrite {
                         base: res.clone(),
                         field: crate::model::FieldDescriptor::new(name, Some(field_owner.clone()))
                             .with_owner_id(field_owner_id)
-                            .with_base_is_deref(false),
+                            .with_base_is_deref(false)
+                            .with_owner_declared_gc(owner_declared_gc),
                         value: crate::model::LinkArg::Value(value),
                         ty: ValueType::Unsigned,
                     },
@@ -797,6 +845,11 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let value = if field.skip_signed_paint {
+            value
+        } else {
+            field_store_value(value, &ty)
+        };
         let field_desc = crate::model::FieldDescriptor {
             name: field.name.clone(),
             owner_root: Some(field_owner),
@@ -807,7 +860,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             taken_by_address: false,
             inline_vec: false,
             vec_part: None,
-            owner_declared_gc: None,
+            owner_declared_gc,
             owner_typeptr_hint: false,
             host_index: None,
             scalar_word: None,
@@ -845,7 +898,13 @@ fn emit_two_word_tuple(
     first: Variable,
     second: Variable,
 ) -> Result<Variable, LowerError> {
-    let field = |i: usize| AggregateField {
+    // `history.py` `getkind` of each item lltype: the length is Signed, the
+    // pointer keeps the bank its producer stamped.
+    let first_ty = match FunctionGraph::concretetype_of(&first) {
+        crate::model::ConcreteType::Signed => ValueType::Int,
+        _ => ValueType::Ref(None),
+    };
+    let field = |i: usize, ty: ValueType| AggregateField {
         name: format!("__pos_{i}"),
         void: false,
         harvested_llptr: None,
@@ -864,6 +923,8 @@ fn emit_two_word_tuple(
         by_value_struct: None,
         option_of_rust_vec: false,
         declared_value_type: None,
+        ty,
+        skip_signed_paint: false,
     };
     let ctor = AggregateCtor {
         target: CallTarget::synthetic_transparent_ctor(owner.clone()),
@@ -871,7 +932,8 @@ fn emit_two_word_tuple(
         owner_id: None,
         owner_path: Vec::new(),
         ctor_name: owner,
-        fields: vec![field(0), field(1)],
+        fields: vec![field(0, first_ty), field(1, ValueType::Int)],
+        raw: false,
     };
     emit_aggregate_ctor(graph, block, &ctor, &[first, second])
 }
@@ -882,13 +944,14 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
     ctor: &AggregateCtor,
     args: &[Variable],
 ) -> Result<Variable, LowerError> {
-    let res = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    let (result_ty, concrete, owner_declared_gc) = aggregate_ctor_result_bank(ctor);
+    let res = graph.alloc_value_var_with_type(concrete);
     graph.block_mut(block).operations.push(SpaceOperation {
         result: Some(res.clone()),
         kind: OpKind::Call {
             target: ctor.target.clone().with_allocated_struct_id(ctor.owner_id),
             args: Vec::new(),
-            result_ty: ValueType::Ref(Some(ctor.result_owner.clone())),
+            result_ty,
         },
     });
     for (field, value) in ctor.fields.iter().zip(args) {
@@ -897,6 +960,11 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
         let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+        let value = if field.skip_signed_paint {
+            value
+        } else {
+            field_store_value(value, &ty)
+        };
         let field_desc = crate::model::FieldDescriptor {
             name: field.name.clone(),
             owner_root: Some(field_owner),
@@ -907,7 +975,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
             taken_by_address: false,
             inline_vec: false,
             vec_part: None,
-            owner_declared_gc: None,
+            owner_declared_gc,
             owner_typeptr_hint: false,
             host_index: None,
             scalar_word: None,
@@ -1109,7 +1177,14 @@ fn ctor_ccharp_field_store(
             .expect("harvested llptr store materialises a Variable");
         return Ok((
             stored,
-            positional_ctor_field_value_type(&ctor.result_owner, field),
+            positional_ctor_field_value_type(
+                &ctor.result_owner,
+                &field.name,
+                field
+                    .declared_value_type
+                    .clone()
+                    .unwrap_or_else(|| field.ty.clone()),
+            ),
         ));
     }
     let stored = match &field.narrow_root {
@@ -1131,7 +1206,14 @@ fn ctor_ccharp_field_store(
     }
     Ok((
         stored,
-        positional_ctor_field_value_type(&ctor.result_owner, field),
+        positional_ctor_field_value_type(
+            &ctor.result_owner,
+            &field.name,
+            field
+                .declared_value_type
+                .clone()
+                .unwrap_or_else(|| field.ty.clone()),
+        ),
     ))
 }
 
@@ -1193,28 +1275,46 @@ fn ctor_field_is_raw_u8(ctor: &AggregateCtor, field: &AggregateField) -> bool {
 /// Field bank of a ctor write (`rtuple.py` `TupleRepr` / `rclass.py`
 /// `InstanceRepr` FIELDTYPE).
 ///
-/// A shaped tuple or array uses [`positional_shape_metadata`]'s `__pos_N`
-/// intern: a raw `*mut usize` item is `int` (`history.py` `getkind`).
-/// A named struct uses the Charon-declared field type on
-/// [`AggregateField::declared_value_type`]. The write has to use that
-/// same bank so setattr and getattr agree.
+/// The write kind is the item lltype (`items_r[i].lowleveltype`,
+/// [`tyref_aggregate_field_value_type`]); a named struct passes the
+/// Charon-declared field type on [`AggregateField::declared_value_type`].
+/// A spelling table `_ => Ref` overlay would paint a raw `Ptr`
+/// (`*mut usize`) as `Ref` while the stored word is Signed.
 pub(in crate::front::mir) fn positional_ctor_field_value_type(
     result_owner: &str,
-    field: &AggregateField,
+    field_name: &str,
+    fallback: ValueType,
 ) -> ValueType {
     crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
         result_owner,
-        &field.name,
-        positional_shape_metadata(result_owner)
-            .and_then(|(_, attrs)| {
-                attrs
-                    .into_iter()
-                    .find(|(name, _)| name == &field.name)
-                    .map(|(_, vt)| vt)
-            })
-            .or_else(|| field.declared_value_type.clone())
-            .unwrap_or(ValueType::Ref(None)),
+        field_name,
+        fallback,
     )
+}
+
+/// Intern `__pos_N` FORCE from the constructor's item TyRef kinds
+/// (`rtuple.py` `TupleRepr` `items_r[i].lowleveltype`). Shaped tuples
+/// have no TypeDecl harvest; `_init_classdef` would otherwise seed
+/// `positional_shape_forced_attributes` from the spelling table.
+pub(in crate::front::mir) fn intern_positional_ctor_field_kinds<'a, I>(
+    result_owner: &str,
+    fields: I,
+) where
+    I: IntoIterator<Item = (&'a str, &'a ValueType)>,
+{
+    if !majit_ir::descr::is_shaped_tuple_name(result_owner)
+        && !majit_ir::descr::is_shaped_array_name(result_owner)
+    {
+        return;
+    }
+    let kinds: Vec<(String, ValueType)> = fields
+        .into_iter()
+        .map(|(name, ty)| (name.to_string(), ty.clone()))
+        .collect();
+    if kinds.is_empty() {
+        return;
+    }
+    crate::annotator::classdesc::register_struct_fields_with_layout(result_owner, &kinds, None);
 }
 
 /// Build `shape` in `block` from operand values already in hand — a call of

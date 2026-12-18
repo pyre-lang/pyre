@@ -7,9 +7,9 @@
 //! types for the generic LLBC meta-tracer, via [`FilterJitState`]'s
 //! [`JitState`] implementation.
 //!
-//! * [`FilterSym`] — the extracted `reds='auto'` of the split portal:
-//!   `root_base`, `pred_slot`, and `RootScope.save_point`. The source pins
-//!   `[w_iterable, w_predicate, callable_greenkey, greenkey]`.
+//! * [`FilterSym`] — the extracted `reds='auto'` of the split portal, in
+//!   merge-point Int order: `save_point`, `pred_slot`, `root_base`. The
+//!   source pins `[w_iterable, w_predicate, callable_greenkey, greenkey]`.
 //!   `split_portal` copies the loop to `filter_jitdriver_portal_portal`.
 //! * [`FilterJitState`] — `Meta = PyreMeta`, `Sym = FilterSym`, `Env = PyreEnv`.
 
@@ -31,7 +31,8 @@ pub const FILTER_JD_INDEX: usize = 5;
 /// `functional.py` `reds='auto'` names the Python objects `w_iterable` and
 /// `w_predicate`. The extracted Rust portal cannot keep those objects as
 /// traced locals, so they live on the shadow stack and `reds='auto'` names
-/// `root_base`, `pred_slot`, and `RootScope.save_point`.
+/// `save_point`, `pred_slot`, and `root_base` in that extracted merge-point
+/// order.
 pub struct FilterSym {
     /// `functional.py` `jit_merge_point(reverse=reverse)`.
     pub reverse: i64,
@@ -68,10 +69,10 @@ impl JitCodeSym for FilterSym {
             self.save_point = op;
         }
         if let Some(&(op, _)) = redboxes.get(1) {
-            self.root_base = op;
+            self.pred_slot = op;
         }
         if let Some(&(op, _)) = redboxes.get(2) {
-            self.pred_slot = op;
+            self.root_base = op;
         }
     }
 }
@@ -97,14 +98,15 @@ pub fn jd4_root_base() -> i64 {
 
 /// Loop-carried reds in merge-point bank order (three Ints).
 ///
-/// `jtransform.py` `sort_vars` keeps declaration order when every red is
-/// the int bank. The portal declares `_roots` / `root_base` / `pred_slot`,
-/// so the extracted registers are save_point, root_base, pred_slot.
+/// Extracted `filter_jitdriver_portal_portal` Ints are save_point, pred_slot
+/// (`root_base + 1`), root_base. `reds='auto'` live-in after the
+/// root-bracket strip emits that order; `save_point == root_base` because
+/// `pin_roots` follows `push_roots` with nothing in between.
 pub fn jd4_live_values_at(root_base: i64) -> Vec<Value> {
     vec![
         Value::Int(root_base),
-        Value::Int(root_base),
         Value::Int(root_base + 1),
+        Value::Int(root_base),
     ]
 }
 
@@ -156,8 +158,7 @@ pub fn filter_resolve_jit_cell(
 impl FilterJitState {
     /// jd5 (`filter_jitdriver`) portal descriptor.
     /// `functional.py` `greens=['reverse', 'callable_greenkey', 'greenkey'], reds='auto'`.
-    /// The extracted body names `root_base`, `pred_slot`, and
-    /// `RootScope.save_point`.
+    /// The extracted body names `save_point`, `pred_slot`, and `root_base`.
     pub fn filter_driver_descriptor() -> JitDriverStaticData {
         let mut sd = JitDriverStaticData::new(
             vec![
@@ -167,8 +168,8 @@ impl FilterJitState {
             ],
             vec![
                 ("save_point", Type::Int),
-                ("root_base", Type::Int),
                 ("pred_slot", Type::Int),
+                ("root_base", Type::Int),
             ],
         );
         // functional.py filter_jitdriver = jit.JitDriver(name='filter', ...)
@@ -215,8 +216,8 @@ impl JitState for FilterJitState {
             callable_greenkey: PY_NULL,
             greenkey: PY_NULL,
             save_point: OpRef::input_arg_typed(0, Type::Int),
-            root_base: OpRef::input_arg_typed(1, Type::Int),
-            pred_slot: OpRef::input_arg_typed(2, Type::Int),
+            pred_slot: OpRef::input_arg_typed(1, Type::Int),
+            root_base: OpRef::input_arg_typed(2, Type::Int),
         }
     }
 
@@ -230,7 +231,7 @@ impl JitState for FilterJitState {
     }
 
     fn collect_jump_args(sym: &Self::Sym) -> Vec<OpRef> {
-        vec![sym.save_point, sym.root_base, sym.pred_slot]
+        vec![sym.save_point, sym.pred_slot, sym.root_base]
     }
 
     fn validate_close(sym: &Self::Sym, meta: &Self::Meta) -> bool {

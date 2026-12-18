@@ -16,7 +16,7 @@
 use crate::jitexc::JitException;
 use majit_ir::GcRef;
 #[cfg(test)]
-use majit_ir::{OpCode, OpRef};
+use majit_ir::OpCode;
 
 /// blackhole.py:1068 parity: typed payload decoded from merge-point
 /// bytecode operands. Corresponds to the 6 lists in
@@ -323,6 +323,10 @@ pub struct BlackholeInterpreter {
     /// entry, or null if it is not registered. `blackhole.py`'s interpreter
     /// is a GC object for its whole life; this is the explicit-root form.
     pub(crate) roots_home: *const (),
+    /// Whether `_run_forever` already pushed `resume_ref_roots` for this
+    /// frame's `virtualizable_info` and `registers_r` for the whole chain
+    /// lifetime, avoiding an O(depth²) rescan at every level.
+    vable_regs_rooted: bool,
     /// Free-list link owned by `BlackholeInterpBuilder.blackholeinterps`.
     /// This is distinct from `nextblackholeinterp`, exactly as upstream's
     /// `back` pool link is distinct from the live caller-frame chain.
@@ -621,6 +625,7 @@ impl Default for BlackholeInterpreter {
             last_live_pc: usize::MAX,
             nextblackholeinterp: None,
             roots_home: std::ptr::null(),
+            vable_regs_rooted: false,
             back: None,
             return_type: BhReturnType::Void,
             aborted: false,
@@ -670,15 +675,15 @@ pub struct BlackholeAbortBanks {
 }
 
 impl BlackholeAbortBanks {
-    /// Sized to the tracing MIFrame's `num_regs_and_consts_*` banks.
+    /// Sized to the tracing MIFrame's `num_regs_*` mutable register banks.
+    ///
+    /// `copy_data_from_abort_banks` calls `setposition` first (which loads
+    /// constants from `jitcode.constants_*`) and only reads `0..num_regs_*()`.
     pub fn sized_for(miframe: &MIFrame) -> Self {
-        // blackhole.py `setposition` sizes `registers_*` from the jitcode
-        // (`num_regs_and_consts_*`); a reused MIFrame's register files only
-        // grow (`copy_constants`), so their length is not the jitcode's.
         Self {
-            registers_i: vec![None; miframe.jitcode.num_regs_and_consts_i()],
-            registers_r: vec![None; miframe.jitcode.num_regs_and_consts_r()],
-            registers_f: vec![None; miframe.jitcode.num_regs_and_consts_f()],
+            registers_i: vec![None; miframe.jitcode.num_regs_i()],
+            registers_r: vec![None; miframe.jitcode.num_regs_r()],
+            registers_f: vec![None; miframe.jitcode.num_regs_f()],
         }
     }
 
@@ -1407,6 +1412,12 @@ impl BlackholeInterpreter {
         unsafe {
             *self.registers_r.get_unchecked_mut(reg) = result;
         }
+        if self.vable_regs_rooted && !self.virtualizable_info.is_null() && result != 0 {
+            // SAFETY: `virtualizable_info` outlives the drive.
+            unsafe {
+                (*self.virtualizable_info).push_resume_ref_roots_for_value(result);
+            }
+        }
     }
 
     /// blackhole.py _setup_return_value_f
@@ -1950,7 +1961,7 @@ impl BlackholeInterpreter {
             if !f.rooted() {
                 return true;
             }
-            if !f.virtualizable_info.is_null() {
+            if !f.vable_regs_rooted && !f.virtualizable_info.is_null() {
                 // SAFETY: `virtualizable_info` is the process-owned
                 // `VirtualizableInfo` `seed_deopt_vinfo_ptr` / the
                 // portal stamped; it outlives the drive.
@@ -2054,9 +2065,14 @@ impl BlackholeInterpreter {
                         &mut frame.virtualizable_ptr,
                     ));
                 }
-                if !frame.virtualizable_info.is_null() {
+                if !frame.vable_regs_rooted && !frame.virtualizable_info.is_null() {
                     let vinfo = &*frame.virtualizable_info;
-                    vinfo.push_resume_ref_roots_for_registers(&frame.registers_r);
+                    let live_regs_r = &frame.registers_r
+                        [..frame.jitcode.num_regs_r().min(frame.registers_r.len())];
+                    vinfo.push_resume_ref_roots_for_registers_skipping(
+                        live_regs_r,
+                        frame.virtualizable_ptr,
+                    );
                     crate::resume::VirtualizableInfo::push_resume_ref_roots(
                         vinfo,
                         frame.virtualizable_ptr,
@@ -2169,9 +2185,9 @@ impl BlackholeInterpreter {
                 self.jitcode.name,
                 self.jitcode.try_index(),
             );
-            if check_startpoints && let Some(startpoints) = self.jitcode.startpoints.as_ref() {
+            if check_startpoints && self.jitcode.startpoints.is_some() {
                 assert!(
-                    startpoints.contains(&position),
+                    self.jitcode.is_valid_startpoint(position),
                     "run_inner: position {position} is in the middle of an instruction \
                      (jitcode {:?} index {:?})",
                     self.jitcode.name,
@@ -3314,9 +3330,9 @@ impl BlackholeInterpBuilder {
             // signal. Assembled jitcodes always carry `Some(set)`
             // (assembler.rs `make_jitcode`); helper jitcodes built
             // without the assembler keep `None` and skip the check.
-            if let Some(startpoints) = bh.jitcode.startpoints.as_ref() {
+            if bh.jitcode.startpoints.is_some() {
                 debug_assert!(
-                    startpoints.contains(&position),
+                    bh.jitcode.is_valid_startpoint(position),
                     "dispatch_loop: position {position} is in the middle of an instruction \
                      (jitcode {:?})",
                     bh.jitcode.name,
@@ -3524,6 +3540,7 @@ impl BlackholeInterpBuilder {
         // root; leave it null so a finished frame is not carried into the
         // next acquisition (`blackhole.py BlackholeInterpBuilder.release_interp`).
         interp.virtualizable_ptr = 0;
+        interp.vable_regs_rooted = false;
         // Owning `Box` link: abort-arm `release_bh_rd` (call_jit.rs) releases a
         // frame whose caller chain is still attached; single-frame seating
         // (jitdriver.rs) does not assign it, and `resume_mainloop` reads it.
@@ -4182,6 +4199,39 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
         bh.rooted(),
         "_run_forever on an interpreter outside the pool"
     );
+    // Root virtualizable array pointer fields once for the entire chain
+    // instead of rescanning every remaining frame on each `run()` step
+    // (O(depth) instead of O(depth²)). `setup_return_value_r` roots any
+    // newly-returned old virtualizable arriving into a caller register.
+    struct ResumeRefRootsGuard(usize);
+    impl Drop for ResumeRefRootsGuard {
+        fn drop(&mut self) {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(self.0);
+        }
+    }
+    let _vable_roots_guard = ResumeRefRootsGuard(majit_gc::shadow_stack::resume_ref_roots_depth());
+    unsafe {
+        let mut current = Some(&mut *bh);
+        while let Some(frame) = current {
+            if !frame.vable_regs_rooted && !frame.virtualizable_info.is_null() {
+                let vinfo = &*frame.virtualizable_info;
+                if vinfo.has_vable_token() {
+                    let live_regs_r = &frame.registers_r
+                        [..frame.jitcode.num_regs_r().min(frame.registers_r.len())];
+                    vinfo.push_resume_ref_roots_for_registers_skipping(
+                        live_regs_r,
+                        frame.virtualizable_ptr,
+                    );
+                    crate::resume::VirtualizableInfo::push_resume_ref_roots(
+                        vinfo,
+                        frame.virtualizable_ptr,
+                    );
+                    frame.vable_regs_rooted = true;
+                }
+            }
+            current = frame.nextblackholeinterp.as_deref_mut();
+        }
+    }
     // The chain only shrinks inside this loop (`nextblackholeinterp.take()`
     // and the portal frame `handle_jitexception` returns are both members
     // of it), so the answer for the whole chain covers every later level.
@@ -5536,6 +5586,7 @@ mod tests {
         fn test_convert_and_run_from_pyjitpl_starts_at_frame_pc() {
             let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
+            use majit_ir::OpRef;
             use majit_jitcode::insns;
 
             let mut b = JitCodeBuilder::default();
@@ -5644,6 +5695,64 @@ mod tests {
             let mut builder = build_test_bh_builder();
             let mut bh = builder.acquire_interp();
             bh.copy_data_from_miframe(&frame);
+        }
+
+        /// `blackhole.py` `bhimpl_cast_ptr_to_int` / `bhimpl_cast_int_to_ptr`
+        /// are identity on the word. An even (aligned) pointer must round-trip;
+        /// pyre pointers are raw words, not lltype tagged immediates.
+        #[test]
+        fn convert_and_run_cast_ptr_int_is_identity_on_an_even_word() {
+            let _test_gil = crate::test_gil();
+            use crate::pyjitpl::{MIFrame, MIFrameStack};
+            use majit_ir::OpRef;
+            use majit_jitcode::insns;
+
+            const PTR: i64 = 0x1000;
+            assert_eq!(PTR & 1, 0, "fixture: the word must be even");
+
+            let mut b = JitCodeBuilder::default();
+            b.record_cast_ptr_to_int(0, 0);
+            b.int_return(0);
+            let jitcode = std::sync::Arc::new(b.finish());
+            let mut frame = MIFrame::new(jitcode, 0);
+            frame.ref_regs[0] = Some(OpRef::const_ptr(GcRef(PTR as usize)));
+            let framestack = MIFrameStack::new(frame);
+
+            let mut builder = BlackholeInterpBuilder::new();
+            let mut entries: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
+            entries.insert("cast_ptr_to_int/r>i".to_string(), insns::BC_CAST_PTR_TO_INT);
+            entries.insert("int_return/i".to_string(), insns::BC_INT_RETURN);
+            builder.setup_insns(&entries);
+            wire_bhimpl_handlers(&mut builder);
+
+            let outcome =
+                convert_and_run_from_pyjitpl(&mut builder, &framestack, 0, false, None, None);
+            assert_eq!(
+                outcome,
+                crate::jitexc::JitException::DoneWithThisFrameInt(PTR)
+            );
+
+            let mut b = JitCodeBuilder::default();
+            b.record_cast_int_to_ptr(0, 0);
+            b.ref_return(0);
+            let jitcode = std::sync::Arc::new(b.finish());
+            let mut frame = MIFrame::new(jitcode, 0);
+            frame.int_regs[0] = Some(OpRef::const_int(PTR));
+            let framestack = MIFrameStack::new(frame);
+
+            let mut builder = BlackholeInterpBuilder::new();
+            let mut entries: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
+            entries.insert("cast_int_to_ptr/i>r".to_string(), insns::BC_CAST_INT_TO_PTR);
+            entries.insert("ref_return/r".to_string(), insns::BC_REF_RETURN);
+            builder.setup_insns(&entries);
+            wire_bhimpl_handlers(&mut builder);
+
+            let outcome =
+                convert_and_run_from_pyjitpl(&mut builder, &framestack, 0, false, None, None);
+            assert_eq!(
+                outcome,
+                crate::jitexc::JitException::DoneWithThisFrameRef(GcRef(PTR as usize))
+            );
         }
 
         /// `BlackholeInterpreter._copy_data_from_miframe` reads each
@@ -5994,6 +6103,7 @@ mod tests {
         fn helper_jitcode_blackhole_resumes_at_pc_from_register_banks() {
             let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
+            use majit_ir::OpRef;
 
             let mut helper = JitCodeBuilder::default();
             helper.record_binop_i(0, OpCode::IntMul, 0, 1);
@@ -6025,6 +6135,7 @@ mod tests {
         fn helper_abort_after_effect_converts_into_caller_without_replaying() {
             let _test_gil = crate::test_gil();
             use crate::pyjitpl::{MIFrame, MIFrameStack};
+            use majit_ir::OpRef;
 
             let mut helper = JitCodeBuilder::default();
             helper.record_binop_i(0, OpCode::IntMul, 0, 1);
@@ -6664,14 +6775,10 @@ mod tests {
             }
         }
 
-        /// Leftover `cond_call_*_ext` / `record_known_result_*_ext` stay
-        /// unwired. Canonical `bhimpl_conditional_call_ir_v` /
-        /// `bhimpl_conditional_call_value_ir_{i,r}` /
-        /// pass-bodied `bhimpl_record_known_result_{i,r}_ir_v` bind the
-        /// canonical bytes; leftover 79-83 stay reserved for tracing
-        /// `opimpl_cond_call_void`.
+        /// Canonical `bhimpl_conditional_call_ir_v` stays wired after the
+        /// leftover `/P` adapter bytes were unpinned.
         #[test]
-        fn production_bh_builder_leaves_cond_call_ext_unwired() {
+        fn production_bh_builder_wires_canonical_conditional_call() {
             let _test_gil = crate::test_gil();
             use majit_jitcode::insns;
             let builder = super::build_inline_call_only_bh_builder(&[(
@@ -6679,19 +6786,6 @@ mod tests {
                 majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
             )]);
             let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
-            for byte in [
-                insns::BC_COND_CALL_VOID,
-                insns::BC_COND_CALL_VALUE_INT,
-                insns::BC_COND_CALL_VALUE_REF,
-                insns::BC_RECORD_KNOWN_RESULT_INT,
-                insns::BC_RECORD_KNOWN_RESULT_REF,
-            ] {
-                let slot = builder.dispatch_table[byte as usize];
-                assert_eq!(
-                    slot as usize, placeholder as usize,
-                    "byte {byte} is wired in the production builder",
-                );
-            }
             let canonical = builder.dispatch_table[insns::BC_CONDITIONAL_CALL_IR_V as usize];
             assert_ne!(
                 canonical as usize,
@@ -6699,6 +6793,34 @@ mod tests {
                 "`conditional_call_ir_v/iiIRd` (byte {}) is unwired in the production builder",
                 insns::BC_CONDITIONAL_CALL_IR_V,
             );
+        }
+
+        /// `cast_ptr_to_int` / `cast_int_to_ptr` are ordinary
+        /// `pyjitpl.py` `opimpl_*` unaries. A guard-failure resume that
+        /// lands on either byte must hit the already-wired `bhimpl_*`
+        /// handlers, including on even (aligned) pointer words.
+        #[test]
+        fn production_bh_builder_wires_cast_ptr_int() {
+            use majit_jitcode::insns;
+            // `BC_SETARRAYITEM_RAW_I` owns byte 34 (`#2322`). Sibling
+            // production-builder tests pass the reserved recursive-call
+            // void byte, which `build_inline_call_only_bh_builder` then
+            // re-inserts from `wellknown_bh_insns`.
+            let builder = super::build_inline_call_only_bh_builder(&[(
+                "recursive_call_v/iIRFIRF",
+                insns::BC_RECURSIVE_CALL_VOID,
+            )]);
+            let placeholder = super::unwired_handler_placeholder as super::BhOpcodeHandler;
+            for (opname, byte) in [
+                ("cast_ptr_to_int/r>i", insns::BC_CAST_PTR_TO_INT),
+                ("cast_int_to_ptr/i>r", insns::BC_CAST_INT_TO_PTR),
+            ] {
+                let slot = builder.dispatch_table[byte as usize];
+                assert_ne!(
+                    slot as usize, placeholder as usize,
+                    "`{opname}` (byte {byte}) is unwired in the production builder",
+                );
+            }
         }
 
         /// `complex` arithmetic reaches the three interior-field loads in
@@ -8382,6 +8504,11 @@ mod tests {
                     other => panic!("abort handler must return Err(LeaveFrame), got {other:?}"),
                 }
                 assert!(bh.aborted);
+                assert!(
+                    bh.abort_permanent_bail,
+                    "abort markers must BailToInterpreter, not panic in \
+                     blackhole_resume_via_rd_numb"
+                );
             }
         }
 
@@ -8701,20 +8828,14 @@ mod tests {
                 .collect();
             unwired.sort();
 
-            // blackhole.py has no `bhimpl_call_assembler` and no leftover
-            // `cond_call_*_ext` / `record_known_result_*_ext`. Those
+            // blackhole.py has no `bhimpl_call_assembler`. Those
             // `extension_insns()` bytes stay reserved for tracing
-            // `opimpl_call_assembler_*` / `opimpl_cond_call_void`.
+            // `opimpl_call_assembler_*`.
             let expected = [
                 "call_assembler_float_ext/P",
                 "call_assembler_int_ext/P",
                 "call_assembler_ref_ext/P",
                 "call_assembler_void_ext/P",
-                "cond_call_value_int_ext/P",
-                "cond_call_value_ref_ext/P",
-                "cond_call_void_ext/P",
-                "record_known_result_int_ext/P",
-                "record_known_result_ref_ext/P",
             ]
             .into_iter()
             .map(str::to_string)
@@ -9353,12 +9474,19 @@ bhhandler_i_i!(handler_int_deref, bhimpl_int_same_as);
 // `aborted = true` + `LeaveFrame`. RPython has no
 // direct analog: its codewriter raises before lowering, so a jitcode
 // never carries an unrecognized op.
+//
+// `convert_and_run_from_pyjitpl` turns every abort into one resume.
+// Consumers accept that resume only when `abort_permanent_bail` is set
+// (`bhimpl_abort_permanent` / `reject_unresolved_call` /
+// `handler_vtable_method_ptr_bail`). Without it, `blackhole_resume_via_rd_numb`
+// panics instead of `BailToInterpreter`.
 fn handler_abort_marker(
     bh: &mut BlackholeInterpreter,
     _code: &[u8],
     _position: usize,
 ) -> Result<usize, DispatchError> {
     bh.aborted = true;
+    bh.abort_permanent_bail = true;
     Err(DispatchError::LeaveFrame)
 }
 
@@ -10941,6 +11069,7 @@ bhhandler_i_v!(handler_loop_header, bhimpl_loop_header);
 bhhandler_r_i!(handler_ref_isconstant, bhimpl_ref_isconstant);
 bhhandler_r_i!(handler_ref_isvirtual, bhimpl_ref_isvirtual);
 bhhandler_i_i!(handler_int_isvirtual, bhimpl_int_isvirtual);
+bhhandler_r_i!(handler_int_isvirtual_r, bhimpl_int_isvirtual);
 // Temporarily expanded from `bhhandler_goto_if_not_i!(handler_goto_if_not,
 // bhimpl_goto_if_not)` for MAJIT_BH_DEBUG cond inspection (#210).
 fn handler_goto_if_not(
@@ -11984,6 +12113,19 @@ impl IrfLists {
         self.pop_roots();
         (&self.ai, &self.ar, &self.af)
     }
+
+    /// `framework.py` `push_roots` only around a collecting call.
+    #[inline]
+    fn banks_for_call(
+        &mut self,
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+    ) -> (&BhArgList, &BhArgList, &BhArgList) {
+        self.pop_roots();
+        if !calldescr.extra_info.check_can_collect() {
+            self._roots.release();
+        }
+        (&self.ai, &self.ar, &self.af)
+    }
 }
 
 struct IrLists {
@@ -12006,6 +12148,19 @@ impl IrLists {
         self.pop_roots();
         (&self.ai, &self.ar)
     }
+
+    /// `framework.py` `push_roots` only around a collecting call.
+    #[inline]
+    fn banks_for_call(
+        &mut self,
+        calldescr: &majit_jitcode::jitcode::BhCallDescr,
+    ) -> (&BhArgList, &BhArgList) {
+        self.pop_roots();
+        if !calldescr.extra_info.check_can_collect() {
+            self._roots.release();
+        }
+        (&self.ai, &self.ar)
+    }
 }
 
 struct RList {
@@ -12024,6 +12179,16 @@ impl RList {
     #[inline]
     fn bank(&mut self) -> &BhArgList {
         self.pop_roots();
+        &self.ar
+    }
+
+    /// `framework.py` `push_roots` only around a collecting call.
+    #[inline]
+    fn bank_for_call(&mut self, calldescr: &majit_jitcode::jitcode::BhCallDescr) -> &BhArgList {
+        self.pop_roots();
+        if !calldescr.extra_info.check_can_collect() {
+            self._roots.release();
+        }
         &self.ar
     }
 }
@@ -12149,6 +12314,7 @@ fn check_blackhole_allocation_after(
     // in `resume_mainloop`. Mark the frame aborted so the caller bails.
     if matches!(err, DispatchError::LeaveFrame) {
         bh.aborted = true;
+        bh.abort_permanent_bail = true;
     }
     Err(err)
 }
@@ -12193,6 +12359,14 @@ fn debug_assert_constant_slot_untouched(index: usize, num_regs: usize, who: &str
              addresses the jitcode's constant table rather than a working register",
         );
     }
+}
+
+/// An address that is not a callable code pointer is not a finish.
+fn require_callable_fnaddr(bh: &mut BlackholeInterpreter, func: i64) -> Result<i64, DispatchError> {
+    if is_callable_fnaddr(func) {
+        return Ok(func);
+    }
+    Err(reject_unresolved_call(bh, func))
 }
 
 fn reject_unresolved_call(bh: &mut BlackholeInterpreter, func: i64) -> DispatchError {
@@ -12247,15 +12421,12 @@ fn handler_residual_call_irf_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let (ai, ar, af) = lists.banks();
+    let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_irf_i.
     bh.last_exc().set(0);
@@ -12269,15 +12440,12 @@ fn handler_residual_call_irf_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let (ai, ar, af) = lists.banks();
+    let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_irf_r.
     bh.last_exc().set(0);
@@ -12291,15 +12459,12 @@ fn handler_residual_call_irf_f(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let (ai, ar, af) = lists.banks();
+    let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_irf_f.
     bh.last_exc().set(0);
@@ -12313,14 +12478,11 @@ fn handler_residual_call_irf_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
-    let (ai, ar, af) = lists.banks();
+    let (ai, ar, af) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py routes through bhimpl_residual_call_irf_v
     // which forwards to cpu.bh_call_v.
@@ -12335,15 +12497,12 @@ fn handler_residual_call_ir_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let (ai, ar) = lists.banks();
+    let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_ir_i.
     bh.last_exc().set(0);
@@ -12357,15 +12516,12 @@ fn handler_residual_call_ir_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let (ai, ar) = lists.banks();
+    let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_ir_r.
     bh.last_exc().set(0);
@@ -12379,14 +12535,11 @@ fn handler_residual_call_ir_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
-    let (ai, ar) = lists.banks();
+    let (ai, ar) = lists.banks_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_ir_v.
     bh.last_exc().set(0);
@@ -12400,15 +12553,12 @@ fn handler_residual_call_r_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let ar = lists.bank();
+    let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_r_i.
     bh.last_exc().set(0);
@@ -12422,15 +12572,12 @@ fn handler_residual_call_r_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     let dst = code[p] as usize;
-    let ar = lists.bank();
+    let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_r_r.
     bh.last_exc().set(0);
@@ -12444,14 +12591,11 @@ fn handler_residual_call_r_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = bh.registers_i[code[position] as usize];
-    if !is_callable_fnaddr(func) {
-        return Err(reject_unresolved_call(bh, func));
-    }
+    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
-    let ar = lists.bank();
+    let ar = lists.bank_for_call(calldescr);
     bh_null_arg_report(bh, ar, position);
     // blackhole.py → bhimpl_residual_call_r_v.
     bh.last_exc().set(0);
@@ -12912,6 +13056,10 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
         (
             "getfield_raw_i/id>i",
             majit_jitcode::insns::BC_GETFIELD_RAW_I,
+        ),
+        (
+            "getfield_raw_r/id>r",
+            majit_jitcode::insns::BC_GETFIELD_RAW_R,
         ),
         (
             "getfield_raw_f/id>f",
@@ -13416,12 +13564,24 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
             "int_isconstant/i>i",
             majit_jitcode::insns::BC_INT_ISCONSTANT,
         ),
+        // `pyjitpl.py opimpl_current_trace_length` / `blackhole.py
+        // bhimpl_current_trace_length`. Operand layout `/>i`: `[dst]`.
+        // `handler_current_trace_length` is already wired; this byte
+        // was previously bound only through the DYNAMIC overlay.
+        (
+            "current_trace_length/>i",
+            majit_jitcode::insns::BC_CURRENT_TRACE_LENGTH,
+        ),
         (
             "ref_isconstant/r>i",
             majit_jitcode::insns::BC_REF_ISCONSTANT,
         ),
         ("ref_isvirtual/r>i", majit_jitcode::insns::BC_REF_ISVIRTUAL),
         ("int_isvirtual/i>i", majit_jitcode::insns::BC_INT_ISVIRTUAL),
+        (
+            "int_isvirtual/r>i",
+            majit_jitcode::insns::BC_INT_ISVIRTUAL_R,
+        ),
         ("new/d>r", majit_jitcode::insns::BC_NEW),
         (
             "new_with_vtable/d>r",
@@ -13445,6 +13605,10 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
         (
             "record_quasiimmut_field/rdd",
             majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD,
+        ),
+        (
+            "record_quasiimmut_field/idd",
+            majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD_I,
         ),
         // `jtransform.py rewrite_op_jit_force_quasi_immutable` emits
         // `jit_force_quasi_immutable(v_inst, descr1)`. Argcodes `rd`
@@ -13498,6 +13662,26 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
             "dynamic insn {key} byte {byte} collides with a registered insn"
         );
         insns.insert((*key).to_string(), *byte);
+    }
+    for (key, byte) in [
+        (
+            "recursive_call_i/iIRFIRF>i",
+            majit_jitcode::insns::BC_RECURSIVE_CALL_INT,
+        ),
+        (
+            "recursive_call_r/iIRFIRF>r",
+            majit_jitcode::insns::BC_RECURSIVE_CALL_REF,
+        ),
+        (
+            "recursive_call_f/iIRFIRF>f",
+            majit_jitcode::insns::BC_RECURSIVE_CALL_FLOAT,
+        ),
+        (
+            "recursive_call_v/iIRFIRF",
+            majit_jitcode::insns::BC_RECURSIVE_CALL_VOID,
+        ),
+    ] {
+        insns.insert(key.to_string(), byte);
     }
     builder.setup_insns(&insns);
     // `setup_insns` already derives `op_live` and `op_catch_exception`
@@ -13777,6 +13961,12 @@ pub fn wire_bhimpl_handlers(builder: &mut BlackholeInterpBuilder) {
     // `opimpl_ref_isvirtual`. An int-kind leftover uses the same always-
     // false blackhole body (`bhimpl_ref_isvirtual`) with the `i>i` decoder.
     builder.wire_handler("int_isvirtual/i>i", handler_int_isvirtual);
+    // Task A: a raw-flavored `Ptr` is annotator `SomePtr` (r bank) while
+    // `getkind` still names the op `int_isvirtual`, so the assembler
+    // emits `/r>i`. Same always-false body; `bhhandler_r_i` matches the
+    // emit-side operand shape. This key was never registered — the mixed
+    // emit appeared after Task A, not from a rebase drop.
+    builder.wire_handler("int_isvirtual/r>i", handler_int_isvirtual_r);
     builder.wire_handler(
         "goto_if_not_int_is_zero/iL",
         handler_goto_if_not_int_is_zero,
@@ -13836,6 +14026,7 @@ pub fn wire_bhimpl_handlers(builder: &mut BlackholeInterpBuilder) {
 
     // Raw field operations (blackhole.py:1464-1502)
     builder.wire_handler("getfield_raw_i/id>i", handler_getfield_raw_i);
+    builder.wire_handler("getfield_raw_r/id>r", handler_getfield_raw_r);
     builder.wire_handler("getfield_raw_f/id>f", handler_getfield_raw_f);
     builder.wire_handler("setfield_raw_i/iid", handler_setfield_raw_i);
     builder.wire_handler("setfield_raw_f/ifd", handler_setfield_raw_f);
@@ -14639,7 +14830,7 @@ fn handler_getfield_vable_i(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 1);
     let cpu = bh.cpu();
     bh.registers_i[code[p] as usize] = cpu.bh_getfield_gc_i(struct_ptr, descr);
@@ -14651,7 +14842,7 @@ fn handler_getfield_vable_r(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 1);
     let cpu = bh.cpu();
     bh.registers_r[code[p] as usize] = cpu.bh_getfield_gc_r(struct_ptr, descr).0 as i64;
@@ -14663,7 +14854,7 @@ fn handler_getfield_vable_f(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 1);
     let cpu = bh.cpu();
     bh.registers_f[code[p] as usize] = cpu.bh_getfield_gc_f(struct_ptr, descr).to_bits() as i64;
@@ -14677,7 +14868,7 @@ fn handler_setfield_vable_i(
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
     let value = bh.registers_i[code[p + 1] as usize];
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 2);
     let cpu = bh.cpu();
     cpu.bh_setfield_gc_i(struct_ptr, value, descr);
@@ -14695,7 +14886,7 @@ fn handler_setfield_vable_i_imm(
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
     let value = (code[p + 1] as u16 | ((code[p + 2] as u16) << 8)) as i64;
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 3);
     let cpu = bh.cpu();
     cpu.bh_setfield_gc_i(struct_ptr, value, descr);
@@ -14708,7 +14899,7 @@ fn handler_setfield_vable_r(
 ) -> Result<usize, DispatchError> {
     let struct_reg = code[p] as usize;
     let value_reg = code[p + 1] as usize;
-    let (_, _) = vable_clear_token_and_get_vinfo(bh, bh.registers_r[struct_reg]);
+    let (_, _) = vable_clear_token_and_get_vinfo(bh, bh.registers_r[struct_reg])?;
     // `blackhole.py` `bhimpl_setfield_vable_r`: `newval` is a GC livevar.
     // `clear_vable_token` / `force_now` can collect; `framework.py`
     // `pop_roots` rewrites it. Re-read the rooted registers after the force.
@@ -14726,7 +14917,7 @@ fn handler_setfield_vable_f(
 ) -> Result<usize, DispatchError> {
     let struct_ptr = bh.registers_r[code[p] as usize];
     let value = f64::from_bits(bh.registers_f[code[p + 1] as usize] as u64);
-    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
+    let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr)?;
     let (descr, p) = read_descr_vable_field(bh, code, p + 2);
     let cpu = bh.cpu();
     cpu.bh_setfield_gc_f(struct_ptr, value, descr);
@@ -14781,13 +14972,17 @@ fn bh_vable_type_info(
 /// `blackhole.py` `bhimpl_setarrayitem_vable_r`:
 /// `fdescr.get_vinfo().clear_vable_token(vable)`.
 fn vable_clear_token_and_get_vinfo(
-    bh: &BlackholeInterpreter,
+    bh: &mut BlackholeInterpreter,
     vable: i64,
-) -> (&'static crate::virtualizable::VirtualizableInfo, i64) {
+) -> Result<(&'static crate::virtualizable::VirtualizableInfo, i64), DispatchError> {
+    // blackhole.py `fielddescr.get_vinfo().clear_vable_token(struct)`.
+    // `bh_vable_type_info` is that vinfo: the current driver's when the
+    // resume seeded it, otherwise the TYPE vinfo on `jitdrivers_sd`
+    // (`descr.py` `ArrayOrFieldDescr.get_vinfo`).
     let bh_vinfo = bh_vable_type_info(bh);
     let vable =
         unsafe { crate::virtualizable::bh_clear_vable_token(bh_vinfo, vable as *mut u8) } as i64;
-    (bh_vinfo, vable)
+    Ok((bh_vinfo, vable))
 }
 
 /// Decode the vable-array descr pair after the register operands and
@@ -14797,20 +14992,20 @@ fn vable_clear_token_and_get_vinfo(
 /// `bhimpl_arraylen_vable` all start
 /// `fielddescr.get_vinfo().clear_vable_token(vable)` then load the array
 /// through `cpu.bh_getfield_gc_r`.
-fn take_vable_array<'a>(
-    bh: &'a BlackholeInterpreter,
+fn take_vable_array(
+    bh: &mut BlackholeInterpreter,
     vable: i64,
     code: &[u8],
     descr_pos: usize,
-) -> (&'a crate::virtualizable::VableArrayInfo, usize, i64) {
-    let (vinfo, vable) = vable_clear_token_and_get_vinfo(bh, vable);
+) -> Result<(&'static crate::virtualizable::VableArrayInfo, usize, i64), DispatchError> {
+    let (vinfo, vable) = vable_clear_token_and_get_vinfo(bh, vable)?;
     let (_field_descr, array_idx, p) = read_descr_vable_array(bh, code, descr_pos);
     let (_array_descr, pos) = read_descr(bh, code, p);
     // Item access goes through `vable_read_array_item` /
     // `vable_write_array_item`, which follow `EmbeddedArray`'s container
     // pointer as well as a direct `Ptr(GcArray)`.
     let info = &vinfo.array_fields[array_idx];
-    (info, pos, vable)
+    Ok((info, pos, vable))
 }
 
 // Virtualizable array operations (`bhimpl_getarrayitem_vable_*`)
@@ -14821,7 +15016,7 @@ fn handler_getarrayitem_vable_i(
 ) -> Result<usize, DispatchError> {
     let vable = bh.registers_r[code[p] as usize];
     let index = bh.registers_i[code[p + 1] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2)?;
     bh.registers_i[code[p] as usize] =
         unsafe { crate::virtualizable::vable_read_array_item(vable as *const u8, ainfo, index) };
     Ok(p + 1)
@@ -14833,7 +15028,7 @@ fn handler_getarrayitem_vable_r(
 ) -> Result<usize, DispatchError> {
     let vable = bh.registers_r[code[p] as usize];
     let index = bh.registers_i[code[p + 1] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2)?;
     let value =
         unsafe { crate::virtualizable::vable_read_array_item(vable as *const u8, ainfo, index) };
     bh.registers_r[code[p] as usize] = value;
@@ -14847,7 +15042,7 @@ fn handler_setarrayitem_vable_i(
     let vable = bh.registers_r[code[p] as usize];
     let index = bh.registers_i[code[p + 1] as usize];
     let value = bh.registers_i[code[p + 2] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3)?;
     unsafe {
         crate::virtualizable::vable_write_array_item(vable as *mut u8, ainfo, index, value);
     }
@@ -14861,7 +15056,7 @@ fn handler_setarrayitem_vable_r(
     let vable_reg = code[p] as usize;
     let index = bh.registers_i[code[p + 1] as usize];
     let value_reg = code[p + 2] as usize;
-    let (ainfo, p, _) = take_vable_array(bh, bh.registers_r[vable_reg], code, p + 3);
+    let (ainfo, p, _) = take_vable_array(bh, bh.registers_r[vable_reg], code, p + 3)?;
     // `blackhole.py` `bhimpl_setarrayitem_vable_r`: `newval` is a GC
     // livevar. `clear_vable_token` / `force_now` can collect;
     // `framework.py` `pop_roots` rewrites it. Re-read the rooted
@@ -14879,7 +15074,7 @@ fn handler_arraylen_vable(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let vable = bh.registers_r[code[p] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 1);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 1)?;
     bh.registers_i[code[p] as usize] =
         unsafe { crate::virtualizable::bhimpl_arraylen_vable(vable as *const u8, ainfo) as i64 };
     Ok(p + 1)
@@ -14901,7 +15096,7 @@ fn handler_arraybase_vable(
     p: usize,
 ) -> Result<usize, DispatchError> {
     let vable = bh.registers_r[code[p] as usize];
-    let (vinfo, vable) = vable_clear_token_and_get_vinfo(bh, vable);
+    let (vinfo, vable) = vable_clear_token_and_get_vinfo(bh, vable)?;
     let (field_descr, p) = read_descr(bh, code, p + 1);
     let array_idx = field_descr.as_vable_array_index();
     let (_, p) = read_descr(bh, code, p);
@@ -14952,9 +15147,7 @@ fn handler_conditional_call_ir_v(
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     if condition != 0 {
-        if !is_callable_fnaddr(func) {
-            return Err(reject_unresolved_call(bh, func));
-        }
+        let func = require_callable_fnaddr(bh, func)?;
         bh.last_exc().set(0);
         let (ai, ar) = lists.banks();
         bh.cpu().bh_call_v(func, ai, ar, &[], calldescr);
@@ -14973,9 +15166,7 @@ fn handler_conditional_call_value_ir_i(
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
     if value == 0 {
-        if !is_callable_fnaddr(func) {
-            return Err(reject_unresolved_call(bh, func));
-        }
+        let func = require_callable_fnaddr(bh, func)?;
         bh.last_exc().set(0);
         let (ai, ar) = lists.banks();
         value = bh.cpu().bh_call_i(func, ai, ar, &[], calldescr);
@@ -15000,9 +15191,7 @@ fn handler_conditional_call_value_ir_r(
     let calldescr = calldescr_handle.get();
     let mut value = value_root.get().0 as i64;
     if value == 0 {
-        if !is_callable_fnaddr(func) {
-            return Err(reject_unresolved_call(bh, func));
-        }
+        let func = require_callable_fnaddr(bh, func)?;
         bh.last_exc().set(0);
         let (ai, ar) = lists.banks();
         value = bh.cpu().bh_call_r(func, ai, ar, &[], calldescr).0 as i64;
@@ -15480,7 +15669,7 @@ fn handler_getarrayitem_vable_f(
 ) -> Result<usize, DispatchError> {
     let vable = bh.registers_r[code[p] as usize];
     let index = bh.registers_i[code[p + 1] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 2)?;
     bh.registers_f[code[p] as usize] =
         unsafe { crate::virtualizable::vable_read_array_item(vable as *const u8, ainfo, index) };
     Ok(p + 1)
@@ -15494,7 +15683,7 @@ fn handler_setarrayitem_vable_f(
     let vable = bh.registers_r[code[p] as usize];
     let index = bh.registers_i[code[p + 1] as usize];
     let value = bh.registers_f[code[p + 2] as usize];
-    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3);
+    let (ainfo, p, vable) = take_vable_array(bh, vable, code, p + 3)?;
     unsafe {
         crate::virtualizable::vable_write_array_item(vable as *mut u8, ainfo, index, value);
     }
@@ -15679,6 +15868,7 @@ fn reject_unresolved_inline_call(
     }
     bh.bail_residual = Some(format!("inline descrs[{descr_index}] fnaddr={fnaddr:#x}"));
     bh.aborted = true;
+    bh.abort_permanent_bail = true;
     DispatchError::LeaveFrame
 }
 
@@ -15714,9 +15904,9 @@ fn interpret_unresolved_inline_call(
     // nursery `GcArray` whose pointer is a `FixedSignedList` copy;
     // `framework.py` `pop_roots` reloads that local after a collection, and
     // these slices would otherwise keep the vacated address.
-    let args_i_owned = args_i.to_vec();
-    let mut args_r_owned = args_r.to_vec();
-    let args_f_owned = args_f.to_vec();
+    let args_i_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_i);
+    let mut args_r_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_r);
+    let args_f_owned: smallvec::SmallVec<[i64; 8]> = smallvec::SmallVec::from_slice(args_f);
     let _resume_roots = crate::resume::ResumeRefRootsScope::enter();
     unsafe {
         majit_gc::shadow_stack::push_resume_ref_roots(&mut args_r_owned);
@@ -15747,6 +15937,22 @@ fn interpret_unresolved_inline_call(
         .unwrap_or_else(|| Box::new(BlackholeInterpreter::default()));
     callee.clone_context_from(bh);
     callee.setposition(sub_jitcode, 0);
+    // Working registers only. The constant pool sits at `num_regs_*` and
+    // `setposition` just copied it; wiping the whole bank zeroes fnaddrs.
+    // A register this body never writes must not keep the previous
+    // callee's argument.
+    let n_i = callee.jitcode.num_regs_i();
+    let n_r = callee.jitcode.num_regs_r();
+    let n_f = callee.jitcode.num_regs_f();
+    for reg in callee.registers_i.iter_mut().take(n_i) {
+        *reg = 0;
+    }
+    for reg in callee.registers_r.iter_mut().take(n_r) {
+        *reg = 0;
+    }
+    for reg in callee.registers_f.iter_mut().take(n_f) {
+        *reg = 0;
+    }
     for (index, &value) in args_i_owned.iter().enumerate() {
         if index < callee.registers_i.len() {
             callee.registers_i[index] = value;

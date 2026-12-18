@@ -47,6 +47,7 @@ impl<'a> Lowering<'a> {
                     segments: vec!["core".into(), "cmp".into(), leaf.clone()],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -637,6 +638,10 @@ impl<'a> Lowering<'a> {
     /// and `pairtype(SomePtr, SomeObject).union` is UnionError
     /// (`llannotation.py`).
     ///
+    /// The object-list items-base accessor (`rlist.py` `ll_items`) is
+    /// the same residual, with dest `*mut PyObjectRef`: recast onto
+    /// `object_array::ItemsBlock` so the return merge is List ∪ List.
+    ///
     /// RPython: `lltype.nullptr(GcArray(ITEM))` is
     /// `cast_int_to_ptr(Ptr(GcArray(ITEM)), 0)` when `oddint == 0`
     /// (`lltype.py` `ann_cast_int_to_ptr` → `SomePtr(PTRTYPE)`).
@@ -658,6 +663,30 @@ impl<'a> Lowering<'a> {
         };
         if !is_core_ptr_null_fun_path(&path) {
             return Ok(false);
+        }
+        // `items_block_items_base` (`rlist.py` `ll_items`) collapses the
+        // offset arm onto the `*mut ItemsBlock` receiver (`SomeList`).
+        // Residual `ptr_null_constant` is classdef-less; dest of this
+        // `null_mut` is `*mut PyObjectRef`, so dest recast intern's
+        // Instance(PyObject) or stays classdef-less.
+        // `binaryop.py` pairtype(SomeList, SomeObject) has no arm for
+        // List ∪ Instance. Recast onto the ItemsBlock list spelling
+        // `malloc_varsize_clear_alloc` already shares
+        // (`ITEMS_BLOCK_CAST_ROOT` / `project_cast_root`).
+        // Bytes/unicode arrays share this helper; a `[PyObject]` dest
+        // would union Instance(PyObject) with String at `ll_setitem_fast`.
+        if is_object_items_block_base_accessor(&self.graph.name)
+            && !graph_is_string_items_owner(&self.graph.name)
+        {
+            let root = "object_array::ItemsBlock".to_string();
+            let recast_ty = ValueType::Ref(Some(root.clone()));
+            let bb_id = self.emit_bb(mir_bb);
+            let res = self.graph.push_niche_null(bb_id, Some(&(root, recast_ty)));
+            self.local_var[dest_local] = Some(LocalValue::One(res));
+            let target_bb = self.block_id[target];
+            let link_args = self.edge_args(mir_bb, target)?;
+            self.graph.set_goto(bb_id, target_bb, link_args);
+            return Ok(true);
         }
         let Some(item) = self.tyref_scalar_flexible_gcarray_item(&call.dest.ty) else {
             return Ok(false);
@@ -1324,6 +1353,7 @@ impl<'a> Lowering<'a> {
                     ],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -1430,6 +1460,7 @@ impl<'a> Lowering<'a> {
                     ],
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -1640,6 +1671,7 @@ impl<'a> Lowering<'a> {
                     segments: residual,
                     resolved_path: None,
                     fun_decl_id: None,
+                    generic_rust_args: Vec::new(),
                     specialization: crate::parse::GraphSpecialization::Regular,
                     is_closure_body: false,
                 },
@@ -1693,8 +1725,11 @@ impl<'a> Lowering<'a> {
                     by_value_struct: None,
                     option_of_rust_vec: false,
                     declared_value_type: None,
+                    ty: ValueType::Ref(Some("RBigInt".to_string())),
+                    skip_signed_paint: false,
                 })
                 .collect(),
+            raw: false,
         };
         let payload = emit_aggregate_ctor(&mut self.graph, bb_id, &ctor, &items)?;
         let disc = push_op(&mut self.graph, OpKind::ConstInt(0));
@@ -2575,6 +2610,7 @@ impl<'a> Lowering<'a> {
                         nolength,
                         gckind,
                         pure: true,
+                        taken_by_address: false,
                     },
                 )
             };

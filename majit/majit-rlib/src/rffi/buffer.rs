@@ -54,7 +54,7 @@ pub fn str2charp(s: &[u8], track_allocation: bool) -> Result<CCHARP, MemoryError
     let bytes = s.len().checked_add(1).ok_or(MemoryError)?;
     unsafe {
         let array = raw_malloc_or_memory_error(bytes)?.cast::<super::CHAR>();
-        copy_bytes(s.as_ptr(), array.cast(), s.len());
+        copy_string_to_raw(s, array, s.len());
         *array.add(s.len()) = 0;
         Ok(array)
     }
@@ -77,7 +77,7 @@ pub unsafe fn free_charp(cp: CCHARP, track_allocation: bool) {
 /// `array` has room for `min(s.len(), maxsize)` bytes.
 pub unsafe fn str2chararray(s: &[u8], array: CCHARP, maxsize: usize) -> usize {
     let length = s.len().min(maxsize);
-    unsafe { copy_bytes(s.as_ptr(), array.cast(), length) };
+    unsafe { copy_string_to_raw(s, array, length) };
     length
 }
 
@@ -87,7 +87,7 @@ pub unsafe fn str2chararray(s: &[u8], array: CCHARP, maxsize: usize) -> usize {
 /// `array` has room for `length` bytes.
 pub unsafe fn str2rawmem(s: &[u8], array: CCHARP, start: usize, length: usize) {
     let src = &s[start..start + length];
-    unsafe { copy_bytes(src.as_ptr(), array.cast(), length) };
+    unsafe { copy_string_to_raw(src, array, length) };
 }
 
 /// `charp2str`. Reads up to the first NUL. Does not free `cp`.
@@ -126,7 +126,7 @@ pub unsafe fn charp2strn(cp: CCHARP, maxlen: usize) -> Result<Vec<u8>, MemoryErr
 /// `cp` is readable for `size` bytes.
 pub unsafe fn charpsize2str(cp: CCHARP, size: usize) -> Result<Vec<u8>, MemoryError> {
     let mut out = mallocfn(size)?;
-    unsafe { copy_bytes(cp.cast(), out.as_mut_ptr(), size) };
+    unsafe { copy_raw_to_string(cp, out.as_mut_slice(), size) };
     Ok(out)
 }
 
@@ -166,10 +166,10 @@ pub fn str2constcharp(s: &[u8], track_allocation: bool) -> Result<CONST_CCHARP, 
 pub fn get_nonmovingbuffer_ll(
     llobj: majit_ir::GcRef,
 ) -> Result<(CCHARP, majit_ir::GcRef, u8), MemoryError> {
-    let count = unsafe {
+    let chars = unsafe {
         crate::lltypesystem::rstr::str_as_bytes(llobj.0 as *const crate::lltypesystem::rstr::STR)
-            .len()
     };
+    let count = chars.len();
     let flag = if !majit_gc::can_move(llobj) {
         FLAG_INSIDE_NONMOVABLE
     } else if majit_gc::pin(llobj) {
@@ -182,11 +182,7 @@ pub fn get_nonmovingbuffer_ll(
         let bytes = count.checked_add(1).ok_or(MemoryError)?;
         unsafe {
             let buf = raw_malloc_or_memory_error(bytes)?.cast::<super::CHAR>();
-            copy_bytes(
-                (llobj.as_usize() as *const u8).add(STR_CHARS_OFFSET),
-                buf.cast(),
-                count,
-            );
+            copy_string_to_raw(chars, buf, count);
             Ok((buf, llobj, FLAG_RAW_COPY))
         }
     } else {
@@ -339,11 +335,11 @@ pub unsafe fn str_from_buffer(
     }
     if case_num == CASE_RAW {
         unsafe {
-            copy_bytes(
-                raw_buf.cast(),
+            let dest = std::slice::from_raw_parts_mut(
                 (gc_buf.0 as *mut u8).add(STR_CHARS_OFFSET),
                 needed_size,
             );
+            copy_raw_to_string(raw_buf, dest, needed_size);
         }
     }
     Ok(gc_buf)
@@ -865,15 +861,27 @@ unsafe fn wchar_ord(w: CWCHARP, index: usize) -> u32 {
     unsafe { *w.add(index) as u32 }
 }
 
-/// `llmemory.raw_memcopy` (`llmemory.py ann_raw_memcopy`): a void memcpy.
-/// The body is `ptr::copy_nonoverlapping`; residualizing the helper keeps
-/// that std leaf as the `ExtRegistryEntry` already registered for it,
-/// matching `ll_raw_free`'s `dont_look_inside_cannot_raise` around
-/// `raw_free`.
+/// `rstr.py copy_string_to_raw`. Residual: the body is `_get_raw_buf`
+/// / `cast_ptr_to_adr` then `llmemory.raw_memcopy`, and
+/// `jtransform.py rewrite_op_cast_ptr_to_adr` rejects a GC source.
+/// Looked-inside callers (`rffi.py str2charp`) therefore residual-call
+/// this with the GC string and the raw `CCHARP`. An inlined
+/// `as_ptr() as usize` is a same-bank alias of the GC array
+/// (`<[T]>::as_ptr` identity; `*const u8` is already CCHARP Int).
 #[majit_macros::dont_look_inside_cannot_raise]
-unsafe fn copy_bytes(src: *const u8, dst: *mut u8, n: usize) {
+unsafe fn copy_string_to_raw(src: &[u8], dst: CCHARP, n: usize) {
     if n > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+    }
+}
+
+/// `rstr.py copy_raw_to_string` (`@jit.dont_look_inside`). The Address
+/// conversion stays inside the residual, same reason as
+/// [`copy_string_to_raw`].
+#[majit_macros::dont_look_inside_cannot_raise]
+unsafe fn copy_raw_to_string(src: CCHARP, dst: &mut [u8], n: usize) {
+    if n > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
     }
 }
 
@@ -1033,6 +1041,45 @@ pub extern "C" fn ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allo
     ll_raw_malloc_fixedsize_zero_add_memory_pressure(size)
 }
 
+/// `std::alloc::alloc` / `alloc_zeroed` residual. Same global allocator
+/// as `Box::from_raw` / `std::alloc::dealloc`. Null on failure; the
+/// caller keeps its null check and `handle_alloc_error`.
+///
+/// `size` and `align` are the Layout words (`__pos_0` / `__pos_1`).
+/// `Layout::from_size_align_unchecked` is the same construction the
+/// interpreter used. A word that cannot be a Layout (negative, align 0
+/// or not a power of two) is null, matching alloc failure.
+fn ll_std_alloc_core(size: i64, align: i64, zero: bool) -> i64 {
+    let Ok(size) = usize::try_from(size) else {
+        return 0;
+    };
+    let Ok(align) = usize::try_from(align) else {
+        return 0;
+    };
+    if align == 0 || !align.is_power_of_two() {
+        return 0;
+    }
+    let layout = unsafe { std::alloc::Layout::from_size_align_unchecked(size, align) };
+    let ptr = unsafe {
+        if zero {
+            std::alloc::alloc_zeroed(layout)
+        } else {
+            std::alloc::alloc(layout)
+        }
+    };
+    ptr as usize as i64
+}
+
+#[inline(never)]
+pub extern "C" fn ll_std_alloc(size: i64, align: i64) -> i64 {
+    ll_std_alloc_core(size, align, false)
+}
+
+#[inline(never)]
+pub extern "C" fn ll_std_alloc_zeroed(size: i64, align: i64) -> i64 {
+    ll_std_alloc_core(size, align, true)
+}
+
 /// `transform.py _ll_compute_size`: `ovfcheck(itemsize * n)` then
 /// `ovfcheck(basesize + varsize)`. Overflow is MemoryError. A result
 /// that does not fit a signed word (`tot_size < 0` or
@@ -1101,6 +1148,7 @@ fn raw_malloc_varsize_core(
 const fn raw_varsize_abi(arity: u8) -> &'static str {
     match arity {
         1 => "w>w",
+        2 => "ww>w",
         3 => "www>w",
         4 => "wwww>w",
         _ => "",
@@ -1391,6 +1439,12 @@ publish_raw_varsize!(
     ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation,
     1
 );
+publish_raw_varsize!(__MAJIT_HELPER_FNADDR_ll_std_alloc, ll_std_alloc, 2);
+publish_raw_varsize!(
+    __MAJIT_HELPER_FNADDR_ll_std_alloc_zeroed,
+    ll_std_alloc_zeroed,
+    2
+);
 
 #[cfg(target_arch = "wasm32")]
 #[ctor::ctor(unsafe)]
@@ -1518,6 +1572,24 @@ fn __majit_register_helper_fnaddr_ll_raw_malloc_fixedsize() {
     );
 }
 
+#[cfg(target_arch = "wasm32")]
+#[ctor::ctor(unsafe)]
+fn __majit_register_helper_fnaddr_ll_std_alloc() {
+    fn add(path: &'static str, addr: *const (), arity: u8) {
+        majit_ir::helper_fnaddr::register(path, addr, arity, raw_varsize_abi(arity));
+    }
+    add(
+        "majit_rlib::rffi::ll_std_alloc",
+        ll_std_alloc as *const (),
+        2,
+    );
+    add(
+        "majit_rlib::rffi::ll_std_alloc_zeroed",
+        ll_std_alloc_zeroed as *const (),
+        2,
+    );
+}
+
 /// `lltype.free(ptr, flavor='raw')`. `jtransform.py rewrite_op_free`
 /// residualizes this as `raw_free`; the call cannot raise.
 /// `ptr` is an `i64` word; the body casts it to `usize`.
@@ -1535,7 +1607,7 @@ mod tests {
         ll_raw_malloc_fixedsize_zero, ll_raw_malloc_fixedsize_zero_add_memory_pressure,
         ll_raw_malloc_varsize, ll_raw_malloc_varsize_no_length,
         ll_raw_malloc_varsize_no_length_zero, ll_raw_malloc_varsize_with_length,
-        ll_raw_malloc_varsize_zero,
+        ll_raw_malloc_varsize_zero, ll_std_alloc, ll_std_alloc_zeroed,
     };
 
     #[test]
@@ -1712,6 +1784,8 @@ mod tests {
             "ll_raw_malloc_fixedsize_zero_no_track_allocation",
             "ll_raw_malloc_fixedsize_add_memory_pressure_no_track_allocation",
             "ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation",
+            "ll_std_alloc",
+            "ll_std_alloc_zeroed",
             "ll_raw_malloc_varsize",
             "ll_raw_malloc_varsize_zero",
             "ll_raw_malloc_varsize_no_length",
@@ -1733,6 +1807,44 @@ mod tests {
             assert_eq!(layout.size() % super::RAW_MALLOC_ALIGN, 0);
             assert!(layout.size() >= super::RAW_MALLOC_ALIGN + size.max(1));
         }
+    }
+
+    /// `Box::from_raw` / `std::alloc::dealloc` of the same Layout.
+    #[test]
+    fn std_alloc_zeroed_is_box_from_raw_compatible() {
+        let layout = std::alloc::Layout::new::<u64>();
+        let ptr = ll_std_alloc_zeroed(layout.size() as i64, layout.align() as i64);
+        assert_ne!(ptr, 0);
+        assert_eq!((ptr as usize) % layout.align(), 0);
+        unsafe {
+            let p = ptr as *mut u64;
+            assert_eq!(*p, 0);
+            *p = 7;
+            drop(Box::from_raw(p));
+        }
+    }
+
+    #[test]
+    fn std_alloc_honors_align_and_dealloc_with_same_layout() {
+        let size = 48_usize;
+        let align = 8_usize;
+        let ptr = ll_std_alloc(size as i64, align as i64);
+        assert_ne!(ptr, 0);
+        assert_eq!((ptr as usize) % align, 0);
+        unsafe {
+            (ptr as *mut u8).write(0x5A);
+            std::alloc::dealloc(
+                ptr as *mut u8,
+                std::alloc::Layout::from_size_align_unchecked(size, align),
+            );
+        }
+    }
+
+    #[test]
+    fn std_alloc_invalid_align_returns_null() {
+        assert_eq!(ll_std_alloc(8, 0), 0);
+        assert_eq!(ll_std_alloc(8, 3), 0);
+        assert_eq!(ll_std_alloc_zeroed(-1, 8), 0);
     }
 
     /// Ordinary-Rust raw malloc returns `Err(MemoryError)` and does not

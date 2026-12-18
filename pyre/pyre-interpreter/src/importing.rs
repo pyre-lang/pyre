@@ -6862,12 +6862,18 @@ fn dict_getitem_str_no_callback(dict: PyObjectRef, key: &str) -> Option<Option<P
 /// attribute miss. `Some(true)` is a present `__path__`, including Python
 /// `None`: `findattr` then returns `w_None`, which is not RPython `None`,
 /// so `_handle_fromlist` still runs.
-pub fn module_is_package_no_callback(w_module: PyObjectRef) -> Option<bool> {
-    let w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(w_module) };
-    if unsafe { crate::baseobjspace::module_getattribute_if_not_from_default(w_type) }.is_some() {
+pub fn module_is_package_no_callback(mut w_module: PyObjectRef) -> Option<bool> {
+    let mut w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(w_module) };
+    if pyre_object::with_roots!(w_module, w_type => unsafe {
+        crate::baseobjspace::module_getattribute_if_not_from_default(w_type)
+    })
+    .is_some()
+    {
         return None;
     }
-    if unsafe { crate::baseobjspace::type_lookup_is_data_descr(w_type, "__path__") } {
+    if pyre_object::with_roots!(w_module, w_type => unsafe {
+        crate::baseobjspace::type_lookup_is_data_descr(w_type, "__path__")
+    }) {
         return None;
     }
     let dict = unsafe { pyre_object::w_module_get_w_dict(w_module) };
@@ -6876,7 +6882,14 @@ pub fn module_is_package_no_callback(w_module: PyObjectRef) -> Option<bool> {
     }
     match dict_getitem_str_no_callback(dict, "__path__")? {
         None => {
-            if unsafe { crate::baseobjspace::lookup_in_type(w_type, "__path__") }.is_some() {
+            if pyre_object::with_roots!(w_module, w_type => unsafe {
+                crate::baseobjspace::lookup_in_type(
+                    w_type,
+                    "__path__",
+                )
+            })
+            .is_some()
+            {
                 None
             } else {
                 Some(false)
@@ -7324,7 +7337,9 @@ fn dunder_import_inner(
             // `PyImport_ImportModuleLevelObject`: cached, fully initialized
             // (`GcdCache::Ready` or post-`wait_initializing_module`) and still
             // the `sys.modules` object → `_PyImport_ClearLazySubmodule(abs_name, 1)`.
-            crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            if crate::lazyimport::has_lazy_pending_submodules() {
+                crate::lazyimport::clear_lazy_submodule(reload_import(0), true)?;
+            }
             // `interp_import.py interp___import__` — the list is tested once
             // the cache hit is in hand, and a dotted name's head is resolved
             // only inside the empty-list arm.  Resolving it ahead of the test
@@ -7333,11 +7348,16 @@ fn dunder_import_inner(
             // importer runs that for a non-empty list.
             let have_fromlist = !fromlist_missing && is_true_import(reload_import(3))?;
             if !have_fromlist {
+                // `importing.py importhook`: `if name.find('.') < 0: return w_mod`.
+                // `import_name_has_dot` is `@jit.elidable` on an immutable `str`,
+                // so an undotted `import errno` folds to `false` and returns `w_mod`
+                // without a `CallMayForce` residual.
+                if !import_name_has_dot(reload_import(0)) {
+                    return Ok(w_mod());
+                }
                 // `name.find(".")` / `name[:dotindex]` residualise as
-                // `find` / `__getslice_rangeto`.  Keep that arm off the
-                // look-inside graph so a cached `from math import pi`
-                // (this branch is not taken) is not declined for helpers
-                // only the empty-fromlist dotted name needs.
+                // `find` / `__getslice_rangeto`.  Keep the dotted-head arm off
+                // the look-inside graph.
                 return dunder_import_absolute_head(
                     reload_import(0),
                     w_mod(),
@@ -7668,6 +7688,18 @@ pub(crate) fn take_published_residual_error() -> crate::PyError {
 /// takes the error arm.
 pub extern "C" fn take_published_residual_error_jit_abi() -> i64 {
     crate::runtime_ops::jit_publish_residual_error(take_published_residual_error())
+}
+
+/// `importing.py importhook`: `name.find('.') >= 0`.
+/// Elidable on an immutable Python `str`, so an undotted `import errno`
+/// constant-folds to `false` without calling `dunder_import_absolute_head`.
+#[majit_macros::elidable]
+pub fn import_name_has_dot(w_name: PyObjectRef) -> bool {
+    let storage = unsafe { pyre_object::w_str_storage(w_name) };
+    match unsafe { utf8_str_as_str(storage) } {
+        Some(s) => rpython_str_find_char(s, '.', 0) >= 0,
+        None => unsafe { utf8_payload_bytes(storage) }.contains(&b'.'),
+    }
 }
 
 /// `interp___import__` empty-fromlist arm: answer `name.partition('.')[0]`.
@@ -9049,9 +9081,18 @@ pub fn import_from(mut module: PyObjectRef, name: &str) -> Result<PyObjectRef, c
     // after-effect.  A custom `__getattribute__`, a data descriptor, or a
     // dict miss stays on import_from_slow (full getattr + sys.modules).
     if unsafe { pyre_object::is_module(module) } {
-        let w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(module) };
-        if unsafe { crate::baseobjspace::module_getattribute_if_not_from_default(w_type) }.is_none()
-            && !unsafe { crate::baseobjspace::type_lookup_is_data_descr(w_type, name) }
+        let mut w_type = unsafe { crate::objspace::std::mapdict::instance_getclass(module) };
+        if unsafe {
+            pyre_object::with_roots!(module, w_type => {
+                crate::baseobjspace::module_getattribute_if_not_from_default(w_type)
+            })
+        }
+        .is_none()
+            && !unsafe {
+                pyre_object::with_roots!(module, w_type => {
+                    crate::baseobjspace::type_lookup_is_data_descr(w_type, name)
+                })
+            }
         {
             let mut dict = unsafe { pyre_object::w_module_get_w_dict(module) };
             if !dict.is_null()
