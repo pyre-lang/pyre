@@ -293,9 +293,10 @@ pub use pyjitpl::{
     trace_jitcode_with_args_and_runtime,
 };
 pub use resume_box_reader::{
-    BridgeVirtualCache, PendingRefArrayWrite, decode_fieldnum, emit_pending_field_op,
-    live_bridge_ref_addr, materialize_bridge_virtual, rebuilt_value_to_opref,
-    reconnect_virtualrefs, replay_pending_fields, seed_bridge_virtualizable_boxes,
+    BridgeVirtualCache, PendingRefArrayWrite, bridge_replay_would_be_incomplete, decode_fieldnum,
+    emit_pending_field_op, live_bridge_ref_addr, materialize_bridge_virtual,
+    rebuilt_value_to_opref, reconnect_virtualrefs, replay_pending_fields,
+    seed_bridge_virtualizable_boxes,
 };
 pub use trace_ctx::AbortedWalkImage;
 pub use trace_ctx::BridgeInlineCarrier;
@@ -2095,9 +2096,10 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // ambiguity these slots exist to remove. 83 = nothing to enter at (no
     // rebuilt resume data, no frame, no position, or no live session); 84 =
     // the frame names a jitcode other than the dispatch one, whose positions
-    // are offsets into different code; 85 = the applying reader met a write it
-    // has no applying twin for, so the trace records a store the heap did not
-    // receive; 86 = the
+    // are offsets into different code; 85 = the guard's pending-field storage
+    // would make the applying reader incomplete, so the entry declines
+    // before `start_bridge_tracing` and the blackhole arm is the only
+    // applier (`resume.py _prepare_pendingfields`); 86 = the
     // register-index count and the rebuilt-value count disagree; 87 = a live
     // register holds a virtual or nothing at all, and the walk executes.
     //

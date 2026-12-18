@@ -19163,6 +19163,10 @@ impl<M: Clone> MetaInterp<M> {
         if reader.allocator().is_some()
             && !crate::replay_pending_fields(ctx, resume_data, rd_virtuals, reader)
         {
+            debug_assert!(
+                false,
+                "applying bridge replay returned incomplete after the storage pre-check"
+            );
             ctx.mark_bridge_replay_incomplete();
             return false;
         }
