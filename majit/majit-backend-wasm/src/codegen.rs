@@ -815,11 +815,13 @@ impl FrameGeometry {
 /// live across a collecting call is given a dedicated home slot here: it is
 /// null-initialized at trace entry and written by `emit_store_site_homes`
 /// immediately before that site (`regalloc.py` `before_call` /
-/// `_sync_var_to_stack` / `get_gcmap`), plus the entry / LABEL-resume loaders,
-/// inlined-region moves, and JUMP refresh. A home slot only ever holds null or
-/// a valid GcRef at a safepoint that names it. A collecting allocation
-/// registers these slots as GC roots and forwards them, then the trace reloads
-/// the live Ref locals from their homes — making object movement transparent
+/// `_sync_var_to_stack` / `get_gcmap`, `assembler.py` `_build_malloc_slowpath`
+/// `_push_all_regs_to_frame` on overflow), plus the entry / LABEL-resume
+/// loaders and [`emit_label_capture_restore`]. JUMP and the inlined-region
+/// move write locals only. A home slot only ever holds null or a valid
+/// GcRef at a safepoint that names it. A collecting allocation registers
+/// these slots as GC roots and forwards them, then the trace reloads the
+/// live Ref locals from their homes — making object movement transparent
 /// without rooting Refs that never cross a collection.
 ///
 /// In compact geometries this region follows the dispatch key and precedes the
@@ -1969,9 +1971,9 @@ impl RefHomes {
         }
 
         // Same JUMP→LABEL coloring as ValueLocals: one home for the
-        // coalesced pair so the JUMP refresh (and the next collecting
-        // site's `emit_store_site_homes`) writes the slot the next
-        // iteration reloads.
+        // coalesced pair so the next collecting site's
+        // `emit_store_site_homes` (`before_call` / `_sync_var_to_stack`)
+        // writes the slot the next iteration reloads.
         for (jid, lid) in phi_pairs {
             let j = jid as usize;
             let l = lid as usize;
@@ -2443,22 +2445,48 @@ fn collecting_site(op: &Op) -> bool {
         || op.opcode.is_call_assembler()
 }
 
+/// First [`collecting_site`] in `ops[start..end]`, or `i32::MAX` if none.
+fn first_collecting_in(ops: &[Op], start: usize, end: usize) -> i32 {
+    let end = end.min(ops.len());
+    if start >= end {
+        return i32::MAX;
+    }
+    ops[start..end]
+        .iter()
+        .position(collecting_site)
+        .and_then(|k| i32::try_from(start + k).ok())
+        .unwrap_or(i32::MAX)
+}
+
 /// First op index at which each value id's home has been stored.
 ///
 /// `regalloc.py` `get_gcmap` marks a slot only while a live box is bound
 /// there. `before_call` / `_sync_var_to_stack` write those slots immediately
-/// before a collecting call. Built in one pass: an input is stored before
-/// op 0 (entry loader), an inlined region's live-in at `region.ops_start`
-/// (`emit_guard_inline_bridge_move` still stores; step 4 drops that), and a
-/// producer at the first [`collecting_site`] after its def — not `i + 1`.
-/// A producer with no later collecting site is `i32::MAX` (never stored).
-/// A LABEL phi dated at the label is not a store on the key-0 path
-/// (`consider_label` spills only when the allocator wrote the slot).
-/// "Stored before `at`" is `threshold <= at`, so the map at site `S`
-/// includes the values that site's `emit_store_site_homes` writes.
+/// before a collecting call. `assembler.py` `_build_malloc_slowpath`
+/// `_push_all_regs_to_frame` does the same on overflow. Built in one pass:
+/// an input is stored before op 0 (entry loader); an inlined region's
+/// live-in at the first [`collecting_site`] in `[ops_start, region_end)`
+/// (`i32::MAX` if none) — the region move writes locals only; a producer
+/// at the first collecting site after its def; a LABEL arg at the first
+/// collecting site after *that* LABEL (`i32::MAX` if none). The keyed
+/// LABEL resume loader and [`emit_label_capture_restore`] still store
+/// ordinary homes; JUMP fall-through skips the loader, so those writes do
+/// not count as "stored" on the back edge. "Stored before `at`" is
+/// `store_index <= at`, so the map at site `S` includes the values that
+/// site's `emit_store_site_homes` writes.
+struct LabelArgStore {
+    label_pos: usize,
+    first_collect: i32,
+    args: Vec<u32>,
+}
+
 struct HomeStoreAt {
     /// `i32::MAX` — the home is never stored.
     at: Vec<i32>,
+    /// Per LABEL: first collecting site after that LABEL, and the args
+    /// it rebinds. Overlay on [`Self::stored_before`]: the latest LABEL
+    /// at or before `at` that lists `raw` wins over [`Self::threshold`].
+    labels: Vec<LabelArgStore>,
 }
 
 impl HomeStoreAt {
@@ -2477,11 +2505,16 @@ impl HomeStoreAt {
             note(&mut at, ia.index, 0);
         }
         // Region live-ins override a function input: the id is not stored on
-        // the entry path, only from the region's first op. The region move
-        // still writes those homes, so date them at `ops_start` rather than
-        // the first in-region collecting site.
-        for region in regions {
-            let when = i32::try_from(region.ops_start).unwrap_or(i32::MAX);
+        // the entry path. The region move writes locals only
+        // (`regalloc.py` `_sync_var_to_stack` / `before_call` at the first
+        // in-region collecting site, `assembler.py` `_build_malloc_slowpath`
+        // on overflow), so date them there rather than at `ops_start`.
+        for (r, region) in regions.iter().enumerate() {
+            let end = regions
+                .get(r + 1)
+                .map(|later| later.ops_start)
+                .unwrap_or(ops.len());
+            let when = first_collecting_in(ops, region.ops_start, end);
             for &id in &region.inputarg_ids {
                 let i = id as usize;
                 if i >= at.len() {
@@ -2494,31 +2527,69 @@ impl HomeStoreAt {
             let Some(id) = result_value_raw(op) else {
                 continue;
             };
-            let when = ops[i + 1..]
-                .iter()
-                .position(collecting_site)
-                .and_then(|k| i32::try_from(i + 1 + k).ok())
-                .unwrap_or(i32::MAX);
+            let when = first_collecting_in(ops, i + 1, ops.len());
             note(&mut at, id, when);
         }
-        Self { at }
+        let mut labels = Vec::new();
+        for (label_pos, op) in ops.iter().enumerate() {
+            if op.opcode != OpCode::Label {
+                continue;
+            }
+            let args: Vec<u32> = op
+                .getarglist()
+                .iter()
+                .filter_map(|a| value_box_raw(a.to_opref()))
+                .collect();
+            if args.is_empty() {
+                continue;
+            }
+            labels.push(LabelArgStore {
+                label_pos,
+                first_collect: first_collecting_in(ops, label_pos + 1, ops.len()),
+                args,
+            });
+        }
+        Self { at, labels }
     }
 
     fn threshold(&self, raw: u32) -> i32 {
         self.at.get(raw as usize).copied().unwrap_or(i32::MAX)
     }
 
+    /// Latest LABEL at or before `at_op` that lists `raw`.
+    fn last_label_for(&self, raw: u32, at_op: usize) -> Option<&LabelArgStore> {
+        self.labels
+            .iter()
+            .rev()
+            .find(|label| label.label_pos <= at_op && label.args.contains(&raw))
+    }
+
+    /// Op index at which `raw`'s home is first stored on the path that
+    /// reaches `at_op`. A LABEL arg uses that LABEL's first collecting
+    /// site, not the entry-loader date of 0: JUMP fall-through skips the
+    /// resume loader, so the home still holds the pre-JUMP value until
+    /// the next `emit_store_site_homes`.
+    fn store_index(&self, raw: u32, at_op: usize) -> i32 {
+        if let Some(label) = self.last_label_for(raw, at_op) {
+            label.first_collect
+        } else {
+            self.threshold(raw)
+        }
+    }
+
     fn stored_before(&self, raw: u32, at_op: usize) -> bool {
-        self.threshold(raw) <= i32::try_from(at_op).unwrap_or(i32::MAX)
+        self.store_index(raw, at_op) <= i32::try_from(at_op).unwrap_or(i32::MAX)
     }
 }
 
 /// `get_gcmap` marks a frame slot only when a live Ref binding is in it.
-/// An inlined region is a separate entry: only the live-in move at
-/// `ops_start` and stores inside the region have written the slot.
-/// A LABEL does not clear homes. The key-0 path stored them before the
-/// `br` over the resume loader, and that loader (plus capture restore)
-/// rewrites the same ordinary homes on the resume path.
+/// An inlined region is a separate entry: only stores inside the region
+/// have written the slot (`before_call` / `_sync_var_to_stack` /
+/// `_build_malloc_slowpath`). A LABEL does not clear homes. JUMP
+/// fall-through leaves the home holding the pre-JUMP value until the
+/// first collecting site after that LABEL; the resume loader (plus
+/// capture restore) rewrites the same ordinary homes on the resume path
+/// only.
 fn ref_home_stored_for_site(
     raw: u32,
     at: usize,
@@ -2533,7 +2604,7 @@ fn ref_home_stored_for_site(
             .map(|later| later.ops_start)
             .unwrap_or(ops.len());
         if at < end {
-            let t = store_at.threshold(raw);
+            let t = store_at.store_index(raw, at);
             return t != i32::MAX && (t as usize) >= region.ops_start && (t as usize) <= at;
         }
     }
@@ -3266,9 +3337,9 @@ fn call_can_collect(op: &Op) -> bool {
 /// position only where [`call_can_collect`] admits it, which is the predicate
 /// the reload side already applies: a home exists so a collection can forward
 /// the value, so a call that cannot collect would buy a home that nothing ever
-/// reloads, and its site store and back-edge refresh are stores cranelift
-/// does not remove. A value live across some other collecting position still
-/// takes a home from that position.
+/// reloads, and its site store is a store cranelift does not remove. A value
+/// live across some other collecting position still takes a home from that
+/// position.
 fn collecting_call_positions(ops: &[Op], include_ca_collects: bool) -> Vec<usize> {
     ops.iter()
         .enumerate()
@@ -7610,9 +7681,11 @@ fn build_function(
             sink.end(); // end C_j (the br_table lands here for key j+1)
             // Resume loader: a loop-closing bridge wrote each label arg into
             // frame slot i (positionally, matching the in-loop JUMP move);
-            // load them into the label-arg locals and refresh their Ref
-            // homes, mirroring the JUMP's ref-home refresh below. The
-            // fall-through path skipped this via the `br 1` above.
+            // load them into the label-arg locals and store their Ref homes.
+            // JUMP fall-through skipped this via the `br 1` above, so dating
+            // must not treat this store as "stored" on the back edge
+            // (`HomeStoreAt` dates a LABEL arg at the first collecting site
+            // after that LABEL: `before_call` / `_sync_var_to_stack`).
             for (i, la) in all_label_args[labels_passed].iter().enumerate() {
                 if label_param_entry {
                     sink.local_get(i as u32 + 1);
@@ -7957,8 +8030,7 @@ fn build_function(
                 // nothing: every read precedes every write, and no other pair
                 // writes the same target (a LABEL's args are distinct boxes,
                 // asserted below), so dropping the pair leaves every remaining
-                // read and write unchanged. The home-refresh loop below already
-                // skips this case for the same reason.
+                // read and write unchanged.
                 let moved: Vec<usize> = (0..n)
                     .filter(|&i| {
                         let jarg = jump_args[i].to_opref();
@@ -7992,35 +8064,11 @@ fn build_function(
                 for &i in moved.iter().rev() {
                     sink.local_set(value_types.local(label_args[i].raw()));
                 }
-                // The parallel move rebinds loop-carried locals without a
-                // collecting-site store of the rebound local, so a Ref label
-                // arg that is REBOUND to a new value has a stale home slot;
-                // refresh it before branching back so the next iteration's
-                // reload-after-allocation sees the current value. Skip identity
-                // self-moves (jump arg == label arg): the value is
-                // loop-invariant, so the home written by the entry/resume
-                // loader already holds it and re-storing it every iteration is
-                // redundant.
-                for i in 0..n {
-                    let la = label_args[i];
-                    if let Some(h) = ref_homes.home(la) {
-                        // Skip the refresh for a loop-invariant self-move (the jump arg
-                        // is the label arg itself, so the value flows back unchanged and
-                        // the home written by the entry/resume loader is still current).
-                        // A constant jump arg is never a self-move, and OpRef::raw() must
-                        // not be called on an inline constant, so guard the comparison.
-                        let jarg = jump_args[i].to_opref();
-                        if !jarg.is_constant()
-                            && (jarg.raw() == la.raw()
-                                || value_types.local(jarg.raw()) == value_types.local(la.raw()))
-                        {
-                            continue;
-                        }
-                        sink.local_get(0);
-                        sink.local_get(value_types.local(la.raw()));
-                        sink.i64_store(mem64(frame.home_ofs(h as u64)));
-                    }
-                }
+                // Locals only. A rebound LABEL-arg home still holds the
+                // pre-JUMP value; the first collecting site after that
+                // LABEL stores it (`regalloc.py` `before_call` /
+                // `_sync_var_to_stack` / `get_gcmap`). Identity self-moves
+                // are already dropped from `moved`.
                 // A region closing at a LABEL it has no `br` to re-enters the
                 // dispatch at the key that lands past that label's resume
                 // loader: the parallel move above already left the label args
@@ -11858,11 +11906,13 @@ fn resolve_const_bits(opref: OpRef) -> i64 {
 }
 
 /// Reload the backend-only live-ins captured at `label` into their locals and
-/// refresh their Ref homes, the ordinary homes the resumed body's
-/// collecting-call reload path reads. Both resume paths need it: the entry
-/// `br_table` arrives with every local zero-initialised, and an inlined region
-/// arrives after the loop's own back edge may have rebound one of these locals
-/// since the peeled pass wrote it.
+/// store their Ref homes. JUMP fall-through does not run this; dating a
+/// LABEL arg must not treat these stores as "stored" on that path
+/// (`HomeStoreAt` uses the first collecting site after the LABEL:
+/// `before_call` / `_sync_var_to_stack`). Both resume paths need it: the
+/// entry `br_table` arrives with every local zero-initialised, and an
+/// inlined region arrives after the loop's own back edge may have rebound
+/// one of these locals since the peeled pass wrote it.
 fn emit_label_capture_restore(
     sink: &mut PeepSink<'_, '_>,
     label_resume: &LabelResumeData,
@@ -12488,9 +12538,9 @@ fn next_op_can_accept_cc<'a>(
     if label_resume.storage(result).is_some() {
         return None;
     }
-    // JUMP refresh and `emit_store_site_homes` read the result local for a
-    // Ref-homed value. A comparison result is never a Ref, so this only pins
-    // the invariant.
+    // `emit_store_site_homes` reads the result local for a Ref-homed value
+    // (`before_call` / `_sync_var_to_stack`). A comparison result is never
+    // a Ref, so this only pins the invariant.
     if ref_homes.home(result).is_some() {
         return None;
     }
@@ -12723,7 +12773,10 @@ fn emit_guard_param_tail_call(
 
 /// Transfer a failing guard directly into an inlined bridge.  All sources are
 /// pushed before any destination local is written, preserving parallel-move
-/// semantics when fail arguments overlap bridge input locals.
+/// semantics when fail arguments overlap bridge input locals. Homes are
+/// stored at the first in-region collecting site (`regalloc.py`
+/// `before_call` / `_sync_var_to_stack` / `get_gcmap`, `assembler.py`
+/// `_build_malloc_slowpath`), not here.
 fn emit_guard_inline_bridge_move(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -12759,13 +12812,6 @@ fn emit_guard_inline_bridge_move(
     }
     for input in inputargs.iter().rev() {
         sink.local_set(value_types.local(input.index));
-    }
-    for input in inputargs {
-        if let Some(home) = ref_homes.home_id(input.index) {
-            sink.local_get(0);
-            sink.local_get(value_types.local(input.index));
-            sink.i64_store(mem64(frame.home_ofs(home as u64)));
-        }
     }
 }
 
@@ -14192,6 +14238,57 @@ mod tests {
             "the first site must not mark a home written only at the second: {at_first:?}"
         );
         assert_eq!(at_second, vec![(1, h1)]);
+    }
+
+    #[test]
+    fn site_map_marks_a_label_arg_at_the_first_collecting_site_after_label() {
+        // JUMP fall-through skips the resume loader, so a LABEL-arg home
+        // holds the pre-JUMP value until the first collecting site after
+        // that LABEL (`before_call` / `_sync_var_to_stack`). Dating at 0
+        // (entry loader) would claim the home is already stored between
+        // LABEL and that site. Per-LABEL dating puts the arg in the map
+        // at the first collecting site, which is also where
+        // `emit_store_site_homes` writes it.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let label = Op::new(OpCode::Label, &[rb(p0)]);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+        let ops = vec![label, malloc, finish];
+        assert!(collecting_site(&ops[1]));
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let liveness = HomeLiveness::collect_with_regions(&inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(&inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(0),
+            0,
+            "entry loader still dates inputs at 0"
+        );
+        assert!(
+            !store_at.stored_before(0, 0),
+            "the LABEL-arg home is not stored on JUMP fall-through at the LABEL"
+        );
+        assert!(
+            store_at.stored_before(0, 1),
+            "the first collecting site after LABEL stores the LABEL arg"
+        );
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let at_label = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 0);
+        let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        assert!(
+            at_label.is_empty(),
+            "LABEL is not a collecting site: {at_label:?}"
+        );
+        assert_eq!(
+            at_malloc,
+            vec![(0, h0)],
+            "the malloc site map names the LABEL arg that site stores"
+        );
     }
 
     #[test]
