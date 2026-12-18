@@ -249,7 +249,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         fastfunc_eligible(has_varargs, has_kw_markers, has_posonly, n_pos, false);
     let fastfunc_name = format_ident!("__fastfunc_{}", user_name);
     let stamp_code_fn = format_ident!("__pyre_stamp_fastfunc_code_{}", user_name);
-    let (wrapper, fastfunc_items) = if qualifies_fastfunc {
+    let (wrapper, fastfunc_items, run_items) = if qualifies_fastfunc {
         let ws = w_param_idents(n_pos);
         let fast_rooted = reads.iter().any(|r| *r == ArgRead::Convert);
         let (fast_roots_open, fast_roots_close) = fastfunc_roots_bracket(fast_rooted, &ws);
@@ -284,10 +284,15 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
             }
         };
         let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", n_pos);
+        let activation_name = format_ident!("__pyre_activation_{}", user_name);
         let stamp_code = quote! {
             #[allow(non_snake_case)]
             unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
                 ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
+                ::pyre_interpreter::gateway::builtin_code_set_activation(
+                    code,
+                    &#activation_name,
+                );
             }
         };
         (
@@ -302,6 +307,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 },
             ),
             quote! { #fastfunc_fn #stamp_code },
+            emit_run_activation(&user_name, &fastfunc_name, n_pos),
         )
     } else {
         let (roots_open, roots_close) = arg_roots_bracket(rooted);
@@ -319,7 +325,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 #body
             }
         };
-        (wrapper, quote! {})
+        (wrapper, quote! {}, quote! {})
     };
 
     // Companion `<name>_pyre_sig()` — derives a keyword-aware `Signature`
@@ -497,6 +503,7 @@ fn expand_pyre_function(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         #text_sig_fn
         #arity_fn
         #ndef_fn
+        #run_items
         #apply_kwonly_fn
     })
 }
@@ -927,6 +934,66 @@ fn unwrap_arg_named(
         reread,
         ident,
     ))
+}
+
+/// `UnwrapSpec_EmitRun._make_unwrap_activation_class` / `scopenext`:
+/// `getarrayitem` each slot via `FixedObjectArray` `Index` (`args.get(i)` /
+/// `PY_NULL` when `i >= len`), then `return self.behavior(...)` as
+/// `__fastfunc_*`. `getarrayitem` does not collect, so `__run_*` holds no
+/// shadow-stack pin of `scope_w`. The host never forms a slice of the
+/// array, and the function returns only `PyObjectRef`.
+fn emit_run_activation(
+    name: &syn::Ident,
+    fastfunc: &syn::Ident,
+    n: usize,
+) -> proc_macro2::TokenStream {
+    let run_name = format_ident!("__run_{}", name);
+    let activation_name = format_ident!("__pyre_activation_{}", name);
+    let ws = w_param_idents(n);
+    let body = if n == 0 {
+        quote! {
+            let _ = scope_w;
+            #fastfunc()
+        }
+    } else {
+        let loads = ws.iter().enumerate().map(|(i, w)| {
+            // `FixedObjectArray::index` is intercepted as getarrayitem
+            // (`is_workspace_index_regular`). Indexing `as_slice()` would
+            // walk `from_raw_parts` and rtype-skip this FunDecl.
+            quote! {
+                let #w = if #i < __pyre_len {
+                    let arr_ref: &::pyre_object::FixedObjectArray = unsafe { &*__pyre_arr };
+                    arr_ref[#i]
+                } else {
+                    ::pyre_object::PY_NULL
+                };
+            }
+        });
+        quote! {
+            let __pyre_arr = scope_w as *mut ::pyre_object::FixedObjectArray;
+            let __pyre_len = if __pyre_arr.is_null() {
+                0usize
+            } else {
+                unsafe { (*__pyre_arr).len }
+            };
+            #(#loads)*
+            #fastfunc(#(#ws),*)
+        }
+    };
+    quote! {
+        #[allow(non_snake_case)]
+        fn #run_name(
+            scope_w: ::pyre_object::PyObjectRef,
+        ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+            #body
+        }
+
+        #[allow(non_upper_case_globals)]
+        static #activation_name: ::pyre_interpreter::gateway::BuiltinActivation =
+            ::pyre_interpreter::gateway::BuiltinActivation {
+                run: #run_name,
+            };
+    }
 }
 
 /// Slice trampoline for a `__fastfunc_*` body. `BuiltinCode.funcrun_obj`
@@ -4192,10 +4259,15 @@ fn expand_pyre_methods(
                 }
             });
             let stamp_setter = format_ident!("builtin_code_set_fastfunc_{}", method_n);
+            let activation_name = format_ident!("__pyre_activation_{}", mname);
             wrappers.push(quote! {
                 #[allow(non_snake_case)]
                 unsafe fn #stamp_code_fn(code: ::pyre_object::PyObjectRef) {
                     ::pyre_interpreter::gateway::#stamp_setter(code, #fastfunc_name);
+                    ::pyre_interpreter::gateway::builtin_code_set_activation(
+                        code,
+                        &#activation_name,
+                    );
                 }
             });
             let pub_vis: syn::Visibility = parse_quote! { pub };
@@ -4255,6 +4327,9 @@ fn expand_pyre_methods(
                 );
             }
         });
+        if qualifies_fastfunc {
+            wrappers.push(emit_run_activation(mname, &fastfunc_name, method_n));
+        }
         // The argument `Signature` this method binds keywords against.  An
         // instance method prepends `self` as a positional-only slot (filled by
         // the receiver, never by keyword), mirroring interp2app's `self`
@@ -4760,6 +4835,14 @@ mod tests {
             !with_posonly.contains("__fastfunc_"),
             "#[posonly] must not emit __fastfunc_: {with_posonly}"
         );
+        assert!(
+            !with_posonly.contains("__run_"),
+            "#[posonly] must not emit __run_: {with_posonly}"
+        );
+        assert!(
+            !with_posonly.contains("builtin_code_set_activation"),
+            "#[posonly] must not stamp activation: {with_posonly}"
+        );
         let arity = fn_item_until_next(&with_posonly, "add_pyre_arity", "add_pyre_ndef");
         assert!(
             arity.contains("HOPELESS"),
@@ -4780,6 +4863,87 @@ mod tests {
         assert!(
             without.contains("__fastfunc_"),
             "required positionals still emit __fastfunc_: {without}"
+        );
+        assert!(
+            without.contains("__run_add"),
+            "required positionals emit __run_: {without}"
+        );
+        assert!(
+            without.contains("builtin_code_set_activation"),
+            "required positionals stamp activation: {without}"
+        );
+        assert!(
+            without.contains("BuiltinActivation"),
+            "required positionals emit a BuiltinActivation static: {without}"
+        );
+    }
+
+    #[test]
+    fn fastfunc_eligible_emits_run_and_activation_stamp() {
+        let expanded = expand_fn("fn pair(a: i64, #[default(0i64)] b: i64) -> i64 { a + b }");
+        assert!(
+            expanded.contains("__run_pair"),
+            "defaulted positionals emit __run_: {expanded}"
+        );
+        let stamp = fn_item_until_next(&expanded, "__pyre_stamp_fastfunc_code_pair", "pair");
+        assert!(
+            stamp.contains("builtin_code_set_activation"),
+            "stamp sets activation next to fastfunc: {stamp}"
+        );
+        assert!(
+            stamp.contains("__pyre_activation_pair"),
+            "stamp names the later activation static: {stamp}"
+        );
+        let run = fn_item_until_next(&expanded, "__run_pair", "pair_pyre_apply_kwonly_defaults");
+        assert!(
+            run.contains("FixedObjectArray"),
+            "__run_ loads scope slots from the GC array: {run}"
+        );
+        assert!(
+            !run.contains("as_slice"),
+            "__run_ uses Index (getarrayitem), not as_slice: {run}"
+        );
+        assert!(
+            !run.contains("from_raw_parts"),
+            "__run_ must not form a host slice: {run}"
+        );
+        assert!(
+            run.contains("__fastfunc_pair"),
+            "__run_ calls the fastfunc: {run}"
+        );
+        assert!(
+            !run.contains("push_roots"),
+            "__run_ holds no shadow-stack pin: {run}"
+        );
+        assert!(
+            !run.contains("pin_roots") && !run.contains("shadow_stack_get"),
+            "__run_ loads slots directly from the array header: {run}"
+        );
+
+        let zero = expand_fn("fn ping() -> i64 { 0 }");
+        let run0 = fn_item_until_next(&zero, "__run_ping", "ping_pyre_apply_kwonly_defaults");
+        assert!(
+            !run0.contains("push_roots"),
+            "n=0 __run_ holds no shadow-stack pin: {run0}"
+        );
+        assert!(
+            run0.contains("let _ = scope_w"),
+            "n=0 __run_ consumes scope_w: {run0}"
+        );
+
+        let methods = expand_methods("impl Foo { fn bits(&self, k: i64) -> i64 { k } }");
+        assert!(
+            methods.contains("__run_bits"),
+            "eligible method emits __run_: {methods}"
+        );
+        let method_stamp = fn_item_until_next(
+            &methods,
+            "__pyre_stamp_fastfunc_code_bits",
+            "__majit_wrap_bits",
+        );
+        assert!(
+            method_stamp.contains("builtin_code_set_activation"),
+            "method stamp sets activation: {method_stamp}"
         );
     }
 

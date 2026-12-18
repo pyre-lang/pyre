@@ -366,6 +366,7 @@ pub const PYTHON_DISPATCH_SEEDS: &[&str] = &[
     "gateway::builtin_code_fastcall_2",
     "gateway::builtin_code_fastcall_3",
     "gateway::builtin_code_fastcall_4",
+    "gateway::builtin_code_funcrun_obj",
     // The frame executors.  `execute_frame` and its resumed twin are inherent
     // methods, so the `impl` block sits in the path as an opaque segment and
     // the bare `pyframe::execute_frame` spelling can never match.
