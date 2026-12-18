@@ -1033,10 +1033,11 @@ pub fn call_confirm_enter_jit(
 ///
 /// `live_greens` is this invocation's arguments when the caller holds them
 /// (`warmstate.py` `maybe_compile_and_run` `confirm_enter_jit(*args)`).
-/// `None` falls back to `stored_greens`, the cell's greens
-/// (`JitCell.__init__` `setattr`, [`WarmEnterState::cell_confirm_greens`]),
-/// for key-only doors. `stored_greens` returns owned words, so a caller's
-/// borrow of the warm state ends before the hook runs.
+/// A hash-only door never had that tuple; `None` then uses `stored_greens`
+/// (`JitCell.__init__` `setattr`, [`WarmEnterState::cell_confirm_greens`]).
+/// `stored_greens` returns owned words, so a caller's borrow of the warm
+/// state ends before the hook runs. A missing stored tuple with a
+/// non-empty spec refuses (`mc_diag` 95); an empty spec is just the reds.
 pub(crate) fn confirm_compiled_entry(
     hook: ConfirmEnterJitFn,
     live_greens: Option<&[i64]>,
@@ -1055,9 +1056,12 @@ pub(crate) fn confirm_compiled_entry(
     call_confirm_enter_jit_with(hook, greens, green_types, reds)
 }
 
-/// [`call_confirm_enter_jit`] for a door that may not hold the greens. A
-/// hook with no greens in hand refuses (`mc_diag` 95) rather than
-/// inventing a tuple.
+/// [`call_confirm_enter_jit`] when this invocation's greens may be absent.
+///
+/// `green_types` is the driver's `_green_args_spec`. `None` greens with
+/// an empty spec is a zero-green portal: `confirm_enter_jit(*args)` is
+/// just the reds. A driver with greens whose tuple is unavailable
+/// refuses (`mc_diag` 95) rather than packing the wrong arity.
 pub fn call_confirm_enter_jit_with(
     hook: ConfirmEnterJitFn,
     greens: Option<&[i64]>,
@@ -1065,8 +1069,11 @@ pub fn call_confirm_enter_jit_with(
     reds: &[Value],
 ) -> bool {
     match greens {
-        Some(values) => call_confirm_enter_jit(hook, values, green_types, reds),
-        None => {
+        Some(values) if values.len() == green_types.len() => {
+            call_confirm_enter_jit(hook, values, green_types, reds)
+        }
+        None if green_types.is_empty() => call_confirm_enter_jit(hook, &[], &[], reds),
+        _ => {
             crate::mc_diag_bump(95); // confirm_enter_jit_missing_key
             false
         }
@@ -2756,9 +2763,10 @@ impl WarmEnterState {
         }
     }
 
-    /// Call the installed `confirm_enter_jit` hook with `greenargs` when both
-    /// are present. A hook with no greens in hand refuses (`mc_diag` 95)
-    /// rather than inventing a tuple; no hook installed is always allow
+    /// Call the installed `confirm_enter_jit` hook with `greenargs` when
+    /// present. `green_types` is `_green_args_spec`: missing greens with an
+    /// empty spec pack just the reds; a non-empty spec without a tuple
+    /// refuses (`mc_diag` 95). No hook installed is always allow
     /// (`warmstate.py` `def confirm_enter_jit(*args): return True`).
     #[inline]
     fn confirm_enter_jit_if_available(

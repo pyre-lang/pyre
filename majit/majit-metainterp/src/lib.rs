@@ -2136,9 +2136,10 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // names stay so later `mc_diag_bump(N)` indices do not shift.
     "guard_resume_decline_reserved_identity",
     "inline_frame_trim_blanked_live_int",
-    // A `confirm_enter_jit` hook was installed, but the caller had no greens
-    // to pass it. The door declines rather than inventing a tuple; a nonzero
-    // value identifies callers that still need the cell's stored greens.
+    // A driver with a non-empty `_green_args_spec` reached `confirm_enter_jit`
+    // without this invocation's greens, a reconstructible portal key, or a
+    // matching cell tuple. The door refuses rather than packing the wrong
+    // arity (`maybe_compile_and_run` `confirm_enter_jit(*args)`).
     "confirm_enter_jit_missing_key",
     // A bridge close resolved a head target token that carries a virtual
     // state. `unroll.py jump_to_preamble` asserts the head has none before

@@ -7116,9 +7116,9 @@ impl<S: JitState> JitDriver<S> {
     /// `greenargs` is this invocation's greens when the caller holds them
     /// (`warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)`).
     /// A door holding the invocation's greens passes `Some`; hash-only doors
-    /// pass `None` and compiled-entry confirm falls back to
-    /// `cell.current_greens()`. `function_entry_internal` confirms in its
-    /// decision and enters through [`Self::run_confirmed_entry`].
+    /// pass `None` and compiled-entry confirm has no invocation tuple
+    /// (`confirm_compiled_entry` stored greens). `function_entry_internal`
+    /// confirms in its decision and enters through [`Self::run_confirmed_entry`].
     ///
     /// `cell_key` must be a [`Self::resolve_cell_key`] result and
     /// `procedure_token` must be the token read from THAT key — normally
@@ -10649,14 +10649,23 @@ impl<S: JitState> JitDriver<S> {
             }
         };
         let matched = Some(resolved.clone());
+        let confirm_greenargs = if had_caller_pin || had_greenargs {
+            Some((
+                decision_live.values.as_slice(),
+                decision_live.types.as_slice(),
+            ))
+        } else {
+            None
+        };
         match self
             .attempt_mut()
             .meta
-            .maybe_compile_and_run_step_on_driver(
+            .maybe_compile_and_run_step_on_driver_with_greenargs(
                 jd_no,
                 resolved,
                 decision_slot,
                 target_pc,
+                confirm_greenargs,
                 &confirm_reds,
             )
             .0
