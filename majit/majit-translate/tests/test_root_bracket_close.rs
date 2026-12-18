@@ -2332,6 +2332,7 @@ fn attach_tb_helpers_erase_root_brackets() {
         ];
         for suffix in [
             "::error::pyerror_from_exc_object",
+            "::eval::handle_bytecode_except_operation_error",
             "::eval::handle_operation_error_attach_tb",
             "::pytraceback::w_pytraceback_for_frame",
             "::pytraceback::record_application_traceback",

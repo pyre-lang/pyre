@@ -735,10 +735,29 @@ pub(crate) extern "C" fn pyframe_get_w_globals_word(frame: i64) -> i64 {
     frame.get_w_globals() as usize as i64
 }
 
-/// The exception edge's `inline_call` target, the graph
-/// `eval::handle_operation_error_attach_tb`. Its Rust `Result` is a different
-/// ABI, so this bridge is the one-word address blackhole calls: `Ok` returns
-/// the exception-cell word, `Err` publishes the error as the residual exception.
+/// The exception edge's `inline_call_r_r` target, the graph
+/// `eval::handle_bytecode_except_operation_error`. Its Rust `Result` is a
+/// different ABI, so this bridge is the one-word address blackhole calls: `Ok`
+/// returns the exception-cell word, `Err` publishes the error as the residual
+/// exception.
+pub(crate) extern "C" fn eval_handle_bytecode_except_operation_error_word(
+    frame: i64,
+    value: i64,
+    ec: i64,
+) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_bytecode_except_operation_error_word");
+    let frame = unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) };
+    let value = value as usize as pyre_object::PyObjectRef;
+    let ec = ec as usize as *const crate::PyExecutionContext;
+    match crate::eval::handle_bytecode_except_operation_error(frame, value, ec) {
+        Ok(cell) => cell as usize as i64,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
+    }
+}
+
+/// `inline_call` target of `eval::handle_bytecode_except_operation_error`,
+/// the graph `eval::handle_operation_error_attach_tb`. Same one-word bridge
+/// as [`eval_handle_bytecode_except_operation_error_word`].
 pub(crate) extern "C" fn eval_handle_operation_error_attach_tb_word(frame: i64, err: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_attach_tb_word");
     let frame = unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) };
@@ -1063,8 +1082,9 @@ override_enum_arg!(
 );
 
 /// Residual ABI for `eval::handle_bytecode_record_context`.
-/// `dont_look_inside` (`pyopcode.py PyFrame.handle_bytecode`) residual-calls
-/// it from `eval_loop_jit`. The lowered caller passes the `PyError` GC
+/// `dont_look_inside`, and the plain interpreter's half of `pyopcode.py
+/// PyFrame.handle_bytecode` (`handle_exception_with_context`); the portal runs
+/// `handle_bytecode_except_operation_error`. A lowered caller passes the `PyError` GC
 /// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
 /// stack-slot pointer; `ContextSource` is a fieldless enum word and the
 /// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
@@ -1834,6 +1854,9 @@ macro_rules! residual_word_addr {
     };
     (fn 1, $f:path $(,)?) => {
         $crate::residual_word_addr!(@apply rust_addr1, $f, a0)
+    };
+    (fn 2, $f:path $(,)?) => {
+        $crate::residual_word_addr!(@apply rust_addr2, $f, a0, a1)
     };
     (fn 3, $f:path $(,)?) => {
         $crate::residual_word_addr!(@apply rust_addr3, $f, a0, a1, a2)
@@ -3733,9 +3756,17 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyframe::PyFrame::get_w_globals",
         pyframe_get_w_globals_word,
     );
-    // The exception edge's `inline_call` of `handle_operation_error_attach_tb`.
-    // The graph is that function; this bridge is the one-word address
-    // blackhole calls. Argument order is the graph's (frame, cell).
+    // The exception edge's `inline_call_r_r` of
+    // `handle_bytecode_except_operation_error`. The graph is that function;
+    // this bridge is the one-word address blackhole calls. Argument order is
+    // the graph's (frame, value, ec).
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_bytecode_except_operation_error",
+        eval_handle_bytecode_except_operation_error_word,
+    );
+    // The nested `inline_call` of `handle_operation_error_attach_tb`.
+    // Argument order is the graph's (frame, cell).
     cp2!(
         &mut entries,
         "pyre_interpreter::eval::handle_operation_error_attach_tb",
@@ -11716,6 +11747,10 @@ mod tests {
                 "pyre_interpreter::baseobjspace::dict_display_setitem",
                 crate::opcode_ops::jit_baseobjspace_dict_display_setitem as *const () as usize
                     as i64,
+            ),
+            (
+                "pyre_interpreter::eval::handle_bytecode_except_operation_error",
+                eval_handle_bytecode_except_operation_error_word as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::eval::handle_operation_error_attach_tb",

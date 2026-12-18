@@ -2258,6 +2258,44 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
     true
 }
 
+/// `pyopcode.py PyFrame.handle_bytecode`'s `except OperationError` arm, up to
+/// the handler search:
+///
+/// ```python
+/// except OperationError as operr:
+///     operr.record_context(self.space, ec)
+///     next_instr = self.handle_operation_error(ec, operr)
+/// ```
+///
+/// `value` is the caught exception word.
+/// [`crate::error::pyerror_from_rpyexc_value_cell`] makes it the `operr` (and
+/// turns the low-level MemoryError into the one `handle_asynchronous_error`
+/// builds). `record_context` and the `if attach_tb:` block of
+/// `handle_operation_error` ([`handle_operation_error_attach_tb`], whose
+/// `Result` this returns) follow. The `except RaiseWithExplicitTraceback` arm
+/// runs neither, so its caller goes straight to the handler search.
+///
+/// No `dont_look_inside`: this is the one callee the JIT inlines on every
+/// exception edge.
+#[inline(never)]
+pub fn handle_bytecode_except_operation_error(
+    frame: &mut PyFrame,
+    value: PyObjectRef,
+    ec: *const crate::PyExecutionContext,
+) -> Result<PyObjectRef, PyError> {
+    // The wrap allocates and `record_context` normalizes the exception, so
+    // both the frame and the carrier are re-read after each. The anchor
+    // closes before the call below, which roots its own arguments.
+    let mut cell;
+    let frame = {
+        let frame_anchor = FrameAnchor::new(frame);
+        cell = unsafe { crate::error::pyerror_from_rpyexc_value_cell(value) } as PyObjectRef;
+        pyre_object::with_roots!(cell => crate::error::record_context_on_exception(cell, ec));
+        frame_anchor.live()
+    };
+    handle_operation_error_attach_tb(unsafe { &mut *frame }, cell)
+}
+
 /// `pyopcode.py PyFrame.handle_operation_error`, the `if attach_tb:` block:
 ///
 /// ```python

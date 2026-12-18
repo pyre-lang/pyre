@@ -3408,6 +3408,7 @@ fn emit_trace_arm_exception_dispatch(
     tr_armed: &SpamBlockRef,
     armed_state: &FrameState,
     frame_var: super::flow::Variable,
+    ec_var: super::flow::Variable,
     catch_for_pc: &[Option<u16>],
     catch_sites: &[ExceptionCatchSite],
     unwind_memo: &mut Vec<SharedUnwindEntry>,
@@ -3463,6 +3464,7 @@ fn emit_trace_arm_exception_dispatch(
         &ingress_state,
         None,
         frame_var,
+        ec_var,
         preamble_fns,
         offset,
         all_walker_blocks,
@@ -3752,6 +3754,7 @@ fn emit_dispatch_bytecode_jitted_trace_arm(
         &tr_armed,
         &armed_state,
         frame_var,
+        ec_var,
         catch_for_pc,
         catch_sites,
         unwind_memo,
@@ -4019,7 +4022,8 @@ fn emit_exc_cell_w_value_inline_call(
 /// `error.py OperationError` catch: `from_exc_object(last_exc_value)`.
 /// Identity for a non-prebuilt carrier so `pyopcode.py FOR_ITER` `e.match`
 /// can read `e.w_type` without `normalize_exception`. `handle_bytecode`
-/// `except MemoryError` is `pyerror_from_rpyexc_value` on the portal landing.
+/// `except MemoryError` belongs to `handle_bytecode_except_operation_error` on
+/// the portal landing.
 fn emit_from_exc_object_inline_call(
     graph: &mut super::flow::FunctionGraph,
     block: &super::flow::BlockRef,
@@ -5589,14 +5593,13 @@ fn new_shadow_graph(code: &CodeObject) -> super::flow::FunctionGraph {
 }
 
 /// The callees of `pyopcode.py PyFrame.handle_bytecode`'s except arm that
-/// the dispatch jitcode inlines: `pyerror_from_rpyexc_value` (`except
-/// MemoryError` / `handle_asynchronous_error`, else the OperationError wrap),
-/// the AccessDirect `handle_operation_error_attach_tb`, and the
-/// `operation_error_normalize_exception` jitcode.
+/// the dispatch jitcode inlines: the AccessDirect
+/// `handle_bytecode_except_operation_error` (`operr.record_context(space, ec)`
+/// then the `if attach_tb:` block of `handle_operation_error`), and the
+/// `operation_error_normalize_exception` jitcode, which only a handler runs.
 #[derive(Clone, Copy)]
 struct OperationErrorPreambleFns {
-    from_index: usize,
-    attach_index: usize,
+    except_index: usize,
     normalize_index: usize,
 }
 
@@ -5604,14 +5607,10 @@ fn resolve_operation_error_preamble_fns(
     _assembler: &mut SSAReprEmitter,
 ) -> Option<OperationErrorPreambleFns> {
     use pyre_jit_trace::jitcode_runtime as rt;
-    // `pyopcode.py handle_bytecode` `except MemoryError` then
-    // `handle_asynchronous_error`: looked-inside `pyerror_from_rpyexc_value`.
-    // `FOR_ITER` `e.match` keeps `pyerror_from_exc_object`.
-    let from_index = rt::from_rpyexc_value_jitcode_index()?;
-    let attach_index = rt::operation_error_attach_tb_access_directly_jitcode_index()?;
+    let except_index = rt::handle_bytecode_except_operation_error_access_directly_jitcode_index()?;
     let normalize_index = rt::operation_error_normalize_exception_jitcode_index()?;
     rt::install_global_build_descr_pool();
-    for index in [from_index, attach_index, normalize_index] {
+    for index in [except_index, normalize_index] {
         let body = rt::get_runtime_jitcode_by_index(index)?;
         body.startpoints.as_ref()?;
         if body.fnaddr == 0
@@ -5622,8 +5621,7 @@ fn resolve_operation_error_preamble_fns(
         }
     }
     Some(OperationErrorPreambleFns {
-        from_index,
-        attach_index,
+        except_index,
         normalize_index,
     })
 }
@@ -5877,9 +5875,8 @@ fn leftover_stack_pushes(code: &CodeObject, moved: &[super::flow::SpaceOperation
 /// `PyFrame.handle_bytecode` except around `dispatch_bytecode` when
 /// `lookup_exceptiontable` finds no handler: attach the exception edge to
 /// that raise site's nomoreblocks landing. The post-walk unwind loop emits
-/// `attach_tb`, then `Raise.nomoreblocks` (`flowcontext.py`).
-/// `pyerror_from_rpyexc_value` is `except MemoryError` then the
-/// OperationError wrap; `normalize_exception` runs only when a
+/// `handle_bytecode_except_operation_error`, then `Raise.nomoreblocks`
+/// (`flowcontext.py`); `normalize_exception` runs only when a
 /// handler will push the value (`handle_operation_error` `depth >= 0`).
 ///
 /// `Raise.nomoreblocks` does not drop the operand stack; truncating the
@@ -5946,6 +5943,7 @@ fn emit_operation_error_preamble(
     ingress_state: &FrameState,
     ingress_lasti: Option<super::flow::Variable>,
     frame_var: super::flow::Variable,
+    ec_var: super::flow::Variable,
     fns: OperationErrorPreambleFns,
     offset: i64,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
@@ -5953,21 +5951,23 @@ fn emit_operation_error_preamble(
     normalize: bool,
 ) -> (SpamBlockRef, FrameState, Option<super::flow::Variable>) {
     let (_, caught_value) = exception_edge_extravars(ingress_state);
-    // `handle_bytecode` `except MemoryError` then `except OperationError`:
-    // `pyerror_from_rpyexc_value` of `last_exc_value`. Nomoreblocks still
-    // runs that arm (`Raise.nomoreblocks` after `handle_operation_error`);
-    // it skips only `normalize_exception` when `depth < 0`.
-    let (attach, attach_state, carrier_in, attach_lasti) = preamble_continuation(
+    // `handle_bytecode` `except OperationError`: `operr.record_context(space,
+    // ec)` then `handle_operation_error(ec, operr)` up to its `if attach_tb:`
+    // block, one callee on the frame, `last_exc_value` and `ec`. Nomoreblocks
+    // still runs that arm (`Raise.nomoreblocks` after
+    // `handle_operation_error`); it skips only `normalize_exception` when
+    // `depth < 0`.
+    let (value, value_state, operr_in, value_lasti) = preamble_continuation(
         graph,
         ingress_state,
         ingress_lasti.is_some(),
         all_walker_blocks,
     );
-    let carrier = emit_preamble_inline_ref_call(
+    let operr = emit_preamble_inline_ref_call(
         graph,
         &ingress.block(),
-        fns.from_index,
-        vec![caught_value.into()],
+        fns.except_index,
+        vec![frame_var.into(), caught_value.into(), ec_var.into()],
         offset,
     );
     // The caller frame stays paused at the call's trailing `-live-` while the helper runs
@@ -5976,7 +5976,7 @@ fn emit_operation_error_preamble(
     if let Some((rows, py_pc)) = continuations.as_mut() {
         rows.push(InlineCallContinuation {
             block: ingress.block(),
-            result: carrier,
+            result: operr,
             state: ingress_state.clone(),
             py_pc: *py_pc,
             result_on_stack: false,
@@ -5987,45 +5987,14 @@ fn emit_operation_error_preamble(
         ingress,
         ingress_state,
         ingress_lasti,
-        carrier,
-        &attach,
-        &attach_state,
-    );
-    let (value, value_state, carrier2_in, value_lasti) = preamble_continuation(
-        graph,
-        &attach_state,
-        attach_lasti.is_some(),
-        all_walker_blocks,
-    );
-    let carrier2 = emit_preamble_inline_ref_call(
-        graph,
-        &attach.block(),
-        fns.attach_index,
-        vec![frame_var.into(), carrier_in.into()],
-        offset,
-    );
-    if let Some((rows, py_pc)) = continuations.as_mut() {
-        rows.push(InlineCallContinuation {
-            block: attach.block(),
-            result: carrier2,
-            state: attach_state.clone(),
-            py_pc: *py_pc,
-            result_on_stack: false,
-        });
-    }
-    close_preamble_call(
-        graph,
-        &attach,
-        &attach_state,
-        attach_lasti,
-        carrier2,
+        operr,
         &value,
         &value_state,
     );
     if !normalize {
         let mut value_state = value_state;
         if let Some((etype, _)) = value_state.last_exception.clone() {
-            value_state.last_exception = Some((etype, carrier2_in.into()));
+            value_state.last_exception = Some((etype, operr_in.into()));
         }
         return (value, value_state, value_lasti);
     }
@@ -6039,7 +6008,7 @@ fn emit_operation_error_preamble(
         graph,
         &value.block(),
         fns.normalize_index,
-        vec![carrier2_in.into()],
+        vec![operr_in.into()],
         offset,
     );
     if let Some((rows, py_pc)) = continuations.as_mut() {
@@ -17772,6 +17741,7 @@ impl CodeWriter {
                         &ingress_state,
                         ingress_lasti,
                         frame_var,
+                        ec_var,
                         operation_error_preamble_fns,
                         -1,
                         &mut all_walker_blocks,
@@ -21729,14 +21699,15 @@ mod tests {
             .enumerate()
             .filter_map(|(index, op)| (op.key == "catch_exception/L").then_some(index))
             .collect();
-        let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index()
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index()
             .unwrap();
         // `handle_bytecode` except is adjacent to every can-raise op, so
         // GET_ITER / BINARY_OP / JUMP_BACKWARD residual also carry the
         // preamble + `Raise.nomoreblocks` landing. Identify the FOR_ITER
         // residual catch: its landing materializes `last_exc_value` then
-        // the Python-level matcher residual, before `attach_tb`. The
+        // the Python-level matcher residual, before
+        // `handle_bytecode_except_operation_error`. The
         // matcher wrap calls the looked-inside `from_exc_object`; the
         // nomoreblocks preamble attaches the catch cell.
         let catch_index = catch_positions
@@ -21754,11 +21725,11 @@ mod tests {
                 let match_res = window
                     .iter()
                     .position(|op| op.key.starts_with("residual_call_") && op.key.ends_with(">i"));
-                let attach_call = window.iter().position(|op| {
+                let except_call = window.iter().position(|op| {
                     op.opname == "inline_call_r_r"
-                        && inline_call_names_jitcode(&pyjit.jitcode, op, attach)
+                        && inline_call_names_jitcode(&pyjit.jitcode, op, except)
                 });
-                match (last_exc, match_res, attach_call) {
+                match (last_exc, match_res, except_call) {
                     (Some(le), Some(mr), Some(ac)) => le < mr && mr < ac,
                     (Some(le), Some(mr), None) => le < mr,
                     _ => false,
@@ -21824,7 +21795,7 @@ mod tests {
         // StopIteration mismatch shares the uncovered `handle_bytecode`
         // except (`attach_tb` then `Raise.nomoreblocks`).
         // Flatten may emit that landing earlier and `goto` it from this arm.
-        uncovered_from_attach_skips_normalize(&pyjit.jitcode, &ops);
+        uncovered_except_skips_normalize(&pyjit.jitcode, &ops);
         assert!(
             catch_positions.len() >= 8,
             "GET_ITER / BINARY_OP / JUMP residual also emit handle_bytecode except, got {}",
@@ -21875,17 +21846,17 @@ mod tests {
         let bytes = pyjit.jitcode.code.as_slice();
         let ops: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(bytes).collect();
         let from = pyre_jit_trace::jitcode_runtime::from_exc_object_jitcode_index().unwrap();
-        let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index()
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index()
             .unwrap();
-        let landing = pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
         let normalize =
             pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
                 .unwrap();
         let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
-            (op.opname == "inline_call_r_r")
+            op.opname
+                .starts_with("inline_call_")
                 .then(|| {
-                    [from, landing, attach, normalize]
+                    [from, except, normalize]
                         .into_iter()
                         .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
                 })
@@ -21901,11 +21872,11 @@ mod tests {
                 let match_res = ops[index + 1..]
                     .iter()
                     .position(|op| op.key.starts_with("residual_call_") && op.key.ends_with(">i"));
-                let attach_call = ops[index + 1..].iter().position(|op| {
+                let except_call = ops[index + 1..].iter().position(|op| {
                     op.opname == "inline_call_r_r"
-                        && inline_call_names_jitcode(&pyjit.jitcode, op, attach)
+                        && inline_call_names_jitcode(&pyjit.jitcode, op, except)
                 });
-                match (match_res, attach_call) {
+                match (match_res, except_call) {
                     (Some(mr), Some(ac)) if mr < ac => Some(index),
                     (Some(_), None) => Some(index),
                     _ => None,
@@ -21945,7 +21916,7 @@ mod tests {
                 .map(|op| op.key)
                 .collect::<Vec<_>>()
         );
-        uncovered_from_attach_skips_normalize(&pyjit.jitcode, &ops);
+        uncovered_except_skips_normalize(&pyjit.jitcode, &ops);
 
         let true_pc = split.next_pc;
         let mut cursor = ops
@@ -21961,10 +21932,7 @@ mod tests {
                 !matches!(
                     inline_target(op),
                     Some(index)
-                        if index == from
-                            || index == landing
-                            || index == attach
-                            || index == normalize
+                        if index == from || index == except || index == normalize
                 ),
                 "the StopIteration-true edge must not enter the operation-error preamble (pc={})",
                 op.pc
@@ -22176,17 +22144,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ops.iter().map(|op| op.key).collect::<Vec<_>>()
         );
-        let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index()
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index()
             .unwrap();
-        let attach_calls = ops
+        let except_calls = ops
             .iter()
-            .filter(|op| inline_call_names_jitcode(&pyjit.jitcode, op, attach))
+            .filter(|op| inline_call_names_jitcode(&pyjit.jitcode, op, except))
             .count();
         assert!(
-            attach_calls <= 4,
+            (1..=4).contains(&except_calls),
             "leftover-split of LOAD_GLOBAL, CALL, RAISE_VARARGS, plus \
-             the bytecode_only_trace arm; attach_tb count={attach_calls}"
+             the bytecode_only_trace arm; except count={except_calls}"
         );
     }
 
@@ -24268,52 +24236,84 @@ mod tests {
         index
     }
 
-    fn uncovered_from_attach_skips_normalize(
+    /// The `inline_call_*` callees of the build-time jitcode at `index`, in
+    /// code order.
+    fn inline_callee_names(index: usize) -> Vec<String> {
+        pyre_jit_trace::jitcode_runtime::install_global_build_descr_pool();
+        let body = pyre_jit_trace::jitcode_runtime::get_runtime_jitcode_by_index(index).unwrap();
+        pyre_jit_trace::jitcode_runtime::decoded_ops(&body.code)
+            .filter(|op| op.opname.starts_with("inline_call_"))
+            .map(|op| {
+                body.descr_at(decoded_descr_u16(&body.code, op.pc, 1))
+                    .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_jitcode)
+                    .expect("inline_call names a jitcode")
+                    .name()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// `handle_bytecode`'s `except OperationError` body is one callee: the
+    /// `except MemoryError` / OperationError conversion, `record_context`,
+    /// then the AccessDirect `if attach_tb:` block. It does not normalize.
+    #[test]
+    fn except_operation_error_callee_records_context_before_attach_tb() {
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index()
+            .unwrap();
+        assert_eq!(
+            inline_callee_names(except),
+            [
+                "pyerror_from_rpyexc_value_cell",
+                "record_context_on_exception",
+                "handle_operation_error_attach_tb__AccessDirect_None",
+            ]
+        );
+        let body = pyre_jit_trace::jitcode_runtime::get_runtime_jitcode_by_index(except).unwrap();
+        let unlowered: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(&body.code)
+            .filter(|op| op.opname == "abort")
+            .map(|op| op.pc)
+            .collect();
+        assert!(unlowered.is_empty(), "abort/ at {unlowered:?}");
+        let mut assembler = SSAReprEmitter::new();
+        let fns = resolve_operation_error_preamble_fns(&mut assembler)
+            .expect("the preamble callees must be fully bound");
+        assert_eq!(fns.except_index, except);
+    }
+
+    fn uncovered_except_skips_normalize(
         jitcode: &majit_metainterp::jitcode::JitCode,
         ops: &[pyre_jit_trace::jitcode_runtime::DecodedOp],
     ) {
         let from = pyre_jit_trace::jitcode_runtime::from_exc_object_jitcode_index().unwrap();
-        let from_rpyexc =
-            pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
-        let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index()
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index()
             .unwrap();
         let normalize =
             pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
                 .unwrap();
         let names = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp, index| {
-            op.opname == "inline_call_r_r" && inline_call_names_jitcode(jitcode, op, index)
+            op.opname.starts_with("inline_call_") && inline_call_names_jitcode(jitcode, op, index)
         };
-        let mut saw_attach = false;
+        let mut saw_except = false;
         for (index, op) in ops.iter().enumerate() {
-            if !names(op, attach) {
+            if !names(op, except) {
                 continue;
             }
-            saw_attach = true;
-            let mut prev = index;
-            while prev > 0 {
-                prev -= 1;
-                let key = ops[prev].key;
-                if key == "live/" || key == "catch_exception/L" {
-                    continue;
-                }
-                break;
-            }
+            saw_except = true;
+            let prev = ops[..index]
+                .iter()
+                .rev()
+                .find(|op| op.key != "live/" && op.key != "catch_exception/L");
             assert!(
-                ops.get(prev).is_some_and(|op| names(op, from_rpyexc)),
-                "nomoreblocks still runs handle_bytecode except MemoryError \
-                 (`pyerror_from_rpyexc_value`); prev={:?}",
-                ops.get(prev).map(|op| op.key)
-            );
-            assert!(
-                !ops.get(prev).is_some_and(|op| names(op, from)),
+                !prev.is_some_and(|op| names(op, from)),
                 "from_exc_object is FOR_ITER e.match, not the handle_bytecode landing"
             );
             let after = skip_live_and_catch(ops, index + 1);
             assert!(
                 !ops.get(after)
                     .is_some_and(|op| names(op, normalize) || op.key.starts_with("guard_class/r>")),
-                "nomoreblocks raises operr without normalize_exception; after attach: {:?}",
+                "nomoreblocks raises operr without normalize_exception; after the call: {:?}",
                 ops.get(index..after.saturating_add(3))
                     .unwrap_or(&[])
                     .iter()
@@ -24322,8 +24322,8 @@ mod tests {
             );
         }
         assert!(
-            saw_attach,
-            "uncovered handle_bytecode except must run attach_tb"
+            saw_except,
+            "uncovered handle_bytecode except must record the context and run attach_tb"
         );
         assert!(
             !ops.iter().any(|op| names(op, normalize)),
@@ -26238,9 +26238,10 @@ def f(x):
         );
         let mut graph = new_shadow_graph(&code);
         let frame = graph.fresh_variable(Kind::Ref);
+        let ec = graph.fresh_variable(Kind::Ref);
         let local = graph.fresh_variable(Kind::Ref);
         let mut state = FrameState::new(vec![Some(local.into())], Vec::new(), None, Vec::new(), 0);
-        state.portal_extras = Some((frame.into(), None));
+        state.portal_extras = Some((frame.into(), Some(ec.into())));
         let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
         let mut site = synthetic_catch_site(&target);
         site.push_lasti = true;
@@ -26270,19 +26271,28 @@ def f(x):
             &ingress_state,
             memo[0].lasti_int,
             frame,
+            ec,
             fns,
             0,
             &mut blocks,
             None,
             true,
         );
-        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks.len(), 3);
         assert!(lasti.is_some());
-        for (block, expected) in
-            blocks[..3]
-                .iter()
-                .zip(["inline_call_r_r", "inline_call_r_r", "inline_call_r_r"])
-        {
+        let (_, caught) = exception_edge_extravars(&ingress_state);
+        let operr = blocks[1].block().borrow().inputargs
+            [blocks[1].framestate().unwrap().getvariables().len()]
+        .as_variable()
+        .unwrap();
+        for (block, callee, refs) in [
+            (
+                &blocks[0],
+                fns.except_index,
+                vec![frame.into(), caught.into(), ec.into()],
+            ),
+            (&blocks[1], fns.normalize_index, vec![operr.into()]),
+        ] {
             let b = block.block();
             let b = b.borrow();
             assert_eq!(
@@ -26290,8 +26300,19 @@ def f(x):
                     .iter()
                     .map(|op| op.opname.as_str())
                     .collect::<Vec<_>>(),
-                vec![expected, crate::jit::flatten::OPNAME_LIVE]
+                vec!["inline_call_r_r", crate::jit::flatten::OPNAME_LIVE]
             );
+            let [
+                crate::jit::flow::SpaceOperationArg::Descr(descr),
+                crate::jit::flow::SpaceOperationArg::ListOfKind(args),
+            ] = b.operations[0].args.as_slice()
+            else {
+                panic!("inline_call_r_r takes a jitcode and the Ref list");
+            };
+            let jitcode = descr.0.as_jitcode_descr().expect("jitcode descr");
+            assert_eq!(jitcode.jitcode_index(), callee);
+            assert_eq!(args.kind, Kind::Ref);
+            assert_eq!(args.content, refs);
             assert_eq!(b.exits.len(), 2);
             let failure = b.exits[1].borrow();
             assert_eq!(failure.target, Some(graph.exceptblock.clone()));
@@ -26321,7 +26342,10 @@ def f(x):
             Some((new_type.clone(), new_value.clone())),
             done.framestate().unwrap().last_exception
         );
-        assert_eq!(exit_state.portal_extras, Some((frame.into(), None)));
+        assert_eq!(
+            exit_state.portal_extras,
+            Some((frame.into(), Some(ec.into())))
+        );
     }
 
     #[test]
@@ -26407,27 +26431,30 @@ def f(x):
             .unwrap();
         let ops: Vec<_> =
             pyre_jit_trace::jitcode_runtime::decoded_ops(&pyjit.jitcode.code).collect();
-        let from = pyre_jit_trace::jitcode_runtime::from_rpyexc_value_jitcode_index().unwrap();
-        let attach = pyre_jit_trace::jitcode_runtime::
-            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
-        let mut from_count = 0;
-        let mut attach_count = 0;
+        let except = pyre_jit_trace::jitcode_runtime::
+            handle_bytecode_except_operation_error_access_directly_jitcode_index().unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
+        let mut except_count = 0;
+        let mut normalize_count = 0;
         for (i, op) in ops.iter().enumerate() {
-            if op.opname != "inline_call_r_r" {
+            if !op.opname.starts_with("inline_call_") {
                 continue;
             }
-            let idx = [from, attach]
+            let idx = [except, normalize]
                 .into_iter()
                 .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index));
-            if idx == Some(from) || idx == Some(attach) {
+            if idx.is_some() {
                 assert_eq!(ops[i + 1].opname, "live");
                 assert_eq!(ops[i + 2].opname, "catch_exception");
-                from_count += usize::from(idx == Some(from));
-                attach_count += usize::from(idx == Some(attach));
+                except_count += usize::from(idx == Some(except));
+                normalize_count += usize::from(idx == Some(normalize));
             }
         }
-        assert!(from_count > 0);
-        assert_eq!(from_count, attach_count);
+        // Every landing runs the except body; only a covered one normalizes.
+        assert!(normalize_count > 0);
+        assert!(except_count >= normalize_count);
     }
 
     #[test]

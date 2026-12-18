@@ -438,6 +438,7 @@ two-phase-annotate-skipped	pyre_interpreter::error::exception_from_call_type_err
 two-phase-annotate-skipped	pyre_interpreter::error::pyerror_normalize_exception
 two-phase-annotate-skipped	pyre_interpreter::error::pyerror_to_exc_object
 two-phase-annotate-skipped	pyre_interpreter::error::pyerror_to_exc_object_materialize
+two-phase-annotate-skipped	pyre_interpreter::error::record_context_on_exception
 two-phase-annotate-skipped	pyre_interpreter::error::system_error_from_cause
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::_report_stopiteration_sometimes__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::binary_slice__AccessDirect_None
@@ -509,6 +510,8 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_negative_value_
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unary_positive__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::with_except_start__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::eval_frame_plain_with_resume
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_bytecode_except_operation_error
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_bytecode_except_operation_error__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb
 two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::instantiate_raised_class

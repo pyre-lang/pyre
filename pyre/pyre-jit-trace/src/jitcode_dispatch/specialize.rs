@@ -18,42 +18,157 @@
 use super::*;
 use rustpython_wtf8::Wtf8;
 
-/// `GETFIELD_GC_R(ec, sys_exc_value)` then `SETFIELD_GC(exc, active,
-/// w_context)`, plus the same write on the concrete exception so the
-/// authoritative walk observes `__context__`.
-fn walker_chain_exception_context<Sym: WalkSym>(
+/// `executioncontext.py sys_exc_info` returns `sys_exc_operror` when that
+/// slot is already set. After a walked `PUSH_EXC_INFO` store
+/// (`try_walker_lower_exc_info_residual`) the seed *is* that slot, so a
+/// later GETFIELD cannot CSE to the pre-handler null
+/// (`for_iter_inside_except_reraise`).
+pub(crate) fn walker_live_exception_seed<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<(OpRef, pyre_object::PyObjectRef)> {
+    if !ctx.fbw_mode.current_exception_seed_from_walk_store {
+        return None;
+    }
+    let state = ctx.frame_state.borrow();
+    let seed = state.current_exception_seed?;
+    let concrete = state.current_exception_seed_concrete;
+    if concrete.is_null() || unsafe { pyre_object::is_none(concrete) } {
+        return None;
+    }
+    Some((seed, concrete))
+}
+
+fn walker_store_exception_context<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    ec: OpRef,
     raised: OpRef,
+    active: OpRef,
     exc: pyre_object::PyObjectRef,
+    active_concrete: pyre_object::PyObjectRef,
     kind: pyre_object::interp_exceptions::ExcKind,
     user: bool,
-) {
-    // Both records append to `opencoder.py Trace._ops` and can collect;
-    // read `exc` back from its root before writing the context.
+    guard_pc: usize,
+) -> Result<(), DispatchError> {
+    // `error.py chain_exceptions`: skip self-context, a non-exception, and
+    // an instance that already carries `__context__`.
+    if !pyre_interpreter::error::chain_context_would_write(exc, active_concrete) {
+        return Ok(());
+    }
+    // Recording below can grow GC-backed trace buffers (`opencoder.py
+    // Trace._ops`) and collect, moving both objects. Root them and
+    // reload for the concrete `chain_context` call
+    // (`shadowcolor.py expand_pop_roots`).
     let exc_pin = residual_call::owner_root_if_gc(exc as usize);
-    let active = ctx.trace_ctx.record_op_with_descr(
-        OpCode::GetfieldGcR,
-        &[ec],
-        crate::descr::ec_sys_exc_value_descr(),
+    let active_pin = residual_call::owner_root_if_gc(active_concrete as usize);
+    let reload_exc = || {
+        exc_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(exc)
+    };
+    let reload_active = || {
+        active_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(active_concrete)
+    };
+    // `error.py chain_exceptions` residualises `_break_context_cycle`
+    // (`policy.py contains_loop`) before the `w_context` store. Generated
+    // `chain_context` jitcode is `residual_call_r_v` of
+    // `error::_break_context_cycle` (the fnaddr adapter that
+    // `jit_publish_residual_error`s `Result<(), PyError>`) then `-live-`
+    // (`jtransform.py handle_residual_call` can_raise). The SETFIELD
+    // below is the looked-inside store; this Call is that residual so
+    // compiled iterations break a cycle the trace-time `chain_context`
+    // already broke on the first object.
+    let break_cycle =
+        crate::runtime_fnaddr_patch::runtime_fnaddr_by_path("error::_break_context_cycle")
+            .expect("error::_break_context_cycle must be published in jit_trace_fnaddrs")
+            as usize as *const ();
+    ctx.trace_ctx.call_void_typed_with_effect(
+        break_cycle,
+        &[raised, active],
+        &[majit_ir::Type::Ref, majit_ir::Type::Ref],
+        majit_metainterp::can_raise_effect_info(),
     );
+    walker_emit_fold_guard_with_snapshot(ctx, guard_pc, OpCode::GuardNoException, &[])?;
     let context_descr = crate::descr::w_exception_context_descr_for(kind, user);
     let context_idx = context_descr.index();
     ctx.trace_ctx
         .record_op_with_descr(OpCode::SetfieldGc, &[raised, active], context_descr);
     ctx.trace_ctx
         .heapcache_setfield_cached(raised, context_idx, active);
-    fbw_context_chained_insert(raised);
-    let exc = exc_pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(exc);
-    let active_concrete = pyre_interpreter::eval::get_current_exception();
-    if !active_concrete.is_null() {
-        unsafe {
-            pyre_object::interp_exceptions::w_exception_set_context(exc, active_concrete);
-        }
+    pyre_interpreter::error::chain_context(reload_exc(), reload_active());
+    Ok(())
+}
+
+/// `GETFIELD_GC_R(ec, sys_exc_value)` then, only when that slot is
+/// non-None and [`chain_context_would_write`], `SETFIELD_GC(exc, active,
+/// w_context)` — raise-side `error.py chain_exceptions` on the still-virtual
+/// instance. Catch-side `__context__` is `record_context_on_exception` inside
+/// the generated preamble's `handle_bytecode_except_operation_error`.
+///
+/// Reuses [`walker_live_exception_seed`] when the walk already stored the
+/// slot, matching `sys_exc_info` returning `sys_exc_operror` without a
+/// second field read. Returns whether `sys_exc_info` found an active
+/// exception.
+pub(crate) fn walker_chain_exception_context<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    ec: OpRef,
+    raised: OpRef,
+    exc: pyre_object::PyObjectRef,
+    kind: pyre_object::interp_exceptions::ExcKind,
+    user: bool,
+    guard_pc: usize,
+) -> Result<bool, DispatchError> {
+    // Both records append to `opencoder.py Trace._ops` and can collect;
+    // read `exc` back from its root before writing the context.
+    let exc_pin = residual_call::owner_root_if_gc(exc as usize);
+    let reload_exc = || {
+        exc_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
+            .unwrap_or(exc)
+    };
+    if let Some((seed, concrete)) = walker_live_exception_seed(ctx) {
+        walker_store_exception_context(
+            ctx,
+            raised,
+            seed,
+            reload_exc(),
+            concrete,
+            kind,
+            user,
+            guard_pc,
+        )?;
+        return Ok(true);
     }
+    let active = ctx.trace_ctx.record_op_with_descr(
+        OpCode::GetfieldGcR,
+        &[ec],
+        crate::descr::ec_sys_exc_value_descr(),
+    );
+    let active_concrete = pyre_interpreter::eval::get_current_exception();
+    let is_none = active_concrete.is_null() || unsafe { pyre_object::is_none(active_concrete) };
+    let guard = if is_none {
+        OpCode::GuardIsnull
+    } else {
+        OpCode::GuardNonnull
+    };
+    walker_emit_fold_guard_with_snapshot(ctx, guard_pc, guard, &[active])?;
+    if !is_none {
+        walker_store_exception_context(
+            ctx,
+            raised,
+            active,
+            reload_exc(),
+            active_concrete,
+            kind,
+            user,
+            guard_pc,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 const TRUTH_VALUE_DESCENT: HelperDescent = HelperDescent {
@@ -1415,7 +1530,7 @@ extern "C" fn jit_frame_f_lineno_at(
 /// `first_line_number`; `pyframe_debugdata_descr` has no emitter, `w_f_trace`
 /// has no descr at all, and neither vable slot has a writer.  A later fold that
 /// gives one of them a descr and caches it owes this call an explicit op, the
-/// way `ResolveExceptionContext` records its own `SetfieldGc` rather than
+/// way `walker_chain_exception_context` records its own `SetfieldGc` rather than
 /// naming `w_context` in a write set it cannot carry.
 ///
 /// `pycode` and `debugdata` are read off the frame in memory rather than
@@ -15534,7 +15649,8 @@ fn walker_emit_canonical_message_raise<Sym: WalkSym>(
     exc: pyre_object::PyObjectRef,
     kind: pyre_object::interp_exceptions::ExcKind,
     user: bool,
-) -> DispatchOutcome {
+    guard_pc: usize,
+) -> Result<DispatchOutcome, DispatchError> {
     // Message as a trace constant: deterministic under the caller's
     // predicate, so one shared immutable string is exact (the same sharing
     // a `raise TypeError("...")` gets from co_consts). Pin the fresh
@@ -15567,7 +15683,7 @@ fn walker_emit_canonical_message_raise<Sym: WalkSym>(
     let exc = pyre_object::gc_roots::shadow_stack_get(exc_root);
     ctx.trace_ctx
         .set_opref_concrete(new_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
-    walker_chain_exception_context(ctx, ec, new_op, exc, kind, user);
+    walker_chain_exception_context(ctx, ec, new_op, exc, kind, user, guard_pc)?;
 
     // Inline-built marker: the downstream RaiseVarargs residual takes
     // the instance fast path (`try_walker_trace_raise_builtin`).
@@ -15580,10 +15696,10 @@ fn walker_emit_canonical_message_raise<Sym: WalkSym>(
     ctx.set_last_exc_value(new_op, ConcreteValue::Ref(exc));
     ctx.fbw_mode.class_of_last_exc_is_const = true;
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(exc as i64));
-    DispatchOutcome::SubRaise {
+    Ok(DispatchOutcome::SubRaise {
         exc: new_op,
         exc_concrete: ConcreteValue::Ref(exc),
-    }
+    })
 }
 
 const NEWDICT_DESCENT: HelperDescent = HelperDescent {
@@ -19093,7 +19209,7 @@ pub(crate) fn try_walker_trace_raise_builtin<Sym: WalkSym>(
         fbw_built_exc_insert(exc_op);
         return Ok(None);
     };
-    walker_chain_exception_context(ctx, ec, exc_op, exc, kind, user);
+    walker_chain_exception_context(ctx, ec, exc_op, exc, kind, user, op.pc)?;
 
     // The normalized publish result is the same flat builtin instance;
     // forward the inline-built exc OpRef (carrying its concrete shadow)
@@ -19245,7 +19361,7 @@ pub(crate) fn try_walker_trace_raise_bare_class<Sym: WalkSym>(
     let exc = pyre_object::gc_roots::shadow_stack_get(exc_slot);
     ctx.trace_ctx
         .set_opref_concrete(new_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
-    walker_chain_exception_context(ctx, ec, new_op, exc, kind, user);
+    walker_chain_exception_context(ctx, ec, new_op, exc, kind, user, op.pc)?;
 
     // Mark the inline-built instance FBW-built so the following
     // `RaiseVarargs` residual takes the instance fast path
@@ -19396,7 +19512,7 @@ pub(crate) fn try_walker_trace_immutable_type_attr_raise<Sym: WalkSym>(
         return Ok(None);
     };
     Ok(Some((
-        walker_emit_canonical_message_raise(ctx, ec, &err, exc, kind, user),
+        walker_emit_canonical_message_raise(ctx, ec, &err, exc, kind, user, op.pc)?,
         op.next_pc,
     )))
 }
@@ -19526,7 +19642,7 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
         return Ok(None);
     };
     Ok(Some((
-        walker_emit_canonical_message_raise(ctx, ec, &err, exc, kind, user),
+        walker_emit_canonical_message_raise(ctx, ec, &err, exc, kind, user, op.pc)?,
         op.next_pc,
     )))
 }
@@ -19591,19 +19707,11 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
 /// `CallMallocNursery`).  Declines (`None` → generic residual) when the EC
 /// cannot be recovered or the operand shape does not match (SAFE).
 ///
-/// "No intervening read" is a precondition this lowering cannot check, and
-/// there is a second way to spell the same word: `ec_sys_exc_value_descr` is a
-/// hand-minted `EC_DESCR_GROUP` field, while a translated body that reaches
-/// `ExecutionContext::sys_exc_info` reads the slot through the LLBC layout
-/// descr (`executioncontext::ExecutionContext.sys_exc_value`).  The heap
-/// optimizer keys its field cache on `descr_identity`, which is the `Arc`
-/// pointer, so those two Arcs do not alias: a read through the translated
-/// descr does NOT force the store pending under this one, the pair is
-/// eliminated, and the read answers with the pre-handler slot.  Inlining a
-/// builtin whose body reaches `get_sys_exception` therefore returns `None`
-/// inside an `except` block (measured: `sys.exception()` counted 1840 of
-/// 30000).  Until the two identities are one Arc, an inlined builtin body must
-/// not reach that field.
+/// "No intervening read" is a precondition this lowering cannot check.
+/// Walked `record_context_on_exception` GETFIELDs intern through
+/// `flatten_descr_by_ptr`'s `ExecutionContext` bridge onto
+/// [`ec_sys_exc_value_descr`], the same Arc PUSH/POP stores use, so heap
+/// DSE / field CSE see one identity (`descr.py get_field_descr`).
 pub(crate) fn try_walker_lower_exc_info_residual<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     code: &[u8],
@@ -19777,11 +19885,12 @@ pub(crate) fn try_walker_lower_exc_info_residual<Sym: WalkSym>(
         // (`ec.set_sys_exc_info`).
         (r_args[0], pyre_object::gc_roots::shadow_stack_get(exc_slot))
     };
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[ec, store_op],
-        crate::descr::ec_sys_exc_value_descr(),
-    );
+    let sys_exc_descr = crate::descr::ec_sys_exc_value_descr();
+    let sys_exc_idx = sys_exc_descr.index();
+    ctx.trace_ctx
+        .record_op_with_descr(OpCode::SetfieldGc, &[ec, store_op], sys_exc_descr);
+    ctx.trace_ctx
+        .heapcache_setfield_cached(ec, sys_exc_idx, store_op);
     // The walk is authoritative: apply the concrete store the residual
     // executor would have performed, so the live EC tracks the symbolic
     // SETFIELD in lock-step (a following `get_current_exception` /

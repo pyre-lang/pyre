@@ -1448,156 +1448,6 @@ fn live_box_concrete(ctx: &TraceCtx, op: OpRef, carried: ConcreteValue) -> Concr
     }
 }
 
-/// Record the implicit `__context__` of an exception this trace catches itself.
-///
-/// `error.py record_context` runs inside the interpreter's exception
-/// dispatch.  A raise whose handler is part of the trace routes straight to
-/// that handler, so no interpreter dispatch ever sees the error and the chain
-/// is simply never derived — the same gap the traceback recorders above close,
-/// and the reason a hot loop raising under a live `except` reads
-/// `__context__ is None` on exactly its compiled iterations.
-///
-/// The store is not journaled the way the traceback node is.  It only fills a
-/// `__context__` the resolver reported as still unset, and an aborted walk is
-/// replayed by the interpreter, which derives the context from the same
-/// execution context and so writes the same object; a leftover store is
-/// therefore the answer the replay reaches anyway.
-///
-/// The hook performs the chaining and *answers* the resulting value, and the
-/// trace stores that answer itself.  The store cannot be left to the hook
-/// alone: `make_call_descr_with_effect` rejects a non-trivial raw descr set
-/// minted after `compute_bitstrings` (`effectinfo.py`), so a call
-/// cannot name `w_context` as its write set here, and the only alternative
-/// that admits an unnamed write to it is `default_effect_info`
-/// (`EffectInfo::MOST_GENERAL`) — "can raise, can force, writes anything",
-/// which costs a `GuardNoException`, a `GuardNotForced` and a full heapcache
-/// flush at every raise.  `cannot_raise_effect_info()` covers what the hook
-/// really does: it cannot raise, and it is a heap mutator because breaking a
-/// context cycle nulls the `__context__` of an exception other than this one.
-/// The explicit `SetfieldGc` then gives the optimizer the one write it can
-/// model.  `can_collect` is cleared on that effect: `chain_context` only
-/// stores pointers, `w_exception_set_context` takes `exception_write_barrier`,
-/// and `get_sys_exception` reads `getexecutioncontext`.  None of those collect,
-/// so the call is not a safepoint.
-fn record_inline_exception_context(ctx: &mut TraceCtx, exc: OpRef, exc_concrete: ConcreteValue) {
-    let ConcreteValue::Ref(copied) = exc_concrete else {
-        return;
-    };
-    // `is_exception` / `chain_context` run after the walk has already
-    // appended to `opencoder.py Trace._ops`. The Copy is not
-    // `history.py *FrontendOp.value`; pin it the way
-    // the exception-edge attach reads the box / WalkSession
-    // holder (`pin_exc_from_holder`).
-    let from_holder = match ctx.concrete_of_opref(exc) {
-        Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
-            let obj = r.as_usize() as pyre_object::PyObjectRef;
-            if obj.is_null() { copied } else { obj }
-        }
-        _ => copied,
-    };
-    let pin = residual_call::owner_root_if_gc(from_holder as usize);
-    let exc_ptr = pin
-        .as_ref()
-        .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-        .unwrap_or(from_holder);
-    if exc_ptr.is_null()
-        || !(unsafe { pyre_object::is_exception(exc_ptr) }
-            || pyre_interpreter::error::is_pyerror_object(exc_ptr))
-    {
-        return;
-    }
-    // An exception a raise lowering already chained is not this compensation's
-    // to touch: that lowering emits `exc.w_context = ec.sys_exc_value` as IR on
-    // the still-virtual object and applies the same write to its concrete, so
-    // the store costs nothing and folds away with the exception when the
-    // handler never looks at it.  Stamping it again here would duplicate the
-    // store and, worse, hand the exception to a call, which forces the
-    // allocation the optimizer had removed.  `raise_catch_loop.py` and
-    // `synth/raise_bare_class_slot_kinds.py` both catch without touching the
-    // object, so that forcing alone doubled their execution time.
-    //
-    // Catch-everywhere then wraps the instance in a PyError carrier
-    // (`from_exc_object`) before the CALL catch sees it. The chained set
-    // names the instance box, so match that concrete too.
-    if fbw_context_chained_contains(exc) {
-        return;
-    }
-    let instance_ptr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
-        unsafe { (*(exc_ptr as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
-    } else {
-        exc_ptr
-    };
-    if !instance_ptr.is_null()
-        && fbw_context_chained_any(|chained| {
-            matches!(
-                ctx.concrete_of_opref(chained),
-                Some(majit_ir::Value::Ref(r)) if r.0 != 0 && r.0 == instance_ptr as usize
-            )
-        })
-    {
-        return;
-    }
-    let carrier = pyre_interpreter::error::is_pyerror_object(exc_ptr);
-    let (w_exc, exc_ptr) = exc_cell_w_value_for_recording(ctx, exc, exc_ptr);
-    // Do not consult recording-time `chain_context_would_write` here.
-    // `handle_bytecode` / `handle_exception_with_context` already ran
-    // `OperationError.record_context` on a residual or inlined callee's
-    // concrete exception, so that predicate sees a stamped slot and would
-    // drop the residual the compiled iterations still need: a jitted callee
-    // raises without going through that interpreter dispatch, and this
-    // catch-side store is the only write.  A same-frame bare reraise
-    // (`RAISE_VARARGS 0` / `RERAISE`, `RaiseWithExplicitTraceback`) is
-    // skipped at the `SubRaise` catch site instead, matching
-    // `pyopcode.py handle_bytecode` routing that exception around
-    // `record_context`.
-    //
-    // The hook chains through `chain_context`, so calling it here both applies
-    // the effect to this authoritative walk's concrete exception and reaches
-    // the value the compiled iterations will store. A recording-time skip
-    // when `sys_exc_info` is None would bake that into the trace; compiled
-    // iterations that later run under a live handler would leave
-    // `__context__` unset. PyPy traces `executioncontext.py sys_exc_info`
-    // as jitcode (`guard_isnull` on `sys_exc_operror` and
-    // `current_gen_or_coroutine`) and compiles a bridge when a guard fails.
-    // Those guards synthesized here resume at the inlined CALL whose
-    // valuestack was already consumed. Residual-call the hook instead
-    // (`resolve_exception_context` reads `get_sys_exception` at run time).
-    majit_metainterp::resolve_exception_context_for_recording(exc_ptr as usize as i64);
-    let hook = majit_metainterp::resolve_exception_context_hook_address();
-    if !hook.is_null() && !exc.is_none() {
-        // `w_context` sits at one offset for every kind, so the recording
-        // iteration's kind names the right bytes even if a later one differs;
-        // the descr must still name the layout `allocate_instance` stamped,
-        // because a realbase and its `_getusercls` do not share a SizeDescr.
-        let kind = unsafe { pyre_object::interp_exceptions::w_exception_get_kind(exc_ptr) };
-        let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
-        let context_descr = crate::descr::w_exception_context_descr_for(kind, user);
-        let mut effect = majit_metainterp::cannot_raise_effect_info();
-        effect.can_collect = false;
-        let w_context = ctx.call_ref_typed_with_effect(hook, &[w_exc], &[Type::Ref], effect);
-        let context_idx = context_descr.index();
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[w_exc, w_context], context_descr);
-        ctx.heapcache_setfield_cached(w_exc, context_idx, w_context);
-    }
-    if carrier {
-        let live_carrier = pin
-            .as_ref()
-            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-            .unwrap_or(from_holder);
-        record_carrier_context_latch(ctx, exc, live_carrier);
-    }
-}
-
-fn record_carrier_context_latch(ctx: &mut TraceCtx, exc: OpRef, carrier: pyre_object::PyObjectRef) {
-    // The concrete write goes first: recording below can grow GC-backed
-    // trace buffers and move `carrier`.
-    pyre_interpreter::error::set_exc_cell_context_recorded(carrier, true);
-    let one = ctx.const_int(1);
-    let descr = crate::descr::pyerror_context_recorded_descr();
-    ctx.record_op_with_descr(OpCode::SetfieldGc, &[exc, one], descr.clone());
-    ctx.heapcache_setfield_cached(exc, descr.index(), one);
-}
-
 /// One node per inlined level the exception-edge bridge resumed PAST, for the
 /// frames `set_exc_edge_discarded_levels` parked before the walk began.
 ///
@@ -1808,19 +1658,6 @@ fn commit_top_level_frame_unwound<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) 
     unsafe {
         (*(frame as *mut pyre_interpreter::PyFrame)).set_frame_finished_execution(true);
     }
-}
-
-fn recording_raise_keeps_existing_traceback<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    opcode_position: usize,
-) -> bool {
-    let jitcode_index = if ctx.is_top_level {
-        ctx.session.borrow().recording_jitcode_index
-    } else {
-        ctx.inline_callee_consts
-            .map_or(-1, |consts| consts.jitcode_index)
-    };
-    crate::state::jitcode_pc_raise_keeps_existing_traceback(jitcode_index, opcode_position as i32)
 }
 
 /// Compile-time-constant frame fields of an inlined callee.
@@ -6298,21 +6135,8 @@ pub fn walk<Sym: WalkSym>(
                 // looking at the CALL's adjacent catch. `pyjitpl.py
                 // opimpl_raise` pops a helper whose raise is `exceptblock`
                 // (no catch in that jitcode).
-                let raised_in_this_frame = decode_op_at(code, opcode_position)
-                    .is_some_and(|op| matches!(op.key, "raise/r" | "reraise/"));
                 if let Some(target) = try_catch_exception_at(code, pc) {
                     latch_caught_handler_pc(ctx, target);
-                    if let Some(pin) = &exc_pin {
-                        exc_concrete =
-                            ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
-                    }
-                    if raised_in_this_frame
-                        && recording_raise_keeps_existing_traceback(ctx, opcode_position)
-                    {
-                        fbw_context_chained_insert(exc);
-                    } else {
-                        record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
-                    }
                     if let Some(pin) = &exc_pin {
                         exc_concrete =
                             ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
@@ -10345,15 +10169,6 @@ thread_local! {
     /// so a stale OpRef key from a prior recorder cannot leak across walks.
     static FBW_BUILT_EXC: std::cell::RefCell<std::collections::HashSet<OpRef>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
-
-    /// The OpRefs whose `__context__` a raise lowering already emitted as
-    /// `SetfieldGc(exc, GetfieldGcR(ec, sys_exc_value))`.  Distinct from
-    /// [`FBW_BUILT_EXC`], which `RaiseVarargs` *consumes* — by the time the
-    /// exception reaches the handler that catches it in this same trace, that
-    /// set no longer names it, and the in-trace catch compensation would
-    /// stamp the field a second time.  Reset with the other walk state.
-    static FBW_CONTEXT_CHAINED: std::cell::RefCell<std::collections::HashSet<OpRef>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 enum FbwListEffect {
@@ -12872,7 +12687,7 @@ fn stamp_guard_value_concrete(trace_ctx: &mut TraceCtx, opcode: OpCode, args: &[
 /// where that set is empty and the snapshot helper re-derives `py_pc` from
 /// `op_pc` and recomputes the active boxes per guard.  Both are the shared
 /// emitter's business, so the two spellings record the same thing.
-fn walker_emit_fold_guard_with_snapshot<Sym: WalkSym>(
+pub(crate) fn walker_emit_fold_guard_with_snapshot<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     opcode: OpCode,

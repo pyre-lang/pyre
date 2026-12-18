@@ -390,34 +390,6 @@ pub(crate) fn fbw_built_exc_take(op: OpRef) -> bool {
     FBW_BUILT_EXC.with(|s| s.borrow_mut().remove(&op))
 }
 
-/// Record that a raise lowering already emitted the `__context__` chaining for
-/// `op`, so the in-trace catch compensation leaves it alone.
-pub(crate) fn fbw_context_chained_insert(op: OpRef) {
-    FBW_CONTEXT_CHAINED.with(|s| {
-        s.borrow_mut().insert(op);
-    });
-}
-
-/// Whether a raise lowering already chained `op`'s `__context__`.
-///
-/// Read, never consumed: the handler that catches the exception is downstream
-/// of the raise in the same trace, and a second stamp there would both
-/// duplicate the store and hand the exception to a call — forcing the
-/// allocation the optimizer had folded away.
-pub(crate) fn fbw_context_chained_contains(op: OpRef) -> bool {
-    FBW_CONTEXT_CHAINED.with(|s| s.borrow().contains(&op))
-}
-
-/// Whether any already-chained box satisfies `pred`.
-///
-/// `from_exc_object` wraps a folded instance in a new PyError carrier, and
-/// the catch-side compensation then unwraps that carrier to a fresh
-/// GetfieldGcR box. Exact OpRef match misses both, so the compensation
-/// must also look at boxes that name the same concrete instance.
-pub(crate) fn fbw_context_chained_any(mut pred: impl FnMut(OpRef) -> bool) -> bool {
-    FBW_CONTEXT_CHAINED.with(|s| s.borrow().iter().copied().any(&mut pred))
-}
-
 /// Clear the store journal and residual-call census before a walk begins.
 pub(crate) fn fbw_store_journal_reset() {
     FBW_STORE_JOURNAL.with(|j| j.borrow_mut().clear());
@@ -452,7 +424,6 @@ pub(crate) fn fbw_store_journal_reset() {
     // prior aborted walk recorded, so they cannot match a same-numbered
     // OpRef minted by this walk's recorder.
     FBW_BUILT_EXC.with(|s| s.borrow_mut().clear());
-    FBW_CONTEXT_CHAINED.with(|s| s.borrow_mut().clear());
     FBW_EXIT_LAST_INSTR_UNDO.with(|c| c.borrow_mut().clear());
     FBW_LOCALS_MIRROR_UNDO.with(|c| c.borrow_mut().clear());
     FBW_FRAME_VSD_UNDO.with(|c| c.borrow_mut().clear());
@@ -483,7 +454,6 @@ pub struct ParkedWalkTls {
     structural_abort_opcode_effects: Option<(usize, usize)>,
     abort_call_resume: Option<super::InlineAbortCarrier>,
     built_exc: std::collections::HashSet<OpRef>,
-    context_chained: std::collections::HashSet<OpRef>,
     exit_last_instr_undo: Vec<(usize, isize)>,
     locals_mirror_undo: Vec<FbwLocalsMirrorUndo>,
     frame_vsd_undo: Vec<(usize, usize)>,
@@ -561,7 +531,6 @@ pub fn park_walk_tls() {
             .with(|c| c.take()),
         abort_call_resume: super::FBW_ABORT_CALL_RESUME.with(|c| c.borrow_mut().take()),
         built_exc: FBW_BUILT_EXC.with(|s| std::mem::take(&mut *s.borrow_mut())),
-        context_chained: FBW_CONTEXT_CHAINED.with(|s| std::mem::take(&mut *s.borrow_mut())),
         exit_last_instr_undo: FBW_EXIT_LAST_INSTR_UNDO
             .with(|c| std::mem::take(&mut *c.borrow_mut())),
         locals_mirror_undo: FBW_LOCALS_MIRROR_UNDO.with(|c| std::mem::take(&mut *c.borrow_mut())),
@@ -609,7 +578,6 @@ pub fn restore_walk_tls() {
         .with(|c| c.set(parked.structural_abort_opcode_effects));
     super::FBW_ABORT_CALL_RESUME.with(|c| *c.borrow_mut() = parked.abort_call_resume);
     FBW_BUILT_EXC.with(|s| *s.borrow_mut() = parked.built_exc);
-    FBW_CONTEXT_CHAINED.with(|s| *s.borrow_mut() = parked.context_chained);
     FBW_EXIT_LAST_INSTR_UNDO.with(|c| *c.borrow_mut() = parked.exit_last_instr_undo);
     FBW_LOCALS_MIRROR_UNDO.with(|c| *c.borrow_mut() = parked.locals_mirror_undo);
     FBW_FRAME_VSD_UNDO.with(|c| *c.borrow_mut() = parked.frame_vsd_undo);
