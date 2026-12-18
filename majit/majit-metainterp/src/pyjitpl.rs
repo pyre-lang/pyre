@@ -3073,23 +3073,6 @@ pub type RecordInlineApplicationTraceback = extern "C" fn(i64, i64, i64, i64, i6
 /// so this hook takes a PYTHON pc where the two above take a jitcode one.
 pub type RecordDiscardedLevelTraceback = extern "C" fn(i64, i64, i64);
 
-/// Runtime callback that answers the implicit `__context__` of an exception:
-/// the object its `__context__` slot must hold once the raise is recorded, or
-/// `0` when nothing is to be chained.
-///
-/// `pypy/interpreter/error.py record_context` runs inside the
-/// interpreter's exception dispatch, so an exception whose handler is part of
-/// the trace never reaches it — the same gap the traceback hooks above close
-/// for `record_application_traceback`.  The host owns the execution context
-/// the active exception is read from, so majit keeps only this ABI hook.
-///
-/// It **answers** the value in addition to chaining, because the trace records
-/// the store as a `SetfieldGc` of its own: a call cannot name `w_context` as
-/// its write set here — `make_call_descr_with_effect` rejects a non-trivial raw
-/// descr set minted after `compute_bitstrings` (`effectinfo.py`) — so
-/// without the explicit store the optimizer would answer a later `__context__`
-/// read from its pre-call cache.
-pub type ResolveExceptionContext = extern "C" fn(i64) -> i64;
 /// Runtime callback that names a symbolic residual-call target.
 ///
 /// The translation host owns the path table that minted symbolic function
@@ -3120,7 +3103,6 @@ pub struct HostHooks {
     pub record_application_traceback: Option<RecordApplicationTraceback>,
     pub record_inline_application_traceback: Option<RecordInlineApplicationTraceback>,
     pub record_discarded_level_traceback: Option<RecordDiscardedLevelTraceback>,
-    pub resolve_exception_context: Option<ResolveExceptionContext>,
     pub force_quasi_immutable: Option<crate::quasiimmut::ForceQuasiImmutable>,
     pub get_current_qmut_instance: Option<crate::quasiimmut::GetCurrentQmutInstance>,
     pub symbolic_fnaddr_path_resolver: Option<SymbolicFnaddrPathResolver>,
@@ -3147,7 +3129,6 @@ static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(Host
     record_application_traceback: None,
     record_inline_application_traceback: None,
     record_discarded_level_traceback: None,
-    resolve_exception_context: None,
     force_quasi_immutable: None,
     get_current_qmut_instance: None,
     symbolic_fnaddr_path_resolver: None,
@@ -3201,24 +3182,6 @@ pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
     host_hooks()
         .symbolic_fnaddr_path_resolver
         .and_then(|f| f(fnaddr))
-}
-
-pub fn resolve_exception_context_hook_address() -> *const () {
-    host_hooks()
-        .resolve_exception_context
-        .map_or(std::ptr::null(), |f| f as *const ())
-}
-
-/// Chain `exc_value` through the same host hook the compiled run calls, so the
-/// one-shot recording iteration applies the same effect and reaches the same
-/// value its compiled successors will.  `0` when there is nothing to chain.
-pub fn resolve_exception_context_for_recording(exc_value: i64) -> i64 {
-    if exc_value == 0 {
-        return 0;
-    }
-    host_hooks()
-        .resolve_exception_context
-        .map_or(0, |f| f(exc_value))
 }
 
 pub fn record_application_traceback_hook_address() -> *const () {
