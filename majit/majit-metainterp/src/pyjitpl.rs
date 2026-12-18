@@ -2451,7 +2451,7 @@ pub struct MetaInterp<M: Clone> {
     pub(crate) portal_resume_scratch: crate::jitexc::ContinueRunningNormallyArgs,
     /// Recycled terminal blackhole banks for guard-failure resume.
     /// Capacity reuse for the terminal banks, same role as the CRN scratch.
-    pub(crate) blackhole_terminal_scratch: Option<crate::blackhole::BlackholeTerminalImage>,
+    pub(crate) blackhole_terminal_scratch: Option<Box<crate::blackhole::BlackholeTerminalImage>>,
     pub(crate) tracing: Option<Box<TraceCtx>>,
     /// Taken recorder parked for the compile window. `walk_active_trace_refs`
     /// still forwards its ConstPtrs until intern / drop; `tracing.take()`
@@ -4482,13 +4482,6 @@ impl<M: Clone> MetaInterp<M> {
         io_buffer::io_buffer_commit();
     }
 
-    /// Whether `record_guard_failure_event` reaches its cold `_diag` arm
-    /// (which calls the `on_guard_failure` hook).
-    #[inline(always)]
-    pub(crate) fn guard_failure_diag_enabled(&self) -> bool {
-        self.guard_failure_diag_enabled
-    }
-
     /// `back_edge_poll` splits the total: a failing eval-breaker poll left
     /// machine code because the collector asked for a safepoint, not because
     /// the compiled code assumed something that turned out false. Only the
@@ -6221,6 +6214,23 @@ impl<M: Clone> MetaInterp<M> {
                     .with_jitdriver_sd(idx, |jd| jd.virtualizable_info.clone())
                     .flatten()
             })
+    }
+
+    /// [`Self::virtualizable_info`] without the `Arc` clone: the
+    /// `VirtualizableInfo` stays owned by the driver's
+    /// `JitDriverStaticData.virtualizable_info` in `staticdata`.
+    /// Null when the resolved driver has none.
+    #[inline]
+    pub(crate) fn virtualizable_info_ptr(&self) -> *const VirtualizableInfo {
+        self.resolve_active_jitdriver_sd_with_vinfo()
+            .and_then(|idx| {
+                self.staticdata
+                    .with_jitdriver_sd(idx, |jd| {
+                        jd.virtualizable_info.as_ref().map(std::sync::Arc::as_ptr)
+                    })
+                    .flatten()
+            })
+            .unwrap_or(std::ptr::null())
     }
 
     /// pyjitpl.py `self.jitdriver_sd = jitdriver_sd` parity —
@@ -15471,12 +15481,12 @@ impl<M: Clone> MetaInterp<M> {
     // read off the live deadframe as authoritative; cranelift and wasm record
     // a fail-argument position and supply no operand, so the same index is
     // resolved out of `fail_values` instead.
-    const ST_BUSY_FLAG: u64 = 0x01;
-    const ST_TYPE_MASK: u64 = 0x06;
-    const ST_SHIFT: u32 = 3;
-    const TY_INT: u64 = 0x02;
-    const TY_REF: u64 = 0x04;
-    const TY_FLOAT: u64 = 0x06;
+    pub(crate) const ST_BUSY_FLAG: u64 = 0x01;
+    pub(crate) const ST_TYPE_MASK: u64 = 0x06;
+    pub(crate) const ST_SHIFT: u32 = 3;
+    pub(crate) const TY_INT: u64 = 0x02;
+    pub(crate) const TY_REF: u64 = 0x04;
+    pub(crate) const TY_FLOAT: u64 = 0x06;
 
     /// Green key of the loop a failing guard belongs to.
     ///
@@ -15557,13 +15567,13 @@ impl<M: Clone> MetaInterp<M> {
     /// `compile.py AbstractResumeGuardDescr.must_compile`: the final `else`
     /// arm (`make_a_counter_per_value`) — busy clear, type bits set.
     #[inline]
-    fn status_reads_guard_value(status: u64) -> bool {
+    pub(crate) fn status_reads_guard_value(status: u64) -> bool {
         status & Self::ST_BUSY_FLAG == 0 && status & Self::ST_TYPE_MASK != 0
     }
 
     /// `compile.py` `must_compile`: decode `status` into the jitcounter
     /// hash. `None` is the `ST_BUSY_FLAG` skip.
-    fn guard_status_hash(
+    pub(crate) fn guard_status_hash(
         status: u64,
         descr_addr: usize,
         fail_values: &[i64],
@@ -15719,89 +15729,6 @@ impl<M: Clone> MetaInterp<M> {
             .tick_guard_failure(hash);
         if fired {
             crate::mc_diag_bump(4); // jitcounter FIRED
-        }
-        if fired && crate::majit_log_enabled() {
-            eprintln!(
-                "[jit] must_compile FIRED: key={} descr=0x{:x} jitdriver_sd={}",
-                owning_key, descr_addr, jitdriver_sd
-            );
-        }
-        (fired, owning_key)
-    }
-
-    /// `AbstractResumeGuardDescr.must_compile` on the concrete descr:
-    /// `self.status`, then `jitcounter.tick(hash, increment)` with
-    /// `increment = jitdriver_sd.warmstate.increment_trace_eagerness`.
-    ///
-    /// `jitdriver_sd` is the argument `handle_fail(deadframe, metainterp_sd,
-    /// jitdriver_sd)` received from `execute_assembler` /
-    /// `assembler_call_helper`. `make_jitcell_token` sets
-    /// `outermost_jitdriver_sd` for CALL_ASSEMBLER keepalive
-    /// (`direct_assembler_call`); `must_compile` does not read
-    /// `rd_loop_token`.
-    ///
-    /// The plain `handle_fail` path already selected `ResumeGuardDescr` /
-    /// `ResumeAtPositionDescr`. Forced and loop-version descrs override
-    /// `handle_fail` and never enter this function.
-    ///
-    /// `compile.py AbstractResumeGuardDescr.must_compile` /
-    /// `ResumeGuardDescr.store_hash`: `store_hash` writes
-    /// `hash & ST_SHIFT_MASK` (TY_NONE). That arm uses `status` as the
-    /// jitcounter hash and ignores the guard-value operand and
-    /// `rd_loop_token`. `cpu.get_value_direct` runs only on the
-    /// `make_a_counter_per_value` arm (type bits set and `ST_BUSY_FLAG`
-    /// clear). `deadframe` is the live frame for that arm;
-    /// `guard_value_operand` is the already-decoded word for tests and
-    /// the dense-vector backends.
-    #[inline(never)]
-    pub fn must_compile_resume_guard(
-        &mut self,
-        rgd: &crate::compile::ResumeGuardDescr,
-        fail_values: &[i64],
-        guard_value_operand: Option<i64>,
-        owning_key: u64,
-        jitdriver_sd: usize,
-        deadframe: Option<&majit_backend::DeadFrame>,
-    ) -> (bool, u64) {
-        let descr_addr = rgd as *const crate::compile::ResumeGuardDescr as usize;
-        if rgd.bridge_declined_terminally.load(Ordering::Acquire) {
-            crate::mc_diag_bump(83);
-            return (false, owning_key);
-        }
-        let status = rgd.status.load(Ordering::Acquire);
-        // `compile.py must_compile`: `get_value_direct` only when
-        // type bits set and `ST_BUSY_FLAG` clear.
-        let guard_value_operand =
-            if guard_value_operand.is_none() && Self::status_reads_guard_value(status) {
-                let index = (status >> Self::ST_SHIFT) as usize;
-                deadframe.map(|frame| self.backend.get_value_direct(frame, index))
-            } else {
-                guard_value_operand
-            };
-        let hash =
-            match Self::guard_status_hash(status, descr_addr, fail_values, guard_value_operand) {
-                Some(hash) => hash,
-                None => {
-                    crate::mc_diag_bump(3);
-                    return (false, owning_key);
-                }
-            };
-        // compile.py AbstractResumeGuardDescr.must_compile: increment =
-        // jitdriver_sd.warmstate.increment_trace_eagerness, then
-        // warmrunnerdesc.jitcounter.tick. jitdriver_sd is the
-        // handle_fail argument, not rd_loop_token.outermost_jitdriver_sd.
-        // warmspot.py make_enter_function(jd) already installed the slot.
-        let fired = self
-            .staticdata
-            .with_jitdriver_sd(jitdriver_sd, |jd| {
-                jd.warmstate
-                    .as_ref()
-                    .map(|ws| ws.borrow_mut().tick_guard_failure(hash))
-            })
-            .flatten()
-            .expect("make_enter_function has not run for this jitdriver_sd");
-        if fired {
-            crate::mc_diag_bump(4);
         }
         if fired && crate::majit_log_enabled() {
             eprintln!(
@@ -22679,7 +22606,7 @@ pub struct MetaInterpStaticData {
     string_content_resolver: GilCell<Option<crate::optimizeopt::info::StringContentResolver>>,
     /// history.py `get_const_ptr_for_string(s)` runtime hook.
     string_constant_alloc: GilCell<Option<crate::optimizeopt::info::StringConstantAllocator>>,
-    /// Entries into `make_enter_function`. `must_compile_resume_guard` must
+    /// Entries into `make_enter_function`. `compile::must_compile` must
     /// not increment this.
     #[cfg(test)]
     make_enter_function_calls: AtomicUsize,
@@ -23187,6 +23114,24 @@ impl MetaInterpStaticData {
     /// GilCell borrow ends before return; this method must not run Python, release the GIL, or re-enter the JIT.
     pub fn remove_executing_token(&self, token: &Arc<JitCellToken>) {
         let tokens = unsafe { &mut *self.executing_tokens.get() };
+        // `warmstate.py execute_assembler`: `loop_token` is a stack local, so
+        // removal is stack-ordered; the innermost entry is the last one.
+        if tokens
+            .last()
+            .is_some_and(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
+        {
+            tokens.pop();
+            return;
+        }
+        Self::remove_executing_token_slow(tokens, token);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_executing_token_slow(
+        tokens: &mut Vec<*const JitCellToken>,
+        token: &Arc<JitCellToken>,
+    ) {
         let pos = tokens
             .iter()
             .rposition(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
@@ -37511,27 +37456,28 @@ mod tests {
         fd.store_hash(hash);
         let rgd = crate::compile::resume_guard_from_fail(fd).expect("plain ResumeGuardDescr");
 
+        assert!(!crate::compile::must_compile(
+            rgd,
+            None,
+            &meta.staticdata,
+            &meta.backend,
+            idx0
+        ));
         assert!(
-            !meta
-                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
-                .0
-        );
-        assert!(
-            !meta
-                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
-                .0,
+            !crate::compile::must_compile(rgd, None, &meta.staticdata, &meta.backend, idx0),
             "handle_fail's jitdriver_sd is idx0 (eagerness 8), so two ticks do not fire"
         );
         for _ in 0..5 {
-            assert!(
-                !meta
-                    .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
-                    .0
-            );
+            assert!(!crate::compile::must_compile(
+                rgd,
+                None,
+                &meta.staticdata,
+                &meta.backend,
+                idx0
+            ));
         }
         assert!(
-            meta.must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
-                .0,
+            crate::compile::must_compile(rgd, None, &meta.staticdata, &meta.backend, idx0),
             "eighth tick on handle_fail's jitdriver_sd fires"
         );
         assert!(
@@ -37589,15 +37535,17 @@ mod tests {
         let rgd = crate::compile::resume_guard_from_fail(fd).expect("plain ResumeGuardDescr");
 
         let before = meta.make_enter_function_calls();
-        assert!(
-            !meta
-                .must_compile_resume_guard(rgd, &[], None, 1, idx0, None)
-                .0
-        );
+        assert!(!crate::compile::must_compile(
+            rgd,
+            None,
+            &meta.staticdata,
+            &meta.backend,
+            idx0
+        ));
         assert_eq!(
             meta.make_enter_function_calls(),
             before,
-            "must_compile_resume_guard must not enter make_enter_function"
+            "must_compile must not enter make_enter_function"
         );
     }
 
@@ -37624,7 +37572,7 @@ mod tests {
         meta.staticdata.with_jitdriver_sd_mut(idx0, |jd| {
             jd.warmstate = None;
         });
-        let _ = meta.must_compile_resume_guard(rgd, &[], None, 1, idx0, None);
+        let _ = crate::compile::must_compile(rgd, None, &meta.staticdata, &meta.backend, idx0);
     }
 
     #[test]

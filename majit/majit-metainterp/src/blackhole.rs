@@ -1938,7 +1938,7 @@ impl BlackholeInterpreter {
     ///
     /// Pooled interpreters are registered for the Box lifetime
     /// (`BlackholeInterpBuilder.acquire_interp`).
-    /// `seed_deopt_vinfo_ptr` still stamps a no-token state-field
+    /// Guard-failure deopt still stamps a no-token state-field
     /// `VirtualizableInfo` on every regex frame, and the vable register
     /// scan below then walks the whole chain on every `run()` — O(frames²)
     /// `gc_owns_object` probes per character, against a vtype that is
@@ -1952,8 +1952,8 @@ impl BlackholeInterpreter {
             }
             if !f.virtualizable_info.is_null() {
                 // SAFETY: `virtualizable_info` is the process-owned
-                // `VirtualizableInfo` `seed_deopt_vinfo_ptr` / the
-                // portal stamped; it outlives the drive.
+                // `VirtualizableInfo` stamped at guard-failure deopt or
+                // by the portal; it outlives the drive.
                 let vinfo = unsafe { &*f.virtualizable_info };
                 if vinfo.has_vable_token() {
                     return true;
@@ -3812,7 +3812,7 @@ impl BlackholeTerminalImage {
     /// swaps its three banks with `bh`'s, so the interpreter goes back to the
     /// pool with arrays it can grow into (`setposition` only grows) and the
     /// image owns the run's values.
-    fn store_into(slot: &mut Option<BlackholeTerminalImage>, bh: &mut BlackholeInterpreter) {
+    fn store_into(slot: &mut Option<Box<BlackholeTerminalImage>>, bh: &mut BlackholeInterpreter) {
         match slot {
             Some(img) => {
                 // The acquired pooled interpreter is a GC root over its whole
@@ -3832,7 +3832,7 @@ impl BlackholeTerminalImage {
                 img.op_live = bh.op_live;
                 img.inner_portal = false;
             }
-            None => *slot = Some(Self::take_from(bh)),
+            None => *slot = Some(Box::new(Self::take_from(bh))),
         }
     }
 }
@@ -3915,7 +3915,7 @@ fn handle_jitexception<P: BlackholeInterpPool>(
         &dyn Fn(&JitException) -> Result<(BhReturnType, i64), PortalRunnerFailure>,
     >,
     on_leave_level: Option<&dyn Fn(i64, LevelExit) -> Option<i64>>,
-    terminal_out: Option<&mut Option<BlackholeTerminalImage>>,
+    terminal_out: Option<&mut Option<Box<BlackholeTerminalImage>>>,
 ) -> Result<(Box<BlackholeInterpreter>, i64), JitException> {
     // A bail is not an outcome any portal level can absorb — there is no
     // result to install and no exception to deliver, only a frame the
@@ -4080,7 +4080,10 @@ fn handle_jitexception<P: BlackholeInterpPool>(
         }) => {
             terminal.inner_portal = true;
             if let Some(terminal_out) = terminal_out {
-                *terminal_out = Some(terminal);
+                match terminal_out {
+                    Some(img) => **img = terminal,
+                    None => *terminal_out = Some(Box::new(terminal)),
+                }
             }
             builder.release_chain(Some(bh));
             return Err(exc);
@@ -4114,7 +4117,7 @@ pub fn resume_in_blackhole<P: BlackholeInterpPool>(
     deadframe_exc: i64,
     on_enter_level: Option<&dyn Fn(i64)>,
     on_leave_level: Option<&dyn Fn(i64, LevelExit) -> Option<i64>>,
-    terminal_out: Option<&mut Option<BlackholeTerminalImage>>,
+    terminal_out: Option<&mut Option<Box<BlackholeTerminalImage>>>,
 ) -> JitException {
     let current_exc = BlackholeInterpreter::prepare_resume_from_failure(deadframe_exc);
     run_forever_with_portal(
@@ -4169,7 +4172,7 @@ pub fn run_forever_with_portal<P: BlackholeInterpPool>(
     >,
     on_enter_level: Option<&dyn Fn(i64)>,
     on_leave_level: Option<&dyn Fn(i64, LevelExit) -> Option<i64>>,
-    mut terminal_out: Option<&mut Option<BlackholeTerminalImage>>,
+    mut terminal_out: Option<&mut Option<Box<BlackholeTerminalImage>>>,
 ) -> JitException {
     // `_run_forever`'s `current_exc` is a traced `OBJECTPTR` local: the level
     // callbacks, `release_interp` and `handle_jitexception` between two
@@ -4330,7 +4333,7 @@ pub fn convert_and_run_from_pyjitpl<P: BlackholeInterpPool>(
     last_exc_value: i64,
     raising_exception: bool,
     config: Option<PyjitplBlackholeFrameConfig<'_>>,
-    terminal_out: Option<&mut Option<BlackholeTerminalImage>>,
+    terminal_out: Option<&mut Option<Box<BlackholeTerminalImage>>>,
 ) -> JitException {
     // blackhole.py:1803-1810
     let roots_depth = majit_gc::shadow_stack::resume_ref_roots_depth();

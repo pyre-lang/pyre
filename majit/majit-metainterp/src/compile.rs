@@ -30,6 +30,7 @@ use majit_ir::{
 
 use crate::blackhole::ExceptionState;
 use crate::history::TreeLoop;
+use crate::pyjitpl::{BackendImpl, MetaInterp, MetaInterpStaticData};
 use crate::resume::ResumeStorage;
 use crate::trace_ctx::{InlineFrameEntry, MergePoint, TraceCtx};
 
@@ -1853,6 +1854,64 @@ pub(crate) const STATUS_SHIFT_MASK: u64 = !((1u64 << STATUS_SHIFT) - 1);
 // the helpers (alloc_fail_index, push_vector_info, etc.) and status
 // constants.
 pub use majit_backend::ResumeGuardDescr;
+
+/// `compile.py AbstractResumeGuardDescr.must_compile(self, deadframe,
+/// metainterp_sd, jitdriver_sd)`. `ResumeGuardDescr` is defined in
+/// majit-backend, so the method body lives here with the descr first.
+#[inline]
+pub(crate) fn must_compile(
+    descr: &ResumeGuardDescr,
+    deadframe: Option<&majit_backend::DeadFrame>,
+    metainterp_sd: &MetaInterpStaticData,
+    cpu: &BackendImpl,
+    jitdriver_sd: usize,
+) -> bool {
+    let descr_addr = descr as *const ResumeGuardDescr as usize;
+    if descr.bridge_declined_terminally.load(Ordering::Acquire) {
+        crate::mc_diag_bump(83);
+        return false;
+    }
+    let status = descr.status.load(Ordering::Acquire);
+    // `compile.py must_compile`: `get_value_direct` only when
+    // type bits set and `ST_BUSY_FLAG` clear.
+    let guard_value_operand = if MetaInterp::<()>::status_reads_guard_value(status) {
+        let index = (status >> MetaInterp::<()>::ST_SHIFT) as usize;
+        deadframe.map(|frame| cpu.get_value_direct(frame, index))
+    } else {
+        None
+    };
+    let hash =
+        match MetaInterp::<()>::guard_status_hash(status, descr_addr, &[], guard_value_operand) {
+            Some(hash) => hash,
+            None => {
+                crate::mc_diag_bump(3);
+                return false;
+            }
+        };
+    // compile.py AbstractResumeGuardDescr.must_compile: increment =
+    // jitdriver_sd.warmstate.increment_trace_eagerness, then
+    // warmrunnerdesc.jitcounter.tick. jitdriver_sd is the
+    // handle_fail argument, not rd_loop_token.outermost_jitdriver_sd.
+    // warmspot.py make_enter_function(jd) already installed the slot.
+    let fired = metainterp_sd
+        .with_jitdriver_sd(jitdriver_sd, |jd| {
+            jd.warmstate
+                .as_ref()
+                .map(|ws| ws.borrow_mut().tick_guard_failure(hash))
+        })
+        .flatten()
+        .expect("make_enter_function has not run for this jitdriver_sd");
+    if fired {
+        crate::mc_diag_bump(4);
+    }
+    if fired && crate::majit_log_enabled() {
+        eprintln!(
+            "[jit] must_compile FIRED: descr=0x{:x} jitdriver_sd={}",
+            descr_addr, jitdriver_sd
+        );
+    }
+    fired
+}
 
 /// Create a FailDescr for `num_live` integer values with an auto-assigned
 /// unique fail_index.
