@@ -4442,9 +4442,9 @@ impl<S: JitState> JitDriver<S> {
                 writeback(state, usize::MAX);
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
-                Some(PortalResume::DoneWithThisFrame(Some(
+                Some(PortalResume::DoneWithThisFrame(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
-                )))
+                ))
             }
             // `blackhole.py _exit_frame_with_exception` → the exception
             // escaped every converted frame.  Hand it to the interpreter's own
@@ -4486,16 +4486,13 @@ impl<S: JitState> JitDriver<S> {
                 );
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
-                Some(PortalResume::BailToInterpreter(Some(
+                Some(PortalResume::BailToInterpreter(
                     greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
-                )))
+                ))
             }
             crate::jitexc::JitException::ExitFrameWithExceptionRef(exc) => {
                 let portal = self.dispatch_jitcode();
-                let args = Some(greens_from_blackhole_registers(
-                    portal.as_deref(),
-                    terminal.as_ref(),
-                ));
+                let args = greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref());
                 let Some(resume_pc) = state.deliver_blackhole_exception(exc) else {
                     // `convert_and_run_from_pyjitpl` raises
                     // `ExitFrameWithExceptionRef`; PortalResume does not
@@ -14596,18 +14593,22 @@ fn greens_from_named_registers(
 fn greens_from_blackhole_registers(
     portal_jitcode: Option<&crate::jitcode::JitCode>,
     terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
-) -> ContinueRunningNormallyArgs {
-    let jitcode = portal_jitcode.expect(
-        "ContinueRunningNormally banks need the portal JitCode \
-         (blackhole.py bhimpl_jit_merge_point)",
-    );
-    let terminal = terminal.expect(
-        "ContinueRunningNormally banks need the terminal register file \
-         (blackhole.py bhimpl_jit_merge_point)",
-    );
+) -> Option<ContinueRunningNormallyArgs> {
+    // `blackhole.py _done_with_this_frame` raises `DoneWithThisFrame*` with
+    // no merge-point greens; `warmspot.py handle_jitexception` propagates
+    // that exception and never reads a terminal register image. A rebuilt
+    // jitcode that only `void_return`s publishes none. Missing portal
+    // jitcode is the same gap. `None` greens, matching
+    // `PortalResume::DoneWithThisFrame(None)`: `Some(empty)` would panic in
+    // `green_local_assigns` for a mutable non-pc green.
+    // `ContinueRunningNormally` already holds its six lists on the
+    // exception (`bhimpl_jit_merge_point`) and does not use this helper.
+    let (Some(jitcode), Some(terminal)) = (portal_jitcode, terminal) else {
+        return None;
+    };
     let mut args = ContinueRunningNormallyArgs::default();
     let Some((gi, gr, gf)) = jitcode.merge_point_green_regs() else {
-        return args;
+        return Some(args);
     };
     args.fill_greens_from_named_registers(
         gi,
@@ -14617,7 +14618,7 @@ fn greens_from_blackhole_registers(
         &terminal.registers_r,
         &terminal.registers_f,
     );
-    args
+    Some(args)
 }
 
 fn continue_at_pc(pc: usize) -> PortalResume {
@@ -22012,10 +22013,11 @@ mod tests {
             jc.set_index(0);
             Arc::new(jc)
         };
-        // `void_return` alone raises `DoneWithThisFrameVoid` with no
-        // terminal image; `drive_pending_abort_blackhole` then panics in
-        // `greens_from_blackhole_registers`. A merge point with a green pc
-        // is `bhimpl_jit_merge_point` → `ContinueRunningNormally`.
+        // A merge point with a green pc is `bhimpl_jit_merge_point` →
+        // `ContinueRunningNormally`. `void_return` alone is
+        // `blackhole.py _done_with_this_frame` with no terminal image;
+        // `seeded_ladder_decline_void_return_finishes_done_with_this_frame`
+        // covers that Halt.
         let foreign = {
             let mut b = crate::jitcode::JitCodeBuilder::new();
             b.load_const_i_value(0, 0);
@@ -22093,6 +22095,155 @@ mod tests {
             "a post-start seeded decline must convert the rebuilt framestack \
              (`run_pending_abort_blackhole`) rather than return None for a \
              deadframe re-read; got {resume:?}"
+        );
+        assert!(
+            driver.pending_abort_blackhole_mut().is_none(),
+            "run_pending_abort_blackhole consumes the staged convert image"
+        );
+        assert!(!driver.is_tracing());
+    }
+
+    #[test]
+    fn seeded_ladder_decline_void_return_finishes_done_with_this_frame() {
+        let _test_gil = crate::test_gil();
+        // Same ForeignJitcode decline as
+        // `seeded_ladder_decline_after_start_cancels_from_rebuilt_framestack`,
+        // but the rebuilt root is only `void_return`. That Halt is
+        // `blackhole.py _done_with_this_frame` → `DoneWithThisFrameVoid`
+        // with no terminal register image; `warmspot.py handle_jitexception`
+        // reads no merge-point greens.
+        use majit_ir::resumedata::RebuiltFrame;
+
+        struct SeededDeclineVoidState;
+        impl JitState for SeededDeclineVoidState {
+            type Meta = ();
+            type Sym = ();
+            type Env = ();
+            fn build_meta(&self, _: usize, _: &()) {}
+            fn extract_live(&mut self, _: &()) -> Vec<i64> {
+                vec![0]
+            }
+            fn create_sym(_: &(), _: usize) {}
+            fn is_compatible(&self, _: &()) -> bool {
+                true
+            }
+            fn restore(&mut self, _: &(), _: &[i64]) {}
+            fn collect_jump_args(_: &()) -> Vec<OpRef> {
+                vec![]
+            }
+            fn validate_close(_: &(), _: &()) -> bool {
+                true
+            }
+            fn rebuild_from_resumedata(
+                _: &mut (),
+                fail_arg_types: &[Type],
+                storage: Option<&Arc<crate::resume::ResumeStorage>>,
+            ) -> Option<crate::ResumeDataResult> {
+                assert!(fail_arg_types.is_empty());
+                Some(crate::ResumeDataResult {
+                    frames: vec![RebuiltFrame {
+                        jitcode_index: 1,
+                        pc: 0,
+                        values: vec![],
+                    }]
+                    .into(),
+                    virtualizable_boxes: vec![].into(),
+                    virtualref_values: vec![].into(),
+                    storage: storage.cloned(),
+                    num_failargs: 0,
+                    fail_arg_types: vec![].into(),
+                })
+            }
+        }
+
+        let mut driver = JitDriver::<SeededDeclineVoidState>::new(1);
+        driver
+            .attempt_mut()
+            .meta
+            .finish_setup_descrs_for_jitdrivers();
+        driver.register_descriptor(JitDriverStaticData::new(vec![], vec![("value", Type::Int)]));
+
+        let dispatch = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(0);
+            Arc::new(jc)
+        };
+        let foreign = {
+            let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.void_return();
+            let jc = b.finish();
+            jc.set_index(1);
+            Arc::new(jc)
+        };
+        {
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .push_jitcode(dispatch.clone());
+            driver.attempt().meta.staticdata.push_jitcode(foreign);
+        }
+        driver.install_extracted_portal_jitcode(dispatch);
+
+        let green_key = gk(419);
+        let key = green_key.clone();
+        assert!(matches!(
+            {
+                let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+                driver.attempt_mut().meta.force_start_tracing(
+                    green_key.get_uhash(),
+                    _zbh_pin.save(),
+                    0,
+                    Some((&key.values, &key.types)),
+                    None,
+                    &[Value::Int(0)],
+                )
+            },
+            BackEdgeAction::StartedTracing
+        ));
+        {
+            let ctx = driver.attempt_mut().meta.trace_ctx().unwrap();
+            let guard = ctx.record_guard(OpCode::GuardTrue, &[OpRef::input_arg_int(0)]);
+            ctx.capture_snapshot_for_last_guard(&[], 0, 0);
+            ctx.set_fail_args(guard, &[]);
+        }
+        let jump_boxes =
+            jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
+        driver.attempt_mut().meta.compile_loop(&jump_boxes);
+        let failure = driver
+            .attempt_mut()
+            .meta
+            .run_compiled_detailed(green_key.get_uhash(), &[0])
+            .expect("guard should fail");
+        let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
+        let descr = failure.descr_arc.clone().unwrap();
+        drop(failure);
+
+        let decline_before = crate::mc_diag(84);
+        let no_handoff_before = crate::mc_diag(79);
+        let mut state = SeededDeclineVoidState;
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &fail_values, 0);
+        assert!(
+            crate::mc_diag(84) > decline_before,
+            "the seeded ladder must decline ForeignJitcode after start_bridge_tracing"
+        );
+        assert_eq!(
+            crate::mc_diag(79),
+            no_handoff_before,
+            "cancel-tracing must not fall through to guard_resume_bridge_no_handoff"
+        );
+        assert_eq!(
+            resume,
+            Some(PortalResume::DoneWithThisFrame(None)),
+            "void_return Halt must finish as DoneWithThisFrame(None); got {resume:?}"
         );
         assert!(
             driver.pending_abort_blackhole_mut().is_none(),
