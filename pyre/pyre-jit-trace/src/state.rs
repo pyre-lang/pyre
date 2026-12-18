@@ -662,6 +662,14 @@ pub fn intern_liveness(live_i: &[u8], live_r: &[u8], live_f: &[u8]) -> Option<u1
 /// The `Arc<[u8]>` is a copy. Holders of [`liveness_handle`] see later
 /// `intern_liveness` publishes without taking another snapshot.
 pub fn liveness_info_snapshot() -> std::sync::Arc<[u8]> {
+    let fast = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        sd.finish_setup_done
+            .then(|| sd.liveness_info.snapshot_arc())
+    });
+    if let Some(arc) = fast {
+        return arc;
+    }
     ensure_finish_setup();
     METAINTERP_SD.with(|r| r.borrow().liveness_info.snapshot_arc())
 }
@@ -678,6 +686,13 @@ pub fn liveness_handle() -> majit_metainterp::SharedLiveness {
 /// pyjitpl.py:2236 parity: expose the staticdata `live/` opcode for callers
 /// that need to decode inline liveness offsets from a JitCode.
 pub fn op_live() -> u8 {
+    let fast = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        (sd.finish_setup_done && sd.op_live != u8::MAX).then_some(sd.op_live)
+    });
+    if let Some(v) = fast {
+        return v;
+    }
     ensure_finish_setup();
     METAINTERP_SD.with(|r| r.borrow().op_live)
 }
@@ -804,13 +819,16 @@ pub fn ensure_finish_setup() {
     // `BlackholeInterpBuilder.setup_descrs(asm.descrs)` share one list.
     // This is the single owner; every other path runs this function
     // rather than installing the pool itself.
-    crate::jitcode_runtime::install_global_build_descr_pool();
+    let already = METAINTERP_SD.with(|r| r.borrow().finish_setup_done);
+    if !already {
+        crate::jitcode_runtime::install_global_build_descr_pool();
+        use std::sync::Once;
+        static FRAME_VALUE_COUNT_INIT: Once = Once::new();
+        FRAME_VALUE_COUNT_INIT.call_once(|| {
+            majit_ir::resumedata::set_frame_value_count_fn(frame_value_count_at);
+        });
+    }
     use crate::assembler::ASSEMBLER_STATE;
-    use std::sync::Once;
-    static FRAME_VALUE_COUNT_INIT: Once = Once::new();
-    FRAME_VALUE_COUNT_INIT.call_once(|| {
-        majit_ir::resumedata::set_frame_value_count_fn(frame_value_count_at);
-    });
     let snapshot = ASSEMBLER_STATE.with(|a| {
         let asm = a.borrow();
         let republishes = METAINTERP_SD.with(|r| {
@@ -1177,6 +1195,22 @@ pub fn jitcode_payload_at(jitcode_index: i32) -> Option<std::sync::Arc<crate::Py
         return None;
     }
     let index = jitcode_index as usize;
+    let hit = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        if !sd.finish_setup_done {
+            return None;
+        }
+        sd.jitcodes.get(index).and_then(|entry| {
+            if entry.payload.is_skeleton() {
+                None
+            } else {
+                Some(std::sync::Arc::clone(&entry.payload))
+            }
+        })
+    });
+    if hit.is_some() {
+        return hit;
+    }
     ensure_finish_setup();
     let build_time_len = crate::jitcode_runtime::jitcode_count();
     let needs_reserve = METAINTERP_SD.with(|r| r.borrow().jitcodes.len() < build_time_len);
@@ -1369,47 +1403,66 @@ fn opcode_entry_operand_stack_already_popped(
 /// at that marker misses `pop_slot_color_by_py_pc[CALL]`. The residual
 /// keeps the CALL exact py.
 fn leftover_pop_slot_colors(jitcode_index: i32, jit_pc: usize) -> Vec<(u16, u16)> {
-    if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
-        && let Some(slot) = pjc.op_marker_facts_at(jit_pc)
-    {
-        return slot
-            .leftover_pop_slot_colors
-            .get_or_init(|| {
-                leftover_pop_slot_colors_uncached(jitcode_index, jit_pc).into_boxed_slice()
-            })
-            .to_vec();
+    match pyjitcode_for_jitcode_index(jitcode_index) {
+        Some(pjc) => leftover_pop_slot_colors_from(&pjc, jitcode_index, jit_pc).into_owned(),
+        None => Vec::new(),
     }
-    leftover_pop_slot_colors_uncached(jitcode_index, jit_pc)
+}
+
+fn leftover_pop_slot_colors_from<'a>(
+    pjc: &'a crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: usize,
+) -> std::borrow::Cow<'a, [(u16, u16)]> {
+    if let Some(slot) = pjc.op_marker_facts_at(jit_pc) {
+        let slice = slot.leftover_pop_slot_colors.get_or_init(|| {
+            leftover_pop_slot_colors_uncached(jitcode_index, jit_pc).into_boxed_slice()
+        });
+        return std::borrow::Cow::Borrowed(slice);
+    }
+    std::borrow::Cow::Owned(leftover_pop_slot_colors_uncached_from(
+        pjc,
+        jitcode_index,
+        jit_pc,
+    ))
 }
 
 fn leftover_pop_slot_colors_uncached(jitcode_index: i32, jit_pc: usize) -> Vec<(u16, u16)> {
     let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index) else {
         return Vec::new();
     };
+    leftover_pop_slot_colors_uncached_from(&pjc, jitcode_index, jit_pc)
+}
+
+fn leftover_pop_slot_colors_uncached_from(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: usize,
+) -> Vec<(u16, u16)> {
     // After-pops `-live-` may be re-keyed to fallthrough in
     // `py_exact_by_jit_pc`. Exact-py dests then belong to the next
     // opcode (`STORE_FAST` after `IMPORT_NAME`). GET pops immediately
     // before `jit_pc` still name the popping opcode
     // (`dest_slot_colors_at_jit_pc`).
-    let colors = crate::jitcode_dispatch::dest_slot_colors_at_jit_pc(&pjc, jit_pc);
+    let colors = crate::jitcode_dispatch::dest_slot_colors_at_jit_pc(pjc, jit_pc);
     if !colors.is_empty() {
         return colors.to_vec();
     }
     // Orgpc of the call / ovf: adjacent after-pops `-live-` owns the GET
     // dests (`get_list_of_active_boxes` at `pc - SIZE_LIVE_OP`).
     if pjc.jitcode.can_decode_live_vars(jit_pc, op_live())
-        && let Some(adj) = crate::jitcode_dispatch::preceding_live_marker(&pjc, jit_pc)
-        && resume_pc_is_after_pops(jitcode_index, adj as i32)
+        && let Some(adj) = crate::jitcode_dispatch::preceding_live_marker(pjc, jit_pc)
+        && resume_pc_is_after_pops_from(pjc, jitcode_index, adj as i32)
     {
-        return leftover_pop_slot_colors(jitcode_index, adj);
+        return leftover_pop_slot_colors_from(pjc, jitcode_index, adj).into_owned();
     }
     // After-pops `-live-` is re-keyed to fallthrough, so the exact-py lookup
     // at that marker misses `pop_slot_color_by_py_pc[CALL]`. The residual
     // keeps the CALL exact py. Trailing after-call live is a different
     // marker: dests are dead there, and a residual fallback would name
     // CALL dests as the next opcode's locals.
-    if resume_pc_is_after_pops(jitcode_index, jit_pc as i32) {
-        if let Some(op) = crate::jitcode_dispatch::residual_call_in_opcode(&pjc, jit_pc) {
+    if resume_pc_is_after_pops_from(pjc, jitcode_index, jit_pc as i32) {
+        if let Some(op) = crate::jitcode_dispatch::residual_call_in_opcode(pjc, jit_pc) {
             let colors = pjc.pop_slot_colors_for_jitcode_pc(op.pc);
             if !colors.is_empty() {
                 return colors.to_vec();
@@ -1886,6 +1939,17 @@ fn walk_jitcode_constants_refs_in(
 /// CodeWriter-drained entries. A raw `CodeObject*` is not a key;
 /// resume reconstruct uses `pyjitcode_for_jitcode_index`.
 pub fn pyjitcode_for_code(code: *const ()) -> Option<std::sync::Arc<crate::PyJitCode>> {
+    let hit = METAINTERP_SD.with(|r| {
+        let sd = r.borrow();
+        if !sd.finish_setup_done {
+            return None;
+        }
+        let ptr = sd.compiled_jitcode_lookup(code)?;
+        Some(std::sync::Arc::clone(unsafe { &(*ptr).payload }))
+    });
+    if hit.is_some() {
+        return hit;
+    }
     ensure_finish_setup();
     METAINTERP_SD.with(|r| {
         let sd = r.borrow();
@@ -2424,6 +2488,41 @@ pub fn try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc(
         let float = read_bank(&mut cursor, length_f, all_liveness);
         Some(FrameLivenessRegIndices { int, ref_, float })
     })
+}
+
+/// Ref-bank live colors at a resolved resume pc, written into `out`.
+///
+/// Same walk as [`try_frame_liveness_reg_indices_by_bank_at_with_jitcode_pc`]
+/// `read_bank` for the R bank; Int/Float banks are skipped. Capture only
+/// overlays Ref colors (`publish_frame_array_slots_for_snapshot`).
+pub(crate) fn fill_live_ref_bank_at(
+    payload: &crate::PyJitCode,
+    jit_pc: usize,
+    op_live: u8,
+    all_liveness: &[u8],
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let off = payload.jitcode.get_live_vars_info(jit_pc, op_live);
+    if off + 2 >= all_liveness.len() {
+        return;
+    }
+    let length_i = all_liveness[off] as u32;
+    let length_r = all_liveness[off + 1] as u32;
+    let mut cursor = off + 3;
+    use majit_jitcode::liveness::LivenessIterator;
+    if length_i != 0 {
+        let mut it = unsafe { LivenessIterator::new(cursor, length_i, all_liveness) };
+        while it.next().is_some() {}
+        cursor = it.offset();
+    }
+    if length_r != 0 {
+        let mut it = unsafe { LivenessIterator::new(cursor, length_r, all_liveness) };
+        out.reserve(length_r as usize);
+        while let Some(idx) = it.next() {
+            out.push(idx);
+        }
+    }
 }
 
 /// Post-flip decode entry: `pc` is already the JitCode byte offset (the flip
@@ -3204,29 +3303,49 @@ pub(crate) fn pop_dest_ref_colors(jitcode_index: i32, jit_pc: i32) -> Vec<u16> {
         .collect()
 }
 
+pub(crate) fn pop_dest_ref_colors_from(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: i32,
+) -> Vec<u16> {
+    if jit_pc < 0 {
+        return Vec::new();
+    }
+    leftover_pop_slot_colors_from(pjc, jitcode_index, jit_pc as usize)
+        .iter()
+        .map(|&(_, color)| color)
+        .collect()
+}
+
 /// True when `jit_pc` is the after-pops `-live-` immediately before a call
 /// (`jtransform.py` `handle_regular_call`). Trailing after-call `-live-`
 /// and the opcode-start twin are not this: dest colors are dead there, and
 /// predecessor pcdep still names the locals those colors own.
-pub(crate) fn resume_pc_is_after_pops(jitcode_index: i32, jit_pc: i32) -> bool {
+fn resume_pc_is_after_pops_from(pjc: &crate::PyJitCode, jitcode_index: i32, jit_pc: i32) -> bool {
     if jit_pc < 0 {
         return false;
     }
     let pc = jit_pc as usize;
-    if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
-        && let Some(slot) = pjc.op_marker_facts_at(pc)
-    {
+    if let Some(slot) = pjc.op_marker_facts_at(pc) {
         return *slot
             .resume_pc_is_after_pops
             .get_or_init(|| resume_pc_is_after_pops_uncached(jitcode_index, jit_pc));
     }
-    resume_pc_is_after_pops_uncached(jitcode_index, jit_pc)
+    resume_pc_is_after_pops_uncached_from(pjc, jitcode_index, jit_pc)
 }
 
 fn resume_pc_is_after_pops_uncached(jitcode_index: i32, jit_pc: i32) -> bool {
     let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index) else {
         return false;
     };
+    resume_pc_is_after_pops_uncached_from(&pjc, jitcode_index, jit_pc)
+}
+
+fn resume_pc_is_after_pops_uncached_from(
+    pjc: &crate::PyJitCode,
+    _jitcode_index: i32,
+    jit_pc: i32,
+) -> bool {
     let pc = jit_pc as usize;
     if !pjc.jitcode.can_decode_live_vars(pc, op_live()) {
         return false;
@@ -3234,7 +3353,7 @@ fn resume_pc_is_after_pops_uncached(jitcode_index: i32, jit_pc: i32) -> bool {
     // Opcode-start of a peek residual (`IMPORT_FROM`) is also
     // live-then-residual. Only the marker `handle_regular_call` plants
     // after `emit_popvalue_ref` is after-pops.
-    crate::jitcode_dispatch::after_pops_live_marker_in_opcode(&pjc, pc) == Some(pc)
+    crate::jitcode_dispatch::after_pops_live_marker_in_opcode(pjc, pc) == Some(pc)
 }
 
 /// True when leftover GET dest colors must not invert through predecessor
@@ -3255,24 +3374,44 @@ pub(crate) fn resume_pc_hides_pop_dests(jitcode_index: i32, jit_pc: i32) -> bool
     if jit_pc < 0 {
         return false;
     }
+    match pyjitcode_for_jitcode_index(jitcode_index) {
+        Some(pjc) => resume_pc_hides_pop_dests_from(&pjc, jitcode_index, jit_pc),
+        None => false,
+    }
+}
+
+pub(crate) fn resume_pc_hides_pop_dests_from(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: i32,
+) -> bool {
+    if jit_pc < 0 {
+        return false;
+    }
     let pc = jit_pc as usize;
-    if let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index)
-        && let Some(slot) = pjc.op_marker_facts_at(pc)
-    {
+    if let Some(slot) = pjc.op_marker_facts_at(pc) {
         return *slot
             .resume_pc_hides_pop_dests
             .get_or_init(|| resume_pc_hides_pop_dests_uncached(jitcode_index, jit_pc));
     }
-    resume_pc_hides_pop_dests_uncached(jitcode_index, jit_pc)
+    resume_pc_hides_pop_dests_uncached_from(pjc, jitcode_index, jit_pc)
 }
 
 fn resume_pc_hides_pop_dests_uncached(jitcode_index: i32, jit_pc: i32) -> bool {
-    if resume_pc_is_after_pops(jitcode_index, jit_pc) {
-        return true;
-    }
     let Some(pjc) = pyjitcode_for_jitcode_index(jitcode_index) else {
         return false;
     };
+    resume_pc_hides_pop_dests_uncached_from(&pjc, jitcode_index, jit_pc)
+}
+
+fn resume_pc_hides_pop_dests_uncached_from(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: i32,
+) -> bool {
+    if resume_pc_is_after_pops_from(pjc, jitcode_index, jit_pc) {
+        return true;
+    }
     let pc = jit_pc as usize;
     // `generate_guard(resumepc=orgpc)` (`pyjitpl.py`): the call / ovf is
     // one `SIZE_LIVE_OP` after the after-pops `-live-` (`flatten.py`
@@ -3280,8 +3419,8 @@ fn resume_pc_hides_pop_dests_uncached(jitcode_index: i32, jit_pc: i32) -> bool {
     // still reads that live; dest colors hold the GET dests, not the
     // locals predecessor pcdep names (`registers_r[index]`).
     if pjc.jitcode.can_decode_live_vars(pc, op_live())
-        && let Some(adj) = crate::jitcode_dispatch::preceding_live_marker(&pjc, pc)
-        && resume_pc_is_after_pops(jitcode_index, adj as i32)
+        && let Some(adj) = crate::jitcode_dispatch::preceding_live_marker(pjc, pc)
+        && resume_pc_is_after_pops_from(pjc, jitcode_index, adj as i32)
     {
         return true;
     }
@@ -3292,22 +3431,21 @@ fn resume_pc_hides_pop_dests_uncached(jitcode_index: i32, jit_pc: i32) -> bool {
     // in the same opcode (the trailing after-call `-live-` is the 4th
     // arm) must not hide dests.
     if pjc.jitcode.can_decode_live_vars(pc, op_live())
-        && let Some(after_pops) =
-            crate::jitcode_dispatch::after_pops_live_marker_in_opcode(&pjc, pc)
+        && let Some(after_pops) = crate::jitcode_dispatch::after_pops_live_marker_in_opcode(pjc, pc)
         && after_pops < pc
         && crate::jitcode_runtime::decode_op_at(pjc.jitcode.code.as_slice(), pc)
             .is_some_and(|op| crate::jitcode_dispatch::after_pops_body_opname(op.opname))
     {
         return true;
     }
-    let dests = leftover_pop_slot_colors(jitcode_index, pc);
+    let dests = leftover_pop_slot_colors_from(pjc, jitcode_index, pc);
     if dests.is_empty() {
         return false;
     }
-    let Some(after_pops) = crate::jitcode_dispatch::after_pops_of_trailing_live(&pjc, pc) else {
+    let Some(after_pops) = crate::jitcode_dispatch::after_pops_of_trailing_live(pjc, pc) else {
         return false;
     };
-    leftover_pop_slot_colors(jitcode_index, after_pops) == dests
+    leftover_pop_slot_colors_from(pjc, jitcode_index, after_pops) == dests
 }
 
 /// Operand-stack depth `get_list_of_active_boxes` sees at `jit_pc`.
@@ -3321,6 +3459,32 @@ pub(crate) fn stack_depth_at_resume_live(
     jit_pc: i32,
     published_depth: usize,
 ) -> usize {
+    match pyjitcode_for_jitcode_index(jitcode_index) {
+        Some(pjc) => stack_depth_at_resume_live_from(&pjc, jitcode_index, jit_pc, published_depth),
+        None => published_depth,
+    }
+}
+
+pub(crate) fn stack_depth_at_resume_live_from(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: i32,
+    published_depth: usize,
+) -> usize {
+    if !resume_pc_hides_pop_dests_from(pjc, jitcode_index, jit_pc) {
+        return published_depth;
+    }
+    stack_depth_at_resume_live_hiding(pjc, jitcode_index, jit_pc, published_depth)
+}
+
+/// [`stack_depth_at_resume_live_from`] after
+/// [`resume_pc_hides_pop_dests_from`] has already answered true for `jit_pc`.
+pub(crate) fn stack_depth_at_resume_live_hiding(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    jit_pc: i32,
+    published_depth: usize,
+) -> usize {
     // After-pops and the trailing after-call `-live-` of the same residual
     // (`handle_residual_call`) keep dests in registers, so the vable window
     // is the slots still below those dests (`get_list_of_active_boxes`). At
@@ -3330,21 +3494,14 @@ pub(crate) fn stack_depth_at_resume_live(
     // result is still a register there (`pyopcode.py` `call_function`
     // pushes after `call_args` returns): read the opcode-entry depth at the
     // residual's after-pops marker instead.
-    if !resume_pc_hides_pop_dests(jitcode_index, jit_pc) {
-        return published_depth;
-    }
-    let entry_depth = if resume_pc_is_after_pops(jitcode_index, jit_pc) {
+    let entry_depth = if resume_pc_is_after_pops_from(pjc, jitcode_index, jit_pc) {
         published_depth
     } else {
-        pyjitcode_for_jitcode_index(jitcode_index)
-            .and_then(|pjc| {
-                let marker =
-                    crate::jitcode_dispatch::after_pops_of_trailing_live(&pjc, jit_pc as usize)?;
-                pjc.depth_for_jitcode_pc_pred(marker).map(usize::from)
-            })
+        crate::jitcode_dispatch::after_pops_of_trailing_live(pjc, jit_pc as usize)
+            .and_then(|marker| pjc.depth_for_jitcode_pc_pred(marker).map(usize::from))
             .unwrap_or(published_depth)
     };
-    let n_pops = leftover_pop_slot_colors(jitcode_index, jit_pc as usize).len();
+    let n_pops = leftover_pop_slot_colors_from(pjc, jitcode_index, jit_pc as usize).len();
     entry_depth.saturating_sub(n_pops)
 }
 
@@ -3367,6 +3524,64 @@ pub(crate) fn snapshot_ref_slot_for_reg_color(
         None
     } else {
         Some(slot)
+    }
+}
+
+/// One pcdep row inverted to color → slot for this capture.
+///
+/// `semantic_slot_for_reg_color` walks the row per live color; capture
+/// does that twice per Ref color (`get_list_of_active_boxes`). Colors
+/// are jitcode registers (`c_num_regs_r` fits in a byte). `u16::MAX` is
+/// absent. Stack slots overwrite an earlier local, matching
+/// `stack_match.or(local_match)`.
+pub(crate) fn fill_pcdep_ref_color_slots(
+    nlocals: usize,
+    stack_only: usize,
+    pcdep_entries: &[(u8, u16, u16)],
+    out: &mut [u16; 256],
+) {
+    out.fill(u16::MAX);
+    for &(bank, color, slot) in pcdep_entries {
+        if bank != 1 {
+            continue;
+        }
+        let c = color as usize;
+        if c >= 256 {
+            continue;
+        }
+        let s = slot as usize;
+        if s >= nlocals {
+            if s - nlocals < stack_only {
+                let cur = out[c];
+                // First in-range stack; later stacks keep the first
+                // (`semantic_slot_for_reg_color` `stack_match.is_none()`).
+                if cur == u16::MAX || (cur as usize) < nlocals {
+                    out[c] = slot;
+                }
+            }
+        } else if out[c] == u16::MAX {
+            out[c] = slot;
+        }
+    }
+}
+
+pub(crate) fn snapshot_ref_slot_from_color_table(
+    table: &[u16; 256],
+    hide_dest: &[bool; 256],
+    hide_dest_locals: bool,
+    color: usize,
+) -> Option<usize> {
+    if color >= 256 {
+        return None;
+    }
+    let slot = table[color];
+    if slot == u16::MAX {
+        return None;
+    }
+    if hide_dest_locals && hide_dest[color] {
+        None
+    } else {
+        Some(slot as usize)
     }
 }
 

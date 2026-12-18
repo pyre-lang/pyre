@@ -173,7 +173,13 @@ pub fn trivia_normalized_py_pc_for_jitcode_pc(jitcode_index: i32, pc_word: i32) 
 /// at `pc` (`MIFrame.pc` immediately after the call).
 fn python_call_ending_at(jitcode_index: i32, pc: usize) -> Option<(usize, usize)> {
     let pjc = crate::state::pyjitcode_for_jitcode_index(jitcode_index)?;
-    if pjc.code_ptr.is_null() || crate::state::jitcode_is_transparent_helper(jitcode_index) {
+    python_call_ending_at_on(&pjc, pc)
+}
+
+fn python_call_ending_at_on(pjc: &crate::PyJitCode, pc: usize) -> Option<(usize, usize)> {
+    // `jitcode_is_transparent_helper` requires `code_ptr.is_null()`, so
+    // `code_ptr.is_null() || helper` is `code_ptr.is_null()`.
+    if pjc.code_ptr.is_null() {
         return None;
     }
     let call_pc = pjc.loop_scan().python_call_ending_at(pc)?;
@@ -193,9 +199,8 @@ fn python_call_ending_at(jitcode_index: i32, pc: usize) -> Option<(usize, usize)
 /// stay there so that successor is not skipped
 /// (`blackhole.py` `_copy_data_from_miframe`). Production re-keys only the
 /// trailing `-live-` (`flatten.rs` `pc_run_insn_pos`).
-fn after_call_resume_py_pc(jitcode_index: i32, pc: usize) -> Option<u32> {
-    let pjc = crate::state::pyjitcode_for_jitcode_index(jitcode_index)?;
-    let (_, call_py) = python_call_ending_at(jitcode_index, pc)?;
+fn after_call_resume_py_pc_on(pjc: &crate::PyJitCode, pc: usize) -> Option<u32> {
+    let (_, call_py) = python_call_ending_at_on(pjc, pc)?;
     let code = unsafe { &*pjc.code_ptr };
     if pjc.metadata.py_floor_by_jit_pc.is_empty() {
         return Some(resume_py_pc_after_python_call_empty_floor(code, call_py) as u32);
@@ -260,12 +265,24 @@ pub fn resume_py_pc_for_jitcode_word(jitcode_index: i32, pc_word: i32) -> i32 {
     if pc_word < 0 {
         return trivia_normalized_py_pc_for_jitcode_pc(jitcode_index, pc_word);
     }
-    if let Some(ft) = after_call_resume_py_pc(jitcode_index, pc_word as usize) {
+    match crate::state::pyjitcode_for_jitcode_index(jitcode_index) {
+        Some(pjc) => resume_py_pc_for_jitcode_word_on(&pjc, jitcode_index, pc_word),
+        None => trivia_normalized_py_pc_for_jitcode_pc(jitcode_index, pc_word),
+    }
+}
+
+pub(crate) fn resume_py_pc_for_jitcode_word_on(
+    pjc: &crate::PyJitCode,
+    jitcode_index: i32,
+    pc_word: i32,
+) -> i32 {
+    if pc_word < 0 {
+        return trivia_normalized_py_pc_for_jitcode_pc(jitcode_index, pc_word);
+    }
+    if let Some(ft) = after_call_resume_py_pc_on(pjc, pc_word as usize) {
         return ft as i32;
     }
-    match crate::state::pyjitcode_for_jitcode_index(jitcode_index)
-        .and_then(|pjc| pjc.forward_py_pc_for_jitcode_pc(pc_word as usize))
-    {
+    match pjc.forward_py_pc_for_jitcode_pc(pc_word as usize) {
         Some(twin) => twin as i32,
         None => trivia_normalized_py_pc_for_jitcode_pc(jitcode_index, pc_word),
     }

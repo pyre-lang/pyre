@@ -4688,8 +4688,7 @@ where
                         &mp_green_floats,
                         &mp_green_spec,
                     )
-                    .zip(ctx.has_compiled_targets_fn.as_ref())
-                    .is_some_and(|(key, f)| f(key));
+                    .is_some_and(|key| ctx.has_compiled_targets(key));
                 depth_zero && has_targets
             };
             if should_auto_stamp {
@@ -4980,11 +4979,7 @@ where
                     mp_green_refs.to_vec(),
                     mp_green_floats.to_vec(),
                 );
-                match ctx
-                    .compiled_key_for_greens_fn
-                    .as_ref()
-                    .and_then(|lookup| lookup(&greens))
-                {
+                match ctx.compiled_key_for_greens(&greens) {
                     Some(key) => key == ctx.green_key,
                     None => true,
                 }
@@ -5031,8 +5026,7 @@ where
                     // repeated same-greenkey merge point.
                     let already_compiled_here = ctx
                         .close_green_key_hash()
-                        .zip(ctx.has_compiled_targets_fn.as_ref())
-                        .is_some_and(|(key, f)| f(key));
+                        .is_some_and(|key| ctx.has_compiled_targets(key));
                     // Take the structured key and derive the hash from
                     // it, rather than taking the hash and leaving the
                     // key behind: the merge point this registers is
@@ -5202,10 +5196,7 @@ where
                     return TraceAction::Continue;
                 };
                 let inner_key = inner_key_typed.get_uhash();
-                let already_compiled_here = ctx
-                    .has_compiled_targets_fn
-                    .as_ref()
-                    .is_some_and(|f| f(inner_key));
+                let already_compiled_here = ctx.has_compiled_targets(inner_key);
                 // Producer side of slots 50/67, which count only what
                 // happens once a close has been published. Counted here,
                 // before the branch, so a zero downstream separates "the
