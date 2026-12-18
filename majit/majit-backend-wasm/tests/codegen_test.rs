@@ -2199,39 +2199,89 @@ fn test_int_mul_ovf_fuses_its_adjacent_overflow_guard() {
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
-    let (mut widened, mut i32_result_blocks) = (0usize, 0usize);
+    let (mut widened, mut i32_result_blocks, mut i32_and, mut br_if0, mut br_if1, mut br2) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut seq = Vec::new();
     count_operators(&bytes, |op| match op {
         wasmparser::Operator::I64ExtendI32U => widened += 1,
         wasmparser::Operator::If {
             blockty: wasmparser::BlockType::Type(wasmparser::ValType::I32),
         } => i32_result_blocks += 1,
+        wasmparser::Operator::I32And => i32_and += 1,
+        wasmparser::Operator::I64Ne => seq.push("ne"),
+        wasmparser::Operator::I64Eq => seq.push("eq"),
+        wasmparser::Operator::I64Extend32S => seq.push("extend32"),
+        wasmparser::Operator::BrIf { relative_depth } => {
+            seq.push(if *relative_depth == 0 {
+                br_if0 += 1;
+                "br_if0"
+            } else if *relative_depth == 1 {
+                br_if1 += 1;
+                "br_if1"
+            } else {
+                "br_if"
+            });
+        }
+        wasmparser::Operator::Br { relative_depth } if *relative_depth == 2 => {
+            br2 += 1;
+            seq.push("br2");
+        }
         _ => {}
     });
-    // Both arms of the signed-32 split answer the same one-bit predicate, so
-    // the block yields it and the guard reads it off the stack -- the shape the
-    // add and sub forms already take, and the one every sibling backend takes
-    // by publishing a condition code instead of a stored flag.
-    assert_eq!(i32_result_blocks, 1, "the split yields the guard predicate");
+    // Fit tests are `i64.ne(extend32_s x, x)` + `br_if $slow`, then `br $ok`
+    // when both fit. Cranelift lowers that to `cmp`/`b.ne` instead of
+    // materializing `cset eq` + `and` + `if (result i32)`.
+    assert_eq!(
+        i32_result_blocks, 0,
+        "fused mul must not yield an i32 if-result: {seq:?}"
+    );
+    assert_eq!(
+        i32_and, 0,
+        "fused mul must not AND the two fit bits: {seq:?}"
+    );
     assert_eq!(
         widened, 0,
         "a fused predicate never widens into a flag local"
+    );
+    assert!(
+        br_if0 >= 2 && br2 == 1 && br_if1 >= 1,
+        "signed-32 miss -> $slow, both-fit -> $ok, slow success -> $ok: {seq:?}"
+    );
+    let extend = seq.iter().position(|s| *s == "extend32").expect("fit test");
+    assert!(
+        seq[extend..]
+            .windows(3)
+            .any(|w| w == ["extend32", "ne", "br_if0"]),
+        "each fit test is extend32_s + ne + br_if 0: {seq:?}"
     );
 }
 
 #[test]
 fn test_int_mul_ovf_guard_overflow_inverts_on_both_split_arms() {
     // `GuardOverflow` fails when the multiply did NOT overflow, so the fused
-    // predicate is the inverse of `GuardNoOverflow`'s on both arms of the
-    // signed-32 split: the constant the fast arm yields flips, and the
-    // full-width arm's sign-word comparison flips with it.
-    for (a, b) in [(6_i64, 7_i64), (i32::MAX as i64 + 1, 2)] {
+    // fast path (both operands signed-32) branches to `$fail` and the slow
+    // arm's sign-word comparison is the inverse of `GuardNoOverflow`.
+    for (a, b) in [
+        (6_i64, 7_i64),
+        (i32::MAX as i64, i32::MAX as i64),
+        (i32::MIN as i64, i32::MIN as i64),
+        (i64::MIN, 1),
+        (3_037_000_499, 3_037_000_499),
+        (i32::MAX as i64 + 1, 2),
+    ] {
         assert_eq!(
             execute_ovf_trace_with_guard(OpCode::IntMulOvf, OpCode::GuardOverflow, a, b).0,
             0,
             "{a} * {b} does not overflow, so GuardOverflow exits"
         );
     }
-    for (a, b) in [(i64::MIN, -1_i64), (1_i64 << 62, 3)] {
+    for (a, b) in [
+        (i64::MIN, -1_i64),
+        (-1_i64, i64::MIN),
+        (1_i64 << 32, 1_i64 << 31),
+        (3_037_000_500, 3_037_000_500),
+        (1_i64 << 62, 3),
+    ] {
         assert_eq!(
             execute_ovf_trace_with_guard(OpCode::IntMulOvf, OpCode::GuardOverflow, a, b).0,
             1,
@@ -2242,27 +2292,46 @@ fn test_int_mul_ovf_guard_overflow_inverts_on_both_split_arms() {
 
 #[test]
 fn test_int_mul_ovf_guards_overflow() {
+    // Fast arm (both operands fit i32) cannot overflow i64. Slow arm covers
+    // every pair outside that domain, including i64::MIN * ±1 and products
+    // that fit i64 only after the software smulhi path.
     for (a, b, expected) in [
         (6, 7, 42),
         (-9, -7, 63),
-        (i32::MIN as i64, i32::MIN as i64, 1_i64 << 62),
         (
             i32::MAX as i64,
             i32::MAX as i64,
             (i32::MAX as i64) * (i32::MAX as i64),
         ),
+        (i32::MIN as i64, i32::MIN as i64, 1_i64 << 62),
         (i64::MIN, 1, i64::MIN),
         (i32::MAX as i64 + 1, 2, 1_i64 << 32),
+        (
+            3_037_000_499,
+            3_037_000_499,
+            3_037_000_499i64 * 3_037_000_499,
+        ),
     ] {
-        assert_eq!(execute_ovf_trace(OpCode::IntMulOvf, a, b), (1, expected));
+        assert_eq!(
+            execute_ovf_trace(OpCode::IntMulOvf, a, b),
+            (1, expected),
+            "{a} * {b} must take GuardNoOverflow"
+        );
     }
     for (a, b) in [
+        (1_i64 << 32, 1_i64 << 31),
         (i64::MIN, -1),
+        (-1, i64::MIN),
+        (3_037_000_500, 3_037_000_500),
         (i64::MAX, 2),
         (1_i64 << 62, 3),
         (i32::MAX as i64 + 1, 1_i64 << 32),
     ] {
-        assert_eq!(execute_ovf_trace(OpCode::IntMulOvf, a, b).0, 0);
+        assert_eq!(
+            execute_ovf_trace(OpCode::IntMulOvf, a, b).0,
+            0,
+            "{a} * {b} must overflow"
+        );
     }
 }
 
@@ -2308,6 +2377,43 @@ fn test_int_mul_ovf_emits_signed32_fast_path_and_full_width_fallback() {
         i64_mul > 1,
         "the software full-width overflow fallback must remain in the module"
     );
+}
+
+#[test]
+fn test_int_mul_ovf_unpaired_fit_test_is_br_if_not_if_result() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = vec![
+        make_op(
+            OpCode::IntMulOvf,
+            &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            OpRef::int_op(2),
+            &arena,
+        ),
+        Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
+    ];
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&bytes);
+
+    let (mut i32_result_if, mut i32_and, mut br_if) = (0usize, 0usize, 0usize);
+    count_operators(&bytes, |op| match op {
+        wasmparser::Operator::If {
+            blockty: wasmparser::BlockType::Type(wasmparser::ValType::I32),
+        } => i32_result_if += 1,
+        wasmparser::Operator::I32And => i32_and += 1,
+        wasmparser::Operator::BrIf { .. } => br_if += 1,
+        _ => {}
+    });
+    assert_eq!(
+        i32_result_if, 0,
+        "unpaired mul must not use if (result i32)"
+    );
+    assert_eq!(i32_and, 0, "unpaired mul must not AND the two fit bits");
+    assert!(br_if >= 2, "each operand's signed-32 miss is a br_if");
 }
 
 /// Each guard spills its own fail arguments before it branches to the shared

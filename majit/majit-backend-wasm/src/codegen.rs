@@ -8455,8 +8455,9 @@ fn build_function(
                     OpCode::IntMulOvf => BinOp::I64Mul,
                     _ => unreachable!(),
                 };
-                // Every overflow form leaves its predicate on the stack, so
-                // any of them can hand it straight to an adjacent guard.
+                // Add/sub leave a one-bit predicate on the stack. Mul's fused
+                // form tests signed-32 fit with `br_if` and emits the guard
+                // itself (`FusedEmitted`); unpaired mul still yields the bit.
                 let fused_guard = next_ovf_guard(ops, op_idx);
                 ovf_flag_live = match emit_ovf_binop(
                     &mut sink,
@@ -8466,6 +8467,7 @@ fn build_function(
                     value_types.last_local(),
                     ovf_flag_local,
                     fused_guard.map(|guard| guard.opcode),
+                    fused_guard.map(|guard| (guard, guard_idx, block_exit_depth, guard_dispatch)),
                 ) {
                     OvfFlag::Absent => false,
                     OvfFlag::InLocal => true,
@@ -8479,6 +8481,11 @@ fn build_function(
                             block_exit_depth,
                             guard_dispatch,
                         );
+                        guard_idx += 1;
+                        fused_guard_at = Some(op_idx + 1);
+                        false
+                    }
+                    OvfFlag::FusedEmitted => {
                         guard_idx += 1;
                         fused_guard_at = Some(op_idx + 1);
                         false
@@ -13791,6 +13798,10 @@ enum OvfFlag {
     /// The following guard's failure condition is on the stack as an i32,
     /// ready for `emit_guard_if_exit`.
     FusedCond,
+    /// The overflow op already emitted the fused guard's `$ok`/`$fail` frame
+    /// (`emit_guard_exit_after_fail_block`). The caller only advances
+    /// `guard_idx` and skips the next op.
+    FusedEmitted,
 }
 
 /// The comparison a fused guard makes on the overflow predicate.
@@ -13813,6 +13824,42 @@ fn overflow_failure_cmp(cmp: CmpOp, fused_guard: OpCode) -> CmpOp {
     }
 }
 
+/// `i64.ne(i64.extend32_s(x), x)`: 1 iff `x` is outside signed 32-bit.
+fn emit_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: OpRef) {
+    emit_resolve(sink, value_types, arg);
+    sink.i64_extend32_s();
+    emit_resolve(sink, value_types, arg);
+    sink.i64_ne();
+}
+
+/// Software `smulhi` versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
+fn emit_mul_ovf_high_and_sign(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    op: &Op,
+    value_local_count: u32,
+    result_local: u32,
+) {
+    let high_local = value_local_count + 1;
+    emit_umulhi_to_local(sink, value_types, op, value_local_count, high_local);
+    sink.local_get(high_local);
+    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    sink.i64_const(63);
+    sink.i64_shr_s();
+    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    sink.i64_and();
+    sink.i64_sub();
+    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    sink.i64_const(63);
+    sink.i64_shr_s();
+    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    sink.i64_and();
+    sink.i64_sub();
+    sink.local_get(result_local);
+    sink.i64_const(63);
+    sink.i64_shr_s();
+}
+
 /// Overflow binary op: stores the wrapping result in pos and either leaves the
 /// overflow flag for a following guard or writes it to the scratch local.
 fn emit_ovf_binop(
@@ -13823,6 +13870,7 @@ fn emit_ovf_binop(
     value_local_count: u32,
     ovf_flag_local: u32,
     fused_guard: Option<OpCode>,
+    fused_exit: Option<(&Op, u32, u32, BridgeDispatch<'_>)>,
 ) -> OvfFlag {
     let vi = op.pos().get().raw();
     if OpRef::raw_is_constant(vi) {
@@ -13892,54 +13940,65 @@ fn emit_ovf_binop(
             // every multiplication into a software 64x64->128 product. The
             // exact sign-extension checks preserve the full-width slow path
             // for every value outside that proven-safe domain.
-            // Resolving an operand is the same single `local.get` that reading
-            // a scratch copy of it would be, so the check reads the operands
-            // and the umulhi bank stays the slow arm's alone.
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_extend32_s();
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_eq();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_extend32_s();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_eq();
-            sink.i32_and();
-            // Both arms answer the same one-bit predicate, so the block
-            // yields it rather than each arm storing it: an adjacent guard
-            // reads it off the stack the way the add and sub forms do, and
-            // only an unpaired op pays for the flag local. With no paired
-            // guard the predicate to yield is `GuardNoOverflow`'s -- "it
-            // overflowed" -- which is what that local is defined to hold.
-            let failure_of = fused_guard.unwrap_or(OpCode::GuardNoOverflow);
-            sink.if_(BlockType::Result(ValType::I32));
-            sink.i32_const(i32::from(matches!(failure_of, OpCode::GuardOverflow)));
-            sink.else_();
-
-            // Convert the unsigned high word to the signed high word:
-            // smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a).
-            let high_local = value_local_count + 1;
-            emit_umulhi_to_local(sink, value_types, op, value_local_count, high_local);
-            sink.local_get(high_local);
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_and();
-            sink.i64_sub();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_and();
-            sink.i64_sub();
-            sink.local_get(result_local);
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            apply_cmp(sink, overflow_failure_cmp(CmpOp::I64Ne, failure_of));
-            sink.end();
-            if fused_guard.is_some() {
-                return OvfFlag::FusedCond;
+            //
+            // `i64.eq(extend32_s x, x)` plus `i32.and` plus `if (result i32)`
+            // lowers to `sxtw`/`cmp`/`cset eq` twice, then `and`/`tst`.
+            // `i64.ne` + `br_if` is the same test as `cmp`/`b.ne` without
+            // materializing the bit. A fused overflow guard goes further:
+            // both-fit is no overflow, so the fast path `br`s to `$ok` and
+            // never yields a value; the slow arm's sign-word compare
+            // `br_if`s to `$ok` or falls into the fail body.
+            if let Some((guard, guard_idx, block_exit_depth, dispatch)) = fused_exit {
+                emit_guard_exit_after_fail_block(
+                    sink,
+                    value_types,
+                    guard_idx,
+                    guard,
+                    block_exit_depth,
+                    dispatch,
+                    |sink, value_types| {
+                        sink.block(BlockType::Empty);
+                        emit_not_signed32(sink, value_types, op.arg(0).to_opref());
+                        sink.br_if(0);
+                        emit_not_signed32(sink, value_types, op.arg(1).to_opref());
+                        sink.br_if(0);
+                        if matches!(guard.opcode, OpCode::GuardNoOverflow) {
+                            sink.br(2);
+                        } else {
+                            sink.br(1);
+                        }
+                        sink.end();
+                        emit_mul_ovf_high_and_sign(
+                            sink,
+                            value_types,
+                            op,
+                            value_local_count,
+                            result_local,
+                        );
+                        let success = match guard.opcode {
+                            OpCode::GuardNoOverflow => CmpOp::I64Eq,
+                            OpCode::GuardOverflow => CmpOp::I64Ne,
+                            _ => unreachable!("overflow fusion requires an overflow guard"),
+                        };
+                        apply_cmp(sink, success);
+                        sink.br_if(1);
+                    },
+                );
+                return OvfFlag::FusedEmitted;
             }
+
+            sink.block(BlockType::Result(ValType::I32));
+            sink.block(BlockType::Empty);
+            emit_not_signed32(sink, value_types, op.arg(0).to_opref());
+            sink.br_if(0);
+            emit_not_signed32(sink, value_types, op.arg(1).to_opref());
+            sink.br_if(0);
+            sink.i32_const(0);
+            sink.br(1);
+            sink.end();
+            emit_mul_ovf_high_and_sign(sink, value_types, op, value_local_count, result_local);
+            apply_cmp(sink, CmpOp::I64Ne);
+            sink.end();
             sink.i64_extend_i32_u();
             sink.local_set(ovf_flag_local);
             return OvfFlag::InLocal;
