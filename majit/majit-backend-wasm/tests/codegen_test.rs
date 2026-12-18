@@ -12771,6 +12771,50 @@ fn nursery_malloc_arm_stores(bytes: &[u8]) -> (NurseryArmStores, NurseryArmStore
     (slow, fast)
 }
 
+/// `I64Store` offsets in the `CallMallocNursery` overflow `if` (slow) and `else` (fast).
+fn nursery_malloc_arm_i64_store_offsets(bytes: &[u8]) -> (Vec<u64>, Vec<u64>) {
+    let mut slow = Vec::new();
+    let mut fast = Vec::new();
+    let mut pending_overflow = false;
+    let mut depth = 0i32;
+    let mut arm: Option<bool> = None;
+    count_operators(bytes, |op| match op {
+        wasmparser::Operator::I32GtU => pending_overflow = true,
+        wasmparser::Operator::If { .. } if pending_overflow && arm.is_none() => {
+            pending_overflow = false;
+            arm = Some(false);
+            depth = 1;
+        }
+        wasmparser::Operator::If { .. }
+        | wasmparser::Operator::Block { .. }
+        | wasmparser::Operator::Loop { .. }
+            if arm.is_some() =>
+        {
+            pending_overflow = false;
+            depth += 1;
+        }
+        wasmparser::Operator::Else if arm == Some(false) && depth == 1 => {
+            arm = Some(true);
+        }
+        wasmparser::Operator::End if arm.is_some() => {
+            depth -= 1;
+            if depth == 0 {
+                arm = None;
+            }
+        }
+        wasmparser::Operator::I64Store { memarg } => {
+            pending_overflow = false;
+            match arm {
+                Some(false) => slow.push(memarg.offset),
+                Some(true) => fast.push(memarg.offset),
+                None => {}
+            }
+        }
+        _ => pending_overflow = false,
+    });
+    (slow, fast)
+}
+
 fn tid_gc_store(obj: u32, tid: i64, arena: &CompileArena) -> Op {
     make_op(
         OpCode::GcStore,
@@ -13605,6 +13649,86 @@ fn call_malloc_nursery_without_tid_store_still_zeros_the_header() {
     );
 }
 
+/// A Ref live across `CallMallocNursery` is stored to its home only on the
+/// overflow then-arm (`_build_malloc_slowpath` `_push_all_regs_to_frame`).
+/// The bump else-arm does not collect and must not grow an extra home store.
+#[test]
+fn call_malloc_nursery_site_home_store_is_overflow_arm_only() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let mut plain_tids = std::collections::HashSet::new();
+    plain_tids.insert(53);
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: vec![
+            InputArg::from_type_rc(Type::Ref, 0),
+            InputArg::from_type_rc(Type::Int, 1),
+        ],
+        arg_producers: codegen::arg_producers(&[malloc.clone(), finish.clone()]),
+        arg_inputargs: codegen::arg_inputargs(&[malloc.clone(), finish.clone()]),
+        ops: vec![malloc, finish],
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers {
+            new_fn_ptr: 0x11,
+            new_array_fn_ptr: 0x22,
+            headerless_fn_ptr: 0x55,
+            threadlocal_fn_ptr: 0x66,
+            fmod_fn_ptr: 0,
+            write_real_errno_fn_ptr: 0x77,
+            read_real_errno_fn_ptr: 0x78,
+        },
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: Some(codegen::NurseryAllocParams {
+            free_addr: 0x1000,
+            top_addr: 0x1004,
+            large_threshold: 4096,
+            plain_tids,
+        }),
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
+        ca: codegen::CaParams::default(),
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, _, _) =
+        codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
+    validate_wasm(&bytes);
+    let (slow, fast) = nursery_malloc_arm_stores(&bytes);
+    assert_eq!(fast.i32_off0, 1, "one nursery_free bump store: {fast:?}");
+    assert_eq!(
+        fast.i64_off0, 1,
+        "fast path still zeros the header word: {fast:?}"
+    );
+    assert_eq!(fast.i64, 1, "fast path has no extra home store: {fast:?}");
+    let (slow_offs, fast_offs) = nursery_malloc_arm_i64_store_offsets(&bytes);
+    assert!(
+        slow_offs.contains(&home),
+        "overflow then-arm stores the live Ref at home_ofs {home}: {slow_offs:?} {slow:?}"
+    );
+    assert!(
+        !fast_offs.contains(&home),
+        "fast arm must not store home_ofs {home}: {fast_offs:?}"
+    );
+}
+
 #[test]
 fn inline_nursery_new_does_not_fill_payload() {
     let arena = CompileArena::new();
@@ -14026,6 +14150,74 @@ fn plain_call_before_guard_not_forced_does_not_arm_the_force_descr() {
     assert!(
         stores_force_descr(&may_force),
         "CallMayForce must store jf_force_descr before GuardNotForced"
+    );
+}
+
+/// A Ref live across a collecting residual call is stored to its ordinary
+/// home between the last op before the site and the call (`before_call` /
+/// `_sync_var_to_stack`).
+#[test]
+fn collecting_call_stores_live_ref_home_before_the_call() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let add = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(1), OpRef::const_int(1)],
+        OpRef::int_op(2),
+        &arena,
+    );
+    let call = make_op(
+        OpCode::CallMayForceI,
+        &[OpRef::const_int(42)],
+        OpRef::int_op(3),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let inputargs = [
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = [add, call, finish];
+    let frame =
+        codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(&inputargs, &ops));
+    let home = frame.home_ofs(0);
+    let bytes = build_module_with_write_barrier_target(&inputargs, &ops, 127);
+    validate_wasm(&bytes);
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    let add_at = ops
+        .iter()
+        .rposition(|op| matches!(op, wasmparser::Operator::I64Add))
+        .expect("IntAdd emits i64.add");
+    let call_at = add_at
+        + 1
+        + ops[add_at + 1..]
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    wasmparser::Operator::CallIndirect { .. } | wasmparser::Operator::Call { .. }
+                )
+            })
+            .expect("the residual call follows IntAdd");
+    let stored = ops[add_at + 1..call_at].iter().any(|op| {
+        matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == home
+        )
+    });
+    assert!(
+        stored,
+        "live Ref home_ofs {home} must be stored between IntAdd and the call"
     );
 }
 

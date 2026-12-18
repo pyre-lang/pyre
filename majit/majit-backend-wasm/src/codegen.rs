@@ -399,11 +399,12 @@ impl ValueLocals {
     }
 
     fn local(&self, id: u32) -> u32 {
-        self.by_id
-            .get(id as usize)
-            .copied()
-            .flatten()
+        self.mapped_local(id)
             .unwrap_or_else(|| panic!("wasm value local is unmapped for id {id}"))
+    }
+
+    fn mapped_local(&self, id: u32) -> Option<u32> {
+        self.by_id.get(id as usize).copied().flatten()
     }
 
     fn ty(&self, id: u32) -> ValType {
@@ -1469,9 +1470,11 @@ fn emit_residual_trampoline_call(
     func: OpRef,
     call_args: &[OpRef],
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
     op: &Op,
     home: Option<u32>,
+    frame: FrameGeometry,
 ) -> Result<(), BackendError> {
     if call_args.len() > MAX_CALL_ARGS {
         return Err(BackendError::Unsupported(format!(
@@ -1491,6 +1494,13 @@ fn emit_residual_trampoline_call(
         sink.i64_store(mem64(STATIC_CALL_ARGS_OFS + i as u64 * SLOT_SIZE));
     }
     emit_store_call_result_facts(sink, call_descr_result_facts(op));
+    emit_store_site_homes(
+        sink,
+        value_types,
+        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+        home,
+        frame,
+    );
     emit_push_site(sink, site_gcmap, op_idx);
     emit_jit_call(sink, jit_call);
     if let Some(vi) = home {
@@ -3324,6 +3334,58 @@ fn emit_check_frame_depth(
     sink.end();
 }
 
+/// Publish each live Ref the site's precise map names into its ordinary home.
+///
+/// x86 `regalloc.py` `before_call` / `_sync_var_to_stack` / `save_all_regs`
+/// spill surviving GCREFs to their frame locations before a collecting call.
+/// `x86/assembler.py` `_build_malloc_slowpath` does the same on the nursery
+/// overflow arm (`_push_all_regs_to_frame` before the helper CALL). Wasm
+/// homes are those frame locations. The triple `local.get 0; local.get
+/// <value>; i64.store home_ofs` is stack-neutral, so helper arguments may
+/// already sit on the operand stack.
+///
+/// `homes` is `site_live_homes` / `site_homes[op_idx]`, the same set
+/// [`emit_reload_refs_from_homes`] reloads. Skip constants/NONE, a value
+/// whose local is not yet defined, and `skip_raw` (the site's own result).
+fn emit_store_site_homes(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    homes: &[(u32, u32)],
+    skip_raw: Option<u32>,
+    frame: FrameGeometry,
+) {
+    for &(raw, h) in homes {
+        if Some(raw) == skip_raw {
+            continue;
+        }
+        if OpRef::raw_is_constant(raw) || raw == u32::MAX {
+            continue;
+        }
+        let Some(local) = value_types.mapped_local(raw) else {
+            continue;
+        };
+        sink.local_get(0);
+        sink.local_get(local);
+        if value_types.ty(raw) == ValType::F64 {
+            sink.i64_reinterpret_f64();
+        }
+        sink.i64_store(mem64(frame.home_ofs(h as u64)));
+    }
+}
+
+fn live_failarg_homes(op: &Op, ref_homes: &RefHomes) -> Vec<(u32, u32)> {
+    let mut homes = Vec::new();
+    for arg in live_exit_fail_args(op) {
+        if arg.is_none() || arg.is_constant() {
+            continue;
+        }
+        if let Some(h) = ref_homes.home(arg) {
+            homes.push((arg.raw(), h));
+        }
+    }
+    homes
+}
+
 fn emit_reload_refs_from_homes(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -4023,6 +4085,7 @@ fn conditional_call_typed_sig(op: &Op) -> Option<TypedResidualSig> {
 /// `_emit_call` / `simple_call`: one lowering for CALL and COND_CALL.
 /// Arguments follow the descr `ValType`, the func slot is the table index,
 /// then `call_indirect`. The caller handles the result.
+#[allow(clippy::too_many_arguments)]
 fn emit_typed_residual_call(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -4030,8 +4093,11 @@ fn emit_typed_residual_call(
     params: &[ValType],
     func: OpRef,
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
+    skip_raw: Option<u32>,
     type_idx: u32,
+    frame: FrameGeometry,
 ) {
     for (arg, ty) in args.iter().zip(params) {
         match *ty {
@@ -4060,6 +4126,13 @@ fn emit_typed_residual_call(
     }
     emit_resolve(sink, value_types, func);
     sink.i32_wrap_i64();
+    emit_store_site_homes(
+        sink,
+        value_types,
+        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+        skip_raw,
+        frame,
+    );
     emit_push_site(sink, site_gcmap, op_idx);
     sink.call_indirect(0, type_idx);
 }
@@ -4809,6 +4882,7 @@ fn nursery_header_tid_store(next: &Op, malloc_result: OpRef) -> Option<NurseryTi
 /// (`wasm_jit_alloc_array(type_id, base_size, item_size, length, len_offset)`).
 /// x86 `MallocCondVarsizeSlowPath.generate_body` `push_gcmap`s before the
 /// call; the caller's `emit_reload_refs_from_homes` pops it.
+#[allow(clippy::too_many_arguments)]
 fn emit_alloc_array_helper(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -4820,7 +4894,10 @@ fn emit_alloc_array_helper(
     new_array_fn_ptr: i64,
     residual_type_base: u32,
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
+    skip_raw: Option<u32>,
+    frame: FrameGeometry,
 ) {
     sink.i64_const(type_id);
     sink.i64_const(base_size);
@@ -4828,6 +4905,13 @@ fn emit_alloc_array_helper(
     emit_resolve(sink, value_types, length);
     sink.i64_const(len_offset);
     sink.i32_const(new_array_fn_ptr as i32);
+    emit_store_site_homes(
+        sink,
+        value_types,
+        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+        skip_raw,
+        frame,
+    );
     emit_push_site(sink, site_gcmap, op_idx);
     sink.call_indirect(0, residual_type_base + 5);
 }
@@ -7970,6 +8054,19 @@ fn build_function(
                 // the pop is what the collector sees in the window
                 // before the frame is unrooted. A host-entered loop
                 // still publishes in `execute_token`.
+                //
+                // `pending_finish` copies GNF2's `force_ref_home_indices`
+                // into this exit's gcmap (`_finish_gcmap`). Those slots
+                // are indices; the collector reads their contents. Store
+                // the GNF2 failarg homes before the publish.
+                if let Some(gnf2) = ops[..op_idx]
+                    .iter()
+                    .rev()
+                    .find(|op| op.opcode == OpCode::GuardNotForced2)
+                {
+                    let homes = live_failarg_homes(gnf2, ref_homes);
+                    emit_store_site_homes(&mut sink, value_types, &homes, None, frame);
+                }
                 emit_guard_exit(
                     &mut sink,
                     value_types,
@@ -8233,6 +8330,11 @@ fn build_function(
                 // to test, it is what `store_token_in_vable` emits before a
                 // FINISH so a force arriving while the virtualizable is still
                 // armed can still rebuild a deadframe. Arm, do not test.
+                // `emit_force_arm` publishes home offsets, not contents;
+                // store the failarg homes first so `decoded_force_word` /
+                // `_finish_gcmap` read the current pointers.
+                let homes = live_failarg_homes(op, ref_homes);
+                emit_store_site_homes(&mut sink, value_types, &homes, None, frame);
                 emit_force_arm(
                     &mut sink,
                     value_types,
@@ -9006,6 +9108,13 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     // COND_CALL_N ignores the historical dummy word.
@@ -9019,6 +9128,13 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                 } else if let Some((sig, &type_idx)) =
@@ -9036,8 +9152,11 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        None,
                         type_idx,
+                        frame,
                     );
                     if result_ty.is_some() {
                         sink.drop();
@@ -9055,9 +9174,11 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
                         op,
                         None,
+                        frame,
                     )?;
                 } else {
                     return Err(BackendError::Unsupported(
@@ -9143,6 +9264,13 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        has_result.then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     if has_result {
@@ -9165,8 +9293,11 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        has_result.then_some(vi),
                         type_idx,
+                        frame,
                     );
                     if has_result {
                         widen_direct_call_result(&mut sink, op, *result_ty);
@@ -9184,9 +9315,11 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
                         op,
                         has_result.then_some(vi),
+                        frame,
                     )?;
                 } else {
                     return Err(BackendError::Unsupported(
@@ -9499,6 +9632,13 @@ fn build_function(
                 emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                 sink.i64_const(len_offset);
                 sink.i32_const(alloc.new_array_fn_ptr as i32);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    (!OpRef::raw_is_constant(vi)).then_some(vi),
+                    frame,
+                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 sink.call_indirect(0, base + 5);
                 if !OpRef::raw_is_constant(vi) {
@@ -9606,6 +9746,13 @@ fn build_function(
                     sink.i64_const(0);
                     sink.i64_const(payload);
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -9670,6 +9817,13 @@ fn build_function(
                         sink.i64_sub();
                     }
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                 }
@@ -9745,6 +9899,13 @@ fn build_function(
                     sink.if_(BlockType::Result(ValType::I64));
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 1);
                     emit_reload_frame_if_necessary(
@@ -9776,6 +9937,13 @@ fn build_function(
                 } else {
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 1);
                 }
@@ -9867,7 +10035,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
@@ -9921,7 +10092,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
@@ -9973,7 +10147,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                 }
                 if !OpRef::raw_is_constant(vi) {
@@ -10044,6 +10221,13 @@ fn build_function(
                     sink.i64_const(0);
                     sink.i64_const(payload);
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10105,6 +10289,13 @@ fn build_function(
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10153,6 +10344,13 @@ fn build_function(
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10203,6 +10401,13 @@ fn build_function(
                         sink.i64_sub();
                     }
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                 }
@@ -10375,6 +10580,15 @@ fn build_function(
             // Refs still hold pre-call (from-space) addresses on return, so
             // reload them from the (forwarded) homes after the call.
             opcode if opcode.is_call_assembler() && ca.emit_ca => {
+                let vi = op.pos().get().raw();
+                let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    skip,
+                    frame,
+                );
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
@@ -10385,7 +10599,6 @@ fn build_function(
                     guard_idx,
                     guard_dispatch,
                 );
-                let vi = op.pos().get().raw();
                 let descr = op
                     .getdescr()
                     .expect("CALL_ASSEMBLER op must carry a descriptor");
@@ -10451,6 +10664,13 @@ fn build_function(
                     alloc_scratch_local,
                     alloc_size_local,
                 );
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    skip,
+                    frame,
+                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 emit_ca_push_frame(
                     &mut sink,
@@ -10487,6 +10707,13 @@ fn build_function(
                 sink.unreachable();
                 sink.end();
                 sink.local_get(ca_fi_local);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    skip,
+                    frame,
+                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 sink.call_indirect(0, 0);
                 sink.drop();
@@ -10723,6 +10950,16 @@ fn build_function(
                     };
                     Some(base)
                 };
+                let vi = op.pos().get().raw();
+                let can_collect = call_can_collect(op);
+                let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    skip,
+                    frame,
+                );
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
@@ -10733,8 +10970,6 @@ fn build_function(
                     guard_idx,
                     guard_dispatch,
                 );
-                let vi = op.pos().get().raw();
-                let can_collect = call_can_collect(op);
 
                 // pyjitpl.py `direct_call_release_gil` records CALL_RELEASE_GIL_*
                 // as `[savebox, funcbox] + argboxes[1:]`, so its callee is arg 1
@@ -10780,6 +11015,13 @@ fn build_function(
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
                     // call_indirect(table_index, type_index): table 0, type for arity n.
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        skip,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     if !OpRef::raw_is_constant(vi) {
@@ -10819,6 +11061,13 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     sink.drop();
@@ -10858,8 +11107,11 @@ fn build_function(
                         params,
                         func_ptr_ref,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
+                        skip,
                         type_idx,
+                        frame,
                     );
                     let is_void_op = matches!(
                         op.opcode,
@@ -10916,6 +11168,13 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     read_real_errno(&mut sink);
@@ -10957,9 +11216,11 @@ fn build_function(
                         func_ptr_ref,
                         &arg_refs,
                         &site_gcmap,
+                        &site_homes,
                         op_idx,
                         op,
                         home,
+                        frame,
                     )?;
                     // Mirror the direct path: a trampoline residual call may force and collect.
                     read_real_errno(&mut sink);
