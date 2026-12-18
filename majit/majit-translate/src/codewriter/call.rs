@@ -10215,8 +10215,24 @@ impl CallControl {
             )
         };
         let array_descr: std::sync::Arc<dyn majit_ir::descr::ArrayDescr> =
-            majit_ir::descr::descr_arc_as_array_descr(cached)
+            majit_ir::descr::descr_arc_as_array_descr(cached.clone())
                 .expect("gc_cache._cache_array slot held a non-ArrayDescr Arc");
+        // descr.py get_array_descr: ARRAY.OF Struct always sets
+        // `arraydescr.all_interiorfielddescrs =
+        // heaptracker.all_interiorfielddescrs(...)` then
+        // `init_array_descr`. `get_interiorfield_descr` reaches that
+        // `get_array_descr` first on a miss, so populate here too.
+        // `all_interiorfielddescrs` takes the gc_cache lock itself
+        // (non-reentrant); attach is a separate lock.
+        if array_descr.get_all_interiorfielddescrs().is_none() {
+            let (descrs, _) =
+                all_interiorfielddescrs(self, &elem_name, array_key.clone(), array_descr.clone());
+            if !descrs.is_empty() {
+                majit_ir::descr::gc_cache()
+                    .lock()
+                    .attach_array_interiorfielddescrs(&cached, descrs);
+            }
+        }
         // `descr.py` `get_interiorfield_descr` builds an interior field out of the array
         // descr and the element-struct field descr, so both halves
         // travel — the runtime miss branch has to rebuild the same two.
@@ -27094,6 +27110,65 @@ mod tests {
             .interiorfielddescrof_with_array(1, &spelling, &Some(float), "v", None, None)
             .expect("float interiorfield");
         assert!(!std::sync::Arc::ptr_eq(&d_signed, &d_float));
+    }
+
+    /// A standalone `get_interiorfield_descr` miss calls `get_array_descr`
+    /// first (`descr.py get_interiorfield_descr`). That `get_array_descr`
+    /// must still set `all_interiorfielddescrs` and `init_array_descr`
+    /// (`descr.py get_array_descr` / `heaptracker.py all_interiorfielddescrs`).
+    #[test]
+    fn interiorfielddescrof_first_attaches_all_interiorfielddescrs() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Struct};
+        let elem = "standalone_interior_lookup_first::Slot";
+        let atid = format!("GcArray<{elem}>");
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names([elem.to_string()].into_iter().collect());
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            elem.to_string(),
+            vec![
+                ("head".to_string(), "i64".to_string()),
+                ("tail".to_string(), "*mut PyObject".to_string()),
+            ],
+        );
+        cc.set_struct_fields(registry);
+        let arr = Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+            elem,
+            vec![
+                ("head".into(), LowLevelType::Signed),
+                ("tail".into(), LowLevelType::Address),
+            ],
+        ))));
+        let spelling = Some(atid);
+        let descr = cc
+            .interiorfielddescrof_with_array(0, &spelling, &Some(arr.clone()), "tail", None, None)
+            .expect("interior field descr");
+        let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
+        let array_descr = ifd.array_descr();
+        let interiors = array_descr
+            .get_all_interiorfielddescrs()
+            .expect("descr.py get_array_descr all_interiorfielddescrs");
+        assert_eq!(interiors.len(), 2);
+        let named = interiors
+            .iter()
+            .find(|entry| {
+                entry.as_interior_field_descr().is_some_and(|entry_ifd| {
+                    let stored = entry_ifd.field_descr().field_name();
+                    stored == "tail" || stored.ends_with(".tail")
+                })
+            })
+            .expect("tail in all_interiorfielddescrs");
+        assert!(std::sync::Arc::ptr_eq(&descr, named));
+        let later = cc.arraydescrof_array(&arr);
+        let later_ad = majit_ir::descr::descr_arc_as_array_descr(later)
+            .expect("later arraydescrof ArrayDescr");
+        assert!(
+            std::ptr::addr_eq(
+                std::sync::Arc::as_ptr(&later_ad),
+                array_descr as *const dyn majit_ir::descr::ArrayDescr,
+            ),
+            "later arraydescrof must return the same array Arc"
+        );
     }
 
     #[test]
