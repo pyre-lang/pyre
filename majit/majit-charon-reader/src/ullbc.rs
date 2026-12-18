@@ -2568,7 +2568,12 @@ impl ItemMeta {
                     // (as `closure#N`) so co-located closure envs mint
                     // distinct ClassDefs instead of collapsing their
                     // captured `__pos_N` fields onto one shared row.
-                    if s == "closure" && *disambiguator > 0 {
+                    // `bitflags!` expands `InternalBitFlags` into a
+                    // `const _: ()` module named `_`; two flags types in
+                    // one parent (`MemberFlags: c_int` and `SlotFlags: u16`
+                    // in `cpyext::typeobject`) share that ident and
+                    // disagree on signedness. Keep `_#N` the same way.
+                    if (s == "closure" || s == "_") && *disambiguator > 0 {
                         out.push('#');
                         out.push_str(&disambiguator.to_string());
                     }
@@ -5145,6 +5150,39 @@ mod tests {
         ]));
         assert_eq!(generic.name_path_str(), "core::ptr::null");
         assert_eq!(generic.instantiation(), None);
+    }
+
+    #[test]
+    fn bitflags_anonymous_module_keeps_ident_disambiguator() {
+        let member = item_meta(serde_json::json!([
+            {"Ident": ["pyre_interpreter", 0]},
+            {"Ident": ["cpyext", 0]},
+            {"Ident": ["typeobject", 0]},
+            {"Ident": ["_", 4]},
+            {"Ident": ["InternalBitFlags", 0]}
+        ]));
+        let slot = item_meta(serde_json::json!([
+            {"Ident": ["pyre_interpreter", 0]},
+            {"Ident": ["cpyext", 0]},
+            {"Ident": ["typeobject", 0]},
+            {"Ident": ["_", 5]},
+            {"Ident": ["InternalBitFlags", 0]}
+        ]));
+        assert_eq!(
+            member.name_path_str(),
+            "pyre_interpreter::cpyext::typeobject::_#4::InternalBitFlags"
+        );
+        assert_eq!(
+            slot.name_path_str(),
+            "pyre_interpreter::cpyext::typeobject::_#5::InternalBitFlags"
+        );
+        let first = item_meta(serde_json::json!([
+            {"Ident": ["cpyext", 0]},
+            {"Ident": ["buffer", 0]},
+            {"Ident": ["_", 0]},
+            {"Ident": ["InternalBitFlags", 0]}
+        ]));
+        assert_eq!(first.name_path_str(), "cpyext::buffer::_::InternalBitFlags");
     }
 
     #[test]

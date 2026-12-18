@@ -3501,10 +3501,13 @@ fn code_flags_methods_call_translated_bodies() {
                     fd.has_unstructured_body()
                         && fd.def_id != contains_id
                         && fd.item_meta.name_path_str().ends_with("::<Impl>::contains")
-                        && fd
-                            .item_meta
-                            .name_path_str()
-                            .contains("rustpython_compiler_core::bytecode::_::")
+                        && fd.item_meta.name_path_str().contains(
+                            // Charon `Ident` disambiguator: `_` or `_#N`
+                            // (`consteval.rs` `static_key_segment`) so two
+                            // `bitflags!` `InternalBitFlags` carriers in
+                            // `bytecode` stay distinct.
+                            "rustpython_compiler_core::bytecode::_",
+                        )
                 })
                 .expect("InternalBitFlags impl contains");
             let inner_graph = lower_fun_decl(context, inner_fd)
