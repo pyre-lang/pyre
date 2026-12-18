@@ -11,6 +11,12 @@
 //! flag byte includes `GCFLAG_HAS_SHADOW`, so the stale intern panics in
 //! `find_shadow` instead of copying a recycled header.
 //!
+//! A Ref constant a traced helper bakes into its jitcode is a trace
+//! `ConstPtr` too, and `Trace._refs` hands it to major marking. The
+//! receiver of `EMPTY_DICT_STRATEGY.switch_to_correct_strategy` is such a
+//! constant, so it must name the prebuilt strategy object, which has a GC
+//! header, and not the zero-sized static's own byte-aligned address.
+//!
 //! Do not invoke Cargo from this test: the parent `cargo test` holds the
 //! target directory lock. `CARGO_BIN_EXE_pyre-dynasm` supplies the binary
 //! Cargo already built for this integration test.
@@ -52,12 +58,36 @@ if total != 200:
 print("OK")
 "#;
 
+/// A hot non-str-keyed dict literal traces
+/// `EmptyDictStrategy.switch_to_correct_strategy`; `gc.collect()` runs a
+/// major collection while that trace's constants are live.
+const STRATEGY_RECEIVER_PROGRAM: &str = r#"
+import gc
+
+try:
+    import pypyjit
+    pypyjit.set_param("threshold=20,function_threshold=20")
+except ImportError:
+    pass
+
+for _ in range(200):
+    d = {5: 1}
+    gc.collect()
+if d[5] != 1:
+    raise SystemExit("dict literal")
+print("OK")
+"#;
+
 fn run(label: &str, env: &[(&str, &str)]) -> String {
+    run_program(label, PROGRAM, env)
+}
+
+fn run_program(label: &str, program: &str, env: &[(&str, &str)]) -> String {
     let mut path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     path.push(format!(
         "exec_namespace_constptr_intern_gc_roots_{label}.py"
     ));
-    std::fs::write(&path, PROGRAM).expect("write the program under test");
+    std::fs::write(&path, program).expect("write the program under test");
 
     let mut cmd = Command::new(PYRE);
     cmd.arg(&path);
@@ -90,4 +120,12 @@ fn tiny_nursery_exec_compile_does_not_intern_a_dead_value_slot_no_jit() {
     let mut env = TINY.to_vec();
     env.push(("PYRE_NO_JIT", "1"));
     assert_eq!(run("262k-nojit", &env), "OK");
+}
+
+#[test]
+fn traced_strategy_receiver_constant_survives_major_collection() {
+    assert_eq!(
+        run_program("strategy-receiver", STRATEGY_RECEIVER_PROGRAM, &[]),
+        "OK"
+    );
 }

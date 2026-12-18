@@ -9077,35 +9077,41 @@ pub fn pyre_class_typeidcell_addrs() -> Vec<(&'static str, i64)> {
 /// TypeIdCell address ([`pyre_class_typeidcell_addrs`]) so a Global place
 /// of the cell is `ConstRefAddr` of the prebuilt.
 pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
-    macro_rules! ref_addr {
-        ($key:literal, $($path:tt)::+) => {
-            ($key, &pyre_object::$($path)::+ as *const _ as i64)
+    // A zero-sized strategy static (`EMPTY_DICT_STRATEGY`, ...) is the Rust
+    // spelling of `space.fromcache(StrategyCls)`, the receiver of every
+    // method called on it. That object is the prebuilt GC instance its
+    // `*_REF` holder names, so the row is the holder's address. The ZST's
+    // own address has no GC header and only byte alignment; as a Ref
+    // constant it would reach `IncrementalMiniMarkGC.visit`.
+    macro_rules! fromcache_addr {
+        ($key:literal, $module:ident :: $holder:ident) => {
+            ($key, pyre_object::$module::$holder() as *const _ as i64)
         };
     }
     let mut v = vec![
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::OBJECT_DICT_STRATEGY",
-            dictmultiobject::OBJECT_DICT_STRATEGY
+            dictmultiobject::object_dict_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::EMPTY_DICT_STRATEGY",
-            dictmultiobject::EMPTY_DICT_STRATEGY
+            dictmultiobject::empty_dict_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY",
-            dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY
+            dictmultiobject::empty_kwargs_dict_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::BYTES_DICT_STRATEGY",
-            dictmultiobject::BYTES_DICT_STRATEGY
+            dictmultiobject::bytes_dict_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::UNICODE_DICT_STRATEGY",
-            dictmultiobject::UNICODE_DICT_STRATEGY
+            dictmultiobject::unicode_dict_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "dictmultiobject::INT_DICT_STRATEGY",
-            dictmultiobject::INT_DICT_STRATEGY
+            dictmultiobject::int_dict_strategy_ref
         ),
         // A translated `W_DictObject.dstrategy` holds the address of the
         // non-zero-sized holder, not the zero-sized strategy implementation.
@@ -9141,17 +9147,17 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
             "dictmultiobject::INT_DICT_STRATEGY_REF",
             pyre_object::dictmultiobject::int_dict_strategy_ref() as *const _ as i64,
         ),
-        ref_addr!(
+        fromcache_addr!(
             "identitydict::IDENTITY_DICT_STRATEGY",
-            identitydict::IDENTITY_DICT_STRATEGY
+            identitydict::identity_dict_strategy_ref
         ),
         (
             "identitydict::IDENTITY_DICT_STRATEGY_REF",
             pyre_object::identitydict::identity_dict_strategy_ref() as *const _ as i64,
         ),
-        ref_addr!(
+        fromcache_addr!(
             "kwargsdict::KWARGS_DICT_STRATEGY",
-            kwargsdict::KWARGS_DICT_STRATEGY
+            kwargsdict::kwargs_dict_strategy_ref
         ),
         (
             "kwargsdict::KWARGS_DICT_STRATEGY_REF",
@@ -9162,29 +9168,29 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         // `W_SetObject.strategy` stores the holder below; methods are
         // called on these unit-struct statics
         // (`EmptySetStrategy.get_empty_storage` / `switch_empty_to`).
-        ref_addr!(
+        fromcache_addr!(
             "setobject::OBJECT_SET_STRATEGY",
-            setobject::OBJECT_SET_STRATEGY
+            setobject::object_set_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "setobject::EMPTY_SET_STRATEGY",
-            setobject::EMPTY_SET_STRATEGY
+            setobject::empty_set_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "setobject::INTEGER_SET_STRATEGY",
-            setobject::INTEGER_SET_STRATEGY
+            setobject::integer_set_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "setobject::BYTES_SET_STRATEGY",
-            setobject::BYTES_SET_STRATEGY
+            setobject::bytes_set_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "setobject::ASCII_SET_STRATEGY",
-            setobject::ASCII_SET_STRATEGY
+            setobject::ascii_set_strategy_ref
         ),
-        ref_addr!(
+        fromcache_addr!(
             "setobject::IDENTITY_SET_STRATEGY",
-            setobject::IDENTITY_SET_STRATEGY
+            setobject::identity_set_strategy_ref
         ),
         // `W_SetObject.strategy` holds the holder the same way; `w_set_new`
         // stores `EmptySetStrategy`'s.
@@ -9245,7 +9251,7 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         // runtime identity instead of a cross-block body-`Input`.  The
         // statics are private (callers route through the accessors), so
         // the address is captured through the accessor rather than the
-        // `ref_addr!` `&pyre_object::X` path form.
+        // `&pyre_object::X` path form.
         (
             "noneobject::NONE_SINGLETON",
             pyre_object::w_none() as usize as i64,
@@ -11989,27 +11995,27 @@ mod tests {
         );
         assert_eq!(
             bindings["setobject::EMPTY_SET_STRATEGY"],
-            &pyre_object::setobject::EMPTY_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::empty_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["setobject::OBJECT_SET_STRATEGY"],
-            &pyre_object::setobject::OBJECT_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::object_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["setobject::INTEGER_SET_STRATEGY"],
-            &pyre_object::setobject::INTEGER_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::integer_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["setobject::BYTES_SET_STRATEGY"],
-            &pyre_object::setobject::BYTES_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::bytes_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["setobject::ASCII_SET_STRATEGY"],
-            &pyre_object::setobject::ASCII_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::ascii_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["setobject::IDENTITY_SET_STRATEGY"],
-            &pyre_object::setobject::IDENTITY_SET_STRATEGY as *const _ as i64
+            pyre_object::setobject::identity_set_strategy_ref() as *const _ as i64
         );
         assert_eq!(
             bindings["stack_check::PYRE_STACKTOOBIG"],
@@ -12019,6 +12025,44 @@ mod tests {
             bindings["pyobject::OBJECT_LAYOUT"],
             pyre_object::object_layout_static_addr() as i64
         );
+    }
+
+    /// A zero-sized strategy static's row is its `*_REF` holder, the
+    /// prebuilt `space.fromcache(StrategyCls)` GC object. A receiver
+    /// constant baked from the ZST's own address has no GC header, and
+    /// major marking reads one.
+    #[test]
+    fn jit_static_ref_addrs_zst_strategy_rows_name_their_holder() {
+        let bindings: HashMap<&'static str, i64> = jit_static_ref_addrs().into_iter().collect();
+        let zst_rows = [
+            "dictmultiobject::OBJECT_DICT_STRATEGY",
+            "dictmultiobject::EMPTY_DICT_STRATEGY",
+            "dictmultiobject::EMPTY_KWARGS_DICT_STRATEGY",
+            "dictmultiobject::BYTES_DICT_STRATEGY",
+            "dictmultiobject::UNICODE_DICT_STRATEGY",
+            "dictmultiobject::INT_DICT_STRATEGY",
+            "identitydict::IDENTITY_DICT_STRATEGY",
+            "kwargsdict::KWARGS_DICT_STRATEGY",
+            "setobject::OBJECT_SET_STRATEGY",
+            "setobject::EMPTY_SET_STRATEGY",
+            "setobject::INTEGER_SET_STRATEGY",
+            "setobject::BYTES_SET_STRATEGY",
+            "setobject::ASCII_SET_STRATEGY",
+            "setobject::IDENTITY_SET_STRATEGY",
+        ];
+        for name in zst_rows {
+            let holder = format!("{name}_REF");
+            assert_eq!(
+                bindings.get(name),
+                bindings.get(holder.as_str()),
+                "{name} must bind the address of its holder {holder}"
+            );
+            assert_eq!(
+                bindings[name] as usize % std::mem::align_of::<usize>(),
+                0,
+                "{name} is not word-aligned"
+            );
+        }
     }
 
     #[test]
