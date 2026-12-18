@@ -297,7 +297,8 @@ impl ValueLocals {
         // identity at the wasm-local boundary: an SSA alias can share
         // its source local for its whole lifetime. Ref homes remain value-id
         // based below, so an aliased Ref that needs a distinct force/resume
-        // home still mirrors this shared local into that home after the op.
+        // home is written from this shared local at the next collecting
+        // site's `emit_store_site_homes`.
         // LABEL args are mutable phi locations in this backend: terminal JUMP
         // rebinds them on every iteration. Never coalesce either side with a
         // label local, because two equal values at SAME_AS can diverge after
@@ -2439,8 +2440,20 @@ impl ParkedGcmaps {
     }
 }
 
+/// CALL-range helpers whose emission arms never invoke a callee.
+/// `CheckMemoryError` is an inline null/exit test (`assembler.py`
+/// `genop_discard_check_memory_error`); `RecordKnownResult` is optimizer
+/// metadata and emits nothing. Shared with [`has_trampoline_calls`].
+fn call_emits_no_callee(opcode: OpCode) -> bool {
+    matches!(opcode, OpCode::CheckMemoryError | OpCode::RecordKnownResult)
+}
+
+/// Residual call, malloc, or CALL_ASSEMBLER that can collect. Excludes
+/// [`call_emits_no_callee`]: those opcodes sit in the CALL range and
+/// `call_can_collect` conservatively answers true without a descr, but
+/// neither arm is a safepoint.
 fn collecting_site(op: &Op) -> bool {
-    (op.opcode.is_call() && call_can_collect(op))
+    (op.opcode.is_call() && !call_emits_no_callee(op.opcode) && call_can_collect(op))
         || op.opcode.is_malloc()
         || op.opcode.is_call_assembler()
 }
@@ -4521,10 +4534,7 @@ fn has_trampoline_calls(inputargs: &[InputArgRc], ops: &[Op], emit_ca: bool) -> 
         // CALL arm, lowering it directly to the callee-loop table slot. It
         // therefore never uses the residual trampoline.
         opcode if opcode.is_call_assembler() && emit_ca => false,
-        // These live in resoperation's CALL range for effect classification,
-        // but neither emission arm calls anything: CheckMemoryError is an
-        // inline null/exit test and RecordKnownResult is optimizer metadata.
-        OpCode::CheckMemoryError | OpCode::RecordKnownResult => false,
+        opcode if call_emits_no_callee(opcode) => false,
         // Every residual CALL uses the trampoline unless its exact lowering
         // predicate supplies an i64, typed float, or true-void helper ABI.
         _ if op.opcode.is_call() => {
@@ -14283,6 +14293,108 @@ mod tests {
         assert!(
             at_label.is_empty(),
             "LABEL is not a collecting site: {at_label:?}"
+        );
+        assert_eq!(
+            at_malloc,
+            vec![(0, h0)],
+            "the malloc site map names the LABEL arg that site stores"
+        );
+    }
+
+    #[test]
+    fn site_map_skips_check_memory_error_between_def_and_collect() {
+        // CheckMemoryError sits in the CALL range and has no descr, so
+        // call_can_collect is true, but the arm is an inline null test, not
+        // a safepoint (`assembler.py` genop_discard_check_memory_error).
+        // Dating and the interned map must skip it and use the next real
+        // collecting site (CallMayForceN here).
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let check = Op::new(OpCode::CheckMemoryError, &[rb(OpRef::ref_op(1))]);
+        let force = Op::new(
+            OpCode::CallMayForceN,
+            &[rb(OpRef::const_int(2)), rb(OpRef::ref_op(1))],
+        );
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+        let ops = vec![malloc, check, force, finish];
+        assert!(collecting_site(&ops[0]));
+        assert!(!collecting_site(&ops[1]));
+        assert!(collecting_site(&ops[2]));
+        assert!(!collecting_site(&Op::new(OpCode::RecordKnownResult, &[])));
+        let inputargs: &[InputArgRc] = &[];
+        let liveness = HomeLiveness::collect_with_regions(inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(1),
+            2,
+            "r1 is dated at CallMayForceN, not at CheckMemoryError"
+        );
+        assert!(
+            !store_at.stored_before(1, 1),
+            "CheckMemoryError does not store r1"
+        );
+        assert!(
+            store_at.stored_before(1, 2),
+            "CallMayForceN is the first collecting site after def"
+        );
+        let ref_homes = RefHomes::collect(inputargs, &ops, true, &[], &[]);
+        let h1 = ref_homes
+            .home(OpRef::ref_op(1))
+            .expect("r1 lives across CallMayForceN");
+        let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        let at_force = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
+        assert!(
+            at_check.is_empty(),
+            "CheckMemoryError must intern no map: {at_check:?}"
+        );
+        assert_eq!(at_force, vec![(1, h1)]);
+    }
+
+    #[test]
+    fn site_map_skips_check_memory_error_between_label_and_collect() {
+        // JUMP fall-through skips the resume loader. A CheckMemoryError
+        // between LABEL and the first malloc is not that malloc's
+        // `before_call` store, so the LABEL overlay must date at the malloc.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let label = Op::new(OpCode::Label, &[rb(p0)]);
+        let check = Op::new(OpCode::CheckMemoryError, &[rb(OpRef::const_int(1))]);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+        let ops = vec![label, check, malloc, finish];
+        assert!(!collecting_site(&ops[1]));
+        assert!(collecting_site(&ops[2]));
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let liveness = HomeLiveness::collect_with_regions(&inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(&inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(0),
+            0,
+            "entry loader still dates inputs at 0"
+        );
+        assert!(
+            !store_at.stored_before(0, 1),
+            "CheckMemoryError is not the first collecting site after LABEL"
+        );
+        assert!(
+            store_at.stored_before(0, 2),
+            "the malloc after CheckMemoryError stores the LABEL arg"
+        );
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
+        assert!(
+            at_check.is_empty(),
+            "CheckMemoryError must intern no map: {at_check:?}"
         );
         assert_eq!(
             at_malloc,
