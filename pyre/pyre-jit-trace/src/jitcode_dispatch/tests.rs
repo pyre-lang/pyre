@@ -7208,6 +7208,98 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
     });
 }
 
+/// Reconstructed numbered helper (`helper_call_entry == Unavailable`) walking
+/// `call_trace` / `gettrace`. `helper_subwalk_level` must push CallEntry at
+/// the CALL so `jit.promote(w_tracefunc)` records, matching
+/// `executioncontext.py gettrace` / `call_trace` under a looked-inside
+/// `call_function` (`functional.py W_Filter.next_w`).
+#[test]
+fn call_trace_gettrace_promote_under_reconstructed_numbered_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let (_call_trace_idx, _arg_classes, _result_type, generated) = call_trace_generated_layout();
+    with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
+        let python_index = install_python_resume_jitcode();
+        let helper_index = install_live_only_helper_jitcode();
+        let live_pc = 0;
+        let call_pc = 3;
+        session
+            .borrow_mut()
+            .framestack
+            .push(numbered_helper_level(vec![numbered_helper_parent(
+                python_index,
+                live_pc,
+            )]));
+        assert_eq!(
+            session.borrow().helper_chain(),
+            HelperChain::Numbered,
+            "reconstructed helper is a numbered Section with a Python parent"
+        );
+        assert!(
+            matches!(
+                session
+                    .borrow()
+                    .framestack
+                    .last()
+                    .unwrap()
+                    .helper_call_entry,
+                HelperCallEntry::Unavailable
+            ),
+            "reconstructed helper has no stored CALL-entry collapse"
+        );
+        wc.fbw_mode.inline_subwalk = true;
+        wc.fbw_mode.transparent_helper_subwalk = true;
+        wc.fbw_mode.transparent_helper_jitcode_index = Some(helper_index as usize);
+        let level =
+            super::resume_snapshot::helper_subwalk_level(wc, call_pc, HelperReturn::CalleePrologue)
+                .expect("CalleePrologue under numbered helper")
+                .expect("must push CallEntry so gettrace's promote can record");
+        assert_eq!(
+            level.resume,
+            HelperResume::CallEntry,
+            "CalleePrologue under numbered helper resumes at the CALL"
+        );
+
+        let walk = super::inline_call::walker_inline_execute_frame_call_trace(
+            wc,
+            call_pc,
+            callee_ec,
+            callee_frame,
+            ec,
+            frame_ptr,
+        );
+        let ops: Vec<_> = wc.trace_ctx.ops().iter().map(|op| op.opcode).collect();
+        let dump = format!("recorded={ops:?} generated={generated:?}");
+        walk.unwrap_or_else(|err| {
+            panic!(
+                "gettrace promote under reconstructed numbered helper must record, got {err:?}; {dump}"
+            );
+        });
+        assert!(
+            !residual_call_in_opcodes(&ops),
+            "unarmed call_trace must not residualize a helper call: {dump}"
+        );
+        let guard_value_consts: Vec<OpRef> = wc
+            .trace_ctx
+            .ops()
+            .iter()
+            .filter(|op| op.opcode == majit_ir::OpCode::GuardValue)
+            .filter_map(|op| {
+                let args = op.getarglist();
+                (args.len() >= 2).then_some(args[1].to_opref())
+            })
+            .collect();
+        let guard_value_null = guard_value_consts.iter().any(|&cst| {
+            wc.trace_ctx.const_type(cst) == Some(Type::Ref)
+                && wc.trace_ctx.const_value(cst) == Some(0)
+        });
+        assert!(
+            guard_value_null,
+            "gettrace must record GUARD_VALUE of ConstPtr(NULL) w_tracefunc: {dump}"
+        );
+        let _ = frame_ptr;
+    });
+}
+
 /// A transparent helper whose return is not the CALL's result
 /// (`HelperReturn::CalleePrologue`, or a `'v'` boxed descent and every
 /// helper below it: `FbwWalkMode::call_entry_helper_chain`) is not latched
@@ -16322,6 +16414,7 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
     }
 }
 
+#[cfg(feature = "pyre-module")]
 #[test]
 fn simplequeue_put_jitcode_has_no_getsubstruct_on_the_queue() {
     // `rthread.py` `Lock.acquire` is ordinary RPython that calls

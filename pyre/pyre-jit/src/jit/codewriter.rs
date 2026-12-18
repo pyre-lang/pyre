@@ -19931,6 +19931,46 @@ impl CodeWriter {
                 );
             }
         }
+        // Exact-key every Python CALL. `depth_after_residual_for_jitcode_pc`
+        // is exact-marker then predecessor-op-start; an `inline_call` sitting
+        // inside a Python opcode is neither, so a root inject would miss the
+        // post-call stack `capture_resumedata` recorded after the CALL
+        // (`pyjitpl.py` `get_list_of_active_boxes(in_a_call=True)`).
+        // Continuation entries already upserted `[call_pc, marker]` with
+        // their synthetic `entry.depth`; skip those.
+        let static_depth = pyre_jit_trace::state::liveness_for(code as *const _).depth_at_py_pc();
+        for op in pyre_jit_trace::jitcode_runtime::decoded_ops(&jitcode.code) {
+            if !pyre_jit_trace::jitcode_runtime::is_python_call_jit_op(op.opname) {
+                continue;
+            }
+            if depth_after_residual_marker_by_jit_pc
+                .binary_search_by_key(&op.pc, |&(off, _)| off)
+                .is_ok()
+            {
+                continue;
+            }
+            let py = if let Ok(i) =
+                block_head_py_by_jit_pc.binary_search_by_key(&op.pc, |&(off, _)| off)
+            {
+                block_head_py_by_jit_pc[i].1 as usize
+            } else if let Some(py) =
+                pyre_jit_trace::pyjitcode::exact_py_pc_for_jitcode_pc(&py_exact_by_jit_pc, op.pc)
+            {
+                py as usize
+            } else if let Some((_, py)) =
+                pyre_jit_trace::pyjitcode::floor_segment_for_jitcode_pc(&py_floor_by_jit_pc, op.pc)
+            {
+                py as usize
+            } else {
+                0
+            };
+            let ft = pyre_jit_trace::pyjitpl::semantic_fallthrough_pc(code, py);
+            Self::upsert_predecessor_twin(
+                &mut depth_after_residual_marker_by_jit_pc,
+                op.pc,
+                static_depth.get(ft).copied(),
+            );
+        }
         inline_call_continuations.sort_unstable_by_key(|&(pc, _)| pc);
         let metadata = PyJitCodeMetadata {
             inline_call_continuations,

@@ -3280,10 +3280,9 @@ impl FailDescr for ResumeGuardCopiedDescr {
     /// condition chain, which a sharer does not inherit from its donor.  A
     /// copied descr always answers `false`, and that is correct twice over.
     /// A poll guard can never be the *sharer*: sharing requires
-    /// `!op.has_descr() && op.rd_resume_position < 0` (optimizer.rs
-    /// `emit_guard_operation`, mirrored in optimizeopt/mod.rs), whereas the
-    /// poll is emitted by `close_loop_args_at` through `generate_guard`,
-    /// which captures resume data and so always carries a resume position.
+    /// `!op.has_descr()` (optimizer.py `emit_guard_operation`, mirrored
+    /// in optimizer.rs / optimizeopt/mod.rs). The poll is emitted by
+    /// `close_loop_args_at` through `generate_guard`.
     /// And when a poll guard is the *donor*, the sharer is some descrless
     /// optimizer-created follow-up guard that is not itself a poll, so
     /// reading through `prev` would misreport it as one.

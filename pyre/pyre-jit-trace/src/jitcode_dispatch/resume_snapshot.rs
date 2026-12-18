@@ -4919,7 +4919,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
     };
     Ok(InlineParentFrame {
         jitcode_index,
-        call_jitcode_pc: None,
+        call_jitcode_pc: Some(call_jit_pc),
         resume_pc: Some(resume_marker_jit_pc),
         call_stack_overrides: Vec::new(),
         blackhole: capture_inline_parent_blackhole(ctx, jitcode_index, call_jit_pc),
@@ -5076,7 +5076,9 @@ pub(crate) fn publish_helper_outer_call_image<Sym: WalkSym>(
 /// is pushed as [`HelperResume::Unresumable`] so its guards are refused rather
 /// than numbered at the enclosing helper's position.
 /// A Converted helper under a numbered chain is [`HelperResume::CallEntry`]
-/// at that CALL; a CalleePrologue helper there pushes no level.
+/// at that CALL. A CalleePrologue helper there is the same CallEntry when
+/// the numbered helper can pause at the CALL; otherwise it pushes no
+/// level so a stored `helper_call_entry` can still collapse.
 pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     call_jit_pc: usize,
@@ -5088,16 +5090,31 @@ pub(crate) fn helper_subwalk_level<Sym: WalkSym>(
             HelperChain::Numbered => {
                 // `pyframe.py execute_frame` has no JitCode. A callee
                 // prologue (`executioncontext.py call_trace` /
-                // `gettrace`) under a numbered helper — `space.index`
+                // `gettrace`) under a numbered helper — reconstructed
+                // `call_function_1` resuming mid-body, or `space.index`
                 // looking inside `__index__` from `get_and_call_function`
-                // — must not become `Unresumable`. That refuses every
+                // — must not become `Unresumable` when the CALL-entry
+                // image cannot be built. That refuses every
                 // `jit.promote(w_tracefunc)` guard (`callee_inline_unsupported`)
-                // and aborts the enclosing loop. Skip the level so guards
-                // number the enclosing chain and resume at the CALL
+                // and aborts the enclosing loop.
+                //
+                // When the numbered helper can pause at this CALL
+                // (`compute_paused_helper_call_entry_frame`), push
+                // CallEntry so the promote numbers that CALL
                 // (`HelperReturn::CalleePrologue` / `HelperResume::CallEntry`;
-                // `pyjitpl.py` `_opimpl_inline_call1`).
+                // `pyjitpl.py` `_opimpl_inline_call1`). A reconstructed
+                // helper walk stores `helper_call_entry == Unavailable`,
+                // so skipping the level and collapsing through
+                // `numbered_helper_guard_resume` cannot record it.
+                //
+                // When that image cannot be built, skip the level so
+                // guards number the enclosing chain and resume at the
+                // CALL via a stored `helper_call_entry` (forward numbered
+                // helpers).
                 if ret == HelperReturn::CalleePrologue {
-                    None
+                    compute_paused_helper_call_entry_frame(ctx, call_jit_pc, ret)
+                        .ok()
+                        .map(HelperLevel::call_entry)
                 } else if ret.resumes_at_call_entry() {
                     Some(
                         compute_paused_helper_call_entry_frame(ctx, call_jit_pc, ret)
@@ -5417,12 +5434,17 @@ fn python_resume_frame(frame: &InlineParentFrame) -> bool {
 ///
 /// Converted helper entry (`compute_inline_helper_call_entry_frame`) stores
 /// the opcode-start `-live-` (`collapsed_parent_resume_marker`) so a
-/// success-path guard re-executes the CALL. Exception resume of that same
-/// image would skip that leading `-live-` onto the call itself and miss the
-/// trailing catch. Recollect `get_list_of_active_boxes(in_a_call=True)` from
-/// this frame's paused Python banks at the post-call marker. The portal
-/// uses `collect_outer_active_boxes` (`compute_inline_caller_frame`); an
-/// inlined callee uses `collect_callee_active_boxes`
+/// success-path guard re-executes the CALL, and records that CALL in
+/// `call_jitcode_pc`. Abort still prefers `blackhole.resume_pc` (the CALL's
+/// `next_pc`, `_setup_return_value_*`); `paused_parent_resume_pc` uses the
+/// same CALL coordinate only when that capture missed. Exception resume of
+/// an opcode-start image would skip that leading `-live-` onto the call
+/// itself and miss the trailing catch. Recollect
+/// `get_list_of_active_boxes(in_a_call=True)` from this frame's paused
+/// Python banks at the post-call marker. Helper sections stay at their
+/// numbered pc: they are not Python parents (`python_resume_frame`). The
+/// portal uses `collect_outer_active_boxes` (`compute_inline_caller_frame`);
+/// an inlined callee uses `collect_callee_active_boxes`
 /// (`compute_nested_inline_caller_frame`). The innermost Python parent
 /// reads the MIFrame bound at helper entry; an ancestor keeps its own
 /// banks. Holes stay holes: filling them from `CalleeLocalsShadow` mixes
@@ -5434,15 +5456,18 @@ fn parent_frame_at_call_return<Sym: WalkSym>(
     paused: Option<&LiveFrameRegs>,
     use_outer: bool,
 ) -> Result<InlineParentFrame, DispatchError> {
-    let Some(call_pc) = frame.call_jitcode_pc else {
+    if !python_resume_frame(&frame) {
         return Ok(frame);
-    };
+    }
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32) else {
         return Ok(frame);
     };
     if pjc.code_ptr.is_null() {
         return Ok(frame);
     }
+    let Some(call_pc) = frame.call_jitcode_pc else {
+        return Ok(frame);
+    };
     let Some(marker) = inline_call_return_marker(&pjc, call_pc) else {
         return Ok(frame);
     };
@@ -5504,6 +5529,7 @@ fn parent_frame_at_call_return<Sym: WalkSym>(
     if boxes.len() != expected {
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
     }
+    frame.call_jitcode_pc = Some(call_pc);
     frame.resume_marker_jit_pc = Some(marker);
     frame.resume_pc = Some(marker);
     frame.boxes = boxes;
