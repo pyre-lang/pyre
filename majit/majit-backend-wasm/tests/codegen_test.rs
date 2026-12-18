@@ -1748,6 +1748,43 @@ fn guard_exit_one_home_stays_inline() {
     assert!(!body_has_loop(&bodies[0]));
 }
 
+/// A homed Ref failarg is spilled from its wasm local (`emit_resolve`), not
+/// from `i64.load` of the home. x86 `regalloc.py` `locs_for_fail` /
+/// `assembler.py` `_build_failure_recovery` / `genop_guard_*` read failargs
+/// from their current locations. The collecting call still reloads the home
+/// into the local; the guard-exit store must not load that offset again.
+#[test]
+fn homed_ref_failarg_resolves_from_the_local() {
+    let bytes = guard_exit_module(1, true, 0);
+    validate_wasm(&bytes);
+    let frame = codegen::FrameGeometry::compact(8, 4, 0, 0);
+    let home = frame.home_ofs(0);
+    let spill = frame.spill_slot_ofs(0);
+    let bodies = code_bodies(&bytes);
+    assert_eq!(bodies.len(), 1, "exit_table_base 0 keeps the exit inline");
+    let ops = &bodies[0];
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == spill
+        )),
+        "the inline exit spills the homed failarg"
+    );
+    let home_then_spill = ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Load { memarg: load },
+                wasmparser::Operator::I64Store { memarg: store }
+            ) if load.offset == home && store.offset == spill
+        )
+    });
+    assert!(
+        !home_then_spill,
+        "the guard-exit path must not i64.load the homed failarg at {home}"
+    );
+}
+
 #[test]
 fn guard_exit_home_loads_outline_past_the_fixed_cost() {
     // 24 * 12 = 288, past the helper's fixed cost of 160.
