@@ -335,24 +335,25 @@ pub fn drive_single_frame_blackhole(
     // pooled builder may allocate.  Option<i64> is not a contiguous root area,
     // so keep an index-parallel packed root vector and copy forwarding updates
     // back into the abort banks (FBW) or ConstPtr table (MetaInterp freeze).
-    let mut ref_roots: Vec<(usize, i64)> = if let Some(banks) = abort_banks.as_ref() {
-        banks
-            .registers_r
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| slot.map(|value| (index, value)))
-            .collect()
+    let mut ref_roots: Vec<(usize, i64)> = Vec::new();
+    if let Some(banks) = abort_banks.as_ref() {
+        ref_roots.reserve(banks.registers_r.len());
+        for (index, slot) in banks.registers_r.iter().enumerate() {
+            if let Some(value) = *slot {
+                ref_roots.push((index, value));
+            }
+        }
     } else {
-        (0..miframe.ref_regs.len())
-            .filter_map(|index| {
-                miframe
-                    .ref_value_for_blackhole(index)
-                    .map(|value| (index, value))
-            })
-            .collect()
-    };
+        ref_roots.reserve(miframe.ref_regs.len());
+        for index in 0..miframe.ref_regs.len() {
+            if let Some(value) = miframe.ref_value_for_blackhole(index) {
+                ref_roots.push((index, value));
+            }
+        }
+    }
     let root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-    let mut packed_ref_roots: Vec<i64> = ref_roots.iter().map(|(_, value)| *value).collect();
+    let mut packed_ref_roots: Vec<i64> = Vec::with_capacity(ref_roots.len() + 2);
+    packed_ref_roots.extend(ref_roots.iter().map(|(_, value)| *value));
     // `MetaInterp.last_exc_value` is not necessarily present in an MIFrame
     // Ref register (e.g. between `last_exception` and `last_exc_value/>r`).
     // Root it beside the bank for the full drive, matching the multi-frame
@@ -2573,7 +2574,7 @@ impl<S: JitState> JitDriver<S> {
         if !own.is_null() {
             return own;
         }
-        let meta = Box::new(self.meta_shared.new_for_attempt());
+        let meta = self.meta_shared.new_for_attempt();
         let mut boxed = TraceAttempt::new_empty(meta, self.live_head_ptr(), self.owner_id());
         boxed.header.outer = majit_gc::threadlocal::current_trace_attempt() as *mut AttemptHeader;
         boxed.header.chain_word = majit_gc::threadlocal::current_trace_attempt_addr();
@@ -2653,7 +2654,7 @@ impl<S: JitState> JitDriver<S> {
     /// new attempt and suspend the complete outer object.
     pub fn park_nested_trace(&mut self) {
         let enclosing = self.ensure_attempt();
-        let nested_meta = Box::new(unsafe { (*enclosing).meta.new_for_attempt() });
+        let nested_meta = unsafe { (*enclosing).meta.new_for_attempt() };
         let mut nested =
             TraceAttempt::new_empty(nested_meta, self.live_head_ptr(), self.owner_id());
         nested.nested = true;

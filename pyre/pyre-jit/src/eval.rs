@@ -17932,11 +17932,17 @@ pub(crate) fn park_nested_trace_if_tracing(driver: &mut JitDriver<PyreJitState>)
     // token: `_opimpl_setfield_vable` / `_opimpl_setarrayitem_vable` already
     // `write_box_at` the live object. After the residual, changed fields are
     // reloaded (`vable_after_residual_call` / `load_fields_from_virtualizable`).
+    //
+    // `warmstate.py bound_reached` constructs a fresh MetaInterp. A residual
+    // `can_enter_jit` while an attempt is live still parks that outer object.
+    // An idle outermost `compile_and_run_once` mints the attempt later through
+    // `ensure_attempt`; parking an idle base only to drop it after the nested
+    // twin returns would allocate two MetaInterps for one attempt.
     if had_live_attempt {
         pyre_jit_trace::jitcode_dispatch::park_walk_tls();
         pyre_jit_trace::trace::park_walk_end();
+        driver.park_nested_trace();
     }
-    driver.park_nested_trace();
     had_live_attempt
 }
 
@@ -17947,7 +17953,7 @@ impl<'a> NestedTraceGuard<'a> {
         let restore_walk = park_nested_trace_if_tracing(driver);
         Self {
             driver,
-            parked: true,
+            parked: restore_walk,
             restore_walk,
             close_attempt: None,
         }

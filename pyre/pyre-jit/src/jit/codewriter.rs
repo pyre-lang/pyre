@@ -20216,14 +20216,9 @@ pub fn register_portal_jitdriver(code: &pyre_interpreter::CodeObject, w_code: *c
         .callcontrol()
         .jitdriver_sd_from_portal_graph(code_ptr)
         .is_some()
-        && writer
-            .callcontrol()
-            .find_compiled_jitcode_arc(code_ptr)
-            .is_some()
+        && let Some(existing) = writer.callcontrol().find_compiled_jitcode_arc(code_ptr)
     {
-        if let Some(existing) = writer.callcontrol().find_compiled_jitcode_arc(code_ptr) {
-            existing.stamp_w_code(roots.get(w_slot) as *const ());
-        }
+        existing.stamp_w_code(roots.get(w_slot) as *const ());
         return true;
     }
     // codewriter.py `setup_jitdriver(jd)` — register the

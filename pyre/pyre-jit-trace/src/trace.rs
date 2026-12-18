@@ -4844,17 +4844,14 @@ fn try_adopt_single_frame_blackhole(
     // before the blackhole driver installs its own packed roots. Bridge that
     // interval explicitly, including the detached snapshot's active operand
     // stack, and copy forwarding updates into the abort banks.
-    let image_ref_locations: Vec<usize> = latched
-        .banks
-        .registers_r
-        .iter()
-        .enumerate()
-        .filter_map(|(index, slot)| slot.map(|_| index))
-        .collect();
-    let mut image_ref_roots: Vec<i64> = image_ref_locations
-        .iter()
-        .map(|&index| latched.banks.registers_r[index].expect("location came from abort ref bank"))
-        .collect();
+    let mut image_ref_locations: Vec<usize> = Vec::with_capacity(latched.banks.registers_r.len());
+    let mut image_ref_roots: Vec<i64> = Vec::with_capacity(latched.banks.registers_r.len());
+    for (index, slot) in latched.banks.registers_r.iter().enumerate() {
+        if let Some(value) = *slot {
+            image_ref_locations.push(index);
+            image_ref_roots.push(value);
+        }
+    }
     let image_exception_root = (latched.last_exc_value != 0).then(|| {
         let index = image_ref_roots.len();
         image_ref_roots.push(latched.last_exc_value);
