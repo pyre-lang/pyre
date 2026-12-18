@@ -508,6 +508,7 @@ fn intern_virt_array_descr<B: VirtArrayBacking>(item_type: Type, item_size: usiz
         B::LENGTH_OFFSET,
         false,
         concrete_type,
+        true,
     )
 }
 
@@ -738,6 +739,7 @@ mod tests {
             VirtArray::<i64>::LENGTH_OFFSET,
             false,
             '\x00',
+            true,
         );
         assert!(
             std::sync::Arc::ptr_eq(&first.array_descrs[0], &cached),
@@ -834,6 +836,7 @@ mod tests {
                 VirtArray::<u64>::LENGTH_OFFSET,
                 false,
                 '\x00',
+                true,
             )
         };
         assert!(
@@ -854,6 +857,7 @@ mod tests {
                 VirtArray::<i64>::LENGTH_OFFSET,
                 false,
                 '\x00',
+                true,
             )
         };
         assert!(std::sync::Arc::ptr_eq(&signed, &signed_again));

@@ -143,6 +143,7 @@ fn mint_array(array_id: u64, spec: &DescrMintSpec) -> Option<DescrRef> {
         *length_offset,
         *is_pure,
         *concrete_type,
+        true,
     ))
 }
 

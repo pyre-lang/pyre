@@ -185,6 +185,7 @@ fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
         VirtArray::<i64>::LENGTH_OFFSET,
         false,
         '\x00',
+        true,
     );
     assert!(std::sync::Arc::ptr_eq(&first.array_descrs[0], &regs_cached));
 
@@ -201,6 +202,7 @@ fn generated_vable_info_interns_array_and_size_descrs_in_gc_cache() {
         VirtArray::<f64>::LENGTH_OFFSET,
         false,
         'f',
+        true,
     );
     assert!(std::sync::Arc::ptr_eq(
         &first.array_descrs[1],

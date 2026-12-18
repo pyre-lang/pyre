@@ -82,6 +82,7 @@ pub(crate) fn vable_interned_array_descr_tokens(
             #length_offset,
             false,
             #concrete_type,
+            true,
         )
     }
 }

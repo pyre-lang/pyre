@@ -4857,6 +4857,7 @@ where
             len_offset,
             false,
             '\x00',
+            true,
         )
     };
     if !majit_ir::descr::array_tid_is_unresolved(tid) {

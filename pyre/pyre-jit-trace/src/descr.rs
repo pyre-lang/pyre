@@ -20504,6 +20504,7 @@ pub fn make_struct_array_descr_full_keyed(
     cache_key: u64,
     item_type: Type,
     interior_fields: &[majit_jitcode::jitcode::BhInteriorFieldSpec],
+    is_gc: bool,
 ) -> DescrRef {
     use majit_ir::descr::{ArrayFlag, LLType, SimpleArrayDescr, gc_cache, try_downcast_arc};
     // `descr.py get_array_descr(gccache, ARRAY)` cache-or-mint:
@@ -20528,6 +20529,7 @@ pub fn make_struct_array_descr_full_keyed(
             len_offset.unwrap_or(0),
             false,
             '\x00',
+            is_gc,
         );
         // PyPy `gc.py init_array_descr` stamps `descr.tid`
         // from `layoutbuilder.get_type_id(A)` — a dense sequential
@@ -21545,6 +21547,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     majit_ir::descr::array_cache_key(*type_id, array_type_id.as_deref(), 0),
                     *item_type,
                     interior_fields,
+                    *is_gc_managed,
                 )
             } else if let Some(runtime) = array_type_id
                 .as_deref()
@@ -21770,6 +21773,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 item_type,
                 interior_fields,
                 array_type_id,
+                is_gc_managed,
             ) = match array.as_ref() {
                 BhDescr::Array {
                     base_size,
@@ -21780,6 +21784,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     item_type,
                     interior_fields,
                     array_type_id,
+                    is_gc_managed,
                     ..
                 } => (
                     *base_size,
@@ -21790,6 +21795,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     *item_type,
                     interior_fields,
                     array_type_id,
+                    *is_gc_managed,
                 ),
                 other => panic!(
                     "BhDescr::InteriorField array slot must be BhDescr::Array, got {other:?}"
@@ -21824,6 +21830,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 array_slot_key,
                 item_type,
                 interior_fields,
+                is_gc_managed,
             );
             // The cache slot always holds a concrete `SimpleArrayDescr`
             // (analyzer / gc_cache / runtime mint).
@@ -22336,6 +22343,7 @@ fn mint_array(
         *length_offset,
         *is_pure,
         *concrete_type,
+        true,
     ))
 }
 

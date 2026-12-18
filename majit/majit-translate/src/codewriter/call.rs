@@ -8868,6 +8868,14 @@ impl CallControl {
                     || dump_array_type_id
                         .as_deref()
                         .is_some_and(|raw| self.immutable_array_types.contains(raw));
+                // descr.py get_array_descr `_gckind == 'gc'`.
+                let is_gc = match arr {
+                    Some(a) => effect_array_gckind(a).is_gc(),
+                    None => {
+                        crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref())
+                            .is_gc()
+                    }
+                };
                 let cached: majit_ir::descr::DescrRef =
                     majit_ir::descr::gc_cache().lock().get_array_descr(
                         majit_ir::descr::LLType::Array(path_hash_u64),
@@ -8881,6 +8889,7 @@ impl CallControl {
                         length_offset,
                         is_pure,
                         concrete_type, // descr.py:366-370 Float-only marker
+                        is_gc,
                     );
                 let from_gc: std::sync::Arc<dyn majit_ir::descr::ArrayDescr> =
                     majit_ir::descr::descr_arc_as_array_descr(cached.clone())
@@ -10188,6 +10197,8 @@ impl CallControl {
             name: field_name.to_string(),
         };
         let array_key = majit_ir::descr::LLType::Array(array_id);
+        // descr.py get_array_descr `_gckind == 'gc'`.
+        let is_gc = array_gckind_or_spelling(array, array_type_id.as_deref()).is_gc();
         let cached: majit_ir::descr::DescrRef = {
             let mut gc = majit_ir::descr::gc_cache().lock();
             gc.get_array_descr(
@@ -10200,6 +10211,7 @@ impl CallControl {
                 0,        // length_offset
                 false,    // is_pure
                 '\x00',
+                is_gc,
             )
         };
         let array_descr: std::sync::Arc<dyn majit_ir::descr::ArrayDescr> =
