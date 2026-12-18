@@ -3459,7 +3459,7 @@ fn install_exception_sum_match(
                 handler.target,
                 args,
                 Some(crate::model::error_carrier_exitcase()),
-                LinkArg::Value(graph.alloc_value_var()),
+                crate::model::error_carrier_last_exception(),
             )
         };
         let mut link = Link::new_mixed(args, target, exitcase);
@@ -10411,16 +10411,17 @@ fn install_last_exception(
     // `from_exc_object` landing. Uncaught / reraise edges name
     // `exceptblock`; `BlockRecorder.guessexception` puts the same
     // Variables on `Link.args` and `Link.extravars`.
-    let va = graph.alloc_value_var();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&exitcase, || graph.alloc_value_var());
     let vb = graph.alloc_value_var();
     exc.exitcase = Some(exitcase);
     // `flatten.rs` `GotoIfExceptionMismatch` reads `link.llexitcase`.
     // The legacy walker never populates it (`iter_next.rs` StopIteration).
     let mut exc = exc.with_llexitcase_from_exitcase();
-    exc.last_exception = Some(LinkArg::Value(va.clone()));
+    exc.last_exception = Some(last_exception.clone());
     exc.last_exc_value = Some(LinkArg::Value(vb.clone()));
     if exc.target == graph.exceptblock {
-        exc.args = vec![LinkArg::Value(va), LinkArg::Value(vb)];
+        exc.args = vec![last_exception, LinkArg::Value(vb)];
     }
     graph.set_control_flow_metadata(
         crate::model::BlockId(a),
@@ -12590,19 +12591,20 @@ fn catch_and_rewrap_with(
     );
 
     // Rewire A: LastException exits — normal → N, exception → E.
-    let va = graph.alloc_value_var();
-    let vb = graph.alloc_value_var();
-    let a_to_e_args: Vec<LinkArg> = nonr_args
-        .into_iter()
-        .chain([LinkArg::Value(va.clone()), LinkArg::Value(vb.clone())])
-        .collect();
     let catch_exitcase = match kind {
         CatchRewrapKind::ErrorCarrier => crate::model::error_carrier_exitcase(),
         CatchRewrapKind::OverflowError => crate::model::overflowerror_exitcase(),
     };
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
+    let vb = graph.alloc_value_var();
+    let a_to_e_args: Vec<LinkArg> = nonr_args
+        .into_iter()
+        .chain([last_exception.clone(), LinkArg::Value(vb.clone())])
+        .collect();
     let mut exc_link =
         Link::new_mixed(a_to_e_args, e_id, Some(catch_exitcase)).with_llexitcase_from_exitcase();
-    exc_link.last_exception = Some(LinkArg::Value(va));
+    exc_link.last_exception = Some(last_exception);
     exc_link.last_exc_value = Some(LinkArg::Value(vb));
     // The normal arm wraps the reminted payload in a fresh `Ok` shell.
     // `r` is the Result shell; reusing it as `T` unions `Result::Ok`
@@ -17039,20 +17041,14 @@ fn try_fuse_drain_match(
     // H's leading inputargs), then the caught `(va, vb)` pair into H's trailing
     // `(etype, evalue)` slots, naming them as the `last_exception` /
     // `last_exc_value` extravars (the `?`-diamond shape).
-    let va = graph.alloc_value_var();
+    let last_exception = crate::model::error_carrier_last_exception();
     let vb = graph.alloc_value_var();
-    let exc_vars: Vec<Variable> = forwarded
-        .iter()
-        .cloned()
-        .chain([va.clone(), vb.clone()])
-        .collect();
-    let mut exc_link = Link::from_variables(
-        graph,
-        exc_vars,
-        h_id,
-        Some(crate::model::error_carrier_exitcase()),
-    );
-    exc_link.last_exception = Some(LinkArg::Value(va));
+    let mut exc_args: Vec<LinkArg> = forwarded.iter().cloned().map(LinkArg::Value).collect();
+    exc_args.push(last_exception.clone());
+    exc_args.push(LinkArg::Value(vb.clone()));
+    let mut exc_link =
+        Link::new_mixed(exc_args, h_id, Some(crate::model::error_carrier_exitcase()));
+    exc_link.last_exception = Some(last_exception);
     exc_link.last_exc_value = Some(LinkArg::Value(vb));
     assert_eq!(
         normal_args.len(),
@@ -36326,6 +36322,89 @@ mod exception_sum_match_installer_tests {
                 .last_exc_value
                 .clone()
                 .expect("reraise last_exc_value")
+        );
+    }
+
+    #[test]
+    fn carrier_handler_last_exception_is_the_symbolic_class_constant() {
+        let hint_e = hint_for("synth::E", &["A"]);
+        let sum = sum_of(vec![
+            ExceptionSumVariant {
+                name: "E".into(),
+                discriminant: 0,
+                payload: marked_payload("synth::E", &hint_e),
+            },
+            ExceptionSumVariant {
+                name: "Carrier".into(),
+                discriminant: 1,
+                payload: ExceptionSumPayload::Carrier,
+            },
+            ExceptionSumVariant {
+                name: "IntoCarrier".into(),
+                discriminant: 2,
+                payload: ExceptionSumPayload::Carrier,
+            },
+        ]);
+        let mut open = open_match("carrier_last_exception_const");
+        let payload = read_field(&mut open.graph, open.err, open.err_shell.clone(), "__pos_0");
+        let disc = read_field(&mut open.graph, open.err, payload.clone(), "__discriminant");
+        let (handler_e, _) = open.graph.create_block_with_arg_vars(0);
+        let (handler_carrier, _) = open.graph.create_block_with_arg_vars(0);
+        seal(&mut open.graph, handler_e, 1);
+        seal(&mut open.graph, handler_carrier, 2);
+        let (arm, inputs) = open.graph.create_block_with_arg_vars(1);
+        let converted = open
+            .graph
+            .push_op_var(
+                arm,
+                OpKind::Call {
+                    target: CallTarget::method("into", None),
+                    args: vec![LinkArg::Value(inputs[0].clone())],
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("into");
+        open.graph.set_return(arm, Some(converted));
+        open.graph.set_control_flow_metadata(
+            open.err,
+            Some(ExitSwitch::Value(disc)),
+            vec![
+                int_link(&open.graph, vec![], handler_e, 0),
+                int_link(&open.graph, vec![], handler_carrier, 1),
+                int_link(&open.graph, vec![payload], arm, 2),
+            ],
+        );
+        assert!(
+            install(&mut open, &sum)
+                .expect("class, carrier, and reraise lower")
+                .is_some(),
+            "class, carrier, and reraise was not an exception-sum match"
+        );
+        let exits = call_exits(&open);
+        assert_eq!(exits.len(), 4, "{}", open.graph.dump());
+        let class_link = &exits[1];
+        let host = exit_host(&class_link.exitcase).expect("harvested class");
+        match &class_link.last_exception {
+            Some(LinkArg::Const(c)) => {
+                assert_eq!(c.value, ConstValue::HostObject(host));
+            }
+            other => panic!("class_host last_exception is Constant(case), got {other:?}"),
+        }
+        let carrier_link = &exits[2];
+        assert_eq!(
+            carrier_link.exitcase,
+            Some(crate::model::error_carrier_exitcase())
+        );
+        match &carrier_link.last_exception {
+            Some(LinkArg::Const(c)) if matches!(c.value, ConstValue::ErrorCarrierClass) => {}
+            other => panic!("carrier last_exception is Constant(ErrorCarrierClass), got {other:?}"),
+        }
+        let reraise = &exits[3];
+        assert_eq!(reraise.exitcase, Some(crate::model::exception_exitcase()));
+        assert!(
+            matches!(reraise.last_exception, Some(LinkArg::Value(_))),
+            "reraise last_exception is a Variable (`case is Exception`)"
         );
     }
 

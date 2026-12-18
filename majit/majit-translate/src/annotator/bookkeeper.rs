@@ -9559,6 +9559,7 @@ impl Bookkeeper {
             | ConstValue::SpecTag(_)
             | ConstValue::Atom(_)
             | ConstValue::Placeholder
+            | ConstValue::ErrorCarrierClass
             | ConstValue::Opaque(_) => {
                 // Code / Graphs / SpecTag / Atom / Placeholder / Opaque
                 // cover internal flowspace / host-carrier values that

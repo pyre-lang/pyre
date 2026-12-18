@@ -3417,6 +3417,14 @@ pub enum ConstValue {
     /// callable, instance). General carrier that stands in for an arbitrary
     /// object stored in upstream `Constant.value` — see `HostObject`.
     HostObject(HostObject),
+    /// The error carrier's class object (`except OperationError`).
+    /// Front cannot name the class; `exitcase_to_hlvalue` and
+    /// `legacy_annotator::exitcase_classdef` resolve this together with
+    /// `ExitCase::ErrorCarrier` to
+    /// `HostObject(bookkeeper.exception_carrier_class())`.
+    /// `BlockRecorder.guessexception` uses `Constant(case)` for every
+    /// specific class, including `OperationError`.
+    ErrorCarrierClass,
     /// RPython `rpython/rlib/unroll.py:SpecTag` — an identity-bearing
     /// marker instance that prevents two different tags from being
     /// merged by `framestate.union()`. Each `SpecTag(id)` carries a
@@ -3781,6 +3789,7 @@ impl PartialEq for ConstValue {
                     trait_leaf: y,
                 },
             ) => a == b && x == y,
+            (ConstValue::ErrorCarrierClass, ConstValue::ErrorCarrierClass) => true,
             _ => false,
         }
     }
@@ -3837,6 +3846,7 @@ impl std::fmt::Display for ConstValue {
                 impl_key,
                 trait_leaf,
             } => write!(f, "<vtable {impl_key}::{trait_leaf}>"),
+            ConstValue::ErrorCarrierClass => f.write_str("<error-carrier-class>"),
         }
     }
 }
@@ -3938,6 +3948,7 @@ impl Hash for ConstValue {
                 impl_key.hash(state);
                 trait_leaf.hash(state);
             }
+            ConstValue::ErrorCarrierClass => {}
         }
     }
 }
@@ -4556,6 +4567,7 @@ fn const_value_variant_name(value: &ConstValue) -> &'static str {
         ConstValue::Opaque(_) => "Opaque",
         ConstValue::Repr(_) => "Repr",
         ConstValue::Desc(_) => "Desc",
+        ConstValue::ErrorCarrierClass => "ErrorCarrierClass",
     }
 }
 
@@ -4867,7 +4879,10 @@ impl ConstValue {
             ConstValue::AddressOffset(_) => Some(true),
             ConstValue::InheritanceId { .. } => Some(true),
             ConstValue::Vtable { .. } => Some(true),
-            ConstValue::Opaque(_) | ConstValue::Repr(_) | ConstValue::Desc(_) => Some(true),
+            ConstValue::Opaque(_)
+            | ConstValue::Repr(_)
+            | ConstValue::Desc(_)
+            | ConstValue::ErrorCarrierClass => Some(true),
         }
     }
 
@@ -4970,7 +4985,8 @@ impl ConstValue {
             | ConstValue::Vtable { .. }
             | ConstValue::SpecTag(_)
             | ConstValue::Opaque(_)
-            | ConstValue::Repr(_) => None,
+            | ConstValue::Repr(_)
+            | ConstValue::ErrorCarrierClass => None,
         }
     }
 

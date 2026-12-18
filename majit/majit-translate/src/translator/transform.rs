@@ -1040,6 +1040,7 @@ fn is_valid_contains_key(cv: &ConstValue) -> bool {
         | ConstValue::UniChar(_)
         | ConstValue::None
         | ConstValue::HostObject(_)
+        | ConstValue::ErrorCarrierClass
         | ConstValue::Function(_)
         | ConstValue::AddressOffset(_)
         | ConstValue::InheritanceId { .. }

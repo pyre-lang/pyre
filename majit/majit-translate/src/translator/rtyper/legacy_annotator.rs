@@ -1187,6 +1187,20 @@ fn legacy_can_only_throw(
     crate::flowspace::operation::can_only_throw_of(kind, &args_s)
 }
 
+/// The class object `guessexception` stores as `exitcase` / `Constant(case)`.
+fn exitcase_class_host(case: &ExitCase, bk: &Rc<Bookkeeper>) -> Result<HostObject, TyperError> {
+    match case {
+        ExitCase::Const(ConstValue::HostObject(obj)) => Ok(obj.clone()),
+        ExitCase::ErrorCarrier => bk.exception_carrier_class().ok_or_else(|| {
+            TyperError::message("ExitCase::ErrorCarrier on a pipeline that named no error carrier")
+        }),
+        ExitCase::ExceptionClass(class) => Ok(class.host_object()),
+        other => Err(TyperError::message(format!(
+            "canraise link exitcase must be an exception class, got {other:?}"
+        ))),
+    }
+}
+
 /// `self.bookkeeper.getuniqueclassdef(case)` for a canraise link's
 /// exitcase: a host exception class, the error carrier's class, or an
 /// RPython exception class.
@@ -1194,18 +1208,7 @@ fn exitcase_classdef(
     case: &ExitCase,
     bk: &Rc<Bookkeeper>,
 ) -> Result<Rc<std::cell::RefCell<ClassDef>>, TyperError> {
-    let host = match case {
-        ExitCase::Const(ConstValue::HostObject(obj)) => obj.clone(),
-        ExitCase::ErrorCarrier => bk.exception_carrier_class().ok_or_else(|| {
-            TyperError::message("ExitCase::ErrorCarrier on a pipeline that named no error carrier")
-        })?,
-        ExitCase::ExceptionClass(class) => class.host_object(),
-        other => {
-            return Err(TyperError::message(format!(
-                "canraise link exitcase must be an exception class, got {other:?}"
-            )));
-        }
-    };
+    let host = exitcase_class_host(case, bk)?;
     bk.getuniqueclassdef(&host)
         .map_err(|e| TyperError::message(format!("getuniqueclassdef({host:?}): {e:?}")))
 }
@@ -1233,7 +1236,8 @@ fn typeof_last_exc_value(link: &Link) -> Rc<SomeValue> {
 fn raise_link_dest_etype(
     link: &Link,
     renaming: &HashMap<Rc<Variable>, Vec<Rc<Variable>>>,
-) -> SomeValue {
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+) -> Result<SomeValue, TyperError> {
     let renamed: Vec<Rc<Variable>> = link
         .last_exc_value
         .as_ref()
@@ -1243,7 +1247,8 @@ fn raise_link_dest_etype(
     let mut s_out = r#typeof(&renamed);
     match link.last_exception.as_ref() {
         Some(LinkArg::Const(c)) => {
-            s_out.set_const_box(c.clone());
+            let c = resolve_last_exception_const(c, link.exitcase.as_ref(), bookkeeper)?;
+            s_out.set_const_box(c);
         }
         Some(LinkArg::Value(v)) => {
             if let Some(ann) = read_binding_some(v)
@@ -1255,7 +1260,28 @@ fn raise_link_dest_etype(
         }
         None => {}
     }
-    s_out
+    Ok(s_out)
+}
+
+/// `Constant(case)` for the carrier class is the same object
+/// [`exitcase_class_host`] returns for [`ExitCase::ErrorCarrier`].
+fn resolve_last_exception_const(
+    c: &Constant,
+    exitcase: Option<&ExitCase>,
+    bookkeeper: Option<&Rc<Bookkeeper>>,
+) -> Result<Constant, TyperError> {
+    if !matches!(c.value, ConstValue::ErrorCarrierClass) {
+        return Ok(c.clone());
+    }
+    let host = exitcase_class_host(
+        exitcase.ok_or_else(|| {
+            TyperError::message("ErrorCarrierClass last_exception without an exitcase")
+        })?,
+        bookkeeper.ok_or_else(|| {
+            TyperError::message("ExitCase::ErrorCarrier on a pipeline that named no error carrier")
+        })?,
+    )?;
+    Ok(Constant::new(ConstValue::HostObject(host)))
 }
 
 /// `annrpython.py setbinding(arg, s_value)`: the new annotation replaces the
@@ -1304,7 +1330,11 @@ fn follow_raise_link(
         let incoming = if Some(src) == link.last_exception.as_ref() {
             // `s_out = typeof(renaming[v_last_exc_value])` names dest
             // exceptblock value inputargs.
-            Incoming::Annotation(Rc::new(raise_link_dest_etype(link, &renaming)))
+            Incoming::Annotation(Rc::new(raise_link_dest_etype(
+                link,
+                &renaming,
+                bookkeeper.or(owned_bk.as_ref()),
+            )?))
         } else if let Some(s_out) = link_arg_renaming_source(src) {
             let s_out = apply_renaming(s_out, &renaming);
             changed |= merge_binding(dst, Incoming::Annotation(Rc::new(s_out)), bookkeeper)?;
@@ -3144,6 +3174,7 @@ fn const_value_type(value: &ConstValue) -> ValueType {
         | ConstValue::Code(_)
         | ConstValue::Function(_)
         | ConstValue::HostObject(_)
+        | ConstValue::ErrorCarrierClass
         | ConstValue::Opaque(_) => ValueType::Ref(None),
         // `history.getkind` of `Ptr(FuncType)` is `'int'` (`FuncType._gckind
         // == 'raw'`). GC and other raw pointees stay `Ref` here.
