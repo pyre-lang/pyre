@@ -3663,60 +3663,6 @@ fn emit_ca_reload_caller(sink: &mut PeepSink<'_, '_>, top_addr: u32) {
     sink.i32_add();
 }
 
-/// Zero the callee's reserved Ref-home region before the frame is a root.
-///
-/// `build_home_gcmap` marks only the used prefix and the LABEL tail, but a
-/// redirect widens that set up to `home_slots` without reallocating the
-/// frame. Slots past the homes are not in the map. A zero-length region
-/// emits nothing.
-///
-/// Writes the same bytes as a `memory.fill` of
-/// `[object + FIRST_ITEM_OFFSET + home_slot_base, + home_slots*8)` with 0.
-/// Wasmtime implements `memory.fill` as a builtin libcall, so an inline
-/// `i64.store` loop stays in generated code instead of crossing to the host
-/// on every in-wasm CALL_ASSEMBLER.
-fn emit_clear_reserved_homes(
-    sink: &mut PeepSink<'_, '_>,
-    object_local: u32,
-    target_local: u32,
-    scratch: u32,
-    end_local: u32,
-) {
-    use crate::failguard::{WASM_CA_TARGET_HOME_SLOT_BASE_OFS, WASM_CA_TARGET_HOME_SLOTS_OFS};
-    sink.local_get(target_local);
-    sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOTS_OFS));
-    sink.i32_const(3);
-    sink.i32_shl();
-    sink.local_tee(end_local);
-    sink.i32_eqz();
-    sink.if_(BlockType::Empty);
-    sink.else_();
-    // ptr = start; end = start + bytes. `scratch` walks, `end_local` is fixed.
-    sink.local_get(object_local);
-    sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
-    sink.i32_add();
-    sink.local_get(target_local);
-    sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOT_BASE_OFS));
-    sink.i32_add();
-    sink.local_tee(scratch);
-    sink.local_get(end_local);
-    sink.i32_add();
-    sink.local_set(end_local);
-    sink.loop_(BlockType::Empty);
-    sink.local_get(scratch);
-    sink.i64_const(0);
-    sink.i64_store(mem64(0));
-    sink.local_get(scratch);
-    sink.i32_const(8);
-    sink.i32_add();
-    sink.local_tee(scratch);
-    sink.local_get(end_local);
-    sink.i32_lt_u();
-    sink.br_if(0);
-    sink.end();
-    sink.end();
-}
-
 /// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
 /// object base returned by `CallMallocNurseryVarsizeFrame`.
 ///
@@ -10730,23 +10676,22 @@ fn build_function(
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
-                // Recycled nursery bytes. The entry publish unions with the
-                // live map, so a fresh frame must start with a null map or
-                // that union walks a garbage length.
+                // Recycled nursery bytes. A leftover non-null `jf_gcmap`
+                // would make `jitframe_trace_gcmap` walk a garbage length,
+                // so the caller stores 0. `rewrite.py` `gen_malloc_frame`
+                // zeros only the named header GC fields (`jf_savedata`,
+                // `jf_force_descr`, `jf_descr`, `jf_guard_exc`,
+                // `jf_forward`), not `jf_gcmap` and not `jf_frame` items.
+                // x86 `_call_assembler_emit_call` does not clear callee
+                // homes. IncrementalMiniMark `malloc_zero_filled` is
+                // False, so the nursery payload stays dirty. Precise
+                // `emit_push_site` maps name only homes `stored_before`
+                // the site (`site_live_homes`); `jitframe_trace` walks
+                // `jf_gcmap` only. Unwritten reserved homes are therefore
+                // never traced.
                 sink.local_get(ca_cfp_local);
                 sink.i64_const(0);
                 emit_word_store(&mut sink, majit_backend::jitframe::JF_GCMAP_OFS as u64);
-                // Used homes are a prefix of `home_slots`. A later redirect
-                // marks further reserved homes in the same frame, so the
-                // whole reserved region has to be null before the push.
-                // Bytes outside it are not in the static home gcmap.
-                emit_clear_reserved_homes(
-                    &mut sink,
-                    ca_cfp_local,
-                    ca_target_local,
-                    alloc_scratch_local,
-                    alloc_size_local,
-                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 emit_ca_push_frame(
                     &mut sink,

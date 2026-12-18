@@ -163,8 +163,7 @@ fn stat_value(stderr: &str, name: &str) -> u64 {
 /// bump leaves `jf_gcmap` unset. Expected `memory.fill`s are the entry
 /// home clear of marked slots, leftover `NEW_ARRAY_CLEAR` ZERO_ARRAY,
 /// and rewriter `ZeroArray` payload zeros of a freshly allocated Python
-/// array. The CA caller nulls the callee home range with an inline
-/// `i64.store` loop (`emit_clear_reserved_homes`); a historical
+/// array. The CA arm no longer clears reserved homes; a historical
 /// `memory.fill` of `home_slots << 3` is still classified here if a
 /// dump still emits one.
 #[track_caller]
@@ -200,13 +199,13 @@ fn assert_no_call_assembler_frame_fill(stderr: &str) {
             && lines[index - 3].starts_with("local.get ")
             && lines[index - 2] == "i32.const 0"
             && lines[index - 1].starts_with("i32.const ");
-        // Historical `emit_clear_reserved_homes` `memory.fill`: size =
-        // home_slots << 3, skipped when zero; dest = frame +
-        // FIRST_ITEM_OFFSET + home_slot_base (the guest's wasm32 offset, not
-        // this host's). The three `local.get` of the dispatch-entry pointer
-        // must name the same local, the loads must be the snapshot home
-        // fields, and the fill length must be the local the size was teed
-        // into. Current emission is an `i64.store` loop, not a fill.
+        // Historical CA reserved-home `memory.fill`: size = home_slots << 3,
+        // skipped when zero; dest = frame + FIRST_ITEM_OFFSET +
+        // home_slot_base (the guest's wasm32 offset, not this host's). The
+        // three `local.get` of the dispatch-entry pointer must name the
+        // same local, the loads must be the snapshot home fields, and the
+        // fill length must be the local the size was teed into. The CA arm
+        // no longer emits this fill or an `i64.store` substitute.
         let ca_target = lines[index.saturating_sub(16)]
             .strip_prefix("local.get ")
             .filter(|s| !s.is_empty());
@@ -298,8 +297,8 @@ memory.fill
 #[test]
 fn call_assembler_home_range_fill_is_not_a_frame_refill() {
     // Historical CA home-range `memory.fill` shape, still classified as
-    // allowed if a dump emits it. Current `emit_clear_reserved_homes` uses
-    // an `i64.store` loop (see `call_assembler_clear_reserved_homes_uses_i64_store_loop`).
+    // allowed if a dump emits it. The CA arm no longer clears reserved
+    // homes (see `call_assembler_does_not_clear_reserved_homes`).
     assert_no_call_assembler_frame_fill(
         "\
 local.get 267
@@ -3227,11 +3226,13 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
     );
 }
 
-/// `emit_clear_reserved_homes` zeros `[object + FIRST_ITEM_OFFSET +
-/// home_slot_base, + home_slots*8)` with an `i64.store` loop, not
-/// `memory.fill`.
+/// CALL_ASSEMBLER does not zero the callee reserved-home range.
+/// Precise `site_live_homes` maps name only homes stored at or before
+/// the site, and `jitframe_trace` walks `jf_gcmap` only, so dirty
+/// recycled-nursery bytes in unwritten homes are never traced.
+/// `_call_assembler_emit_call` does not clear them either.
 #[test]
-fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
+fn call_assembler_does_not_clear_reserved_homes() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let token = test_ca_token();
@@ -3292,7 +3293,7 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
         arena: std::rc::Rc::clone(&arena),
     };
     let bytes = codegen::build_wasm_module(&inputs)
-        .expect("CALL_ASSEMBLER home clear should compile")
+        .expect("CALL_ASSEMBLER without a home clear should compile")
         .0;
     validate_wasm(&bytes);
 
@@ -3313,10 +3314,12 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
     let mut saw_lt_u = false;
     let mut saw_br_if = false;
     let mut fill_in_clear = false;
+    let mut loaded_home_slots = false;
     count_operators(&bytes, |op| {
         if scan != Scan::InClear {
             match op {
                 wasmparser::Operator::I32Load { memarg } if memarg.offset == home_slots_ofs => {
+                    loaded_home_slots = true;
                     scan = Scan::AfterSlotsLoad;
                 }
                 wasmparser::Operator::I32Const { value: 3 } if scan == Scan::AfterSlotsLoad => {
@@ -3358,15 +3361,170 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
             _ => {}
         }
     });
-    assert!(saw_clear, "CA arm must emit emit_clear_reserved_homes");
     assert!(
-        !fill_in_clear,
-        "emit_clear_reserved_homes must not memory.fill"
+        !loaded_home_slots,
+        "CA arm must not load WASM_CA_TARGET_HOME_SLOTS_OFS"
     );
     assert!(
-        saw_loop && saw_i64_store && saw_step_8 && saw_lt_u && saw_br_if,
-        "emit_clear_reserved_homes must be an i64.store loop (loop={saw_loop} store={saw_i64_store} step8={saw_step_8} lt_u={saw_lt_u} br_if={saw_br_if})"
+        !saw_clear && !fill_in_clear,
+        "CA arm must not clear reserved homes (clear={saw_clear} fill={fill_in_clear})"
     );
+    assert!(
+        !(saw_loop && saw_i64_store && saw_step_8 && saw_lt_u && saw_br_if),
+        "CA arm must not emit the former i64.store zero loop"
+    );
+}
+
+fn gcmap_marks_item(map: &[usize], item_index: usize) -> bool {
+    if map.is_empty() {
+        return false;
+    }
+    let nwords = map[0];
+    let bits = std::mem::size_of::<usize>() * 8;
+    let word = item_index / bits;
+    if word >= nwords {
+        return false;
+    }
+    map.get(1 + word)
+        .is_some_and(|w| w & (1usize << (item_index % bits)) != 0)
+}
+
+/// A callee-shaped module collects at its first site with reserved homes
+/// it has not stored yet. The map it publishes (`emit_push_site` /
+/// `site_live_homes`) names only the home the entry loader stored; dirty
+/// words in the unstored range are unmarked, so `jitframe_trace` does
+/// not visit them.
+#[test]
+fn callee_first_site_map_does_not_trace_unstored_homes() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let r1 = OpRef::ref_op(1);
+    let ops = vec![
+        call_malloc_nursery(1, 32, &arena),
+        call_malloc_nursery(2, 32, &arena),
+        Op::new(OpCode::Finish, &[rb(p0), rb(r1)]),
+    ];
+    let reserved = 4usize;
+    let mut inputs = inline_region_inputs(
+        &[InputArg::from_type_rc(Type::Ref, 0)],
+        ops,
+        vec![],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.frame = codegen::FrameGeometry::compact(5, reserved, 0, 0);
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.ca.compute_home_gcmap = true;
+    let frame = inputs.frame;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(
+        homes, 2,
+        "the input and the first malloc result each cross a later site"
+    );
+    validate_wasm(&bytes);
+
+    const LIVE: i64 = 0x4000;
+    const DEAD: i64 = 0xDEAD;
+    let items = majit_backend::jitframe::FIRST_ITEM_OFFSET;
+    let sign = majit_backend::jitframe::SIZEOFSIGNED;
+    let home_addrs: Vec<usize> = (0..reserved)
+        .map(|h| items + frame.home_ofs(h as u64) as usize)
+        .collect();
+    let home_items: Vec<usize> = (0..reserved)
+        .map(|h| frame.home_ofs(h as u64) as usize / sign)
+        .collect();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, 0usize);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let home_addrs_h = home_addrs.clone();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, usize>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let n = *caller.data();
+            if n == 0 {
+                let mut word = vec![0u8; sign];
+                memory
+                    .read(
+                        &caller,
+                        majit_backend::jitframe::JF_GCMAP_OFS as usize,
+                        &mut word,
+                    )
+                    .unwrap();
+                let gcmap = if sign == 4 {
+                    u32::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                } else {
+                    u64::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                };
+                let map: &[usize] = if gcmap == 0 {
+                    &[]
+                } else {
+                    // Direct `build_wasm_module` parks via `Box::into_raw`.
+                    unsafe {
+                        let p = gcmap as *const usize;
+                        std::slice::from_raw_parts(p, 1 + *p)
+                    }
+                };
+                let mut live_homes = 0usize;
+                for h in 0..reserved {
+                    let mut bits = [0u8; 8];
+                    memory.read(&caller, home_addrs_h[h], &mut bits).unwrap();
+                    let value = i64::from_le_bytes(bits);
+                    let marked = gcmap_marks_item(map, home_items[h]);
+                    if value == LIVE {
+                        live_homes += 1;
+                        assert!(
+                            marked,
+                            "home {h} holds the stored input but the published map does not mark it (gcmap={gcmap:#x})"
+                        );
+                    } else {
+                        assert_eq!(
+                            value, DEAD,
+                            "unstored home {h} must keep its recycled-nursery word"
+                        );
+                        assert!(
+                            !marked,
+                            "unstored home {h} is marked in the published map (gcmap={gcmap:#x})"
+                        );
+                    }
+                }
+                assert_eq!(
+                    live_homes, 1,
+                    "exactly the entry-stored input home is live at the first site"
+                );
+            }
+            *caller.data_mut() = n + 1;
+            0x5000 + n as i64 * 0x1000
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let write_i64 = |store: &mut Store<usize>, offset: usize, value: i64| {
+        memory.write(store, offset, &value.to_le_bytes()).unwrap();
+    };
+    write_i64(&mut store, items + codegen::FRAME_SLOT_BASE as usize, LIVE);
+    for &addr in &home_addrs {
+        write_i64(&mut store, addr, DEAD);
+    }
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, items as i32)
+        .unwrap();
+    assert_eq!(*store.data(), 2, "both malloc helpers ran");
 }
 
 /// Key-0 nulls only the homes `build_home_gcmap` marks. Frozen
@@ -14549,7 +14707,7 @@ fn call_malloc_nursery_variants_lower() {
     assert_eq!(
         memory_fill_count(&bytes),
         0,
-        "CallMallocNurseryVarsizeFrame leaves home clears to the CA arm"
+        "CallMallocNurseryVarsizeFrame zeros the header word only"
     );
 
     let varsize = make_op(
