@@ -3453,20 +3453,16 @@ fn install_exception_sum_match(
             // Harvested class object, not a fresh `ClassDef`.
             // `Link::new_mixed` leaves `llexitcase` unset.
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
-            (
-                handler.target,
-                args,
-                Some(ExitCase::Const(ConstValue::HostObject(host.clone()))),
-                LinkArg::Const(Constant::new(ConstValue::HostObject(host))),
-            )
+            let exitcase = ExitCase::Const(ConstValue::HostObject(host));
+            let last_exception =
+                crate::model::last_exception_for_exitcase(&exitcase, || graph.alloc_value_var());
+            (handler.target, args, Some(exitcase), last_exception)
         } else {
             let args = exception_sum_handler_link_args(handler.args, result, &payload, &exc_value);
-            (
-                handler.target,
-                args,
-                Some(crate::model::error_carrier_exitcase()),
-                crate::model::error_carrier_last_exception(),
-            )
+            let exitcase = crate::model::error_carrier_exitcase();
+            let last_exception =
+                crate::model::last_exception_for_exitcase(&exitcase, || graph.alloc_value_var());
+            (handler.target, args, Some(exitcase), last_exception)
         };
         let mut link = Link::new_mixed(args, target, exitcase);
         link.last_exception = Some(last_exception);
@@ -13641,18 +13637,16 @@ fn emit_toint_overflow_mapper(
         crate::front::option_variant::emit_narrow(graph, e_id, mapped, &site.mapped_err_class_root);
     crate::front::exc_from_raise::set_raise_from_instance(graph, e_id, mapped);
 
-    let va = graph.alloc_value_var();
+    let catch_exitcase = crate::model::overflowerror_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let vb = graph.alloc_value_var();
     // Caught OverflowError is unused: the mapper is `|_| overflow(w_secs)`
     // and never reads `RBigIntError`. `last_exception` / `last_exc_value`
-    // stay metadata (`install_last_exception`).
-    let mut exc_link = Link::new_mixed(
-        extra_args,
-        e_id,
-        Some(crate::model::overflowerror_exitcase()),
-    )
-    .with_llexitcase_from_exitcase();
-    exc_link.last_exception = Some(LinkArg::Value(va));
+    // stay metadata (`BlockRecorder.guessexception`).
+    let mut exc_link =
+        Link::new_mixed(extra_args, e_id, Some(catch_exitcase)).with_llexitcase_from_exitcase();
+    exc_link.last_exception = Some(last_exception);
     exc_link.last_exc_value = Some(LinkArg::Value(vb));
     graph.blocks[a].exits[exc_idx] = exc_link;
     Ok(())
@@ -33275,6 +33269,20 @@ mod toint_overflow_tests {
             Some(&ConstValue::builtin("OverflowError")),
             "typed OverflowError catch carries llexitcase for flatten"
         );
+        let last_exception = link
+            .last_exception
+            .as_ref()
+            .expect("OverflowError last_exception extra");
+        let ExitCase::Const(cv) = link.exitcase.as_ref().expect("OverflowError exitcase") else {
+            panic!("OverflowError exitcase is Const");
+        };
+        match last_exception {
+            LinkArg::Const(c) => assert_eq!(
+                &c.value, cv,
+                "OverflowError last_exception is Constant(case)"
+            ),
+            other => panic!("OverflowError last_exception is Constant(case), got {other:?}"),
+        }
         link
     }
 

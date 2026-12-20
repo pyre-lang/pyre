@@ -2844,16 +2844,23 @@ pub fn error_carrier_last_exception() -> LinkArg {
     LinkArg::Const(Constant::new(error_carrier_class_const()))
 }
 
-/// `BlockRecorder.guessexception`: the carrier class carries
-/// `Constant(case)`; every other exitcase this helper sees still mints
-/// a Variable (`case is Exception`, or a specific class minted at its
-/// own site).
+/// `flowcontext.py` `BlockRecorder.guessexception`: `last_exception` is
+/// `Constant(case)` for a specific class, and a Variable only when
+/// `case is Exception` ([`exception_exitcase`], the case
+/// [`Link::catches_all_exceptions`] is true for).
 pub fn last_exception_for_exitcase(
     exitcase: &ExitCase,
     fresh_variable: impl FnOnce() -> Variable,
 ) -> LinkArg {
     match exitcase {
         ExitCase::ErrorCarrier => error_carrier_last_exception(),
+        ExitCase::Const(_) if *exitcase == exception_exitcase() => LinkArg::Value(fresh_variable()),
+        ExitCase::Const(value) if matches!(value, ConstValue::HostObject(_)) => {
+            LinkArg::Const(Constant::new(value.clone()))
+        }
+        ExitCase::ExceptionClass(class) => {
+            LinkArg::Const(Constant::new(ConstValue::HostObject(class.host_object())))
+        }
         _ => LinkArg::Value(fresh_variable()),
     }
 }
@@ -13559,6 +13566,59 @@ mod tests {
     fn longlong_wider_than_signed_compares_against_signed_size() {
         assert!(!longlong_wider_than_signed(8));
         assert!(longlong_wider_than_signed(4));
+    }
+
+    #[test]
+    fn last_exception_for_exitcase_carrier_is_error_carrier_class() {
+        let arg = last_exception_for_exitcase(&error_carrier_exitcase(), || {
+            panic!("carrier last_exception is Constant(case)")
+        });
+        assert_eq!(arg, error_carrier_last_exception());
+        match arg {
+            LinkArg::Const(c) => assert_eq!(c.value, ConstValue::ErrorCarrierClass),
+            other => panic!("carrier last_exception is ErrorCarrierClass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn last_exception_for_exitcase_exception_is_variable() {
+        let mut graph = FunctionGraph::new("last_exception_exception");
+        let minted = graph.alloc_value_var();
+        let arg = last_exception_for_exitcase(&exception_exitcase(), || minted.clone());
+        assert_eq!(arg, LinkArg::Value(minted));
+    }
+
+    #[test]
+    fn last_exception_for_exitcase_overflowerror_is_constant_of_exitcase() {
+        let exitcase = overflowerror_exitcase();
+        let arg = last_exception_for_exitcase(&exitcase, || {
+            panic!("OverflowError last_exception is Constant(case)")
+        });
+        let ExitCase::Const(cv) = &exitcase else {
+            panic!("overflowerror_exitcase is Const");
+        };
+        match arg {
+            LinkArg::Const(c) => assert_eq!(&c.value, cv),
+            other => panic!("OverflowError last_exception is Constant(case), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn last_exception_for_exitcase_exception_class_is_host_object_const() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::flowspace::model::{HOST_ENV, HostObject};
+        let bk = Rc::new(Bookkeeper::new());
+        let base = HOST_ENV.lookup_builtin("Exception").expect("Exception");
+        let class = HostObject::new_class("synth.LastExcClass", vec![base]);
+        let classdef = bk.getuniqueclassdef(&class).expect("classdef");
+        let exitcase = ExitCase::ExceptionClass(RPythonExceptionClass::from_classdef(classdef));
+        let arg = last_exception_for_exitcase(&exitcase, || {
+            panic!("ExceptionClass last_exception is Constant(case)")
+        });
+        match arg {
+            LinkArg::Const(c) => assert_eq!(c.value, ConstValue::HostObject(class)),
+            other => panic!("ExceptionClass last_exception is Constant(HostObject), got {other:?}"),
+        }
     }
 
     #[test]

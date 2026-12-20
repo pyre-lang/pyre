@@ -1229,15 +1229,17 @@ fn rewrite_one_iterator_skip(
     if n_live {
         done_from_body.push(b_n.clone());
     }
-    let stop_etype = graph.alloc_value_var();
+    let catch_exitcase = stopiteration_exitcase();
+    let last_exception =
+        crate::model::last_exception_for_exitcase(&catch_exitcase, || graph.alloc_value_var());
     let stop_evalue = graph.alloc_value_var();
     let mut stopiter_link = Link::new_mixed(
         done_from_body.into_iter().map(LinkArg::Value).collect(),
         done,
-        Some(stopiteration_exitcase()),
+        Some(catch_exitcase),
     )
     .with_llexitcase_from_exitcase();
-    stopiter_link.last_exception = Some(LinkArg::Value(stop_etype));
+    stopiter_link.last_exception = Some(last_exception);
     stopiter_link.last_exc_value = Some(LinkArg::Value(stop_evalue));
     graph.set_control_flow_metadata(
         body,
@@ -2884,8 +2886,9 @@ mod tests {
     use crate::front::iter_next::{
         is_iter_next_segments, is_iter_op_segments, is_iterator_next_target,
         is_vec_into_iter_segments, originates_from_iter_op, rewire_next_call_sites,
+        stopiteration_exitcase,
     };
-    use crate::model::{ExitCase, ExitSwitch, Link};
+    use crate::model::{ExitCase, ExitSwitch, Link, LinkArg};
 
     #[test]
     fn range_ctor_name_accepts_crate_stripped_and_bare_range() {
@@ -6188,6 +6191,27 @@ mod tests {
             native_iter_next_count(&g) >= 1,
             "skip advances at the skip site"
         );
+        let stopiter = g
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .find(|link| link.exitcase == Some(stopiteration_exitcase()))
+            .expect("except StopIteration");
+        let last_exception = stopiter
+            .last_exception
+            .as_ref()
+            .expect("StopIteration last_exception extra");
+        let ExitCase::Const(cv) = stopiter.exitcase.as_ref().expect("StopIteration exitcase")
+        else {
+            panic!("StopIteration exitcase is Const");
+        };
+        match last_exception {
+            LinkArg::Const(c) => assert_eq!(
+                &c.value, cv,
+                "StopIteration last_exception is Constant(case)"
+            ),
+            other => panic!("StopIteration last_exception is Constant(case), got {other:?}"),
+        }
         assert_eq!(eval_returned_int(&g, &[10, 20, 30]), 2);
         assert_eq!(
             count_calls(&g, |t| matches!(
