@@ -643,7 +643,12 @@ trait AssemblerEncode {
         state: &mut AssemblyState,
     ) -> (u8, char);
 
-    fn emit_const_i_from_ref_addr(&mut self, addr: i64, state: &mut AssemblyState) -> (u8, char);
+    fn emit_const_i_from_ref_addr(
+        &mut self,
+        addr: i64,
+        allow_short: bool,
+        state: &mut AssemblyState,
+    ) -> (u8, char);
 
     fn emit_llexitcase(
         &mut self,
@@ -2265,7 +2270,8 @@ impl AssemblerEncode for Assembler {
                     .map(|result| self.lookup_reg_with_kind_var(result, regallocs));
                 match dest.map(|(_, kc)| kc).unwrap_or('r') {
                     'i' => {
-                        let (idx, src_argcode) = self.emit_const_i_from_ref_addr(*addr, state);
+                        let (idx, src_argcode) =
+                            self.emit_const_i_from_ref_addr(*addr, use_c_form("int_copy"), state);
                         finish_const_copy(
                             self,
                             startposition,
@@ -4425,21 +4431,19 @@ impl AssemblerEncode for Assembler {
         }
     }
 
+    /// Integer-kind `Assembler.emit_const`. Upstream has one encoder; the
+    /// short form is only a `write_insn` pre-check (`allow_short` and
+    /// `-128 <= value <= 127`). This path always pools (`allow_short = false`).
     fn emit_const_i_from_const(
         &mut self,
         value: &ConstValue,
         state: &mut AssemblyState,
         callcontrol: Option<&CallControl>,
     ) -> u8 {
-        if let ConstValue::Vtable {
-            impl_key,
-            trait_leaf,
-        } = value
-        {
-            return self.emit_vtable_const(impl_key, trait_leaf, state);
-        }
-        let value = Self::resolve_const_i_value(value, callcontrol);
-        self.emit_const_i(value, state)
+        let (byte, argcode) =
+            self.emit_const_i_from_const_allow_short(value, false, state, callcontrol);
+        debug_assert_eq!(argcode, 'i');
+        byte
     }
 
     /// Resolve an integer-kind [`ConstValue`] to its concrete `i64`
@@ -4531,7 +4535,7 @@ impl AssemblerEncode for Assembler {
             crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n),
         ) = value
         {
-            return self.emit_const_i_from_ref_addr(*n, state);
+            return self.emit_const_i_from_ref_addr(*n, allow_short, state);
         }
         let value = Self::resolve_const_i_value(value, callcontrol);
         self.emit_const_i_allow_short(value, allow_short, state)
@@ -4693,8 +4697,13 @@ impl AssemblerEncode for Assembler {
     /// `'i'` decision of `OpKind::ConstRefAddr` (`Assembler.emit_const`
     /// Address → int via `adr2int`): a type-static is GC so dest Int
     /// panics; a catalogued host static is `ConstIRelocKind::StaticAddr`;
-    /// otherwise raw bits, short-form when `int_copy` allows it.
-    fn emit_const_i_from_ref_addr(&mut self, addr: i64, state: &mut AssemblyState) -> (u8, char) {
+    /// otherwise raw bits, short-form when `allow_short`.
+    fn emit_const_i_from_ref_addr(
+        &mut self,
+        addr: i64,
+        allow_short: bool,
+        state: &mut AssemblyState,
+    ) -> (u8, char) {
         if let Some(name) = self.type_static_const_by_addr(addr) {
             panic!(
                 "ConstRefAddr of type-static {name} dest is Int; \
@@ -4714,7 +4723,7 @@ impl AssemblerEncode for Assembler {
                 'i',
             )
         } else {
-            self.emit_const_i_allow_short(addr, use_c_form("int_copy"), state)
+            self.emit_const_i_allow_short(addr, allow_short, state)
         }
     }
 
@@ -12543,6 +12552,39 @@ mod tests {
         assert_eq!(argcode, 'i');
         assert_eq!(byte, (state.num_regs_i + 1) as u8);
         assert_eq!(state.constants_i, vec![128, 5]);
+    }
+
+    #[test]
+    fn emit_const_kind_i_matches_allow_short_false_pool_slot() {
+        use crate::flowspace::model::HOST_ENV;
+        use crate::jitcode::ConstIRelocKind;
+
+        let overflow = HOST_ENV
+            .lookup_exception_class("OverflowError")
+            .expect("OverflowError");
+        let class_value = ConstValue::HostObject(overflow);
+        let cc = cc_with_exc_rows(&[("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 0x40)]);
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let via_emit_const = asm.emit_const(&class_value, 'i', &mut state, Some(&cc));
+        let (via_allow_short, argcode) =
+            asm.emit_const_i_from_const_allow_short(&class_value, false, &mut state, Some(&cc));
+        assert_eq!(argcode, 'i');
+        assert_eq!(via_emit_const, via_allow_short);
+        assert_eq!(state.constants_i, vec![0x40]);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(matches!(
+            &state.reloc_consts_i[0].kind,
+            ConstIRelocKind::StaticAddr { name }
+                if name.contains("EXC_OVERFLOW_ERROR_TYPE")
+        ));
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let byte = asm.emit_const(&ConstValue::Int(5), 'i', &mut state, None);
+        assert_eq!(byte, state.num_regs_i as u8);
+        assert_eq!(state.constants_i, vec![5]);
     }
 
     #[test]
