@@ -6060,17 +6060,6 @@ pub struct CallControl {
     /// By-value field-0 parents (`DeclaredGcFacts::field0_parent_ids`).
     /// A named struct in this set is an rclass instance root.
     pub field0_parents: HashSet<majit_ir::descr::StructId>,
-    /// `descr.py:364 is_pure = ARRAY_INSIDE._immutable_field(None)` parity.
-    /// Pre-computed at `set_struct_fields` time by walking
-    /// `immutable_fields_by_struct` for fields with `ImmutableRank::is_array()
-    /// && is_immutable()` (i.e. the `field[*]` syntax) and recording the
-    /// field's type string.  `arraydescrof_concrete` consults this set
-    /// when minting an `ArrayDescr` so the `is_pure` flag propagates from
-    /// the field-level annotation to the array-level descr — matching
-    /// `lltype.Array(_immutable=True)` semantics where the array TYPE
-    /// itself carries the immutability.  Pyre annotates per-field; the
-    /// summary collapses field-level marks to type-level lookup keys.
-    pub immutable_array_types: HashSet<String>,
     /// Metadata-only registration carrier — `(name_path segments,
     /// Signature, return token)`.  Populated in `lib.rs` from
     /// `program.unsafe_fn_stubs`, which chains unsafe path aliases and
@@ -7408,7 +7397,6 @@ impl CallControl {
             raw_alloc_flavor_structs: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
-            immutable_array_types: HashSet::new(),
             unsafe_fn_stubs: Vec::new(),
             fun_decl_identity_aliases: Vec::new(),
             symbolic_fnaddr_identities: std::cell::RefCell::new(Vec::new()),
@@ -7505,35 +7493,6 @@ impl CallControl {
             let ext = llexternal(row.name);
             let path = CallPath::from_segments(["ll_math", row.name]);
             self.func_effects_mut(&path).canraise = ext.canraise;
-        }
-    }
-
-    /// Recompute `immutable_array_types` from
-    /// `immutable_fields_by_struct` + `struct_fields`.  Walks every
-    /// `(struct_name, field_name, rank)` triple, and when `rank` is an
-    /// `ImmutableArray` (or `QuasiImmutableArray` for the future quasi-
-    /// array path), records the field's type string into the set.
-    /// Called after both `immutable_fields_by_struct` and `struct_fields`
-    /// have been populated (`lib.rs::analyze_pipeline_from_module_paths`).
-    pub fn recompute_immutable_array_types(&mut self) {
-        self.immutable_array_types.clear();
-        for (struct_name, fields) in self.immutable_fields_by_struct.iter() {
-            for (field_name, rank) in fields {
-                if rank.is_array()
-                    && rank.is_immutable()
-                    && let Some(field_ty) = self.struct_fields.field_type(struct_name, field_name)
-                    // `[i64]` / `[f64]` name the shared `TypedItemsBlock` /
-                    // `FloatItemsBlock` storage, which mutable arrays use too
-                    // (int and float lists, `d.indexes`, the range-strategy
-                    // state). `rbigint.py`'s `_digits[*]` makes its own
-                    // immutable ARRAY upstream, so the field cannot make the
-                    // shared identity `_pure`; jtransform still recognises
-                    // its reads from the `_digits` FieldRead.
-                    && !matches!(field_ty, "[i64]" | "[f64]")
-                {
-                    self.immutable_array_types.insert(field_ty.to_string());
-                }
-            }
         }
     }
 
@@ -8855,19 +8814,11 @@ impl CallControl {
                 // `descr.rs`'s `get_array_descr`), kept fully separate
                 // from `type_id` per the trait doc on `descr.rs`'s
                 // `ArrayDescr::cache_key`.
-                // `descr.py is_pure = ARRAY_INSIDE._immutable_field(None)`
-                // parity: consult the array-type-keyed
-                // `immutable_array_types` set populated from `field[*]`
-                // annotations.  Field-level immutability collapses onto the
-                // array-type identity here so the shared per-ARRAY descr's
-                // `is_pure` propagates without per-call owner threading.
-                let is_pure = self.immutable_array_types.contains(atid)
-                    || array_type_id
-                        .as_deref()
-                        .is_some_and(|raw| self.immutable_array_types.contains(raw))
-                    || dump_array_type_id
-                        .as_deref()
-                        .is_some_and(|raw| self.immutable_array_types.contains(raw));
+                // `descr.py get_array_descr` `is_pure =
+                // bool(ARRAY_INSIDE._immutable_field(None))`. The ARRAY
+                // is the interned lltype (`arr`); dump-only mints have
+                // no ARRAY (`lltype.py Array._immutable_field`).
+                let is_pure = arr.is_some_and(|a| a._immutable_field());
                 // descr.py get_array_descr `_gckind == 'gc'`.
                 let is_gc = match arr {
                     Some(a) => effect_array_gckind(a).is_gc(),
@@ -23620,32 +23571,41 @@ fn effect_transduce_op(
 mod tests {
     use super::*;
 
-    /// `RBigInt._digits[*]` is published as `[i64]`, the identity every
-    /// `TypedItemsBlock` int array shares (`d.indexes` included). Only the
-    /// tuple's own `[*mut PyObject]` row becomes an immutable ARRAY type.
+    /// `descr.py get_array_descr` `is_pure =
+    /// bool(ARRAY_INSIDE._immutable_field(None))`. Construction-time
+    /// `hints={'immutable': True}` is the only source
+    /// (`lltype.py Array._immutable_field`); `Array::gc(Signed)` and
+    /// the shared object item ARRAY (`[*mut PyObject]`) stay unhinted.
     #[test]
-    fn shared_typed_items_identity_is_not_an_immutable_array_type() {
-        use crate::model::ImmutableRank;
-        let mut cc = CallControl::new();
-        cc.struct_fields.fields.insert(
-            "RBigInt".to_string(),
-            vec![("_digits".to_string(), "[i64]".to_string())],
+    fn arraydescrof_is_pure_follows_array_immutable_field() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let cc = CallControl::new();
+        let hinted = Array::with_hints(
+            LowLevelType::Signed,
+            vec![("immutable".into(), ConstValue::Bool(true))],
         );
-        cc.struct_fields.fields.insert(
-            "W_TupleObject".to_string(),
-            vec![("wrappeditems".to_string(), "[*mut PyObject]".to_string())],
+        assert!(
+            cc.arraydescrof_array(&hinted).is_always_pure(),
+            "Array::with_hints(immutable=true) is_pure"
         );
-        cc.immutable_fields_by_struct.insert(
-            "RBigInt".to_string(),
-            vec![("_digits".to_string(), ImmutableRank::ImmutableArray)],
+        let signed = Array::gc(LowLevelType::Signed);
+        assert!(
+            !cc.arraydescrof_array(&signed).is_always_pure(),
+            "Array::gc(Signed) is_pure"
         );
-        cc.immutable_fields_by_struct.insert(
-            "W_TupleObject".to_string(),
-            vec![("wrappeditems".to_string(), ImmutableRank::ImmutableArray)],
+        let object_items = Array::gc(OBJECTPTR.clone());
+        assert!(
+            !cc.arraydescrof_array(&object_items).is_always_pure(),
+            "GcArray(OBJECTPTR) / [*mut PyObject] is_pure"
         );
-        cc.recompute_immutable_array_types();
-        assert!(!cc.immutable_array_types.contains("[i64]"));
-        assert!(cc.immutable_array_types.contains("[*mut PyObject]"));
+        let dump = cc.arraydescrof(
+            0,
+            &Some("[*mut PyObject]".to_string()),
+            majit_ir::value::Type::Ref,
+            Some(0),
+        );
+        assert!(!dump.is_always_pure(), "dump [*mut PyObject] is_pure");
     }
 
     /// `rclass.py _check_for_immutable_hints` keys `_immutable_fields_` on

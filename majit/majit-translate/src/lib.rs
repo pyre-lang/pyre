@@ -5893,11 +5893,6 @@ fn analyze_pipeline_from_module_paths(
     call_control.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
     call_control.exception_class_hints = program.exception_class_hints.clone();
     call_control.field0_parents = field0_parents;
-    // `descr.py ARRAY_INSIDE._immutable_field(None)` parity.
-    // Summarise `field[*]` annotations into the array-type-keyed set so
-    // `arraydescrof_concrete` can fold field-level immutability into the
-    // shared per-ARRAY descr's `is_pure` flag.
-    call_control.recompute_immutable_array_types();
     // Historical `unsafe_fn_stubs` carrier for every annotator-only residual
     // declaration: unsafe path aliases, `dont_look_inside` functions, and
     // marked allocation constructors.  Each adds the FunctionDesc-equivalent
