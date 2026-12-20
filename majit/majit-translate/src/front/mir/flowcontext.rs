@@ -893,6 +893,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
         Option<&'a std::cell::RefCell<crate::front::repr_binding::BindingGraphCache>>,
     /// Join of `_0` at every `TermKind::Return` (`binding(getreturnvar())`).
     pub(in crate::front::mir) return_merge: InteriorMerge,
+    /// A union absorbed a pending callee's `Impossible` binding
+    /// (`reflowfromposition` of that join).
+    pub(in crate::front::mir) impossible_union: std::cell::Cell<bool>,
 }
 
 /// Two startblock Inputs for a residual tagged `Option<*mut T>` formal:
@@ -3032,6 +3035,7 @@ impl<'a> Lowering<'a> {
             cache_leaf: String::new(),
             binding_graphs,
             return_merge: InteriorMerge::Unseen,
+            impossible_union: std::cell::Cell::new(false),
         };
         lowering.stamp_param_bindings()?;
         if !lowering.block_entry_local_var.is_empty() {
@@ -3227,19 +3231,24 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    pub(in crate::front::mir) fn note_impossible_union(&self) {
+        self.impossible_union.set(true);
+    }
+
     pub(in crate::front::mir) fn note_return_binding(&mut self) -> Result<(), LowerError> {
         let incoming = local_interior_merge(self.local_var.first().and_then(|s| s.as_ref()));
-        self.return_merge = merge_field_interior(
-            std::mem::replace(&mut self.return_merge, InteriorMerge::Unseen),
-            incoming,
-        )
-        .map_err(|_| {
+        let acc = std::mem::replace(&mut self.return_merge, InteriorMerge::Unseen);
+        if interior_union_absorbs_impossible(&acc, &incoming) {
+            self.note_impossible_union();
+        }
+        self.return_merge = merge_field_interior(acc, incoming).map_err(|_| {
             LowerError::Unsupported("return bindings disagree (convert_from_to)".to_string())
         })?;
         Ok(())
     }
 
     pub(in crate::front::mir) fn finish_return_binding(&mut self) {
+        self.graph.impossible_union = self.impossible_union.get();
         self.graph.return_binding = match &self.return_merge {
             InteriorMerge::Unseen | InteriorMerge::NonInterior => {
                 crate::model::GraphReturnBinding::One
@@ -4223,7 +4232,7 @@ impl<'a> Lowering<'a> {
                 if loop_headers.get(tmir).copied().unwrap_or(false) {
                     if let Some(header) = entry_state[trow].as_mut() {
                         header
-                            .merge_reprs_from(&packed_ex)
+                            .merge_reprs_from(&packed_ex, &self.impossible_union)
                             .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
                         header
                             .merge_tuple_cells_from(&packed_ex)
@@ -4276,9 +4285,13 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                         copy_agreed_concretetypes(&prev_fs, &ex, &merged);
-                        let interiors =
-                            prev.union_reprs_for_entries(&packed_ex, &merged.entries)
-                                .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
+                        let interiors = prev
+                            .union_reprs_for_entries(
+                                &packed_ex,
+                                &merged.entries,
+                                &self.impossible_union,
+                            )
+                            .map_err(|slot| self.interior_convert_from_to_error(tmir, slot))?;
                         let tuple_cells = prev
                             .union_tuple_cells_for_entries(&packed_ex, &merged.entries)
                             .map_err(|(slot, left, right)| {
@@ -5483,7 +5496,8 @@ impl<'a> Lowering<'a> {
             && let Some(src) = atomic_pure_reborrow_source(rvalue)
             && let Some(place) = borrowed_place_referent(rvalue)
             && self.current_raw_address_reborrow_inner(&place)?.is_some()
-            && let Some(LocalValue::One(addr)) = self.local_var.get(src).cloned().flatten()
+            && let Some(LocalValue::One(addr) | LocalValue::Impossible(addr)) =
+                self.local_var.get(src).cloned().flatten()
         {
             self.local_var[dest] = Some(LocalValue::ScalarAddress(addr, ScalarAddressKind::Raw));
             return Ok(true);
@@ -6265,11 +6279,12 @@ impl<'a> Lowering<'a> {
                 }
                 self.free_bound_cells(mir_bb)?;
                 if is_unit_type(&self.body.locals.locals[0].ty, self.llbc) {
-                    self.return_merge = merge_field_interior(
-                        std::mem::replace(&mut self.return_merge, InteriorMerge::Unseen),
-                        InteriorMerge::NonInterior,
-                    )
-                    .map_err(|_| {
+                    let acc = std::mem::replace(&mut self.return_merge, InteriorMerge::Unseen);
+                    let incoming = InteriorMerge::NonInterior;
+                    if interior_union_absorbs_impossible(&acc, &incoming) {
+                        self.note_impossible_union();
+                    }
+                    self.return_merge = merge_field_interior(acc, incoming).map_err(|_| {
                         LowerError::Unsupported(
                             "return bindings disagree (convert_from_to)".to_string(),
                         )
@@ -6340,13 +6355,15 @@ impl<'a> Lowering<'a> {
                 if let Some(ret_slot) = self.ret_len_slot_local {
                     let ret_src = self.local_var[0].clone();
                     let (ptr, len, owner) = match ret_src {
-                        Some(LocalValue::One(header))
+                        Some(LocalValue::One(header) | LocalValue::Impossible(header))
                             if self.local_holds_str_view(0) || self.var_is_str_repr(&header) =>
                         {
                             let (ptr, len, owner) = self.emit_str_to_window(mir_bb, header);
                             (self.ensure_window_ccharp(mir_bb, ptr), len, Some(owner))
                         }
-                        Some(LocalValue::One(list)) if self.local_holds_list_view(0) => {
+                        Some(LocalValue::One(list) | LocalValue::Impossible(list))
+                            if self.local_holds_list_view(0) =>
+                        {
                             let (ptr, len) = self.emit_list_view_to_window(mir_bb, list.clone())?;
                             (ptr, len, Some(list))
                         }
@@ -7364,7 +7381,7 @@ impl<'a> Lowering<'a> {
                 local_interior_merge(self.local_var.get(local_idx).and_then(|slot| slot.as_ref()));
             let trow = self.block_id.row(target_bb);
             self.block_entry_local_var[trow]
-                .merge_interior(local_idx, incoming)
+                .merge_interior(local_idx, incoming, &self.impossible_union)
                 .map_err(|_| self.interior_convert_from_to_error(from_bb, local_idx))?;
             args.push(var);
         }
@@ -7583,7 +7600,7 @@ impl<'a> Lowering<'a> {
                     if let Some(parent_slot) = dest_shadow.parent {
                         self.local_var[parent_slot] =
                             match self.local_var.get(s).and_then(|value| value.as_ref()) {
-                                Some(LocalValue::One(parent)) => {
+                                Some(LocalValue::One(parent) | LocalValue::Impossible(parent)) => {
                                     Some(LocalValue::One(parent.clone()))
                                 }
                                 _ => None,

@@ -5474,14 +5474,18 @@ impl<'a> Lowering<'a> {
     /// Reborrow / copy of a MutRef cell that is not itself in
     /// [`Self::gc_mut_ref_params`]. The local still holds the cell.
     fn gc_mut_ref_cell_alias_root(&self, local: usize) -> Option<String> {
-        let Some(LocalValue::One(v)) = self.local_var.get(local).and_then(Clone::clone) else {
+        let Some(LocalValue::One(v) | LocalValue::Impossible(v)) =
+            self.local_var.get(local).and_then(Clone::clone)
+        else {
             return None;
         };
         for &param in &self.gc_mut_ref_params {
             if param == local {
                 continue;
             }
-            let Some(LocalValue::One(pv)) = self.local_var.get(param).and_then(Clone::clone) else {
+            let Some(LocalValue::One(pv) | LocalValue::Impossible(pv)) =
+                self.local_var.get(param).and_then(Clone::clone)
+            else {
                 continue;
             };
             if pv == v {

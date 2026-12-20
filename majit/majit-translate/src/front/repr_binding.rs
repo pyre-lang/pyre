@@ -400,6 +400,9 @@ pub(crate) struct BindingCacheEntry {
     /// Persistent no-graph (`find_all_graphs` residual). A lowering
     /// failure of this callee keeps the entry so callers re-lower.
     pub failed: bool,
+    /// A union absorbed a pending callee's `Impossible` binding while
+    /// this graph was lowered (`reflowfromposition` of that join).
+    pub impossible_union: bool,
     /// Callers that read this return binding (`RPythonAnnotator.notify`).
     pub notify: Vec<NotifySite>,
     /// Substituted spec this entry was selected as. `None` is the
@@ -454,6 +457,7 @@ impl BindingGraphCache {
                 return_binding: GraphReturnBinding::Impossible,
                 in_progress: true,
                 failed: false,
+                impossible_union: false,
                 notify: Vec::new(),
                 spec,
                 generation: 0,
@@ -556,6 +560,43 @@ impl BindingGraphCache {
         }
     }
 
+    /// `reflowfromposition` / `notify`: an `Impossible` → `One` finish
+    /// does not rebuild callers whose body and `return_binding` did not
+    /// depend on the pending dest. RPython builds the flow graph once
+    /// and `reflowfromposition` only re-annotates.
+    fn enqueue_notify_sites_for_changed_binding(
+        &mut self,
+        old: &GraphReturnBinding,
+        return_binding: &GraphReturnBinding,
+        notify: Vec<NotifySite>,
+    ) {
+        if old.is_impossible() && return_binding.is_one() {
+            for site in notify {
+                match site {
+                    NotifySite::Local(caller) => {
+                        let reflow = match self.entries.get(&caller) {
+                            None => true,
+                            Some(entry) => {
+                                entry.in_progress
+                                    || entry.failed
+                                    || entry.impossible_union
+                                    || entry.return_binding.is_impossible()
+                            }
+                        };
+                        if reflow {
+                            self.enqueue_pending(caller);
+                        }
+                    }
+                    NotifySite::Foreign { crate_id, key } => {
+                        self.foreign_pending.push((crate_id, key));
+                    }
+                }
+            }
+        } else {
+            self.enqueue_notify_sites(notify);
+        }
+    }
+
     /// Persistent no-graph: keep the entry, re-queue notify callers so
     /// they take the residual path (`find_all_graphs`).
     pub(crate) fn mark_failed(&mut self, key: &BindingCacheKey) {
@@ -564,6 +605,7 @@ impl BindingGraphCache {
             entry.failed = true;
             entry.in_progress = false;
             entry.return_binding = GraphReturnBinding::Impossible;
+            entry.impossible_union = false;
             entry.notify.clone()
         } else {
             self.entries.insert(
@@ -573,6 +615,7 @@ impl BindingGraphCache {
                     return_binding: GraphReturnBinding::Impossible,
                     in_progress: false,
                     failed: true,
+                    impossible_union: false,
                     notify: Vec::new(),
                     spec: None,
                     generation: 0,
@@ -611,15 +654,19 @@ impl BindingGraphCache {
         key: BindingCacheKey,
         return_binding: GraphReturnBinding,
         graph: Option<FunctionGraph>,
+        impossible_union: bool,
     ) -> GraphReturnBinding {
-        let (changed, notify) = if let Some(entry) = self.entries.get_mut(&key) {
-            let changed = entry.return_binding != return_binding;
+        let (changed, old, notify) = if let Some(entry) = self.entries.get_mut(&key) {
+            let old = entry.return_binding.clone();
+            let changed = old != return_binding;
             entry.graph = graph;
             entry.return_binding = return_binding.clone();
             entry.in_progress = false;
             entry.failed = false;
-            (changed, entry.notify.clone())
+            entry.impossible_union = impossible_union;
+            (changed, old, entry.notify.clone())
         } else {
+            let old = GraphReturnBinding::Impossible;
             let changed = return_binding != GraphReturnBinding::Impossible;
             self.entries.insert(
                 key.clone(),
@@ -628,16 +675,17 @@ impl BindingGraphCache {
                     graph,
                     in_progress: false,
                     failed: false,
+                    impossible_union,
                     notify: Vec::new(),
                     spec: None,
                     generation: 0,
                 },
             );
-            (changed, Vec::new())
+            (changed, old, Vec::new())
         };
         self.remove_pending(&key);
         if changed {
-            self.enqueue_notify_sites(notify);
+            self.enqueue_notify_sites_for_changed_binding(&old, &return_binding, notify);
         }
         return_binding
     }
@@ -720,10 +768,12 @@ pub(crate) fn drain_binding_worklist<E>(
             };
             match rebuild(key.clone(), spec) {
                 Ok(Some(graph)) => {
+                    let impossible_union = graph.impossible_union;
                     cache.borrow_mut().store_finished(
                         key,
                         graph.return_binding.clone(),
                         Some(graph),
+                        impossible_union,
                     );
                 }
                 Ok(None) => {
@@ -731,10 +781,12 @@ pub(crate) fn drain_binding_worklist<E>(
                 }
                 Err(error) => {
                     if let Some(previous) = previous {
+                        let impossible_union = previous.impossible_union;
                         cache.borrow_mut().store_finished(
                             key,
                             previous.return_binding.clone(),
                             Some(previous),
+                            impossible_union,
                         );
                     }
                     return Err(error);
@@ -964,6 +1016,7 @@ mod tests {
             callee.clone(),
             GraphReturnBinding::ScalarAddressRaw,
             Some(FunctionGraph::new("id")),
+            false,
         );
         assert_eq!(
             cache.take_foreign_pending(),
@@ -974,6 +1027,7 @@ mod tests {
             callee,
             GraphReturnBinding::ScalarAddressRaw,
             Some(FunctionGraph::new("id")),
+            false,
         );
         assert!(
             cache.take_foreign_pending().is_empty(),
@@ -999,6 +1053,7 @@ mod tests {
             callee,
             GraphReturnBinding::ScalarAddressRaw,
             Some(FunctionGraph::new("id")),
+            false,
         );
         assert_eq!(cache.take_foreign_pending(), vec![(3, shared)]);
         assert!(
@@ -1024,6 +1079,7 @@ mod tests {
             callee,
             GraphReturnBinding::ScalarAddressRaw,
             Some(FunctionGraph::new("id")),
+            false,
         );
         assert_eq!(cache.take_foreign_pending(), vec![(2, caller)]);
     }
@@ -1034,9 +1090,12 @@ mod tests {
         let root = key(1, "root");
         let caller = key(2, "caller");
         let kept = FunctionGraph::new("kept");
-        cache
-            .borrow_mut()
-            .store_finished(root.clone(), kept.return_binding.clone(), Some(kept));
+        cache.borrow_mut().store_finished(
+            root.clone(),
+            kept.return_binding.clone(),
+            Some(kept),
+            false,
+        );
         cache
             .borrow_mut()
             .register_notify(&root, NotifySite::Local(caller.clone()));
@@ -1111,5 +1170,80 @@ mod tests {
         cache.borrow_mut().enqueue_pending(callee);
         let err = drain_binding_worklist(&cache, |_, _| Err("fatal"));
         assert_eq!(err, Err("fatal"));
+    }
+
+    #[test]
+    fn impossible_to_one_skips_caller_without_impossible_union() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "callee");
+        let caller = key(2, "caller");
+        cache.insert_in_progress(caller.clone(), None);
+        cache.store_finished(
+            caller.clone(),
+            GraphReturnBinding::One,
+            Some(FunctionGraph::new("caller")),
+            false,
+        );
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(&callee, NotifySite::Local(caller));
+        cache.store_finished(callee, GraphReturnBinding::One, None, false);
+        assert!(!cache.has_pending());
+    }
+
+    #[test]
+    fn impossible_to_one_reflows_caller_with_impossible_union() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "callee");
+        let caller = key(2, "caller");
+        cache.insert_in_progress(caller.clone(), None);
+        cache.store_finished(
+            caller.clone(),
+            GraphReturnBinding::One,
+            Some(FunctionGraph::new("caller")),
+            true,
+        );
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(&callee, NotifySite::Local(caller.clone()));
+        cache.store_finished(callee, GraphReturnBinding::One, None, false);
+        assert!(cache.has_pending());
+        assert_eq!(cache.pop_pending_generation(0), Some(caller));
+    }
+
+    #[test]
+    fn impossible_to_one_reflows_caller_returning_impossible() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "callee");
+        let caller = key(2, "caller");
+        cache.insert_in_progress(caller.clone(), None);
+        cache.store_finished(
+            caller.clone(),
+            GraphReturnBinding::Impossible,
+            Some(FunctionGraph::new("caller")),
+            false,
+        );
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(&callee, NotifySite::Local(caller.clone()));
+        cache.store_finished(callee, GraphReturnBinding::One, None, false);
+        assert!(cache.has_pending());
+        assert_eq!(cache.pop_pending_generation(0), Some(caller));
+    }
+
+    #[test]
+    fn impossible_to_scalar_address_reflows_every_caller() {
+        let mut cache = BindingGraphCache::new();
+        let callee = key(1, "callee");
+        let caller = key(2, "caller");
+        cache.insert_in_progress(caller.clone(), None);
+        cache.store_finished(
+            caller.clone(),
+            GraphReturnBinding::One,
+            Some(FunctionGraph::new("caller")),
+            false,
+        );
+        cache.insert_in_progress(callee.clone(), None);
+        cache.register_notify(&callee, NotifySite::Local(caller.clone()));
+        cache.store_finished(callee, GraphReturnBinding::ScalarAddressRaw, None, false);
+        assert!(cache.has_pending());
+        assert_eq!(cache.pop_pending_generation(0), Some(caller));
     }
 }

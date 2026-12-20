@@ -11759,7 +11759,7 @@ impl<'a> Lowering<'a> {
         }) && borrow_pointee_is_ptr_slice(&call.dest.ty, self.llbc, self.gc_struct_ids)
         {
             let source = match &self.local_var[dest_local] {
-                Some(LocalValue::One(v)) => v.clone(),
+                Some(LocalValue::One(v) | LocalValue::Impossible(v)) => v.clone(),
                 _ => result_var.clone(),
             };
             let casted = self
@@ -12047,15 +12047,23 @@ impl<'a> Lowering<'a> {
         generics: Option<&serde_json::Value>,
     ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
         let mut acc = crate::model::GraphReturnBinding::Impossible;
+        let mut member_impossible = false;
         for fd in fds {
             let Some(binding) = self.ensure_cached_graph(fd, bindings, generics)? else {
                 return Ok(None);
             };
+            if binding.is_impossible() {
+                member_impossible = true;
+            }
             acc = acc.union(binding).map_err(|_| {
                 LowerError::Unsupported(
                     "look-inside family return bindings disagree (SomePtr.union)".to_string(),
                 )
             })?;
+        }
+        // `unionof(s_ImpossibleValue, s)`; the join is reflowed when the member finishes.
+        if member_impossible && !acc.is_one() && !acc.is_impossible() {
+            self.note_impossible_union();
         }
         Ok(Some(acc))
     }

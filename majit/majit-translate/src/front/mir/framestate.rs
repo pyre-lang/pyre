@@ -82,6 +82,39 @@ pub(in crate::front::mir) fn merge_field_interior(
     }
 }
 
+/// `unionof(s_ImpossibleValue, s)` is `s`, but a `One` word in its place
+/// would not union with an interior or scalar-address repr. A graph that
+/// took such a union has to be re-lowered when the pending callee finishes
+/// as `One` (that join is reflowed, `reflowfromposition`).
+pub(in crate::front::mir) fn interior_union_absorbs_impossible(
+    a: &InteriorMerge,
+    b: &InteriorMerge,
+) -> bool {
+    fn is_absorbable(m: &InteriorMerge) -> bool {
+        !matches!(
+            m,
+            InteriorMerge::Impossible | InteriorMerge::Unseen | InteriorMerge::NonInterior
+        )
+    }
+    match (a, b) {
+        (InteriorMerge::Impossible, other) | (other, InteriorMerge::Impossible) => {
+            is_absorbable(other)
+        }
+        _ => false,
+    }
+}
+
+fn merge_field_interior_noting(
+    acc: InteriorMerge,
+    incoming: InteriorMerge,
+    absorbed: &std::cell::Cell<bool>,
+) -> Result<InteriorMerge, ()> {
+    if interior_union_absorbs_impossible(&acc, &incoming) {
+        absorbed.set(true);
+    }
+    merge_field_interior(acc, incoming)
+}
+
 pub(in crate::front::mir) fn local_interior_merge(slot: Option<&LocalValue>) -> InteriorMerge {
     match slot {
         Some(LocalValue::FieldInterior(_, repr)) => InteriorMerge::Interior(repr.clone()),
@@ -269,8 +302,9 @@ impl PackedLocalRow {
         &mut self,
         slot: usize,
         incoming: InteriorMerge,
+        absorbed: &std::cell::Cell<bool>,
     ) -> Result<(), ()> {
-        let merged = merge_field_interior(self.slot_merge(slot), incoming)?;
+        let merged = merge_field_interior_noting(self.slot_merge(slot), incoming, absorbed)?;
         interiors_remove(&mut self.interiors, slot as u32);
         match merged {
             InteriorMerge::Unseen => {}
@@ -651,13 +685,18 @@ impl PackedFrameState {
         &self,
         other: &Self,
         merged_entries: &[Option<crate::flowspace::model::Variable>],
+        absorbed: &std::cell::Cell<bool>,
     ) -> Result<InteriorColumn, usize> {
         let mut out = Vec::new();
         for (slot, entry) in merged_entries.iter().enumerate() {
             if entry.is_none() {
                 continue;
             }
-            match merge_field_interior(self.slot_merge(slot), other.slot_merge(slot)) {
+            match merge_field_interior_noting(
+                self.slot_merge(slot),
+                other.slot_merge(slot),
+                absorbed,
+            ) {
                 Ok(InteriorMerge::Unseen) => {}
                 Ok(InteriorMerge::NonInterior) => {}
                 Ok(InteriorMerge::Impossible) => out.push((slot as u32, SlotRepr::Impossible)),
@@ -677,11 +716,19 @@ impl PackedFrameState {
     /// Only slots present in the header's entry state are considered
     /// (`FrameState.union` kills undefined locals; same merged-entry
     /// filter as [`Self::union_reprs_for_entries`]).
-    pub(in crate::front::mir) fn merge_reprs_from(&mut self, incoming: &Self) -> Result<(), usize> {
+    pub(in crate::front::mir) fn merge_reprs_from(
+        &mut self,
+        incoming: &Self,
+        absorbed: &std::cell::Cell<bool>,
+    ) -> Result<(), usize> {
         let mut out = Vec::new();
         for (slot, _) in &self.entries {
             let slot = *slot as usize;
-            match merge_field_interior(self.slot_merge(slot), incoming.slot_merge(slot)) {
+            match merge_field_interior_noting(
+                self.slot_merge(slot),
+                incoming.slot_merge(slot),
+                absorbed,
+            ) {
                 Ok(InteriorMerge::Unseen) => {}
                 Ok(InteriorMerge::NonInterior) => {
                     if !self.reprs_complete {

@@ -321,7 +321,7 @@ impl<'a> Lowering<'a> {
             return Some(owner);
         }
         for (i, slot) in self.local_var.iter().enumerate() {
-            if let Some(LocalValue::One(v)) = slot.as_ref()
+            if let Some(LocalValue::One(v) | LocalValue::Impossible(v)) = slot.as_ref()
                 && v == source
                 && let Some(owner) = self.window_owner_of_local(i)
             {
@@ -394,7 +394,7 @@ impl<'a> Lowering<'a> {
         self.string_byte_view_locals.contains(&local)
             && matches!(
                 self.local_var.get(local).and_then(Option::as_ref),
-                Some(LocalValue::One(_))
+                Some(LocalValue::One(_) | LocalValue::Impossible(_))
             )
     }
 
@@ -425,7 +425,7 @@ impl<'a> Lowering<'a> {
         self.list_view_locals.contains(&local)
             && matches!(
                 self.local_var.get(local).and_then(Option::as_ref),
-                Some(LocalValue::One(_))
+                Some(LocalValue::One(_) | LocalValue::Impossible(_))
             )
     }
 
@@ -758,7 +758,7 @@ impl<'a> Lowering<'a> {
             ))
         };
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
-            Some(LocalValue::One(header)) => Ok(header.clone()),
+            Some(LocalValue::One(header) | LocalValue::Impossible(header)) => Ok(header.clone()),
             Some(LocalValue::Pair(_, _, _, _))
                 if self.whole_owner.get(local).copied().unwrap_or(false) =>
             {
@@ -948,10 +948,12 @@ impl<'a> Lowering<'a> {
             Some(LocalValue::Pair(index, items, _, _)) if is_window_iter => {
                 Some((index.clone(), items.clone()))
             }
-            Some(LocalValue::One(index)) if is_window_iter => {
+            Some(LocalValue::One(index) | LocalValue::Impossible(index)) if is_window_iter => {
                 let shadow = self.len_shadow.get(local).copied().flatten()?;
                 let items = match self.local_var.get(shadow).and_then(|slot| slot.as_ref()) {
-                    Some(LocalValue::One(v) | LocalValue::ItemAddr(v)) => v.clone(),
+                    Some(
+                        LocalValue::One(v) | LocalValue::Impossible(v) | LocalValue::ItemAddr(v),
+                    ) => v.clone(),
                     Some(LocalValue::SliceIter { items, .. }) => items.clone(),
                     Some(LocalValue::Pair(ptr, _, _, _)) => ptr.clone(),
                     _ => return None,
@@ -1268,7 +1270,7 @@ impl<'a> Lowering<'a> {
     /// The one `__pos_0` read of enumerate-next option `opt`.
     fn enumerate_option_pos0(&mut self, mir_bb: usize, opt: usize) -> Result<Variable, LowerError> {
         let base = match self.local_var.get(opt).and_then(|slot| slot.clone()) {
-            Some(LocalValue::One(var)) => var,
+            Some(LocalValue::One(var) | LocalValue::Impossible(var)) => var,
             Some(LocalValue::SliceIter { index, .. }) => index,
             _ => {
                 return Err(LowerError::Unsupported(format!(
@@ -1595,7 +1597,7 @@ impl<'a> Lowering<'a> {
                 .flatten()
                 .and_then(
                     |slot| match self.local_var.get(slot).and_then(|s| s.as_ref()) {
-                        Some(LocalValue::One(v)) => Some(v.clone()),
+                        Some(LocalValue::One(v) | LocalValue::Impossible(v)) => Some(v.clone()),
                         _ => None,
                     },
                 ),
@@ -1662,7 +1664,7 @@ impl<'a> Lowering<'a> {
                     .get(local as usize)
                     .and_then(|slot| slot.as_ref())
                 {
-                    Some(LocalValue::One(len)) => Some(len.clone()),
+                    Some(LocalValue::One(len) | LocalValue::Impossible(len)) => Some(len.clone()),
                     _ => None,
                 }
             }
@@ -1791,7 +1793,7 @@ impl<'a> Lowering<'a> {
                     .get(*local as usize)
                     .and_then(|slot| slot.as_ref())
                 {
-                    Some(LocalValue::One(_))
+                    Some(LocalValue::One(_) | LocalValue::Impossible(_))
                         if self.local_holds_str_view(*local as usize)
                             || self.local_holds_list_view(*local as usize)
                             || tyref_is_mut_u8_slice(&place.ty, self.llbc)
@@ -1799,7 +1801,9 @@ impl<'a> Lowering<'a> {
                     {
                         Ok(None)
                     }
-                    Some(LocalValue::One(data)) if tyref_is_fat_dyn(&place.ty, self.llbc) => {
+                    Some(LocalValue::One(data) | LocalValue::Impossible(data))
+                        if tyref_is_fat_dyn(&place.ty, self.llbc) =>
+                    {
                         match self
                             .len_shadow
                             .get(*local as usize)
@@ -1815,9 +1819,13 @@ impl<'a> Lowering<'a> {
                             None => self.dyn_fat_one_word_local_parts(mir_bb, *local as usize),
                         }
                     }
-                    Some(LocalValue::One(_)) if self.pair_slice_kind(&place.ty).is_some() => Err(
-                        LowerError::Unsupported(format!("bb{mir_bb}: pair slice constant")),
-                    ),
+                    Some(LocalValue::One(_) | LocalValue::Impossible(_))
+                        if self.pair_slice_kind(&place.ty).is_some() =>
+                    {
+                        Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: pair slice constant"
+                        )))
+                    }
                     _ => {
                         let (ptr, len) = self.pair_local_parts(mir_bb, *local as usize)?;
                         let data = if tyref_is_u8_window(&place.ty, self.llbc)
@@ -2131,7 +2139,7 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         local: usize,
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
-        let Some(LocalValue::One(data)) = self
+        let Some(LocalValue::One(data) | LocalValue::Impossible(data)) = self
             .local_var
             .get(local)
             .and_then(|slot| slot.as_ref())
@@ -3585,7 +3593,7 @@ impl<'a> Lowering<'a> {
             && self.is_one_word_mut_u8_param(src)
         {
             let header = match self.local_var.get(src).and_then(|slot| slot.as_ref()) {
-                Some(LocalValue::One(header)) => header.clone(),
+                Some(LocalValue::One(header) | LocalValue::Impossible(header)) => header.clone(),
                 _ => {
                     return Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: &mut [u8] param {src} is not one word"
@@ -4150,18 +4158,21 @@ impl<'a> Lowering<'a> {
         };
         match self.local_var.get(local).and_then(|slot| slot.as_ref()) {
             Some(LocalValue::Pair(_, _, _, _)) => true,
-            Some(LocalValue::One(_)) if tyref_is_fat_dyn(ty, self.llbc) => self
-                .len_shadow
-                .get(local)
-                .copied()
-                .flatten()
-                .and_then(|slot| {
-                    self.local_var
-                        .get(slot)
-                        .and_then(|entry| entry.as_ref())
-                        .and_then(|value| value.one().ok())
-                })
-                .is_some(),
+            Some(LocalValue::One(_) | LocalValue::Impossible(_))
+                if tyref_is_fat_dyn(ty, self.llbc) =>
+            {
+                self.len_shadow
+                    .get(local)
+                    .copied()
+                    .flatten()
+                    .and_then(|slot| {
+                        self.local_var
+                            .get(slot)
+                            .and_then(|entry| entry.as_ref())
+                            .and_then(|value| value.one().ok())
+                    })
+                    .is_some()
+            }
             _ => false,
         }
     }

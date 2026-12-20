@@ -11106,6 +11106,9 @@ pub struct FunctionGraph {
     /// `One` is the harvest graph. A look-inside Call dest of a non-all-One
     /// BindingKey graph reads this instead of guessing from the dest type.
     pub return_binding: GraphReturnBinding,
+    /// A union absorbed a pending callee's `Impossible` binding while this
+    /// graph was lowered (`reflowfromposition` of that join).
+    pub impossible_union: bool,
 }
 
 /// `flowspace/model.py copygraph`, for the non-shallow fresh-Variable case.
@@ -11254,6 +11257,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
         return_flags: graph.return_flags,
         func: graph.func.clone(),
         return_binding: graph.return_binding.clone(),
+        impossible_union: graph.impossible_union,
     }
 }
 
@@ -11407,6 +11411,7 @@ impl FunctionGraph {
             return_flags: FlagReturn::Impossible,
             func: FuncEffects::default(),
             return_binding: GraphReturnBinding::One,
+            impossible_union: false,
         }
     }
 

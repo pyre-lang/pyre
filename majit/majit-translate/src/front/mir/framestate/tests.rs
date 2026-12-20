@@ -253,7 +253,7 @@ fn loop_repr_merge_kills_absent_header_slots() {
         &[Some(LocalValue::One(pred_word)), None, None],
     );
     header
-        .merge_reprs_from(&pred)
+        .merge_reprs_from(&pred, &std::cell::Cell::new(false))
         .expect("first complete predecessor of the live header slot");
 
     let latch = PackedFrameState::pack_exit(
@@ -271,7 +271,7 @@ fn loop_repr_merge_kills_absent_header_slots() {
         ],
     );
     header
-        .merge_reprs_from(&latch)
+        .merge_reprs_from(&latch, &std::cell::Cell::new(false))
         .expect("absent header slot is killed, not NonInterior vs ScalarAddress");
 }
 
@@ -383,4 +383,63 @@ fn packed_framestate_tuple_cells_union_and_loop_merge() {
         .merge_tuple_cells_from(&fs_cell)
         .expect_err("cell-bearing latch against plain forward edge must conflict");
     assert_eq!(loop_conflict.0, 0);
+}
+
+fn dummy_interior() -> super::InteriorMerge {
+    use majit_charon_reader::ullbc::{Place, PlaceKind, TyRef};
+    super::InteriorMerge::Interior(std::rc::Rc::new(super::FieldInteriorRepr {
+        dict_key: FieldInteriorDictKey {
+            owner_id: None,
+            owner_fallback: "T".to_string(),
+            owner_def_id: None,
+            owner_generics: crate::front::repr_binding::empty_generic_args(),
+            field_name: "f".to_string(),
+            field_ty: "i64".to_string(),
+        },
+        place: Place {
+            kind: PlaceKind::Local(0),
+            ty: TyRef::Other(serde_json::json!("i64").into()),
+        },
+    }))
+}
+
+#[test]
+fn interior_union_absorbs_impossible_truth_table() {
+    use super::{InteriorMerge, ScalarAddressKind, interior_union_absorbs_impossible};
+    let interior = dummy_interior();
+    let raw = InteriorMerge::ScalarAddress(ScalarAddressKind::Raw);
+    let exposed = InteriorMerge::ScalarAddress(ScalarAddressKind::Interior);
+    let pairs: &[(&InteriorMerge, &InteriorMerge, bool)] = &[
+        (&InteriorMerge::Impossible, &InteriorMerge::Unseen, false),
+        (
+            &InteriorMerge::Impossible,
+            &InteriorMerge::Impossible,
+            false,
+        ),
+        (
+            &InteriorMerge::Impossible,
+            &InteriorMerge::NonInterior,
+            false,
+        ),
+        (&InteriorMerge::Impossible, &interior, true),
+        (&InteriorMerge::Impossible, &raw, true),
+        (&InteriorMerge::Impossible, &exposed, true),
+        (&InteriorMerge::Unseen, &interior, false),
+        (&InteriorMerge::NonInterior, &raw, false),
+        (&interior, &raw, false),
+        (&raw, &exposed, false),
+        (&InteriorMerge::Unseen, &InteriorMerge::Unseen, false),
+    ];
+    for (i, (a, b, want)) in pairs.iter().enumerate() {
+        assert_eq!(
+            interior_union_absorbs_impossible(a, b),
+            *want,
+            "interior pair {i}"
+        );
+        assert_eq!(
+            interior_union_absorbs_impossible(b, a),
+            *want,
+            "interior pair {i} swapped"
+        );
+    }
 }

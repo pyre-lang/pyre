@@ -5214,6 +5214,7 @@ impl<'l> CrateLowering<'l> {
             key,
             graph.return_binding.clone(),
             None,
+            graph.impossible_union,
         );
         Ok(graph)
     }
@@ -5769,7 +5770,12 @@ impl<'l> CrateLowering<'l> {
         {
             let mut cache = self.state.binding_graphs.borrow_mut();
             cache.insert_in_progress(cache_key.clone(), Some(spec.spec.clone()));
-            cache.store_finished(cache_key, graph.return_binding.clone(), None);
+            cache.store_finished(
+                cache_key,
+                graph.return_binding.clone(),
+                None,
+                graph.impossible_union,
+            );
         }
         Some(graph)
     }
@@ -12054,9 +12060,13 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
     let Some(cache) = binding_graphs else {
         return Ok(graph);
     };
-    cache
-        .borrow_mut()
-        .store_finished(cache_key.clone(), graph.return_binding.clone(), Some(graph));
+    let impossible_union = graph.impossible_union;
+    cache.borrow_mut().store_finished(
+        cache_key.clone(),
+        graph.return_binding.clone(),
+        Some(graph),
+        impossible_union,
+    );
     let empty_oopspec = std::collections::HashSet::new();
     crate::front::repr_binding::drain_binding_worklist(cache, |key, spec| {
         let Some(callee) = fun_decl_by_def_id(llbc, key.fn_id) else {
