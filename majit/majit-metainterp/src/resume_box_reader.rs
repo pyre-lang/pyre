@@ -558,21 +558,15 @@ enum ResolvedStore {
     Int(i64),
 }
 
-/// One pending entry after the applying reader's phase 1: descr, ops and
-/// concretes already type-checked. Phase 2 records and writes this with
-/// no further lookup.
+/// One pending entry after the applying reader's phase 1: concretes already
+/// type-checked. Phase 2 writes this with no further lookup.
 enum ResolvedPendingField {
     Field {
-        target_op: OpRef,
-        value_op: OpRef,
-        descr: majit_ir::DescrRef,
         target: i64,
         stored: ResolvedStore,
         info: majit_ir::FieldDescrInfo,
     },
     Array {
-        target_op: OpRef,
-        value_op: OpRef,
         item_index: i32,
         descr: majit_ir::DescrRef,
         array: i64,
@@ -1724,6 +1718,13 @@ fn record_pending_setarrayitem(
         .count_ops(OpCode::SetarrayitemGc, crate::counters::OPS);
     ctx.profiler()
         .count_ops(OpCode::SetarrayitemGc, crate::counters::RECORDED_OPS);
+    // `_record_helper`'s `invalidate_caches`, which for a store is
+    // `mark_escaped` alone — SETARRAYITEM_GC args are `[array, index, value]`.
+    ctx.heap_cache_mut().mark_escaped(
+        OpCode::SetarrayitemGc,
+        None,
+        &[target_op, index_op, value_op],
+    );
     ctx.record_op_with_descr(
         OpCode::SetarrayitemGc,
         &[target_op, index_op, value_op],
@@ -1733,36 +1734,21 @@ fn record_pending_setarrayitem(
 }
 
 fn write_resolved_pending_field(
-    ctx: &mut crate::TraceCtx,
     allocator: &dyn crate::resume::BlackholeAllocator,
     entry: &ResolvedPendingField,
 ) {
     match entry {
         ResolvedPendingField::Field {
-            target_op,
-            value_op,
-            descr,
             target,
             stored,
             info,
-        } => {
-            record_pending_setfield(ctx, *target_op, *value_op, descr);
-            write_setfield(allocator, *target, *stored, info);
-            ctx.heapcache_setfield_cached(*target_op, descr.index(), *value_op);
-        }
+        } => write_setfield(allocator, *target, *stored, info),
         ResolvedPendingField::Array {
-            target_op,
-            value_op,
             item_index,
             descr,
             array,
             stored,
-        } => {
-            let index_op =
-                record_pending_setarrayitem(ctx, *target_op, *value_op, *item_index, descr);
-            write_setarrayitem(allocator, *array, *item_index as usize, *stored, descr);
-            ctx.heapcache_setarrayitem(*target_op, index_op, descr.index(), *value_op);
-        }
+        } => write_setarrayitem(allocator, *array, *item_index as usize, *stored, descr),
     }
 }
 
@@ -1772,8 +1758,9 @@ fn write_resolved_pending_field(
 /// a struct field; `>= 0` an array element.
 ///
 /// Record, then (when an allocator is present) resolve concretes and write,
-/// then seed the heapcache. The applying `replay_pending_fields` path uses
-/// the resolve and write halves separately so phase 2 cannot fail.
+/// then seed the heapcache. The applying `replay_pending_fields` path records
+/// and seeds per entry in phase 1 and keeps only the heap write for phase 2,
+/// so a false return still writes nothing to a pre-existing heap object.
 pub fn emit_pending_field_op(
     ctx: &mut crate::TraceCtx,
     target_op: OpRef,
@@ -1819,16 +1806,20 @@ pub fn emit_pending_field_op(
 /// re-implements the loop with those extensions.
 ///
 /// The applying reader (allocator present) is two-phase:
-/// `AbstractResumeDataReader._prepare_pendingfields` applies every pending
-/// field or does not apply a prefix. Phase 1 walks each entry through
-/// `rebuilt_value_to_opref` and the same `operand_concrete` / descr checks
-/// `apply_setfield` / `apply_setarrayitem` use before writing. Virtual
-/// materialization may allocate a fresh object and record its NEW /
-/// SETFIELD ops; those writes never touch a pre-existing heap object.
-/// A failure returns false having written no pending field to a
-/// pre-existing heap object. Phase 2 records each `SETFIELD_GC` /
-/// `SETARRAYITEM_GC` and writes the already-resolved concretes; it has
-/// no failure branch. The recording-only path (no allocator) is unchanged.
+/// `AbstractResumeDataReader._prepare_pendingfields` walks one entry to
+/// completion (`decode_ref`, decode value, `setfield`/`setarrayitem` →
+/// `ResumeDataBoxReader.setfield` → `execute_and_record`) before the next.
+/// Phase 1 walks each entry through `rebuilt_value_to_opref` and the same
+/// `operand_concrete` / descr checks `apply_setfield` / `apply_setarrayitem`
+/// use before writing; a successful entry then records `SETFIELD_GC` /
+/// `SETARRAYITEM_GC` and seeds the heapcache. Virtual materialization may
+/// allocate a fresh object and record its NEW / SETFIELD ops; those writes
+/// never touch a pre-existing heap object. A failure returns false having
+/// written no pending field to a pre-existing heap object. Phase 2 writes
+/// the already-resolved concretes; it has no failure branch. Recording
+/// before the heap write within an entry is the adaptation that keeps a
+/// false return heap-clean (`execute_and_record` executes then records).
+/// The recording-only path (no allocator) is unchanged.
 pub fn replay_pending_fields(
     ctx: &mut crate::TraceCtx,
     resume_data: &crate::jit_state::ResumeDataResult,
@@ -1913,10 +1904,9 @@ pub fn replay_pending_fields(
                 else {
                     return false;
                 };
+                record_pending_setfield(ctx, target_op, value_op, descr);
+                ctx.heapcache_setfield_cached(target_op, descr.index(), value_op);
                 resolved.push(ResolvedPendingField::Field {
-                    target_op,
-                    value_op,
-                    descr: descr.clone(),
                     target,
                     stored,
                     info,
@@ -1927,9 +1917,15 @@ pub fn replay_pending_fields(
                 else {
                     return false;
                 };
-                resolved.push(ResolvedPendingField::Array {
+                let index_op = record_pending_setarrayitem(
+                    ctx,
                     target_op,
                     value_op,
+                    pending.item_index,
+                    descr,
+                );
+                ctx.heapcache_setarrayitem(target_op, index_op, descr.index(), value_op);
+                resolved.push(ResolvedPendingField::Array {
                     item_index: pending.item_index,
                     descr: descr.clone(),
                     array,
@@ -1941,7 +1937,7 @@ pub fn replay_pending_fields(
             .allocator()
             .expect("applying replay_pending_fields already observed an allocator");
         for entry in &resolved {
-            write_resolved_pending_field(ctx, allocator, entry);
+            write_resolved_pending_field(allocator, entry);
         }
         return true;
     }

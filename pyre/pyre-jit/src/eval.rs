@@ -18529,15 +18529,20 @@ fn tick_function_entry_from_portal(frame_root: &mut FrameRoot) {
     let pycode_root = PortalPycodeRoot::pin(frame_root.frame().pycode);
     let green_key_hash = make_green_key(pycode_root.get(), entry_pc, is_being_profiled);
     let pair = driver_pair();
-    let resolved = pair.0.resolve_jit_cell(
-        green_key_hash,
-        &majit_ir::pypyjit_greenargs(entry_pc, is_being_profiled, pycode_root.get() as u64),
-        &majit_ir::PYPYJIT_GREEN_TYPES,
-    );
-    let reds = pypyjit_confirm_reds(&pair.0, frame_root.frame());
-    let _ = pair
+    let greenargs =
+        majit_ir::pypyjit_greenargs(entry_pc, is_being_profiled, pycode_root.get() as u64);
+    let green_types = &majit_ir::PYPYJIT_GREEN_TYPES;
+    let resolved = pair
         .0
-        .function_entry_step(resolved, pycode_root.save(), entry_pc, &reds);
+        .resolve_jit_cell(green_key_hash, &greenargs, green_types);
+    let reds = pypyjit_confirm_reds(&pair.0, frame_root.frame());
+    let _ = pair.0.function_entry_step(
+        resolved,
+        pycode_root.save(),
+        entry_pc,
+        (&greenargs, green_types.as_slice()),
+        &reds,
+    );
 }
 
 fn dynasm_exec_diag_enabled() -> bool {
@@ -18635,11 +18640,12 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     // `pycode_root` is the PyCode object `frame.pycode` holds, which is the
     // green `interp_jit.PyPyJitDriver` carries, so the greens compared here
     // name the cell `green_key_hash` hashes.
-    let resolved = pair.0.resolve_jit_cell(
-        green_key_hash,
-        &majit_ir::pypyjit_greenargs(entry_pc, is_being_profiled, pycode_root.get() as u64),
-        &majit_ir::PYPYJIT_GREEN_TYPES,
-    );
+    let greenargs =
+        majit_ir::pypyjit_greenargs(entry_pc, is_being_profiled, pycode_root.get() as u64);
+    let green_types = &majit_ir::PYPYJIT_GREEN_TYPES;
+    let resolved = pair
+        .0
+        .resolve_jit_cell(green_key_hash, &greenargs, green_types);
     let matched = Some(resolved.clone());
     let green_key = resolved.cell_key().unwrap_or(green_key_hash);
 
@@ -18660,9 +18666,13 @@ pub fn try_function_entry_jit(frame: &mut PyFrame) -> Option<PyResult> {
     // `has_runnable_compiled_loop` again to decide the run -- walked it three
     // times to learn one thing, on every call that refused.
     let reds = pypyjit_confirm_reds(&pair.0, frame_root.frame());
-    let step = pair
-        .0
-        .function_entry_step(resolved, pycode_root.save(), entry_pc, &reds);
+    let step = pair.0.function_entry_step(
+        resolved,
+        pycode_root.save(),
+        entry_pc,
+        (&greenargs, green_types.as_slice()),
+        &reds,
+    );
     // Keep `pycode_root` across `decay_counters` / `compile_and_run_once`:
     // FrameRoot addresses the frame by slot, so this pin can stay on top
     // (`gctransform/shadowstack.py`).

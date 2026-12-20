@@ -13991,14 +13991,18 @@ impl<M: Clone> MetaInterp<M> {
 
     /// The function-entry door's whole answer, from one walk of the cell chain
     /// — see [`crate::warmstate::WarmEnterState::function_entry_step`].
+    ///
+    /// `greenargs` is this invocation's greens (`warmspot.py ll_portal_runner`
+    /// → `warmstate.py maybe_compile_and_run` → `confirm_enter_jit(*args)`).
     pub fn function_entry_step(
         &mut self,
         resolved: crate::warmstate::ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        greenargs: (&[i64], &[majit_ir::GreenType]),
         reds: &[Value],
     ) -> crate::warmstate::FunctionEntryStep {
-        self.function_entry_step_on_driver(0, resolved, code_slot, pc, None, reds)
+        self.function_entry_step_on_driver(0, resolved, code_slot, pc, Some(greenargs), reds)
     }
 
     /// `warmstate.py maybe_compile_and_run` with
@@ -25711,6 +25715,7 @@ mod metainterp_static_data_tests {
                     crate::warmstate::ResolvedJitCell::miss(0xD015),
                     _zbh_pin.save(),
                     0,
+                    (&[], &[]),
                     &[],
                 )
             },
@@ -26352,7 +26357,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.function_entry_step(resolved, _zbh_pin.save(), 0, &reds)
+            meta.function_entry_step(resolved, _zbh_pin.save(), 0, (&[], &[]), &reds)
         };
         assert!(
             matches!(decided, crate::warmstate::FunctionEntryStep::RunCompiled(_)),
@@ -26520,7 +26525,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.function_entry_step(resolved, _zbh_pin.save(), 0, &reds)
+            meta.function_entry_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, None, &reds)
         };
         assert!(
             matches!(decided, crate::warmstate::FunctionEntryStep::NotHot),
@@ -26535,6 +26540,83 @@ mod metainterp_static_data_tests {
             crate::mc_diag(missing_slot) > missing_before,
             "diag 95 bumps when function entry has a cell but no invocation greens"
         );
+    }
+
+    /// `warmspot.py ll_portal_runner` → `warmstate.py maybe_compile_and_run`
+    /// always has this invocation's greens, and `confirm_enter_jit(*args)`
+    /// gets them. `function_entry_step` passes that tuple.
+    #[test]
+    fn confirm_enter_jit_on_function_entry_passes_this_invocations_greens() {
+        let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_GREEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        static SEEN_RED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        fn record(args: &[majit_ir::Value]) -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SEEN_LEN.store(args.len(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(green) = args.first() {
+                SEEN_GREEN.store(green.as_int(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(red) = args.get(1) {
+                SEEN_RED.store(red.as_int(), std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first = crate::jitdriver::JitDriverStaticData::new(
+            vec![("g0", majit_ir::Type::Int)],
+            vec![("y", majit_ir::Type::Int)],
+        );
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let key = majit_ir::GreenKey::new(vec![42]);
+        let mut token = majit_backend::JitCellToken::new(82);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(record));
+
+        let reds = [majit_ir::Value::Int(9)];
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
+            meta.function_entry_step(
+                resolved,
+                _zbh_pin.save(),
+                0,
+                (&key.values, &key.types),
+                &reds,
+            )
+        };
+        assert!(
+            matches!(decided, crate::warmstate::FunctionEntryStep::RunCompiled(_)),
+            "function entry with this invocation's greens runs compiled"
+        );
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the confirm hook runs when function_entry_step holds the green tuple"
+        );
+        assert_eq!(SEEN_LEN.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), 42);
+        assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 9);
     }
 
     #[test]
@@ -36985,7 +37067,13 @@ mod tests {
                             .expect("tmp callback cell");
                         crate::warmstate::ResolvedJitCell::matched(cell, green_key)
                     };
-                    meta.function_entry_step(resolved, _zbh_pin.save(), 0, &[])
+                    meta.function_entry_step(
+                        resolved,
+                        _zbh_pin.save(),
+                        0,
+                        (&key.values, &key.types),
+                        &[],
+                    )
                 },
                 crate::warmstate::FunctionEntryStep::NotHot
             ),
@@ -39390,7 +39478,7 @@ mod loop_side_table_tests {
     #[test]
     fn the_function_entry_policy_keeps_interpreting_when_the_entry_hook_refuses() {
         let _test_gil = crate::test_gil();
-        let (mut meta, _key, hash, cell_key, raw) = meta_with_runnable_portal_cell();
+        let (mut meta, key, hash, cell_key, raw) = meta_with_runnable_portal_cell();
         meta.warm_state_for_driver(0)
             .set_confirm_enter_jit(Some(rejecting_confirm_enter_jit));
 
@@ -39404,7 +39492,13 @@ mod loop_side_table_tests {
                         .expect("runnable portal cell");
                     crate::warmstate::ResolvedJitCell::matched(cell, hash)
                 };
-                meta.function_entry_step(resolved, _zbh_pin.save(), raw.1, &[])
+                meta.function_entry_step(
+                    resolved,
+                    _zbh_pin.save(),
+                    raw.1,
+                    (&key.values, &key.types),
+                    &[],
+                )
             },
             crate::warmstate::FunctionEntryStep::NotHot,
         ));
