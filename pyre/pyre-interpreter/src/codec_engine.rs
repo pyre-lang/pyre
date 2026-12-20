@@ -855,3 +855,11 @@ fn str_size_at_char(data: &Wtf8, chars: usize) -> StrSize {
         },
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__codec_engine.rs"
+    ));
+}

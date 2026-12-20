@@ -22,7 +22,9 @@ use crate::front::repr_binding::{
     SpecIdentity,
 };
 use crate::model::GraphReturnBinding;
-use majit_charon_reader::ullbc::{Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return};
+use majit_charon_reader::ullbc::{
+    NameSeg, Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return,
+};
 use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use serde::Deserialize;
 use serde_json::Value;
@@ -676,6 +678,23 @@ pub(crate) fn residual_inst_type_names(generics: &Value, llbc: &Llbc) -> Option<
 /// matches the address registered from `type_name`.
 fn residual_spec_type_name(v: &Value, llbc: &Llbc, depth: usize) -> String {
     spec_type_name(v, llbc, depth, true)
+}
+
+/// Concrete instance arguments as Charon renders them: types then const
+/// generics (`FunctionDesc.cachedgraph` key spellings).
+pub(crate) fn instance_arg_spellings(
+    types: &[Value],
+    const_generics: &[Value],
+    llbc: &Llbc,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(types.len() + const_generics.len());
+    for ty in types {
+        args.push(spec_type_name(ty, llbc, 0, false));
+    }
+    for cg in const_generics {
+        args.push(spec_const_name(cg, llbc, 0));
+    }
+    args
 }
 
 /// `generics.types` / `generics.const_generics`, peeling a region binder.
@@ -2292,6 +2311,156 @@ fn render_trait_impl_at(llbc: &Llbc, impl_id: u64, depth: usize) -> Option<Strin
         })
         .unwrap_or_default();
     Some(format!("{name}{}", angle_args(&types, &consts)))
+}
+
+/// Self type, trait UFCS path, and parent type-arg count for a FunDecl
+/// that Charon names with an `Impl` segment. Free functions leave the
+/// Options empty and `impl_type_argc` 0.
+pub(crate) struct FnaddrImplMeta {
+    pub impl_self_ty: Option<String>,
+    pub impl_trait: Option<String>,
+    pub impl_type_argc: usize,
+}
+
+pub(crate) fn fnaddr_impl_meta(fd: &FunDecl, llbc: &Llbc) -> FnaddrImplMeta {
+    let segs: Vec<&NameSeg> = fd.item_meta.template_name().collect();
+    let Some(NameSeg::Impl {
+        trait_id,
+        skip_binder,
+    }) = segs.get(segs.len().saturating_sub(2)).cloned()
+    else {
+        return FnaddrImplMeta {
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+        };
+    };
+    let self_ty_value = skip_binder.as_deref().or_else(|| {
+        trait_id.and_then(|id| {
+            llbc.trait_impls_raw()
+                .get(id as usize)?
+                .pointer("/impl_trait/generics/types/0")
+        })
+    });
+    let impl_self_ty = self_ty_value.map(|ty| spec_type_name(ty, llbc, 0, false));
+    let impl_type_argc = self_ty_value
+        .map(|ty| depth0_type_var_argc(ty, llbc))
+        .unwrap_or(0);
+    let impl_trait =
+        trait_id.and_then(|id| trait_ufcs_path_without_self(llbc, id, impl_self_ty.as_deref()));
+    FnaddrImplMeta {
+        impl_self_ty,
+        impl_trait,
+        impl_type_argc,
+    }
+}
+
+/// Charon puts Self as the first trait type argument on many impls
+/// (`DictStrategy<ModuleDictStrategy>`). UFCS wants `<Type as Trait>`
+/// or `<Type as Trait<Args>>` without that Self.
+fn trait_ufcs_path_without_self(
+    llbc: &Llbc,
+    impl_id: u64,
+    _self_ty: Option<&str>,
+) -> Option<String> {
+    let row = llbc.trait_impls_raw().get(impl_id as usize)?;
+    let impl_trait = row.get("impl_trait")?;
+    let trait_id = impl_trait.get("id")?.as_u64()?;
+    let name = llbc.trait_by_id(trait_id)?.item_meta.name_path();
+    let types = impl_trait
+        .pointer("/generics/types")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|ty| spec_type_name(ty, llbc, 0, false))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let consts = impl_trait
+        .pointer("/generics/const_generics")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|cg| spec_const_name(cg, llbc, 0))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // Charon stores Self as types[0] on TraitDeclRef. UFCS is
+    // `<Self as Trait<Args>>`; drop that Self even when the skip_binder
+    // spelling does not string-equal the first arg.
+    let types = match types.split_first() {
+        Some((_, rest)) => rest.to_vec(),
+        None => types,
+    };
+    Some(format!(
+        "{}{}",
+        public_trait_name(&name),
+        angle_args(&types, &consts)
+    ))
+}
+
+/// Charon's `item_meta.name_path()` for a trait is the defining module
+/// (`core::ops::drop::Drop`). The defining module is often private; the
+/// parent re-export (`core::ops::Drop`) is what a sibling fragment can name.
+fn public_trait_name(path: &str) -> String {
+    let mut segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+    // `core::ops::drop::Drop` → `core::ops::Drop`. Leave
+    // `core::borrow::Borrow` intact (`core::Borrow` is not a path).
+    if segs.len() >= 4 {
+        let last = segs[segs.len() - 1];
+        let parent = segs[segs.len() - 2];
+        let grand = segs[segs.len() - 3];
+        if grand == "ops" && parent.eq_ignore_ascii_case(last) {
+            segs.remove(segs.len() - 2);
+        }
+    }
+    segs.join("::")
+}
+
+fn depth0_type_var_argc(v: &Value, llbc: &Llbc) -> usize {
+    let mut max: Option<usize> = None;
+    collect_depth0_type_var_indices(v, llbc, 0, &mut max);
+    max.map(|m| m + 1).unwrap_or(0)
+}
+
+fn collect_depth0_type_var_indices(v: &Value, llbc: &Llbc, depth: usize, max: &mut Option<usize>) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(index) = type_var_index(v) {
+        *max = Some(max.map_or(index, |m| m.max(index)));
+        return;
+    }
+    if let Some(obj) = v.as_object()
+        && obj.len() == 1
+        && let Some(id) = obj.get("Deduplicated").and_then(Value::as_u64)
+        && let Some(body) = llbc.dedup_body(id)
+    {
+        collect_depth0_type_var_indices(body, llbc, depth + 1, max);
+        return;
+    }
+    if let Some(obj) = v.as_object()
+        && is_poly_binder(obj)
+        && let Some(inner) = obj.get("skip_binder")
+    {
+        collect_depth0_type_var_indices(inner, llbc, depth + 1, max);
+        return;
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                collect_depth0_type_var_indices(item, llbc, depth + 1, max);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_depth0_type_var_indices(item, llbc, depth + 1, max);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn spec_ref(r: &Value, llbc: &Llbc, depth: usize, expand_aliases: bool) -> String {

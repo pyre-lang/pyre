@@ -936,7 +936,10 @@ fn owner_root_is_core_collect(root: &str) -> bool {
 /// crate-stripped / full `core::` impl (`trait_default_call_segments`),
 /// or the trait-impl identity spelling Charon records.
 fn is_core_iterator_method_segments(segments: &[String], leaf: &str) -> bool {
-    if segments.last().map(String::as_str) != Some(leaf) {
+    if segments
+        .last()
+        .is_none_or(|s| crate::front::clause_spec::template_callable_leaf(s) != leaf)
+    {
         return false;
     }
     if segments
@@ -947,7 +950,10 @@ fn is_core_iterator_method_segments(segments: &[String], leaf: &str) -> bool {
         return false;
     }
     let segs = crate::front::mir::path_without_impl_identity(segments);
-    if segs.last().copied() != Some(leaf) {
+    if segs
+        .last()
+        .is_none_or(|s| crate::front::clause_spec::template_callable_leaf(s) != leaf)
+    {
         return false;
     }
     let owner = &segs[..segs.len() - 1];
@@ -990,7 +996,10 @@ fn function_path_is_core_iterator_method(
 }
 
 fn is_core_from_iter_segments(segments: &[String]) -> bool {
-    if segments.last().map(String::as_str) != Some("from_iter") {
+    if segments
+        .last()
+        .is_none_or(|s| crate::front::clause_spec::template_callable_leaf(s) != "from_iter")
+    {
         return false;
     }
     if segments

@@ -272,7 +272,7 @@ fn fast2locals_assembles() {
                 fun_decl_id,
                 ..
             } if segments.last().map(String::as_str) == Some("bits") => {
-                let id = fun_decl_id.unwrap_or_else(|| {
+                let id = fun_decl_id.as_ref().map(|decl| decl.id).unwrap_or_else(|| {
                     panic!("CodeFlags::bits FunctionPath has no fun_decl_id, segs={segments:?}")
                 });
                 let fd = llbc

@@ -391,17 +391,22 @@ jobs:
         key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
         restore-keys: |
           llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
+    - name: Restore LLBC (fnaddr-publication)
+      # Sixth derived object: the combined publication directory, keyed by the
+      # five crate wide fingerprints so an exact five-crate hit can restore it
+      # before extract-llbc.py decides the combined key is up to date.
+      id: llbc-cache-fnaddr-pub
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/llbc/fnaddr-publication
+        key: llbc3-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+        restore-keys: |
+          llbc3-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-
     - name: Extract LLBC
-      # Runs only when some crate's exact key missed. extract-llbc.py
-      # self-skips the crates whose .ullbc + matching .fingerprint stamp
-      # were restored above, so only the changed crate(s) recompile.
+      # Always runs. extract-llbc.py self-skips crates whose .ullbc + matching
+      # .fingerprint stamp were restored above, then produces the fnaddr
+      # publication even when every per-crate cache is an exact hit.
       id: llbc-extract
-      if: >-
-        steps.llbc-cache-rlib.outputs.cache-hit != 'true' ||
-        steps.llbc-cache-object.outputs.cache-hit != 'true' ||
-        steps.llbc-cache-interpreter.outputs.cache-hit != 'true' ||
-        steps.llbc-cache-module.outputs.cache-hit != 'true' ||
-        steps.llbc-cache-jit.outputs.cache-hit != 'true'
       shell: bash
       env:
         PYTHONUNBUFFERED: "1"
@@ -473,6 +478,12 @@ jobs:
           target/llbc/pyre-jit.ullbc.readfiles
           target/llbc/pyre-jit.*.layouts.ullbc
         key: llbc4-pyre-jit-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
+    - name: Save LLBC (fnaddr-publication)
+      if: github.ref == 'refs/heads/main' && steps.llbc-cache-fnaddr-pub.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/llbc/fnaddr-publication
+        key: llbc3-fnaddr-pub-${{ runner.os }}-${{ runner.arch }}-${{ env.CHARON_VERSION }}-${{ steps.llbc-fingerprint.outputs.majit_rlib }}-${{ steps.llbc-fingerprint.outputs.pyre_object }}-${{ steps.llbc-fingerprint.outputs.pyre_interpreter }}-${{ steps.llbc-fingerprint.outputs.pyre_module }}-${{ steps.llbc-fingerprint.outputs.pyre_jit }}
     - name: Drop superseded LLBC cache entries
       # Every push that rewrites a crate saves a new entry under a new
       # fingerprint and nothing reclaims the one before it. That entry can no
@@ -497,7 +508,7 @@ jobs:
         entries="$RUNNER_TEMP/llbc-cache-entries.tsv"
         gh cache list --ref "$REF" --limit 100 --sort created_at --order desc \
           --json id,key --jq '.[] | [.id, .key] | @tsv' > "$entries"
-        for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
+        for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit fnaddr-pub; do
           gen="llbc3"
           if [ "$crate" = "pyre-jit" ]; then
             gen="llbc4"
@@ -701,6 +712,7 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+        test -s target/llbc/fnaddr-publication/*/manifest.json
     - name: Compute prepass cache key (Linux)
       # `pyre-check-linux (dynasm)` saves `target/pyre-jit-trace-cache` under
       # `jit-trace-cache-Linux-X64-dynasm-<key>` on `main`. Restoring it here
@@ -1155,6 +1167,7 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+        test -s target/llbc/fnaddr-publication/*/manifest.json
     - name: Run release-only dispatcher-graph acceptance test
       run: |
         cargo test --release -p majit-translate \
@@ -1284,6 +1297,7 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+        test -s target/llbc/fnaddr-publication/*/manifest.json
     - name: Download generated JIT cache
       # An optional acceleration, not a build input: the prepass validates
       # its own content key and regenerates on a miss. If the upload or
@@ -1460,6 +1474,7 @@ jobs:
           # where the cause is still visible.
           test -s "target/llbc/${crate}.ullbc.readfiles"
         done
+        test -s target/llbc/fnaddr-publication/*/manifest.json
     - name: Add wasm32 target (Linux only)
       # check.py adds wasm to its default backends when this target is
       # installed, so this is what makes the Linux leg build and run the wasm

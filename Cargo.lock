@@ -2924,6 +2924,7 @@ dependencies = [
  "majit-translate",
  "pyre-jit-trace",
  "pyre-module",
+ "serde",
  "serde_json",
 ]
 

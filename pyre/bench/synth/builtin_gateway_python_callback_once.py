@@ -10,6 +10,15 @@
 # `use_subscript`, whose `table[k]` is one residual call, gets no
 # function-entry trace, as in PyPy, whose entry bridges here are
 # `use_contains`, `use_int`, `use_map` and `use_str`.
+# Tracing use_contains can encounter a forcing callback during its residual
+# compare_value_from_tag and leave through ABORT_ESCAPE
+# (`pyjitpl.py MetaInterp.vable_after_residual_call`). PyPy 8 also records one
+# such escape with function_threshold=200 or 1700; entry-tracing timing decides
+# whether it encounters that callback. The checksums still require each callback
+# to run exactly once. Frame-chain links retain the runtime force operation
+# even when recording sees a plain frame: `virtualref.py force_virtual_if_necessary`
+# also accepts a JitVirtualRef on later entries. The internal force guard must
+# retain the enclosing CALL-entry image until getframe produces its result.
 # The wasm guest runs the minor-GC schedule off its allocation
 # volume, and moving the builtin module from each ExecutionContext to the
 # object space changed that volume. The band covers guard_failures only. The

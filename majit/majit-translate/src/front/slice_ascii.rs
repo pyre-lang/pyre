@@ -84,7 +84,7 @@ pub(crate) fn is_slice_is_ascii_segments(segments: &[String]) -> bool {
     if n < 3 {
         return false;
     }
-    let leaf = crate::front::clause_spec::unspecialized_leaf(&segments[n - 1]);
+    let leaf = crate::front::clause_spec::template_callable_leaf(&segments[n - 1]);
     if leaf != "is_ascii" || segments[n - 2] != "<Impl>" {
         return false;
     }

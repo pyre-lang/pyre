@@ -124,14 +124,15 @@ fn is_residual_vec_pop_target(target: &CallTarget) -> bool {
         kept[n] = seg.as_str();
         n += 1;
     }
+    let leaf = crate::front::clause_spec::template_callable_leaf(kept[n - 1]);
     match n {
         4 => {
             kept[0] == "alloc"
                 && kept[1] == "vec"
                 && (kept[2] == "<Impl>" || kept[2] == "Vec")
-                && kept[3] == "pop"
+                && leaf == "pop"
         }
-        3 => kept[0] == "vec" && kept[1] == "Vec" && kept[2] == "pop",
+        3 => kept[0] == "vec" && kept[1] == "Vec" && leaf == "pop",
         _ => false,
     }
 }

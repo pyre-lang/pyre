@@ -281,6 +281,19 @@ pub struct ResultBranchPayloads {
     pub err_vsid: Option<majit_ir::descr::StructId>,
 }
 
+/// Transient identity of the exact graph instance named by a direct call.
+///
+/// This is `#[serde(skip)]` through the containing `CallTarget` field: it is
+/// lowering/codewriter state, like `resolved_path`, and must never become a
+/// serialized operation-format dependency.  The id remains convenient to
+/// callers, while `identity` preserves the caller LLBC owner and concrete
+/// `FunctionDesc.cachedgraph` instance arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallTargetDecl {
+    pub id: u64,
+    pub identity: GraphIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallTarget {
     Method {
@@ -297,13 +310,12 @@ pub enum CallTarget {
         /// (`#[serde(skip)]`) — never reaches codegen / serde.
         #[serde(skip, default)]
         resolved_path: Option<crate::parse::CallPath>,
-        /// Caller's LLBC-local `FunDecl.def_id`. Unique only inside that
-        /// artefact; `graphs_from` / `target_to_path` resolve by
-        /// [`resolved_path`] / the FunctionPath segments the decl's
-        /// `name_path` maps to, never by this number. Transient
-        /// (`#[serde(skip)]`).
+        /// Exact direct-callee graph instance. `id` is the caller LLBC-local
+        /// `FunDecl.def_id`; `identity` also carries that LLBC's crate name and
+        /// the call's concrete generic arguments, matching
+        /// `FunctionDesc.cachedgraph`. Transient (`#[serde(skip)]`).
         #[serde(skip, default)]
-        fun_decl_id: Option<u64>,
+        fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// Set only on `Result::branch`. Resolved from the two type decls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_payloads: Option<ResultBranchPayloads>,
@@ -317,9 +329,9 @@ pub enum CallTarget {
         /// Transient (`#[serde(skip)]`) — never reaches codegen / serde.
         #[serde(skip, default)]
         resolved_path: Option<crate::parse::CallPath>,
-        /// Caller's LLBC-local `FunDecl.def_id`. See [`Self::Method`].
+        /// Exact direct-callee graph instance. See [`Self::Method`].
         #[serde(skip, default)]
-        fun_decl_id: Option<u64>,
+        fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// `specialize.py default_specialize` cache key this call names.
         /// `AccessDirect` is `(AccessDirect, None)`; `Regular` is every
         /// other graph. Copied onto [`crate::parse::CallPath`] when the
@@ -459,7 +471,7 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
         } => Some(CallTarget::FunctionPath {
             segments,
             resolved_path: resolved_path.clone(),
-            fun_decl_id: *fun_decl_id,
+            fun_decl_id: fun_decl_id.clone(),
             specialization: *specialization,
             is_closure_body: *is_closure_body,
         }),
@@ -534,17 +546,52 @@ impl CallTarget {
     pub fn fun_decl_id(&self) -> Option<u64> {
         match self {
             CallTarget::Method { fun_decl_id, .. }
-            | CallTarget::FunctionPath { fun_decl_id, .. } => *fun_decl_id,
+            | CallTarget::FunctionPath { fun_decl_id, .. } => {
+                fun_decl_id.as_ref().map(|decl| decl.id)
+            }
             _ => None,
         }
     }
 
     /// Stamp the Charon `FunDecl.def_id` that names this callee.
     pub fn with_fun_decl_id(mut self, id: u64) -> Self {
+        let identity = GraphIdentity {
+            decl: Some(id),
+            ..GraphIdentity::default()
+        };
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(id);
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Partial graph identity this callee names. The full
+    /// [`GraphIdentity`] lives on the callee [`FunctionGraph`]; residual
+    /// FunDecl callees carry at least `decl`.
+    pub fn graph_identity(&self) -> GraphIdentity {
+        match self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => fun_decl_id
+                .as_ref()
+                .map(|decl| decl.identity.clone())
+                .unwrap_or_default(),
+            _ => GraphIdentity::default(),
+        }
+    }
+
+    /// Stamp `identity.decl` onto this callee (`FunctionDesc.cachedgraph`).
+    pub fn with_graph_identity(mut self, identity: GraphIdentity) -> Self {
+        let Some(id) = identity.decl else {
+            return self;
+        };
+        match &mut self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => {
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
             }
             _ => {}
         }
@@ -10740,6 +10787,160 @@ impl FlagReturn {
     }
 }
 
+fn usize_is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Identity of one codewriter graph (`FunctionDesc.cachedgraph`).
+///
+/// One JitCode per graph; the fnaddr comes from that graph
+/// (`call.py CallControl.get_jitcode` / `get_jitcode_calldescr`).
+/// FunDecl.def_id is unique only inside one LLBC artefact, so the
+/// owner artefact is part of the key. Display path is a diagnostic alias.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GraphIdentity {
+    /// LLBC artefact / Charon `crate_name` this graph was lowered from.
+    #[serde(default)]
+    pub owner_artifact: String,
+    /// `FunDecl.def_id` in `owner_artifact`. `None` for a synthetic graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl: Option<u64>,
+    /// Stable id of a graph that has no FunDecl (`__majit_*` helpers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<String>,
+    /// Concrete generic args as Charon renders them. Empty if none.
+    /// A nonempty list means this graph is a concrete instance, even
+    /// when the source FunDecl still has generic parameters.
+    /// Types occupy the prefix of length `instance_type_argc`; the rest
+    /// are const generics (`FunctionDesc.cachedgraph` key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instance_args: Vec<String>,
+    /// How many leading `instance_args` are types. The remainder are consts.
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub instance_type_argc: usize,
+    /// FunDecl `item_meta.span` source file (`Llbc::file_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_source_file: Option<String>,
+    /// Crate-qualified defining module segments (`fundecl_module`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_module_path: Option<Vec<String>>,
+    /// Residual `leaf__inst_<types>` names for an opaque generic.
+    /// The function object and call `segments` stay the template
+    /// (`description.py` `FunctionDesc.cachedgraph`); `getfunctionptr`
+    /// mints this suffix on the published residual fnaddr only.
+    /// Not part of the cachedgraph key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_inst_names: Vec<String>,
+}
+
+impl GraphIdentity {
+    /// No artefact, FunDecl, or synthetic id has been stamped.
+    pub fn is_missing(&self) -> bool {
+        self.owner_artifact.is_empty() && self.decl.is_none() && self.synthetic.is_none()
+    }
+
+    /// Adopt `other`'s filled fields without dropping ones already set.
+    pub fn merge_from(&mut self, other: &Self) {
+        if self.owner_artifact.is_empty() && !other.owner_artifact.is_empty() {
+            self.owner_artifact = other.owner_artifact.clone();
+        }
+        if self.decl.is_none() {
+            self.decl = other.decl;
+        }
+        if self.synthetic.is_none() {
+            self.synthetic = other.synthetic.clone();
+        }
+        if self.instance_args.is_empty() && !other.instance_args.is_empty() {
+            self.instance_args = other.instance_args.clone();
+            self.instance_type_argc = other.instance_type_argc;
+        }
+        if self.owner_source_file.is_none() {
+            self.owner_source_file = other.owner_source_file.clone();
+        }
+        if self.owner_module_path.is_none() {
+            self.owner_module_path = other.owner_module_path.clone();
+        }
+        if self.residual_inst_names.is_empty() && !other.residual_inst_names.is_empty() {
+            self.residual_inst_names = other.residual_inst_names.clone();
+        }
+    }
+}
+
+/// Calldescr ABI of one graph (`CallControl.get_jitcode_calldescr`) or of
+/// one residual call (`jtransform.py handle_residual_call`).
+///
+/// `args`/`result` are `descr.py map_type_to_argclass` chars (`i`/`r`/`f`/`v`
+/// plus `'S'`/`'L'`). Void slots are omitted from `args`, matching
+/// `CallDescr.arg_classes`. The word-ABI string (`"ww>w"`) is derived later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoweredSignature {
+    pub args: Vec<char>,
+    pub result: char,
+    pub exception_transformed: bool,
+    /// One entry per source parameter. `Data`/`Length` fat expansion is
+    /// one [`SourceParamSlot::Fat`] occupying two calldescr slots.
+    /// `None` when the startblock map is incomplete. A `ret_len_slot`
+    /// Input (`param: None`) is not a source parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_params: Option<Vec<SourceParamSlot>>,
+}
+
+/// Lowering of one source-level parameter onto calldescr slots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceParamSlot {
+    /// Declared Void / FrozenPBC / unit: absent from `FUNC.ARGS`.
+    Erased,
+    /// Method receiver (`graph.func.im_class` / `owner_root`).
+    Receiver { class: char },
+    /// One non-void word.
+    Word { class: char },
+    /// Expanded fat/slice parameter: data word then length word
+    /// (`InputParam::Data` / `InputParam::Length`).
+    Fat { data: char, len: char },
+}
+
+impl LoweredSignature {
+    pub fn from_arg_classes(arg_classes: &str, result: char, exception_transformed: bool) -> Self {
+        Self {
+            args: arg_classes.chars().collect(),
+            result,
+            exception_transformed,
+            source_params: None,
+        }
+    }
+
+    /// Fill gaps from `other`. Residual mint passes `overwrite_calldescr`
+    /// so `args`/`result` become the call's calldescr.
+    pub fn merge_from(&mut self, other: &Self, overwrite_calldescr: bool) {
+        if overwrite_calldescr {
+            self.args.clone_from(&other.args);
+            self.result = other.result;
+        } else if self.args.is_empty() && !other.args.is_empty() {
+            self.args.clone_from(&other.args);
+        }
+        self.exception_transformed |= other.exception_transformed;
+        if self.source_params.is_none() {
+            self.source_params = other.source_params.clone();
+        }
+    }
+
+    /// Occupied calldescr argument slots when `source_params` is present.
+    /// Erased ZST/unit parameters consume none; a receiver consumes one;
+    /// a fat data+length pair consumes two.
+    pub fn source_occupied_slots(&self) -> Option<usize> {
+        self.source_params.as_ref().map(|params| {
+            params
+                .iter()
+                .map(|slot| match slot {
+                    SourceParamSlot::Erased => 0,
+                    SourceParamSlot::Fat { .. } => 2,
+                    SourceParamSlot::Receiver { .. } | SourceParamSlot::Word { .. } => 1,
+                })
+                .sum()
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionGraph {
     pub name: String,
@@ -10772,6 +10973,10 @@ pub struct FunctionGraph {
     /// uses the registered path, never this number. `None` for synthetic
     /// and test graphs.
     pub fun_decl_id: Option<u64>,
+    /// Artefact + FunDecl (or synthetic id) + instance args this graph
+    /// names (`FunctionDesc.cachedgraph`). Empty on test graphs until
+    /// stamped.
+    pub identity: GraphIdentity,
     /// Impl-block self-type root for graphs produced from `impl <T> { fn m(&self, ...) }`.
     /// Mirrors PyPy's `graph.func.im_class` access (the bound-method's class
     /// reference): RPython lifts `self` as `SomeInstance(getuniqueclassdef(im_class))`
@@ -11014,6 +11219,7 @@ pub fn copygraph(graph: &FunctionGraph) -> FunctionGraph {
         funcobj_identity: graph.funcobj_identity.clone(),
         func_identity_path: graph.func_identity_path.clone(),
         fun_decl_id: graph.fun_decl_id,
+        identity: graph.identity.clone(),
         owner_root: graph.owner_root.clone(),
         startblock: graph.startblock,
         returnblock: graph.returnblock,
@@ -11191,6 +11397,7 @@ impl FunctionGraph {
             funcobj_identity: None,
             func_identity_path: None,
             fun_decl_id: None,
+            identity: GraphIdentity::default(),
             hints: Vec::new(),
             access_directly: false,
             specialization: crate::parse::GraphSpecialization::Regular,
@@ -11321,6 +11528,18 @@ impl FunctionGraph {
 
     pub fn with_fun_decl_id(mut self, id: u64) -> Self {
         self.fun_decl_id = Some(id);
+        if self.identity.decl.is_none() {
+            self.identity.decl = Some(id);
+        }
+        self
+    }
+
+    /// Stamp the graph's artefact + FunDecl (or synthetic) identity.
+    pub fn with_graph_identity(mut self, identity: GraphIdentity) -> Self {
+        if let Some(id) = identity.decl {
+            self.fun_decl_id = Some(id);
+        }
+        self.identity = identity;
         self
     }
 
@@ -29477,13 +29696,21 @@ mod tests {
     fn call_target_method_resolved_path_is_skipped_by_serde() {
         use crate::parse::CallPath;
         let path = CallPath::for_impl_method("PyFrame", "foo");
+        let identity = GraphIdentity {
+            owner_artifact: "pyre_interpreter".into(),
+            decl: Some(7),
+            instance_args: vec!["i64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
         let t = CallTarget::Method {
             name: "foo".into(),
             receiver_root: Some("Bar".into()),
             resolved_path: Some(path),
             fun_decl_id: None,
             branch_payloads: None,
-        };
+        }
+        .with_graph_identity(identity);
         let json = serde_json::to_string(&t).expect("encode");
         assert!(
             !json.contains("resolved_path"),
@@ -29491,19 +29718,29 @@ mod tests {
         );
         let round_trip: CallTarget = serde_json::from_str(&json).expect("decode");
         assert_eq!(round_trip.resolved_path(), None);
+        assert_eq!(round_trip.fun_decl_id(), None);
+        assert!(round_trip.graph_identity().is_missing());
     }
 
     #[test]
     fn call_target_function_path_resolved_path_is_skipped_by_serde() {
         use crate::parse::CallPath;
         let path = CallPath::from_segments(["fixture", "celldict", "Owner", "setitem"]);
+        let identity = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(11),
+            instance_args: vec!["u64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
         let t = CallTarget::FunctionPath {
             segments: vec!["celldict".into(), "Owner".into(), "setitem".into()],
             resolved_path: Some(path),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
-        };
+        }
+        .with_graph_identity(identity);
         let json = serde_json::to_string(&t).expect("encode");
         assert!(
             !json.contains("resolved_path"),
@@ -29511,6 +29748,8 @@ mod tests {
         );
         let round_trip: CallTarget = serde_json::from_str(&json).expect("decode");
         assert_eq!(round_trip.resolved_path(), None);
+        assert_eq!(round_trip.fun_decl_id(), None);
+        assert!(round_trip.graph_identity().is_missing());
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub(crate) fn is_range_inclusive_new_segments(segments: &[String]) -> bool {
         && segments[segments.len() - 2] == "RangeInclusive"
         && segments
             .last()
-            .is_some_and(|leaf| leaf == "new" || leaf.starts_with("new__spec_"))
+            .is_some_and(|leaf| crate::front::clause_spec::template_callable_leaf(leaf) == "new")
 }
 
 /// `true` iff `segments` names `ops::range::Range::rev`, including a
@@ -101,7 +101,7 @@ pub(crate) fn is_range_rev_segments(segments: &[String]) -> bool {
         && segments[segments.len() - 2] == "Range"
         && segments
             .last()
-            .is_some_and(|leaf| leaf == "rev" || leaf.starts_with("rev__spec_"))
+            .is_some_and(|leaf| crate::front::clause_spec::template_callable_leaf(leaf) == "rev")
 }
 
 /// How a captured int-range site was constructed in MIR.

@@ -683,6 +683,14 @@ mod posix {
             assert_eq!(buf, [127, 0, 0, 1]);
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/majit_rlib___rsocket_rffi__posix.rs"
+        ));
+    }
 }
 
 #[cfg(unix)]
@@ -1356,7 +1364,23 @@ mod winsock {
             }
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/majit_rlib___rsocket_rffi__winsock.rs"
+        ));
+    }
 }
 
 #[cfg(windows)]
 pub use winsock::*;
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/majit_rlib___rsocket_rffi.rs"
+    ));
+}

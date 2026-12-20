@@ -5319,3 +5319,18 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(majit_fnaddr_fragments, not(target_arch = "wasm32")))]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/majit_rlib__rposix.rs"
+    ));
+}
+
+#[cfg(all(majit_fnaddr_fragments, target_arch = "wasm32"))]
+pub(crate) mod __majit_fnaddr {
+    pub(crate) fn collected_rows() -> Vec<(&'static str, i64)> {
+        Vec::new()
+    }
+}

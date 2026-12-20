@@ -31,6 +31,7 @@ mod prepass;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=MAJIT_LLBC_EXTRACTION");
+    println!("cargo::rerun-if-env-changed=MAJIT_FNADDR_BOOTSTRAP");
     // The prepass runs inside this script, so its census switches only take
     // effect when the script itself reruns. Without these, setting one and
     // rebuilding replays a cached script and prints nothing — a reading that
@@ -189,11 +190,6 @@ fn emit_llbc_extraction_placeholders() {
     std::fs::write(
         format!("{out_dir}/minted_exception_classes.rs"),
         "pub static MINTED_EXCEPTION_CLASSES: &[MintedExceptionClass] = &[];\n",
-    )
-    .unwrap();
-    std::fs::write(
-        format!("{out_dir}/generated_fnaddr_adapters.rs"),
-        "pub fn generated_fnaddr_adapters() -> Vec<(&'static str, i64)> {\n    Vec::new()\n}\n",
     )
     .unwrap();
 }

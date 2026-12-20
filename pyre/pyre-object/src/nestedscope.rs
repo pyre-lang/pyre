@@ -596,3 +596,11 @@ mod tests {
         assert!(W_CELL_GC_PTR_OFFSETS.contains(&std::mem::offset_of!(Cell, family)));
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__nestedscope.rs"
+    ));
+}

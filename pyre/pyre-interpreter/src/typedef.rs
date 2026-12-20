@@ -32351,6 +32351,7 @@ fn convert_set_to_frozenset(w_obj: PyObjectRef) -> Option<PyObjectRef> {
 
 /// `W_BaseSetObject.descr_contains` / `_discard_from_set`:
 /// `e.match(space, space.w_TypeError)`.
+#[majit_macros::getfunctionptr]
 fn set_type_error_matched(err: &mut crate::PyError) -> bool {
     if let Some(w_type_error) = crate::baseobjspace::cached_type_error() {
         err.match_(pyre_object::PY_NULL, w_type_error)
@@ -41191,4 +41192,12 @@ mod itertools_count_collect_on_alloc_tests {
             assert_eq!(pyre_object::w_int_get_value(live_step), 3);
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__typedef.rs"
+    ));
 }

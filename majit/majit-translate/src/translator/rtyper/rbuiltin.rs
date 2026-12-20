@@ -3044,24 +3044,99 @@ pub fn rtype_builtin_charpsize2str(
 /// `__majit_nonmoving_raw_ptr_for_resizable_list` spelling of
 /// `rgc.nonmoving_raw_ptr_for_resizable_list`.
 ///
-/// `rgc.py` `Entry.specialize_call` for `_nonmoving_raw_ptr_for_resizable_list`
-/// takes the list repr and `gendirectcall`s
-/// `ll_nonmovable_raw_ptr_for_resizable_list`. A `Vec<u8>` `SomeList` is
-/// `ListRepr` (`Ptr(GcStruct list {length, items})`); the items address is
-/// `ll_vec_as_ptr` of that header word (`cast_ptr_to_int`), then `CCHARP`.
+/// `ListRepr` (`Ptr(GcStruct "list" {length, items})`) reads `getfield("items")`
+/// and advances past its GC array header (`ITEMS_BLOCK_ITEMS_OFFSET` or
+/// `TYPED_ITEMS_BLOCK_ITEMS_OFFSET`) so `OptHeap` / `OptVirtualize` see the
+/// real GC field read. Native header pointers (`FixedSizeListRepr`,
+/// `RustVecRepr`, `PtrRepr`) keep `ll_vec_as_ptr(cast_ptr_to_int(header))`.
 pub fn rtype_builtin_nonmoving_raw_ptr_for_resizable_list(
     hop: &HighLevelOp,
     _kwds_i: &HashMap<String, usize>,
 ) -> RTypeResult {
+    use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
     use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
     use crate::translator::rtyper::rint::signed_repr;
     use crate::translator::rtyper::rrustvec::{
         genop_helper_call, pair_rustvec_integer_convert_from_to,
     };
-    use crate::translator::rtyper::rtyper::GenopResult;
+    use crate::translator::rtyper::rtyper::{GenopResult, void_field_const};
 
     let r_list = arg_repr(hop, 0)?;
-    let list_ll = r_list.lowleveltype();
+    let list_ll = r_list.lowleveltype().clone();
+    if r_list.repr_class_id() == ReprClassId::ListRepr {
+        let LowLevelType::Ptr(ptr) = &list_ll else {
+            return Err(TyperError::message(format!(
+                "nonmoving_raw_ptr_for_resizable_list: ListRepr has non-Ptr lowleveltype {list_ll:?}"
+            )));
+        };
+        let PtrTarget::Struct(list_struct) = &ptr.TO else {
+            return Err(TyperError::message(format!(
+                "nonmoving_raw_ptr_for_resizable_list: ListRepr target is not a Struct: {:?}",
+                ptr.TO
+            )));
+        };
+        let items_ll = list_struct._flds.get("items").cloned().ok_or_else(|| {
+            TyperError::message(
+                "nonmoving_raw_ptr_for_resizable_list: ListRepr struct lacks 'items' field",
+            )
+        })?;
+        let base_off = match &items_ll {
+            LowLevelType::Ptr(items_ptr) => match &items_ptr.TO {
+                PtrTarget::Array(arr)
+                    if matches!(
+                        arr.OF,
+                        LowLevelType::Signed | LowLevelType::Unsigned | LowLevelType::Float
+                    ) =>
+                {
+                    8_i64
+                }
+                _ => crate::layout::target_word_size() as i64,
+            },
+            _ => crate::layout::target_word_size() as i64,
+        };
+        let v_list = hop.inputarg(&r_list, 0)?;
+        hop.exception_cannot_occur()?;
+        let v_items_arr = hop
+            .genop(
+                "getfield",
+                vec![v_list, void_field_const("items")],
+                GenopResult::LLType(items_ll),
+            )
+            .ok_or_else(|| {
+                TyperError::message("nonmoving_raw_ptr_for_resizable_list: getfield returned void")
+            })?;
+        let v_arr_addr = hop
+            .genop(
+                "cast_ptr_to_int",
+                vec![v_items_arr],
+                GenopResult::LLType(LowLevelType::Signed),
+            )
+            .ok_or_else(|| {
+                TyperError::message(
+                    "nonmoving_raw_ptr_for_resizable_list: cast_ptr_to_int returned void",
+                )
+            })?;
+        let v_data_addr = hop
+            .genop(
+                "int_add",
+                vec![
+                    v_arr_addr,
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Int(base_off),
+                        LowLevelType::Signed,
+                    )),
+                ],
+                GenopResult::LLType(LowLevelType::Signed),
+            )
+            .ok_or_else(|| {
+                TyperError::message("nonmoving_raw_ptr_for_resizable_list: int_add returned void")
+            })?;
+        return Ok(hop.genop(
+            "cast_int_to_ptr",
+            vec![v_data_addr],
+            GenopResult::LLType((*CCHARP).clone()),
+        ));
+    }
     if !matches!(list_ll, LowLevelType::Ptr(_)) {
         return Err(TyperError::message(format!(
             "nonmoving_raw_ptr_for_resizable_list: list repr lowleveltype {:?} has no raw header word",
@@ -11403,6 +11478,75 @@ mod tests {
         assert!(
             ops._called_exception_is_here_or_cannot_occur,
             "rtype_cast_instance_intrinsic calls exception_cannot_occur"
+        );
+    }
+
+    #[test]
+    fn rtype_builtin_nonmoving_raw_ptr_for_resizable_list_dispatches_by_repr() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::{SomeChar, SomeList};
+        use crate::flowspace::model::{Hlvalue, Variable};
+
+        let bk = Rc::new(Bookkeeper::new());
+
+        // Resized ListRepr -> `getfield("items")`, `cast_ptr_to_int`, `int_add`, `cast_int_to_ptr`.
+        let hop = dummy_hop();
+        hop.rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let listdef_resized = ListDef::new(
+            Some(bk.clone()),
+            SomeValue::Char(SomeChar::new(false)),
+            true,
+            true,
+        );
+        let s_resized = SomeValue::List(SomeList::new(listdef_resized));
+        let r_resized = hop.rtyper.getrepr(&s_resized).expect("ListRepr");
+        let v_resized = Variable::named("resized");
+        v_resized.set_concretetype(Some(r_resized.lowleveltype().clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_resized));
+        hop.args_s.borrow_mut().push(s_resized);
+        hop.args_r.borrow_mut().push(Some(r_resized));
+        rtype_builtin_nonmoving_raw_ptr_for_resizable_list(&hop, &HashMap::new())
+            .expect("ListRepr nonmoving_raw_ptr_for_resizable_list");
+        let ops = hop.llops.borrow();
+        let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["getfield", "cast_ptr_to_int", "int_add", "cast_int_to_ptr"]
+        );
+        let dbg = format!("{:?}", ops.ops);
+        assert!(
+            !dbg.contains("ll_vec_as_ptr"),
+            "ListRepr must not emit ll_vec_as_ptr: {dbg}"
+        );
+
+        // FixedSizeListRepr -> `ll_vec_as_ptr`.
+        let hop = dummy_hop();
+        hop.rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+        let listdef_fixed = ListDef::new(
+            Some(bk),
+            SomeValue::Char(SomeChar::new(false)),
+            false,
+            false,
+        );
+        let s_fixed = SomeValue::List(SomeList::new(listdef_fixed));
+        let r_fixed = hop.rtyper.getrepr(&s_fixed).expect("FixedSizeListRepr");
+        let v_fixed = Variable::named("fixed");
+        v_fixed.set_concretetype(Some(r_fixed.lowleveltype().clone()));
+        hop.args_v.borrow_mut().push(Hlvalue::Variable(v_fixed));
+        hop.args_s.borrow_mut().push(s_fixed);
+        hop.args_r.borrow_mut().push(Some(r_fixed));
+        rtype_builtin_nonmoving_raw_ptr_for_resizable_list(&hop, &HashMap::new())
+            .expect("FixedSizeListRepr nonmoving_raw_ptr_for_resizable_list");
+        let ops = hop.llops.borrow();
+        let dbg = format!("{:?}", ops.ops);
+        assert!(
+            dbg.contains("ll_vec_as_ptr"),
+            "FixedSizeListRepr must emit ll_vec_as_ptr: {dbg}"
         );
     }
 }

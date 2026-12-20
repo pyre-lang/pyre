@@ -2402,6 +2402,14 @@ pub mod unpack_iter {
         }
         Ok(w_iter)
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__struct__unpack_iter.rs"
+        ));
+    }
 }
 
 use unpack_iter::make_unpack_iter;
@@ -2610,4 +2618,12 @@ crate::py_module! {
             );
         }
     },
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__struct.rs"
+    ));
 }

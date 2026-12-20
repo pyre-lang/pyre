@@ -5417,10 +5417,20 @@ pub(in crate::front::mir) struct LlbcDerived {
     gcarray_item_wrappers: std::sync::OnceLock<
         std::collections::HashMap<u64, Vec<(majit_ir::descr::StructId, String)>>,
     >,
+    /// Result of `decl_has_unsized_pointee_field` per (type decl id, substitution);
+    /// the type table is immutable after parse.
+    unsized_pointee_field:
+        std::sync::Mutex<indexmap::IndexMap<(u64, Vec<crate::pipeline::TyShape>), bool>>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {
     llbc.derived(LlbcDerived::default)
+}
+
+pub(crate) fn unsized_pointee_field_memo(
+    llbc: &Llbc,
+) -> &std::sync::Mutex<indexmap::IndexMap<(u64, Vec<crate::pipeline::TyShape>), bool>> {
+    &llbc_derived(llbc).unsized_pointee_field
 }
 
 pub(in crate::front::mir) fn artefact_immutable_fields(
@@ -6924,7 +6934,7 @@ pub(in crate::front::mir) fn fieldless_enum_cmp_binop(method: &str) -> Option<&'
 /// zero-sized ones).  A zero-sized field occupies no bytes in the enum, so
 /// it is not a payload.  Such an enum is modelled by-value as its
 /// discriminant integer, so it has no `SomeInstance` at all.
-pub(in crate::front::mir) fn type_decl_is_fieldless_enum(td: &TypeDecl, llbc: &Llbc) -> bool {
+pub(crate) fn type_decl_is_fieldless_enum(td: &TypeDecl, llbc: &Llbc) -> bool {
     match &td.kind {
         TypeDeclKind::Enum(variants) => {
             !variants.is_empty()
@@ -8461,10 +8471,7 @@ pub(in crate::front::mir) fn tyref_is_class_backed_fn_ptr_arg(
 
 /// The underlying JSON type node of a `TyRef`, resolving the `Dedup`
 /// indirection through the LLBC dedup-body index.
-pub(in crate::front::mir) fn tyref_node<'l>(
-    ty: &'l TyRef,
-    llbc: &'l Llbc,
-) -> Option<&'l serde_json::Value> {
+pub(crate) fn tyref_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l serde_json::Value> {
     match ty {
         TyRef::Inline { value: (_, v) } => Some(v.as_ref()),
         TyRef::Other(v) => Some(v.as_ref()),
@@ -11113,10 +11120,7 @@ pub(in crate::front::mir) fn unique_nonzst_field(
 /// ([`tyref_is_borrowed_fieldless_enum`]). A raw pointer remains an address.
 /// `CodeFlags` is a Struct whose layout records `transparent: false`; the
 /// registry is that missing flag (`r_uint` / `IntegerRepr.rtype_or_`).
-pub(in crate::front::mir) fn transparent_nonzst_field(
-    decl: &TypeDecl,
-    llbc: &Llbc,
-) -> Option<(usize, String)> {
+pub(crate) fn transparent_nonzst_field(decl: &TypeDecl, llbc: &Llbc) -> Option<(usize, String)> {
     // A compiler env is a struct of its upvars, even when rustc wraps
     // capture 0 in `repr(transparent)` (`description.py` `FunctionDesc`,
     // `rpbc.py`). Projecting `__pos_N` is getattr of that field, not
@@ -15929,7 +15933,7 @@ pub(in crate::front::mir) fn strip_ty_wrappers<'l>(
 /// [`strip_ty_wrappers`] peels `Ref` too, and peels it repeatedly.  A caller
 /// that must account for exactly one reference level cannot use it: over
 /// `&&i64` it answers `i64`, which is the item type of neither.
-pub(in crate::front::mir) fn strip_ty_indirections<'l>(
+pub(crate) fn strip_ty_indirections<'l>(
     mut node: &'l serde_json::Value,
     llbc: &'l Llbc,
 ) -> Option<&'l serde_json::Value> {

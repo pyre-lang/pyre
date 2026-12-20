@@ -716,3 +716,11 @@ mod tests {
         assert_eq!(unsafe { w_weakref_deref(wref) }, target);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__weakref.rs"
+    ));
+}

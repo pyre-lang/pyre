@@ -9393,10 +9393,7 @@ fn opcode_is_vector(opcode: OpCode) -> bool {
 /// owner or the bridge contains that guard, or a `DebugMergePoint` /
 /// `JitDebug` ConstPtr that is absent from the gc table.
 fn merge_excluded_guard(opcode: OpCode) -> bool {
-    matches!(
-        opcode,
-        OpCode::GuardException | OpCode::GuardNotForced | OpCode::GuardNotForced2
-    )
+    matches!(opcode, OpCode::GuardException | OpCode::GuardNotForced)
 }
 
 fn opcode_excluded_from_merge(opcode: OpCode) -> bool {
@@ -9411,8 +9408,11 @@ fn opcode_excluded_from_merge(opcode: OpCode) -> bool {
 /// (`assembler.py patch_jump_for_descr`).
 ///
 /// Exclusions, any one of which keeps today's separate functions:
-/// - `GUARD_EXCEPTION` / `GUARD_NOT_FORCED` / `GUARD_NOT_FORCED_2`
+/// - `GUARD_EXCEPTION` / `GUARD_NOT_FORCED`
 ///   (`merge_excluded_guard`). `GUARD_NO_EXCEPTION` stays eligible.
+///   `GUARD_NOT_FORCED_2` only publishes the force descriptor and image
+///   (`opassembler.py store_force_descr`); it consumes no exception and
+///   does not prevent `assembler.py patch_trace` from joining a bridge.
 /// - any `CALL_MAY_FORCE_*` (`OpCode::is_call_may_force`),
 ///   `CALL_ASSEMBLER_*` (`OpCode::is_call_assembler`),
 ///   `CALL_RELEASE_GIL_*` (`OpCode::is_call_release_gil`)
@@ -12876,11 +12876,13 @@ impl CraneliftMut {
                     finish_force_ref_slots.clone_from(&info.failarg_ref_slots);
                 }
                 OpCode::Finish if !finish_force_ref_slots.is_empty() => {
-                    info.failarg_ref_slots
-                        .extend(finish_force_ref_slots.iter().copied());
+                    info.failarg_ref_slots.append(&mut finish_force_ref_slots);
                     info.failarg_ref_slots.sort_unstable();
                     info.failarg_ref_slots.dedup();
                     info.gcmap = allocate_gcmap(&info.failarg_ref_slots);
+                    // `_finish_gcmap` belongs to this terminal trace. A
+                    // joined bridge is another control-flow arm and must
+                    // not inherit roots from this arm's force image.
                 }
                 _ => {}
             }
@@ -38444,6 +38446,113 @@ mod tests {
         assert!(!force_token.is_null());
         let forced = force_token_to_dead_frame(force_token);
         assert_eq!(get_int_from_deadframe(&forced, 0).unwrap(), 30);
+    }
+
+    #[test]
+    fn merged_bridge_keeps_each_guard_not_forced_2_image_after_finish() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let _const_ptr_guard = const_ptr_gc_test_guard();
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 1 << 20,
+            large_object_threshold: 1 << 20,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        let mut backend = backend_with_gc(gc);
+        let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
+        let branch = mk_op_with_descr(
+            OpCode::GuardTrue,
+            &[OpRef::input_arg_int(0)],
+            OpRef::NONE.raw(),
+            mk_test_resume_guard_descr(vec![Type::Int, Type::Ref]),
+            &arena,
+        );
+        branch.setfailargs(smallvec::smallvec![
+            rb(OpRef::input_arg_int(0)),
+            rb(OpRef::input_arg_ref(1)),
+        ]);
+        let returning_ops = |increment| {
+            let force = mk_op_with_descr(
+                OpCode::GuardNotForced2,
+                &[],
+                OpRef::NONE.raw(),
+                mk_test_resume_guard_descr(vec![Type::Int, Type::Ref]),
+                &arena,
+            );
+            force.setfailargs(smallvec::smallvec![
+                rb(OpRef::int_op(2)),
+                rb(OpRef::input_arg_ref(1)),
+            ]);
+            vec![
+                mk_op(
+                    OpCode::IntAdd,
+                    &[OpRef::input_arg_int(0), OpRef::const_int(increment)],
+                    2,
+                    &arena,
+                ),
+                mk_op(OpCode::ForceToken, &[], 3, &arena),
+                force,
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::ref_op(3)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
+            ]
+        };
+        let mut ops = vec![branch];
+        ops.extend(returning_ops(10));
+        let token = JitCellToken::new(9018);
+        backend.compile_loop(&inputargs, &ops, &token).unwrap();
+        let branch_descr = compiled_fail_descr(&token, 0);
+        backend
+            .compile_bridge(as_fd(&branch_descr), &inputargs, &returning_ops(20), &token)
+            .unwrap();
+        let compiled = token
+            .compiled
+            .get()
+            .unwrap()
+            .downcast_ref::<CompiledLoop>()
+            .unwrap();
+        assert!(
+            !compiled.merged_generations.lock().is_empty(),
+            "bridge must be joined"
+        );
+        for (input, expected) in [(1, 11), (0, 20)] {
+            let root = with_cranelift_gc_required(|gc| gc.alloc_nursery_typed(type_id, 16));
+            unsafe { *(root.0 as *mut u64) = 0xB12D_6002 };
+            let frame = backend.execute_token(&token, &[Value::Int(input), Value::Ref(root)]);
+            with_cranelift_gc_required(|gc| gc.collect_nursery());
+            let force_token = backend.get_ref_value(&frame, 0);
+            let forced = force_token_to_dead_frame(force_token);
+            assert_eq!(get_int_from_deadframe(&forced, 0).unwrap(), expected);
+            let moved = get_ref_from_deadframe(&forced, 1).unwrap();
+            assert_ne!(
+                moved, root,
+                "the force image must survive a moving collection"
+            );
+            assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xB12D_6002);
+        }
+        // A replacement bridge with no force image must not keep the other
+        // arm's reference slots alive after its scalar FINISH.
+        let plain = vec![mk_op(
+            OpCode::Finish,
+            &[OpRef::const_int(42)],
+            OpRef::NONE.raw(),
+            &arena,
+        )];
+        backend
+            .compile_bridge(as_fd(&branch_descr), &inputargs, &plain, &token)
+            .unwrap();
+        let frame = backend.execute_token(&token, &[Value::Int(0), Value::Ref(GcRef(0))]);
+        assert_eq!(backend.get_int_value(&frame, 0), 42);
+        let jf = frame.as_jitframe().unwrap().jf_gcref();
+        assert_eq!(
+            unsafe { *((jf.0 + JF_GCMAP_OFS as usize) as *const usize) },
+            0
+        );
     }
 
     #[test]

@@ -78,6 +78,7 @@ pyre_object::register_dyn_impl_vtable!(
     ClassDictStrategySlot,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for ClassDictStrategySlot {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Class
@@ -779,4 +780,12 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__objspace__std__classdict.rs"
+    ));
 }

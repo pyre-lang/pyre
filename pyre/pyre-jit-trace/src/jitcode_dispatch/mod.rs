@@ -2508,15 +2508,24 @@ pub enum DispatchOutcome {
         portal_finish_too_long: bool,
     },
     /// Sub-walk frame returned with a result OpRef (Some) or void
-    /// (None — no `>X` slot in the callee's `*_return` op). Surfaced
-    /// only when `WalkContext::is_top_level == false`. The caller's
+    /// (None — no `>X` slot in the callee's `*_return` op). The concrete
+    /// shadow travels with the result instead of being reconstructed from
+    /// the recorder after the callee frame has gone away.
+    ///
+    /// RPython parity: `pyjitpl.py` `MIFrame.make_result_of_lastop` receives
+    /// the same result box from `MetaInterp.finishframe`; `resume.py`
+    /// `rebuild_from_resumedata` restores each frame's typed register banks.
+    /// Surfaced only when `WalkContext::is_top_level == false`. The caller's
     /// `inline_call_r_r/dR>r` handler consumes this to write the dst
     /// register and continue stepping its own jitcode.
     ///
     /// RPython parity: `metainterp.popframe()` after an `opimpl_*_return`
     /// (`pyjitpl.py`) — the callee frame ends, control returns
     /// to the caller's metainterp loop with the resbox in hand.
-    SubReturn { result: Option<OpRef> },
+    SubReturn {
+        result: Option<OpRef>,
+        result_concrete: ConcreteValue,
+    },
     /// Sub-walk frame raised. RPython
     /// `metainterp.popframe() + finishframe_exception()` walks up the
     /// framestack scanning each parent's exceptiontable; pyre's walker
@@ -2809,7 +2818,16 @@ impl PartialEq for DispatchOutcome {
                     portal_finish_too_long: b_too_long,
                 },
             ) => a_arg == b_arg && a_ty == b_ty && a_too_long == b_too_long,
-            (Self::SubReturn { result: a }, Self::SubReturn { result: b }) => a == b,
+            (
+                Self::SubReturn {
+                    result: a,
+                    result_concrete: a_concrete,
+                },
+                Self::SubReturn {
+                    result: b,
+                    result_concrete: b_concrete,
+                },
+            ) => a == b && a_concrete == b_concrete,
             (
                 Self::SubRaise {
                     exc: a_exc,
@@ -4288,12 +4306,16 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     let Some((driver, _)) = crate::driver::try_driver_pair() else {
         return Ok(None);
     };
-    let (green_spec, red_types) = {
+    let (green_spec, red_types, target_is_pypyjit_portal) = {
         let Some(copied) = driver
             .meta_interp()
             .staticdata
             .with_jitdriver_sd(jd_index, |jd| {
-                (jd.green_args_spec(), jd.red_arg_types_as_ir_types())
+                (
+                    jd.green_args_spec(),
+                    jd.red_arg_types_as_ir_types(),
+                    jd.name == "pypyjit",
+                )
             })
         else {
             return Ok(None);
@@ -4598,6 +4620,23 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
     let allboxes = recursive_call_allboxes(
         funcbox, call_descr, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
     );
+    // `pyframe.py execute_frame` runs `ec.call_trace(frame)` before entering
+    // the `pypyjit` portal (`dispatch`), and the walker enters a recursive
+    // `pypyjit` callee at that portal's `jit_merge_point`, so the
+    // `call_trace` hook reads are recorded here, at the caller's CALL
+    // (`record_call_trace_guards_before_assembler`; nothing is recorded when
+    // a hook is already set). Only that driver's reds are
+    // `interp_jit.py reds = ['frame', 'ec']`; other targets
+    // (`generatorentry`, `unpackiterable`) run their own portal bodies.
+    if target_is_pypyjit_portal {
+        // interp_jit.py reds = ['frame', 'ec']: the callee PyFrame is the first ref red.
+        let frame_box = reds_r[0];
+        let concrete_frame = match ctx.trace_ctx.concrete_of_opref(frame_box) {
+            Some(Value::Ref(gcref)) if gcref.0 != 0 => gcref.0 as *mut pyre_interpreter::PyFrame,
+            _ => std::ptr::null_mut(),
+        };
+        record_call_trace_guards_before_assembler(ctx, op.pc, frame_box, concrete_frame)?;
+    }
     maybe_walker_vable_and_vrefs_before_residual_call(ctx, op.pc);
     // Concrete portal runner first (`do_recursive_call` /
     // `execute_varargs`). `direct_assembler_call` then records
@@ -5070,10 +5109,20 @@ fn finish_recursive_inline<Sym: WalkSym>(
     jd_index: usize,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     match walked {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => {
             close_nested_recursive_portal(true);
             if let Some(result) = result {
-                write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, result)?;
+                residual_call::write_call_result_to_dst_with_concrete(
+                    ctx,
+                    op.pc,
+                    dst,
+                    dst_bank,
+                    result,
+                    result_concrete,
+                )?;
             }
             helper_blackhole_after_no_driver_finishframe(ctx, op.next_pc, op.pc)?;
             Ok(Some((DispatchOutcome::Continue, op.next_pc)))
@@ -5697,6 +5746,28 @@ pub(crate) fn continue_after_helper_result_dest<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     write_no_driver_finishframe_dest(ctx, op_pc, next_pc, dst, dst_bank, result)?;
     Ok((DispatchOutcome::Continue, next_pc))
+}
+
+/// [`write_no_driver_finishframe_dest`] for a result whose concrete shadow
+/// came directly from the callee's `SubReturn`.
+pub(crate) fn write_no_driver_finishframe_dest_with_concrete<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    latch_pc: usize,
+    dst: usize,
+    dst_bank: char,
+    result: OpRef,
+    result_concrete: ConcreteValue,
+) -> Result<(), DispatchError> {
+    residual_call::write_call_result_to_dst_with_concrete(
+        ctx,
+        op_pc,
+        dst,
+        dst_bank,
+        result,
+        result_concrete,
+    )?;
+    helper_blackhole_after_no_driver_finishframe(ctx, latch_pc, op_pc)
 }
 
 /// Continue after a no-driver `finishframe` dest-write or caught-handler
@@ -6888,7 +6959,7 @@ fn put_back_virtualizable_mapped_colors<Sym: WalkSym>(
         .pcdep_for_jitcode_pc(merge_pc)
         .filter(|entries| !entries.is_empty())
         .or_else(|| jc.payload.pcdep_for_jitcode_pc(next_pc))
-        .unwrap_or(&[]);
+        .unwrap_or_default();
     if pcdep.is_empty() {
         return;
     }
@@ -6900,7 +6971,7 @@ fn put_back_virtualizable_mapped_colors<Sym: WalkSym>(
         .unwrap_or(0) as usize;
     let nvs = crate::virtualizable_gen::NUM_VABLE_SCALARS;
     const KIND_REF: u8 = 1;
-    for &(bank, color, slot) in pcdep {
+    for &(bank, color, slot) in &pcdep {
         if bank != KIND_REF {
             continue;
         }
@@ -7316,6 +7387,24 @@ fn concrete_from_recorded_opref<Sym: WalkSym>(
         }
         _ => ConcreteValue::Null,
     }
+}
+
+/// Concrete payload carried with a `SubReturn` result box.
+///
+/// The callee register shadow is the live `box.value` for a non-Const
+/// result (`pyjitpl.py` `finishframe` / `MIFrame.make_result_of_lastop`).
+/// A Const box IS its value (`history.py` `ConstInt` / `ConstFloat` /
+/// `ConstPtr`), so an empty shadow still carries `ConstInt → Int`,
+/// `ConstFloat → Float`, `ConstPtr → Ref`.
+fn subreturn_result_concrete<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    result: OpRef,
+    register_concrete: ConcreteValue,
+) -> ConcreteValue {
+    if !matches!(register_concrete, ConcreteValue::Null) {
+        return register_concrete;
+    }
+    concrete_from_recorded_opref(ctx, result)
 }
 
 /// The `operand_offset` of this op's Ref var-list (`R`), for a reader that
@@ -8528,19 +8617,20 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
         (Some(jc), OuterActiveBoxesEntryTwin::Trivia, true) => jc
             .payload
             .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
-            .map(ToOwned::to_owned)
             .unwrap_or_default(),
         _ => Vec::new(),
     };
     let entry_pcdep_entries: &[(u8, u16, u16)] = &entry_pcdep_owned;
     let (carried_pcdep_entries, carried_stack_only) = match jc {
-        None => (&[] as &[(u8, u16, u16)], 0usize),
+        None => (Vec::new(), 0usize),
         Some(jc) => {
             let cjc = carried_jitcode_pc;
             let entries = if cjc >= 0 {
-                jc.payload.pcdep_for_jitcode_pc(cjc as usize).unwrap_or(&[])
+                jc.payload
+                    .pcdep_for_jitcode_pc(cjc as usize)
+                    .unwrap_or_default()
             } else {
-                &[] as &[(u8, u16, u16)]
+                Vec::new()
             };
             let depth = if jc.payload.code_ptr.is_null() {
                 0usize
@@ -8573,16 +8663,16 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
         valid_stack_only
     };
     let pcdep_entries_ref: &[(u8, u16, u16)] = if use_carried_map {
-        carried_pcdep_entries
+        &carried_pcdep_entries
     } else {
-        entry_pcdep_entries
+        &entry_pcdep_entries
     };
     // Named stack slots stay inside the color→slot window even when the
     // predecessor depth twin sits below the row (walker already popped a
     // TOS the `-live-` still holds in `registers_r`).
     let carried_stack_only = carried_stack_only.max(crate::state::pcdep_ref_stack_span(
         nlocals,
-        carried_pcdep_entries,
+        &carried_pcdep_entries,
     ));
     valid_stack_only = valid_stack_only.max(crate::state::pcdep_ref_stack_span(
         nlocals,
@@ -8672,7 +8762,7 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             let carried_owned_slot = crate::state::snapshot_ref_slot_for_reg_color(
                 nlocals,
                 carried_stack_only,
-                carried_pcdep_entries,
+                &carried_pcdep_entries,
                 &pop_dest_colors,
                 hide_dest_locals,
                 color,
@@ -8823,22 +8913,17 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                             // `self` then resumed publishing `self` as the
                             // exception.
                             //
-                            // A bridge inputarg left in the register after the
-                            // virtualizable slot moved on is not that temp. The
-                            // merge point publishes the shadow box
-                            // (`reached_loop_header` `live_arg_boxes +=
-                            // virtualizable_boxes`), and `CutTrace` treats that
-                            // box as a loop inputarg. Naming the stale inputarg
-                            // instead makes the loop cut decline a box the entry
-                            // contract does not carry.
-                            let walk_real = walk_box
-                                .filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b));
-                            let shadow_real =
-                                vbox.filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b));
-                            match (walk_real, shadow_real) {
-                                (Some(w), Some(s)) if w != s && w.is_input_arg() => s,
-                                _ => walk_real.or(vbox).unwrap_or_else(fallback),
-                            }
+                            // `MIFrame.get_list_of_active_boxes` reads the live
+                            // register even when it is an inputarg. A color's
+                            // predecessor slot map does not bind a later SSA
+                            // temporary to that local: `getcode()` can reuse
+                            // the color and carry its PyCode as a bridge input.
+                            // Replacing that input with the local shadow makes
+                            // blackhole LOAD_ATTR receive the local as its code.
+                            walk_box
+                                .filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b))
+                                .or(vbox)
+                                .unwrap_or_else(fallback)
                         }
                     }
                     // `semantic_idx` is `None`: this Ref color names no live
@@ -8869,8 +8954,17 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                     // residual call and the stack push — is live here and its
                     // inputarg is the only source. Only a NONE register (a color
                     // dead at this pc under a shared marker) becomes `CONST_NULL`.
-                    // Under the walker (gate-off) each PC owns a depth-narrowed
-                    // marker, so this arm never fires.
+                    //
+                    // After-pop CALL/attr `-live-` is the depth-narrowed exception:
+                    // the op still reads the popped operand colors
+                    // (`get_list_of_active_boxes` `registers_r[index]`) while
+                    // pcdep/depth at the marker are post-pop, so this arm *does*
+                    // fire. Residual-call entry plants those boxes into the
+                    // walker bank from the valuestack mirror (positional zip with
+                    // the R-list, not a pcdep invert — a reused color's opcode-start
+                    // slot is a different value). A bridge walk seeds the same
+                    // colors from failargs. Encode that register; CONST_NULL only
+                    // when it is genuinely empty.
                     None => match regs_r.get_box(color) {
                         Some(v) if v != OpRef::NONE => v,
                         _ => OpRef::const_ptr(majit_ir::GcRef(0)),
@@ -9035,7 +9129,7 @@ pub(crate) struct GuardCaptureScope {
 
     /// Operator-tail residual after the inlined dunder has returned: snapshot
     /// `GUARD_EXCEPTION` / `GUARD_NO_EXCEPTION` at the tail's after-call
-    /// `-live-` (empty live) so a raise of the tail helper
+    /// `-live-` with the residual's answer so a raise of the tail helper
     /// (`descroperation.py` `len` after `_len`: `index` then
     /// `_check_len_result`) resumes there instead of at the caller's CALL,
     /// which would re-enter the dunder. The caller is the rooted
@@ -9043,6 +9137,7 @@ pub(crate) struct GuardCaptureScope {
     pub operator_tail_after_call: Option<(
         crate::operator_continuation::OperatorTail,
         InlineParentFrame,
+        OpRef,
     )>,
 
     /// Select which already-recorded guard op receives the resume position.
@@ -9083,10 +9178,16 @@ const FBW_REC_CA_MAX_PARAMS: usize = 8;
 struct InlineParentFrame {
     /// The caller's jitcode index (`(*JitCode).index`).
     jitcode_index: u32,
-    /// The caller CALL opcode's JitCode pc. A nested inline-capture abort
-    /// carries this native coordinate to the interpreter-flush boundary.
-    /// `Some` re-executes that call. A bridge root leaves this unset.
+    /// Caller CALL opcode's JitCode pc. `Some` when the parent is paused in
+    /// that call (`CallFallthrough`); `None` on a bridge root or a
+    /// `CallEntry` helper parent whose non-exception resume restarts at CALL.
     call_jitcode_pc: Option<usize>,
+    /// CALL JitCode pc recorded for a `HelperResume::CallEntry` parent
+    /// (`compute_inline_helper_call_entry_frame_with`), where
+    /// `call_jitcode_pc` stays `None` for non-exception CALL-entry collapse.
+    /// `parent_frame_at_call_return` consumes it to advance the parent to the
+    /// post-call `-live-` before stacking `live_helpers` on top.
+    helper_entry_call_pc: Option<usize>,
     /// Post-call resume pc. `MIFrame.pc` while the callee runs, and the pc
     /// half of `AbstractResumeDataReader.read_jitcode_pos_pc` restored by
     /// `MIFrame.setup_resume_at_op`. Includes a trailing `-live-`.
@@ -9365,6 +9466,7 @@ pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlinePa
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -9401,6 +9503,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -9450,6 +9553,7 @@ pub(crate) fn operator_continuation_parent_frame(
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -14741,6 +14845,15 @@ fn reached_loop_header<Sym: WalkSym>(
             }
         }
     }
+    // A bridge's leftover `virtual_ref` pair is not a JUMP argument
+    // (`restore_virtualref_boxes` on resume). Suffix snapshots must not
+    // name it (`TraceIterator._get`). `reached_loop_header` asserts the
+    // list is empty; retain only pairs already among `live_arg_boxes`.
+    if crate::driver::try_driver_pair()
+        .is_some_and(|(driver, _)| driver.meta_interp().bridge_info().is_some())
+    {
+        vable_ops::retain_merge_live_virtualref_pairs(ctx, &live_args);
+    }
     // pyjitpl.py `reached_loop_header`: one `GUARD_FUTURE_CONDITION` before
     // `get_procedure_token` / `compile_trace` and before the merge-point scan,
     // including the visit that only registers and keeps tracing. The snapshot
@@ -15141,14 +15254,15 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
         &[],
     )?;
     match walk_outcome {
-        DispatchOutcome::SubReturn { result: None } => {
+        DispatchOutcome::SubReturn { result: None, .. } => {
             let _ = inline_call::finish_inline_callee_return(ctx, None);
             helper_blackhole_after_no_driver_finishframe(ctx, op_pc, op_pc)?;
             Ok(())
         }
-        DispatchOutcome::SubRaise { .. } | DispatchOutcome::SubReturn { result: Some(_) } => {
-            Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })
-        }
+        DispatchOutcome::SubRaise { .. }
+        | DispatchOutcome::SubReturn {
+            result: Some(_), ..
+        } => Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
         // `walk` consumes `Continue` as next-pc (`mod.rs` Continue arm);
         // a finished helper's `void_return/` is `SubReturn { None }`.
         DispatchOutcome::Continue => Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
@@ -15186,6 +15300,26 @@ pub(super) fn walker_call_trace_hook_reads<Sym: WalkSym>(
         ec as *mut pyre_interpreter::PyExecutionContext,
         concrete_frame,
     )
+}
+
+/// Walk the generated `call_trace` JitCode (`call_trace_jit_abi(ec, frame)`).
+///
+/// The caller of a fresh recursive portal `CALL_ASSEMBLER` records
+/// `pyframe.py execute_frame`'s `ec.call_trace(frame)` here: that portal
+/// starts at `dispatch`'s `jit_merge_point` (`interp_jit.py`), past the
+/// prologue. Resume stays at the CALLER's CALL (`op_pc`). A hook already
+/// set is declined here (`ec_hook_installed`); the walker debug-asserts
+/// no hook is installed.
+pub(crate) fn record_call_trace_guards_before_assembler<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    frame_box: OpRef,
+    concrete_frame: *mut pyre_interpreter::PyFrame,
+) -> Result<(), DispatchError> {
+    if ec_hook_installed() {
+        return Ok(());
+    }
+    walker_call_trace_hook_reads(ctx, op_pc, frame_box, concrete_frame)
 }
 
 /// RPython `pyjitpl.py MIFrame._establish_nullity(box, orgpc)` — the shared
@@ -17506,15 +17640,17 @@ fn handle<Sym: WalkSym>(
             // Walker selects between the two via `ctx.is_top_level`.
             let result = read_ref_reg(code, op, 0, ctx)?;
             publish_inline_return_last_instr(ctx, op.pc);
+            // Read after `publish_inline_return_last_instr`, which can collect.
+            let result_concrete =
+                subreturn_result_concrete(ctx, result, read_ref_reg_concrete(code, op, 0, ctx));
             // PyPy `box.value = result` parity at the frame boundary:
             // the callee's slot-keyed concrete shadow (`concrete_registers_r`)
-            // carries the live PyObject pointer; mirror it onto the
-            // OpRef-keyed `opref_concrete` channel so the caller's
-            // `concrete_from_recorded_opref` (in `dispatch_inline_call_*_kind`)
-            // sees the stamped Box.value.  Skips constants — `TraceCtx::constants
-            // .get_value` is the authoritative shadow for those.
+            // carries the live PyObject pointer. `SubReturn` carries that
+            // shadow directly to `MIFrame.make_result_of_lastop`; retain the
+            // OpRef-keyed stamp for non-frame consumers too. Skips constants —
+            // `TraceCtx::constants.get_value` is authoritative for those.
             if !result.is_constant() {
-                if let ConcreteValue::Ref(ptr) = read_ref_reg_concrete(code, op, 0, ctx) {
+                if let ConcreteValue::Ref(ptr) = result_concrete {
                     if !ptr.is_null() {
                         ctx.trace_ctx.set_opref_concrete(
                             result,
@@ -17535,7 +17671,7 @@ fn handle<Sym: WalkSym>(
                 // of re-running the compiled trace against the already
                 // side-effected heap (the walk consumed it).  A null /
                 // unknown concrete leaves the cell `None` → degrade.
-                if let ConcreteValue::Ref(ptr) = read_ref_reg_concrete(code, op, 0, ctx) {
+                if let ConcreteValue::Ref(ptr) = result_concrete {
                     if !ptr.is_null() {
                         fbw_finish_concrete_set(ConcreteValue::Ref(ptr));
                     }
@@ -17553,6 +17689,7 @@ fn handle<Sym: WalkSym>(
                 Ok((
                     DispatchOutcome::SubReturn {
                         result: Some(result),
+                        result_concrete,
                     },
                     op.next_pc,
                 ))
@@ -17567,11 +17704,13 @@ fn handle<Sym: WalkSym>(
             // `inline_call_*_i` would land the int OpRef in its `>i` slot.
             // Operand layout `i`: 1B int register at op.pc+1.
             let result = read_int_reg(code, op, 0, ctx)?;
+            let result_concrete =
+                subreturn_result_concrete(ctx, result, read_int_reg_concrete(code, op, 0, ctx));
             publish_inline_return_last_instr(ctx, op.pc);
             // PyPy `box.value = result` parity at the frame boundary —
             // see `ref_return/r` comment above for rationale.
             if !result.is_constant() {
-                if let ConcreteValue::Int(v) = read_int_reg_concrete(code, op, 0, ctx) {
+                if let ConcreteValue::Int(v) = result_concrete {
                     ctx.trace_ctx
                         .set_opref_concrete(result, majit_ir::Value::Int(v));
                 }
@@ -17584,7 +17723,7 @@ fn handle<Sym: WalkSym>(
                 // No-replay portal exit: stash the concrete int so
                 // `eval.rs` returns the walk's result directly (re-boxed
                 // via `ConcreteValue::to_pyobj`).
-                if let ConcreteValue::Int(v) = read_int_reg_concrete(code, op, 0, ctx) {
+                if let ConcreteValue::Int(v) = result_concrete {
                     fbw_finish_concrete_set(ConcreteValue::Int(v));
                 }
                 let (finish_arg, finish_arg_type) = fbw_terminate_with_finish(ctx, result, op.pc)?;
@@ -17600,6 +17739,7 @@ fn handle<Sym: WalkSym>(
                 Ok((
                     DispatchOutcome::SubReturn {
                         result: Some(result),
+                        result_concrete,
                     },
                     op.next_pc,
                 ))
@@ -17630,6 +17770,7 @@ fn handle<Sym: WalkSym>(
                 Ok((
                     DispatchOutcome::SubReturn {
                         result: Some(result),
+                        result_concrete: ConcreteValue::Int(value),
                     },
                     op.next_pc,
                 ))
@@ -17645,6 +17786,8 @@ fn handle<Sym: WalkSym>(
             // which bank to write into.
             // Operand layout `f`: 1B float register at op.pc+1.
             let result = read_float_reg(code, op, 0, ctx)?;
+            let result_concrete =
+                subreturn_result_concrete(ctx, result, read_float_reg_concrete(code, op, 0, ctx));
             publish_inline_return_last_instr(ctx, op.pc);
             if ctx.is_top_level {
                 // Slice b: portal-exit FINISH carries Type::Ref;
@@ -17666,6 +17809,7 @@ fn handle<Sym: WalkSym>(
                 Ok((
                     DispatchOutcome::SubReturn {
                         result: Some(result),
+                        result_concrete,
                     },
                     op.next_pc,
                 ))
@@ -17711,7 +17855,13 @@ fn handle<Sym: WalkSym>(
                     op.next_pc,
                 ))
             } else {
-                Ok((DispatchOutcome::SubReturn { result: None }, op.next_pc))
+                Ok((
+                    DispatchOutcome::SubReturn {
+                        result: None,
+                        result_concrete: ConcreteValue::Null,
+                    },
+                    op.next_pc,
+                ))
             }
         }
         "raise/r" => {

@@ -2529,6 +2529,34 @@ fn finish_for_call_erases_the_published_slice_bracket() {
     }
 }
 
+/// `get_and_call_function` keeps the Function/METHOD_DESCRIPTOR fast
+/// arms; the `space.get` / `space.call_args` tail lives in
+/// `get_and_call_function_slow` so that graph holds only the descriptor
+/// root bracket. Both must erase it: a leftover `push_roots` is the
+/// truncated-slot read after a TraceTooLong forward blackhole resume.
+#[test]
+fn get_and_call_function_erases_the_descriptor_bracket() {
+    let llbc = interpreter_llbc();
+    for name in ["get_and_call_function", "get_and_call_function_slow"] {
+        let graph = lower_named(llbc, name);
+        for leaf in [
+            "push_roots",
+            "pin_roots",
+            "publish",
+            "normalize",
+            "root_scope_close",
+            "root_scope_close_word",
+            "shadow_stack_get",
+        ] {
+            assert_eq!(
+                calls_to(&graph, leaf),
+                0,
+                "{name} still calls {leaf} after descriptor-bracket erasure"
+            );
+        }
+    }
+}
+
 fn callee_leaf<'a>(
     llbc: &'a Llbc,
     call: &majit_charon_reader::ullbc::CallPayload,
@@ -2568,12 +2596,7 @@ fn frame_locals_root_new_ids(llbc: &Llbc) -> Vec<u64> {
 }
 
 fn call_fun_decl_id(target: &CallTarget) -> Option<u64> {
-    match target {
-        CallTarget::FunctionPath { fun_decl_id, .. } | CallTarget::Method { fun_decl_id, .. } => {
-            *fun_decl_id
-        }
-        _ => None,
-    }
+    target.fun_decl_id()
 }
 
 fn calls_to_frame_locals_root_new(graph: &FunctionGraph, ids: &[u64]) -> usize {

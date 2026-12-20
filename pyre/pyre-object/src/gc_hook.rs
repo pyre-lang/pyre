@@ -255,6 +255,109 @@ pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
     Some(f(type_id, payload_size))
 }
 
+/// Allocate a translator-lowered STRUCT by `BhSizeSpec.type_id` cache_key.
+///
+/// `GcCache::resolve_struct_layout` yields the dense collector tid and
+/// payload size; [`try_gc_alloc`] is the same entry `bh_new` uses.
+/// After that malloc succeeds, [`zero_allocated_payload`] clears the
+/// block — `framework.py` `gct_zero_gc_pointers_inside` /
+/// `minimark.py` `malloc_fixedsize_clear` — the same as
+/// [`try_gc_alloc_nursery_raw`] / [`try_gc_alloc_collecting_raw`].
+/// MiniMark nursery is not zero-filled; a `@dont_look_inside` residual
+/// that returns an uncleared payload leaves stale GCREF words for the
+/// next collecting call to trace.
+#[majit_macros::dont_look_inside]
+pub fn rtyped_alloc(cache_key: u64) -> GCREF {
+    let (tid, size) = {
+        let cache = majit_ir::descr::gc_cache().lock();
+        cache.resolve_struct_layout(cache_key).unwrap_or_else(|| {
+            panic!("rtyped_alloc: SizeDescr not published for cache_key={cache_key:#x}")
+        })
+    };
+    let obj = try_gc_alloc(tid, size)
+        .filter(|ptr| !ptr.is_null())
+        .unwrap_or_else(|| {
+            panic!("rtyped_alloc: try_gc_alloc failed for cache_key={cache_key:#x}")
+        });
+    zero_allocated_payload(obj, size)
+}
+
+/// Copy `descr_size` bytes of a named native field into a rtyped GC shell.
+///
+/// `src` is `addr_of!(value.field)`; `native_size` is `size_of_val` of that
+/// field and must equal the FieldDescr `field_size`. Offsets come from
+/// FieldDescrs. Used for integer/float slots whose native type is not a
+/// primitive (`AtomicUsize`, a word-sized RAII token) and for GCREF slots
+/// whose native type is not `PyObjectRef` (`Option<PyError>` niche).
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_store_bits(
+    dst: *mut u8,
+    offset: usize,
+    src: *const u8,
+    native_size: usize,
+    descr_size: usize,
+) {
+    assert_eq!(
+        native_size, descr_size,
+        "rtyped_store_bits: native field size {native_size} != FieldDescr field_size {descr_size}"
+    );
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst.add(offset), descr_size);
+    }
+}
+
+/// Inverse of [`rtyped_store_bits`]: copy `descr_size` bytes from a rtyped
+/// GC shell field into a native field.
+///
+/// `dst` is `addr_of_mut!(value.field)`; sizes must match the FieldDescr.
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_load_bits(
+    src: *const u8,
+    offset: usize,
+    dst: *mut u8,
+    native_size: usize,
+    descr_size: usize,
+) {
+    assert_eq!(
+        native_size, descr_size,
+        "rtyped_load_bits: native field size {native_size} != FieldDescr field_size {descr_size}"
+    );
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.add(offset), dst, descr_size);
+    }
+}
+
+/// Rebuild a fieldless Copy enum from the Int discriminant the codewriter
+/// lowered (`getkind` `'i'`). Writes the native-endian bytes of `disc` into
+/// `T`. `Copy` is the compile-time stand-in for no Drop / no owned payload.
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_enum_from_int<T: Copy>(disc: i64) -> T {
+    debug_assert!(core::mem::size_of::<T>() <= core::mem::size_of::<i64>());
+    let mut value = core::mem::MaybeUninit::<T>::zeroed();
+    let n = core::mem::size_of::<T>().min(core::mem::size_of::<i64>());
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            disc.to_ne_bytes().as_ptr(),
+            value.as_mut_ptr() as *mut u8,
+            n,
+        );
+        value.assume_init()
+    }
+}
+
+/// Rebuild a Copy native value by filling its fields from a rtyped shell.
+/// `Copy` refuses Drop / owned-heap records at adapter compile time.
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_rebuild_copy<T: Copy>(fill: impl FnOnce(*mut T)) -> T {
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    fill(value.as_mut_ptr());
+    unsafe { value.assume_init() }
+}
+
 // The `NoRoute` / `Failed` split is the allocator's contract, not this hook
 // layer's, so it lives with the allocator (`majit_gc`). The hooks here answer
 // in `Option<GCREF>` and classify with `GcAllocOutcome::from_hook`.
@@ -1980,4 +2083,12 @@ mod tests {
         );
         assert_ne!(_ll_1_gc_identityhash(addr), _ll_1_gc_id(addr));
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__gc_hook.rs"
+    ));
 }

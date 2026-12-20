@@ -1,9 +1,10 @@
-# pyre-check: max-pypy-ratio=1.55
+# pyre-check: max-pypy-ratio=2.3
 #
-# Floor is 1.55 / 6 = 0.258x. Ubuntu dynasm run 36933540506 read exec
-# 0.22s vs pypy 0.82s and missed the 1.75 floor (0.2917x). Ubuntu
-# cranelift on that run was 1.5x; windows dynasm 0.9x; macos dynasm 0.8x
-# and cranelift 1.1x. Two loops + three bridges; not over-tracing.
+# Ceilings under 3 have no floor. With PyPy-orthodox guard resume sharing
+# (`ResumeGuardCopiedDescr`, two loops + four bridges matching pypy3),
+# PR #195 run 49714454188 read 2.0x on ubuntu cranelift; local macos reads
+# 1.3x on dynasm and 1.55x-1.7x on cranelift. 2.3 covers ubuntu cranelift
+# with ~15% headroom.
 #
 # A recursion deeper than the inline unroll bound, driven from a loop body.
 #

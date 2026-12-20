@@ -560,6 +560,14 @@ mod imp {
             );
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/majit_rlib__jit_libffi__imp.rs"
+        ));
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -637,4 +645,12 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/majit_rlib__jit_libffi.rs"
+    ));
 }

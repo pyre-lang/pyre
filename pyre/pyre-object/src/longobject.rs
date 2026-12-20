@@ -858,3 +858,11 @@ mod tests {
         assert_eq!(jit_bigint_hash(b), 42);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__longobject.rs"
+    ));
+}

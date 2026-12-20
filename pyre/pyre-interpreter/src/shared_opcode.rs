@@ -235,3 +235,11 @@ pub fn opcode_store_attr<H: SharedOpcodeHandler + ?Sized>(
 pub fn stack_underflow_error(context: &str) -> PyError {
     PyError::type_error(format!("stack underflow during {context}"))
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__shared_opcode.rs"
+    ));
+}

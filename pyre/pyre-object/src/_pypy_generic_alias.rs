@@ -373,3 +373,11 @@ mod union_tests {
         );
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object___pypy_generic_alias.rs"
+    ));
+}

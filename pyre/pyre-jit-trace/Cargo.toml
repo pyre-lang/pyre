@@ -49,8 +49,8 @@ test-support = []
 parking_lot = { workspace = true }
 bitflags = { workspace = true }
 indexmap = { workspace = true }
-pyre-object = { workspace = true }
-pyre-interpreter = { workspace = true, features = ["host_env"] }
+pyre-object = { workspace = true, features = ["fnaddr-publication"] }
+pyre-interpreter = { workspace = true, features = ["host_env", "fnaddr-publication"] }
 rustpython-wtf8 = { workspace = true }
 linkme = { workspace = true }
 ctor = { workspace = true }
@@ -61,7 +61,7 @@ majit-jitcode = { workspace = true }
 majit-backend = { workspace = true }
 majit-trace = { workspace = true }
 majit-gc = { workspace = true }
-majit-rlib = { workspace = true }
+majit-rlib = { workspace = true, features = ["fnaddr-publication"] }
 serde = { workspace = true, features = ["rc"] }
 bincode = { workspace = true }
 

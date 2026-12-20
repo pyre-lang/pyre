@@ -11,6 +11,16 @@ use crate::flatten::SSARepr;
 use crate::jtransform::{GraphTransformConfig, GraphTransformNote};
 use crate::parse::CallPath;
 
+pub use crate::model::{GraphIdentity, LoweredSignature, SourceParamSlot};
+
+fn usize_is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn serde_skip_if_false(v: &bool) -> bool {
+    !*v
+}
+
 /// JitDriver portal binding.
 ///
 /// RPython equivalent: `JitDriverStaticData.portal_graph` + the driver's
@@ -154,15 +164,20 @@ pub use majit_jitcode::artifacts::CompiledJitDriver;
 /// What the translator knows about a callee it could only give a symbolic
 /// address: the path the jitcodes record, the calldescr ABI that path's
 /// graph lowers to, and the LLBC signature.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SymbolicFnaddrTarget {
     /// `CallPath::canonical_key()`, exactly the string in `symbolic_fnaddr_paths`.
     pub path: String,
-    /// `CallControl::calldescr_abi_for_path` (`"ww>w"`-style): declared
-    /// residual signatures, else the graph's JitCode calldescr, else the
-    /// `FunctionDesc` header (`call.py` `get_jitcode_calldescr` /
-    /// `getfunctionptr`). `None` when it has none.
+    /// Word-ABI string (`"ww>w"`-style) from the recorded
+    /// [`LoweredSignature`], or `CallControl::calldescr_abi_for_path` when that
+    /// mint missed.
     pub abi: Option<String>,
+    /// Calldescr signature recorded when the JitCode or residual
+    /// `ConstFnAddr` was minted. `None` when neither mint saw a calldescr.
+    /// `crate::fnaddr_publication::plan_adapter` turns this plus `decl`
+    /// into the generated adapter's `AdapterPlan`.
+    #[serde(default)]
+    pub lowered: Option<LoweredSignature>,
     /// The graph's `exceptiontransformed`: its `Result<T, E>` return was peeled to `T`.
     pub exception_transformed: bool,
     /// The LLBC function declaration whose name path equals `path`,
@@ -178,6 +193,18 @@ pub struct SymbolicFnaddrTarget {
     /// `getfunctionptr(graph)` accepts the graph's own inputargs.
     #[serde(default)]
     pub cell_args: Vec<bool>,
+    /// Graph identity attached when the JitCode or residual ConstFnAddr
+    /// was minted (`CallControl.get_jitcode` / `getfunctionptr(graph)`).
+    #[serde(default)]
+    pub identity: GraphIdentity,
+    /// `decl` was recovered by display-path equality after the identity
+    /// join missed. Diagnostic only; the census should drive this to 0.
+    #[serde(default)]
+    pub decl_by_path_fallback: bool,
+    /// `abi` was recovered by path/`JitCode.calldescr` after the mint-time
+    /// signature missed. Diagnostic only; the census should drive this to 0.
+    #[serde(default)]
+    pub abi_by_path_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,15 +220,40 @@ pub struct SymbolicTargetDecl {
     /// `signature.is_unsafe`.
     pub is_unsafe: bool,
     pub inputs: Vec<TyShape>,
+    /// Parallel to [`Self::inputs`]: Charon shows a `Copy` impl (derive or
+    /// explicit) for that parameter type, nested payloads included. Empty in
+    /// unit tests that do not load LLBC; classify then uses a structural
+    /// Copy check that treats unknown ADTs as not Copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs_copy: Vec<bool>,
     pub output: TyShape,
+    /// Charon-rendered self type of an inherent/trait impl. None for a free fn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_self_ty: Option<String>,
+    /// Trait path plus its own args (Self stripped) for a trait-impl method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_trait: Option<String>,
+    /// How many leading type args of `identity.instance_args` belong to the
+    /// impl (Charon parent generics). The rest are the function's.
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub impl_type_argc: usize,
+    /// FunDecl `item_meta.span` source file (`Llbc::file_path`), filled
+    /// from the module item's `item_meta` when the FunDecl span has no file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_source_file: Option<String>,
+    /// Crate-qualified defining module segments (`fundecl_module`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_module_path: Option<Vec<String>>,
 }
 
 /// The shape of one LLBC type, enough to choose a word conversion.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TyShape {
     Unit,
     Bool,
     Char,
+    /// Builtin `str` (`rstr.py` `STR`).
+    Str,
     /// `signed`, width in bits (`isize`/`usize` report the target pointer width).
     Int {
         signed: bool,
@@ -214,9 +266,7 @@ pub enum TyShape {
     RawPtr {
         mutable: bool,
         sized: bool,
-        /// Set when `sized` is false so `&[T]` / `&str` / `&dyn` differ.
-        #[serde(default)]
-        pointee: UnsizedPointee,
+        pointee: Box<TyShape>,
     },
     /// `&T` / `&mut T`; `sized` is false for `str`, slices, `dyn`.
     /// `pointee` is the shape of `T` (`lltype.py` `Ptr.TO` / `getfunctionptr`
@@ -226,48 +276,69 @@ pub enum TyShape {
         sized: bool,
         pointee: Box<TyShape>,
     },
-    /// `&T` / `&mut T` of a one-word transparent scope
-    /// (`tyref_is_borrowed_rootscope_word` / `is_root_scope_class_root`).
-    /// The register is the payload word (`save_point`), not an address.
-    /// `Rvalue::Ref` is identity on that word (`history.py` `getkind` of a
-    /// raw `Ptr` / `llmemory.Address`).
+    /// `&T` / `&mut T` of a payload-word ADT. `Rvalue::Ref` is identity on
+    /// T's word (`tyref_is_borrowed_rootscope_word`,
+    /// `tyref_is_borrowed_fieldless_enum_free`,
+    /// `tyref_is_borrowed_transparent_scalar`, a `repr(transparent)`
+    /// RawPtr wrapper). The register is that word, not an address.
     BorrowedScalarAdt {
         mutable: bool,
         path: String,
+    },
+    /// `[T]` (the unsized slice type, not the reference).
+    Slice {
+        elem: Box<TyShape>,
+    },
+    /// `[T; N]`.
+    Array {
+        elem: Box<TyShape>,
+    },
+    /// `(T, U, …)`. Empty tuples are [`TyShape::Unit`].
+    Tuple {
+        elems: Vec<TyShape>,
     },
     /// An ADT: its `name_path()` and the shapes of its type arguments.
     Adt {
         path: String,
         args: Vec<TyShape>,
+        /// Native layout contains a ref/ptr/Box to an unsized pointee
+        /// (`str`, `[T]`, `dyn _`, or a DST ADT such as `Wtf8`). A
+        /// one-word GC box must not be reinterpreted as that ADT
+        /// (`getfunctionptr` adapter ABI).
+        #[serde(default, skip_serializing_if = "serde_skip_if_false")]
+        unsized_pointee_field: bool,
     },
-    /// `[T]`. A DST recorded as a `Ref` pointee so `&[T]` keeps the item
-    /// (`tyref_is_object_pointer_gcarray_slice`).
-    Slice {
-        item: Box<TyShape>,
-    },
-    /// `str`. A DST recorded as a `Ref` pointee.
-    Str,
-    /// `dyn Trait`. A DST recorded as a `Ref` pointee.
+    /// `dyn Trait`. A DST recorded as a `Ref` / `RawPtr` pointee.
     Dyn,
-    /// Anything else (tuple, array, fn pointer, never, type parameter, other DST, ...).
+    /// FunDecl type parameter (`TypeVar` Bound[0, i] / Free i / bare index).
+    /// A sized `&TypeVar` is rewritten to [`TyShape::BorrowedScalarAdt`] when
+    /// `identity.instance_args[i]` is an identity-lowered ADT
+    /// (`substituted_signature` indexes the same list).
+    TypeVar {
+        index: usize,
+    },
+    /// Anything else (fn pointer, never, ...).
     Other,
 }
 
-/// Pointee of an unsized `RawPtr`. Thin (sized) pointees use [`None`].
-/// Unsized `Ref` pointees keep the full [`TyShape`] of `T` (`Slice` / `Str` /
-/// `Dyn` / `Other`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub enum UnsizedPointee {
-    #[default]
-    None,
-    /// `[T]`; `item` is `T`.
-    Slice { item: Box<TyShape> },
-    /// `str`.
-    Str,
-    /// `dyn Trait`.
-    Dyn,
-    /// Other DST (`Wtf8`, `InheritFrom`, …).
-    Other,
+impl TyShape {
+    /// Nominal ADT whose native layout has no fat-pointer field.
+    pub fn adt(path: impl Into<String>, args: Vec<TyShape>) -> Self {
+        Self::Adt {
+            path: path.into(),
+            args,
+            unsized_pointee_field: false,
+        }
+    }
+
+    /// Nominal ADT whose native layout contains a ref/ptr/Box to unsized.
+    pub fn adt_fat(path: impl Into<String>, args: Vec<TyShape>) -> Self {
+        Self::Adt {
+            path: path.into(),
+            args,
+            unsized_pointee_field: true,
+        }
+    }
 }
 
 /// Result of running the pipeline on a full program.

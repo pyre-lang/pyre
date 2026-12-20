@@ -793,3 +793,11 @@ mod tests {
 fn pub_wrapper_is_visible_from_the_parent() {
     let _probe: unsafe fn() -> i32 = tests::pub_gil_probe;
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/majit_rlib__rffi.rs"
+    ));
+}

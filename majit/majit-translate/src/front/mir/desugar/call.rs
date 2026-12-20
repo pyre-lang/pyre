@@ -2437,6 +2437,35 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .is_none_or(|ty| tyref_rust_vec_item_kind(ty, self.llbc).is_none())
                 {
+                    // A length slot is the `{ptr, len}` window. Kind-None
+                    // native Vec must not alias the slice to the header:
+                    // a later `len` would rtype as `FixedSizeListRepr`
+                    // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
+                    if self.len_shadow[dest_local].is_some()
+                        && self.var_or_ty_is_native_kind_none_vec_with_local(
+                            &args[0],
+                            first_arg_ty.as_ref(),
+                            arg_locals.first().copied().flatten(),
+                        )
+                    {
+                        let wrap = self.body.locals.locals.get(dest_local).is_some_and(|loc| {
+                            tyref_is_u8_window(&loc.ty, self.llbc)
+                                || tyref_is_mut_u8_slice(&loc.ty, self.llbc)
+                        });
+                        let (ptr, len) = self.pair_of_native_vec(mir_bb, args[0].clone(), wrap);
+                        self.bind_pair_local(
+                            mir_bb,
+                            dest_local,
+                            ptr,
+                            len,
+                            Some(args[0].clone()),
+                            None,
+                        );
+                        let target_bb = self.block_id[target];
+                        let link_args = self.edge_args(mir_bb, target)?;
+                        self.graph.set_goto(bb_id, target_bb, link_args);
+                        return Ok(());
+                    }
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -3126,9 +3155,13 @@ impl<'a> Lowering<'a> {
                 // `core::ptr::write` of a Copy scalar or thin pointer is a
                 // raw store into the already-allocated object.  An aggregate
                 // write is left for `lower_struct_ptr_writes`.
+                // A constant value has no place type; its declared type is
+                // the store's item type (`jtransform.py Transformer.rewrite_op_raw_store`).
                 if args.len() == 2
-                    && let Some((item_ty, itemsize, is_item_signed)) =
-                        self.ptr_write_store_descr(&reg, second_arg_ty.as_ref())
+                    && let Some((item_ty, itemsize, is_item_signed)) = self.ptr_write_store_descr(
+                        &reg,
+                        second_arg_ty.as_ref().or(second_const_arg_ty.as_ref()),
+                    )
                 {
                     let offset = self
                         .graph
@@ -6654,6 +6687,37 @@ impl<'a> Lowering<'a> {
                             self.graph.set_goto(bb_id, target_bb, link_args);
                             return Ok(());
                         }
+                        // Kind-None native Vec header (`*mut Vec<u8>`, `&*ptr`,
+                        // `&Vec<u8>`/`&mut Vec<u8>` param or return):
+                        // `ll_vec_as_len` reads `VEC_LEN_WORD` (`rlist.py`
+                        // `ll_length`, `rrustvec.rs` `RustVecRepr::rtype_len`).
+                        // Residual `__len` rtypes as `FixedSizeListRepr`
+                        // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
+                        if self.var_or_ty_is_native_kind_none_vec_with_local(
+                            &args[0],
+                            first_arg_ty.as_ref(),
+                            arg_locals.first().copied().flatten(),
+                        ) {
+                            let len = self.emit_native_vec_as_len(mir_bb, args[0].clone());
+                            let bb_id = self.emit_bb(mir_bb);
+                            if is_container_is_empty {
+                                self.emit_int_eq_zero(bb_id, dest_local, len);
+                            } else {
+                                // `ll_vec_as_len` is Int (`emit_native_vec_as_len_of_header`);
+                                // a `usize` dest is Unsigned (`pair_of_native_vec`).
+                                let len = self.retype_word(
+                                    mir_bb,
+                                    len,
+                                    &ValueType::Int,
+                                    &ValueType::Unsigned,
+                                );
+                                self.local_var[dest_local] = Some(LocalValue::One(len));
+                            }
+                            let target_bb = self.block_id[target];
+                            let link_args = self.edge_args(mir_bb, target)?;
+                            self.graph.set_goto(bb_id, target_bb, link_args);
+                            return Ok(());
+                        }
                         OpKind::Call {
                             target: CallTarget::FunctionPath {
                                 segments: vec!["__len".to_string()],
@@ -6906,6 +6970,8 @@ impl<'a> Lowering<'a> {
                 let (segments, method_hint) =
                     self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref(), &spec_bindings)?;
                 let original_segments = segments.clone();
+                let original_matcher_segments =
+                    call_segments_with_template_leaf(&original_segments);
                 let original_method_hint = method_hint.clone();
                 // FunDecl identity is the std `Vec` impl
                 // (`FlowContext.call_function` keeps `w_function`). A
@@ -6922,10 +6988,11 @@ impl<'a> Lowering<'a> {
                 // `extend_from_slice` of a `STR` onto `Vec<u8>` is the same
                 // copy: convert the source first, then the existing
                 // `list.extend` rewrite sees unsigned items.
-                let std_extend_from_slice = is_std_vec_extend_from_slice(&segments)
-                    || name_path_segments
-                        .as_ref()
-                        .is_some_and(|segs| is_std_vec_extend_from_slice(segs));
+                let std_extend_from_slice =
+                    is_std_vec_extend_from_slice(&original_matcher_segments)
+                        || name_path_segments
+                            .as_ref()
+                            .is_some_and(|segs| is_std_vec_extend_from_slice(segs));
                 if args.len() == 2 && second_arg_is_string_byte_view && std_extend_from_slice {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
@@ -6956,7 +7023,7 @@ impl<'a> Lowering<'a> {
                 // `list(slice)` builds, so that copy stays a residual call
                 // until the slice view is lowered.
                 let (segments, method_hint) = if args.len() == 1
-                    && is_slice_to_vec(&segments)
+                    && is_slice_to_vec(&original_matcher_segments)
                     && tyref_rust_vec_item_kind(&call.dest.ty, self.llbc).is_none()
                 {
                     (vec!["list".to_string()], None)
@@ -6976,12 +7043,15 @@ impl<'a> Lowering<'a> {
                     // `Vec::new()` is the empty-list constructor.  Retarget
                     // onto the `vec::Vec::new` path `flowspace_adapter`
                     // already rewrites to `newlist()` / `ll_newemptylist`.
-                    (
-                        vec!["vec".to_string(), "Vec".to_string(), "new".to_string()],
-                        None,
-                    )
+                    // Keep the instance leaf so two opaque `Vec<T>::new`
+                    // graphs do not share one symbolic fnaddr.
+                    let leaf = segments
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "new".to_string());
+                    (vec!["vec".to_string(), "Vec".to_string(), leaf], None)
                 } else if args.len() == 2
-                    && is_vec_extend_segments(&segments)
+                    && is_vec_extend_segments(&original_matcher_segments)
                     && second_arg_ty
                         .as_ref()
                         .is_some_and(|ty| tyref_is_vec_value(ty, self.llbc))
@@ -7172,6 +7242,11 @@ impl<'a> Lowering<'a> {
                         || first_arg_ty
                             .as_ref()
                             .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc)))
+                    && !self.var_or_ty_is_native_kind_none_vec_with_local(
+                        &args[0],
+                        first_arg_ty.as_ref(),
+                        arg_locals.first().copied().flatten(),
+                    )
                 {
                     let ptr = self.emit_list_items_ccharp(mir_bb, args[0].clone());
                     self.local_var[dest_local] = Some(LocalValue::One(ptr));
@@ -7180,134 +7255,153 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                let rust_vec_op = rust_vec_std_call(
-                    &original_segments,
-                    args.len(),
-                    &call.dest.ty,
-                    first_arg_ty.as_ref(),
-                    self.llbc,
-                )
-                .or_else(|| {
-                    name_path_segments.as_ref().and_then(|segs| {
-                        rust_vec_std_call(
-                            segs,
-                            args.len(),
-                            &call.dest.ty,
-                            first_arg_ty.as_ref(),
-                            self.llbc,
-                        )
-                    })
-                });
-                let (segments, method_hint) = match rust_vec_op {
-                    Some((op, kind)) => {
-                        // `alloc::vec::from_elem(elem, n)` — the helper is
-                        // `ll_alloc_and_set(count, item)`.
-                        if op == majit_ir::rvec::VecOp::AllocAndSet && args.len() == 2 {
-                            args.swap(0, 1);
-                        }
-                        let one_word = first_arg_ty
-                            .as_ref()
-                            .and_then(|ty| rust_vec_one_word_copy_struct_item(ty, self.llbc))
-                            .or_else(|| {
-                                rust_vec_one_word_copy_struct_item(&call.dest.ty, self.llbc)
-                            })
-                            .or_else(|| {
-                                first_arg_ty
-                                    .as_ref()
-                                    .and_then(|ty| tyref_one_word_copy_struct_item(ty, self.llbc))
-                            });
-                        if let Some(item) = one_word {
-                            match op {
-                                majit_ir::rvec::VecOp::Append if args.len() >= 2 => {
-                                    args[1] = self.unwrap_one_word_struct_item(
-                                        mir_bb,
-                                        args[1].clone(),
-                                        &item,
-                                    );
-                                }
-                                majit_ir::rvec::VecOp::InsertNonneg if args.len() >= 3 => {
-                                    args[2] = self.unwrap_one_word_struct_item(
-                                        mir_bb,
-                                        args[2].clone(),
-                                        &item,
-                                    );
-                                }
-                                majit_ir::rvec::VecOp::AllocAndSet if args.len() >= 2 => {
-                                    args[1] = self.unwrap_one_word_struct_item(
-                                        mir_bb,
-                                        args[1].clone(),
-                                        &item,
-                                    );
-                                }
-                                majit_ir::rvec::VecOp::Resize if args.len() >= 3 => {
-                                    args[2] = self.unwrap_one_word_struct_item(
-                                        mir_bb,
-                                        args[2].clone(),
-                                        &item,
-                                    );
-                                }
-                                majit_ir::rvec::VecOp::PopNonneg => {
-                                    let word = self.emit_path_call(
-                                        mir_bb,
-                                        &rust_vec_helper_segments(op, kind).join("::"),
-                                        args.clone(),
-                                        item.word_value_type(),
-                                    );
-                                    let inst = self.wrap_one_word_struct_item(
-                                        mir_bb,
-                                        word,
-                                        &item,
-                                        &call.dest.ty,
-                                    )?;
-                                    self.local_var[dest_local] = Some(LocalValue::One(inst));
-                                    let target_bb = self.block_id[target];
-                                    let link_args = self.edge_args(mir_bb, target)?;
-                                    self.graph.set_goto(bb_id, target_bb, link_args);
-                                    return Ok(());
-                                }
-                                _ => {}
-                            }
-                        }
-                        (rust_vec_helper_segments(op, kind), None)
-                    }
-                    None if args.len() == 1
-                        && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr")) =>
+                // `alloc::vec::from_elem` crate-strips to `vec::from_elem`;
+                // `is_alloc_vec_from_elem` still wants the three-segment
+                // alloc path. A residual instance leaf is `from_elem__inst_*`.
+                let (segments, method_hint) = if args.len() == 2
+                    && call_path_ends_with(&original_segments, &["vec", "from_elem"])
+                    && let Some(kind) = tyref_rust_vec_item_kind(&call.dest.ty, self.llbc)
+                {
+                    args.swap(0, 1);
+                    if let Some(item) = rust_vec_one_word_copy_struct_item(&call.dest.ty, self.llbc)
                     {
-                        // `ll_vec_as_ptr(header: usize)` reads `VEC_PTR_WORD`
-                        // (`rvec.rs`). One-word `as_ptr` is `ll_vec_items_*`
-                        // and takes the Vec; this arm is the kind-independent
-                        // helper. Convert the Vec to that header the same way
-                        // `pair_rustvec_integer_convert_from_to` /
-                        // `gen_cast` do: `cast_ptr_to_int` then `r_uint`.
-                        // Passing the Vec unique-graphs `vec_header_word`
-                        // as `r_uint ∪ list` (`mergeinputargs`).
-                        //
-                        // Byte items (`Vec<u8>` / `CHAR`) are `rlist.py`
-                        // `ll_items` / `rgc.py`
-                        // `ll_nonmovable_raw_ptr_for_resizable_list`: the
-                        // helper returns an integer word and the destination
-                        // `*mut u8` / `*const u8` is `CCHARP`, so wrap with
-                        // `cast_int_to_ptr(CCHARP, items)`. Other item kinds
-                        // keep the integer result.
-                        let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, args[0].clone());
-                        args[0] = push_r_uint(&mut self.graph, bb_id, signed);
-                        if tyref_is_raw_byte_ptr(&call.dest.ty, self.llbc) {
-                            let items = self.emit_path_call(
-                                mir_bb,
-                                &rust_vec_as_ptr_helper_segments().join("::"),
-                                vec![args[0].clone()],
-                                ValueType::Unsigned,
-                            );
-                            let ccharp = emit_cast_int_to_ccharp(&mut self.graph, bb_id, items);
-                            self.local_var[dest_local] = Some(LocalValue::One(ccharp));
-                            let target_bb = self.block_id[target];
-                            let link_args = self.edge_args(mir_bb, target)?;
-                            self.graph.set_goto(bb_id, target_bb, link_args);
-                            return Ok(());
-                        }
-                        (rust_vec_as_ptr_helper_segments(), None)
+                        args[1] = self.unwrap_one_word_struct_item(mir_bb, args[1].clone(), &item);
                     }
-                    None => (segments, method_hint),
+                    (
+                        rust_vec_helper_segments(majit_ir::rvec::VecOp::AllocAndSet, kind),
+                        None,
+                    )
+                } else {
+                    let rust_vec_op = rust_vec_std_call(
+                        &original_segments,
+                        args.len(),
+                        &call.dest.ty,
+                        first_arg_ty.as_ref(),
+                        self.llbc,
+                    )
+                    .or_else(|| {
+                        name_path_segments.as_ref().and_then(|segs| {
+                            rust_vec_std_call(
+                                segs,
+                                args.len(),
+                                &call.dest.ty,
+                                first_arg_ty.as_ref(),
+                                self.llbc,
+                            )
+                        })
+                    });
+                    match rust_vec_op {
+                        Some((op, kind)) => {
+                            // `alloc::vec::from_elem(elem, n)` — the helper is
+                            // `ll_alloc_and_set(count, item)`.
+                            if op == majit_ir::rvec::VecOp::AllocAndSet && args.len() == 2 {
+                                args.swap(0, 1);
+                            }
+                            let one_word = first_arg_ty
+                                .as_ref()
+                                .and_then(|ty| rust_vec_one_word_copy_struct_item(ty, self.llbc))
+                                .or_else(|| {
+                                    rust_vec_one_word_copy_struct_item(&call.dest.ty, self.llbc)
+                                })
+                                .or_else(|| {
+                                    first_arg_ty.as_ref().and_then(|ty| {
+                                        tyref_one_word_copy_struct_item(ty, self.llbc)
+                                    })
+                                });
+                            if let Some(item) = one_word {
+                                match op {
+                                    majit_ir::rvec::VecOp::Append if args.len() >= 2 => {
+                                        args[1] = self.unwrap_one_word_struct_item(
+                                            mir_bb,
+                                            args[1].clone(),
+                                            &item,
+                                        );
+                                    }
+                                    majit_ir::rvec::VecOp::InsertNonneg if args.len() >= 3 => {
+                                        args[2] = self.unwrap_one_word_struct_item(
+                                            mir_bb,
+                                            args[2].clone(),
+                                            &item,
+                                        );
+                                    }
+                                    majit_ir::rvec::VecOp::AllocAndSet if args.len() >= 2 => {
+                                        args[1] = self.unwrap_one_word_struct_item(
+                                            mir_bb,
+                                            args[1].clone(),
+                                            &item,
+                                        );
+                                    }
+                                    majit_ir::rvec::VecOp::Resize if args.len() >= 3 => {
+                                        args[2] = self.unwrap_one_word_struct_item(
+                                            mir_bb,
+                                            args[2].clone(),
+                                            &item,
+                                        );
+                                    }
+                                    majit_ir::rvec::VecOp::PopNonneg => {
+                                        let word = self.emit_path_call(
+                                            mir_bb,
+                                            &rust_vec_helper_segments(op, kind).join("::"),
+                                            args.clone(),
+                                            item.word_value_type(),
+                                        );
+                                        let inst = self.wrap_one_word_struct_item(
+                                            mir_bb,
+                                            word,
+                                            &item,
+                                            &call.dest.ty,
+                                        )?;
+                                        self.local_var[dest_local] = Some(LocalValue::One(inst));
+                                        let target_bb = self.block_id[target];
+                                        let link_args = self.edge_args(mir_bb, target)?;
+                                        self.graph.set_goto(bb_id, target_bb, link_args);
+                                        return Ok(());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            (rust_vec_helper_segments(op, kind), None)
+                        }
+                        None if args.len() == 1
+                            && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr")) =>
+                        {
+                            // `ll_vec_as_ptr(header: usize)` reads `VEC_PTR_WORD`
+                            // (`rvec.rs`). One-word `as_ptr` is `ll_vec_items_*`
+                            // and takes the Vec; this arm is the kind-independent
+                            // helper. Convert the Vec to that header the same way
+                            // `pair_rustvec_integer_convert_from_to` /
+                            // `gen_cast` do: `cast_ptr_to_int` then `r_uint`.
+                            // Passing the Vec unique-graphs `vec_header_word`
+                            // as `r_uint ∪ list` (`mergeinputargs`).
+                            //
+                            // Byte items (`Vec<u8>` / `CHAR`) are `rlist.py`
+                            // `ll_items` / `rgc.py`
+                            // `ll_nonmovable_raw_ptr_for_resizable_list`: the
+                            // helper returns an integer word and the destination
+                            // `*mut u8` / `*const u8` is `CCHARP`, so wrap with
+                            // `cast_int_to_ptr(CCHARP, items)`. Other item kinds
+                            // keep the integer result.
+                            let signed =
+                                push_cast_ptr_to_int(&mut self.graph, bb_id, args[0].clone());
+                            args[0] = push_r_uint(&mut self.graph, bb_id, signed);
+                            if tyref_is_raw_byte_ptr(&call.dest.ty, self.llbc) {
+                                let items = self.emit_path_call(
+                                    mir_bb,
+                                    &rust_vec_as_ptr_helper_segments().join("::"),
+                                    vec![args[0].clone()],
+                                    ValueType::Unsigned,
+                                );
+                                let ccharp = emit_cast_int_to_ccharp(&mut self.graph, bb_id, items);
+                                self.local_var[dest_local] = Some(LocalValue::One(ccharp));
+                                let target_bb = self.block_id[target];
+                                let link_args = self.edge_args(mir_bb, target)?;
+                                self.graph.set_goto(bb_id, target_bb, link_args);
+                                return Ok(());
+                            }
+                            (rust_vec_as_ptr_helper_segments(), None)
+                        }
+                        None => (segments, method_hint),
+                    }
                 };
                 // `v.reverse()` reaches `<[T]>::reverse` through
                 // `Vec::deref_mut`, which aliases the slice to the `Vec`
@@ -7316,7 +7410,9 @@ impl<'a> Lowering<'a> {
                     .first()
                     .copied()
                     .flatten()
-                    .filter(|_| args.len() == 1 && is_core_slice_reverse(&original_segments))
+                    .filter(|_| {
+                        args.len() == 1 && is_core_slice_reverse(&original_matcher_segments)
+                    })
                     .and_then(|local| local_is_rust_vec_deref(self.body, self.llbc, local))
                 {
                     Some(kind) => (
@@ -7329,7 +7425,7 @@ impl<'a> Lowering<'a> {
                 // Write the shadow-stack range into that vec. The codewriter
                 // sends the call back when that argument is not a signed word.
                 let vec_header = if args.len() == 2
-                    && fmt_path_ends_with(
+                    && call_path_ends_with(
                         &original_segments,
                         &["gc_roots", "shadow_stack_copy_range"],
                     ) {
@@ -7375,7 +7471,7 @@ impl<'a> Lowering<'a> {
                 // not plant `OpKind::NewList` (`rtype_newlist` is a GC list).
                 if self.try_lower_vec_literal_into_vec(
                     mir_bb,
-                    &original_segments,
+                    &original_matcher_segments,
                     &arg_locals,
                     dest_local,
                     &call.dest.ty,
@@ -7573,58 +7669,61 @@ impl<'a> Lowering<'a> {
                     && let [.., owner_a, owner_b, leaf] = segments.as_slice()
                     && owner_a == "rbigint"
                     && owner_b == "RBigInt"
-                    && matches!(leaf.as_str(), "one" | "zero")
                 {
-                    let n = if leaf == "one" { 1 } else { 0 };
-                    let cst = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(cst.clone()),
-                        kind: OpKind::ConstInt(n),
-                    });
-                    let res = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(res.clone()),
-                        kind: OpKind::Call {
-                            target: CallTarget::FunctionPath {
-                                segments: vec![
-                                    crate::runtime_names::crates::OBJECT.to_string(),
-                                    "longobject".to_string(),
-                                    "jit_bigint_from_i64".to_string(),
-                                ],
-                                resolved_path: None,
-                                fun_decl_id: None,
-                                specialization: crate::parse::GraphSpecialization::Regular,
-                                is_closure_body: false,
-                            },
-                            args: crate::model::call_args(vec![cst]),
-                            result_ty: ValueType::Ref(None),
-                        },
-                    });
-                    // `one`/`zero` return before the shared call-result
-                    // narrow. The destination is still the user class
-                    // `annotationoftype` would build
-                    // (`getuniqueclassdef`).
-                    let stored = if let Some(root) = self.rbigint_result_class_root(&call.dest.ty) {
-                        let narrowed = self
+                    let leaf = crate::front::clause_spec::template_callable_leaf(leaf);
+                    if matches!(leaf, "one" | "zero") {
+                        let n = if leaf == "one" { 1 } else { 0 };
+                        let cst = self
                             .graph
                             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                            result: Some(narrowed.clone()),
-                            kind: crate::model::cast_instance_call(root, res),
+                            result: Some(cst.clone()),
+                            kind: OpKind::ConstInt(n),
                         });
-                        narrowed
-                    } else {
-                        res
-                    };
-                    self.local_var[dest_local] = Some(LocalValue::One(stored));
-                    let target_bb = self.block_id[target];
-                    let link_args = self.edge_args(mir_bb, target)?;
-                    self.graph.set_goto(bb_id, target_bb, link_args);
-                    return Ok(());
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                            result: Some(res.clone()),
+                            kind: OpKind::Call {
+                                target: CallTarget::FunctionPath {
+                                    segments: vec![
+                                        crate::runtime_names::crates::OBJECT.to_string(),
+                                        "longobject".to_string(),
+                                        "jit_bigint_from_i64".to_string(),
+                                    ],
+                                    resolved_path: None,
+                                    fun_decl_id: None,
+                                    specialization: crate::parse::GraphSpecialization::Regular,
+                                    is_closure_body: false,
+                                },
+                                args: crate::model::call_args(vec![cst]),
+                                result_ty: ValueType::Ref(None),
+                            },
+                        });
+                        // `one`/`zero` return before the shared call-result
+                        // narrow. The destination is still the user class
+                        // `annotationoftype` would build
+                        // (`getuniqueclassdef`).
+                        let stored =
+                            if let Some(root) = self.rbigint_result_class_root(&call.dest.ty) {
+                                let narrowed = self
+                                    .graph
+                                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                    result: Some(narrowed.clone()),
+                                    kind: crate::model::cast_instance_call(root, res),
+                                });
+                                narrowed
+                            } else {
+                                res
+                            };
+                        self.local_var[dest_local] = Some(LocalValue::One(stored));
+                        let target_bb = self.block_id[target];
+                        let link_args = self.edge_args(mir_bb, target)?;
+                        self.graph.set_goto(bb_id, target_bb, link_args);
+                        return Ok(());
+                    }
                 }
                 // `<str as PartialEq>::eq` and the matching `ne` methods
                 // are string equality (`rtype_eq` → `ll_streq`). A
@@ -7633,9 +7732,12 @@ impl<'a> Lowering<'a> {
                 // consume a `{cap, ptr, len}` header.
                 if args.len() == 2
                     && let Some(leaf) = segments.last()
-                    && matches!(leaf.as_str(), "eq" | "ne")
-                    && (fmt_path_ends_with(&segments, &["str", "traits", "<Impl>", "eq"])
-                        || fmt_path_ends_with(&segments, &["str", "traits", "<Impl>", "ne"]))
+                    && matches!(
+                        crate::front::clause_spec::template_callable_leaf(leaf),
+                        "eq" | "ne"
+                    )
+                    && (call_path_ends_with(&segments, &["str", "traits", "<Impl>", "eq"])
+                        || call_path_ends_with(&segments, &["str", "traits", "<Impl>", "ne"]))
                 {
                     let res = self
                         .graph
@@ -7643,7 +7745,7 @@ impl<'a> Lowering<'a> {
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::BinOp {
-                            op: leaf.clone(),
+                            op: crate::front::clause_spec::template_callable_leaf(leaf).to_string(),
                             lhs: args[0].clone(),
                             rhs: args[1].clone(),
                             result_ty: ValueType::Int,
@@ -7662,7 +7764,7 @@ impl<'a> Lowering<'a> {
                 // identity (`string_byte_view_locals`); emit the same
                 // `BinOp("eq")` that becomes `ll_streq`.
                 if args.len() == 2
-                    && fmt_path_ends_with(&segments, &["slice", "cmp", "<Impl>", "eq"])
+                    && call_path_ends_with(&segments, &["slice", "cmp", "<Impl>", "eq"])
                     && first_arg_is_string_byte_view
                     && second_arg_is_string_byte_view
                 {
@@ -7693,8 +7795,8 @@ impl<'a> Lowering<'a> {
                         || first_arg_ty
                             .as_ref()
                             .is_some_and(|ty| tyref_is_wtf8buf(ty, self.llbc)))
-                    && (fmt_path_ends_with(&segments, &["Wtf8", "len"])
-                        || fmt_path_ends_with(&segments, &["rustpython_wtf8", "Wtf8", "len"]))
+                    && (call_path_ends_with(&segments, &["Wtf8", "len"])
+                        || call_path_ends_with(&segments, &["rustpython_wtf8", "Wtf8", "len"]))
                 {
                     let res = self
                         .graph
@@ -7724,8 +7826,8 @@ impl<'a> Lowering<'a> {
                 // not an iterator object: `rutf8.codepoints_in_utf8` with
                 // the same defaults as upstream (`start=0, end=sys.maxint`).
                 if args.len() == 1
-                    && (fmt_path_ends_with(&segments, &["Wtf8", "code_points"])
-                        || fmt_path_ends_with(
+                    && (call_path_ends_with(&segments, &["Wtf8", "code_points"])
+                        || call_path_ends_with(
                             &segments,
                             &["rustpython_wtf8", "Wtf8", "code_points"],
                         ))
@@ -7737,7 +7839,7 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if args.len() == 1
-                    && segments.last().is_some_and(|leaf| leaf == "count")
+                    && call_template_leaf(&segments) == Some("count")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
                 {
                     let start = self
@@ -7783,7 +7885,7 @@ impl<'a> Lowering<'a> {
                 // construction `slice_first` / `str.find` mint from
                 // `resolve_option_dest_owners`.
                 if args.len() == 2
-                    && segments.last().is_some_and(|leaf| leaf == "nth")
+                    && call_template_leaf(&segments) == Some("nth")
                     && segments.iter().any(|seg| seg.contains("Wtf8CodePoints"))
                     && self.try_lower_wtf8_code_points_nth(
                         mir_bb,
@@ -7816,7 +7918,10 @@ impl<'a> Lowering<'a> {
                     && owner_a == "cmp"
                     && owner_b == "impls"
                     && owner_c == "<Impl>"
-                    && matches!(leaf.as_str(), "eq" | "ne")
+                    && matches!(
+                        crate::front::clause_spec::template_callable_leaf(leaf),
+                        "eq" | "ne"
+                    )
                     && ([first_arg_ty.as_ref(), second_arg_ty.as_ref()]
                         .iter()
                         .all(|t| t.is_some_and(|t| tyref_is_string_family(t, self.llbc)))
@@ -7830,7 +7935,7 @@ impl<'a> Lowering<'a> {
                     self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                         result: Some(res.clone()),
                         kind: OpKind::BinOp {
-                            op: leaf.clone(),
+                            op: crate::front::clause_spec::template_callable_leaf(leaf).to_string(),
                             lhs: args[0].clone(),
                             rhs: args[1].clone(),
                             result_ty: ValueType::Int,
@@ -7850,19 +7955,19 @@ impl<'a> Lowering<'a> {
                 // `rtype_eq` / `rtype_ne` lower the comparison to `ptr_eq`
                 // / `ptr_ne`.
                 if args.len() == 2
-                    && (fmt_path_ends_with_owner_method(
+                    && (call_path_ends_with_owner_method(
                         &segments,
                         &["non_null", "NonNull"],
                         &["core", "cmp", "PartialEq"],
                         "eq",
-                    ) || fmt_path_ends_with_owner_method(
+                    ) || call_path_ends_with_owner_method(
                         &segments,
                         &["non_null", "NonNull"],
                         &["core", "cmp", "PartialEq"],
                         "ne",
                     ))
                 {
-                    let leaf = if fmt_path_ends_with_owner_method(
+                    let leaf = if call_path_ends_with_owner_method(
                         &segments,
                         &["non_null", "NonNull"],
                         &["core", "cmp", "PartialEq"],
@@ -7931,7 +8036,7 @@ impl<'a> Lowering<'a> {
                 // as the unwired `int_str/r>r`. Leave them as the residual
                 // `to_string` call.
                 if args.len() == 1
-                    && (fmt_path_ends_with(&segments, &["string", "<Impl>", "to_string"])
+                    && (call_path_ends_with(&segments, &["string", "<Impl>", "to_string"])
                         || self.callee_template_is(&reg, "alloc::string::<Impl>::to_string"))
                     && first_arg_ty.as_ref().is_some_and(|ty| {
                         matches!(
@@ -7968,7 +8073,7 @@ impl<'a> Lowering<'a> {
                 // The Rust body returns `buf` viewed as `&mut str`, which has no
                 // RPython counterpart (no byte list is ever a string).
                 if args.len() == 2
-                    && fmt_path_ends_with(&segments, &["char", "methods", "<Impl>", "encode_utf8"])
+                    && call_path_ends_with(&segments, &["char", "methods", "<Impl>", "encode_utf8"])
                 {
                     // `rutf8.py unichr_as_utf8` takes the code point: `ord(c)` of the
                     // `char` (`rstr.py` `rtype_ord`). A constant `char` folds to its
@@ -8004,7 +8109,7 @@ impl<'a> Lowering<'a> {
                 // lowers to `StringRepr.rtype_len` → `ll_strlen` → the
                 // `strlen` blackhole op; the `eq` of the two `Signed`
                 // operands lowers to `int_eq`.
-                if args.len() == 1 && fmt_path_ends_with(&segments, &["str", "<Impl>", "is_empty"])
+                if args.len() == 1 && call_path_ends_with(&segments, &["str", "<Impl>", "is_empty"])
                 {
                     let push_op = |graph: &mut FunctionGraph, kind: OpKind| {
                         let res =
@@ -8055,7 +8160,7 @@ impl<'a> Lowering<'a> {
                 // unresolvable type falls back to the unowned read (offset 0),
                 // matching `Rvalue::Discriminant`'s `None` path.
                 if args.len() == 1
-                    && fmt_path_ends_with(&segments, &["intrinsics", "discriminant_value"])
+                    && call_path_ends_with(&segments, &["intrinsics", "discriminant_value"])
                 {
                     let (owner_root, owner_id) = match first_arg_ty
                         .as_ref()
@@ -8139,7 +8244,7 @@ impl<'a> Lowering<'a> {
                 // `objectmodel.py keepalive_until_here` / `rtype_keepalive_until_here`.
                 // The identity alias hook cannot emit an op; plant the host
                 // keepalive call and no other residual.
-                if fmt_path_ends_with(&segments, &["objectmodel", "keepalive_until_here"])
+                if call_path_ends_with(&segments, &["objectmodel", "keepalive_until_here"])
                     && let Some(owner) = args.first()
                 {
                     let unit = self.emit_keepalive(mir_bb, owner.clone());
@@ -8213,13 +8318,20 @@ impl<'a> Lowering<'a> {
                     // shape as the `elidable_promote` wrapper's
                     // `hint_promote_or_string`.
                     // Residual `w_bytes_getitem` yields a `u8` byte.
-                    let byte_item = segments.last().is_some_and(|s| {
-                        s == "w_bytes_getitem"
-                            || s == "w_bytearray_getitem"
-                            || s == "bytes_like_getitem"
-                    });
+                    let byte_item = matches!(
+                        call_template_leaf(&segments),
+                        Some("w_bytes_getitem" | "w_bytearray_getitem" | "bytes_like_getitem")
+                    );
                     let promote_marker = self.jit_promote_marker(&reg);
                     let fun_decl_id = regular_call_fun_decl_id(&reg.kind);
+                    let fun_decl_identity =
+                        fun_decl_id.and_then(|id| self.llbc.fn_by_id(id)).map(|fd| {
+                            crate::front::mir::graph_identity_of_fun_decl_for_call(
+                                self.llbc,
+                                fd,
+                                specialize_generics.as_ref().unwrap_or(&reg.generics),
+                            )
+                        });
                     let result_ty = if byte_item {
                         ValueType::Unsigned
                     } else {
@@ -8367,18 +8479,39 @@ impl<'a> Lowering<'a> {
                                         .fn_by_id(id)
                                         .is_some_and(|fd| fun_decl_is_closure_body(self.llbc, fd))
                                 });
+                            // `is_alloc_vec_new_segments` rewrites the
+                            // harvest owner, not the callee graph.
+                            let same_callee = same_callee
+                                || (args.is_empty()
+                                    && is_alloc_vec_new_segments(&original_segments)
+                                    && rust_vec_std_leaf(&segments) == Some("new"));
                             let target = match method_hint {
                                 Some((owner_root, leaf, _)) if !args.is_empty() => {
                                     // Method is this FunDecl: stamp its registered
                                     // path so `target_to_path` does not use the
                                     // owner leaf as a suffix of the impl key.
                                     let mut target = CallTarget::method(leaf, Some(owner_root));
-                                    if let Some(id) = fun_decl_id {
-                                        target = target.with_fun_decl_id(id);
+                                    if let Some(identity) = fun_decl_identity.clone() {
+                                        let id = identity
+                                            .decl
+                                            .expect("direct-call identity has a FunDecl");
+                                        target = target.with_graph_identity(identity);
                                         if let Some(fd) = self.llbc.fn_by_id(id) {
                                             target =
                                                 stamp_call_target_fun_decl(target, self.llbc, fd);
                                         }
+                                    }
+                                    if same_callee
+                                        && original_segments
+                                            .last()
+                                            .is_some_and(|s| s.contains("__inst_"))
+                                    {
+                                        target =
+                                            target.with_resolved_path(crate::parse::CallPath {
+                                                segments: original_segments.clone(),
+                                                specialization:
+                                                    crate::parse::GraphSpecialization::Regular,
+                                            });
                                     }
                                     target
                                 }
@@ -8428,6 +8561,12 @@ impl<'a> Lowering<'a> {
                                         );
                                         args[0] = narrowed;
                                     }
+                                    // Residual `__inst_` keeps FunDecl identity
+                                    // (`FunctionDesc.cachedgraph`) when harvest vs
+                                    // identity spelling made `same_callee` false.
+                                    let residual_inst = segments
+                                        .last()
+                                        .is_some_and(|leaf| leaf.contains("__inst_"));
                                     let mut target = CallTarget::FunctionPath {
                                         segments,
                                         fun_decl_id: None,
@@ -8441,10 +8580,13 @@ impl<'a> Lowering<'a> {
                                     // Still stamp FunDecl identity: residual `getfunctionptr`
                                     // cannot bind a closure body (`call.py guess_call_kind`
                                     // `is_candidate` → regular).
-                                    if (same_callee || closure_body)
-                                        && let Some(id) = self.call_target_fun_decl_id(&reg)
+                                    if (same_callee || closure_body || residual_inst)
+                                        && let Some(identity) = fun_decl_identity.clone()
                                     {
-                                        target = target.with_fun_decl_id(id);
+                                        let id = identity
+                                            .decl
+                                            .expect("direct-call identity has a FunDecl");
+                                        target = target.with_graph_identity(identity);
                                         if let Some(fd) = self.llbc.fn_by_id(id) {
                                             target =
                                                 stamp_call_target_fun_decl(target, self.llbc, fd);
@@ -8823,11 +8965,12 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
             && tyref_is_rbigint(&call.dest.ty, self.llbc)
             && let Some(segments) = match target {
-                CallTarget::FunctionPath { segments, .. } => segments
-                    .last()
-                    .and_then(|leaf| crate::front::rbigint_call::clone_residual_for_method(leaf)),
+                CallTarget::FunctionPath { segments, .. } => call_template_leaf(segments)
+                    .and_then(crate::front::rbigint_call::clone_residual_for_method),
                 CallTarget::Method { name, .. } => {
-                    crate::front::rbigint_call::clone_residual_for_method(name)
+                    crate::front::rbigint_call::clone_residual_for_method(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                    )
                 }
                 _ => None,
             } {
@@ -8892,10 +9035,14 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|t| tyref_is_rbigint(t, self.llbc))
             && let Some(residual) = match target {
                 CallTarget::FunctionPath { segments, .. } => {
-                    crate::front::bigint_binop::bigint_binop_residual_path(segments)
+                    crate::front::bigint_binop::bigint_binop_residual_path(
+                        &call_segments_with_template_leaf(segments),
+                    )
                 }
                 CallTarget::Method { name, .. } => {
-                    crate::front::bigint_binop::bigint_binop_residual_for_method(name)
+                    crate::front::bigint_binop::bigint_binop_residual_for_method(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                    )
                 }
                 _ => None,
             } {
@@ -8932,16 +9079,18 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|ty| self.tyref_literal_int_atom(ty) == Some("I64"))
             && let Some(residual) = match target {
                 CallTarget::FunctionPath { segments, .. } => {
-                    crate::front::rbigint_call::bigint_int_payload_residual_path(segments).or_else(
-                        || {
-                            segments.last().and_then(|leaf| {
-                                crate::front::rbigint_call::int_binop_residual_for_method(leaf)
-                            })
-                        },
+                    crate::front::rbigint_call::bigint_int_payload_residual_path(
+                        &call_segments_with_template_leaf(segments),
                     )
+                    .or_else(|| {
+                        call_template_leaf(segments)
+                            .and_then(crate::front::rbigint_call::int_binop_residual_for_method)
+                    })
                 }
                 CallTarget::Method { name, .. } => {
-                    crate::front::rbigint_call::int_binop_residual_for_method(name)
+                    crate::front::rbigint_call::int_binop_residual_for_method(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                    )
                 }
                 _ => None,
             } {
@@ -8980,10 +9129,10 @@ impl<'a> Lowering<'a> {
         let op_kind = if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
             && let Some(name) = match target {
-                CallTarget::Method { name, .. } => Some(name.as_str()),
-                CallTarget::FunctionPath { segments, .. } => {
-                    segments.last().map(std::string::String::as_str)
+                CallTarget::Method { name, .. } => {
+                    Some(crate::front::clause_spec::template_callable_leaf(name))
                 }
+                CallTarget::FunctionPath { segments, .. } => call_template_leaf(segments),
                 _ => None,
             }
             && let Some(binop) = fieldless_enum_cmp_binop(name)
@@ -9148,11 +9297,12 @@ impl<'a> Lowering<'a> {
                 )
             })
             && let Some(residual) = match target {
-                CallTarget::FunctionPath { segments, .. } => segments.last().and_then(|leaf| {
-                    crate::front::rbigint_call::int_comparison_residual_for_method(leaf)
-                }),
+                CallTarget::FunctionPath { segments, .. } => call_template_leaf(segments)
+                    .and_then(crate::front::rbigint_call::int_comparison_residual_for_method),
                 CallTarget::Method { name, .. } => {
-                    crate::front::rbigint_call::int_comparison_residual_for_method(name)
+                    crate::front::rbigint_call::int_comparison_residual_for_method(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                    )
                 }
                 _ => None,
             } {
@@ -9306,8 +9456,9 @@ impl<'a> Lowering<'a> {
             && first_arg_ty
                 .as_ref()
                 .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
-            && let Some(residual) = crate::front::rbigint_call::unop_wrapper_residual_path(segments)
-        {
+            && let Some(residual) = crate::front::rbigint_call::unop_wrapper_residual_path(
+                &call_segments_with_template_leaf(segments),
+            ) {
             OpKind::Call {
                 target: CallTarget::FunctionPath {
                     segments: residual,
@@ -9336,12 +9487,14 @@ impl<'a> Lowering<'a> {
                 .as_ref()
                 .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
             && match target {
-                CallTarget::FunctionPath { segments, .. } => matches!(
-                    segments.last().map(String::as_str),
-                    Some("digits" | "digits_mut")
-                ),
+                CallTarget::FunctionPath { segments, .. } => {
+                    matches!(call_template_leaf(segments), Some("digits" | "digits_mut"))
+                }
                 CallTarget::Method { name, .. } => {
-                    matches!(name.as_str(), "digits" | "digits_mut")
+                    matches!(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                        "digits" | "digits_mut"
+                    )
                 }
                 _ => false,
             } {
@@ -9376,11 +9529,11 @@ impl<'a> Lowering<'a> {
                 .as_ref()
                 .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
             && let Some(leaf) = match target {
-                CallTarget::FunctionPath { segments, .. } => segments.last(),
+                CallTarget::FunctionPath { segments, .. } => call_template_leaf(segments),
                 _ => None,
             }
             && matches!(
-                leaf.as_str(),
+                leaf,
                 "digit" | "widedigit" | "uwidedigit" | "udigit" | "numdigits"
             ) {
             let narrowed_receiver = self
@@ -9393,7 +9546,7 @@ impl<'a> Lowering<'a> {
             let mut narrowed_args = args.clone();
             narrowed_args[0] = narrowed_receiver.into();
             OpKind::Call {
-                target: CallTarget::method(leaf.clone(), Some("RBigInt".to_string())),
+                target: CallTarget::method(leaf.to_string(), Some("RBigInt".to_string())),
                 args: narrowed_args,
                 result_ty: result_ty.clone(),
             }
@@ -9416,12 +9569,15 @@ impl<'a> Lowering<'a> {
                 .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
             && let Some(residual) = match target {
                 CallTarget::FunctionPath { segments, .. } => {
-                    crate::front::bigint_binop::bigint_comparison_residual_path(segments).or_else(
-                        || crate::front::rbigint_call::divrem_lhs_remainder_residual_path(segments),
+                    let segs = call_segments_with_template_leaf(segments);
+                    crate::front::bigint_binop::bigint_comparison_residual_path(&segs).or_else(
+                        || crate::front::rbigint_call::divrem_lhs_remainder_residual_path(&segs),
                     )
                 }
                 CallTarget::Method { name, .. } => {
-                    crate::front::bigint_binop::bigint_comparison_residual_for_method(name)
+                    crate::front::bigint_binop::bigint_comparison_residual_for_method(
+                        crate::front::clause_spec::template_callable_leaf(name),
+                    )
                 }
                 _ => None,
             } {
@@ -9501,8 +9657,10 @@ impl<'a> Lowering<'a> {
                 Some("U8" | "U16" | "U32" | "U64" | "Usize")
             );
             if (signed || unsigned)
-                && let Some(residual) =
-                    crate::front::rbigint_call::constructor_residual_path(segments, unsigned)
+                && let Some(residual) = crate::front::rbigint_call::constructor_residual_path(
+                    &call_segments_with_template_leaf(segments),
+                    unsigned,
+                )
             {
                 OpKind::Call {
                     target: CallTarget::FunctionPath {
@@ -9633,7 +9791,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && match segments.last().map(String::as_str) {
+            && match call_template_leaf(segments) {
                 Some("bigint_lshift_count" | "bigint_int_pow_nomod") => {
                     first_arg_ty
                         .as_ref()
@@ -9657,10 +9815,12 @@ impl<'a> Lowering<'a> {
                 }
                 _ => false,
             }
-            && let Some(residual) = crate::front::rbigint_call::lshift_count_residual_path(segments)
-                .or_else(|| crate::front::rbigint_call::ovf2long_residual_path(segments))
-                .or_else(|| crate::front::rbigint_call::pow_nomod_residual_path(segments))
-        {
+            && let Some(residual) = {
+                let segs = call_segments_with_template_leaf(segments);
+                crate::front::rbigint_call::lshift_count_residual_path(&segs)
+                    .or_else(|| crate::front::rbigint_call::ovf2long_residual_path(&segs))
+                    .or_else(|| crate::front::rbigint_call::pow_nomod_residual_path(&segs))
+            } {
             OpKind::Call {
                 target: CallTarget::FunctionPath {
                     segments: residual,
@@ -10246,8 +10406,9 @@ impl<'a> Lowering<'a> {
         // Option, or env that is not a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
-            && let Some(find_kind) =
-                crate::front::iter_adapter::is_iterator_find_or_position_target(target)
+            && let Some(find_kind) = crate::front::iter_adapter::is_iterator_find_or_position_target(
+                &call_target_with_template_leaf(target),
+            )
             && find_kind == crate::front::iter_adapter::IteratorFindKind::Find
             && let Some((option_owner, some_owner, dest_payload_ty)) =
                 self.resolve_option_consumer_owners(&call.dest.ty)
@@ -10321,8 +10482,9 @@ impl<'a> Lowering<'a> {
         // that does not resolve to a closure ADT — leaves the residual.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
-            && crate::front::iter_adapter::is_iterator_find_or_position_target(target)
-                == Some(crate::front::iter_adapter::IteratorFindKind::Position)
+            && crate::front::iter_adapter::is_iterator_find_or_position_target(
+                &call_target_with_template_leaf(target),
+            ) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
             && let Some(pred_ty) = second_arg_ty.as_ref()
             && let Some(env_def_id) = self
                 .tyref_adt_def_id(pred_ty)
@@ -10443,7 +10605,7 @@ impl<'a> Lowering<'a> {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } if segments.last().is_some_and(|leaf| leaf == "new")
+            } if call_template_leaf(segments) == Some("new")
         ) {
             self.adt_struct_fields(&call.dest.ty)
         } else {
@@ -10551,7 +10713,9 @@ impl<'a> Lowering<'a> {
         // is only a fallback.  Same placement rationale as the unsigned
         // pass's signedness gate below.
         if let OpKind::Call { target, .. } = &op_kind
-            && crate::front::checked_arith::is_checked_arith_target(target)
+            && crate::front::checked_arith::is_checked_arith_target(
+                &call_target_with_template_leaf(target),
+            )
             && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
             && {
                 let dest_payload =
@@ -10601,7 +10765,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && rust_vec_std_leaf(segments) == Some("pop")
+            && rust_vec_std_leaf(&call_segments_with_template_leaf(segments)) == Some("pop")
             && args.len() == 1
             && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
             && first_arg_ty.as_ref().is_some_and(|ty| {
@@ -10618,22 +10782,8 @@ impl<'a> Lowering<'a> {
         // validates the producer/consumer CFG adjacency; this site only keeps
         // the closure and Result type ownership that is unavailable after MIR
         // lowering.
-        if let OpKind::Call {
-            target:
-                CallTarget::Method {
-                    name,
-                    receiver_root,
-                    ..
-                },
-            args,
-            ..
-        } = &op_kind
-            && name == "ok_or_else"
-            && receiver_root.as_deref().is_some_and(|root| {
-                majit_ir::descr::strip_instantiation_suffix(majit_ir::descr::class_root_leaf(root))
-                    == "Option"
-            })
-            && args.len() == 2
+        if let OpKind::Call { target, args, .. } = &op_kind
+            && call_is_option_ok_or_else(target, args.len(), callee_name_path.as_deref())
             && let Some(closure_arg) = args.get(1).and_then(|arg| arg.as_variable()).cloned()
             && let Some(site) = self.recognize_checked_arith_ok_or_else_site(
                 first_arg_ty.as_ref(),
@@ -10665,10 +10815,12 @@ impl<'a> Lowering<'a> {
         if let OpKind::Call { target, .. } = &op_kind
             && let CallTarget::FunctionPath { segments, .. } = target
             && matches!(
-                segments.last().map(String::as_str),
+                call_template_leaf(segments),
                 Some("checked_add" | "checked_sub" | "checked_mul")
             )
-            && crate::front::checked_arith::is_checked_arith_target(target)
+            && crate::front::checked_arith::is_checked_arith_target(
+                &call_target_with_template_leaf(target),
+            )
             && crate::front::result_exc::tyref_is_option(dest_class_ty, self.llbc)
         {
             let dest_payload =
@@ -10729,7 +10881,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && fmt_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
+            && call_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
             && self
                 .tyref_literal_uint_atom(&call.dest.ty)
                 .is_some_and(crate::front::checked_arith_uint::is_word_sized_uint_atom)
@@ -10778,7 +10930,9 @@ impl<'a> Lowering<'a> {
         // spellings both record: the rewriter already accepts both.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 1
-            && crate::front::slice_get::is_result_ok_call_target(target)
+            && crate::front::slice_get::is_result_ok_call_target(&call_target_with_template_leaf(
+                target,
+            ))
             && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
             && let Some(site) =
                 self.recognize_from_size_align_ok_site(&call.dest.ty, &result_var)?
@@ -10796,7 +10950,9 @@ impl<'a> Lowering<'a> {
         // residual calls for the existing Skip fallback.
         if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 2
-            && crate::front::slice_get::is_result_expect_call_target(target)
+            && crate::front::slice_get::is_result_expect_call_target(
+                &call_target_with_template_leaf(target),
+            )
             && let Some(site) =
                 self.recognize_from_size_align_expect_site(&call.dest.ty, &result_var)
         {
@@ -10806,13 +10962,9 @@ impl<'a> Lowering<'a> {
         // non-carrier `Result`.  Option `?` is a regular call of the
         // extracted `core::option::<Impl>::branch` body; Result `?` stays
         // on `result_try_sites` / `result_exc`.
-        if let OpKind::Call {
-            target: CallTarget::Method { name, .. },
-            args,
-            ..
-        } = &op_kind
+        if let OpKind::Call { target, args, .. } = &op_kind
             && args.len() == 1
-            && name == "branch"
+            && call_target_leaf(target) == Some("branch")
             && let Some(site) =
                 self.recognize_result_try_site(first_arg_ty.as_ref(), &result_var)?
         {
@@ -10830,7 +10982,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 1
-            && fmt_path_ends_with(segments, &["slice", "<Impl>", "first"])
+            && call_path_ends_with(segments, &["slice", "<Impl>", "first"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             self.annotate_slice_first_site(
@@ -10850,7 +11002,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 1
-            && fmt_path_ends_with(segments, &["slice", "<Impl>", "last"])
+            && call_path_ends_with(segments, &["slice", "<Impl>", "last"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             site.access = crate::front::slice_first::SliceAccess::Last;
@@ -10871,7 +11023,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 1
-            && fmt_path_ends_with(segments, &["slice", "<Impl>", "last_mut"])
+            && call_path_ends_with(segments, &["slice", "<Impl>", "last_mut"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
             site.access = crate::front::slice_first::SliceAccess::Last;
@@ -10904,7 +11056,9 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && crate::front::slice_get::is_slice_get_segments(segments)
+            && crate::front::slice_get::is_slice_get_segments(
+                &call_segments_with_template_leaf(segments),
+            )
             && slice_get_index_is_scalar
             // `first`/`last` carry the mark onto the site and answer a byte
             // view with `__strlen` plus `__string_byte_getitem`; the scalar
@@ -10974,7 +11128,7 @@ impl<'a> Lowering<'a> {
             ..
         } = &op_kind
             && args.len() == 2
-            && fmt_path_ends_with(segments, &["slice", "<Impl>", "get"])
+            && call_path_ends_with(segments, &["slice", "<Impl>", "get"])
             && !slice_get_index_is_scalar
             && let Some(range_site) = self
                 .slice_index_rangefrom_sites
@@ -11065,18 +11219,7 @@ impl<'a> Lowering<'a> {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } if args.len() == 2 && segments.last().map(String::as_str) == Some("map_err") => {
-                Some(segments.join("::"))
-            }
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } if args.len() == 2
-                && segments
-                    .last()
-                    .is_some_and(|leaf| leaf.starts_with("map_err__spec_")) =>
-            {
+            } if args.len() == 2 && call_template_leaf(segments) == Some("map_err") => {
                 Some(segments.join("::"))
             }
             _ => None,
@@ -11116,7 +11259,7 @@ impl<'a> Lowering<'a> {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } => segments.last().and_then(|leaf| {
+            } => call_template_leaf(segments).and_then(|leaf| {
                 let path = segments.join("::");
                 DiscCombinator::from_method(leaf, args.len(), Some(path.as_str()))
                     .or_else(|| {
@@ -12091,7 +12234,7 @@ impl<'a> Lowering<'a> {
         // Layer-3b misses and Layer-1 / leaf-match walk the unique
         // template. Keep the unspecialized path (`enqueue_spec` already
         // refuses a host builtin).
-        if self.callee_is_host_builtin(fd) {
+        if self.callee_is_host_builtin(fd) || fun_decl_is_host_env_jit(fd) {
             return Ok(None);
         }
         // Opaque import: `JitPolicy.look_inside_graph` reads
@@ -12145,7 +12288,10 @@ impl<'a> Lowering<'a> {
             majit_ir::helper_fnaddr::residual_inst_suffix(&name_refs)
         );
         self.enqueue_residual_inst(fd, generics, leaf.clone())?;
-        Ok(Some(spec_segments(self.llbc, fd, &leaf)))
+        // `FunctionDesc.cachedgraph` / `getfunctionptr(graph)`: one
+        // specialized graph, named by the FunDecl identity walk
+        // (`SemanticFunctionHeader.call_segments`).
+        Ok(Some(identity_segments(self.llbc, fd, &leaf)))
     }
 
     /// `FunctionDesc.cachedgraph` for a residual `leaf__inst_*` copy.
@@ -12523,10 +12669,19 @@ impl<'a> Lowering<'a> {
 
     /// `HOST_ENV` resolves the bare call segments, or the crate-qualified
     /// dotted path (`name_path` with `::` rewritten to `.`).
+    ///
+    /// `rlib/jit.py` oopspec / hint / marker FunDecls (`isconstant`,
+    /// `isvirtual`, `we_are_jitted`, …) are the same builtin: `spec_segments`
+    /// crate-strips a two-segment `jit::leaf` harvest to a bare leaf that
+    /// `host_env_callable` does not carry. `fun_decl_is_host_env_jit` keys
+    /// the FunDecl `name_path` so `spec_graph_refused` / `enqueue_spec`
+    /// refuse those bodies (`jtransform.py` `rewrite_op_direct_call` names
+    /// them before `guess_call_kind` mints a residual).
     pub(in crate::front::mir) fn callee_is_host_builtin(&self, fd: &FunDecl) -> bool {
         let (segments, _) = self.unspecialized_fun_segments(fd);
         crate::flowspace::model::host_env_callable(&segments).is_some()
             || fun_decl_name_path_is_host_env(fd)
+            || fun_decl_is_host_env_jit(fd)
     }
 
     /// Segments and method hint `call_target_segments` emits for a direct

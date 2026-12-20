@@ -2000,3 +2000,11 @@ pub fn apply_lazy_imports_mode_after_site() {
         crate::module::sys::state::set_lazy_imports_mode(LAZY_ALL);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__lazyimport.rs"
+    ));
+}

@@ -1816,7 +1816,7 @@ fn is_slice_reverse_segments(segments: &[String]) -> bool {
         && segments[0] == "core"
         && segments[1] == "slice"
         && segments[2] == "<Impl>"
-        && segments[3] == "reverse"
+        && crate::front::clause_spec::template_callable_leaf(&segments[3]) == "reverse"
 }
 
 /// Residual `MutexGuard::deref` / `deref_mut`. Looking inside lifts
@@ -1862,7 +1862,10 @@ fn is_vec_ctor_segments(segments: &[String]) -> bool {
     segments.len() == 3
         && segments[0] == "vec"
         && segments[1] == "Vec"
-        && (segments[2] == "with_capacity" || segments[2] == "new")
+        && matches!(
+            crate::front::clause_spec::template_callable_leaf(&segments[2]),
+            "with_capacity" | "new"
+        )
 }
 
 /// `pyre_interpreter::builtins::try_pyobject_vec_with_capacity(sizehint)` is
@@ -1894,7 +1897,8 @@ fn is_runtime_newlist_hint_segments(segments: &[String]) -> bool {
 fn is_vec_from_elem_segments(segments: &[String], arg_count: usize) -> bool {
     segments.len() >= 2
         && segments[segments.len() - 2] == "vec"
-        && segments[segments.len() - 1] == "from_elem"
+        && crate::front::clause_spec::template_callable_leaf(&segments[segments.len() - 1])
+            == "from_elem"
         && arg_count == 2
 }
 
@@ -1913,15 +1917,21 @@ fn is_vec_from_elem_segments(segments: &[String], arg_count: usize) -> bool {
 /// that has no `push`) is therefore unreachable for it — only user-defined
 /// classdef-bound receivers route through Method.
 fn is_vec_push_segments(segments: &[String]) -> bool {
-    segments.len() == 3 && segments[0] == "vec" && segments[1] == "Vec" && segments[2] == "push"
+    segments.len() == 3
+        && segments[0] == "vec"
+        && segments[1] == "Vec"
+        && crate::front::clause_spec::template_callable_leaf(&segments[2]) == "push"
 }
 
 /// `Vec::deref` / `as_slice` (Rust MIR `vec::Vec::deref`) — a view of
 /// the same header. `same_as` keeps the receiver's list / RustVec
 /// annotation so a following `<[T]>::to_vec` sees that lattice value.
 fn is_vec_deref_segments(segments: &[String]) -> bool {
-    (segments.len() == 3 && segments[0] == "vec" && segments[1] == "Vec" && segments[2] == "deref")
-        || (segments.len() == 2 && segments[0] == "Vec" && segments[1] == "deref")
+    let leaf = segments
+        .last()
+        .map(|s| crate::front::clause_spec::template_callable_leaf(s));
+    (segments.len() == 3 && segments[0] == "vec" && segments[1] == "Vec" && leaf == Some("deref"))
+        || (segments.len() == 2 && segments[0] == "Vec" && leaf == Some("deref"))
 }
 
 /// `RDict::insert` / `RDict::get` / `RDict::get_value` (`rordereddict.py`
@@ -1940,7 +1950,7 @@ fn rdict_insert_or_get_leaf(segments: &[String]) -> Option<&str> {
     if segments.len() < 3 || !rdict_type_leaf(&segments[segments.len() - 2]) {
         return None;
     }
-    let leaf = crate::front::clause_spec::unspecialized_leaf(segments.last()?);
+    let leaf = crate::front::clause_spec::template_callable_leaf(segments.last()?);
     match leaf {
         "insert" => Some("insert"),
         // `rordereddict.py rtype_method_get` → `ll_dict_get`.
@@ -2043,7 +2053,7 @@ fn is_vec_extend_from_slice_segments(segments: &[String]) -> bool {
     segments.len() == 3
         && segments[0] == "vec"
         && segments[1] == "Vec"
-        && segments[2] == "extend_from_slice"
+        && crate::front::clause_spec::template_callable_leaf(&segments[2]) == "extend_from_slice"
 }
 
 /// `Vec::set_len(l, n)` (Rust MIR `vec::Vec::set_len` /
@@ -2057,11 +2067,20 @@ fn is_vec_extend_from_slice_segments(segments: &[String]) -> bool {
 fn is_vec_set_len_segments(segments: &[String]) -> bool {
     match segments {
         [a, b, c, leaf]
-            if a == "alloc" && b == "vec" && (c == "<Impl>" || c == "Vec") && leaf == "set_len" =>
+            if a == "alloc"
+                && b == "vec"
+                && (c == "<Impl>" || c == "Vec")
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "set_len" =>
         {
             true
         }
-        [a, b, leaf] if a == "vec" && b == "Vec" && leaf == "set_len" => true,
+        [a, b, leaf]
+            if a == "vec"
+                && b == "Vec"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "set_len" =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -2075,11 +2094,17 @@ fn is_vec_truncate_segments(segments: &[String]) -> bool {
             if a == "alloc"
                 && b == "vec"
                 && (c == "<Impl>" || c == "Vec")
-                && leaf == "truncate" =>
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "truncate" =>
         {
             true
         }
-        [a, b, leaf] if a == "vec" && b == "Vec" && leaf == "truncate" => true,
+        [a, b, leaf]
+            if a == "vec"
+                && b == "Vec"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "truncate" =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -3191,16 +3216,19 @@ fn is_jit_force_virtualizable_segments(segments: &[String]) -> bool {
 }
 
 fn is_len_op_segments(segments: &[String]) -> bool {
-    (segments.len() == 1 && (segments[0] == "__len" || segments[0] == "__strlen"))
+    let last = segments
+        .last()
+        .map(|s| crate::front::clause_spec::template_callable_leaf(s));
+    (segments.len() == 1 && matches!(last, Some("__len") | Some("__strlen")))
         || (segments.len() == 4
             && segments[0] == "core"
             && segments[1] == "slice"
             && segments[2] == "<Impl>"
-            && segments[3] == "len")
+            && last == Some("len"))
         || (segments.len() >= 3
             && segments[segments.len() - 3] == "str"
             && segments[segments.len() - 2] == "<Impl>"
-            && segments[segments.len() - 1] == "len")
+            && last == Some("len"))
 }
 
 fn function_path_builtin_shim(segments: &[String]) -> Option<&'static str> {
@@ -3236,7 +3264,7 @@ fn function_path_builtin_shim(segments: &[String]) -> Option<&'static str> {
 
 fn core_minmax_leaf(segments: &[String], nargs: usize) -> Option<&'static str> {
     if segments.len() >= 3 && segments[0] == "core" && segments[1] == "cmp" && nargs == 2 {
-        match segments[segments.len() - 1].as_str() {
+        match crate::front::clause_spec::template_callable_leaf(&segments[segments.len() - 1]) {
             "min" => Some("min"),
             "max" => Some("max"),
             _ => None,

@@ -430,6 +430,13 @@ def _reject_unresolvable_include(where: str, tail: str) -> None:
     # into the cargo out dir, from sources this enumeration already carries.
     if tail.startswith("concat!") and 'env!("OUT_DIR")' in tail:
         return
+    # `concat!(env!("MAJIT_FNADDR_PUBLICATION_DIR"), "/<module>.rs")` is the
+    # owner-module fnaddr fragment include. Extraction compiles with
+    # `majit_fnaddr_fragments` off, so Charon never reads the file; the
+    # fragments are generated from the ULLBC after this digest, under a
+    # publication key that already hashes these crate stamps.
+    if tail.startswith("concat!") and 'env!("MAJIT_FNADDR_PUBLICATION_DIR")' in tail:
+        return
     # `concat!(env!("CARGO_MANIFEST_DIR"), "/gc-roots.table.json")` is the
     # watch const `#[gc_roots]` emits so cargo rebuilds the product crate
     # when the table changes. The extraction build (`pyre-macros` built with
@@ -1826,6 +1833,47 @@ def parse_stamp(text: str) -> dict[str, str]:
 # two verdicts on the same field set.
 STAMP_GATE_KEYS = tuple(key for key in STAMP_KEYS if key != "closure")
 
+# Combined key for the extraction-owned fnaddr publication directory.
+# `source=` plus configuration identity of the five crate stamps, the generator
+# schema, the cargo target triple, and the translator/generator source
+# fingerprint. Not a timestamp or git revision.
+FNADDR_PUBLICATION_SCHEMA = "3"
+# Same translator `src` trees the prepass cache hashes
+# (`pyre-jit-trace/src/codegen_cache.rs` `discover` plus
+# `build/cache_restore.rs` `hash_rs_dir_content` of `pyre-jit-trace/build`),
+# SHA-256 rather than SipHash. A translator edit must rekey publication.
+FNADDR_PUBLICATION_TRANSLATOR_TREES = (
+    "majit/majit-translate/src",
+    "majit/majit-jitcode/src",
+    "majit/majit-ir/src",
+    "majit/majit-charon-reader/src",
+    "pyre/pyre-jit-trace/build",
+)
+FNADDR_PUBLICATION_TRANSLATOR_FILES = ("pyre/pyre-jit-trace/build.rs",)
+FNADDR_PUBLICATION_CRATES = (
+    "majit-rlib",
+    "pyre-object",
+    "pyre-interpreter",
+    "pyre-module",
+    "pyre-jit",
+)
+FNADDR_PUBLICATION_STAMP_KEYS = (
+    "crate",
+    "platform",
+    "charon",
+    "fingerprint_schema",
+    "extraction_abi",
+    "features",
+    "flags",
+    "charon_flags",
+    "layout_targets",
+    "layout_flags",
+    "layout_rustflags",
+    "source",
+    "external",
+)
+FNADDR_PUBLICATION_STORE_CRATE = "fnaddr-publication"
+
 
 def stamp_skip_ok(recorded_text: str, expected: str) -> tuple[bool, bool]:
     """Whether extract may skip, and whether `closure=` alone moved.
@@ -2400,6 +2448,331 @@ def import_from_llbc_store(
         print(f"=== imported {crate} from llbc store ({entry}) ===")
         return True
     return False
+
+
+def publication_identity_from_stamp(text: str) -> str:
+    """Canonical `source=`/config identity lines of one crate fingerprint."""
+    fields = parse_stamp(text.replace("\r\n", "\n"))
+    missing = [key for key in FNADDR_PUBLICATION_STAMP_KEYS if key not in fields]
+    if missing:
+        raise SystemExit(
+            "extract-llbc.py: fnaddr publication fingerprint missing "
+            + ", ".join(missing)
+        )
+    return "\n".join(
+        f"{key}={fields[key]}" for key in FNADDR_PUBLICATION_STAMP_KEYS
+    )
+
+
+def translator_fingerprint(root: Path) -> str:
+    """SHA-256 of the translator/generator `*.rs` the prepass cache hashes."""
+    digest = hashlib.sha256()
+    files: list[Path] = []
+    for rel in FNADDR_PUBLICATION_TRANSLATOR_TREES:
+        tree = root / rel
+        if not tree.is_dir():
+            continue
+        files.extend(path for path in tree.rglob("*.rs") if path.is_file())
+    for rel in FNADDR_PUBLICATION_TRANSLATOR_FILES:
+        path = root / rel
+        if path.is_file():
+            files.append(path)
+    files.sort(key=lambda path: path.relative_to(root).as_posix())
+    seen: set[str] = set()
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def publication_key(
+    dest_dir: Path,
+    triple: str,
+    *,
+    root: Path | None = None,
+    translator: str | None = None,
+) -> str:
+    """SHA-256 of schema, triple, five crate identities, translator sources."""
+    if translator is None:
+        translator = translator_fingerprint(root if root is not None else dest_dir)
+    parts = [
+        f"schema={FNADDR_PUBLICATION_SCHEMA}",
+        f"triple={triple}",
+        f"translator={translator}",
+    ]
+    for crate in FNADDR_PUBLICATION_CRATES:
+        stamp_path = dest_dir / f"{crate}.ullbc.fingerprint"
+        if not stamp_path.is_file():
+            raise SystemExit(f"extract-llbc.py: missing {stamp_path}")
+        text = stamp_path.read_text(encoding="utf-8", errors="replace")
+        parts.append(publication_identity_from_stamp(text))
+    payload = "\n".join(parts) + "\n"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def fnaddr_publication_dir(dest_dir: Path, key: str) -> Path:
+    return dest_dir / "fnaddr-publication" / key
+
+
+def fnaddr_publication_tmp(dest: Path) -> Path:
+    return dest.with_name(dest.name + ".tmp")
+
+
+def fnaddr_publication_ready(dest_dir: Path) -> bool:
+    return all(
+        (dest_dir / f"{crate}.ullbc").is_file()
+        and (dest_dir / f"{crate}.ullbc.fingerprint").is_file()
+        for crate in FNADDR_PUBLICATION_CRATES
+    )
+
+
+def fnaddr_publication_platform(dest_dir: Path) -> str:
+    stamp_path = dest_dir / f"{FNADDR_PUBLICATION_CRATES[0]}.ullbc.fingerprint"
+    fields = parse_stamp(
+        stamp_path.read_text(encoding="utf-8", errors="replace")
+    )
+    platform = fields.get("platform")
+    if not platform:
+        raise SystemExit(
+            f"extract-llbc.py: {stamp_path} has no platform= for fnaddr publication"
+        )
+    return platform
+
+
+def fnaddr_publication_store_entry(
+    store: Path, platform: str, key: str, *, compressed: bool
+) -> Path:
+    """Four-level store path so prune/compact walk this derived object too."""
+    plat = f"{platform}.zst" if compressed else platform
+    return store / plat / FNADDR_PUBLICATION_STORE_CRATE / key[:32] / key
+
+
+def write_fnaddr_publication_current(pub_root: Path, key: str) -> None:
+    """Atomically point `fnaddr-publication/current` at the live keyed dir."""
+    pub_root.mkdir(parents=True, exist_ok=True)
+    path = pub_root / "current"
+    tmp = sibling_staging(path, "current")
+    try:
+        tmp.write_text(key + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def prune_stale_fnaddr_publication_dirs(pub_root: Path, keep: str) -> None:
+    if not pub_root.is_dir():
+        return
+    for child in pub_root.iterdir():
+        if child.name == keep or child.name == "current":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+        print(f"fnaddr publication: dropped stale {child.name}")
+
+
+def iter_publication_files(root: Path):
+    """Repo-relative paths of files under a keyed publication directory."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name == "last-used":
+                continue
+            full = Path(dirpath) / name
+            yield full.relative_to(root), full
+
+
+def clone_publication_tree(src: Path, dst: Path) -> None:
+    for rel, full in iter_publication_files(src):
+        clone_file(full, dst / rel)
+
+
+def _run_fnaddr_bootstrap_cargo(root: Path, dest: Path) -> None:
+    env = os.environ.copy()
+    # Charon extraction sets these on the crate loop; publication is a host
+    # prepass over the finished ULLBC set and must not emit placeholders.
+    env.pop("MAJIT_LLBC_EXTRACTION", None)
+    env.pop("CARGO_TARGET_DIR", None)
+    env["MAJIT_FNADDR_BOOTSTRAP"] = str(dest.resolve())
+    command = [
+        "cargo",
+        "build",
+        "--release",
+        "-p",
+        "pyre-jit-trace",
+        "--features",
+        "prepass-module",
+    ]
+    print("fnaddr publication: generating via " + " ".join(command))
+    print(f"  MAJIT_FNADDR_BOOTSTRAP={dest}")
+    result = subprocess.run(command, cwd=root, env=env)
+    if result.returncode != 0:
+        raise SystemExit(
+            "extract-llbc.py: fnaddr publication cargo build failed "
+            f"(exit {result.returncode})"
+        )
+
+
+def generate_fnaddr_publication(
+    dest_dir: Path,
+    key: str,
+    *,
+    root: Path,
+    run_bootstrap=None,
+) -> None:
+    dest = fnaddr_publication_dir(dest_dir, key)
+    if (dest / "manifest.json").is_file():
+        print(f"fnaddr publication: up to date {key}")
+        write_fnaddr_publication_current(dest.parent, key)
+        return
+    tmp = fnaddr_publication_tmp(dest)
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+        print(f"fnaddr publication: dropped interrupted {tmp.name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    runner = _run_fnaddr_bootstrap_cargo if run_bootstrap is None else run_bootstrap
+    runner(root, dest)
+    if not (dest / "manifest.json").is_file():
+        raise SystemExit(
+            "extract-llbc.py: fnaddr publication bootstrap did not write "
+            f"{dest / 'manifest.json'}"
+        )
+    write_fnaddr_publication_current(dest.parent, key)
+    print(f"fnaddr publication: wrote {dest}")
+
+
+def import_fnaddr_publication(store: Path, dest_dir: Path, key: str) -> bool:
+    """Copy a matching store entry into `dest_dir`. True if the key is present."""
+    platform = fnaddr_publication_platform(dest_dir)
+    dest = fnaddr_publication_dir(dest_dir, key)
+    candidates = []
+    if _zstd_codec_available():
+        candidates.append(
+            fnaddr_publication_store_entry(store, platform, key, compressed=True)
+        )
+    candidates.append(
+        fnaddr_publication_store_entry(store, platform, key, compressed=False)
+    )
+    for entry in candidates:
+        if not (entry / "manifest.json").is_file():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sibling_staging(dest, "import")
+        try:
+            tmp.mkdir(parents=True)
+            clone_publication_tree(entry, tmp)
+            if not (tmp / "manifest.json").is_file():
+                raise FileNotFoundError(
+                    f"llbc store fnaddr publication missing manifest.json: {entry}"
+                )
+            if dest.exists():
+                shutil.rmtree(dest)
+            os.rename(tmp, dest)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        touch_llbc_store_entry(entry)
+        print(f"fnaddr publication: imported {key} from llbc store ({entry})")
+        return True
+    return False
+
+
+def store_fnaddr_publication(store: Path, dest_dir: Path, key: str) -> Path:
+    """Publish the keyed directory as a sixth derived store object."""
+    dest = fnaddr_publication_dir(dest_dir, key)
+    if not (dest / "manifest.json").is_file() or not (dest / "targets.json").is_file():
+        raise FileNotFoundError(
+            "fnaddr publication store: missing manifest.json or targets.json"
+        )
+    platform = fnaddr_publication_platform(dest_dir)
+    compress = zstd_available()
+    if not compress:
+        compressed_entry = fnaddr_publication_store_entry(
+            store, platform, key, compressed=True
+        )
+        if compressed_entry.exists():
+            touch_llbc_store_entry(compressed_entry)
+            return compressed_entry
+    entry = fnaddr_publication_store_entry(
+        store, platform, key, compressed=compress
+    )
+    if entry.exists():
+        touch_llbc_store_entry(entry)
+        return entry
+    bucket = entry.parent
+    bucket.mkdir(parents=True, exist_ok=True)
+    tmp = bucket / f"{entry.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}"
+    try:
+        tmp.mkdir()
+        clone_publication_tree(dest, tmp)
+        (tmp / "last-used").touch()
+        try:
+            os.rename(tmp, entry)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if entry.exists():
+                touch_llbc_store_entry(entry)
+                return entry
+            raise
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return entry
+
+
+def sync_fnaddr_publication(
+    eng: Engine,
+    dest_dir: Path,
+    store: Path | None,
+    *,
+    run_bootstrap=None,
+) -> None:
+    """Import or generate the keyed publication after the five ULLBC exist."""
+    if not fnaddr_publication_ready(dest_dir):
+        print(
+            "fnaddr publication: skipped (need all five .ullbc + fingerprints)"
+        )
+        return
+    # Same triple cargo's build script records as `TARGET` for a native
+    # `cargo build -p pyre-jit-trace`. `CARGO_BUILD_TARGET` selects a
+    # cross target; otherwise `rustc -vV` `host:`.
+    triple = os.environ.get("CARGO_BUILD_TARGET") or host_triple(eng.root)
+    key = publication_key(dest_dir, triple, root=eng.root)
+    dest = fnaddr_publication_dir(dest_dir, key)
+    if (dest / "manifest.json").is_file():
+        print(f"fnaddr publication: up to date {key}")
+    else:
+        imported = False
+        if store is not None:
+            try:
+                imported = import_fnaddr_publication(store, dest_dir, key)
+            except Exception as exc:
+                print(
+                    f"warn: fnaddr publication import failed: {exc}",
+                    file=sys.stderr,
+                )
+        if not imported:
+            generate_fnaddr_publication(
+                dest_dir, key, root=eng.root, run_bootstrap=run_bootstrap
+            )
+    if store is not None:
+        try:
+            store_fnaddr_publication(store, dest_dir, key)
+        except Exception as exc:
+            print(
+                f"warn: fnaddr publication store failed: {exc}",
+                file=sys.stderr,
+            )
+    write_fnaddr_publication_current(dest.parent, key)
+    prune_stale_fnaddr_publication_dirs(dest.parent, key)
 
 
 def prune_store_cli(eng: Engine, args: argparse.Namespace) -> None:
@@ -3981,6 +4354,8 @@ def extract(eng: Engine, args: argparse.Namespace) -> None:
         except Exception as exc:
             print(f"warn: llbc store prune failed: {exc}", file=sys.stderr)
     print(f"all extractions complete. artefacts under: {dest_dir}")
+    if not args.no_fnaddr_publication:
+        sync_fnaddr_publication(eng, dest_dir, store)
 
 
 def check(eng: Engine, args: argparse.Namespace) -> None:
@@ -4958,6 +5333,11 @@ def run_cli(
         "--force",
         action="store_true",
         default=os.environ.get("LLBC_FORCE_REEXTRACT") == "1",
+    )
+    parser.add_argument(
+        "--no-fnaddr-publication",
+        action="store_true",
+        help="skip generating the derived fnaddr publication directory",
     )
     args = parser.parse_args()
 

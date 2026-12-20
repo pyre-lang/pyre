@@ -246,6 +246,22 @@ fn memo_arg_matches(arg: &crate::MemoArg<'_>, want: &MemoKey) -> bool {
     }
 }
 
+/// Fresh empty array aggregate: a 0-arg `SyntheticTransparentCtor`.
+/// A fresh `[]` value has no address a program may rely on (it is folded
+/// to the prebuilt zero-length GC array); any reference, constant or not,
+/// keeps its address through `cast_ptr_to_int`
+/// (`jtransform.py rewrite_op_cast_ptr_to_int`).
+fn opkind_is_empty_array_aggregate(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::SyntheticTransparentCtor { .. },
+            args,
+            ..
+        } if args.is_empty()
+    )
+}
+
 /// Static class of a local an atomic `load` / `store` arm cares about
 /// (`rptr.py InteriorPtrRepr`). Indexed by MIR local.
 #[derive(Clone, Debug)]
@@ -5688,9 +5704,11 @@ impl<'a> Lowering<'a> {
         self.ensure_window_ccharp(mir_bb, data)
     }
 
-    /// `{items address, length}` of a `Vec<u8>` / `&mut [u8]` list. Owner →
-    /// window is a borrow (`rgc.nonmoving_raw_ptr_for_resizable_list`).
-    /// A fixed-size list (`Box<[u8]>` / `[u8; N]`) has no raw pointer:
+    /// `{items address, length}` of a `Vec<u8>` / `&mut [u8]` list.
+    /// A native kind-None `Vec` is `(ll_vec_as_ptr, ll_vec_as_len)`
+    /// (`rlist.py` `ll_items` / `ll_length`). Other owners are a borrow
+    /// (`rgc.nonmoving_raw_ptr_for_resizable_list`). A fixed-size list
+    /// (`Box<[u8]>` / `[u8; N]`) has no raw pointer:
     /// `rgc._check_resizable_list_of_chars` forces `listdef.resize()`.
     pub(in crate::front::mir) fn emit_list_to_window(
         &mut self,
@@ -5700,6 +5718,18 @@ impl<'a> Lowering<'a> {
     ) -> Result<(Variable, Variable), LowerError> {
         if let Some(len) = self.window_len_companion(&list) {
             return Ok((self.ensure_window_ccharp(mir_bb, list), len));
+        }
+        // Native kind-None `Vec` (`Vec<u8>`): `{cap, ptr, len}`. The
+        // window is `(ll_vec_as_ptr, ll_vec_as_len)` (`rlist.py`
+        // `ll_items` / `ll_length`). `__len` / `ArrayLen` on that
+        // header is `ll_fixed_length` / `getarraysize`
+        // (`jtransform.py` `rewrite_op_getarraysize`) and reads
+        // `VEC_CAP_WORD`.
+        if self.var_or_ty_is_native_kind_none_vec(&list, src_ty) {
+            let owner = list.clone();
+            let (ptr, len) = self.pair_of_native_vec(mir_bb, list, true);
+            self.capture_window_owner_of_var(&owner, Some(owner.clone()));
+            return Ok((ptr, len));
         }
         let bb_id = self.emit_bb(mir_bb);
         if let Some(data) =
@@ -6441,6 +6471,15 @@ impl<'a> Lowering<'a> {
     }
 
     /// `[u8; N]` / `&[u8; N]` unsized onto a window: `{array, N}`.
+    ///
+    /// A fresh empty array aggregate `[]` does not read the array local:
+    /// a fresh `[]` has no address a program may rely on (it is folded to
+    /// the prebuilt zero-length GC array). `jtransform.py
+    /// rewrite_op_cast_ptr_to_int` keeps `cast_ptr_to_int` for any
+    /// reference, constant or not. rustc's empty-slice data word is
+    /// `NonNull::dangling` (`align_of::<u8>() == 1`) only for that fresh
+    /// `[]`. A live or constant `&[u8; 0]` keeps its address through the
+    /// cast path below.
     pub(in crate::front::mir) fn u8_array_unsize_source(
         &mut self,
         mir_bb: usize,
@@ -6465,11 +6504,45 @@ impl<'a> Lowering<'a> {
             .get(local as usize)
             .and_then(|slot| slot.as_ref())
             .and_then(|value| value.one().ok())?;
+        if len == 0 && self.var_is_empty_array_aggregate(&ptr) {
+            // A fresh `[]` has no address a program may rely on; any
+            // reference, constant or not, keeps its address.
+            // `jtransform.py rewrite_op_cast_ptr_to_int` keeps
+            // `cast_ptr_to_int` for a tagged GC value.
+            // `emit_const_uint` is Unknown; `push_cast_ptr_to_int` stamps
+            // Signed (`rtype_cast_ptr_to_int`). ConstInt(1) Signed is
+            // `NonNull::<u8>::dangling`.
+            return Some(self.emit_dangling_empty_u8_window(mir_bb));
+        }
         let bb_id = self.emit_bb(mir_bb);
         let ptr = push_cast_ptr_to_int(&mut self.graph, bb_id, ptr);
         let ptr = self.ensure_window_ccharp(mir_bb, ptr);
         let len = self.emit_const_uint(mir_bb, len);
         Some((ptr, len))
+    }
+
+    /// `NonNull::<u8>::dangling()` data word with length 0.
+    fn emit_dangling_empty_u8_window(&mut self, mir_bb: usize) -> (Variable, Variable) {
+        let bb_id = self.emit_bb(mir_bb);
+        let ptr = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(ptr.clone()),
+            kind: OpKind::ConstInt(1),
+        });
+        let ptr = self.ensure_window_ccharp(mir_bb, ptr);
+        let len = self.emit_const_uint(mir_bb, 0);
+        (ptr, len)
+    }
+
+    /// True when `var` is defined by a fresh empty array aggregate in this
+    /// graph (0-arg `SyntheticTransparentCtor`). `w_bytes_empty` assigns
+    /// `[]` as that ctor; `unit_variant_fold` later folds it to a GC
+    /// `ConstRef`.
+    fn var_is_empty_array_aggregate(&self, var: &Variable) -> bool {
+        self.producer_op(var)
+            .is_some_and(|op| opkind_is_empty_array_aggregate(&op.kind))
     }
 
     /// Subslice of a window: `{data + start, end - start}` (byte stride).
@@ -10169,9 +10242,9 @@ impl<'a> Lowering<'a> {
         ) else {
             return false;
         };
-        crate::front::iter_adapter::is_iterator_find_or_position_target(&CallTarget::function_path(
-            emitted,
-        )) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
+        crate::front::iter_adapter::is_iterator_find_or_position_target(
+            &call_target_with_template_leaf(&CallTarget::function_path(emitted)),
+        ) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
     }
 
     /// Haystack STR of a `["core","slice","iter"]` iterator that was
@@ -10530,11 +10603,9 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        let is_then_some =
-            crate::front::mir::fmt_path_ends_with(segments, &["bool", "<Impl>", "then_some"])
-                || (segments.last().is_some_and(|leaf| {
-                    crate::front::clause_spec::unspecialized_leaf(leaf) == "then_some"
-                }) && segments.iter().any(|s| s == "bool"));
+        let is_then_some = call_path_ends_with(segments, &["bool", "<Impl>", "then_some"])
+            || (call_template_leaf(segments) == Some("then_some")
+                && segments.iter().any(|s| s == "bool"));
         if !is_then_some {
             return Ok(false);
         }
@@ -14660,7 +14731,7 @@ impl<'a> Lowering<'a> {
         args: &[Variable],
         dest_ty: &TyRef,
     ) -> Option<Variable> {
-        if segments.last().map(String::as_str) != Some("get") {
+        if call_template_leaf(segments) != Some("get") {
             return None;
         }
         let CallKind::Fun(FunId::Regular { id }) = kind else {
@@ -14717,7 +14788,10 @@ impl<'a> Lowering<'a> {
         if first.as_str() != "rustpython_compiler_core"
             || module.as_str() != "oparg"
             || impl_seg.as_str() != "<Impl>"
-            || !matches!(leaf.as_str(), "as_u32" | "as_usize" | "from_u32" | "from")
+            || !matches!(
+                crate::front::clause_spec::template_callable_leaf(leaf),
+                "as_u32" | "as_usize" | "from_u32" | "from"
+            )
         {
             return None;
         }
@@ -14755,8 +14829,8 @@ impl<'a> Lowering<'a> {
         // constructor emitted for a no-placeholder `format_args!` in a
         // non-`const` body (the C-module `#[new]`/setter gateways), so it
         // aliases the same way.
-        if fmt_path_ends_with(segments, &["Arguments", "from_str"])
-            || fmt_path_ends_with(segments, &["Arguments", "from_str_nonconst"])
+        if call_path_ends_with(segments, &["Arguments", "from_str"])
+            || call_path_ends_with(segments, &["Arguments", "from_str_nonconst"])
         {
             return Some(arg.clone());
         }
@@ -14766,15 +14840,15 @@ impl<'a> Lowering<'a> {
         // registered in `annotator/builtin.rs`; this is the other half, and
         // without it the marker would sit as a residual call on the caller's
         // path instead of vanishing the way it does upstream.
-        if fmt_path_ends_with(segments, &["debug", "check_not_access_directly"]) {
+        if call_path_ends_with(segments, &["debug", "check_not_access_directly"]) {
             return Some(arg.clone());
         }
-        let [a, b, c] = segments else {
-            return None;
-        };
-        let is_identity = a == "core"
-            && ((b == "hint" && c == "must_use") || (b == "convert" && c == "identity"));
-        is_identity.then(|| arg.clone())
+        if call_path_ends_with(segments, &["core", "hint", "must_use"])
+            || call_path_ends_with(segments, &["core", "convert", "identity"])
+        {
+            return Some(arg.clone());
+        }
+        None
     }
 
     /// The `NonNull<T>` niche identities.  A `NonNull<T>` modelling an object
@@ -14802,13 +14876,13 @@ impl<'a> Lowering<'a> {
         let [arg] = args else {
             return None;
         };
-        if fmt_path_ends_with(segments, &["non_null", "NonNull", "new"])
+        if call_path_ends_with(segments, &["non_null", "NonNull", "new"])
             && self.tyref_is_niche_option_ptr(dest_ty)
         {
             return Some(arg.clone());
         }
-        if fmt_path_ends_with(segments, &["non_null", "NonNull", "new_unchecked"])
-            || fmt_path_ends_with(segments, &["non_null", "NonNull", "as_ptr"])
+        if call_path_ends_with(segments, &["non_null", "NonNull", "new_unchecked"])
+            || call_path_ends_with(segments, &["non_null", "NonNull", "as_ptr"])
         {
             return Some(arg.clone());
         }

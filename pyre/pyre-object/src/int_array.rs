@@ -506,3 +506,11 @@ mod tests {
         assert_eq!(arr.as_slice(), &[0, 2, 3, 4, 5]);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__int_array.rs"
+    ));
+}

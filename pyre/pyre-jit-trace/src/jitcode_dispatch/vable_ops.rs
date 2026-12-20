@@ -211,6 +211,35 @@ pub(super) fn walker_replace_box<Sym: WalkSym>(
     replace_box_in_all_walk_frames(ctx, oldbox, newbox);
 }
 
+/// `pyjitpl.py reached_loop_header` asserts `len(self.virtualref_boxes)==0`.
+/// A bridge resume re-tracks the parent guard's pairs
+/// (`TraceCtx::restore_virtualref_boxes`) and `gen_load_from_other_virtualizable`
+/// does not `replace_box`, so a pair can still name a pre-cut producer.
+/// `capture_resumedata` copies `self.virtualref_boxes` into every later
+/// snapshot (`fill_vref_snapshot_boxes`); keep a pair only when both
+/// boxes are already among `live_arg_boxes`.
+pub(super) fn retain_merge_live_virtualref_pairs<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    live_boxes: &[OpRef],
+) {
+    let vrefs = ctx.trace_ctx.snapshot_virtualref_boxes();
+    if vrefs.is_empty() {
+        return;
+    }
+    let is_live = |box_: OpRef| live_boxes.iter().any(|&b| b == box_);
+    let mut kept = Vec::with_capacity(vrefs.len());
+    for pair in vrefs.chunks(2) {
+        let virtual_live = pair.first().is_some_and(|s| is_live(s.0));
+        let token_live = pair.len() < 2 || pair.get(1).is_some_and(|s| is_live(s.0));
+        if virtual_live && token_live {
+            kept.extend_from_slice(pair);
+        }
+    }
+    if kept.len() != vrefs.len() {
+        ctx.trace_ctx.restore_virtualref_boxes(kept);
+    }
+}
+
 fn replace_box_in_all_walk_frames<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     oldbox: OpRef,
@@ -276,6 +305,7 @@ mod frame_replacement_tests {
             parents: vec![InlineParentFrame {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
+                helper_entry_call_pc: None,
                 resume_pc: None,
                 call_stack_overrides: Vec::new(),
                 blackhole: None,
@@ -396,6 +426,7 @@ mod frame_replacement_tests {
             parents: vec![InlineParentFrame {
                 jitcode_index: 0,
                 call_jitcode_pc: Some(0),
+                helper_entry_call_pc: None,
                 resume_pc: None,
                 call_stack_overrides: Vec::new(),
                 blackhole: None,

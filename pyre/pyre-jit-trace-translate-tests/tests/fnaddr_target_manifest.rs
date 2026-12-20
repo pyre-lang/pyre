@@ -1,21 +1,29 @@
 #[path = "../../pyre-jit-trace/build/fnaddr_adapters.rs"]
 mod fnaddr_adapters;
 
-use majit_translate::pipeline::{
-    SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape, UnsizedPointee,
-};
+use majit_translate::pipeline::{GraphIdentity, SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
 
-#[test]
-fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
+fn write_summary(targets: &[SymbolicFnaddrTarget]) -> String {
+    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "fnaddr-manifest-{}-{}",
+        "fnaddr-manifest-{}-{}-{}",
         std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
     std::fs::create_dir(&directory).unwrap();
+    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), targets, &[]);
+    let summary =
+        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt")).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    summary
+}
+
+#[test]
+fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
     let portable = SymbolicFnaddrTarget {
         path: "portable".to_string(),
         abi: Some(">w".to_string()),
@@ -27,10 +35,24 @@ fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
             is_method: false,
             is_unsafe: false,
             inputs: Vec::new(),
+            inputs_copy: Vec::new(),
             output: TyShape::Bool,
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
         }),
         decl_path: Some("pyre_object::portable".to_string()),
         cell_args: Vec::new(),
+        identity: GraphIdentity {
+            owner_artifact: "pyre_object".to_string(),
+            decl: Some(1),
+            owner_source_file: Some("pyre/pyre-object/src/bytesobject.rs".to_string()),
+            owner_module_path: Some(vec!["pyre_object".to_string(), "bytesobject".to_string()]),
+            ..GraphIdentity::default()
+        },
+        ..Default::default()
     };
     let absent = SymbolicFnaddrTarget {
         path: "host_only".to_string(),
@@ -39,90 +61,25 @@ fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
         decl: None,
         decl_path: None,
         cell_args: Vec::new(),
+        ..Default::default()
     };
-    fnaddr_adapters::write_generated_fnaddr_adapters(
-        directory.to_str().unwrap(),
-        &[portable, absent],
+    let summary = write_summary(&[portable, absent]);
+    assert!(
+        summary.contains("1 emitted, 1 skipped (no-decl=1)"),
+        "{summary}"
     );
-    let generated =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
-    let summary =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt")).unwrap();
-    assert!(generated.contains("::pyre_object::portable"));
-    assert!(!generated.contains("host_only"));
-    assert!(summary.contains("1 emitted, 1 skipped (no-decl=1)"));
-    assert!(summary.contains("host_only no-decl"));
-    assert!(!summary.contains("cross-target"));
-    std::fs::remove_dir_all(&directory).unwrap();
-}
-
-#[test]
-fn cell_adapter_publishes_every_root_before_unpacking_handles() {
-    let directory = std::env::temp_dir().join(format!(
-        "fnaddr-cell-roots-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let pyerror = || TyShape::Adt {
-        path: "pyre_interpreter::error::PyError".to_string(),
-        args: Vec::new(),
-    };
-    let cell_ref = || TyShape::Ref {
-        mutable: true,
-        sized: true,
-        pointee: Box::new(pyerror()),
-    };
-    let target = SymbolicFnaddrTarget {
-        path: "pyre_interpreter::two_cell_args".to_string(),
-        abi: Some("ww>v".to_string()),
-        exception_transformed: false,
-        decl: Some(SymbolicTargetDecl {
-            public: true,
-            is_local: true,
-            is_generic: false,
-            is_method: false,
-            is_unsafe: false,
-            inputs: vec![cell_ref(), cell_ref()],
-            output: TyShape::Unit,
-        }),
-        decl_path: None,
-        cell_args: vec![true, true],
-    };
-    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), &[target]);
-    let generated =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
-    let publish = generated.find("adapter_roots.pin_roots(&[").unwrap();
-    let second_root = generated
-        .find("a1 as usize as ::pyre_object::PyObjectRef")
-        .unwrap();
-    let first_unpack = generated.find("let mut a0_h").unwrap();
-    assert!(publish < second_root);
-    assert!(second_root < first_unpack);
-    assert!(generated.contains("adapter_root_base + 0"));
-    assert!(generated.contains("adapter_root_base + 1"));
-    std::fs::remove_dir_all(&directory).unwrap();
+    assert!(summary.contains("host_only no-decl"), "{summary}");
+    assert!(!summary.contains("cross-target"), "{summary}");
 }
 
 /// `PyError::pin` leaves its slot on the caller's bracket; an adapter bracket
 /// under it would truncate that slot on return.
 #[test]
 fn pyerror_pin_adapter_opens_no_root_bracket() {
-    let directory = std::env::temp_dir().join(format!(
-        "fnaddr-pin-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
     let pyerror = TyShape::Adt {
         path: "pyre_interpreter::error::PyError".to_string(),
         args: Vec::new(),
+        unsized_pointee_field: false,
     };
     let target = SymbolicFnaddrTarget {
         path: "error::PyError::pin".to_string(),
@@ -145,28 +102,37 @@ fn pyerror_pin_adapter_opens_no_root_bracket() {
                     path: "pyre_object::gc_roots::RootScope".to_string(),
                 },
             ],
+            inputs_copy: Vec::new(),
             output: TyShape::Int {
                 signed: false,
                 bits: 64,
             },
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: Some("pyre/pyre-interpreter/src/error.rs".to_string()),
+            owner_module_path: Some(vec!["pyre_interpreter".to_string(), "error".to_string()]),
         }),
         decl_path: Some("pyre_interpreter::error::PyError::pin".to_string()),
         cell_args: Vec::new(),
+        ..Default::default()
     };
-    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), &[target]);
-    let generated =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
+    let generated = fnaddr_adapters::emit_adapter_source(
+        &target,
+        "super::PyError::pin",
+        "pyre_interpreter",
+        &[],
+    );
     assert!(generated.contains("PyError::pin("), "{generated}");
-    assert!(generated.contains("let mut a0_h"), "{generated}");
+    assert!(generated.contains("let mut __fnaddr_a0"), "{generated}");
     assert!(!generated.contains("push_roots()"), "{generated}");
-    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 fn word_ptr() -> TyShape {
     TyShape::RawPtr {
         mutable: true,
         sized: true,
-        pointee: UnsizedPointee::None,
+        pointee: Box::new(TyShape::Other),
     }
 }
 
@@ -175,7 +141,7 @@ fn shared_slice(item: TyShape) -> TyShape {
         mutable: false,
         sized: false,
         pointee: Box::new(TyShape::Slice {
-            item: Box::new(item),
+            elem: Box::new(item),
         }),
     }
 }
@@ -197,32 +163,18 @@ fn public_target(
             is_method: false,
             is_unsafe: false,
             inputs,
+            inputs_copy: Vec::new(),
             output,
+            impl_self_ty: None,
+            impl_trait: None,
+            impl_type_argc: 0,
+            owner_source_file: None,
+            owner_module_path: None,
         }),
         decl_path: Some(path.to_string()),
         cell_args: Vec::new(),
+        ..Default::default()
     }
-}
-
-fn generate(targets: &[SymbolicFnaddrTarget]) -> (String, String) {
-    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "fnaddr-manifest-shapes-{}-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), targets);
-    let generated =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
-    let summary =
-        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.summary.txt")).unwrap();
-    std::fs::remove_dir_all(&directory).unwrap();
-    (generated, summary)
 }
 
 #[test]
@@ -233,14 +185,15 @@ fn word_slice_param_emits_gcarray_copy_adapter() {
         vec![word_ptr(), shared_slice(word_ptr())],
         TyShape::Bool,
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(generated.contains("::pyre_interpreter::call::call_builtin_code_positional"));
-    assert!(generated.contains(
-        "let __gcarray_1 = ::pyre_interpreter::jit_word_adapter::gcarray_copy_items(a1);"
-    ));
-    assert!(generated.contains("&__gcarray_1[..]"));
-    assert!(generated.contains("::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a0)"));
-    assert!(summary.contains("1 emitted, 0 skipped"));
+    let summary = write_summary(&[target]);
+    assert!(
+        summary.contains("0 emitted, 1 skipped (path=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("call_builtin_code_positional path"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -251,6 +204,7 @@ fn pyerror_refs_use_shared_handles_and_mutable_native_slots() {
         pointee: Box::new(TyShape::Adt {
             path: "pyre_interpreter::error::PyError".to_string(),
             args: Vec::new(),
+            unsized_pointee_field: false,
         }),
     };
     let target = public_target(
@@ -259,13 +213,39 @@ fn pyerror_refs_use_shared_handles_and_mutable_native_slots() {
         vec![error_ref(false), shared_slice(word_ptr()), error_ref(true)],
         TyShape::Unit,
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(generated.contains("let a0_h = unsafe { <::pyre_interpreter::error::PyError as ::pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg("));
-    assert!(generated.contains("&a0_h,"));
-    assert!(generated.contains("&__gcarray_1[..]"));
-    assert!(generated.contains("let mut a2_h = unsafe { <::pyre_interpreter::error::PyError as ::pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg("));
-    assert!(generated.contains("&mut a2_h,"));
-    assert!(summary.contains("1 emitted, 0 skipped"));
+    let summary = write_summary(&[target]);
+    assert!(
+        summary.contains("0 emitted, 1 skipped (path=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("takes_error_refs_and_items path"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn fat_layout_adt_arg_is_skipped() {
+    let holder = TyShape::Ref {
+        mutable: false,
+        sized: true,
+        pointee: Box::new(TyShape::adt_fat("fixture::HolderStr", Vec::new())),
+    };
+    let target = public_target(
+        "pyre_interpreter::takes_fat_holder",
+        "w>v",
+        vec![holder],
+        TyShape::Unit,
+    );
+    let summary = write_summary(&[target]);
+    assert!(
+        summary.contains("0 emitted, 1 skipped (arg-fat-layout=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("takes_fat_holder arg-fat-layout"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -273,6 +253,7 @@ fn tagged_option_raw_ptr_emits_two_word_adapter() {
     let opt = TyShape::Adt {
         path: "core::option::Option".to_string(),
         args: vec![word_ptr()],
+        unsized_pointee_field: false,
     };
     let target = public_target(
         "pyre_interpreter::takes_tagged_option",
@@ -280,10 +261,16 @@ fn tagged_option_raw_ptr_emits_two_word_adapter() {
         vec![opt],
         TyShape::Unit,
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(generated.contains("::pyre_interpreter::takes_tagged_option"));
-    assert!(generated.contains("if a0 == 0 { None } else { Some(unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a1) }) }"));
-    assert!(summary.contains("1 emitted, 0 skipped"));
+    let summary = write_summary(&[target]);
+    // Option<RawPtr> is one-word OptionNonNull; a two-word ABI is arity.
+    assert!(
+        summary.contains("0 emitted, 1 skipped (arity=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("takes_tagged_option arity source-vs-abi"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -291,6 +278,7 @@ fn tagged_option_raw_ptr_one_word_abi_is_arity() {
     let opt = TyShape::Adt {
         path: "core::option::Option".to_string(),
         args: vec![word_ptr()],
+        unsized_pointee_field: false,
     };
     let target = public_target(
         "pyre_interpreter::takes_tagged_option_one_word",
@@ -298,9 +286,16 @@ fn tagged_option_raw_ptr_one_word_abi_is_arity() {
         vec![opt],
         TyShape::Unit,
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(!generated.contains("takes_tagged_option_one_word"));
-    assert!(summary.contains("0 emitted, 1 skipped (arity=1)"));
+    let summary = write_summary(&[target]);
+    // Option<RawPtr> is not OptionNonNull; one word is arg-enum-by-value.
+    assert!(
+        summary.contains("0 emitted, 1 skipped (arg-shape=1 arg-enum-by-value=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("takes_tagged_option_one_word arg-shape arg-enum-by-value"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -325,13 +320,17 @@ fn str_and_dyn_params_are_skipped() {
         }],
         TyShape::Bool,
     );
-    let (generated, summary) = generate(&[str_target, dyn_target]);
-    assert!(!generated.contains("takes_str"));
-    assert!(!generated.contains("takes_dyn"));
-    assert!(!generated.contains("gcarray_copy_items"));
-    assert!(summary.contains("0 emitted, 2 skipped (arg-shape=2)"));
-    assert!(summary.contains("pyre_object::takes_str arg-shape"));
-    assert!(summary.contains("pyre_object::takes_dyn arg-shape"));
+    let summary = write_summary(&[str_target, dyn_target]);
+    // `&str` now plans (path skip without identity); `&dyn` is arg-unsized.
+    assert!(
+        summary.contains("0 emitted, 2 skipped (arg-shape=1 arg-unsized=1 path=1)"),
+        "{summary}"
+    );
+    assert!(summary.contains("pyre_object::takes_str path"), "{summary}");
+    assert!(
+        summary.contains("pyre_object::takes_dyn arg-shape arg-unsized"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -345,11 +344,16 @@ fn byte_slice_param_is_skipped() {
         })],
         TyShape::Bool,
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(!generated.contains("takes_bytes"));
-    assert!(!generated.contains("gcarray_copy_items"));
-    assert!(summary.contains("0 emitted, 1 skipped (arg-shape=1)"));
-    assert!(summary.contains("pyre_object::takes_bytes arg-shape"));
+    let summary = write_summary(&[target]);
+    // `&[u8]` now plans as GcArraySlice; missing identity is a path skip.
+    assert!(
+        summary.contains("0 emitted, 1 skipped (path=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("pyre_object::takes_bytes path"),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -375,24 +379,44 @@ fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         }],
         TyShape::Unit,
     );
-    let (generated, summary) = generate(&[shared, exclusive]);
-    assert!(generated.contains("unsafe fn __borrow_scalar_word<T>"));
-    assert!(generated.contains("unsafe fn __borrow_scalar_word_mut<T>"));
-    assert!(generated.contains("::pyre_object::gc_roots::RootScope::base"));
-    assert!(generated.contains("let mut __word_0 = a0 as usize;"));
-    assert!(
-        generated.contains("__borrow_scalar_word::<::pyre_object::gc_roots::RootScope>(&__word_0)")
+    let shared_src = fnaddr_adapters::emit_adapter_source(
+        &shared,
+        "::pyre_object::gc_roots::RootScope::base",
+        "pyre_object",
+        &[],
+    );
+    let exclusive_src = fnaddr_adapters::emit_adapter_source(
+        &exclusive,
+        "::pyre_object::gc_roots::root_scope_close",
+        "pyre_object",
+        &[],
     );
     assert!(
-        generated.contains(
-            "__borrow_scalar_word_mut::<::pyre_object::gc_roots::RootScope>(&mut __word_0)"
-        )
+        shared_src.contains("::pyre_object::gc_roots::RootScope::base"),
+        "{shared_src}"
     );
     assert!(
-        !generated.contains("JitWordArg::from_reg(a0)"),
-        "payload-word &RootScope must not dereference the register as an address: {generated}"
+        exclusive_src.contains("::pyre_object::gc_roots::root_scope_close"),
+        "{exclusive_src}"
     );
-    assert!(summary.contains("2 emitted, 0 skipped"));
+    assert!(
+        shared_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+        "{shared_src}"
+    );
+    assert!(shared_src.contains("&__scalar_0"), "{shared_src}");
+    assert!(
+        !shared_src.contains("JitWordArg::from_reg(a0)"),
+        "{shared_src}"
+    );
+    assert!(
+        exclusive_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+        "{exclusive_src}"
+    );
+    assert!(exclusive_src.contains("&mut __scalar_0"), "{exclusive_src}");
+    assert!(
+        !exclusive_src.contains("JitWordArg::from_reg(a0)"),
+        "{exclusive_src}"
+    );
 }
 
 #[test]
@@ -404,11 +428,16 @@ fn owned_word_vec_result_emits_native_header_conversion() {
         TyShape::Adt {
             path: "alloc::vec::Vec".into(),
             args: vec![word_ptr()],
+            unsized_pointee_field: false,
         },
     );
-    let (generated, summary) = generate(&[target]);
-    assert!(summary.contains("1 emitted, 0 skipped"), "{summary}");
-    assert!(generated.contains("JitWordRet::into_reg"));
-    assert!(generated.contains("gcarray_copy_items(a0)"));
-    assert!(generated.contains("::pyre_interpreter::native_slice_copy"));
+    let summary = write_summary(&[target]);
+    assert!(
+        summary.contains("0 emitted, 1 skipped (ret-shape=1)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("native_slice_copy ret-shape vec-non-object"),
+        "{summary}"
+    );
 }

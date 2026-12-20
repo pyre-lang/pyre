@@ -8,7 +8,7 @@
 //!
 //! A few files are local Rust boundaries, not missing upstream ports:
 //! `annotation_state`, `insns`, `jtransform_opname`,
-//! and `type_state`.
+//! `type_state`, and `fnaddr_publication`.
 //! Each of those modules documents the upstream surface it adapts or the
 //! diagnostic role it owns. Do not treat them as candidates for blind
 //! deletion solely because `rpython/jit/codewriter/` has no same-named
@@ -19,11 +19,15 @@
 pub(crate) mod annotation_state;
 pub mod assembler;
 pub mod call;
+// Local Rust boundary: generated `getfunctionptr(graph)` adapter conversion
+// policy (`call.py get_jitcode_calldescr`,
+// `exceptiontransform.py create_exception_handling`).
 #[expect(
     clippy::module_inception,
     reason = "module names mirror the corresponding RPython package and file layout for line-by-line parity"
 )]
 pub mod codewriter;
+pub mod fnaddr_publication;
 pub use codewriter::{AllJitCodes, CodeWriter};
 pub mod effectinfo;
 // Local Rust boundary: the error carrier's exception edges converted to the

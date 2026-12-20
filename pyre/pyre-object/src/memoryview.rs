@@ -425,3 +425,11 @@ pub unsafe fn w_memoryview_native_strides(obj: PyObjectRef) -> Vec<i64> {
 pub unsafe fn w_memoryview_native_suboffsets(obj: PyObjectRef) -> Vec<i64> {
     unsafe { w_memoryview_view(obj).native_suboffsets() }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__memoryview.rs"
+    ));
+}

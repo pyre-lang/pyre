@@ -7961,3 +7961,11 @@ unsafe fn is_acceptable_base_class(w_type: pyre_object::PyObjectRef) -> bool {
             && !pyre_object::w_type_is_cpython_basetype_suppressed(w_type)
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__call.rs"
+    ));
+}

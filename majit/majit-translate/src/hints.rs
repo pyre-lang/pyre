@@ -71,7 +71,8 @@ pub fn classify_hint_segments<'a, I>(segments: I) -> Option<HintKind>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    match segments.into_iter().last().unwrap_or_default() {
+    let leaf = segments.into_iter().last().unwrap_or_default();
+    match crate::front::clause_spec::template_callable_leaf(leaf) {
         "hint_access_directly" => Some(HintKind::AccessDirectly),
         "hint_no_access_directly" => Some(HintKind::NoAccessDirectly),
         "hint_fresh_virtualizable" => Some(HintKind::FreshVirtualizable),
@@ -86,4 +87,25 @@ where
 
 pub fn classify_hint_path(path: &str) -> Option<HintKind> {
     classify_hint_segments(path.split("::"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_hint_segments_sees_through_inst_suffix() {
+        assert_eq!(
+            classify_hint_segments(["jit", "hint_fresh_virtualizable__inst_PyFrame"]),
+            Some(HintKind::FreshVirtualizable)
+        );
+        assert_eq!(
+            classify_hint_segments(["hint_access_directly__inst__Pmut_u8"]),
+            Some(HintKind::AccessDirectly)
+        );
+        assert_eq!(
+            classify_hint_path("majit_metainterp::jit::hint_promote__inst_i64"),
+            Some(HintKind::Promote)
+        );
+    }
 }

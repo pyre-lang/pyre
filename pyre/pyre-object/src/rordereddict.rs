@@ -3740,3 +3740,11 @@ mod tests {
         assert!(d.lookup_for_store(lookup_hash, &probe).is_err());
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__rordereddict.rs"
+    ));
+}

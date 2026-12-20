@@ -52,6 +52,14 @@ pub mod deque_block {
             data,
         })
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module___collections__deque_block.rs"
+        ));
+    }
 }
 
 use deque_block::W_DequeBlock;
@@ -73,6 +81,14 @@ pub mod deque_lock {
                 w_class: std::ptr::null_mut(),
             },
         })
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module___collections__deque_lock.rs"
+        ));
     }
 }
 
@@ -510,6 +526,14 @@ pub mod deque_iter {
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(ty, false) };
         ty
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module___collections__deque_iter.rs"
+        ));
+    }
 }
 
 // PyPy `W_DequeRevIter`, with the same state shape and reverse indexing into
@@ -657,6 +681,14 @@ pub mod deque_rev_iter {
         // acceptable_as_base_class=False.
         unsafe { pyre_object::w_type_set_acceptable_as_base_class(ty, false) };
         ty
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module___collections__deque_rev_iter.rs"
+        ));
     }
 }
 
@@ -1800,4 +1832,12 @@ mod tests {
             assert!(crate::baseobjspace::getweakref(obj).is_none());
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module___collections.rs"
+    ));
 }

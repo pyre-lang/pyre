@@ -5794,7 +5794,7 @@ pub(in crate::front::mir) fn rdict_insert_get_cast_root(
     if segments.len() < 3 || segments[segments.len() - 2] != "RDict" {
         return None;
     }
-    let leaf = crate::front::clause_spec::unspecialized_leaf(segments.last()?);
+    let leaf = crate::front::clause_spec::template_callable_leaf(segments.last()?);
     if leaf != "insert" && leaf != "get" {
         return None;
     }
@@ -5811,6 +5811,88 @@ pub(in crate::front::mir) fn rdict_insert_get_cast_root(
     } else {
         None
     }
+}
+
+/// Last-leaf template spelling so a matcher keyed on the FunDecl ident
+/// still sees `leaf` when `residual_generic_fun_segments` names
+/// `leaf__inst_<types>` (`FunctionDesc.cachedgraph` / `getfunctionptr`).
+/// Opaque generics keep the template on `segments` and carry the instance
+/// names on `GraphIdentity.residual_inst_names`.
+pub(in crate::front::mir) fn call_template_leaf(segments: &[String]) -> Option<&str> {
+    segments
+        .last()
+        .map(|leaf| crate::front::clause_spec::template_callable_leaf(leaf))
+}
+
+/// `segments` with the last ident rewritten through [`call_template_leaf`].
+/// Out-of-crate helpers that still compare the raw last segment
+/// (`fmt_path_ends_with`, `rust_vec_std_leaf`) see the template ident.
+pub(in crate::front::mir) fn call_segments_with_template_leaf(segments: &[String]) -> Vec<String> {
+    match call_template_leaf(segments) {
+        Some(leaf) => {
+            let mut segs = segments.to_vec();
+            if let Some(last) = segs.last_mut() {
+                *last = leaf.to_string();
+            }
+            segs
+        }
+        None => segments.to_vec(),
+    }
+}
+
+/// [`fmt_path_ends_with`] on the template last-leaf spelling.
+pub(in crate::front::mir) fn call_path_ends_with(segments: &[String], tail: &[&str]) -> bool {
+    fmt_path_ends_with(&call_segments_with_template_leaf(segments), tail)
+}
+
+/// Direct-call target with the last ident rewritten through
+/// [`call_template_leaf`], for matchers that still compare a raw leaf
+/// (`is_checked_arith_target`).
+pub(in crate::front::mir) fn call_target_with_template_leaf(target: &CallTarget) -> CallTarget {
+    match target {
+        CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            fun_decl_id,
+            specialization,
+            is_closure_body,
+        } => CallTarget::FunctionPath {
+            segments: call_segments_with_template_leaf(segments),
+            resolved_path: resolved_path.clone(),
+            fun_decl_id: fun_decl_id.clone(),
+            specialization: *specialization,
+            is_closure_body: *is_closure_body,
+        },
+        CallTarget::Method {
+            name,
+            receiver_root,
+            resolved_path,
+            fun_decl_id,
+            branch_payloads,
+        } => CallTarget::Method {
+            name: crate::front::clause_spec::template_callable_leaf(name).to_string(),
+            receiver_root: receiver_root.clone(),
+            resolved_path: resolved_path.clone(),
+            fun_decl_id: fun_decl_id.clone(),
+            branch_payloads: branch_payloads.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// [`fmt_path_ends_with_owner_method`] on the template last-leaf spelling.
+pub(in crate::front::mir) fn call_path_ends_with_owner_method(
+    segments: &[String],
+    owner: &[&str],
+    trait_path: &[&str],
+    leaf: &str,
+) -> bool {
+    fmt_path_ends_with_owner_method(
+        &call_segments_with_template_leaf(segments),
+        owner,
+        trait_path,
+        leaf,
+    )
 }
 
 /// Call-path segments for a specialized leaf of this declaration.
@@ -6231,7 +6313,9 @@ pub fn harvest_path_for_fun_decl(llbc: &Llbc, fd: &FunDecl) -> crate::parse::Cal
 
 /// Stamp the FunDecl key that `target_to_path` reads: harvest on Method,
 /// unique identity with the call's own leaf and specialization on
-/// FunctionPath (`FunctionDesc.cachedgraph` key).
+/// FunctionPath (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`).
+/// A residual `__inst_` FunctionPath keeps that identity spelling; Method
+/// and unsuffixed FunctionPath are unchanged.
 pub fn stamp_call_target_fun_decl(
     target: crate::model::CallTarget,
     llbc: &Llbc,

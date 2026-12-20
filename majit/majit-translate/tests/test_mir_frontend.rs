@@ -3376,7 +3376,7 @@ fn code_flags_methods_call_translated_bodies() {
                     else {
                         continue;
                     };
-                    let id = fun_decl_id.unwrap_or_else(|| {
+                    let id = fun_decl_id.as_ref().map(|decl| decl.id).unwrap_or_else(|| {
                         panic!("{name}: CodeFlags::{leaf} FunctionPath has no fun_decl_id, segs={segments:?}")
                     });
                     let fd = llbc.fn_by_id(id).unwrap_or_else(|| {
@@ -4892,11 +4892,11 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
                     CallTarget::FunctionPath {
                         segments,
                         resolved_path,
-                        fun_decl_id: Some(id),
+                        fun_decl_id: Some(decl),
                         ..
                     },
                 ..
-            } if *id == owner2_call.def_id => Some((
+            } if decl.id == owner2_call.def_id => Some((
                 true,
                 resolved_path
                     .as_ref()
@@ -4907,11 +4907,11 @@ fn colliding_fundecl_groups_occupy_distinct_graphs() {
                 target:
                     CallTarget::Method {
                         resolved_path: Some(path),
-                        fun_decl_id: Some(id),
+                        fun_decl_id: Some(decl),
                         ..
                     },
                 ..
-            } if *id == owner2_call.def_id => Some((false, path.segments.clone())),
+            } if decl.id == owner2_call.def_id => Some((false, path.segments.clone())),
             _ => None,
         })
         .collect();

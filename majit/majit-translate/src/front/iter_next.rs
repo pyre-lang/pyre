@@ -94,9 +94,14 @@ pub(crate) fn is_iter_next_segments(segments: &[String]) -> bool {
 /// then keeps the constructor gate (`originates_from_iter_op`).
 pub(crate) fn is_iterator_next_target(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "next",
+        CallTarget::Method { name, .. } => {
+            crate::front::clause_spec::template_callable_leaf(name) == "next"
+        }
         CallTarget::FunctionPath { segments, .. } => {
-            is_slice_iter_next_segments(segments) || segments.last().is_some_and(|s| s == "next")
+            is_slice_iter_next_segments(segments)
+                || segments
+                    .last()
+                    .is_some_and(|s| crate::front::clause_spec::template_callable_leaf(s) == "next")
         }
         _ => false,
     }
@@ -155,7 +160,10 @@ pub(crate) fn is_slice_iter_enumerate_segments(segments: &[String]) -> bool {
 /// Charon spells the trait-impl identity
 /// `["iter","adapters","enumerate","Enumerate","<impl Iterator<Enumerate<v0>>>","next"]`.
 pub(crate) fn is_enumerate_adapter_next_segments(segments: &[String]) -> bool {
-    if segments.last().map(String::as_str) != Some("next") {
+    if segments
+        .last()
+        .is_none_or(|s| crate::front::clause_spec::template_callable_leaf(s) != "next")
+    {
         return false;
     }
     segments.iter().any(|segment| {
@@ -165,7 +173,7 @@ pub(crate) fn is_enumerate_adapter_next_segments(segments: &[String]) -> bool {
 
 fn is_slice_iter_method_segments(segments: &[String], leaf: &str) -> bool {
     let n = segments.len();
-    if n == 0 || crate::front::clause_spec::unspecialized_leaf(&segments[n - 1]) != leaf {
+    if n == 0 || crate::front::clause_spec::template_callable_leaf(&segments[n - 1]) != leaf {
         return false;
     }
     let owner_end = if n >= 2 && crate::front::mir::is_trait_impl_identity_segment(&segments[n - 2])
@@ -198,7 +206,10 @@ fn is_slice_iter_method_segments(segments: &[String], leaf: &str) -> bool {
 /// rather than the exact-length form (which missed the method spelling and
 /// declined every `boxed_slice.iter()` for-loop).
 pub(crate) fn is_iter_op_segments(segments: &[String]) -> bool {
-    if !segments.last().is_some_and(|s| s == "iter") {
+    if !segments
+        .last()
+        .is_some_and(|s| crate::front::clause_spec::template_callable_leaf(s) == "iter")
+    {
         return false;
     }
     // `is_concrete_iter_constructor` emits `["core", "slice", "iter"]`;
@@ -225,11 +236,20 @@ pub(crate) fn is_iter_op_segments(segments: &[String]) -> bool {
 pub(crate) fn is_vec_into_iter_segments(segments: &[String]) -> bool {
     match segments {
         [a, b, impl_seg, leaf]
-            if a == "alloc" && b == "vec" && impl_seg == "<Impl>" && leaf == "into_iter" =>
+            if a == "alloc"
+                && b == "vec"
+                && impl_seg == "<Impl>"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "into_iter" =>
         {
             true
         }
-        [a, impl_seg, leaf] if a == "vec" && impl_seg == "<Impl>" && leaf == "into_iter" => true,
+        [a, impl_seg, leaf]
+            if a == "vec"
+                && impl_seg == "<Impl>"
+                && crate::front::clause_spec::template_callable_leaf(leaf) == "into_iter" =>
+        {
+            true
+        }
         _ => false,
     }
 }

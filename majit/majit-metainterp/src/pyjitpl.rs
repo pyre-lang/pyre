@@ -18779,6 +18779,37 @@ impl<M: Clone> MetaInterp<M> {
         }
     }
 
+    /// Returns the `catch_exception` label target if `frame` stands at a
+    /// `catch_exception` (or `-live-` + `catch_exception`) instruction.
+    fn miframe_catch_target(frame: &MIFrame) -> Option<usize> {
+        const SIZE_LIVE_OP: usize = majit_jitcode::liveness::OFFSET_SIZE + 1;
+        let code = &frame.jitcode.code;
+        let mut position = if frame.pc != 0 || frame.code_cursor == 0 {
+            frame.pc
+        } else {
+            frame.code_cursor
+        };
+        if position >= code.len() {
+            return None;
+        }
+        let mut opcode = code[position];
+        if opcode == crate::jitcode::insns::BC_LIVE {
+            position += SIZE_LIVE_OP;
+            if position < code.len() {
+                opcode = code[position];
+            } else {
+                return None;
+            }
+        }
+        if opcode == crate::jitcode::insns::BC_CATCH_EXCEPTION
+            && position + majit_jitcode::jitcode::LABEL_OPERAND_SIZE < code.len()
+        {
+            Some(majit_jitcode::jitcode::read_label_at(code, position + 1))
+        } else {
+            None
+        }
+    }
+
     /// pyjitpl.py `MetaInterp.finishframe_exception()`.
     ///
     /// Walk the framestack looking for an immediately-following
@@ -18791,56 +18822,56 @@ impl<M: Clone> MetaInterp<M> {
         // `pyjitpl.py finishframe_exception`: `excvalue = self.last_exc_value`
         // then `raise ExitFrameWithExceptionRef(excvalue)`. Upstream's local
         // is GC-traced; here the owner is the walked field
-        // (`walk_last_exc_refs`).
+        // (`walk_last_exc_refs`). The portal catch edge already inlines
+        // `handle_operation_error`; this walk only finds `catch_exception`
+        // or pops (`pyjitpl.py finishframe_exception`).
 
         while !self.framestack.is_empty() {
             let mut handled = false;
             {
                 let frame = self.framestack.current_mut();
-                let code = &frame.jitcode.code;
-                let mut position = if frame.pc != 0 || frame.code_cursor == 0 {
-                    frame.pc
+                if let Some(target) = Self::miframe_catch_target(frame) {
+                    frame.pc = target;
+                    frame.code_cursor = target;
+                    handled = true;
                 } else {
-                    frame.code_cursor
-                };
-
-                if position < code.len() {
-                    let mut opcode = code[position];
-                    if opcode == crate::jitcode::insns::BC_LIVE {
-                        position += SIZE_LIVE_OP;
-                        if position < code.len() {
-                            opcode = code[position];
+                    let code = &frame.jitcode.code;
+                    let mut position = if frame.pc != 0 || frame.code_cursor == 0 {
+                        frame.pc
+                    } else {
+                        frame.code_cursor
+                    };
+                    if position < code.len() {
+                        let mut opcode = code[position];
+                        if opcode == crate::jitcode::insns::BC_LIVE {
+                            position += SIZE_LIVE_OP;
+                            if position < code.len() {
+                                opcode = code[position];
+                            }
                         }
-                    }
-                    if opcode == crate::jitcode::insns::BC_CATCH_EXCEPTION
-                        && position + majit_jitcode::jitcode::LABEL_OPERAND_SIZE < code.len()
-                    {
-                        let target = majit_jitcode::jitcode::read_label_at(code, position + 1);
-                        frame.pc = target;
-                        frame.code_cursor = target;
-                        handled = true;
-                    } else if opcode == crate::jitcode::insns::BC_RVMPROF_CODE
-                        && position + 2 < code.len()
-                    {
-                        let leaving_idx = code[position + 1] as usize;
-                        let unique_id_idx = code[position + 2] as usize;
-                        let leaving = frame
-                            .int_regs
-                            .get(leaving_idx)
-                            .copied()
-                            .flatten()
-                            .and_then(|op| op.inline_const_to_value())
-                            .map(|v| v.as_raw_i64())
-                            .unwrap_or(0);
-                        let unique_id = frame
-                            .int_regs
-                            .get(unique_id_idx)
-                            .copied()
-                            .flatten()
-                            .and_then(|op| op.inline_const_to_value())
-                            .map(|v| v.as_raw_i64())
-                            .unwrap_or(0);
-                        majit_rlib::rvmprof::cintf::jit_rvmprof_code(leaving, unique_id);
+                        if opcode == crate::jitcode::insns::BC_RVMPROF_CODE
+                            && position + 2 < code.len()
+                        {
+                            let leaving_idx = code[position + 1] as usize;
+                            let unique_id_idx = code[position + 2] as usize;
+                            let leaving = frame
+                                .int_regs
+                                .get(leaving_idx)
+                                .copied()
+                                .flatten()
+                                .and_then(|op| op.inline_const_to_value())
+                                .map(|v| v.as_raw_i64())
+                                .unwrap_or(0);
+                            let unique_id = frame
+                                .int_regs
+                                .get(unique_id_idx)
+                                .copied()
+                                .flatten()
+                                .and_then(|op| op.inline_const_to_value())
+                                .map(|v| v.as_raw_i64())
+                                .unwrap_or(0);
+                            majit_rlib::rvmprof::cintf::jit_rvmprof_code(leaving, unique_id);
+                        }
                     }
                 }
             }

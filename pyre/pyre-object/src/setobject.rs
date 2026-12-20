@@ -2298,6 +2298,7 @@ crate::register_dyn_impl_vtable!(
     IdentitySetStrategy,
     SetStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl<S> SetStrategy for S
 where
     S: AbstractUnwrappedSetStrategy,
@@ -4385,6 +4386,7 @@ fn same_erased_storage(left: PyObjectRef, right: PyObjectRef) -> bool {
 }
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_EmptySetStrategy, EmptySetStrategy, SetStrategy);
+#[majit_macros::icf_distinct_methods]
 impl SetStrategy for EmptySetStrategy {
     fn strategy_kind(&self) -> SetStrategyKind {
         SetStrategyKind::Empty
@@ -4540,6 +4542,7 @@ impl SetStrategy for EmptySetStrategy {
 }
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_ObjectSetStrategy, ObjectSetStrategy, SetStrategy);
+#[majit_macros::icf_distinct_methods]
 impl SetStrategy for ObjectSetStrategy {
     fn strategy_kind(&self) -> SetStrategyKind {
         SetStrategyKind::Object
@@ -6807,4 +6810,12 @@ mod tests {
             object_set_strategy_ref()
         ));
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__setobject.rs"
+    ));
 }

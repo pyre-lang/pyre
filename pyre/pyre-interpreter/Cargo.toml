@@ -9,6 +9,8 @@ description = "Python bytecode interpreter for pyre"
 [features]
 default = ["host_env"]
 host_env = ["dep:rustpython-host_env", "pyre-native/host_env", "majit-rlib/host_env"]
+# Enabled by pyre-jit-trace so owner-module fnaddr adapters compile.
+fnaddr-publication = []
 # Expose the crate-internal `test_hooks` module (thread-local dict hash-hook
 # installer) to downstream test builds. Enabled by `pyre-jit`'s
 # dev-dependency so its `#[test]`s — which drive interpreter frames through

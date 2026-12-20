@@ -248,3 +248,11 @@ pub fn indices3(
     let (start, stop, step, _) = slice_adjust_indices(start, stop, step, length);
     Ok((start, stop, step))
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__sliceobject.rs"
+    ));
+}

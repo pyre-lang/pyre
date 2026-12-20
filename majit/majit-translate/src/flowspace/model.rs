@@ -3233,19 +3233,33 @@ pub(crate) fn is_host_env_conditional_call_leaf(leaf: &str) -> bool {
     )
 }
 
+/// Harvest / funcobj path of `rlib/jit.py`: `majit_rlib::jit::*`,
+/// `majit_metainterp::jit::*`, crate-qualified `crate::jit::*`, or the
+/// crate-stripped `jit::*`. `jtransform.py` `rewrite_op_direct_call`
+/// names these (`_handle_oopspec_call`, `jit_marker`, `hint`) before
+/// `guess_call_kind` mints a residual fnaddr.
+pub(crate) fn is_host_env_jit_path(segs: &[String]) -> bool {
+    match segs {
+        [c, module, _]
+            if module == "jit"
+                && matches!(c.as_str(), "majit_rlib" | "majit_metainterp" | "crate") =>
+        {
+            true
+        }
+        [module, _] if module == "jit" => true,
+        _ => false,
+    }
+}
+
 /// ExtRegistry `rlib/jit.py` `ConditionalCallEntry` named by the
 /// callable's real path: `majit_rlib::jit::<leaf>`, or the
 /// local-crate-stripped `jit::<leaf>`. A bare leaf is some other
 /// function of that name.
 pub(crate) fn is_jit_conditional_call_path(segs: &[String]) -> bool {
-    let leaf = match segs {
-        [crate_name, module, leaf] if crate_name == "majit_rlib" && module == "jit" => {
-            leaf.as_str()
-        }
-        [module, leaf] if module == "jit" => leaf.as_str(),
-        _ => return false,
-    };
-    is_host_env_conditional_call_leaf(leaf)
+    if !is_host_env_jit_path(segs) {
+        return false;
+    }
+    is_host_env_conditional_call_leaf(segs.last().expect("is_host_env_jit_path"))
 }
 
 /// Identity of one `build_int` instance (`signed_int.__new__` /
@@ -9079,5 +9093,29 @@ mod tests {
             host_env_callable(&short).is_none(),
             "llmemory::raw_memcopy must miss HOST_ENV so Layer-3b cannot bind misc::raw_memcopy"
         );
+    }
+
+    #[test]
+    fn host_env_jit_path_is_the_jit_parent_module() {
+        let segs = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(is_host_env_jit_path(&segs(&["jit", "isconstant"])));
+        assert!(is_host_env_jit_path(&segs(&[
+            "majit_rlib",
+            "jit",
+            "isvirtual"
+        ])));
+        assert!(is_host_env_jit_path(&segs(&[
+            "majit_metainterp",
+            "jit",
+            "we_are_jitted"
+        ])));
+        assert!(!is_host_env_jit_path(&segs(&["boxed", "Box", "new"])));
+        assert!(!is_host_env_jit_path(&segs(&["isconstant"])));
+        assert!(!is_host_env_jit_path(&segs(&["pyre_jit", "jit", "foo"])));
+        assert!(is_jit_conditional_call_path(&segs(&[
+            "jit",
+            "conditional_call1"
+        ])));
+        assert!(!is_jit_conditional_call_path(&segs(&["jit", "isconstant"])));
     }
 }

@@ -30,7 +30,7 @@ use walkdir::WalkDir;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v30";
+pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v31";
 /// Retained cache entries, per version. Without the opt-in `jit_metadata.json`
 /// debug dump (~57 MB), an entry measures ~14 MB, so eight covers the
 /// configurations one checkout switches between (native/wasm × with/without
@@ -68,7 +68,6 @@ const CODEGEN_CACHE_USED_MARKER: &str = ".last-used";
 pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "jit_trace_gen.rs",
     "minted_exception_classes.rs",
-    "generated_fnaddr_adapters.rs",
     "jitcodes.bin",
     "jitcodes_index.bin",
     "indirectcalltargets.bin",
@@ -187,6 +186,13 @@ pub(super) fn forward_engine_env_aliases() {
 /// switch is set or if the cache entry is missing.
 #[cfg(not(feature = "prepass"))]
 pub fn restore_only_main() {
+    if std::env::var_os("MAJIT_FNADDR_BOOTSTRAP").is_some_and(|value| !value.is_empty()) {
+        println!(
+            "cargo::error=MAJIT_FNADDR_BOOTSTRAP requires the `prepass` (or `prepass-module`) \
+             feature so publication can reuse pipeline.symbolic_fnaddr_targets"
+        );
+        std::process::exit(1);
+    }
     forward_engine_env_aliases();
     preflight_llbc_or_fail();
 
@@ -888,6 +894,7 @@ pub(super) fn emit_rerun_directives(repo_root: &str, source_paths: &[String]) {
     // the workspace LLBC artefacts or the `MAJIT_MIR_FRONTEND_LLBC`
     // override. Track both so re-extracting LLBC or repointing the override
     // invalidates Cargo's build-script cache and our content cache key.
+    println!("cargo::rerun-if-env-changed=MAJIT_FNADDR_BOOTSTRAP");
     println!("cargo::rerun-if-env-changed=MAJIT_MIR_FRONTEND_LLBC");
     if let Some(paths) = std::env::var_os("MAJIT_MIR_FRONTEND_LLBC") {
         for path in std::env::split_paths(&paths) {
@@ -1153,6 +1160,11 @@ pub(super) fn codegen_cache_key(
     // prepass only through the artefacts `hash_llbc_inputs` hashes;
     // `fail_if_llbc_stale` refuses a source/artefact mismatch before the
     // key is consulted.
+    //
+    // `scripts/llbc_extract.py` `publication_key` SHA-256s the same
+    // translator `src` trees (`majit-translate` / `majit-jitcode` /
+    // `majit-ir` / `majit-charon-reader`) plus this `build/` directory, so
+    // a generator edit rekeys the fnaddr publication as well as this cache.
     //
     // Hash sources rather than the build-script executable's bytes. The
     // binary is not reproducible: recompiling it from unchanged sources —

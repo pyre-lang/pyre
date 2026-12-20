@@ -10,17 +10,19 @@ use super::*;
 /// The template path is what the core-callee predicates match.
 fn template_leaf_path(path: &str) -> std::borrow::Cow<'_, str> {
     let Some((parent, leaf)) = path.rsplit_once("::") else {
-        return std::borrow::Cow::Borrowed(path);
+        return std::borrow::Cow::Borrowed(crate::front::clause_spec::template_callable_leaf(path));
     };
-    match leaf.split_once("__spec_") {
-        Some((head, _)) => std::borrow::Cow::Owned(format!("{parent}::{head}")),
-        None => std::borrow::Cow::Borrowed(path),
+    let stem = crate::front::clause_spec::template_callable_leaf(leaf);
+    if stem == leaf {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(format!("{parent}::{stem}"))
     }
 }
 
-/// Method leaf of a `FunctionDesc.cachedgraph` specialization.
+/// Method leaf of a `FunctionDesc.cachedgraph` specialization or residual instance.
 fn template_method_leaf(name: &str) -> &str {
-    crate::front::clause_spec::unspecialized_leaf(name)
+    crate::front::clause_spec::template_callable_leaf(name)
 }
 
 /// `core::result::<Impl>::map_err` / `std::result::Result::map_err`.
@@ -42,14 +44,20 @@ pub(in crate::front::mir) fn is_core_result_map_err_path(path: &str) -> bool {
 
 pub(crate) fn is_core_clone_impls_clone_path(path: &str) -> bool {
     matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["core", "clone", "impls", "<Impl>", "clone"]
     )
 }
 
 pub(crate) fn is_core_default_path(path: &str) -> bool {
     matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["core", "default", "<Impl>", "default"] | ["core", "ptr", "mut_ptr", "<Impl>", "default"]
     )
 }
@@ -117,7 +125,10 @@ pub(crate) fn is_core_hasher_write_i64_path(path: &str) -> bool {
 /// `core::default::Default::default`.
 pub(crate) fn is_alloc_string_default_path(path: &str) -> bool {
     matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["alloc", "string", "<Impl>" | "String", "default"]
     )
 }
@@ -127,7 +138,10 @@ pub(crate) fn is_alloc_string_default_path(path: &str) -> bool {
 /// A builder-mode accumulator still uses `__majit_stringbuilder_new`.
 pub(crate) fn is_alloc_string_new_path(path: &str) -> bool {
     matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["alloc", "string", "<Impl>" | "String", "new"]
     )
 }
@@ -137,7 +151,10 @@ pub(crate) fn is_alloc_string_new_path(path: &str) -> bool {
 /// (scalar / thin-pointer `core::default::<Impl>::default`).
 pub(crate) fn is_core_tuple_default_path(path: &str) -> bool {
     matches!(
-        path.split("::").collect::<Vec<_>>().as_slice(),
+        template_leaf_path(path)
+            .split("::")
+            .collect::<Vec<_>>()
+            .as_slice(),
         ["core", "tuple", "<Impl>", "default"]
     )
 }
@@ -147,7 +164,8 @@ fn is_core_ptr_offset_impl_segment(seg: &str) -> bool {
 }
 
 fn is_core_ptr_offset_path(path: &str, leaf: &str) -> bool {
-    let parts: Vec<&str> = path.split("::").collect();
+    let owned = template_leaf_path(path);
+    let parts: Vec<&str> = owned.split("::").collect();
     match parts.as_slice() {
         [
             "core" | "std",
@@ -169,14 +187,18 @@ pub(in crate::front::mir) fn is_core_ptr_sub_path(path: &str) -> bool {
 }
 
 pub(in crate::front::mir) fn is_core_ptr_write_path(path: &str) -> bool {
-    path == "core::ptr::write" || path == "core::ptr::mut_ptr::<Impl>::write"
+    let path = template_leaf_path(path);
+    path.as_ref() == "core::ptr::write" || path.as_ref() == "core::ptr::mut_ptr::<Impl>::write"
 }
 
 pub(in crate::front::mir) fn is_alloc_vec_new_segments(segments: &[String]) -> bool {
     matches!(
         segments,
         [a, b, c, d]
-            if a == "alloc" && b == "vec" && (c == "<Impl>" || c == "Vec") && d == "new"
+            if a == "alloc"
+                && b == "vec"
+                && (c == "<Impl>" || c == "Vec")
+                && crate::front::clause_spec::template_callable_leaf(d) == "new"
     )
 }
 
@@ -188,8 +210,10 @@ pub(in crate::front::mir) fn is_core_option_method(path: &str, leaf: &str) -> bo
 /// that leaf (`ok_or_else`) plus [`is_core_option_method`] for the path.
 pub(in crate::front::mir) fn call_target_leaf(target: &CallTarget) -> Option<&str> {
     match target {
-        CallTarget::Method { name, .. } => Some(name.as_str()),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
+        CallTarget::Method { name, .. } => {
+            Some(crate::front::clause_spec::template_callable_leaf(name))
+        }
+        CallTarget::FunctionPath { segments, .. } => call_template_leaf(segments),
         _ => None,
     }
 }
@@ -205,7 +229,11 @@ pub(in crate::front::mir) fn call_is_option_ok_or_else(
         return false;
     }
     match target {
-        CallTarget::Method { name, .. } if name == "ok_or_else" => true,
+        CallTarget::Method { name, .. }
+            if crate::front::clause_spec::template_callable_leaf(name) == "ok_or_else" =>
+        {
+            true
+        }
         CallTarget::FunctionPath { segments, .. } => {
             let path = segments.join("::");
             is_core_option_method(&path, "ok_or_else")
@@ -3269,7 +3297,7 @@ pub(in crate::front::mir) fn rewrite_result_branch_for_layouts(
     else {
         return kind;
     };
-    if name != "branch"
+    if crate::front::clause_spec::template_callable_leaf(name) != "branch"
         || !receiver_root.as_deref().is_some_and(|root| {
             majit_ir::descr::strip_instantiation_suffix(majit_ir::descr::class_root_leaf(root))
                 == "Result"
@@ -3311,7 +3339,7 @@ pub(in crate::front::mir) fn lower_result_branch_to_control_flow(graph: &mut Fun
             else {
                 continue;
             };
-            if name != "branch"
+            if crate::front::clause_spec::template_callable_leaf(name) != "branch"
                 || !receiver_root
                     .as_deref()
                     .is_some_and(crate::front::result_exc::owner_is_core_result)

@@ -41,3 +41,11 @@ pub unsafe fn is_instancemethod(obj: PyObjectRef) -> bool {
 pub unsafe fn w_instancemethod_get_func(obj: PyObjectRef) -> PyObjectRef {
     (*(obj as *const InstanceMethod)).w_function
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__instancemethod.rs"
+    ));
+}

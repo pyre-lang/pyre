@@ -15,6 +15,9 @@
 //! (`cbuild.py` `compile_shared_lib`).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "../../scripts/fnaddr_publication_build.rs"]
+mod fnaddr_publication_build;
+
 use majit_eci::ExternalCompilationInfo;
 use majit_eci::rffi_platform::{
     CConfig, CConfigEntry, CConfigSingleEntry, ConfigValue, FieldType, IntType, StructLayout,
@@ -45,6 +48,7 @@ const CLIBFFI_BASE_NAMES: &[&str] = &[
 ];
 
 fn main() {
+    fnaddr_publication_build::emit("majit-rlib");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(rtime_have_gettimeofday)");
     println!("cargo:rustc-check-cfg=cfg(rtime_gettimeofday_no_tz)");

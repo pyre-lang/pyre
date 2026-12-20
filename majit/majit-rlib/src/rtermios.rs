@@ -414,3 +414,11 @@ mod tests {
         assert_eq!(flipped_back.ospeed, updated.ospeed);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/majit_rlib__rtermios.rs"
+    ));
+}

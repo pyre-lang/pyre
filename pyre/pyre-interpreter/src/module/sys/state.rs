@@ -220,3 +220,11 @@ mod tests {
         assert!(super::set_int_max_str_digits(1).is_err());
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__sys__state.rs"
+    ));
+}

@@ -56,6 +56,13 @@ const REVIEWED_UNROLL_SAFE: &[(&str, &str)] = &[
         "get_and_call_function",
         "descroperation.py get_and_call_function",
     ),
+    // Slow tail of the same function: `space.get` then `space.call_args`.
+    // Own graph so its root bracket is the only one in it; the fast arms
+    // call `funccall_result`, which reads the shadow stack at entry depth.
+    (
+        "get_and_call_function_slow",
+        "descroperation.py get_and_call_function",
+    ),
     // `function.py Function.funccall(self, *args_w)`:
     // `*args_w` has a length fixed per call site, so the copies unroll.
     ("funccall_result", "function.py Function.funccall"),

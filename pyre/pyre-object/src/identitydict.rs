@@ -307,6 +307,7 @@ crate::register_dyn_impl_vtable!(
     IdentityDictStrategy,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for IdentityDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Identity
@@ -507,4 +508,12 @@ impl DictStrategy for IdentityDictStrategy {
         }
         entries.visit_indexes(&mut |slot| visitor(slot as *mut PyObjectRef));
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__identitydict.rs"
+    ));
 }

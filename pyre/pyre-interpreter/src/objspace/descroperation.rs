@@ -3045,6 +3045,34 @@ pub(crate) unsafe fn builtin_pair_needs_no_caller_roots(a: PyObjectRef, b: PyObj
     is_exact_type(a, &INT_TYPE) && is_exact_type(b, &INT_TYPE) && !is_long(a) && !is_long(b)
 }
 
+/// Pin-free same-type equality for a pair that already passed
+/// [`same_unoverridden_rpy_type`].
+///
+/// `_make_comparison_impl` takes that shortcut when `type(w_obj1) is
+/// type(w_obj2) and not w_obj1.user_overridden_class`, then
+/// `use_special_method_shortcut` dispatches on the RPython class (the
+/// typeptr). Neither operand is a user-retagged subclass, so "both exact
+/// builtin X" is `rpy_type_of(a)` is X's type. Same set and same answers as
+/// [`builtin_pair_needs_no_caller_roots`] for a pair satisfying that
+/// precondition. A long has its own typeptr (`LONG_TYPE`), distinct from
+/// `INT_TYPE`, so the `is_long` conjuncts that predicate uses are redundant
+/// here.
+///
+/// # Safety
+/// `a` and `b` must be valid objects. The caller established
+/// `same_unoverridden_rpy_type(a, b)`.
+#[majit_macros::always_inline]
+unsafe fn same_type_pair_needs_no_caller_roots(a: PyObjectRef, b: PyObjectRef) -> bool {
+    debug_assert!(same_unoverridden_rpy_type(a, b));
+    let tp = rpy_type_of(a);
+    std::ptr::eq(tp, &STR_TYPE)
+        || std::ptr::eq(tp, &TUPLE_TYPE)
+        || std::ptr::eq(tp, &FLOAT_TYPE)
+        || std::ptr::eq(tp, &bytesobject::BYTES_TYPE)
+        || std::ptr::eq(tp, &BOOL_TYPE)
+        || std::ptr::eq(tp, &INT_TYPE)
+}
+
 /// `eq_w` of two exact builtins that does not collect: `is_w`, or the
 /// content compare `compare_slot` uses for that layout. `None` means the
 /// pair can run user `__eq__` and the caller must take the rooted walk.
@@ -7037,12 +7065,13 @@ pub fn compare(mut a: PyObjectRef, mut b: PyObjectRef, op: CompareOp) -> PyResul
             // `_check_notimplemented`: a `NotImplemented` answer from the
             // shortcut falls through to the full lookup below.
             // `pin_roots` is `dont_look_inside`. Exact builtins whose
-            // ordering is a field read (`builtin_pair_needs_no_caller_roots`)
-            // stay on [`pin_free_builtin_ord`], so a traced `int == int`
-            // does not record that residual. `compare_slot` itself can
-            // collect on another arm, and the fallthrough reads `a` and `b`,
-            // so every pair this body does not finish publishes first.
-            if builtin_pair_needs_no_caller_roots(a, b)
+            // ordering is a field read
+            // (`same_type_pair_needs_no_caller_roots`) stay on
+            // [`pin_free_builtin_ord`], so a traced `int == int` does not
+            // record that residual. `compare_slot` itself can collect on
+            // another arm, and the fallthrough reads `a` and `b`, so every
+            // pair this body does not finish publishes first.
+            if same_type_pair_needs_no_caller_roots(a, b)
                 && let Some(bit) = pin_free_builtin_ord(a, b, op)
             {
                 return Ok(w_bool_from(bit));
@@ -9330,6 +9359,40 @@ mod tests {
     }
 
     #[test]
+    fn same_type_pair_predicate_matches_builtin_pair_predicate() {
+        unsafe {
+            let w_class = w_type_new("StrSub", PY_NULL, std::ptr::null_mut());
+            let str_sub_a = w_str_subclass_from_wtf8(Wtf8Buf::from("a"), w_class);
+            let str_sub_b = w_str_subclass_from_wtf8(Wtf8Buf::from("b"), w_class);
+            let long_a = w_long_new(BigInt::one().lshift(70).unwrap());
+            let long_b = w_long_new(BigInt::one().lshift(71).unwrap());
+            let pairs = [
+                (
+                    w_str_from_wtf8(Wtf8Buf::from("x")),
+                    w_str_from_wtf8(Wtf8Buf::from("y")),
+                ),
+                (w_tuple_new(vec![]), w_tuple_new(vec![])),
+                (w_float_new(1.0), w_float_new(2.0)),
+                (w_bytes_from_bytes(b"a"), w_bytes_from_bytes(b"b")),
+                (w_bool_from(true), w_bool_from(false)),
+                (w_int_new(1), w_int_new(2)),
+                (long_a, long_b),
+                (w_list_new_empty(), w_list_new_empty()),
+                (w_dict_new(), w_dict_new()),
+                (str_sub_a, str_sub_b),
+            ];
+            for (a, b) in pairs {
+                if same_unoverridden_rpy_type(a, b) {
+                    assert_eq!(
+                        same_type_pair_needs_no_caller_roots(a, b),
+                        builtin_pair_needs_no_caller_roots(a, b),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn same_unoverridden_rpy_type_rejects_user_int_subclass() {
         unsafe {
             let exact = w_int_new(7);
@@ -9371,4 +9434,12 @@ mod tests {
             assert_eq!(err.kind, PyErrorKind::MemoryError);
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__objspace__descroperation.rs"
+    ));
 }

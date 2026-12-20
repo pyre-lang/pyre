@@ -39,17 +39,19 @@ use majit_jitcode::jitcode::{
     ConstIRelocKind, JitCode, StrConstDescriptor, StrConstKind, unicode_const_cells,
 };
 
-mod generated_fnaddr_adapters {
-    include!(concat!(env!("OUT_DIR"), "/generated_fnaddr_adapters.rs"));
+fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+    let mut rows = Vec::new();
+    rows.extend(majit_rlib::generated_fnaddr_rows());
+    rows.extend(pyre_object::generated_fnaddr_rows());
+    rows.extend(pyre_interpreter::generated_fnaddr_rows());
+    rows
 }
 
 /// Mirrors `pyre-module`'s `#[::ctor::ctor] register_on_load`, which
 /// installs `set_optional_module_hooks` before any `jit_trace_fnaddrs` call.
 #[::ctor::ctor(unsafe)]
 fn register_generated_fnaddr_rows_on_load() {
-    pyre_interpreter::set_generated_fnaddr_rows(
-        generated_fnaddr_adapters::generated_fnaddr_adapters,
-    );
+    pyre_interpreter::set_generated_fnaddr_rows(generated_fnaddr_rows);
 }
 
 /// Path recorded for a `symbolic_fnaddr_for_path` / `symbolic_fnaddr_for_target`
@@ -1506,7 +1508,7 @@ mod tests {
     #[test]
     fn pyerror_receiver_adapter_takes_the_mutref_cell() {
         pyre_interpreter::typedef::init_typeobjects();
-        let (_, addr) = super::generated_fnaddr_adapters::generated_fnaddr_adapters()
+        let (_, addr) = generated_fnaddr_rows()
             .into_iter()
             .find(|(path, _)| *path == "error::PyError::get_w_value")
             .expect("get_w_value adapter is generated");

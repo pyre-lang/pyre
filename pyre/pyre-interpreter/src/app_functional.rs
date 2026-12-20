@@ -375,3 +375,11 @@ crate::builtin_wrapper_descriptor!(
     __majit_builtin_wrapper_target_app_sum,
     __majit_wrap_builtin_sum
 );
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__app_functional.rs"
+    ));
+}

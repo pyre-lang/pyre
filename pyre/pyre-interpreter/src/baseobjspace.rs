@@ -341,6 +341,9 @@ fn wrap_mapping_key_hash_error(kind: &'static str, key: PyObjectRef, err: PyErro
 ///
 /// A collector failure from `AbstractTypedStrategy.switch_to_object_strategy`
 /// comes out of the same fetch, as in [`take_pending_dict_key_error`].
+///
+/// Residual (`get_jitcode_calldescr` `getfunctionptr`). The word-ABI
+/// trampoline returns the error as one GC-ref word (`ResidualRefResult`).
 #[majit_macros::dont_look_inside]
 pub fn take_pending_mapping_key_error(container: PyObjectRef, key: PyObjectRef) -> PyError {
     if container_is_frozendict(container) {
@@ -2445,6 +2448,21 @@ pub unsafe fn get_and_call_function(
             }
         };
     }
+    unsafe { get_and_call_function_slow(w_descr, w_obj, w_type, args_w) }
+}
+
+/// The `space.get(w_descr, w_obj)` / `space.call_args(w_impl, args)` tail of
+/// `descroperation.py get_and_call_function`.  It is its own graph so the
+/// root bracket below is the only one in it: the fast arms above call
+/// `funccall_result`, which reads the shadow stack at entry depth, and a graph
+/// holding both keeps its bracket in the jitcode.
+#[majit_macros::unroll_safe]
+unsafe fn get_and_call_function_slow(
+    w_descr: PyObjectRef,
+    w_obj: PyObjectRef,
+    w_type: PyObjectRef,
+    args_w: &[PyObjectRef],
+) -> PyResult {
     // `get` dispatches `__get__`: a `property` getter and a user descriptor are
     // application-level Python, so a collection can land between the descriptor
     // lookup and the call below.  `w_obj` and `args_w` are raw addresses — the
@@ -2463,8 +2481,11 @@ pub unsafe fn get_and_call_function(
     let base = _roots.publish(&[w_descr, w_obj, w_type]);
     let args_base = _roots.publish(args_w);
     _roots.normalize(base, 3 + args_w.len());
-    let w_impl = unsafe { get(_roots.get(base), _roots.get(base + 1), _roots.get(base + 2)) }?
-        .unwrap_or_else(|| _roots.get(base));
+    let w_impl = match unsafe { get(_roots.get(base), _roots.get(base + 1), _roots.get(base + 2)) }?
+    {
+        Some(w_bound) => w_bound,
+        None => _roots.get(base),
+    };
     // PyPy `descroperation.py:get_and_call_function` constructs
     // `Arguments(space, list(args_w))`. One `Vec` at every arity preserves
     // that shape and matches the fast path above:
@@ -19128,25 +19149,33 @@ pub fn space_index(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
     let w_type = crate::typedef::r#type(obj)
         .map(|w_type| w_type.as_ptr())
         .unwrap_or(obj);
-    let mut w_result = unsafe { get_and_call_function(method, obj, w_type, &[]) }?;
-    let w_int = crate::typedef::gettypefor(&pyre_object::INT_TYPE).map_or(PY_NULL, |p| p.as_ptr());
-    if crate::typedef::r#type(w_result).map_or(PY_NULL, |p| p.as_ptr()) == w_int {
-        return Ok(w_result);
-    }
+    let w_result = unsafe { get_and_call_function(method, obj, w_type, &[]) }?;
     if unsafe { pyre_object::is_bool(w_result) || pyre_object::pyobject::is_int_or_long(w_result) }
     {
-        let tp = crate::type_methods::arg_type_name(w_result);
-        pyre_object::with_roots!(w_result => crate::warn::warn_deprecation(&format!(
-            "__index__ returned non-int (type {tp}).  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python."
-        )))?;
-        // descroperation.py `space.index` — return a base int,
-        // never the strict subclass supplied by `__index__`.
-        return Ok(unsafe { int_as_base(w_result) });
+        // `W_LongObject` shares the `int` class, so this is `type(w_result) is int`
+        // for either payload layout (`descroperation.py` `index`).
+        if unsafe { pyre_object::is_exact_type(w_result, &pyre_object::INT_TYPE) } {
+            return Ok(w_result);
+        }
+        return index_result_strict_int_subclass(w_result);
     }
     Err(index_not_integer_type_error(
         w_result,
         "__index__ returned non-int (type %T)",
     ))
+}
+
+/// `__index__` returned a strict int subclass (or bool): emit the
+/// DeprecationWarning and return the base int.
+#[majit_macros::getfunctionptr]
+pub fn index_result_strict_int_subclass(mut w_result: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let tp = crate::type_methods::arg_type_name(w_result);
+    pyre_object::with_roots!(w_result => crate::warn::warn_deprecation(&format!(
+        "__index__ returned non-int (type {tp}).  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python."
+    )))?;
+    // descroperation.py `space.index` — return a base int,
+    // never the strict subclass supplied by `__index__`.
+    Ok(unsafe { int_as_base(w_result) })
 }
 
 /// baseobjspace.py `float_w` — the `space.float` coercion
@@ -28941,3 +28970,11 @@ mod tests {
 
 // py_str and py_repr are defined in display.rs (with __str__/__repr__ dispatch).
 // Re-exported via crate::display::*.
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__baseobjspace.rs"
+    ));
+}

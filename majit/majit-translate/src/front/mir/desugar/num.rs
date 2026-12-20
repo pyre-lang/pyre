@@ -26,10 +26,10 @@ impl<'a> Lowering<'a> {
         if first != "core" || family != "cmp" {
             return Ok(false);
         }
-        let Some(leaf) = segments.last() else {
+        let Some(leaf) = call_template_leaf(segments) else {
             return Ok(false);
         };
-        if !matches!(leaf.as_str(), "min" | "max") {
+        if !matches!(leaf, "min" | "max") {
             return Ok(false);
         }
         let result_ty = self.value_type_of(dest_ty);
@@ -44,7 +44,7 @@ impl<'a> Lowering<'a> {
             result: Some(res.clone()),
             kind: OpKind::Call {
                 target: CallTarget::FunctionPath {
-                    segments: vec!["core".into(), "cmp".into(), leaf.clone()],
+                    segments: vec!["core".into(), "cmp".into(), leaf.to_string()],
                     resolved_path: None,
                     fun_decl_id: None,
                     specialization: crate::parse::GraphSpecialization::Regular,
@@ -89,7 +89,9 @@ impl<'a> Lowering<'a> {
         let leaf = if trait_eq {
             "eq"
         } else {
-            match crate::codewriter::minmax::cmp_binop_leaf(segments) {
+            match crate::codewriter::minmax::cmp_binop_leaf(&call_segments_with_template_leaf(
+                segments,
+            )) {
                 Some(leaf) => leaf,
                 None => return Ok(false),
             }
@@ -722,7 +724,7 @@ impl<'a> Lowering<'a> {
         if core.as_str() != "core"
             || ptr.as_str() != "ptr"
             || impl_seg.as_str() != "<Impl>"
-            || leaf.as_str() != "read"
+            || crate::front::clause_spec::template_callable_leaf(leaf) != "read"
             || (which.as_str() != "const_ptr" && which.as_str() != "mut_ptr")
         {
             return Ok(false);
@@ -1198,7 +1200,9 @@ impl<'a> Lowering<'a> {
         let [.., impl_seg, leaf] = segments else {
             return Ok(false);
         };
-        if impl_seg.as_str() != "<Impl>" || leaf.as_str() != "try_from" {
+        if impl_seg.as_str() != "<Impl>"
+            || crate::front::clause_spec::template_callable_leaf(leaf) != "try_from"
+        {
             return Ok(false);
         }
         let [arg] = args else {
@@ -1264,7 +1268,7 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if segments.last().map(String::as_str) != Some("toint") {
+        if call_template_leaf(segments) != Some("toint") {
             return Ok(false);
         }
         let [arg] = args else {
@@ -1594,7 +1598,7 @@ impl<'a> Lowering<'a> {
         } else {
             return Ok(false);
         };
-        let Some(residual) = segments.last().and_then(|leaf| {
+        let Some(residual) = call_template_leaf(segments).and_then(|leaf| {
             crate::front::rbigint_call::divmod_pair_residual_for_method(leaf, int_divisor)
         }) else {
             return Ok(false);
@@ -1728,7 +1732,7 @@ impl<'a> Lowering<'a> {
         first.as_str() == "core"
             && module.as_str() == "ptr_try_from_impls"
             && impl_seg.as_str() == "<Impl>"
-            && leaf.as_str() == "try_from"
+            && crate::front::clause_spec::template_callable_leaf(leaf) == "try_from"
     }
 
     /// `I64`/`U64` share the pointer word when Charon's target metadata
@@ -2310,7 +2314,9 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if rust_vec_std_leaf(segments) != Some("try_reserve_exact") {
+        if rust_vec_std_leaf(&call_segments_with_template_leaf(segments))
+            != Some("try_reserve_exact")
+        {
             return Ok(false);
         }
         if args.len() != 2 {
@@ -2615,7 +2621,10 @@ impl<'a> Lowering<'a> {
         if first.as_str() != "core"
             || module.as_str() != "result"
             || impl_seg.as_str() != "<Impl>"
-            || !matches!(leaf.as_str(), "expect" | "unwrap")
+            || !matches!(
+                crate::front::clause_spec::template_callable_leaf(leaf),
+                "expect" | "unwrap"
+            )
         {
             return None;
         }
@@ -2647,7 +2656,10 @@ impl<'a> Lowering<'a> {
         let spelled_blanket = matches!(
             segments,
             [first, .., module, impl_seg, leaf]
-                if first == "core" && module == "convert" && impl_seg == "<Impl>" && leaf == "into"
+                if first == "core"
+                    && module == "convert"
+                    && impl_seg == "<Impl>"
+                    && crate::front::clause_spec::template_callable_leaf(leaf) == "into"
         );
         if !spelled_blanket && !self.callee_is_blanket_into(reg) {
             return None;
@@ -2718,7 +2730,7 @@ impl<'a> Lowering<'a> {
         first_arg_ty: Option<&TyRef>,
         dest_ty: &TyRef,
     ) -> Option<Variable> {
-        if !fmt_path_ends_with(
+        if !call_path_ends_with(
             segments,
             &["iter", "traits", "collect", "<Impl>", "into_iter"],
         ) {

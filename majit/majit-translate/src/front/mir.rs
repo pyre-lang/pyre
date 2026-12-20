@@ -480,10 +480,16 @@ fn is_core_num_primitive_self(seg: &str) -> bool {
 /// colliding primitive method keeps the leaf its matcher reads.
 pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     match path_without_impl_identity(segments).as_slice() {
-        ["core", .., "num", "<Impl>", leaf] => Some(*leaf),
-        ["num", "<Impl>", leaf] => Some(*leaf),
-        ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
-        ["num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
+        ["core", .., "num", "<Impl>", leaf] => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
+        ["num", "<Impl>", leaf] => Some(crate::front::clause_spec::template_callable_leaf(leaf)),
+        ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
+        ["num", prim, leaf] if is_core_num_primitive_self(prim) => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
         _ => None,
     }
 }
@@ -492,17 +498,15 @@ pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
 /// twin). `[u8; N]` / `&[u8]` `!=` is `AbstractStringRepr.rtype_ne` /
 /// `ll_streq`, not a residual PartialEq callee.
 pub(crate) fn is_core_array_equality_segments(segments: &[String]) -> Option<&str> {
-    match path_without_impl_identity(segments).as_slice() {
-        [
-            "core" | "std",
-            "array",
-            "equality",
-            "<Impl>",
-            leaf @ ("eq" | "ne"),
-        ] => Some(*leaf),
-        ["array", "equality", "<Impl>", leaf @ ("eq" | "ne")] => Some(*leaf),
-        _ => None,
-    }
+    let segs = path_without_impl_identity(segments);
+    let leaf = match segs.as_slice() {
+        ["core" | "std", "array", "equality", "<Impl>", leaf]
+        | ["array", "equality", "<Impl>", leaf] => {
+            crate::front::clause_spec::template_callable_leaf(leaf)
+        }
+        _ => return None,
+    };
+    matches!(leaf, "eq" | "ne").then_some(leaf)
 }
 
 pub(crate) fn absorb_semantic_program(
@@ -1598,7 +1602,7 @@ fn intern_call_trait_refs(generics: &Value) -> Vec<Value> {
 /// `FunctionDesc.cachedgraph`). HOST_ENV Instantiated residuals stay
 /// unsubstituted (`rlib/jit.py` `ConditionalCallEntry`).
 fn instantiated_unstructured(llbc: &Llbc, fd: &FunDecl) -> Option<Unstructured> {
-    if fun_decl_name_path_is_host_env(fd) {
+    if fun_decl_name_path_is_host_env(fd) || fun_decl_is_host_env_jit(fd) {
         return None;
     }
     let inst = fd.item_meta.instantiation()?;
@@ -5532,7 +5536,7 @@ impl<'l> CrateLowering<'l> {
         spec_name.push_str(&crate::front::repr_binding::binding_leaf_postfix(
             &req.bindings,
         ));
-        let header = SemanticFunctionHeader::new(
+        let mut header = SemanticFunctionHeader::new(
             llbc,
             fd,
             spec_name,
@@ -5548,6 +5552,16 @@ impl<'l> CrateLowering<'l> {
             &self.state.tombstoned_leaves,
             &policy_fn_path,
             Some(&self.state.struct_fields),
+        );
+        header.identity = graph_identity_of_fun_decl_with_instance_args(
+            llbc,
+            fd,
+            crate::front::clause_spec::instance_arg_spellings(
+                &req.types,
+                &req.const_generics,
+                llbc,
+            ),
+            req.types.len(),
         );
         let segments = spec_segments(llbc, fd, &header.name);
         Some(DeclaredSpec {
@@ -6059,21 +6073,40 @@ fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
     }
 }
 
-/// `rlib/jit.py` `ConditionalCallEntry` named by the FunDecl's real
-/// path (`majit_rlib::jit::<leaf>`), or the local-crate-stripped
-/// `jit::<leaf>` when `majit_rlib` is a seeded local crate.
-fn fun_decl_is_jit_conditional_call(fd: &FunDecl) -> bool {
-    let segs: Vec<String> = fd
-        .item_meta
+/// FunDecl `name_path` segments, including the crate root.
+/// `name_path_stripped` / `spec_segments` drop that root, so a two-segment
+/// `jit::leaf` harvest is a bare leaf and misses [`is_host_env_jit_path`].
+fn fun_decl_name_path_segs(fd: &FunDecl) -> Vec<String> {
+    fd.item_meta
         .name_path_str()
         .split("::")
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .collect();
-    crate::flowspace::model::is_jit_conditional_call_path(&segs)
+        .collect()
+}
+
+fn fun_decl_matches_jit_path(fd: &FunDecl, pred: fn(&[String]) -> bool) -> bool {
+    let segs = fun_decl_name_path_segs(fd);
+    pred(&segs)
         || crate::local_crates::strip_alias_crate_prefix(&segs)
             .as_deref()
-            .is_some_and(crate::flowspace::model::is_jit_conditional_call_path)
+            .is_some_and(pred)
+}
+
+/// `rlib/jit.py` `ConditionalCallEntry` named by the FunDecl's real
+/// path (`majit_rlib::jit::<leaf>`), or the local-crate-stripped
+/// `jit::<leaf>` when `majit_rlib` is a seeded local crate.
+fn fun_decl_is_jit_conditional_call(fd: &FunDecl) -> bool {
+    fun_decl_matches_jit_path(fd, crate::flowspace::model::is_jit_conditional_call_path)
+}
+
+/// `rlib/jit.py` oopspec / hint / marker FunDecl (`isconstant`,
+/// `isvirtual`, `we_are_jitted`, `hint`, `promote`, …). `jtransform.py`
+/// `rewrite_op_direct_call` names these before `guess_call_kind` mints
+/// a residual fnaddr. `Vec::new` / `Box::new` are HOST_ENV too, but
+/// they are not this module.
+fn fun_decl_is_host_env_jit(fd: &FunDecl) -> bool {
+    fun_decl_matches_jit_path(fd, crate::flowspace::model::is_host_env_jit_path)
 }
 
 /// Harvest the crate root of a FunDecl whose body is present so
@@ -6194,6 +6227,7 @@ pub(crate) struct SemanticFunctionHeader {
     harvest_segments: Vec<String>,
     module: Option<String>,
     is_closure_body: bool,
+    identity: crate::model::GraphIdentity,
 }
 
 impl SemanticFunctionHeader {
@@ -6489,6 +6523,7 @@ impl SemanticFunctionHeader {
             harvest_segments,
             module: fundecl_module(fd),
             is_closure_body: fun_decl_is_closure_body(llbc, fd),
+            identity: graph_identity_of_fun_decl(llbc, fd),
         }
     }
 
@@ -6538,6 +6573,7 @@ impl SemanticFunctionHeader {
                 )))
             },
             fun_decl_id: self.fun_decl_id,
+            identity: self.identity.clone(),
             module: self.module.clone(),
             hints: self.hints.clone(),
             return_type: self.return_type.clone(),
@@ -6631,6 +6667,7 @@ pub(crate) struct GraphStamp {
     funcobj_identity: String,
     func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     fun_decl_id: u64,
+    identity: crate::model::GraphIdentity,
     module: Option<String>,
     hints: Vec<String>,
     /// `funcptr._obj.TO.RESULT` from the LLBC signature. `GraphTransform`
@@ -6662,6 +6699,7 @@ impl GraphStamp {
             funcobj_identity: graph.funcobj_identity.clone().unwrap_or_default(),
             func_identity_path: graph.func_identity_path.clone(),
             fun_decl_id: graph.fun_decl_id.unwrap_or(0),
+            identity: graph.identity.clone(),
             module: graph.func.module.clone(),
             hints: graph.hints.clone(),
             return_type: graph.return_type.clone(),
@@ -6689,6 +6727,7 @@ impl GraphStamp {
         let mut graph = graph
             .with_source_identity(self.source_identity.clone())
             .with_funcobj_identity(self.funcobj_identity.clone())
+            .with_graph_identity(self.identity.clone())
             .with_fun_decl_id(self.fun_decl_id);
         if let Some(path) = self.func_identity_path.clone() {
             graph.func_identity_path = Some(path);
@@ -11824,7 +11863,8 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
 fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc) -> FunctionGraph {
     let mut graph = graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id);
+        .with_fun_decl_id(fd.def_id)
+        .with_graph_identity(graph_identity_of_fun_decl(llbc, fd));
     if graph.func_identity_path.is_none() {
         graph = graph.with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
     }
@@ -12219,9 +12259,10 @@ pub(crate) use self::lltype::{
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
     refcount_header_struct_ptr_annotation, same_nominal_adt, seed_program_exception_class_hints,
-    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
-    type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
-    tyref_is_fat_dyn, unichr_call,
+    stamp_fn_ptr_spelling, strip_crate_prefix, strip_ty_indirections,
+    struct_item_flexible_gcarray_block_annotation, transparent_nonzst_field, type_arg_is_concrete,
+    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, unichr_call, unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -12367,6 +12408,117 @@ fn graph_name_for_bindings(
     name
 }
 
+/// Artefact + FunDecl + Charon instance args this declaration names
+/// (`FunctionDesc.cachedgraph`). `instance_args` come from the Instantiated
+/// segment when present; a clause-spec copy overrides them from the
+/// specialize key.
+pub(crate) fn graph_identity_of_fun_decl(llbc: &Llbc, fd: &FunDecl) -> crate::model::GraphIdentity {
+    let (instance_args, instance_type_argc) = instance_args_of_fun_decl(llbc, fd);
+    graph_identity_of_fun_decl_with_instance_args(llbc, fd, instance_args, instance_type_argc)
+}
+
+/// Exact `FunctionDesc.cachedgraph` identity of a direct call.  A concrete
+/// call-site instantiation overrides any declaration-level instantiation;
+/// an open call keeps the declaration identity.
+pub(crate) fn graph_identity_of_fun_decl_for_call(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    generics: &serde_json::Value,
+) -> crate::model::GraphIdentity {
+    let Some((types, const_generics)) =
+        crate::front::clause_spec::concrete_type_args(generics, llbc)
+    else {
+        return graph_identity_of_fun_decl(llbc, fd);
+    };
+    let instance_args =
+        crate::front::clause_spec::instance_arg_spellings(&types, &const_generics, llbc);
+    let mut identity =
+        graph_identity_of_fun_decl_with_instance_args(llbc, fd, instance_args, types.len());
+    // Opaque generic: the function object is unchanged by specialization
+    // (`FunctionDesc.cachedgraph`); the instance travels on this identity
+    // so `getfunctionptr(graph)` can mint `leaf__inst_<types>` later.
+    // HOST_ENV oopspecs keep template `segments` for matchers; residual
+    // minting still needs the names. `rlib/jit.py` hints stay unsuffixed.
+    if crate::front::clause_spec::decl_is_generic(fd)
+        && (!crate::front::clause_spec::decl_has_unstructured_body(fd)
+            || fun_decl_name_path_is_host_env(fd))
+        && !fun_decl_is_host_env_jit(fd)
+        && let Some(names) = crate::front::clause_spec::residual_inst_type_names(generics, llbc)
+    {
+        identity.residual_inst_names = names;
+    }
+    identity
+}
+
+pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    instance_args: Vec<String>,
+    instance_type_argc: usize,
+) -> crate::model::GraphIdentity {
+    let owner_module_path: Option<Vec<String>> = fundecl_module(fd).map(|module| {
+        module
+            .split("::")
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let owner_source_file = source_file_of_span(llbc, &fd.item_meta.span).or_else(|| {
+        owner_module_path
+            .as_deref()
+            .and_then(|module| source_file_of_module_item(llbc, module))
+    });
+    crate::model::GraphIdentity {
+        owner_artifact: llbc.crate_name().to_string(),
+        decl: Some(fd.def_id),
+        synthetic: None,
+        instance_args,
+        instance_type_argc,
+        owner_source_file,
+        owner_module_path,
+        residual_inst_names: Vec::new(),
+    }
+}
+
+fn source_file_of_span(llbc: &Llbc, span: &majit_charon_reader::ullbc::SpanRef) -> Option<String> {
+    llbc.span_data(span)
+        .and_then(|span| llbc.file_path(span.file_id))
+        .map(|path| path.replace('\\', "/"))
+}
+
+/// File from a TypeDecl or GlobalDecl whose `item_meta.name_path` is the
+/// FunDecl's defining module (`fundecl_module`). Charon does not always
+/// emit a module item; a miss leaves `owner_source_file` empty.
+fn source_file_of_module_item(llbc: &Llbc, module: &[String]) -> Option<String> {
+    let module_path = module.join("::");
+    for td in llbc.iter_type_decls() {
+        if td.item_meta.name_path_str() == module_path {
+            if let Some(path) = source_file_of_span(llbc, &td.item_meta.span) {
+                return Some(path);
+            }
+        }
+    }
+    for gd in llbc.iter_global_decls() {
+        if gd.item_meta.name_path_str() == module_path {
+            if let Some(path) = source_file_of_span(llbc, &gd.item_meta.span) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn instance_args_of_fun_decl(llbc: &Llbc, fd: &FunDecl) -> (Vec<String>, usize) {
+    let Some(inst) = fd.item_meta.instantiation() else {
+        return (Vec::new(), 0);
+    };
+    let generics = instantiation_generic_args(inst, llbc).unwrap_or(inst);
+    let (types, consts) = crate::front::clause_spec::generic_args_lists(generics);
+    let type_argc = types.len();
+    let args = crate::front::clause_spec::instance_arg_spellings(&types, &consts, llbc);
+    (args, type_argc)
+}
+
 /// The leaf a Charon-monomorphized copy registers and is called under:
 /// [`crate::front::clause_spec::spec_leaf`] of its template leaf and its
 /// instance arguments (`FunctionDesc.cachedgraph`). `None` for an item
@@ -12383,7 +12535,9 @@ fn instance_leaf(llbc: &Llbc, fd: &FunDecl) -> Option<String> {
     // ExtRegistry object. Spec-suffixing a Charon instance makes
     // Layer-1 miss the declined template and Layer-3b miss the builtin
     // leaf, so `FunctionDesc.pycall` walks the unique template graph.
-    if fun_decl_name_path_is_host_env(fd) {
+    // `isconstant` crate-strips to `["jit", leaf]`; HOST_ENV keys
+    // `majit_rlib.jit` and would miss that spelling.
+    if fun_decl_name_path_is_host_env(fd) || fun_decl_is_host_env_jit(fd) {
         return None;
     }
     let name = fd.item_meta.name_path_str();

@@ -151,7 +151,7 @@ fn slice_get_leaf_from_parts(parts: &[&str]) -> Option<SliceGetLeaf> {
     if n >= 4 && parts[n - 4] == "index" {
         return None;
     }
-    match parts[n - 1] {
+    match crate::front::clause_spec::template_callable_leaf(parts[n - 1]) {
         "get" => Some(SliceGetLeaf::Get),
         "get_mut" => Some(SliceGetLeaf::GetMut),
         _ => None,

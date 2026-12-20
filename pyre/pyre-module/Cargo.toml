@@ -11,6 +11,8 @@ links = "pyre_minimal_curses"
 
 [features]
 default = ["host_env"]
+# Enabled by pyre-jit-trace so owner-module fnaddr adapters compile.
+fnaddr-publication = []
 host_env = [
     "pyre-interpreter/host_env",
     "dep:rustpython-host_env",

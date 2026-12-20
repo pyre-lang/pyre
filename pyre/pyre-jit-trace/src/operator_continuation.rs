@@ -36,13 +36,14 @@
 //!   0:          inline_call_r_r <placeholder> -> dunder_result
 //!   resume_pc:  -live-                        [r0 live — post-return GuardClass / GuardTrue]
 //!               residual_call_r_r  bh_len_tail(dunder_result) -> answer
-//!               -live-                        [nothing live]
+//!               -live-                        [answer live]
 //!               ref_return         answer
 //! ```
 //!
 //! The second `-live-` is the resume coordinate of the residual's exception
-//! guard. Nothing is live there: a failing guard carries the exception, and
-//! `ref_return` runs only on the trace that passed the guard.
+//! guard. `pyjitpl.py MIFrame.execute_varargs` writes the answer before
+//! capturing this guard. Its liveness must include that answer because a later
+//! guard may share this snapshot and resume the successful return here.
 //!
 //! Every tail's resume `-live-` names r0 so a post-return guard can resume
 //! here with the dunder result already in the pending-return slot
@@ -168,6 +169,21 @@ impl OperatorTail {
             OperatorTail::BinopLast => (
                 pyre_interpreter::residual_word_addr!(2, bh_binop_last_tail) as i64,
                 'r',
+            ),
+        }
+    }
+
+    /// `call.py getcalldescr`: the effects of the tail's helper call. An
+    /// initializer and `DescrOperation.len`'s `index` can call arbitrary Python
+    /// (`descroperation.py`). Both tails can force frames and read or write any
+    /// field, as `CallControl.getcalldescr`'s random-effects analysis records.
+    /// The other tails only validate their result or raise an error.
+    pub(crate) fn effect_info(self) -> majit_ir::EffectInfo {
+        match self {
+            OperatorTail::Len | OperatorTail::TypeCallNew => majit_ir::EffectInfo::MOST_GENERAL,
+            _ => majit_ir::EffectInfo::new(
+                majit_ir::ExtraEffect::CanRaise,
+                majit_ir::OopSpecIndex::None,
             ),
         }
     }
@@ -410,9 +426,9 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
     // `__init__`. BinopLast keeps r1 live, the `(lhs, rhs, w_op_tag)` tuple
     // `descroperation.py binop_impl` names for the unsupported-operand
     // TypeError. An in-dunder abort still fills r0 through
-    // `_setup_return_value_r` (`blackhole.py`); the residual's own `-live-`
-    // stays empty: a failing `GUARD_NO_EXCEPTION` carries the exception.
-    let live_empty = crate::state::intern_liveness(&[], &[], &[])?;
+    // `_setup_return_value_r` (`blackhole.py`). The residual's trailing
+    // `-live-` keeps its answer for the return: `MIFrame.make_result_of_lastop`
+    // writes it before `generate_guard` captures resumedata (pyjitpl.py).
     let live_at_resume = crate::state::intern_liveness(&[], resume_live_r(tail), &[])?;
     let live_patch = builder.live_placeholder();
     builder.patch_live_offset(live_patch, live_at_resume);
@@ -450,6 +466,7 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
         // The result bank is the caller's own call-result register.
         arg_classes: arg_classes.to_string(),
         result_type,
+        extra_info: tail.effect_info(),
         ..Default::default()
     };
     let after_call_pc = match result_type {
@@ -457,7 +474,8 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
             builder.residual_call_ref_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
             let after_call_pc = builder.current_pos();
             let after_call = builder.live_placeholder();
-            builder.patch_live_offset(after_call, live_empty);
+            let live_answer = crate::state::intern_liveness(&[], &[ANSWER_REG as u8], &[])?;
+            builder.patch_live_offset(after_call, live_answer);
             builder.ref_return(ANSWER_REG);
             after_call_pc
         }
@@ -465,7 +483,8 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
             builder.residual_call_int_canonical_typed_args(funcptr, &args, calldescr, ANSWER_REG);
             let after_call_pc = builder.current_pos();
             let after_call = builder.live_placeholder();
-            builder.patch_live_offset(after_call, live_empty);
+            let live_answer = crate::state::intern_liveness(&[ANSWER_REG as u8], &[], &[])?;
+            builder.patch_live_offset(after_call, live_answer);
             builder.int_return(ANSWER_REG);
             after_call_pc
         }
@@ -492,6 +511,30 @@ fn build(tail: OperatorTail) -> Option<(i32, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_guard_liveness_keeps_the_returned_answer() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        for tail in OperatorTail::ALL {
+            let (index, _, after_call_pc) = level(tail).expect("tail jitcode");
+            let banks = crate::state::frame_liveness_reg_indices_by_bank_from_pc(
+                index,
+                after_call_pc as i32,
+            );
+            match tail.tail_call().1 {
+                'r' => {
+                    assert_eq!(banks.ref_, vec![u32::from(ANSWER_REG)]);
+                    assert!(banks.int.is_empty());
+                }
+                'i' => {
+                    assert_eq!(banks.int, vec![u32::from(ANSWER_REG)]);
+                    assert!(banks.ref_.is_empty());
+                }
+                _ => unreachable!(),
+            }
+            assert!(banks.float.is_empty());
+        }
+    }
 
     /// The anchor must sit immediately behind the complete `inline_call`, so
     /// `_setup_return_value_r` can read `code[position-1]` as the dest.

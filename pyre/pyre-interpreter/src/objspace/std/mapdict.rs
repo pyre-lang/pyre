@@ -7021,6 +7021,7 @@ pyre_object::define_prebuilt_dict_strategy_ref!(
 );
 
 pyre_object::register_dyn_impl_vtable!(DYN_IMPL_MapDictStrategy, MapDictStrategy, DictStrategy);
+#[majit_macros::icf_distinct_methods]
 impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
     fn strategy_kind(&self) -> pyre_object::dictmultiobject::StrategyKind {
         pyre_object::dictmultiobject::StrategyKind::Map
@@ -9241,4 +9242,12 @@ mod tests {
             assert!(pyre_object::interp_itertools::is_batched(obj));
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__objspace__std__mapdict.rs"
+    ));
 }

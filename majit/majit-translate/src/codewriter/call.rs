@@ -25,8 +25,9 @@ use crate::flowspace::argument::Signature;
 use crate::flowspace::model::{ConstValue, HostCall};
 use crate::jitcode::{BhCallDescr, CallResultErasedKey};
 use crate::model::{
-    CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph,
-    IndirectFamilyKey, InstanceFlags, LinkArg, OpKind, SpaceOperation, secondary_entry_roots,
+    CallTarget, ExitCase, ExitSwitch, FieldDescriptor, FlagReturn, FunctionGraph, GraphIdentity,
+    IndirectFamilyKey, InputParam, InstanceFlags, LinkArg, LoweredSignature, OpKind,
+    SourceParamSlot, SpaceOperation, secondary_entry_roots,
 };
 use crate::parse::{CallPath, GraphSpecialization};
 use crate::policy::JitPolicy;
@@ -3064,6 +3065,14 @@ impl GraphStore {
         StoreCore::mark_canonical_path(self, path)
     }
 
+    /// Residual `__inst_` DISPLAY is the FunDecl identity spelling
+    /// (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`). Store
+    /// `path` on the slot first when it is missing, then stamp. Harvest
+    /// stamps stay [`Self::mark_canonical_path`] (no-op when absent).
+    pub(crate) fn mark_residual_inst_canonical_path(&self, path: &CallPath) {
+        StoreCore::mark_residual_inst_canonical_path(self, path)
+    }
+
     /// The graph of the funcobj `path` names, for a reader that outlives
     /// this borrow of the store.
     pub(crate) fn body(&self, path: &CallPath) -> Option<StoredBody> {
@@ -3217,9 +3226,11 @@ struct GraphSlot {
     /// `harvest_registration_path`). `call.py CallControl.get_jitcode` keys
     /// `self.jitcodes` on the graph object; pyre uses this path as that key.
     /// Stamped by `StoreCore::mark_canonical_path` when harvest is stored;
-    /// otherwise the first-bound path (`add_path`). `paths` is sorted by
-    /// segments and is not the representative (crate-prefixed identity
-    /// would sort first).
+    /// otherwise the first-bound path (`add_path`). Residual `__inst_`
+    /// DISPLAY is the FunDecl identity spelling (`FunctionDesc.cachedgraph`
+    /// / `getfunctionptr(graph)`), never a bare-leaf alias. `paths` is
+    /// sorted by segments and is not the representative (crate-prefixed
+    /// identity would sort first).
     canonical: Option<Rc<CallPath>>,
 }
 
@@ -3548,6 +3559,12 @@ type TraitMethodImpls = HashMap<(String, String), Vec<CallPath>>;
 /// by the family object, never a flattened name pair shared across kinds).
 type FnPtrFieldImpls = HashMap<(String, String), Vec<CallPath>>;
 
+/// Bare `leaf__inst_*` is a `free_function_alias_paths` alias, not the
+/// DISPLAY key (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`).
+fn is_bare_residual_inst_path(path: &CallPath) -> bool {
+    matches!(path.segments.as_slice(), [leaf] if leaf.contains("__inst_"))
+}
+
 impl GraphSlot {
     fn built(graph: std::rc::Rc<FunctionGraph>) -> Self {
         let signature = StoreCore::signature_from_graph(&graph);
@@ -3579,7 +3596,9 @@ impl GraphSlot {
     }
 
     fn add_path(&mut self, path: Rc<CallPath>) {
-        if self.canonical.is_none() {
+        // Bare `leaf__inst_*` is a `free_function_alias_paths` alias, not
+        // the DISPLAY key (`FunctionDesc.cachedgraph` / `getfunctionptr`).
+        if self.canonical.is_none() && !is_bare_residual_inst_path(&path) {
             self.canonical = Some(Rc::clone(&path));
         }
         match self
@@ -3949,6 +3968,7 @@ impl StoreCore {
                 if existing.func_identity_path.is_none() {
                     existing.func_identity_path = graph.func_identity_path.clone();
                 }
+                existing.identity.merge_from(&graph.identity);
             }
             Some(None) | None => {
                 // A `hints` vec assigned before insert has not been projected
@@ -4631,6 +4651,35 @@ impl StoreCore {
             return;
         };
         let slot = std::rc::Rc::make_mut(slot);
+        if let Some(existing) = slot.paths.iter().find(|p| ***p == *path) {
+            slot.canonical = Some(Rc::clone(existing));
+        }
+    }
+
+    /// Store then stamp a residual `__inst_` identity path
+    /// (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`). `key_for`
+    /// may resolve the GraphKey through a harvest alias while the
+    /// identity spelling is still missing from `slot.paths`; harvest
+    /// stamps must not grow the slot.
+    pub(crate) fn mark_residual_inst_canonical_path(&self, path: &CallPath) {
+        if !path
+            .segments
+            .last()
+            .is_some_and(|leaf| leaf.contains("__inst_"))
+        {
+            return;
+        }
+        let Some(key) = self.key_for(path) else {
+            return;
+        };
+        let mut graphs = self.graphs.borrow_mut();
+        let Some(slot) = graphs.get_mut(&key) else {
+            return;
+        };
+        let slot = std::rc::Rc::make_mut(slot);
+        if !slot.paths.iter().any(|p| **p == *path) {
+            slot.add_path(Rc::new(path.clone()));
+        }
         if let Some(existing) = slot.paths.iter().find(|p| ***p == *path) {
             slot.canonical = Some(Rc::clone(existing));
         }
@@ -6053,6 +6102,15 @@ pub struct CallControl {
     /// FunDecl identity plus display spellings. Consumed by
     /// `cutover::alias_fun_decl_identities_onto_registered_display`.
     pub fun_decl_identity_aliases: Vec<crate::translator::rtyper::cutover::FunDeclIdentityAlias>,
+    /// Symbolic fnaddr path → graph identity, recorded when a JitCode
+    /// shell or residual `ConstFnAddr` is minted (`getfunctionptr(graph)`).
+    /// Sorted by path for binary search; a Vec rather than a HashMap
+    /// because the owner is this CallControl, matching the existing
+    /// `unsafe_fn_stubs` / alias rows.
+    symbolic_fnaddr_identities: std::cell::RefCell<Vec<(String, crate::model::GraphIdentity)>>,
+    /// Symbolic fnaddr path → lowered calldescr ABI, recorded at the
+    /// same mint sites (`get_jitcode` / `handle_residual_call`).
+    symbolic_fnaddr_signatures: std::cell::RefCell<Vec<(String, LoweredSignature)>>,
     /// Harvested foreign-opaque residual (`ForeignOpaqueMethodExternal`)
     /// for every method on a foreign **opaque** ADT owner
     /// (`malachite_bigint::bigint::BigInt`, …).  `impl_method_owner`
@@ -7353,6 +7411,8 @@ impl CallControl {
             immutable_array_types: HashSet::new(),
             unsafe_fn_stubs: Vec::new(),
             fun_decl_identity_aliases: Vec::new(),
+            symbolic_fnaddr_identities: std::cell::RefCell::new(Vec::new()),
+            symbolic_fnaddr_signatures: std::cell::RefCell::new(Vec::new()),
             foreign_opaque_method_externals: Vec::new(),
             atomic_load_decls: Vec::new(),
             bookkeeper: std::cell::RefCell::new(None),
@@ -7422,6 +7482,11 @@ impl CallControl {
         header.push_hint("dont_look_inside");
         header.funcobj_identity = Some(identity.display_name());
         header.func_identity_path = Some(Rc::new(identity.clone()));
+        header.identity = GraphIdentity {
+            owner_artifact: identity.segments.first().cloned().unwrap_or_default(),
+            synthetic: None,
+            ..GraphIdentity::default()
+        };
         let lazy = crate::model::LazyGraph::external(header);
         graphs.insert_lazy(header_path.clone(), lazy, GraphTransform::default(), None);
         if identity != header_path {
@@ -10204,8 +10269,17 @@ impl CallControl {
         let pending = self.external_funcobjs.remove(&path);
         match graph {
             GraphSource::Built(mut graph) => {
-                if let Some(pending) = pending {
-                    std::rc::Rc::make_mut(&mut graph).func.merge_from(&pending);
+                {
+                    let graph = std::rc::Rc::make_mut(&mut graph);
+                    if let Some(pending) = pending {
+                        graph.func.merge_from(&pending);
+                    }
+                    if graph.identity.decl.is_none() {
+                        graph.identity.decl = graph.fun_decl_id;
+                    }
+                    if graph.identity.is_missing() {
+                        graph.identity.synthetic = Some(path.canonical_key());
+                    }
                 }
                 self.function_graphs.insert(path, graph);
             }
@@ -13477,9 +13551,15 @@ impl CallControl {
             .unwrap_or_else(|| resolved_path.canonical_key());
         shell.fnaddr = fnaddr;
         shell.fnaddr_reloc = Some(crate::jitcode::ConstIRelocKind::FnAddr {
-            path: reloc_path,
+            path: reloc_path.clone(),
             symbolic,
         });
+        if symbolic {
+            self.record_symbolic_fnaddr_identity(&reloc_path, self.graph_identity_for_path(&path));
+            if let Some(signature) = self.lowered_signature_for_path(&path) {
+                self.record_symbolic_fnaddr_signature(&reloc_path, signature, false);
+            }
+        }
         let arc = std::sync::Arc::new(shell);
         self.jitcodes.insert(path.clone(), arc.clone());
         self.unfinished_graphs.push(path.clone());
@@ -14196,6 +14276,177 @@ pub(crate) fn calldescr_abi_string(arg_classes: &str, result: char) -> String {
     s.push('>');
     s.push(calldescr_class_to_abi_char(result).unwrap_or('v'));
     s
+}
+
+pub(crate) fn lowered_signature_abi(signature: &LoweredSignature) -> String {
+    calldescr_abi_string(
+        &signature.args.iter().copied().collect::<String>(),
+        signature.result,
+    )
+}
+
+/// Per-source-parameter slot map. `Data`/`Length` of one MIR local become
+/// one [`SourceParamSlot::Fat`]. A `ret_len_slot` Input (`param: None`)
+/// is not a source parameter.
+fn cheap_source_params(
+    graph: &FunctionGraph,
+    raw_alloc_flavor_structs: &HashSet<String>,
+) -> Option<Vec<SourceParamSlot>> {
+    let start = graph.block(graph.startblock);
+    let mut slots_src: Vec<(crate::model::ValueType, Option<InputParam>)> = Vec::new();
+    if !start.inputargs.is_empty() {
+        for arg in &start.inputargs {
+            let matching = start.operations.iter().find(|op| {
+                matches!(
+                    &op.kind,
+                    crate::model::OpKind::Input { .. } if op.result.as_ref() == Some(arg)
+                )
+            });
+            let (ty, param) = match matching {
+                Some(op) => match &op.kind {
+                    crate::model::OpKind::Input { ty, param, .. } => {
+                        (leftover_func_arg_ty(ty.clone(), arg), *param)
+                    }
+                    _ => unreachable!(),
+                },
+                None => (
+                    leftover_func_arg_ty(value_type_from_param_concretetype(arg), arg),
+                    None,
+                ),
+            };
+            slots_src.push((ty, param));
+        }
+    } else {
+        for op in start
+            .operations
+            .iter()
+            .take_while(|op| matches!(op.kind, crate::model::OpKind::Input { .. }))
+        {
+            if let crate::model::OpKind::Input { ty, param, .. } = &op.kind {
+                let declared = ty.clone();
+                let ty = match op.result.as_ref() {
+                    Some(var) => leftover_func_arg_ty(declared, var),
+                    None => declared,
+                };
+                slots_src.push((ty, *param));
+            }
+        }
+    }
+    struct ParamAcc {
+        whole: Option<crate::model::ValueType>,
+        data: Option<crate::model::ValueType>,
+        length: Option<crate::model::ValueType>,
+    }
+    let mut max_local = 0usize;
+    for (_, param) in &slots_src {
+        let local = match param {
+            Some(
+                InputParam::Whole(i)
+                | InputParam::Data(i)
+                | InputParam::Length(i)
+                | InputParam::TaggedOptionPayload(i)
+                | InputParam::TaggedOptionDisc(i),
+            ) => *i,
+            None => continue,
+        };
+        max_local = max_local.max(local + 1);
+    }
+    let mut acc: Vec<Option<ParamAcc>> = (0..max_local).map(|_| None).collect();
+    for (ty, param) in slots_src {
+        // Tagged Option<*mut T> is two words of one MIR local
+        // (`descr.py get_call_descr`: one register per lltype word),
+        // same occupancy as Data/Length.
+        let (local, kind) = match param {
+            Some(InputParam::Whole(i)) => (i, 0u8),
+            Some(InputParam::Data(i) | InputParam::TaggedOptionPayload(i)) => (i, 1u8),
+            Some(InputParam::Length(i) | InputParam::TaggedOptionDisc(i)) => (i, 2u8),
+            None => continue,
+        };
+        let slot = acc[local].get_or_insert(ParamAcc {
+            whole: None,
+            data: None,
+            length: None,
+        });
+        match kind {
+            0 => {
+                if slot.data.is_some() || slot.length.is_some() {
+                    return None;
+                }
+                slot.whole = Some(ty);
+            }
+            1 => {
+                if slot.whole.is_some() {
+                    return None;
+                }
+                slot.data = Some(ty);
+            }
+            _ => {
+                if slot.whole.is_some() {
+                    return None;
+                }
+                slot.length = Some(ty);
+            }
+        }
+    }
+    let is_method = graph.owner_root.is_some();
+    let mut slots = Vec::new();
+    let mut first_value = true;
+    for slot in acc.into_iter().flatten() {
+        if slot.data.is_some() || slot.length.is_some() {
+            if slot.whole.is_some() {
+                return None;
+            }
+            let data = argclass_of_value_type(slot.data.as_ref()?, raw_alloc_flavor_structs)?;
+            let len = argclass_of_value_type(slot.length.as_ref()?, raw_alloc_flavor_structs)?;
+            slots.push(SourceParamSlot::Fat { data, len });
+            first_value = false;
+            continue;
+        }
+        let Some(ty) = slot.whole else {
+            continue;
+        };
+        if matches!(ty, crate::model::ValueType::Void) {
+            slots.push(SourceParamSlot::Erased);
+            continue;
+        }
+        let class = argclass_of_value_type(&ty, raw_alloc_flavor_structs)?;
+        slots.push(if is_method && first_value {
+            SourceParamSlot::Receiver { class }
+        } else {
+            SourceParamSlot::Word { class }
+        });
+        first_value = false;
+    }
+    Some(slots)
+}
+
+fn argclass_of_value_type(
+    ty: &crate::model::ValueType,
+    raw_alloc_flavor_structs: &HashSet<String>,
+) -> Option<char> {
+    match ty {
+        crate::model::ValueType::Int
+        | crate::model::ValueType::Bool
+        | crate::model::ValueType::Unsigned => Some('i'),
+        crate::model::ValueType::SingleFloat => Some('S'),
+        crate::model::ValueType::Ref(Some(name))
+            if crate::front::llbc_hints::alloc_flavor_raw_contains(
+                raw_alloc_flavor_structs,
+                name.as_str(),
+            ) =>
+        {
+            Some('i')
+        }
+        crate::model::ValueType::Ref(_)
+        | crate::model::ValueType::Str
+        | crate::model::ValueType::StringBuilder => Some('r'),
+        crate::model::ValueType::Float => Some('f'),
+        crate::model::ValueType::Void => Some('v'),
+        crate::model::ValueType::Int128
+        | crate::model::ValueType::UInt128
+        | crate::model::ValueType::Unknown
+        | crate::model::ValueType::State => None,
+    }
 }
 
 fn graph_non_void_arg_types(
@@ -14984,6 +15235,20 @@ impl CallControl {
     /// the constant so the runtime patcher rewrites the slot by name
     /// rather than by matching integer bits.
     pub fn fnaddr_binding_for_target(&self, target: &CallTarget) -> FnAddrBinding {
+        let binding = self.fnaddr_binding_for_target_inner(target);
+        if binding.symbolic {
+            // `getfunctionptr(graph)` / `FunctionDesc.cachedgraph`: the
+            // reloc path is the specialized graph, including unpublished
+            // `leaf__inst_<types>` spellings.
+            self.record_symbolic_fnaddr_identity(
+                &binding.path,
+                self.graph_identity_for_target(target, &binding.path),
+            );
+        }
+        binding
+    }
+
+    fn fnaddr_binding_for_target_inner(&self, target: &CallTarget) -> FnAddrBinding {
         let binding = |path: CallPath, addr: i64, symbolic: bool| FnAddrBinding {
             path: self
                 .fnaddr_registry_keys
@@ -15001,7 +15266,14 @@ impl CallControl {
         let from_table = |path: CallPath| match self.concrete_fnaddr_binding(&path) {
             Some((resolved, addr)) => binding(resolved, addr, false),
             None => {
-                let path = self.function_graphs.canonical_path(&path);
+                // Residual `leaf__inst_<types>` is its own graph
+                // (`FunctionDesc.cachedgraph`). Do not fold it onto the
+                // template FunDecl's harvest spelling.
+                let path = if residual_inst_suffix_of_path(&path).is_some() {
+                    path
+                } else {
+                    self.function_graphs.canonical_path(&path)
+                };
                 let addr = symbolic_fnaddr_for_path(&path);
                 binding(path, addr, true)
             }
@@ -15031,6 +15303,17 @@ impl CallControl {
         {
             let addr = symbolic_fnaddr_for_path(path);
             return binding(path.clone(), addr, true);
+        }
+
+        // Opaque generic residual: `getfunctionptr(graph)` names the
+        // instance (`description.py` `FunctionDesc.cachedgraph`). Bind
+        // the minted `leaf__inst_<types>` path whether or not a concrete
+        // adapter is published — unpublished instances keep a distinct
+        // symbolic fnaddr rather than the template trampoline.
+        if !target.graph_identity().residual_inst_names.is_empty()
+            && let Some(path) = symbolic_call_path_for_target(target)
+        {
+            return from_table(path);
         }
 
         if let Some(path) = self.fn_const_canonical_path(target) {
@@ -15131,6 +15414,9 @@ impl CallControl {
         }
         for alias in self.function_graphs.alias_paths(path) {
             if alias == *path {
+                continue;
+            }
+            if !same_residual_fnaddr_instance(path, &alias) {
                 continue;
             }
             if let Some(bound) = self.function_fnaddrs.get(&alias).copied() {
@@ -15664,6 +15950,158 @@ impl CallControl {
     /// population). Alias spellings share one graph via [`GraphStore`].
     pub(crate) fn function_graphs(&self) -> &GraphStore {
         &self.function_graphs
+    }
+
+    fn record_symbolic_fnaddr_identity(&self, path: &str, identity: GraphIdentity) {
+        if identity.is_missing() {
+            return;
+        }
+        let mut rows = self.symbolic_fnaddr_identities.borrow_mut();
+        match rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path)) {
+            Ok(i) => {
+                let existing = &mut rows[i].1;
+                // One harvest path is one specialized graph. Each caller
+                // LLBC keeps its own FunDecl id for the same foreign
+                // function, generic or not, so owner/decl may differ;
+                // `instance_args` is the cachedgraph key.
+                let existing_inst = (
+                    existing.instance_args.as_slice(),
+                    existing.instance_type_argc,
+                );
+                let incoming_inst = (
+                    identity.instance_args.as_slice(),
+                    identity.instance_type_argc,
+                );
+                assert_eq!(
+                    existing_inst, incoming_inst,
+                    "symbolic fnaddr path {path:?} names two graph instances"
+                );
+                existing.merge_from(&identity);
+            }
+            Err(i) => rows.insert(i, (path.to_string(), identity)),
+        }
+    }
+
+    fn record_symbolic_fnaddr_signature(
+        &self,
+        path: &str,
+        signature: LoweredSignature,
+        overwrite_calldescr: bool,
+    ) {
+        let mut rows = self.symbolic_fnaddr_signatures.borrow_mut();
+        match rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path)) {
+            Ok(i) => rows[i].1.merge_from(&signature, overwrite_calldescr),
+            Err(i) => rows.insert(i, (path.to_string(), signature)),
+        }
+    }
+
+    /// Residual `ConstFnAddr` mint: the calldescr is the one
+    /// `handle_residual_call` already built from the call's lowered
+    /// arg/result types (`jtransform.py handle_residual_call`).
+    pub(crate) fn record_residual_fnaddr_signature(
+        &self,
+        path: &str,
+        descriptor: &CallDescriptor,
+        target: &CallTarget,
+    ) {
+        let mut signature = LoweredSignature::from_arg_classes(
+            &descriptor.arg_classes,
+            descriptor.result_type,
+            false,
+        );
+        if let Some(graph_path) = self.target_to_path(target)
+            && let Some(graph) = self.function_graphs.get(&graph_path)
+        {
+            signature.exception_transformed = graph.exceptiontransformed;
+            signature.source_params = cheap_source_params(&graph, &self.raw_alloc_flavor_structs);
+        }
+        self.record_symbolic_fnaddr_signature(path, signature, true);
+    }
+
+    fn lowered_signature_for_path(&self, path: &CallPath) -> Option<LoweredSignature> {
+        let args = self.declared_non_void_arg_classes(path)?;
+        let result = self
+            .declared_result_argclass(path)
+            .or_else(|| self.declared_return_kind(path))?;
+        let graph = self.function_graphs.get(path);
+        let exception_transformed = graph
+            .as_ref()
+            .map(|graph| graph.exceptiontransformed)
+            .unwrap_or(false);
+        let source_params = graph
+            .as_ref()
+            .and_then(|graph| cheap_source_params(graph, &self.raw_alloc_flavor_structs));
+        Some(LoweredSignature {
+            args: args.chars().collect(),
+            result,
+            exception_transformed,
+            source_params,
+        })
+    }
+
+    fn graph_identity_for_path(&self, path: &CallPath) -> GraphIdentity {
+        if let Some(graph) = self.function_graphs.get(path) {
+            let mut identity = graph.identity.clone();
+            if identity.decl.is_none() {
+                identity.decl = graph.fun_decl_id;
+            }
+            if identity.is_missing() {
+                identity.synthetic = Some(path.canonical_key());
+            }
+            return identity;
+        }
+        GraphIdentity {
+            synthetic: Some(path.canonical_key()),
+            ..GraphIdentity::default()
+        }
+    }
+
+    fn graph_identity_for_target(&self, target: &CallTarget, path: &str) -> GraphIdentity {
+        let identity = target.graph_identity();
+        if !identity.is_missing() {
+            // Cachedgraph key (owner/decl/instance_args) comes from the
+            // call. Adapter placement (source/module) comes from the
+            // graph store when one exists. Placement belongs to the
+            // defining FunDecl (`FunctionDesc.cachedgraph` /
+            // `getfunctionptr(graph)`): do not clear it on `__inst_`
+            // when `decl` is set. An `__inst_` target without a FunDecl
+            // identity still drops source/module so the generator does
+            // not emit a defining-crate adapter that names a caller type.
+            let call_path = CallPath::from_segments(path.split("::"));
+            let from_path = self.graph_identity_for_path(&call_path);
+            let mut identity = identity;
+            if from_path.owner_source_file.is_some() || from_path.owner_module_path.is_some() {
+                identity.owner_source_file = from_path.owner_source_file;
+                identity.owner_module_path = from_path.owner_module_path;
+            } else if path.contains("__inst_") && identity.decl.is_none() {
+                identity.owner_source_file = None;
+                identity.owner_module_path = None;
+            }
+            return identity;
+        }
+        let call_path = CallPath::from_segments(path.split("::"));
+        self.graph_identity_for_path(&call_path)
+    }
+
+    /// Graph identity recorded for a minted symbolic fnaddr path, or
+    /// reconstructed from the registered graph.
+    pub(crate) fn symbolic_identity_for_path(&self, path: &str) -> GraphIdentity {
+        {
+            let rows = self.symbolic_fnaddr_identities.borrow();
+            if let Ok(i) = rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path)) {
+                return rows[i].1.clone();
+            }
+        }
+        let call_path = CallPath::from_segments(path.split("::"));
+        self.graph_identity_for_path(&call_path)
+    }
+
+    /// Lowered calldescr ABI recorded at JitCode / residual mint.
+    pub(crate) fn symbolic_signature_for_path(&self, path: &str) -> Option<LoweredSignature> {
+        let rows = self.symbolic_fnaddr_signatures.borrow();
+        rows.binary_search_by(|(existing, _)| existing.as_str().cmp(path))
+            .ok()
+            .map(|i| rows[i].1.clone())
     }
 
     /// Mutable access for `warmspot.py rewrite_jit_merge_point`, which
@@ -17808,6 +18246,27 @@ fn residual_inst_template_call_path(path: &CallPath) -> Option<CallPath> {
     Some(path.with_segments(segs))
 }
 
+/// Instance token after `__inst_`, when `path` is a residual monomorph.
+fn residual_inst_suffix_of_path(path: &CallPath) -> Option<&str> {
+    let leaf = path.last_segment()?;
+    let (_, rest) = leaf.split_once("__inst_")?;
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
+/// `getfunctionptr(graph)` is per specialized graph. An `__inst_A` lookup
+/// is not a hit for `__inst_B` or for the unsuffixed template, even when
+/// GraphStore still aliases those spellings onto one FunDecl.
+fn same_residual_fnaddr_instance(requested: &CallPath, alias: &CallPath) -> bool {
+    match (
+        residual_inst_suffix_of_path(requested),
+        residual_inst_suffix_of_path(alias),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The `@jit.dont_look_inside` builder residual helpers (`rbuilder.py`
 /// `ll_append_res0` / `ll_append_res_slice`): the general residual targets the
 /// append / append_slice jit arms route through. When a native runtime helper
@@ -18006,15 +18465,42 @@ pub(crate) fn is_dont_look_inside_residual_helper(path: &CallPath) -> bool {
     )
 }
 
+/// Residual fnaddr of this call. The function object and `segments` stay
+/// the template; `getfunctionptr(graph)` names the instance
+/// (`description.py` `FunctionDesc.cachedgraph`) by minting
+/// `leaf__inst_<types>` when `GraphIdentity.residual_inst_names` is filled.
+fn symbolic_call_path_for_target(target: &CallTarget) -> Option<CallPath> {
+    let mut path = crate::model::fn_const_resolved_path(target)
+        .or_else(|| target.resolved_path().cloned())
+        .or_else(|| target.function_call_path())?;
+    let names = target.graph_identity().residual_inst_names;
+    if names.is_empty() {
+        return Some(path);
+    }
+    let leaf = match path.last_segment() {
+        Some(leaf) if !leaf.contains("__inst_") && !leaf.contains("__spec_") => leaf.to_string(),
+        _ => return Some(path),
+    };
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let leaf = format!(
+        "{leaf}{}",
+        majit_ir::helper_fnaddr::residual_inst_suffix(&refs)
+    );
+    if let Some(last) = path.segments.last_mut() {
+        *last = leaf;
+    }
+    Some(path)
+}
+
 pub(crate) fn symbolic_fnaddr_path_for_target(target: &CallTarget) -> String {
-    if let Some(path) = crate::model::fn_const_resolved_path(target) {
+    if let Some(path) = symbolic_call_path_for_target(target) {
         return path.canonical_key();
     }
     format!("target:{target}")
 }
 
 pub(crate) fn symbolic_fnaddr_for_target(target: &CallTarget) -> i64 {
-    if let Some(path) = crate::model::fn_const_resolved_path(target) {
+    if let Some(path) = symbolic_call_path_for_target(target) {
         return symbolic_fnaddr_for_path(&path);
     }
     let symbolic = stable_symbolic_fnaddr(target);
@@ -29840,7 +30326,19 @@ mod tests {
         let inner_path = CallPath::from_segments(["inner"]);
         let mut inner = FunctionGraph::new("inner");
         let ip = inner.alloc_value_var();
-        inner.block_mut(inner.startblock).inputargs.push(ip);
+        inner.block_mut(inner.startblock).inputargs.push(ip.clone());
+        inner
+            .block_mut(inner.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: Some(ip),
+                kind: OpKind::Input {
+                    name: "arg".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+            });
         cc.register_function_graph(inner_path.clone(), inner);
         cc.register_function_graph(
             CallPath::from_segments(["alias", "inner"]),
@@ -35367,11 +35865,317 @@ mod tests {
         );
         let target_symbolic = symbolic_fnaddr_for_target(&target);
         let target_description = format!("target:{target}");
+        let inst_path = CallPath::from_segments(["foreign", "opaque__inst_i64"]);
+        let inst_target = CallTarget::function_path(["foreign", "opaque__inst_i64"]);
 
         let paths = symbolic_fnaddr_paths_snapshot();
         assert!(paths.contains(&(path_symbolic, path.canonical_key())));
         assert!(target_description.starts_with("target:"));
         assert!(paths.contains(&(target_symbolic, target_description)));
+        assert_eq!(
+            symbolic_fnaddr_path_for_target(&inst_target),
+            inst_path.canonical_key()
+        );
+        assert_eq!(
+            symbolic_fnaddr_for_target(&inst_target),
+            symbolic_fnaddr_for_path(&inst_path)
+        );
+    }
+
+    #[test]
+    fn symbolic_fnaddr_path_mints_inst_suffix_from_identity_names() {
+        let identity = GraphIdentity {
+            decl: Some(1),
+            residual_inst_names: vec!["i64".into()],
+            ..GraphIdentity::default()
+        };
+        let target = CallTarget::function_path(["foreign", "opaque"]).with_graph_identity(identity);
+        assert_eq!(
+            symbolic_fnaddr_path_for_target(&target),
+            "foreign::opaque__inst_i64"
+        );
+        let already = CallTarget::function_path(["foreign", "opaque__inst_i64"])
+            .with_graph_identity(GraphIdentity {
+                decl: Some(1),
+                residual_inst_names: vec!["i64".into()],
+                ..GraphIdentity::default()
+            });
+        assert_eq!(
+            symbolic_fnaddr_path_for_target(&already),
+            "foreign::opaque__inst_i64"
+        );
+        let spec = CallTarget::function_path(["foreign", "opaque__spec_ab"]).with_graph_identity(
+            GraphIdentity {
+                decl: Some(1),
+                residual_inst_names: vec!["i64".into()],
+                ..GraphIdentity::default()
+            },
+        );
+        assert_eq!(
+            symbolic_fnaddr_path_for_target(&spec),
+            "foreign::opaque__spec_ab"
+        );
+    }
+
+    /// FunDecl placement on a residual `__inst_` stays on the defining
+    /// declaration (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`).
+    #[test]
+    fn residual_inst_fnaddr_keeps_fundecl_placement() {
+        let cc = CallControl::new();
+        let identity = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(7),
+            owner_source_file: Some("src/mod_a.rs".into()),
+            owner_module_path: Some(vec!["fixture".into(), "mod_a".into()]),
+            instance_args: vec!["i64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        let target = CallTarget::function_path(["fixture", "mod_a", "lookup__inst_i64"])
+            .with_graph_identity(identity);
+        let binding = cc.fnaddr_binding_for_target(&target);
+        assert_eq!(binding.path, "fixture::mod_a::lookup__inst_i64");
+        let recorded = cc.symbolic_identity_for_path(&binding.path);
+        assert_eq!(recorded.decl, Some(7));
+        assert_eq!(
+            recorded.owner_module_path.as_deref(),
+            Some(["fixture".to_string(), "mod_a".to_string()].as_slice())
+        );
+        assert_eq!(recorded.owner_source_file.as_deref(), Some("src/mod_a.rs"));
+    }
+
+    /// Residual `__inst_` DISPLAY is the identity spelling no matter which
+    /// alias `free_function_alias_paths` bound first.
+    #[test]
+    fn residual_inst_display_canonical_is_identity_independent_of_alias_order() {
+        let identity = CallPath::from_segments(["fixture", "mod_a", "lookup__inst_i64"]);
+        let harvest = CallPath::from_segments(["mod_a", "lookup__inst_i64"]);
+        let bare = CallPath::from_segments(["lookup__inst_i64"]);
+        let graph_identity = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(7),
+            owner_source_file: Some("src/mod_a.rs".into()),
+            owner_module_path: Some(vec!["fixture".into(), "mod_a".into()]),
+            instance_args: vec!["i64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        let orders = [
+            [bare.clone(), harvest.clone(), identity.clone()],
+            [identity.clone(), bare.clone(), harvest.clone()],
+            [harvest.clone(), identity.clone(), bare.clone()],
+        ];
+        for order in orders {
+            let mut cc = CallControl::new();
+            let graph = FunctionGraph::new("lookup__inst_i64")
+                .with_func_identity_path(identity.clone())
+                .with_graph_identity(graph_identity.clone());
+            for path in &order {
+                cc.register_function_graph(path.clone(), graph.clone());
+            }
+            cc.function_graphs_mut().mark_canonical_path(&harvest);
+            cc.function_graphs_mut()
+                .mark_residual_inst_canonical_path(&identity);
+            assert_eq!(
+                cc.function_graphs().canonical_path(&bare),
+                identity,
+                "order={order:?}"
+            );
+            assert_eq!(
+                cc.function_graphs().canonical_path(&harvest),
+                identity,
+                "order={order:?}"
+            );
+            let target = CallTarget::function_path(identity.segments.iter().cloned())
+                .with_graph_identity(graph_identity.clone());
+            let binding = cc.fnaddr_binding_for_target(&target);
+            assert_eq!(binding.path, "fixture::mod_a::lookup__inst_i64");
+            let recorded = cc.symbolic_identity_for_path(&binding.path);
+            assert_eq!(recorded.decl, Some(7));
+            assert_eq!(
+                recorded.owner_module_path.as_deref(),
+                Some(["fixture".to_string(), "mod_a".to_string()].as_slice())
+            );
+            assert_eq!(recorded.owner_source_file.as_deref(), Some("src/mod_a.rs"));
+        }
+    }
+
+    #[test]
+    fn fnaddr_binding_mints_inst_suffix_from_identity_names() {
+        let mut cc = CallControl::new();
+        cc.register_function_fnaddr(
+            CallPath::from_segments(["alloc", "layout", "Layout", "new__inst_DictA"]),
+            0x1000,
+        );
+        cc.register_function_fnaddr(
+            CallPath::from_segments(["alloc", "layout", "Layout", "new__inst_DictB"]),
+            0x2000,
+        );
+        let first = CallTarget::function_path(["alloc", "layout", "Layout", "new"])
+            .with_graph_identity(GraphIdentity {
+                owner_artifact: "fixture".into(),
+                decl: Some(1),
+                instance_args: vec!["DictA".into()],
+                instance_type_argc: 1,
+                residual_inst_names: vec!["DictA".into()],
+                ..GraphIdentity::default()
+            });
+        let second = CallTarget::function_path(["alloc", "layout", "Layout", "new"])
+            .with_graph_identity(GraphIdentity {
+                owner_artifact: "fixture".into(),
+                decl: Some(1),
+                instance_args: vec!["DictB".into()],
+                instance_type_argc: 1,
+                residual_inst_names: vec!["DictB".into()],
+                ..GraphIdentity::default()
+            });
+        let b1 = cc.fnaddr_binding_for_target(&first);
+        let b2 = cc.fnaddr_binding_for_target(&second);
+        assert_eq!(b1.path, "alloc::layout::Layout::new__inst_DictA");
+        assert_eq!(b2.path, "alloc::layout::Layout::new__inst_DictB");
+        assert!(!b1.symbolic && !b2.symbolic);
+        assert_eq!(b1.addr, 0x1000);
+        assert_eq!(b2.addr, 0x2000);
+    }
+
+    #[test]
+    fn fnaddr_binding_unpublished_opaque_generic_instances_stay_distinct() {
+        let cc = CallControl::new();
+        let first = CallTarget::function_path(["alloc", "layout", "Layout", "new"])
+            .with_graph_identity(GraphIdentity {
+                owner_artifact: "fixture".into(),
+                decl: Some(1),
+                instance_args: vec!["DictA".into()],
+                instance_type_argc: 1,
+                residual_inst_names: vec!["DictA".into()],
+                ..GraphIdentity::default()
+            });
+        let second = CallTarget::function_path(["alloc", "layout", "Layout", "new"])
+            .with_graph_identity(GraphIdentity {
+                owner_artifact: "fixture".into(),
+                decl: Some(1),
+                instance_args: vec!["DictB".into()],
+                instance_type_argc: 1,
+                residual_inst_names: vec!["DictB".into()],
+                ..GraphIdentity::default()
+            });
+        let b1 = cc.fnaddr_binding_for_target(&first);
+        let b2 = cc.fnaddr_binding_for_target(&second);
+        assert_eq!(b1.path, "alloc::layout::Layout::new__inst_DictA");
+        assert_eq!(b2.path, "alloc::layout::Layout::new__inst_DictB");
+        assert!(b1.symbolic && b2.symbolic);
+        assert_ne!(b1.addr, b2.addr);
+        assert_eq!(
+            cc.symbolic_identity_for_path("alloc::layout::Layout::new__inst_DictA")
+                .instance_args,
+            ["DictA"]
+        );
+        assert_eq!(
+            cc.symbolic_identity_for_path("alloc::layout::Layout::new__inst_DictB")
+                .instance_args,
+            ["DictB"]
+        );
+    }
+
+    #[test]
+    fn resolved_bound_fnaddr_inst_path_does_not_use_template_or_other_inst() {
+        let mut cc = CallControl::new();
+        let template = CallPath::from_segments(["core", "ptr", "write_bytes"]);
+        let inst_u8 = CallPath::from_segments(["core", "ptr", "write_bytes__inst_u8"]);
+        let inst_u32 = CallPath::from_segments(["core", "ptr", "write_bytes__inst_u32"]);
+        let graph = FunctionGraph::new("write_bytes");
+        cc.register_function_graph(template.clone(), graph.clone());
+        cc.register_function_graph(inst_u8.clone(), graph.clone());
+        cc.register_function_graph(inst_u32.clone(), graph);
+        cc.function_graphs.share_path(inst_u8.clone(), &template);
+        cc.function_graphs.share_path(inst_u32.clone(), &template);
+        cc.register_function_fnaddr(template.clone(), 0x100);
+        cc.register_function_fnaddr(inst_u8.clone(), 0x200);
+        assert_eq!(cc.lookup_function_fnaddr(&template), Some(0x100));
+        assert_eq!(cc.lookup_function_fnaddr(&inst_u8), Some(0x200));
+        assert_eq!(cc.lookup_function_fnaddr(&inst_u32), None);
+        let target = CallTarget::function_path(["core", "ptr", "write_bytes"]).with_graph_identity(
+            GraphIdentity {
+                decl: Some(1),
+                instance_args: vec!["u32".into()],
+                instance_type_argc: 1,
+                residual_inst_names: vec!["u32".into()],
+                ..GraphIdentity::default()
+            },
+        );
+        let binding = cc.fnaddr_binding_for_target(&target);
+        assert_eq!(binding.path, "core::ptr::write_bytes__inst_u32");
+        assert!(binding.symbolic);
+        assert_ne!(binding.addr, 0x100);
+        assert_ne!(binding.addr, 0x200);
+        assert_eq!(
+            symbolic_fnaddr_path_for_target(&target),
+            "core::ptr::write_bytes__inst_u32"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "names two graph instances")]
+    fn record_symbolic_fnaddr_identity_rejects_conflicting_graph_instances() {
+        let cc = CallControl::new();
+        let first = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(1),
+            instance_args: vec!["i64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        let second = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(1),
+            instance_args: vec!["u64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        cc.record_symbolic_fnaddr_identity("foreign::opaque", first);
+        cc.record_symbolic_fnaddr_identity("foreign::opaque", second);
+    }
+
+    #[test]
+    fn record_symbolic_fnaddr_identity_merges_cross_crate_same_instance() {
+        let cc = CallControl::new();
+        let first = GraphIdentity {
+            owner_artifact: "crate_a".into(),
+            decl: Some(10),
+            instance_args: vec!["u8".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        let second = GraphIdentity {
+            owner_artifact: "crate_b".into(),
+            decl: Some(20),
+            instance_args: vec!["u8".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
+        cc.record_symbolic_fnaddr_identity("ptr::eq__inst_u8", first);
+        cc.record_symbolic_fnaddr_identity("ptr::eq__inst_u8", second);
+        let recorded = cc.symbolic_identity_for_path("ptr::eq__inst_u8");
+        assert_eq!(recorded.owner_artifact, "crate_a");
+        assert_eq!(recorded.decl, Some(10));
+        assert_eq!(recorded.instance_args, ["u8"]);
+
+        let empty_a = GraphIdentity {
+            owner_artifact: "crate_a".into(),
+            decl: Some(30),
+            ..GraphIdentity::default()
+        };
+        let empty_b = GraphIdentity {
+            owner_artifact: "crate_b".into(),
+            decl: Some(40),
+            ..GraphIdentity::default()
+        };
+        cc.record_symbolic_fnaddr_identity("alloc::fmt::format", empty_a);
+        cc.record_symbolic_fnaddr_identity("alloc::fmt::format", empty_b);
+        let recorded = cc.symbolic_identity_for_path("alloc::fmt::format");
+        assert_eq!(recorded.owner_artifact, "crate_a");
+        assert_eq!(recorded.decl, Some(30));
+        assert!(recorded.instance_args.is_empty());
     }
 
     #[test]
@@ -42237,9 +43041,10 @@ mod tests {
             name: "call".to_string(),
             receiver_root: Some("closure#1".to_string()),
             resolved_path: Some(free_path.clone()),
-            fun_decl_id: Some(21),
+            fun_decl_id: None,
             branch_payloads: None,
-        };
+        }
+        .with_fun_decl_id(21);
         assert_eq!(
             cc.target_to_path(&free_call),
             Some(free_path.clone()),
@@ -42249,9 +43054,10 @@ mod tests {
             name: "call_once".to_string(),
             receiver_root: Some("closure#12".to_string()),
             resolved_path: Some(owned_path.clone()),
-            fun_decl_id: Some(22),
+            fun_decl_id: None,
             branch_payloads: None,
-        };
+        }
+        .with_fun_decl_id(22);
         assert_eq!(
             cc.target_to_path(&owned_call),
             Some(owned_path.clone()),
@@ -42633,9 +43439,10 @@ mod tests {
                     name: "call".to_string(),
                     receiver_root: Some("closure#1".to_string()),
                     resolved_path: Some(nested.clone()),
-                    fun_decl_id: Some(11),
+                    fun_decl_id: None,
                     branch_payloads: None,
-                },
+                }
+                .with_fun_decl_id(11),
             ),
         );
         cc.register_function_graph(

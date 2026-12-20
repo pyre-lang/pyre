@@ -413,3 +413,11 @@ mod tests {
         assert_eq!(arr.as_slice(), &[0.0, 2.0, 3.0, 4.0, 5.0]);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__float_array.rs"
+    ));
+}

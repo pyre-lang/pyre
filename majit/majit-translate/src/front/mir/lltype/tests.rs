@@ -14348,11 +14348,11 @@ fn assert_unsize_dyn_call_is_direct(
                     target:
                         CallTarget::FunctionPath {
                             segments,
-                            fun_decl_id: Some(id),
+                            fun_decl_id: Some(decl),
                             ..
                         },
                     ..
-                } if *id == fun_decl_id
+                } if decl.id == fun_decl_id
                     && segments.last().map(String::as_str) == Some(method_leaf) =>
                 {
                     direct += 1;
@@ -14361,11 +14361,11 @@ fn assert_unsize_dyn_call_is_direct(
                     target:
                         CallTarget::Method {
                             name,
-                            fun_decl_id: Some(id),
+                            fun_decl_id: Some(decl),
                             ..
                         },
                     ..
-                } if *id == fun_decl_id && name == method_leaf => {
+                } if decl.id == fun_decl_id && name == method_leaf => {
                     direct += 1;
                 }
                 OpKind::FieldRead { field, .. } if field.name.starts_with("method_") => {
@@ -17067,12 +17067,8 @@ fn first_call_binding(graph: &crate::model::FunctionGraph) -> (Option<u64>, Vec<
             continue;
         };
         return match target {
-            CallTarget::Method {
-                resolved_path,
-                fun_decl_id,
-                ..
-            } => (
-                *fun_decl_id,
+            CallTarget::Method { resolved_path, .. } => (
+                target.fun_decl_id(),
                 resolved_path
                     .as_ref()
                     .map(|path| path.segments.clone())
@@ -17081,10 +17077,9 @@ fn first_call_binding(graph: &crate::model::FunctionGraph) -> (Option<u64>, Vec<
             CallTarget::FunctionPath {
                 segments,
                 resolved_path,
-                fun_decl_id,
                 ..
             } => (
-                *fun_decl_id,
+                target.fun_decl_id(),
                 resolved_path
                     .as_ref()
                     .map(|path| path.segments.clone())
@@ -22988,13 +22983,13 @@ fn str_key_hasher_write_returns_the_hasher_word() {
                 paths.push(resolved.segments.clone());
             }
             let mut lifted_body = None;
-            if let Some(id) = *fun_decl_id
+            if let Some(decl) = fun_decl_id
                 && llbc
-                    .fn_by_id(id)
+                    .fn_by_id(decl.id)
                     .is_some_and(|fd| fd.has_unstructured_body())
                 && let Ok(callee_graph) = crate::test_support::lower_fun_decl_id_with_static_addrs(
                     &llbc,
-                    id,
+                    decl.id,
                     crate::HostStaticAddrs::default(),
                 )
             {
@@ -23202,7 +23197,10 @@ fn integer_newtype_inherent_get_is_a_direct_call() {
                     ..
                 },
             ..
-        } => segments.last().map(String::as_str) == Some("get") && *fun_decl_id == Some(1),
+        } => {
+            segments.last().map(String::as_str) == Some("get")
+                && fun_decl_id.as_ref().map(|decl| decl.id) == Some(1)
+        }
         _ => false,
     });
     assert!(

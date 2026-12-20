@@ -8,6 +8,8 @@ description = "JIT compiler integration for pyre interpreter"
 
 [features]
 default = ["dynasm", "prepass", "pyre-module", "prepass-module"]
+# Owner-module fnaddr adapters. pyre-jit-trace does not enable this (cycle).
+fnaddr-publication = []
 # The binary links `pyre-module`; the prepass then translates its modules too.
 pyre-module = ["pyre-jit-trace/pyre-module"]
 # Cache-only restore mode for `pyre-jit-trace`: restores pre-built generated

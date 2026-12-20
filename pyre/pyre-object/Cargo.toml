@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Python object model for pyre interpreter"
 
 [features]
+# Enabled by pyre-jit-trace so owner-module fnaddr adapters compile.
+fnaddr-publication = []
 # Collect on every allocation. Forwarded so list/object rooting tests can run
 # under the same gate as `pyre-jit`.
 gc_stress = ["majit-gc/gc_stress"]

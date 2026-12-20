@@ -554,6 +554,27 @@ fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
     }
 }
 
+#[test]
+fn rust_vec_as_len_helper_segments_match_the_rvec_path() {
+    let expected: Vec<String> = majit_ir::rvec::VEC_AS_LEN
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    assert_eq!(super::rust_vec_as_len_helper_segments(), expected);
+}
+
+#[test]
+fn native_kind_none_vec_spelling_matches_header_vecs() {
+    assert!(super::native_kind_none_vec_spelling("Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("*mut Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("&mut Vec<u8>"));
+    assert!(super::native_kind_none_vec_spelling("alloc::vec::Vec<u8>"));
+    assert!(!super::native_kind_none_vec_spelling("[u8]"));
+    assert!(!super::native_kind_none_vec_spelling("&mut [u8]"));
+    assert!(!super::native_kind_none_vec_spelling("Vec<usize>"));
+    assert!(!super::native_kind_none_vec_spelling("Vec<String>"));
+}
+
 /// `Vec<&str>::new()` (`fill_user_function_args` `missing_positional` /
 /// `missing_kwonly`) is `ll_vec_newemptylist_r`: the item is a one-word
 /// STR view, so the constructor is the Ref-bank empty header, not a

@@ -393,3 +393,11 @@ pub extern "C" fn compares_by_identity_hooked(w_type: PyObjectRef) -> bool {
         None => false,
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__dict_eq_hook.rs"
+    ));
+}

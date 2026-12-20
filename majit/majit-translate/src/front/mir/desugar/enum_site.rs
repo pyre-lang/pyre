@@ -14,14 +14,14 @@ fn partial_eq_eq_ne_leaf(
     owner_path: &[&str],
     owner_leaf: &str,
 ) -> Option<&'static str> {
-    let from_path = if fmt_path_ends_with_owner_method(
+    let from_path = if call_path_ends_with_owner_method(
         segments,
         owner_path,
         &["core", "cmp", "PartialEq"],
         "eq",
     ) {
         Some("eq")
-    } else if fmt_path_ends_with_owner_method(
+    } else if call_path_ends_with_owner_method(
         segments,
         owner_path,
         &["core", "cmp", "PartialEq"],
@@ -38,12 +38,21 @@ fn partial_eq_eq_ne_leaf(
     let from_method = method_hint.and_then(|(owner, name, trait_identity)| {
         let identity = trait_identity.as_ref()?;
         (owner == owner_leaf
-            && matches!(name.as_str(), "eq" | "ne")
+            && matches!(
+                crate::front::clause_spec::template_callable_leaf(name),
+                "eq" | "ne"
+            )
             && trait_impl_identity_names_trait(
                 &format!("<impl {identity}>"),
                 &["core", "cmp", "PartialEq"],
             ))
-        .then_some(if name == "ne" { "ne" } else { "eq" })
+        .then_some(
+            if crate::front::clause_spec::template_callable_leaf(name) == "ne" {
+                "ne"
+            } else {
+                "eq"
+            },
+        )
     });
     from_path.or(from_method)
 }
@@ -1478,7 +1487,7 @@ impl<'a> Lowering<'a> {
                 result_ty,
             });
         };
-        if name != "branch" {
+        if crate::front::clause_spec::template_callable_leaf(name) != "branch" {
             return Ok(OpKind::Call {
                 target,
                 args,

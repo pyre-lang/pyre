@@ -1586,6 +1586,7 @@ crate::register_dyn_impl_vtable!(
 /// directly — kept for `celldict::tests` plus a handful of legacy
 /// callers, but the canonical surface going forward is the
 /// trait dispatch below.
+#[majit_macros::icf_distinct_methods]
 impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Module
@@ -2118,4 +2119,12 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__celldict.rs"
+    ));
 }

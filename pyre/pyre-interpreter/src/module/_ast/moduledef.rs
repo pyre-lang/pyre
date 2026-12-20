@@ -1728,3 +1728,8 @@ pub fn register_module(mut ns: pyre_object::PyObjectRef) -> Result<(), crate::Py
     );
     Ok(())
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(env!("MAJIT_FNADDR_PUBLICATION_DIR"), "/pyre_interpreter__module___ast__moduledef.rs"));
+}

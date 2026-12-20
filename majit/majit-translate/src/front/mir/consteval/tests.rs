@@ -4789,9 +4789,11 @@ fn assert_oncelock_usize_get_leaves_the_call(graph: &crate::model::FunctionGraph
         "OnceLock<usize>::get must stay a Call: {graph:?}"
     );
     assert!(
-        call_paths_in(graph)
-            .iter()
-            .any(|segments| segments.last().map(String::as_str) == Some("get")),
+        call_paths_in(graph).iter().any(|segments| {
+            segments.last().is_some_and(|leaf| {
+                crate::front::clause_spec::template_callable_leaf(leaf) == "get"
+            })
+        }),
         "OnceLock::get Call must stay: {graph:?}"
     );
 }
@@ -4891,9 +4893,11 @@ fn app_hooks_ptr_once_lock_get_leaves_the_call_without_chosen_layout() {
         "must not fold without chosen offsets: {graph:?}"
     );
     assert!(
-        call_paths_in(&graph)
-            .iter()
-            .any(|segments| segments.last().map(String::as_str) == Some("get")),
+        call_paths_in(&graph).iter().any(|segments| {
+            segments.last().is_some_and(|leaf| {
+                crate::front::clause_spec::template_callable_leaf(leaf) == "get"
+            })
+        }),
         "OnceLock::get Call must stay: {graph:?}"
     );
 }
@@ -5556,9 +5560,11 @@ fn oncelock_fn_get_value_offset_without_chosen_field_offsets() {
         "must not fold without chosen offsets: {graph:?}"
     );
     assert!(
-        call_paths_in(&graph)
-            .iter()
-            .any(|segments| segments.last().map(String::as_str) == Some("get")),
+        call_paths_in(&graph).iter().any(|segments| {
+            segments.last().is_some_and(|leaf| {
+                crate::front::clause_spec::template_callable_leaf(leaf) == "get"
+            })
+        }),
         "OnceLock::get Call must stay: {graph:?}"
     );
 }

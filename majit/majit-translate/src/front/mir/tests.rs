@@ -4336,7 +4336,9 @@ pub(in crate::front::mir) fn window_call_leafs(graph: &crate::model::FunctionGra
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.last().cloned(),
+            } => segments
+                .last()
+                .map(|leaf| crate::front::clause_spec::template_callable_leaf(leaf).to_string()),
             _ => None,
         })
         .collect()
@@ -4545,8 +4547,9 @@ fn window_f3_mut_slice_reborrow_is_list_to_window() {
     );
 }
 
-/// B1: `Vec<u8>` reborrowed into a `&[u8]` window dest is LIST→WINDOW
-/// via `rgc.nonmoving_raw_ptr_for_resizable_list`, never `FieldRead "buf"`.
+/// B1: `Vec<u8>` reborrowed into a `&[u8]` window dest is
+/// `(ll_vec_as_ptr, ll_vec_as_len)` (`rlist.py` `ll_items` / `ll_length`),
+/// never `FieldRead "buf"` and never `arraylen_gc` on the Vec header.
 #[test]
 fn window_vec_u8_as_slice_is_list_to_window() {
     use crate::model::OpKind;
@@ -4599,14 +4602,44 @@ fn window_vec_u8_as_slice_is_list_to_window() {
         }}
     });
     let llbc = window_llbc(vec![vec_decl], vec![caller, as_slice]);
+    let recv: TyRef = serde_json::from_value(vec_ref.clone()).expect("vec_ref");
+    assert!(
+        super::tyref_is_native_kind_none_vec(&recv, &llbc),
+        "as_slice recv ast={} type0={:?} u8_list={} kind={:?} string={} class={:?}",
+        super::tyref_to_ast_string(&recv, &llbc),
+        llbc.type_by_id(0)
+            .map(|td| td.item_meta.name_path_str().to_string()),
+        super::tyref_is_u8_list(&recv, &llbc),
+        super::tyref_rust_vec_item_kind(&recv, &llbc),
+        super::tyref_is_by_value_vec_string(&recv, &llbc),
+        super::tyref_input_class_root(&recv, &llbc, super::no_tombstoned_leaves(), None),
+    );
     let graph = crate::test_support::lower_function(&llbc, "window_vec_u8_as_slice")
         .expect("lower Vec<u8> as_slice");
     let leafs = window_call_leafs(&graph);
     assert!(
-        leafs.iter().any(|leaf| {
-            leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
-        }),
-        "Vec<u8> as_slice is nonmoving_raw_ptr_for_resizable_list; leafs={leafs:?} graph={}",
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "Vec<u8> as_slice pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "Vec<u8> as_slice length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
+        "Vec<u8> as_slice must not use CHAR-list __len / getarraysize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "Vec<u8> as_slice must not ArrayLen the header; graph={}",
         graph.dump()
     );
     let buf_field = window_graph_ops(&graph).iter().any(|op| {
@@ -4628,6 +4661,355 @@ fn window_vec_u8_as_slice_is_list_to_window() {
     assert!(
         !leafs.iter().any(|leaf| leaf == "as_slice"),
         "Vec<u8> as_slice is identity, not a residual call; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `&*v` of `v: *mut Vec<u8>` into a `&[u8]` dest reads `VEC_LEN_WORD`
+/// (`ll_vec_as_len`), never `arraylen_gc` / `getarraysize`.
+#[test]
+fn window_mut_vec_u8_deref_reads_header_len() {
+    use crate::model::OpKind;
+
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &vec_ptr),
+            "Deref"
+        ]}),
+        &vec_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_mut_vec_u8_deref"], true),
+        "signature": {"is_unsafe": true, "inputs": [vec_ptr], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &shared),
+                window_local(1, &vec_ptr)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &shared),
+                        {"Ref": {"place": deref, "kind": "Shared", "ptr_metadata": null}}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "window_mut_vec_u8_deref")
+        .expect("lower &* *mut Vec<u8>");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "*mut Vec<u8> deref pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "*mut Vec<u8> deref length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
+        "*mut Vec<u8> deref must not use getarraysize / __len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "*mut Vec<u8> deref must not ArrayLen the header; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !window_has_join_chars(&graph),
+        "*mut Vec<u8> deref is a list-to-window borrow; graph={}",
+        graph.dump()
+    );
+}
+
+/// `w_array_bytes` shape: `(*a).data` (`*mut Vec<u8>`), `Vec::as_slice` /
+/// `deref` (`&[u8]` local 5), `&*Local 5` (`Local 0 = &[u8]`), `Return`.
+/// Both `Local 5` and `Local 0` propagate `list_view_native_vec` so return
+/// window conversion reads `(ll_vec_as_ptr, ll_vec_as_len)`, never `getarraysize`.
+#[test]
+fn window_field_mut_vec_u8_deref_call_reads_header_len() {
+    use crate::model::OpKind;
+
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let vec_ref_shared = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let array_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let array_ref = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let array_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "Array"], false),
+        "kind": {"Struct": [{
+            "span": window_span(),
+            "name": "data",
+            "ty": vec_ptr.clone()
+        }]}
+    });
+    let (unwind, _ret) = window_unwind_and_return_blocks();
+    let as_slice = window_opaque_fun(
+        1,
+        &["alloc", "vec", "<Impl>", "as_slice"],
+        vec![vec_ref_shared.clone()],
+        shared.clone(),
+    );
+    let field_data = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [
+                    window_place(serde_json::json!({"Local": 1}), &array_ref),
+                    "Deref"
+                ]}),
+                &array_ty,
+            ),
+            {"Field": [{"Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}}, 0]}
+        ]}),
+        &vec_ptr,
+    );
+    let deref_data = window_place(
+        serde_json::json!({"Projection": [field_data, "Deref"]}),
+        &vec_ty,
+    );
+    let reborrow_ret = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 2}), &shared),
+            "Deref"
+        ]}),
+        &serde_json::json!({"Slice": window_u8()}),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_field_mut_vec_u8_deref_call"], true),
+        "signature": {"is_unsafe": true, "inputs": [array_ref], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &shared),
+                window_local(1, &array_ref),
+                window_local(2, &shared),
+                window_local(3, &vec_ref_shared),
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 3}), &vec_ref_shared),
+                            {"Ref": {"place": deref_data, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 3}), &vec_ref_shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 2}), &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &shared),
+                            {"Ref": {"place": reborrow_ret, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl, array_decl], vec![caller, as_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "window_field_mut_vec_u8_deref_call")
+        .expect("lower &* deref((*a).data)");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "w_array_bytes shape pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "w_array_bytes shape length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
+        "w_array_bytes shape must not use __len / getarraysize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "w_array_bytes shape must not ArrayLen the header; graph={}",
+        graph.dump()
+    );
+}
+
+/// Owned by-value `Vec<u8>` local borrowed into `&[u8]` (`BytesIO::read`
+/// passing `&this.read_bytes(size)`) is a 16-byte GC `ListRepr`:
+/// `(__majit_nonmoving_raw_ptr_for_resizable_list, __len)`, never
+/// `ll_vec_as_ptr` or `ll_vec_as_len`.
+#[test]
+fn window_by_value_vec_u8_borrow_uses_gc_list_repr() {
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ref_shared = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let (unwind, _ret) = window_unwind_and_return_blocks();
+    let make_vec = window_opaque_fun(1, &["fixture", "make_vec_u8"], vec![], vec_ty.clone());
+    let as_slice = window_opaque_fun(
+        2,
+        &["alloc", "vec", "<Impl>", "as_slice"],
+        vec![vec_ref_shared.clone()],
+        shared.clone(),
+    );
+    let reborrow_ret = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 3}), &shared),
+            "Deref"
+        ]}),
+        &serde_json::json!({"Slice": window_u8()}),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_by_value_vec_u8_borrow"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &shared),
+                window_local(1, &vec_ty),
+                window_local(2, &vec_ref_shared),
+                window_local(3, &shared),
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": []
+                    }, "dest": window_place(serde_json::json!({"Local": 1}), &vec_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &vec_ref_shared),
+                            {"Ref": {
+                                "place": window_place(serde_json::json!({"Local": 1}), &vec_ty),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 2}), &vec_ref_shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &shared),
+                            {"Ref": {"place": reborrow_ret, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller, make_vec, as_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "window_by_value_vec_u8_borrow")
+        .expect("lower borrow of by-value Vec<u8>");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs
+            .iter()
+            .any(|leaf| leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST),
+        "by-value Vec<u8> borrow pointer is __majit_nonmoving_raw_ptr_for_resizable_list; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "__len"),
+        "by-value Vec<u8> borrow length is __len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| matches!(leaf.as_str(), "ll_vec_as_ptr" | "ll_vec_as_len")),
+        "by-value Vec<u8> borrow must never call ll_vec_as_ptr / ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
 }
@@ -6767,7 +7149,7 @@ fn window_param_to_vec_is_ll_charpsize2uintlist() {
                         .filter_map(LinkArg::as_variable)
                         .cloned()
                         .collect::<Vec<_>>(),
-                    *fun_decl_id,
+                    fun_decl_id.as_ref().map(|decl| decl.id),
                     result_ty.clone(),
                 ))
             }
@@ -15480,6 +15862,25 @@ fn std_extern_call_fixture(
     std_extern_call_fixture_with_types(caller_name, callee_name, arg_tys, dest_ty, vec![])
 }
 
+fn std_extern_call_fixture_with_const_arg(
+    caller_name: &str,
+    callee_name: &[&str],
+    arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    const_arg: (usize, serde_json::Value),
+) -> Llbc {
+    std_extern_call_fixture_with_types_traits_and_const_args(
+        caller_name,
+        callee_name,
+        arg_tys,
+        dest_ty,
+        vec![],
+        Vec::new(),
+        Vec::new(),
+        &[const_arg],
+    )
+}
+
 pub(in crate::front::mir) fn std_extern_call_fixture_with_types(
     caller_name: &str,
     callee_name: &[&str],
@@ -15524,6 +15925,28 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
     type_decls: Vec<serde_json::Value>,
     trait_decls: Vec<serde_json::Value>,
     trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
+    std_extern_call_fixture_with_types_traits_and_const_args(
+        caller_name,
+        callee_name,
+        arg_tys,
+        dest_ty,
+        type_decls,
+        trait_decls,
+        trait_impls,
+        &[],
+    )
+}
+
+fn std_extern_call_fixture_with_types_traits_and_const_args(
+    caller_name: &str,
+    callee_name: &[&str],
+    arg_tys: &[serde_json::Value],
+    dest_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+    const_args: &[(usize, serde_json::Value)],
 ) -> Llbc {
     let span = || {
         serde_json::json!({
@@ -15577,7 +16000,7 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
             "ty": ty
         }));
     }
-    let call_args: Vec<serde_json::Value> = arg_tys
+    let mut call_args: Vec<serde_json::Value> = arg_tys
         .iter()
         .enumerate()
         .map(|(i, ty)| {
@@ -15586,6 +16009,9 @@ pub(in crate::front::mir) fn std_extern_call_fixture_with_types_and_traits(
             })
         })
         .collect();
+    for (i, operand) in const_args {
+        call_args[*i] = operand.clone();
+    }
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta(&["fixture", caller_name], true),
@@ -15855,7 +16281,9 @@ pub(in crate::front::mir) fn call_leafs(ops: &[&SpaceOperation]) -> Vec<String> 
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.last().cloned(),
+            } => segments
+                .last()
+                .map(|leaf| crate::front::clause_spec::template_callable_leaf(leaf).to_string()),
             _ => None,
         })
         .collect()
@@ -20151,15 +20579,24 @@ fn fn_item_call_once_keeps_fndef_type_argument() {
     let graph = crate::test_support::lower_function(&llbc, "call_once_fndef")
         .expect("lower FnOnce::call_once of a generic FnDef");
     let ops = graph_ops(&graph);
-    let leafs = call_leafs(&ops);
+    let raw_leafs: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str),
+            _ => None,
+        })
+        .collect();
     assert!(
-        leafs
+        raw_leafs
             .iter()
             .any(|leaf| leaf.contains("__inst_") && leaf.contains("i64")),
         "FnDef type argument must stay on the rewritten call; ops={ops:?}"
     );
     assert!(
-        !leafs.iter().any(|leaf| *leaf == "call_once"),
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "call_once"),
         "a readable generic FnDef must unpack; ops={ops:?}"
     );
 }
@@ -20201,6 +20638,622 @@ fn user_trait_named_fn_once_is_not_retargeted() {
         )),
         "a user-defined FnOnce must not unpack into str::is_empty; ops={ops:?}"
     );
+}
+
+#[test]
+fn opaque_generic_instances_get_distinct_symbolic_fnaddrs_and_identities() {
+    use crate::codewriter::call::{symbolic_fnaddr_for_target, symbolic_fnaddr_path_for_target};
+    use crate::model::{CallTarget, OpKind};
+
+    let i64_ty = interior_i64();
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut opaque = interior_opaque(1, &["foreign", "opaque"], vec![t.clone()], t);
+    opaque["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let caller = interior_caller(
+        "call_two_instances",
+        2,
+        vec![i64_ty.clone(), u64_ty.clone()],
+        u64_ty.clone(),
+        vec![
+            interior_local(0, None, &u64_ty),
+            interior_local(1, Some("x"), &i64_ty),
+            interior_local(2, Some("y"), &u64_ty),
+            interior_local(3, Some("a"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &i64_ty))],
+                    interior_place(3, &i64_ty),
+                    1,
+                    3,
+                    vec![i64_ty.clone()],
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(2, &u64_ty))],
+                    interior_place(0, &u64_ty),
+                    2,
+                    3,
+                    vec![u64_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, opaque]);
+    let graph = lower_interior(&llbc, "call_two_instances");
+    let mut insts: Vec<(&CallTarget, String)> = Vec::new();
+    for op in graph_ops(&graph) {
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        let CallTarget::FunctionPath { segments, .. } = target else {
+            continue;
+        };
+        let leaf = segments.last().map(String::as_str).unwrap_or("");
+        if leaf != "opaque" && !leaf.starts_with("opaque__") {
+            continue;
+        }
+        assert_eq!(
+            segments.as_slice(),
+            ["foreign", "opaque"],
+            "opaque generic keeps the template path; graph={}",
+            graph.dump()
+        );
+        let path = symbolic_fnaddr_path_for_target(target);
+        if path.contains("opaque__inst_") {
+            insts.push((target, path));
+        }
+    }
+    assert_eq!(
+        insts.len(),
+        2,
+        "two opaque generic instances; graph={}",
+        graph.dump()
+    );
+    let paths: Vec<&str> = insts.iter().map(|(_, path)| path.as_str()).collect();
+    assert!(
+        paths.contains(&"foreign::opaque__inst_i64"),
+        "i64 instance path; paths={paths:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        paths.contains(&"foreign::opaque__inst_u64"),
+        "u64 instance path; paths={paths:?} graph={}",
+        graph.dump()
+    );
+    let addr0 = symbolic_fnaddr_for_target(insts[0].0);
+    let addr1 = symbolic_fnaddr_for_target(insts[1].0);
+    assert_ne!(paths[0], paths[1]);
+    assert_ne!(addr0, addr1);
+    let crate_name = llbc.crate_name();
+    for (target, path) in &insts {
+        let identity = target.graph_identity();
+        assert_eq!(identity.owner_artifact, crate_name, "path={path}");
+        assert_eq!(identity.decl, Some(1), "path={path}");
+        assert_eq!(identity.instance_type_argc, 1, "path={path}");
+        assert_eq!(identity.synthetic, None, "path={path}");
+        if path.ends_with("opaque__inst_i64") {
+            assert_eq!(identity.instance_args, ["i64"]);
+            assert_eq!(identity.residual_inst_names, ["i64"]);
+        } else {
+            assert_eq!(identity.instance_args, ["u64"]);
+            assert_eq!(identity.residual_inst_names, ["u64"]);
+        }
+    }
+}
+
+#[test]
+fn opaque_foreign_eq_and_box_new_use_call_instance_identity() {
+    use crate::runtime_names::artifacts::{INTERPRETER_ULLBC, OBJECT_ULLBC};
+
+    let Some(object) = crate::test_support::load_ullbc_if_present(OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interp) = crate::test_support::load_ullbc_if_present(INTERPRETER_ULLBC) else {
+        return;
+    };
+    let slice_u8 = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    let eq_generics = serde_json::json!({
+        "regions": [],
+        "types": [slice_u8.clone(), slice_u8],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let eq_fd = object
+        .iter_fun_decls()
+        .find(|fd| {
+            fd.item_meta
+                .name_path_str()
+                .ends_with("cmp::impls::<Impl>::eq")
+        })
+        .expect("pyre_object FunDecl core::cmp::impls::<Impl>::eq");
+    let eq_names = crate::front::clause_spec::residual_inst_type_names(&eq_generics, object)
+        .expect("eq instance type names");
+    let eq_refs: Vec<&str> = eq_names.iter().map(String::as_str).collect();
+    let eq_leaf = format!(
+        "eq{}",
+        majit_ir::helper_fnaddr::residual_inst_suffix(&eq_refs)
+    );
+    let eq_harvest = eq_fd.item_meta.name_path_str();
+    let eq_parent = eq_harvest.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
+    let eq_path = format!("{eq_parent}::{eq_leaf}");
+    assert!(
+        eq_path == "core::cmp::impls::<Impl>::eq__inst__Bu8_E__Bu8_E"
+            || eq_path == "cmp::impls::<Impl>::eq__inst__Bu8_E__Bu8_E",
+        "eq harvest instance path; got {eq_path}"
+    );
+    let eq_spec = super::spec_segments(object, eq_fd, &eq_leaf).join("::");
+    assert!(
+        eq_spec.contains("eq__inst__Bu8_E__Bu8_E"),
+        "spec_segments keeps the instance leaf; got {eq_spec}"
+    );
+    let eq_identity = super::graph_identity_of_fun_decl_for_call(object, eq_fd, &eq_generics);
+    assert_eq!(eq_identity.owner_artifact, "pyre_object");
+    assert_eq!(eq_identity.decl, Some(eq_fd.def_id));
+    assert_eq!(eq_identity.instance_args, ["[u8]", "[u8]"]);
+    assert_eq!(eq_identity.residual_inst_names, eq_names);
+    assert_eq!(eq_identity.synthetic, None);
+
+    let prefix = interp
+        .iter_type_decls()
+        .find(|td| {
+            td.item_meta
+                .name_path_str()
+                .ends_with("pyframe::GcFramePrefix")
+        })
+        .expect("GcFramePrefix TypeDecl");
+    let prefix_ty = serde_json::json!({
+        "Adt": {
+            "id": prefix.def_id,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let box_generics = serde_json::json!({
+        "regions": [],
+        "types": [prefix_ty],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let box_fd = interp
+        .iter_fun_decls()
+        .find(|fd| {
+            let path = fd.item_meta.name_path_str();
+            path.ends_with("boxed::<Impl>::new")
+                || path.ends_with("boxed::Box::new")
+                || (path.contains("boxed") && path.ends_with("::new"))
+        })
+        .expect("pyre_interpreter FunDecl alloc::boxed::<Impl>::new");
+    let box_names = crate::front::clause_spec::residual_inst_type_names(&box_generics, interp)
+        .expect("Box::new instance type names");
+    let box_refs: Vec<&str> = box_names.iter().map(String::as_str).collect();
+    let box_leaf = format!(
+        "new{}",
+        majit_ir::helper_fnaddr::residual_inst_suffix(&box_refs)
+    );
+    let box_harvest = box_fd.item_meta.name_path_str();
+    let box_parent = box_harvest.rsplit_once("::").map(|(p, _)| p).unwrap_or("");
+    let box_path = format!("{box_parent}::{box_leaf}");
+    assert!(
+        box_path.contains("new__inst_pyre__interpreter_Cpyframe_CGcFramePrefix"),
+        "Box::new harvest instance path; got {box_path}"
+    );
+    let box_spec = super::spec_segments(interp, box_fd, &box_leaf).join("::");
+    assert!(
+        box_spec.contains("new__inst_pyre__interpreter_Cpyframe_CGcFramePrefix")
+            || box_path == "boxed::Box::new__inst_pyre__interpreter_Cpyframe_CGcFramePrefix"
+            || box_path == "alloc::boxed::Box::new__inst_pyre__interpreter_Cpyframe_CGcFramePrefix",
+        "Box::new instance path; harvest={box_path} spec={box_spec}"
+    );
+    let box_identity = super::graph_identity_of_fun_decl_for_call(interp, box_fd, &box_generics);
+    assert_eq!(box_identity.owner_artifact, "pyre_interpreter");
+    assert_eq!(box_identity.decl, Some(box_fd.def_id));
+    assert_eq!(
+        box_identity.instance_args,
+        ["pyre_interpreter::pyframe::GcFramePrefix"]
+    );
+    assert_eq!(box_identity.synthetic, None);
+    assert_eq!(box_identity.residual_inst_names, box_names);
+}
+
+#[test]
+fn opaque_instance_leaf_keeps_template_matchers_working() {
+    use crate::model::OpKind;
+
+    assert_eq!(
+        crate::front::clause_spec::template_callable_leaf("eq__inst__Bu8_E__Bu8_E"),
+        "eq"
+    );
+    let str_ty = serde_json::json!({"Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let mut eq = interior_opaque(
+        1,
+        &["core", "cmp", "impls", "<Impl>", "eq"],
+        vec![str_ty.clone(), str_ty.clone()],
+        bool_ty.clone(),
+    );
+    eq["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [
+            {"index": 0, "name": "A"},
+            {"index": 1, "name": "B"}
+        ],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let slice_u8 = serde_json::json!({
+        "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
+    });
+    let caller = interior_caller(
+        "eq_byte_view",
+        2,
+        vec![str_ty.clone(), str_ty.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("lhs"), &str_ty),
+            interior_local(2, Some("rhs"), &str_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &str_ty)),
+                        interior_copy(interior_place(2, &str_ty)),
+                    ],
+                    interior_place(0, &bool_ty),
+                    1,
+                    2,
+                    vec![slice_u8.clone(), slice_u8],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, eq]);
+    let graph = lower_interior(&llbc, "eq_byte_view");
+    let eq_ops: Vec<_> = graph_ops(&graph)
+        .into_iter()
+        .filter(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq"))
+        .collect();
+    assert_eq!(
+        eq_ops.len(),
+        1,
+        "blanket PartialEq eq__inst__Bu8_E__Bu8_E still emits BinOp(eq); graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn opaque_generic_keeps_host_env_jit_isconstant_unspecialized() {
+    use crate::model::OpKind;
+
+    let i64_ty = interior_i64();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut isconstant =
+        interior_opaque(1, &["jit", "isconstant"], vec![t.clone()], bool_ty.clone());
+    isconstant["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let caller = interior_caller(
+        "probe_isconstant",
+        1,
+        vec![i64_ty.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("x"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &i64_ty))],
+                    interior_place(0, &bool_ty),
+                    1,
+                    2,
+                    vec![i64_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, isconstant]);
+    let graph = lower_interior(&llbc, "probe_isconstant");
+    let calls: Vec<Vec<String>> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(segments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .any(|segs| segs.as_slice() == ["jit", "isconstant"]),
+        "jit.isconstant stays unspecialized; calls={calls:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|segs| segs.last().is_none_or(|leaf| !leaf.contains("__inst_"))),
+        "host_env jit callees must not mint __inst_; calls={calls:?}"
+    );
+}
+
+#[test]
+fn opaque_generic_core_ptr_eq_keeps_template_segments_and_rewrites_to_ptr_eq() {
+    use crate::codewriter::call::symbolic_fnaddr_path_for_target;
+    use crate::codewriter::jtransform::{GraphTransformConfig, Transformer};
+    use crate::codewriter::type_state::ConcreteType;
+    use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
+    use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+    let i64_ty = interior_i64();
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut eq = interior_opaque(
+        1,
+        &["core", "ptr", "eq"],
+        vec![t.clone(), t.clone()],
+        bool_ty.clone(),
+    );
+    eq["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let caller = interior_caller(
+        "probe_ptr_eq",
+        2,
+        vec![i64_ty.clone(), i64_ty.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("a"), &i64_ty),
+            interior_local(2, Some("b"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &i64_ty)),
+                        interior_copy(interior_place(2, &i64_ty)),
+                    ],
+                    interior_place(0, &bool_ty),
+                    1,
+                    2,
+                    vec![i64_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("fixture", vec![], vec![caller, eq]);
+    let graph = lower_interior(&llbc, "probe_ptr_eq");
+    let mut eq_targets = Vec::new();
+    for op in graph_ops(&graph) {
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        let CallTarget::FunctionPath { segments, .. } = target else {
+            continue;
+        };
+        if segments.as_slice() == ["core", "ptr", "eq"] {
+            eq_targets.push(target.clone());
+        }
+        assert!(
+            segments.last().is_none_or(|leaf| !leaf.contains("__inst_")),
+            "opaque generic keeps the template leaf; segments={segments:?} graph={}",
+            graph.dump()
+        );
+    }
+    assert_eq!(
+        eq_targets.len(),
+        1,
+        "one core::ptr::eq call; graph={}",
+        graph.dump()
+    );
+    let target = &eq_targets[0];
+    let identity = target.graph_identity();
+    assert_eq!(identity.decl, Some(1));
+    assert_eq!(identity.instance_args, ["i64"]);
+    assert_eq!(identity.instance_type_argc, 1);
+    assert_eq!(identity.residual_inst_names, ["i64"]);
+    assert_eq!(
+        symbolic_fnaddr_path_for_target(target),
+        "core::ptr::eq__inst_i64"
+    );
+    // Replay the lowered target on a startblock graph so Transformer
+    // sees template `segments` plus the call-site identity.
+    let mut rewrite_graph = FunctionGraph::new("probe_ptr_eq_rewrite");
+    let lhs = rewrite_graph
+        .push_op_var(
+            rewrite_graph.startblock,
+            OpKind::Input {
+                name: "haystack".into(),
+                ty: ValueType::Str,
+                class_root: None,
+                param: None,
+            },
+            true,
+        )
+        .unwrap();
+    let rhs = rewrite_graph
+        .push_op_var(
+            rewrite_graph.startblock,
+            OpKind::Input {
+                name: "needle".into(),
+                ty: ValueType::Str,
+                class_root: None,
+                param: None,
+            },
+            true,
+        )
+        .unwrap();
+    let result = rewrite_graph
+        .push_op_var(
+            rewrite_graph.startblock,
+            OpKind::Call {
+                target: target.clone(),
+                args: crate::model::call_args(vec![lhs.clone(), rhs.clone()]),
+                result_ty: ValueType::Int,
+            },
+            true,
+        )
+        .unwrap();
+    rewrite_graph.set_return(rewrite_graph.startblock, Some(result.clone()));
+    lhs.set_concretetype(Some(STRPTR.clone()));
+    rhs.set_concretetype(Some(STRPTR.clone()));
+    FunctionGraph::set_concretetype_of_inline(&result, ConcreteType::Signed);
+    let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&rewrite_graph);
+    let ops = &transformed.graph.block(rewrite_graph.startblock).operations;
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::BinOp { op: name, .. } if name == "ptr_eq")),
+        "Transformer rewrites template core::ptr::eq to ptr_eq: {ops:?}"
+    );
+}
+
+#[test]
+fn host_env_generic_with_local_body_mints_per_instance_residual_fnaddr() {
+    use crate::codewriter::call::symbolic_fnaddr_path_for_target;
+    use crate::model::CallTarget;
+
+    let t_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let mut malloc_fn = interior_caller(
+        "malloc_typed_managed",
+        1,
+        vec![t_var.clone()],
+        serde_json::json!({"RawPtr": [t_var, "Mut"]}),
+        vec![],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
+    malloc_fn["item_meta"]["name"] = serde_json::json!([
+        ident("pyre_object"),
+        ident("lltype"),
+        ident("malloc_typed_managed")
+    ]);
+    malloc_fn["generics"] = serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}],
+        "const_generics": [],
+        "trait_clauses": []
+    });
+    let td_a = type_decl_struct(
+        0,
+        &["pyre_object", "unicodeobject", "W_UnicodeObject"],
+        vec![],
+    );
+    let td_b = type_decl_struct(1, &["pyre_object", "celldict", "VersionTag"], vec![]);
+    let empty_gen = array_from_fn_empty_generics();
+    let ty_a = serde_json::json!({"Adt": {"id": 0, "generics": empty_gen}});
+    let ty_b = serde_json::json!({"Adt": {"id": 1, "generics": empty_gen}});
+    let ptr_a = serde_json::json!({"RawPtr": [ty_a, "Mut"]});
+    let ptr_b = serde_json::json!({"RawPtr": [ty_b, "Mut"]});
+    let caller = interior_caller(
+        "probe_malloc_instances",
+        2,
+        vec![ty_a.clone(), ty_b.clone()],
+        serde_json::json!("Unit"),
+        vec![
+            interior_local(0, None, &serde_json::json!("Unit")),
+            interior_local(1, Some("a"), &ty_a),
+            interior_local(2, Some("b"), &ty_b),
+            interior_local(3, Some("pa"), &ptr_a),
+            interior_local(4, Some("pb"), &ptr_b),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(1, &ty_a))],
+                    interior_place(3, &ptr_a),
+                    2,
+                    1,
+                    vec![ty_a.clone()],
+                ),
+            ),
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![interior_copy(interior_place(2, &ty_b))],
+                    interior_place(4, &ptr_b),
+                    2,
+                    2,
+                    vec![ty_b.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let llbc = llbc_with_types("pyre_object", vec![td_a, td_b], vec![caller, malloc_fn]);
+    let malloc_fd = llbc.fn_by_id(1).expect("malloc_typed_managed FunDecl");
+    let generics_a = serde_json::json!({"types": [ty_a]});
+    let generics_b = serde_json::json!({"types": [ty_b]});
+    let id_a = super::graph_identity_of_fun_decl_for_call(&llbc, malloc_fd, &generics_a);
+    let id_b = super::graph_identity_of_fun_decl_for_call(&llbc, malloc_fd, &generics_b);
+    assert_eq!(
+        id_a.residual_inst_names,
+        ["pyre_object::unicodeobject::W_UnicodeObject"]
+    );
+    assert_eq!(
+        id_b.residual_inst_names,
+        ["pyre_object::celldict::VersionTag"]
+    );
+    let t_a = CallTarget::function_path(["pyre_object", "lltype", "malloc_typed_managed"])
+        .with_graph_identity(id_a);
+    let t_b = CallTarget::function_path(["pyre_object", "lltype", "malloc_typed_managed"])
+        .with_graph_identity(id_b);
+    let p_a = symbolic_fnaddr_path_for_target(&t_a);
+    let p_b = symbolic_fnaddr_path_for_target(&t_b);
+    assert_ne!(
+        p_a, p_b,
+        "distinct instances must mint distinct symbolic paths"
+    );
+    assert!(p_a.contains("__inst_"), "{p_a}");
+    assert!(p_b.contains("__inst_"), "{p_b}");
 }
 
 fn array_from_fn_empty_generics() -> serde_json::Value {
@@ -25337,6 +26390,51 @@ fn raw_scalar_ptr_cast_beside_mut_bool_spill_lowers() {
 }
 
 #[test]
+fn ptr_write_of_constant_usize_is_a_raw_store() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Mut"]
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let unit = serde_json::json!({
+        "Adt": {"id": 0, "builtin": "Tuple", "generics": {
+            "regions": [], "types": [], "const_generics": [], "trait_refs": []
+        }}
+    });
+    let zero = serde_json::json!({
+        "Const": [
+            {"Integer": {"Unsigned": ["Usize", "0"]}},
+            usize_ty.clone()
+        ]
+    });
+    let llbc = std_extern_call_fixture_with_const_arg(
+        "write_usize_zero",
+        &["core", "ptr", "write"],
+        &[ptr_ty, usize_ty],
+        unit,
+        (1, zero),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "write_usize_zero")
+        .expect("lower ptr::write of 0usize");
+    let ops = graph_ops(&graph);
+    let word = crate::layout::target_word_size();
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore {
+                itemsize,
+                is_item_signed: false,
+                ..
+            } if *itemsize == word
+        )),
+        "ptr::write of 0usize must become RawStore; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops).iter().any(|leaf| *leaf == "write"),
+        "constant ptr::write must not residualize; ops={ops:?}"
+    );
+}
+
+#[test]
 fn ptr_write_lookalike_stays_residual() {
     let ptr_ty = serde_json::json!({
         "RawPtr": [{"Scalar": {"Integer": {"Signed": "I64"}}}, "Mut"]
@@ -25736,6 +26834,130 @@ fn vec_is_empty_is_container_len_eq_zero() {
             "Vec::is_empty must not residualize; ops={ops:?}"
         );
     }
+}
+
+/// `fn f(v: *mut Vec<u8> | &mut Vec<u8>) -> usize { (&*v).len() }` is
+/// `ll_vec_as_len` (`rlist.py` `ll_length` / `VEC_LEN_WORD`) retyped via
+/// `r_uint`; owned by-value `Vec<u8>` is GC `ListRepr` `__len`, never
+/// `ll_vec_as_len`.
+#[test]
+fn kind_none_vec_len_reads_header_len_word() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let vec_ty = vec_of(u8_ty);
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Mut"]});
+    let expected = super::rust_vec_as_len_helper_segments();
+    for (caller, recv) in [("mut_vec_u8_len", vec_ptr), ("ref_mut_vec_u8_len", vec_ref)] {
+        let llbc = std_extern_call_fixture_with_types(
+            caller,
+            &["alloc", "vec", "<Impl>", "len"],
+            &[recv],
+            usize_ty.clone(),
+            vec_type_decls(),
+        );
+        let graph = crate::test_support::lower_function(&llbc, caller).expect("lower Vec<u8>::len");
+        let ops = graph_ops(&graph);
+        let len_op = ops
+            .iter()
+            .find(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if *segments == expected
+                )
+            })
+            .unwrap_or_else(|| panic!("Vec<u8>::len must call ll_vec_as_len; ops={ops:?}"));
+        let (len_var, len_ty) = match &len_op.kind {
+            OpKind::Call { result_ty, .. } => (
+                len_op.result.as_ref().expect("ll_vec_as_len result"),
+                result_ty,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(*len_ty, ValueType::Int, "ll_vec_as_len is Int; ops={ops:?}");
+        let retyped = ops.iter().find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                result_ty,
+            } if segments.last().map(String::as_str) == Some("r_uint")
+                && args.first().and_then(LinkArg::as_variable) == Some(len_var) =>
+            {
+                assert_eq!(
+                    *result_ty,
+                    ValueType::Unsigned,
+                    "usize dest retypes ll_vec_as_len through r_uint; ops={ops:?}"
+                );
+                op.result.clone()
+            }
+            _ => None,
+        });
+        let retyped = retyped.unwrap_or_else(|| {
+            panic!("Vec<u8>::len must r_uint ll_vec_as_len to Unsigned; ops={ops:?}")
+        });
+        let stored: Vec<&Variable> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .flat_map(|link| &link.args)
+            .filter_map(LinkArg::as_variable)
+            .collect();
+        assert!(
+            stored.iter().any(|v| *v == &retyped),
+            "stored usize dest is the Unsigned r_uint word; stored={stored:?} retyped={retyped:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            stored.iter().all(|v| *v != len_var),
+            "stored usize dest must not be the Int ll_vec_as_len word; stored={stored:?} len={len_var:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+            "Vec<u8>::len must not ArrayLen the header; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if matches!(
+                    segments.last().map(String::as_str),
+                    Some("__len" | "getarraysize" | "ll_fixed_length")
+                )
+            )),
+            "Vec<u8>::len must not use getarraysize / __len; ops={ops:?}"
+        );
+        assert!(
+            !call_leafs(&ops).iter().any(|leaf| *leaf == "len"),
+            "Vec<u8>::len must not residualize; ops={ops:?}"
+        );
+    }
+
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_u8_len",
+        &["alloc", "vec", "<Impl>", "len"],
+        &[vec_ty],
+        usize_ty,
+        vec_type_decls(),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "vec_u8_len")
+        .expect("lower by-value Vec<u8>::len");
+    let ops = graph_ops(&graph);
+    let leafs = call_leafs(&ops);
+    assert!(
+        leafs.iter().any(|leaf| *leaf == "__len"),
+        "by-value Vec<u8>::len is __len; leafs={leafs:?} ops={ops:?}"
+    );
+    assert!(
+        !leafs.iter().any(|leaf| *leaf == "ll_vec_as_len"),
+        "by-value Vec<u8>::len must not read native ll_vec_as_len; leafs={leafs:?} ops={ops:?}"
+    );
 }
 
 #[test]
@@ -39850,6 +41072,203 @@ fn same_inst_leaf_from_two_modules_lowers_distinct_graphs() {
     assert_ne!(insts[0].fun_decl_id, insts[1].fun_decl_id);
 }
 
+/// Residual generic local-body free fn in a non-root module binds the
+/// FunDecl identity spelling (`FunctionDesc.cachedgraph` /
+/// `getfunctionptr(graph)`): crate + module + `leaf__inst_<types>`,
+/// with decl + owner_module_path + owner_source_file.
+#[test]
+fn residual_inst_call_site_uses_identity_spelling_and_fundecl_placement() {
+    let llbc = residual_inst_mod_a_lookup_llbc();
+    let program = super::build_semantic_program_from_llbc(&llbc)
+        .expect("build residual inst identity fixture");
+    let residual = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.name
+                .rsplit("::")
+                .next()
+                .is_some_and(|leaf| leaf == "lookup__inst_i64")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "residual lookup__inst_i64 graph; names={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        residual.call_segments.as_slice(),
+        ["fixture", "mod_a", "lookup__inst_i64"]
+    );
+    let caller = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.name
+                .rsplit("::")
+                .next()
+                .is_some_and(|leaf| leaf == "call_lookup")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "caller call_lookup; names={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let mut inst_calls = Vec::new();
+    for op in graph_ops(caller.graph()) {
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        let CallTarget::FunctionPath { segments, .. } = target else {
+            continue;
+        };
+        if segments
+            .last()
+            .is_some_and(|leaf| leaf.contains("lookup__inst_"))
+        {
+            inst_calls.push(target);
+        }
+    }
+    assert_eq!(
+        inst_calls.len(),
+        1,
+        "one residual lookup__inst_ call; names={:?} graph={}",
+        program
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        caller.graph().dump()
+    );
+    let target = inst_calls[0];
+    let CallTarget::FunctionPath {
+        segments,
+        resolved_path,
+        ..
+    } = target
+    else {
+        panic!(
+            "residual call is FunctionPath; graph={}",
+            caller.graph().dump()
+        );
+    };
+    assert_eq!(
+        segments.as_slice(),
+        ["fixture", "mod_a", "lookup__inst_i64"]
+    );
+    let resolved = resolved_path
+        .as_ref()
+        .expect("FunDecl identity resolved_path");
+    assert_eq!(
+        resolved.segments.as_slice(),
+        ["fixture", "mod_a", "lookup__inst_i64"]
+    );
+    let identity = target.graph_identity();
+    assert_eq!(identity.decl, Some(0));
+    assert_eq!(
+        identity.owner_module_path.as_deref(),
+        Some(["fixture".to_string(), "mod_a".to_string()].as_slice())
+    );
+    assert_eq!(identity.owner_source_file.as_deref(), Some("src/mod_a.rs"));
+    assert_eq!(identity.owner_artifact, "fixture");
+}
+
+fn residual_inst_mod_a_lookup_llbc() -> Llbc {
+    let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let i64_ty = interior_i64();
+    let look_inside_false = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(
+            &["fixture", "mod_a", "_jit_look_inside_lookup"],
+            true
+        ),
+        "global_kind": "NamedConst",
+        "ty": {"Scalar": "Bool"},
+        "value": [{"Bool": false}, {"Scalar": "Bool"}]
+    });
+    let lookup = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["fixture", "mod_a", "lookup"], true),
+        "generics": {
+            "regions": [],
+            "types": [{"index": 0, "name": "T"}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": t.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": interior_span(),
+                "locals": {
+                    "arg_count": 0,
+                    "locals": [interior_local(0, None, &t)]
+                },
+                "body": [interior_bb(vec![], interior_return())]
+            }
+        }
+    });
+    let caller = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["fixture", "call_lookup"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": i64_ty.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": interior_span(),
+                "locals": {
+                    "arg_count": 0,
+                    "locals": [interior_local(0, None, &i64_ty)]
+                },
+                "body": [
+                    interior_bb(
+                        vec![],
+                        interior_call_with_types(
+                            0,
+                            vec![],
+                            interior_place(0, &i64_ty),
+                            1,
+                            2,
+                            vec![i64_ty.clone()],
+                        ),
+                    ),
+                    interior_bb(vec![], interior_return()),
+                    interior_bb(vec![], interior_unwind()),
+                ]
+            }
+        }
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "files": [{"id": 0, "name": {"Local": "src/mod_a.rs"}}],
+            "type_decls": [],
+            "fun_decls": [lookup, caller],
+            "global_decls": [look_inside_false],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("residual inst identity fixture parses")
+}
+
 fn same_inst_leaf_two_modules_llbc() -> Llbc {
     let t = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let unit = serde_json::json!({
@@ -40803,17 +42222,24 @@ fn is_option_core_leaf_call(op: &crate::model::SpaceOperation, leaf: &str) -> bo
                     ..
                 },
             ..
-        } if name == leaf => receiver_root.as_deref().is_some_and(|root| {
-            let leaf =
-                majit_ir::descr::strip_instantiation_suffix(majit_ir::descr::class_root_leaf(root));
-            leaf == "Option"
-        }),
+        } if crate::front::clause_spec::template_callable_leaf(name) == leaf => {
+            receiver_root.as_deref().is_some_and(|root| {
+                let leaf = majit_ir::descr::strip_instantiation_suffix(
+                    majit_ir::descr::class_root_leaf(root),
+                );
+                leaf == "Option"
+            })
+        }
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             ..
         } => {
-            segments.last().map(String::as_str) == Some(leaf)
-                && segments.iter().any(|s| s == "option")
+            segments
+                .last()
+                .is_some_and(|s| crate::front::clause_spec::template_callable_leaf(s) == leaf)
+                && segments
+                    .iter()
+                    .any(|s| s == "option" || s.to_ascii_lowercase().contains("option"))
         }
         _ => false,
     }
@@ -52275,7 +53701,12 @@ fn corpus_call_leaves(name: &str) -> Vec<(String, usize)> {
                 target: CallTarget::FunctionPath { segments, .. },
                 args,
                 ..
-            } => segments.last().map(|leaf| (leaf.clone(), args.len())),
+            } => segments.last().map(|leaf| {
+                (
+                    crate::front::clause_spec::template_callable_leaf(leaf).to_string(),
+                    args.len(),
+                )
+            }),
             _ => None,
         })
         .collect()
@@ -62695,7 +64126,10 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                             ..
                         },
                     ..
-                } => Some((segments.join("::"), *fun_decl_id)),
+                } => Some((
+                    segments.join("::"),
+                    fun_decl_id.as_ref().map(|decl| decl.id),
+                )),
                 OpKind::Call {
                     target:
                         CallTarget::Method {
@@ -62704,7 +64138,10 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                             ..
                         },
                     ..
-                } => Some((path.segments.join("::"), *fun_decl_id)),
+                } => Some((
+                    path.segments.join("::"),
+                    fun_decl_id.as_ref().map(|decl| decl.id),
+                )),
                 _ => None,
             })
             .collect()
@@ -63115,7 +64552,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
             func.graph().clone(),
             llbc,
             rlib,
-            *fun_decl_id,
+            fun_decl_id.as_ref().map(|decl| decl.id),
         );
     }
     let mut pending: Vec<(String, Option<u64>)> = call_targets(&graph);

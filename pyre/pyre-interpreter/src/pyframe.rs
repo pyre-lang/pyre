@@ -1437,6 +1437,14 @@ pub mod frame_locals_proxy {
             w_frame: pyre_object::gc_roots::shadow_stack_get(slot),
         })
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__pyframe__frame_locals_proxy.rs"
+        ));
+    }
 }
 
 /// The `f_extra_locals` half of [`PyFrame::frame_locals_proxy_snapshot`]:
@@ -8611,4 +8619,12 @@ x = 7
             "same-thread ExecutionContext::get_builtin is space.builtin"
         );
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__pyframe.rs"
+    ));
 }

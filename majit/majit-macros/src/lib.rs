@@ -20,6 +20,7 @@
 /// - #[jit_loop_invariant]: Alias for #[loop_invariant]
 /// - #[jit_module]: Module-level automatic helper discovery
 /// - #[getfunctionptr]: publish a residual trampoline (`lltype.getfunctionptr`); no policy
+/// - #[icf_distinct_methods]: one ICF token per impl method (`bytecode_for_address`)
 /// - virtualizable!: Standalone virtualizable field declaration
 use proc_macro::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
@@ -1703,7 +1704,14 @@ fn report_helper_fnaddr_skip(name: &Ident, reason: HelperFnAddrSkip) {
 /// carries a unique const immediate (native) or a volatile read of that
 /// immediate (wasm32), never `black_box` of a pointer.
 fn icf_identity_tokens(name: &Ident, generics: &syn::Generics) -> proc_macro2::TokenStream {
-    let type_params: Vec<&Ident> = generics.type_params().map(|tp| &tp.ident).collect();
+    let type_params: Vec<Ident> = generics.type_params().map(|tp| tp.ident.clone()).collect();
+    icf_identity_tokens_for(quote! { stringify!(#name) }, &type_params)
+}
+
+fn icf_identity_tokens_for(
+    name_piece: proc_macro2::TokenStream,
+    type_params: &[Ident],
+) -> proc_macro2::TokenStream {
     let of_token = if type_params.is_empty() {
         quote! {}
     } else {
@@ -1715,10 +1723,43 @@ fn icf_identity_tokens(name: &Ident, generics: &syn::Generics) -> proc_macro2::T
         ::majit_ir::icf_identity!(::core::concat!(
             ::core::module_path!(),
             "::",
-            stringify!(#name),
+            #name_piece,
         ));
         #of_token
     }
+}
+
+/// Plant an [`majit_ir::icf_identity`] token at the start of every method
+/// in this `impl` so LLVM MergeFunctions cannot give two graphs one native
+/// address. RPython's genc emits one C function per graph
+/// (`FunctionCodeGenerator`) and never merges two graphs;
+/// `MetaInterpStaticData.bytecode_for_address` asserts each address is new.
+#[proc_macro_attribute]
+pub fn icf_distinct_methods(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut imp = parse_macro_input!(item as syn::ItemImpl);
+    let self_ty = imp.self_ty.clone();
+    let impl_type_params: Vec<Ident> = imp
+        .generics
+        .type_params()
+        .map(|tp| tp.ident.clone())
+        .collect();
+    for item in &mut imp.items {
+        let syn::ImplItem::Fn(method) = item else {
+            continue;
+        };
+        let method_ident = &method.sig.ident;
+        let mut type_params = impl_type_params.clone();
+        type_params.extend(method.sig.generics.type_params().map(|tp| tp.ident.clone()));
+        let identity = icf_identity_tokens_for(
+            quote! { stringify!(#self_ty), "::", stringify!(#method_ident) },
+            &type_params,
+        );
+        let mut prefix: syn::Block =
+            syn::parse2(quote! {{ #identity }}).expect("icf_distinct_methods identity statements");
+        prefix.stmts.append(&mut method.block.stmts);
+        method.block.stmts = prefix.stmts;
+    }
+    quote!(#imp).into()
 }
 
 fn trampoline_fn_ptr(ident: &Ident, in_impl: bool) -> proc_macro2::TokenStream {
@@ -5959,6 +6000,7 @@ mod tests {
         assert_eq!(skip("fn f(a: f64, b: f64) -> f64 { a }"), None);
         assert_eq!(skip("fn f(x: i64) -> Result<i64, PyError> { Ok(x) }"), None);
         assert_eq!(skip("fn f() -> Result<(), PyError> { Ok(()) }"), None);
+        assert_eq!(skip("fn f(k: PyObjectRef) -> PyError { loop {} }"), None);
         assert_eq!(
             skip("fn f(x: i64) -> Result<bool, crate::PyError> { Ok(true) }"),
             None
@@ -5968,6 +6010,10 @@ mod tests {
             None
         );
         assert_eq!(skip("fn f(o: PyObjectRef) -> PyError { todo!() }"), None);
+        assert_eq!(
+            skip("fn f(o: PyObjectRef, p: fn(PyObjectRef) -> i64) -> i64 { 0 }"),
+            Some(HelperFnAddrSkip::Other)
+        );
     }
 
     #[test]

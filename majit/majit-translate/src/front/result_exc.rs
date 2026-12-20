@@ -863,10 +863,12 @@ fn call_result_ty_ok_is_unit(ty: &ValueType) -> Option<bool> {
 
 fn call_target_is_ok_or_else(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "ok_or_else",
-        CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("ok_or_else")
+        CallTarget::Method { name, .. } => {
+            crate::front::clause_spec::template_callable_leaf(name) == "ok_or_else"
         }
+        CallTarget::FunctionPath { segments, .. } => segments.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "ok_or_else"
+        }),
         _ => false,
     }
 }
@@ -1047,11 +1049,13 @@ pub(crate) fn call_is_from_residual(kind: &OpKind) -> bool {
         OpKind::Call {
             target: CallTarget::Method { name, .. },
             ..
-        } => name == "from_residual",
+        } => crate::front::clause_spec::template_callable_leaf(name) == "from_residual",
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             ..
-        } => segments.last().map(String::as_str) == Some("from_residual"),
+        } => segments.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "from_residual"
+        }),
         _ => false,
     }
 }
@@ -1818,10 +1822,12 @@ fn result_err_reaches_return(graph: &FunctionGraph, block: usize) -> bool {
 
 fn call_target_is_into(target: &CallTarget) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "into",
-        CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("into")
+        CallTarget::Method { name, .. } => {
+            crate::front::clause_spec::template_callable_leaf(name) == "into"
         }
+        CallTarget::FunctionPath { segments, .. } => segments
+            .last()
+            .is_some_and(|leaf| crate::front::clause_spec::template_callable_leaf(leaf) == "into"),
         _ => false,
     }
 }
@@ -4878,8 +4884,10 @@ fn producer_kind(
                     target: CallTarget::FunctionPath { segments, .. },
                     args,
                     ..
-                } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic")
-                    && let Some(src) = args.first().and_then(LinkArg::as_variable) =>
+                } if segments.last().is_some_and(|leaf| {
+                    crate::front::clause_spec::template_callable_leaf(leaf)
+                        == "__cast_instance_intrinsic"
+                }) && let Some(src) = args.first().and_then(LinkArg::as_variable) =>
                 {
                     ProducerKind::Cast(src.clone())
                 }
@@ -6635,8 +6643,9 @@ fn identity_predecessor(kind: &OpKind) -> Option<Variable> {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             ..
-        } if segments.last().map(String::as_str) == Some("cast_int_to_ptr")
-            || crate::model::cast_instance_root(kind).is_some()
+        } if segments.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "cast_int_to_ptr"
+        }) || crate::model::cast_instance_root(kind).is_some()
             || crate::model::cast_pointer_root(kind).is_some() =>
         {
             args.first().and_then(LinkArg::as_variable).cloned()
@@ -7774,7 +7783,9 @@ fn is_from_impl_call(kind: &OpKind) -> bool {
     else {
         return false;
     };
-    segments.last().map(String::as_str) == Some("from")
+    segments
+        .last()
+        .is_some_and(|leaf| crate::front::clause_spec::template_callable_leaf(leaf) == "from")
         && segments
             .iter()
             .any(|seg| crate::front::mir::is_trait_impl_identity_segment(seg))
@@ -12967,7 +12978,9 @@ fn call_is_jit_bigint_toint(kind: &OpKind) -> bool {
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             ..
-        } if segments.last().map(String::as_str) == Some("jit_bigint_toint")
+        } if segments.last().is_some_and(|leaf| {
+            crate::front::clause_spec::template_callable_leaf(leaf) == "jit_bigint_toint"
+        })
     )
 }
 
@@ -17605,7 +17618,9 @@ pub(crate) fn retarget_gc_erasure_identity_args(graph: &mut FunctionGraph) {
 
 fn is_root_bracket_close(kind: &OpKind) -> bool {
     matches!(kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-        if segments.last().is_some_and(|s| s == super::mir::ROOT_SCOPE_CLOSE))
+    if segments.last().is_some_and(|s| {
+        crate::front::clause_spec::template_callable_leaf(s) == super::mir::ROOT_SCOPE_CLOSE
+    }))
 }
 
 /// A frame-exit cleanup a raise path runs after its materialisation: a

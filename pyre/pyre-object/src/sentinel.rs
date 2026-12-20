@@ -59,3 +59,11 @@ pub unsafe fn w_sentinel_set_module(obj: PyObjectRef, module: PyObjectRef) {
 pub unsafe fn w_sentinel_get_repr(obj: PyObjectRef) -> PyObjectRef {
     unsafe { (*(obj as *const W_SentinelObject)).repr }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__sentinel.rs"
+    ));
+}

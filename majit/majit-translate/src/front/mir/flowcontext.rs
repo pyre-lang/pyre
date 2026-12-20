@@ -602,6 +602,15 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Per-local: the list-view owner is a fixed-size list (`Box<[u8]>` /
     /// `[u8; N]`). Whole-body, from [`body_owner_view_locals`].
     pub(in crate::front::mir) list_view_fixed: Vec<bool>,
+    /// Per-local: the list-view owner is a kind-None native `Vec` header
+    /// (`*mut Vec<u8>`, `&*ptr`, `&Vec<u8>`/`&mut Vec<u8>` param or return).
+    /// Whole-body, from [`body_owner_view_locals`].
+    pub(in crate::front::mir) list_view_native_vec: Vec<bool>,
+    /// Per-local: mirrors `native_vec_header_locals` (24-byte native
+    /// `{cap, ptr, len}` `Vec<T>` header locals — never owned by-value
+    /// `Adt(Vec<T>)` locals or borrows of them). Whole-body, from
+    /// [`native_vec_header_locals`].
+    pub(in crate::front::mir) native_vec_header_locals: Vec<bool>,
     /// Field-read results whose declared type is an inline fat pointer
     /// (`Box<[T]>`, `Box<str>`, `Box<dyn Trait>`). The length is the
     /// metadata word and an index uses the data word; neither is a
@@ -1995,8 +2004,15 @@ impl<'a> Lowering<'a> {
                 gc_mut_ref_tuple_fields[args_local] = Some(TupleCellProvenance::direct(fields));
             }
         }
-        let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
-            pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
+        let (
+            len_shadow,
+            str_view_locals,
+            list_view_locals,
+            list_view_fixed,
+            list_view_native_vec,
+            native_vec_header_locals,
+            block_u8,
+        ) = pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
         let const_byte_str_locals = const_byte_str_view_locals(body, llbc);
         let mut graph = FunctionGraph::new(name);
         let raw_array = raw_array_roles(body, llbc);
@@ -2953,6 +2969,8 @@ impl<'a> Lowering<'a> {
                 .collect(),
             whole_owner: vec![false; n_locals],
             list_view_fixed,
+            list_view_native_vec,
+            native_vec_header_locals,
             fat_box_vars: Vec::new(),
             exception_rstr_attr_vars: Vec::new(),
             rust_heap_string_attr_call_results: Vec::new(),

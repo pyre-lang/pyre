@@ -240,6 +240,14 @@ pub mod bufferable_impl {
             }
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module____pypy____interp_buffer__bufferable_impl.rs"
+        ));
+    }
 }
 
 #[crate::pyre_class("pickle.PickleBuffer", weakrefable)]
@@ -590,4 +598,12 @@ pub fn is_contiguous(obj: PyObjectRef) -> Result<bool, PyError> {
 /// The `memoryview` builtin type via `space.builtin`.
 fn memoryview_type() -> Option<PyObjectRef> {
     crate::baseobjspace::space_lookup_builtin("memoryview")
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module____pypy____interp_buffer.rs"
+    ));
 }

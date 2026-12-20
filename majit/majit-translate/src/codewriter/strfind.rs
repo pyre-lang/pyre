@@ -29,7 +29,7 @@ use std::rc::Rc;
 use crate::annotator::annrpython::RPythonAnnotator;
 use crate::codewriter::call::{CallControl, CallKind};
 use crate::codewriter::jtransform_opname::lower_graph;
-use crate::flowspace::model::{ConstValue, FunctionGraph, GraphKey, Hlvalue, host_env_callable};
+use crate::flowspace::model::{ConstValue, FunctionGraph, GraphKey, Hlvalue};
 use crate::model::{CallTarget, OpKind, ValueType};
 use crate::parse::CallPath;
 use crate::policy::{DefaultJitPolicy, JitPolicy};
@@ -357,12 +357,14 @@ fn specialize_direct_call_funcptr_names(
     }
 }
 
-/// HOST_ENV `majit_rlib.jit` / `jit` ExtRegistry identity
-/// (`host_env_callable`). `cachedgraph` alt_name (`__call_location_...`,
+/// `rlib/jit.py` oopspec / hint / marker (`is_host_env_jit_path`).
+/// `cachedgraph` alt_name (`__call_location_...`, `__inst_...`,
 /// `__<argtypes>`) is a label, not a new function object; strip the
 /// specialization suffix on the leaf so `guess_call_kind` / `jtransform`
 /// always see the canonical `oopspec` path (`majit_rlib::jit::isconstant`,
-/// `isvirtual`, `we_are_jitted`, …).
+/// `jit::isconstant`, `isvirtual`, `we_are_jitted`, …).
+/// `host_env_callable` keys `majit_rlib.jit` and misses a crate-stripped
+/// `["jit", leaf]` harvest.
 pub(crate) fn host_env_jit_builtin_path(func: &_func) -> Option<CallPath> {
     let mut segs: Vec<String> = func
         ._name
@@ -376,11 +378,7 @@ pub(crate) fn host_env_jit_builtin_path(func: &_func) -> Option<CallPath> {
             *last = base.to_string();
         }
     }
-    let jit_module = matches!(
-        segs.as_slice(),
-        [crate_name, module, ..] if crate_name == "majit_rlib" && module == "jit"
-    ) || matches!(segs.as_slice(), [module, ..] if module == "jit");
-    (jit_module && host_env_callable(&segs).is_some()).then(|| CallPath::from_segments(segs))
+    crate::flowspace::model::is_host_env_jit_path(&segs).then(|| CallPath::from_segments(segs))
 }
 
 fn host_env_jit_builtin_func(func: &_func) -> bool {
@@ -3738,7 +3736,7 @@ mod tests {
             Some(CallPath::from_segments(["majit_rlib", "jit", "isconstant"]))
         );
         let isvirt = _func::new::<&str>(
-            ft,
+            ft.clone(),
             "majit_rlib::jit::isvirtual__call_location_g1_b2_i0".to_string(),
             None,
             None,
@@ -3747,6 +3745,17 @@ mod tests {
         assert_eq!(
             host_env_jit_builtin_path(&isvirt),
             Some(CallPath::from_segments(["majit_rlib", "jit", "isvirtual"]))
+        );
+        let stripped = _func::new::<&str>(
+            ft,
+            "jit::isconstant__inst_i64".to_string(),
+            None,
+            None,
+            Default::default(),
+        );
+        assert_eq!(
+            host_env_jit_builtin_path(&stripped),
+            Some(CallPath::from_segments(["jit", "isconstant"]))
         );
     }
 

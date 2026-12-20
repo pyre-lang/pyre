@@ -7944,6 +7944,14 @@ pub trait DictStrategy {
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn nth_key(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        ::majit_ir::icf_identity!(::core::concat!(
+            ::core::module_path!(),
+            "::",
+            stringify!(DictStrategy),
+            "::",
+            stringify!(nth_key),
+        ));
+        ::majit_ir::icf::icf_identity_token_of::<Self>();
         let _roots = crate::gc_roots::push_roots();
         let dict_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(w_dict);
@@ -7966,6 +7974,14 @@ pub trait DictStrategy {
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn nth_value(&self, w_dict: PyObjectRef, index: usize) -> PyObjectRef {
+        ::majit_ir::icf_identity!(::core::concat!(
+            ::core::module_path!(),
+            "::",
+            stringify!(DictStrategy),
+            "::",
+            stringify!(nth_value),
+        ));
+        ::majit_ir::icf::icf_identity_token_of::<Self>();
         let _roots = crate::gc_roots::push_roots();
         let dict_slot = crate::gc_roots::shadow_stack_len();
         let _ = crate::gc_roots::pin_root(w_dict);
@@ -7988,6 +8004,14 @@ pub trait DictStrategy {
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn next_slot(&self, w_dict: PyObjectRef, from: usize) -> isize {
+        ::majit_ir::icf_identity!(::core::concat!(
+            ::core::module_path!(),
+            "::",
+            stringify!(DictStrategy),
+            "::",
+            stringify!(next_slot),
+        ));
+        ::majit_ir::icf::icf_identity_token_of::<Self>();
         if from < self.length(w_dict) {
             from as isize
         } else {
@@ -8005,6 +8029,14 @@ pub trait DictStrategy {
     /// # Safety
     /// `w_dict` must be a valid PyObjectRef.
     unsafe fn prev_slot(&self, w_dict: PyObjectRef, before: usize) -> isize {
+        ::majit_ir::icf_identity!(::core::concat!(
+            ::core::module_path!(),
+            "::",
+            stringify!(DictStrategy),
+            "::",
+            stringify!(prev_slot),
+        ));
+        ::majit_ir::icf::icf_identity_token_of::<Self>();
         let n = before.min(self.length(w_dict));
         if n == 0 { -1 } else { (n - 1) as isize }
     }
@@ -8711,6 +8743,7 @@ crate::register_dyn_impl_vtable!(
     EmptyKwargsDictStrategy,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for EmptyKwargsDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::EmptyKwargs
@@ -8831,6 +8864,7 @@ impl DictStrategy for EmptyKwargsDictStrategy {
 }
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_EmptyDictStrategy, EmptyDictStrategy, DictStrategy);
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for EmptyDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Empty
@@ -9055,6 +9089,7 @@ crate::register_dyn_impl_vtable!(
     ObjectDictStrategy,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for ObjectDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Object
@@ -9264,6 +9299,7 @@ impl DictStrategy for ObjectDictStrategy {
 pub struct BytesDictStrategy;
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_BytesDictStrategy, BytesDictStrategy, DictStrategy);
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for BytesDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Bytes
@@ -9537,6 +9573,7 @@ crate::register_dyn_impl_vtable!(
     UnicodeDictStrategy,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for UnicodeDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Unicode
@@ -9770,6 +9807,7 @@ impl IntDictStrategy {
 }
 
 crate::register_dyn_impl_vtable!(DYN_IMPL_IntDictStrategy, IntDictStrategy, DictStrategy);
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for IntDictStrategy {
     fn strategy_kind(&self) -> StrategyKind {
         StrategyKind::Int
@@ -10872,4 +10910,12 @@ mod tests {
             assert!(flag.load(Ordering::Acquire));
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__dictmultiobject.rs"
+    ));
 }

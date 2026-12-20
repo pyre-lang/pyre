@@ -1596,3 +1596,11 @@ mod tests {
         bh_free_lowlevel_string(new_buf, LOWLEVEL_STR_BASE_SIZE, 1);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__lowlevel_string.rs"
+    ));
+}

@@ -83,3 +83,11 @@ pub fn get_flag(name: &str) -> Result<i64, crate::PyError> {
     )?;
     crate::baseobjspace::int_w(w_value)
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__sys.rs"
+    ));
+}

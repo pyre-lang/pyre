@@ -1,4 +1,8 @@
 # pyre-check: max-pypy-ratio=29
+# pyre-check: jitstats-band=guard_failures=16
+# The fixture drives minor collections on purpose via churn(); guard_failures
+# shifts across minor-collection boundaries (2664 on base/ubuntu cranelift,
+# 2672..2680 on darwin cranelift; 16 loops and 14 bridges everywhere).
 # Immortal iterator/sequence wrappers (enumerate, itertools.filterfalse,
 # takewhile) hold their source iterator solely through the wrapper object.  The
 # marker never scans an immortal wrapper, so unless its child offsets are

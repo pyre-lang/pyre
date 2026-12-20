@@ -4,9 +4,13 @@
 //! build used.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+#[path = "../../scripts/fnaddr_publication_build.rs"]
+mod fnaddr_publication_build;
+
 use std::path::Path;
 
 fn main() {
+    fnaddr_publication_build::emit("pyre-interpreter");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_pipe2)");
     println!("cargo:rustc-check-cfg=cfg(rposix_have_fadvise)");

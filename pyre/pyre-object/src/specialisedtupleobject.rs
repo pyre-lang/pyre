@@ -333,3 +333,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<W_SpecialisedTupleObject_oo>(), 40);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__specialisedtupleobject.rs"
+    ));
+}

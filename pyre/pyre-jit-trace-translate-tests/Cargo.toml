@@ -26,4 +26,5 @@ majit-metainterp = { workspace = true }
 majit-translate = { workspace = true }
 pyre-jit-trace = { path = "../pyre-jit-trace", version = "0.0.2", default-features = false, features = ["test-support"] }
 pyre-module = { workspace = true, features = ["host_env"] }
+serde = { workspace = true }
 serde_json = { workspace = true }

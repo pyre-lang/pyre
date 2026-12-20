@@ -221,8 +221,20 @@ pub(crate) fn rewrite_jit_merge_point(
     let mut call_args = greens;
     call_args.extend(reds);
     let return_input = graph.block(graph.returnblock).inputargs.first().cloned();
+    // The planted call result carries PORTALFUNC.RESULT (`warmspot.py
+    // rewrite_jit_merge_point`). The kind of the return variable is
+    // Signed for every integer, so the signedness (and bool) comes from
+    // the value the return block already receives.
     let result_ty = match return_input.as_ref().map(FunctionGraph::concretetype_of) {
-        Some(ConcreteType::Signed) => crate::model::ValueType::Int,
+        Some(ConcreteType::Signed) => {
+            let produced = return_input
+                .as_ref()
+                .and_then(|var| producer_input_type(graph, var));
+            match produced.as_ref().map(|(ty, _)| ty) {
+                Some(ty @ (ValueType::Unsigned | ValueType::Bool)) => ty.clone(),
+                _ => ValueType::Int,
+            }
+        }
         Some(ConcreteType::GcRef) => crate::model::ValueType::Ref(None),
         Some(ConcreteType::Float) => crate::model::ValueType::Float,
         Some(ConcreteType::Void) => crate::model::ValueType::Void,
@@ -231,10 +243,9 @@ pub(crate) fn rewrite_jit_merge_point(
         // graph leaves `return_type` empty and returns void.
         Some(ConcreteType::Unknown) | None => match graph.return_type.as_deref() {
             None | Some("()") => crate::model::ValueType::Void,
-            Some(
-                "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
-                | "bool" | "char",
-            ) => crate::model::ValueType::Int,
+            Some("u8" | "u16" | "u32" | "u64" | "usize") => crate::model::ValueType::Unsigned,
+            Some("bool") => crate::model::ValueType::Bool,
+            Some("i8" | "i16" | "i32" | "i64" | "isize" | "char") => crate::model::ValueType::Int,
             Some("f32" | "f64") => crate::model::ValueType::Float,
             Some(_) => crate::model::ValueType::Ref(None),
         },
@@ -243,7 +254,9 @@ pub(crate) fn rewrite_jit_merge_point(
         None
     } else {
         let ty = match result_ty {
-            crate::model::ValueType::Int => ConcreteType::Signed,
+            crate::model::ValueType::Int
+            | crate::model::ValueType::Unsigned
+            | crate::model::ValueType::Bool => ConcreteType::Signed,
             crate::model::ValueType::Ref(_) => ConcreteType::GcRef,
             crate::model::ValueType::Float => ConcreteType::Float,
             _ => unreachable!("non-void result_ty matched above"),
@@ -738,6 +751,7 @@ pub(crate) fn rewrite_eval_override_graph(
     let mut stub = FunctionGraph::new(dest.name.clone());
     stub.source_identity = dest.source_identity.clone();
     stub.fun_decl_id = dest.fun_decl_id;
+    stub.identity = dest.identity.clone();
     stub.owner_root = dest.owner_root.clone();
     stub.notes = dest.notes.clone();
     stub.return_type = dest.return_type.clone();

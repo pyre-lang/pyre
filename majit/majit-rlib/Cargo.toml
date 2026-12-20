@@ -14,6 +14,8 @@ links = "majit_rlib"
 [features]
 host_env = []
 sandbox = ["host_env"]
+# Enabled by pyre-jit-trace so owner-module fnaddr adapters compile.
+fnaddr-publication = []
 
 [dependencies]
 indexmap = { workspace = true }

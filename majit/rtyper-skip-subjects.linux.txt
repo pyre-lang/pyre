@@ -209,6 +209,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::float_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::gateway_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_and_call_function
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_and_call_function_slow
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_awaitable_iter
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::getattr
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::getattr_str
@@ -1368,7 +1369,7 @@ two-phase-annotate-skipped	pyre_interpreter::type_methods::list_method_pop
 two-phase-annotate-skipped	pyre_interpreter::type_methods::pad_to_width
 two-phase-annotate-skipped	pyre_interpreter::type_methods::reject_string_sign_align
 two-phase-annotate-skipped	pyre_interpreter::type_methods::set_contains_checked
-two-phase-annotate-skipped	pyre_interpreter::type_methods::set_lookup_checked
+two-phase-annotate-skipped	pyre_interpreter::type_methods::set_has_key_checked
 two-phase-annotate-skipped	pyre_interpreter::type_methods::spec_chars
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_float_descr_as_integer_ratio
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_getset_descr_property_set

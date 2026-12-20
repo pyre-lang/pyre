@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=e09e8a5629ac3c2b platform=darwin
+# corpus=4c329f2b6b9f9fa4 platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_Option_closure_4_65caef595ba67d13
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
@@ -201,6 +201,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::float_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::gateway_int_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_and_call_function
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_and_call_function_slow
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::get_awaitable_iter
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::getattr
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::getattr_str
@@ -1117,11 +1118,14 @@ two-phase-annotate-skipped	pyre_interpreter::module::thread::local_class::<Impl>
 two-phase-annotate-skipped	pyre_interpreter::module::thread::local_class::<Impl>::current_dict
 two-phase-annotate-skipped	pyre_interpreter::module::thread::local_class::__majit_wrap___dict__
 two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::<Impl>::__enter__
+two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::<Impl>::acquire
 two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::__fastfunc___enter__
 two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::__fastfunc_acquire
 two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::__majit_wrap___enter__
 two-phase-annotate-skipped	pyre_interpreter::module::thread::lock_class::__majit_wrap_acquire
+two-phase-annotate-skipped	pyre_interpreter::module::thread::parse_acquire_args
 two-phase-annotate-skipped	pyre_interpreter::module::thread::rlock_class::<Impl>::__enter__
+two-phase-annotate-skipped	pyre_interpreter::module::thread::rlock_class::<Impl>::acquire
 two-phase-annotate-skipped	pyre_interpreter::module::thread::rlock_class::__fastfunc___enter__
 two-phase-annotate-skipped	pyre_interpreter::module::thread::rlock_class::__fastfunc_acquire
 two-phase-annotate-skipped	pyre_interpreter::module::thread::rlock_class::__majit_wrap___enter__
@@ -1306,7 +1310,7 @@ two-phase-annotate-skipped	pyre_interpreter::type_methods::list_method_pop
 two-phase-annotate-skipped	pyre_interpreter::type_methods::pad_to_width
 two-phase-annotate-skipped	pyre_interpreter::type_methods::reject_string_sign_align
 two-phase-annotate-skipped	pyre_interpreter::type_methods::set_contains_checked
-two-phase-annotate-skipped	pyre_interpreter::type_methods::set_lookup_checked
+two-phase-annotate-skipped	pyre_interpreter::type_methods::set_has_key_checked
 two-phase-annotate-skipped	pyre_interpreter::type_methods::spec_chars
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_float_descr_as_integer_ratio
 two-phase-annotate-skipped	pyre_interpreter::typedef::__majit_wrap_getset_descr_property_set

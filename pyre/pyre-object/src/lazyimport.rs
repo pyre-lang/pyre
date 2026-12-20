@@ -55,3 +55,11 @@ pub unsafe fn is_lazy_import(obj: PyObjectRef) -> bool {
 pub unsafe fn w_lazy_import_cast(obj: PyObjectRef) -> *mut W_LazyImportObject {
     obj as *mut W_LazyImportObject
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__lazyimport.rs"
+    ));
+}

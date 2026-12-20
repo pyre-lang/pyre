@@ -227,7 +227,11 @@ const CURSES_NAMES: &[&str] = &[
     "REPORT_MOUSE_POSITION",
 ];
 
+#[path = "../../scripts/fnaddr_publication_build.rs"]
+mod fnaddr_publication_build;
+
 fn main() {
+    fnaddr_publication_build::emit("pyre-module");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(pyre_minimal_curses)");
     println!("cargo:rustc-check-cfg=cfg(rsocket_have_sockaddr_qrtr)");

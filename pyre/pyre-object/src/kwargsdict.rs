@@ -477,6 +477,7 @@ crate::register_dyn_impl_vtable!(
     KwargsDictStrategy,
     DictStrategy
 );
+#[majit_macros::icf_distinct_methods]
 impl DictStrategy for KwargsDictStrategy {
     fn strategy_kind(&self) -> crate::dictmultiobject::StrategyKind {
         crate::dictmultiobject::StrategyKind::Kwargs
@@ -1039,4 +1040,12 @@ mod tests {
             }));
         }
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_object__kwargsdict.rs"
+    ));
 }

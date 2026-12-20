@@ -61,6 +61,11 @@ def run(engine) -> int:
             ("literal already enumerated", 'include_str!("lib.rs");', "PASS"),
             ("nonexistent path", 'include_str!("../nope.txt");', "PASS"),
             ("concat!(env!(OUT_DIR))", 'include!(concat!(env!("OUT_DIR"), "/g.rs"));', "PASS"),
+            (
+                "concat!(env!(MAJIT_FNADDR_PUBLICATION_DIR))",
+                'include!(concat!(env!("MAJIT_FNADDR_PUBLICATION_DIR"), "/g.rs"));',
+                "PASS",
+            ),
             ("macro_rules! parameter", "include_str!($appfile);", "PASS"),
             ("prose about the macro", "// how include!() behaves", "PASS"),
             ("raw literal", 'include_str!(r"../data/rules.txt");', "REFUSE"),
@@ -798,6 +803,189 @@ def run_parse_layout_targets_env(engine) -> int:
     return failures
 
 
+def _write_fnaddr_stamps(engine, dest_dir: pathlib.Path, *, source_by_crate: dict[str, str]):
+    for crate in engine.FNADDR_PUBLICATION_CRATES:
+        fields = {key: f"{key}-v1" for key in engine.STAMP_KEYS}
+        fields["crate"] = crate
+        fields["platform"] = "testplat"
+        fields["source"] = source_by_crate[crate]
+        stamp = dest_dir / f"{crate}.ullbc.fingerprint"
+        stamp.write_text("\n".join(f"{key}={fields[key]}" for key in engine.STAMP_KEYS) + "\n")
+        (dest_dir / f"{crate}.ullbc").write_bytes(b"ULLBC")
+
+
+def _stub_fnaddr_bootstrap(root, dest: pathlib.Path) -> None:
+    tmp = dest.with_name(dest.name + ".tmp")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    (tmp / "manifest.json").write_text(
+        json.dumps({"schema": "3", "key": dest.name, "targets": 0, "emitted": 0, "skipped": 0})
+        + "\n"
+    )
+    (tmp / "targets.json").write_text("[]\n")
+    crate_dir = tmp / "majit-rlib"
+    crate_dir.mkdir()
+    (crate_dir / "__index.rs").write_text(
+        "pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> { Vec::new() }\n"
+    )
+    if dest.exists():
+        shutil.rmtree(dest)
+    tmp.rename(dest)
+
+
+def run_fnaddr_publication(engine) -> int:
+    """Publication key, up-to-date skip, interrupted tmp, store import. No cargo."""
+    failures = 0
+
+    def expect(name, condition):
+        nonlocal failures
+        if condition:
+            print(f"ok   {name}")
+        else:
+            failures += 1
+            print(f"FAIL {name}")
+
+    saved = {
+        key: os.environ.pop(key, None)
+        for key in ("LLBC_STORE", "CI", "LLBC_STORE_COMPRESS")
+    }
+    root = pathlib.Path(tempfile.mkdtemp()).resolve()
+    try:
+        dest_dir = root / "llbc"
+        dest_dir.mkdir()
+        sources = {
+            crate: f"{crate}-src-v1" for crate in engine.FNADDR_PUBLICATION_CRATES
+        }
+        _write_fnaddr_stamps(engine, dest_dir, source_by_crate=sources)
+        triple = "test-triple"
+        key1 = engine.publication_key(dest_dir, triple, translator="translator-a")
+        key1b = engine.publication_key(dest_dir, triple, translator="translator-a")
+        expect("same stamp identities yield the same key", key1 == key1b)
+        expect("key is 64 hex chars", len(key1) == 64 and all(c in "0123456789abcdef" for c in key1))
+        expect(
+            "target triple joins the key",
+            engine.publication_key(dest_dir, "other-triple", translator="translator-a") != key1,
+        )
+        expect(
+            "translator fingerprint change yields a new key",
+            engine.publication_key(dest_dir, triple, translator="translator-b") != key1,
+        )
+
+        fake = root / "translator-tree"
+        for rel in engine.FNADDR_PUBLICATION_TRANSLATOR_TREES:
+            (fake / rel).mkdir(parents=True, exist_ok=True)
+        (fake / "pyre/pyre-jit-trace").mkdir(parents=True, exist_ok=True)
+        src = fake / "majit/majit-translate/src/lib.rs"
+        src.write_text("fn a() {}\n")
+        fp_a = engine.translator_fingerprint(fake)
+        src.write_text("fn b() {}\n")
+        fp_b = engine.translator_fingerprint(fake)
+        expect("translator source change yields a new fingerprint", fp_a != fp_b)
+        expect(
+            "translator source change yields a new publication key",
+            engine.publication_key(dest_dir, triple, root=fake)
+            != engine.publication_key(dest_dir, triple, translator=fp_a),
+        )
+
+        changed = dict(sources)
+        changed["pyre-object"] = "pyre-object-src-v2"
+        _write_fnaddr_stamps(engine, dest_dir, source_by_crate=changed)
+        key2 = engine.publication_key(dest_dir, triple, translator="translator-a")
+        expect("one fingerprint source= change yields a new key", key2 != key1)
+
+        _write_fnaddr_stamps(engine, dest_dir, source_by_crate=sources)
+        key = engine.publication_key(dest_dir, triple, translator="translator-a")
+        dest = engine.fnaddr_publication_dir(dest_dir, key)
+        dest.mkdir(parents=True)
+        (dest / "manifest.json").write_text("{}\n")
+        called = []
+
+        def refuse_cargo(root_arg, dest_arg):
+            called.append((root_arg, dest_arg))
+            raise AssertionError("cargo must not run when the manifest exists")
+
+        engine.generate_fnaddr_publication(
+            dest_dir, key, root=root, run_bootstrap=refuse_cargo
+        )
+        expect("up-to-date skip does not invoke cargo", called == [])
+
+        shutil.rmtree(dest)
+        tmp = engine.fnaddr_publication_tmp(dest)
+        tmp.mkdir(parents=True)
+        junk = tmp / "junk"
+        junk.write_text("interrupted")
+        engine.generate_fnaddr_publication(
+            dest_dir, key, root=root, run_bootstrap=_stub_fnaddr_bootstrap
+        )
+        expect("interrupted .tmp is removed before bootstrap", not junk.exists())
+        expect(
+            "bootstrap install writes manifest.json",
+            (dest / "manifest.json").is_file(),
+        )
+        expect("bootstrap tmp dir is gone after rename", not tmp.exists())
+        expect(
+            "bootstrap writes current pointer",
+            (dest.parent / "current").read_text(encoding="utf-8").strip() == key,
+        )
+
+        store = root / "store"
+        os.environ["LLBC_STORE"] = str(store)
+        os.environ["LLBC_STORE_COMPRESS"] = "off"
+        engine.store_fnaddr_publication(store, dest_dir, key)
+        platform = engine.fnaddr_publication_platform(dest_dir)
+        entry = engine.fnaddr_publication_store_entry(
+            store, platform, key, compressed=False
+        )
+        expect("store entry is four levels under the store", entry.is_dir())
+        expect(
+            "store keeps uncompressed JSON",
+            (entry / "manifest.json").is_file() and (entry / "targets.json").is_file(),
+        )
+        expect(
+            "store keeps owner fragments",
+            (entry / "majit-rlib" / "__index.rs").is_file(),
+        )
+        shutil.rmtree(dest)
+        expect("local publication removed before import", not dest.exists())
+        imported = engine.import_fnaddr_publication(store, dest_dir, key)
+        expect("store import restores the keyed directory", imported)
+        expect(
+            "imported manifest matches the stored object",
+            (dest / "manifest.json").read_text() == (entry / "manifest.json").read_text(),
+        )
+        expect(
+            "imported fragments match the stored object",
+            (dest / "majit-rlib" / "__index.rs").read_text()
+            == (entry / "majit-rlib" / "__index.rs").read_text(),
+        )
+
+        os.environ["LLBC_STORE"] = "off"
+        store_off, _ = engine.llbc_store_dir(root)
+        expect("LLBC_STORE=off disables the publication store", store_off is None)
+
+        stale = dest.parent / ("0" * 64)
+        stale.mkdir()
+        (stale / "manifest.json").write_text("{}\n")
+        (dest.parent / "current").write_text(key + "\n")
+        engine.prune_stale_fnaddr_publication_dirs(dest.parent, key)
+        expect("stale keyed dirs other than keep are removed", not stale.exists())
+        expect("current key remains after prune", dest.is_dir())
+        expect(
+            "current pointer survives prune",
+            (dest.parent / "current").is_file()
+            and (dest.parent / "current").read_text(encoding="utf-8").strip() == key,
+        )
+    finally:
+        for key_name, value in saved.items():
+            if value is None:
+                os.environ.pop(key_name, None)
+            else:
+                os.environ[key_name] = value
+        shutil.rmtree(root, ignore_errors=True)
+    return failures
+
+
 def main() -> None:
     engine = load_engine()
     failures = (
@@ -810,6 +998,7 @@ def main() -> None:
         + run_charon_target_dir(engine)
         + run_prune_charon_targets(engine)
         + run_llbc_store(engine)
+        + run_fnaddr_publication(engine)
     )
     if failures:
         raise SystemExit(f"llbc_extract_selftest: {failures} failed")

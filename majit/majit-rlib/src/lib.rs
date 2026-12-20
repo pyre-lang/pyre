@@ -97,3 +97,16 @@ impl Drop for ClearRaiseHook {
         majit_gc::set_active_raise_memory_error(None);
     }
 }
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(env!("MAJIT_FNADDR_PUBLICATION_DIR"), "/__index.rs"));
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub use __majit_fnaddr::generated_fnaddr_rows;
+
+#[cfg(not(majit_fnaddr_fragments))]
+pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+    Vec::new()
+}
