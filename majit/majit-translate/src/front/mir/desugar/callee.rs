@@ -5700,6 +5700,34 @@ pub(in crate::front::mir) fn place_root_local(place: &Place) -> Option<usize> {
     }
 }
 
+/// Locals a place reads: the root local and every `Index` offset local
+/// in the projection chain. `TupleRepr.newtuple` captures those values
+/// at construction (`rtuple.py`).
+pub(in crate::front::mir) fn place_read_locals(place: &Place) -> Vec<usize> {
+    let mut locals = Vec::new();
+    if let Some(root) = place_root_local(place) {
+        locals.push(root);
+    }
+    let mut current = place;
+    while let PlaceKind::Projection(inner, elem) = &current.kind {
+        if let Some(index_local) = projection_elem_index_operand_local(elem) {
+            locals.push(index_local);
+        }
+        current = inner;
+    }
+    locals
+}
+
+/// `Index { offset: Copy/Move(Local(i)), .. }` on a `ProjectionElem`.
+fn projection_elem_index_operand_local(elem: &ProjectionElem) -> Option<usize> {
+    let ProjectionElem::Tagged(value) = elem else {
+        return None;
+    };
+    let offset = value.as_object()?.get("Index")?.get("offset")?;
+    let op: Operand = serde_json::from_value(offset.clone()).ok()?;
+    operand_local(Some(&op))
+}
+
 /// Roots of projected stores: `Assign` of a projection (`a[i] = ..`) and a
 /// `Call` whose destination is a projection of a local (`a[i] = f()`).
 /// `lltype.py` `_ptr.__setitem__` is that store.

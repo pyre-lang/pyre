@@ -2731,6 +2731,23 @@ impl<'a> Lowering<'a> {
                         )));
                     }
                     GcMutRefArg::Place(place) => {
+                        // `TupleRepr.newtuple` captures the place at construction
+                        // (`rtuple.py`); a later write of its root or of an
+                        // `Index` offset local would re-read a different value.
+                        for local in place_read_locals(&place) {
+                            if local_written_between_tuple_def_and_call(
+                                self.body,
+                                self.llbc,
+                                tuple_def.def_bb,
+                                tuple_def.def_stmt_idx,
+                                mir_bb,
+                                local,
+                            ) {
+                                return Err(LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: Fn-family Args tuple field {index} source local {local} is reassigned before the call"
+                                )));
+                            }
+                        }
                         let current = self.resolve_place(mir_bb, clone_place(&place))?;
                         let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
                         copies.push(GcMutRefCopy::Place {
