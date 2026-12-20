@@ -2549,10 +2549,14 @@ impl GcCache {
             return;
         }
         arraydescr.set_all_interiorfielddescrs(descrs);
-        if arraydescr.cache_key() != 0 {
-            self.init_array_descr(&LLType::Array(arraydescr.cache_key()), arraydescr);
-        } else {
-            self.stamp_simple_array_descr(arraydescr);
+        // descr.py get_array_descr assigns interiors for any Struct item
+        // and calls init_array_descr only for `_gckind == 'gc'`.
+        if arraydescr.is_gc_managed() {
+            if arraydescr.cache_key() != 0 {
+                self.init_array_descr(&LLType::Array(arraydescr.cache_key()), arraydescr);
+            } else {
+                self.stamp_simple_array_descr(arraydescr);
+            }
         }
     }
 }
@@ -10594,6 +10598,34 @@ mod register_keyed_size_authority_tests {
         let gc_ad = gc_arr.as_array_descr().expect("ArrayDescr");
         assert!(gc_ad.is_gc_managed());
         assert_eq!(gc_ad.type_id(), 99);
+    }
+
+    #[test]
+    fn attach_array_interiorfielddescrs_raw_struct_skips_init_array_descr() {
+        let mut gc = GcCache::new();
+        gc.set_collector_tid_register(None, Some(test_mint_array_tid));
+        let descr = gc.get_array_descr(
+            LLType::Array(0x0aaa_0003),
+            8,
+            16,
+            ArrayFlag::Struct,
+            Type::Ref,
+            false,
+            0,
+            false,
+            '\x00',
+            false,
+        );
+        let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(descr.clone())
+            .expect("SimpleArrayDescr")
+            as Arc<dyn ArrayDescr>;
+        let field: Arc<dyn FieldDescr> = Arc::new(SimpleFieldDescr::new(0, 8, 8, Type::Ref, false));
+        let interior: DescrRef = Arc::new(SimpleInteriorFieldDescr::new(0, array_arc, field));
+        gc.attach_array_interiorfielddescrs(&descr, vec![interior]);
+        let raw_ad = descr.as_array_descr().expect("ArrayDescr");
+        assert!(raw_ad.get_all_interiorfielddescrs().is_some());
+        assert!(!raw_ad.is_gc_managed());
+        assert_eq!(raw_ad.type_id(), 0);
     }
 
     #[test]

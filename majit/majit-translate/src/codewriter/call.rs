@@ -8866,6 +8866,9 @@ impl CallControl {
                     let array_key = majit_ir::descr::LLType::Array(path_hash_u64);
                     let (descrs, _) =
                         all_interiorfielddescrs(self, struct_name, array_key, ad_arc.clone());
+                    // `all_interiorfielddescrs` returns an empty list when it
+                    // resolves no layout for the element struct. The slot
+                    // stays unset so a later lookup can attach (first-wins).
                     if !descrs.is_empty() {
                         majit_ir::descr::gc_cache()
                             .lock()
@@ -8889,6 +8892,7 @@ impl CallControl {
                         length_offset,
                         is_pure,
                         concrete_type,
+                        is_gc,
                     },
                 );
                 (ad_arc, Some(key))
@@ -10148,8 +10152,10 @@ impl CallControl {
             name: field_name.to_string(),
         };
         let array_key = majit_ir::descr::LLType::Array(array_id);
-        // descr.py get_array_descr `_gckind == 'gc'`.
+        // descr.py get_array_descr `_gckind == 'gc'` and
+        // `is_pure = bool(ARRAY_INSIDE._immutable_field(None))`.
         let is_gc = array_gckind_or_spelling(array, array_type_id.as_deref()).is_gc();
+        let is_pure = array.as_ref().is_some_and(|a| a._immutable_field());
         let cached: majit_ir::descr::DescrRef = {
             let mut gc = majit_ir::descr::gc_cache().lock();
             gc.get_array_descr(
@@ -10160,7 +10166,7 @@ impl CallControl {
                 majit_ir::value::Type::Ref,
                 nolength, // ARRAY._hints['nolength']
                 0,        // length_offset
-                false,    // is_pure
+                is_pure,
                 '\x00',
                 is_gc,
             )
@@ -10178,6 +10184,9 @@ impl CallControl {
         if array_descr.get_all_interiorfielddescrs().is_none() {
             let (descrs, _) =
                 all_interiorfielddescrs(self, &elem_name, array_key.clone(), array_descr.clone());
+            // `all_interiorfielddescrs` returns an empty list when it
+            // resolves no layout for the element struct. The slot stays
+            // unset so a later lookup can attach (first-wins).
             if !descrs.is_empty() {
                 majit_ir::descr::gc_cache()
                     .lock()
@@ -10201,8 +10210,9 @@ impl CallControl {
                     item_type: majit_ir::value::Type::Ref,
                     nolength,
                     length_offset: 0,
-                    is_pure: false,
+                    is_pure,
                     concrete_type: '\x00',
+                    is_gc,
                 }),
                 field_struct_id,
                 field_name: field_name.to_string(),

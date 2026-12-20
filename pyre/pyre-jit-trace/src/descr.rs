@@ -20715,6 +20715,7 @@ pub fn make_struct_array_descr_full_keyed(
             item_type,
             ArrayFlag::Struct,
         );
+        raw_array_descr.set_is_gc_managed(is_gc);
         raw_array_descr.lendescr = maybe_array_lendescr_at_offset(len_offset);
         let arc: DescrRef = Arc::new(raw_array_descr);
         majit_ir::descr_registry::register_array(arc.clone());
@@ -22488,6 +22489,7 @@ fn mint_array(
         length_offset,
         is_pure,
         concrete_type,
+        is_gc,
     } = spec
     else {
         return None;
@@ -22502,7 +22504,7 @@ fn mint_array(
         *length_offset,
         *is_pure,
         *concrete_type,
-        true,
+        *is_gc,
     ))
 }
 
