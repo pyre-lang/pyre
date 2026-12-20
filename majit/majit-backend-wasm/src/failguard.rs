@@ -1139,10 +1139,20 @@ pub fn mark_cells_holding(cells: &[&WasmCaDispatchEntry], compiled_ptr: u32) {
     }
 }
 
-fn token_ca_cells(token: &majit_backend::JitCellToken) -> Vec<&'static WasmCaDispatchEntry> {
-    let mut cells = Vec::new();
+/// This token's CA cell plus every live alias in `looptokens_redirected_to`.
+/// `update_frame_info` records those aliases; GNF2 and
+/// `redirect_call_assembler` both walk this list.
+pub(crate) fn token_ca_cells(
+    token: &majit_backend::JitCellToken,
+) -> Vec<&'static WasmCaDispatchEntry> {
+    let mut cells: Vec<&'static WasmCaDispatchEntry> = Vec::new();
+    let mut push = |entry: &'static WasmCaDispatchEntry| {
+        if !cells.iter().any(|seen| std::ptr::eq(*seen, entry)) {
+            cells.push(entry);
+        }
+    };
     if let Some(entry) = ca_entry(token.ll_function_addr()) {
-        cells.push(entry);
+        push(entry);
     }
     let Some(clt) = token.compiled_loop_token() else {
         return cells;
@@ -1156,7 +1166,7 @@ fn token_ca_cells(token: &majit_backend::JitCellToken) -> Vec<&'static WasmCaDis
             continue;
         };
         if let Some(entry) = ca_entry(alias.ll_function_addr()) {
-            cells.push(entry);
+            push(entry);
         }
     }
     cells
@@ -1194,8 +1204,7 @@ pub fn mark_gnf2_token(token: &majit_backend::JitCellToken) {
     }
 }
 
-pub fn target_from_token(token: &majit_backend::JitCellToken) -> Option<CallAssemblerTarget> {
-    let entry = ca_entry(token.ll_function_addr())?;
+pub(crate) fn target_from_entry(entry: &WasmCaDispatchEntry) -> Option<CallAssemblerTarget> {
     let targets = entry.targets.lock().unwrap_or_else(|e| e.into_inner());
     let snap = targets.last()?;
     let host_ptr = entry.host_compiled_ptr.load(Ordering::Acquire);
@@ -1208,8 +1217,8 @@ pub fn target_from_token(token: &majit_backend::JitCellToken) -> Option<CallAsse
     };
     let live_flag = entry.has_guard_not_forced_2.load(Ordering::Acquire);
     Some(CallAssemblerTarget {
-        token_number: token.number(),
-        dispatch_entry: token.ll_function_addr() as u32,
+        token_number: 0,
+        dispatch_entry: entry as *const WasmCaDispatchEntry as u32,
         func_handle: snap.func_handle,
         input_types,
         dispatch_key_ofs: snap.dispatch_key_ofs as u64,
@@ -1225,8 +1234,14 @@ pub fn target_from_token(token: &majit_backend::JitCellToken) -> Option<CallAsse
     })
 }
 
-pub fn publish_token_target(token: &majit_backend::JitCellToken, target: &CallAssemblerTarget) {
-    let entry = ensure_ca_cell(token);
+pub fn target_from_token(token: &majit_backend::JitCellToken) -> Option<CallAssemblerTarget> {
+    let mut target = target_from_entry(ca_entry(token.ll_function_addr())?)?;
+    target.token_number = token.number();
+    target.dispatch_entry = token.ll_function_addr() as u32;
+    Some(target)
+}
+
+pub(crate) fn publish_entry_target(entry: &WasmCaDispatchEntry, target: &CallAssemblerTarget) {
     ca_publish(
         entry,
         target.func_handle,
@@ -1241,6 +1256,10 @@ pub fn publish_token_target(token: &majit_backend::JitCellToken, target: &CallAs
         target.marked_labels,
         target.label_ref_slots,
     );
+}
+
+pub fn publish_token_target(token: &majit_backend::JitCellToken, target: &CallAssemblerTarget) {
+    publish_entry_target(ensure_ca_cell(token), target);
 }
 
 /// Write a bridge table slot into the guard cell `patch_jump_for_descr` names.
