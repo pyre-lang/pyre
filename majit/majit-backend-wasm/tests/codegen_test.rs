@@ -925,6 +925,19 @@ fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> 
     op
 }
 
+fn collecting_may_force_i(pos: OpRef, func: i64, arena: &CompileArena) -> Op {
+    let call = make_op(OpCode::CallMayForceI, &[OpRef::const_int(func)], pos, arena);
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    call
+}
+
 use majit_ir::forwarding::bound_operand_from_opref;
 
 fn rewrite_frontend_ops(
@@ -7956,6 +7969,25 @@ fn i64_store_offsets(bytes: &[u8]) -> Vec<u64> {
         }
     }
     offsets
+}
+
+fn i64_load_offsets(bytes: &[u8]) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut operators = body.get_operators_reader().unwrap();
+            while let Ok(op) = operators.read() {
+                if let wasmparser::Operator::I64Load { memarg } = op {
+                    offsets.push(memarg.offset);
+                }
+            }
+        }
+    }
+    offsets
+}
+
+fn count_ofs(offsets: &[u64], ofs: u64) -> usize {
+    offsets.iter().filter(|&&o| o == ofs).count()
 }
 
 fn i32_consts(bytes: &[u8]) -> Vec<i32> {
@@ -15276,6 +15308,283 @@ fn void_force_call_store_does_not_skip_a_live_ref_whose_id_equals_the_void_count
         i64::from_le_bytes(bits),
         0x4000,
         "FINISH must see the malloc result, not a stale empty home"
+    );
+}
+
+/// Two residual CALLs with one Ref live across both: `_sync_var_to_stack` /
+/// `before_call` store the home once, before the first. The second call's
+/// gcmap still marks it; the local is reloaded after both.
+#[test]
+fn consecutive_collecting_calls_store_a_live_ref_home_once() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+    finish.setfailargs(smallvec![rb(p0)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 1, &arena),
+        collecting_may_force_i(OpRef::int_op(2), 1, &arena),
+        finish,
+    ];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 2, 0, force_slots);
+    inputs.ca.compute_home_gcmap = true;
+    let frame = inputs.frame;
+    let home = frame.home_ofs(0);
+    let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home),
+        2,
+        "entry loader + first call store home_ofs {home}; the second call skips: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home),
+        2,
+        "the local is reloaded after both calls: {loads:?}"
+    );
+
+    const LIVE: i64 = 0x4000;
+    let items = majit_backend::jitframe::FIRST_ITEM_OFFSET;
+    let sign = majit_backend::jitframe::SIZEOFSIGNED;
+    let home_item = frame.home_ofs(0) as usize / sign;
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, 0usize);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let callee = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, usize>| -> i64 {
+            let n = *caller.data();
+            if n == 1 {
+                let mut word = vec![0u8; sign];
+                memory
+                    .read(
+                        &caller,
+                        majit_backend::jitframe::JF_GCMAP_OFS as usize,
+                        &mut word,
+                    )
+                    .unwrap();
+                let gcmap = if sign == 4 {
+                    u32::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                } else {
+                    u64::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                };
+                let map: &[usize] = if gcmap == 0 {
+                    &[]
+                } else {
+                    unsafe {
+                        let p = gcmap as *const usize;
+                        std::slice::from_raw_parts(p, 1 + *p)
+                    }
+                };
+                assert!(
+                    gcmap_marks_item(map, home_item),
+                    "the second call's gcmap must still mark home 0 (gcmap={gcmap:#x})"
+                );
+            }
+            *caller.data_mut() = n + 1;
+            0
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(callee)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    memory
+        .write(
+            &mut store,
+            items + codegen::FRAME_SLOT_BASE as usize,
+            &LIVE.to_le_bytes(),
+        )
+        .unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, items as i32)
+        .unwrap();
+    assert_eq!(*store.data(), 2, "both residual calls ran");
+}
+
+/// Call, inlined `CallMallocNursery` (overflow arm only), call. p0 is clean
+/// from the first call so the second skips it; a Ref defined after the first
+/// call is stored at the second.
+#[test]
+fn collecting_call_after_inlined_malloc_skips_clean_and_stores_new_ref() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let r2 = OpRef::ref_op(2);
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(p0), rb(r2)]);
+    finish.setfailargs(smallvec![rb(p0), rb(r2)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 0x33, &arena),
+        malloc,
+        collecting_may_force_i(OpRef::int_op(3), 0x33, &arena),
+        finish,
+    ];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let mut plain_tids = std::collections::HashSet::new();
+    plain_tids.insert(53);
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.alloc.new_fn_ptr = 0x11;
+    inputs.nursery = Some(codegen::NurseryAllocParams {
+        free_addr: 0x1000,
+        top_addr: 0x1004,
+        large_threshold: 4096,
+        plain_tids,
+    });
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, force_slots);
+    let inputs = rewrite_module_inputs(inputs);
+    let home0 = inputs.frame.home_ofs(0);
+    let home1 = inputs.frame.home_ofs(1);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(homes, 2, "p0 and the malloc result each cross a later call");
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home0),
+        2,
+        "p0: entry + first call; malloc overflow and second call skip: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&stores, home1),
+        1,
+        "the malloc result is stored at the second call: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home0),
+        3,
+        "p0 reloads after both residual calls and on the malloc overflow arm: {loads:?}"
+    );
+}
+
+/// A LABEL between two calls ends the clean scope for every value, not just
+/// its args. The home is stored again after the LABEL.
+#[test]
+fn label_between_collecting_calls_stores_the_live_ref_again() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+    finish.setfailargs(smallvec![rb(p0)]);
+    // p0 is a LABEL arg so it is a phi, not a capture. A no-arg LABEL would
+    // reserve a capture slot the compact frame does not have.
+    let label = Op::new(OpCode::Label, &[rb(p0)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 1, &arena),
+        label,
+        collecting_may_force_i(OpRef::int_op(2), 1, &arena),
+        finish,
+    ];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 2, 0, force_slots);
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    let home_stores = count_ofs(&stores, home);
+    assert!(
+        home_stores >= 3,
+        "LABEL ends the clean scope so the next call stores again (entry + first call + after LABEL); got {home_stores} at {home}: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home),
+        2,
+        "the local is reloaded after both calls: {loads:?}"
+    );
+}
+
+/// Inlined region: a region live-in is stored at the first in-region
+/// collecting site even if a live Ref was stored on the owner before the
+/// region (the region move writes locals only).
+#[test]
+fn inlined_region_live_in_is_stored_after_owner_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(2, false);
+    let i0 = OpRef::input_arg_int(0);
+    let p0 = OpRef::input_arg_ref(1);
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let owner_call = collecting_may_force_i(OpRef::int_op(2), 1, &arena);
+    let guard = make_guard(OpCode::GuardTrue, &[i0], &[i0, p0], &arena);
+    let jump = Op::new(OpCode::Jump, &[rb(i0), rb(p0)]);
+    jump.setdescr(descr);
+    let owner_ops = vec![label, owner_call, guard, jump];
+    let malloc = call_malloc_nursery(12, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(11))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(11))]);
+    let region_ops = vec![malloc, finish];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Int, 10),
+                InputArg::from_type_rc(Type::Ref, 11),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home0 = inputs.frame.home_ofs(0);
+    let home1 = inputs.frame.home_ofs(1);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(
+        homes, 2,
+        "owner p0 crosses the owner call; region input 11 crosses the malloc"
+    );
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home0),
+        2,
+        "owner p0: entry loader + owner call: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&stores, home1),
+        1,
+        "region live-in is stored at the first in-region site: {stores:?}"
     );
 }
 

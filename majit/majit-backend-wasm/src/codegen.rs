@@ -2485,8 +2485,11 @@ fn first_collecting_in(ops: &[Op], start: usize, end: usize) -> i32 {
 /// LABEL resume loader and [`emit_label_capture_restore`] still store
 /// ordinary homes; JUMP fall-through skips the loader, so those writes do
 /// not count as "stored" on the back edge. "Stored before `at`" is
-/// `store_index <= at`, so the map at site `S` includes the values that
-/// site's `emit_store_site_homes` writes.
+/// `store_index <= at`, so the map at site `S` includes the values whose
+/// store dominates `S`. [`emit_store_site_homes`] writes
+/// `site_store_homes ⊆ site_live_homes`: a later site on the same
+/// straight-line path skips a home already sitting in its frame slot
+/// (`_sync_var_to_stack` / `before_call`).
 struct LabelArgStore {
     label_pos: usize,
     first_collect: i32,
@@ -2689,6 +2692,119 @@ fn build_site_gcmaps(
         homes.push(live);
     }
     (ptrs, homes)
+}
+
+/// True when this op's `emit_store_site_homes` runs on the straight-line
+/// path. Nursery overflow (`assembler.py` `_build_malloc_slowpath`) and
+/// `CondCall*` taken arms store only inside an `if`; those sites never
+/// make a home clean for a later site. `New`/`NewArray*` are rewritten
+/// before emit; `CallMallocNurseryVarsizeHeaderless` is declined.
+fn site_store_runs_unconditionally(op: &Op, nursery: bool) -> bool {
+    if !collecting_site(op) {
+        return false;
+    }
+    match op.opcode {
+        OpCode::CondCallN
+        | OpCode::CondCallValueI
+        | OpCode::CondCallValueR
+        | OpCode::CondCallGcWb
+        | OpCode::CondCallGcWbArray => false,
+        OpCode::CallMallocNursery => !nursery_malloc_overflow_only(op, nursery),
+        OpCode::CallMallocNurseryHeaderless => !nursery_headerless_overflow_only(op, nursery),
+        OpCode::CallMallocNurseryVarsize | OpCode::CallMallocNurseryVarsizeFrame => !nursery,
+        OpCode::CallMallocNurseryVarsizeHeaderless
+        | OpCode::New
+        | OpCode::NewWithVtable
+        | OpCode::NewArray
+        | OpCode::NewArrayClear => false,
+        _ => true,
+    }
+}
+
+/// `CallMallocNursery` with a const size inlines `malloc_cond`; the helper
+/// CALL and its home store sit on the overflow then-arm only.
+fn nursery_malloc_overflow_only(op: &Op, nursery: bool) -> bool {
+    nursery
+        && const_operand_value(op.arg(0).to_opref())
+            .and_then(|size| u32::try_from(size).ok())
+            .is_some()
+}
+
+/// `CallMallocNurseryHeaderless` inlines when the size is a const bump.
+fn nursery_headerless_overflow_only(op: &Op, nursery: bool) -> bool {
+    nursery
+        && const_operand_value(op.arg(0).to_opref())
+            .and_then(aligned_varsize_frame_bump)
+            .is_some()
+}
+
+/// Per-site store list: `site_store_homes(at) ⊆ site_live_homes(at)`.
+///
+/// x86 `regalloc.py` `_sync_var_to_stack` (from `before_call` /
+/// `save_all_regs`) is a no-op when `frame_manager.get(v)` already names a
+/// frame location. Wasm mirrors that: after an unconditional collecting
+/// site stored home `h` for value `raw` and `emit_reload_refs_from_homes`
+/// rewrote `raw`'s local from `h`, a later site on the same straight-line
+/// path skips the STORE. The gcmap and the reload set stay
+/// `site_live_homes`.
+///
+/// A LABEL op ends the scope for every value (JUMP fall-through rebinds
+/// label args; dating already treats a LABEL as a rebinding point). An
+/// inlined-region start ends the scope (the region move writes locals
+/// only). A conditional site may skip a home already clean from an
+/// earlier unconditional site and never makes a home clean.
+fn build_site_store_homes(
+    ops: &[Op],
+    site_homes: &[Vec<(u32, u32)>],
+    regions: &[InlinedRegionSpan],
+    value_types: &ValueLocals,
+    nursery: bool,
+) -> Vec<Vec<(u32, u32)>> {
+    let mut clean: Vec<(u32, u32)> = Vec::new();
+    let mut out = Vec::with_capacity(ops.len());
+    for (at, op) in ops.iter().enumerate() {
+        if op.opcode == OpCode::Label || regions.iter().any(|region| region.ops_start == at) {
+            clean.clear();
+        }
+        if collecting_site(op) {
+            let live = site_homes.get(at).map(Vec::as_slice).unwrap_or(&[]);
+            let mut store = Vec::new();
+            for &(raw, h) in live {
+                if clean.contains(&(raw, h)) {
+                    continue;
+                }
+                store.push((raw, h));
+                // A different value occupying `h` (recycled home) drops
+                // the previous occupant. Disjoint `[def_pos, last_use]`
+                // plus pinned LABEL/region/phi homes keep two live ids
+                // off one home; this is the closed form.
+                clean.retain(|&(_, hh)| hh != h);
+            }
+            if site_store_runs_unconditionally(op, nursery) {
+                for &(raw, h) in live {
+                    if !clean.contains(&(raw, h)) {
+                        clean.push((raw, h));
+                    }
+                }
+            }
+            out.push(store);
+        } else {
+            out.push(Vec::new());
+        }
+        // Result locals are written after this op's store/call. SAME_AS
+        // is a location remap (`ValueLocals`); the local already holds
+        // the value. A later def that shares a local (JUMP→LABEL
+        // `jump_phi_coalesce_pairs`) invalidates the previous occupant.
+        if !matches!(
+            op.opcode,
+            OpCode::SameAsI | OpCode::SameAsR | OpCode::SameAsF
+        ) && let Some(id) = result_value_raw(op)
+            && let Some(local) = value_types.mapped_local(id)
+        {
+            clean.retain(|&(raw, _)| raw == id || value_types.mapped_local(raw) != Some(local));
+        }
+    }
+    out
 }
 
 /// assembler.py `push_gcmap(..., store=True)`: one `i32.store`/`i64.store`
@@ -3446,10 +3562,12 @@ fn emit_check_frame_depth(
 /// <value>; i64.store home_ofs` is stack-neutral, so helper arguments may
 /// already sit on the operand stack.
 ///
-/// `homes` is `site_live_homes` / `site_homes[op_idx]`, the same set
-/// [`emit_reload_refs_from_homes`] reloads. Skip constants/NONE, a value
-/// whose local is not yet defined, and `skip_raw` (the site's own result
-/// from [`result_value_raw`]: None on a void op, never `pos().raw()`).
+/// `homes` is `site_store_homes[op_idx]`, a subset of `site_live_homes`.
+/// The gcmap and [`emit_reload_refs_from_homes`] keep the live set;
+/// `_sync_var_to_stack` / `before_call` skip a home already sitting in
+/// its frame slot. Skip constants/NONE, a value whose local is not yet
+/// defined, and `skip_raw` (the site's own result from
+/// [`result_value_raw`]: None on a void op, never `pos().raw()`).
 fn emit_store_site_homes(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -7398,6 +7516,13 @@ fn build_function(
         ca.gcmap_sink,
         ca.compute_home_gcmap,
     );
+    let site_store_homes = build_site_store_homes(
+        ops,
+        &site_homes,
+        &region_spans,
+        value_types,
+        nursery.is_some(),
+    );
     sink.sync_gcmap_frame();
 
     // Resume-at-LABEL: a peeled loop wraps its preamble in a dispatch so a
@@ -9140,7 +9265,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         None,
                         frame,
                     );
@@ -9160,7 +9288,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         None,
                         frame,
                     );
@@ -9181,7 +9312,7 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         None,
                         type_idx,
@@ -9204,7 +9335,7 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         op,
                         None,
@@ -9298,7 +9429,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         has_result.then_some(vi),
                         frame,
                     );
@@ -9324,7 +9458,7 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         has_result.then_some(vi),
                         type_idx,
@@ -9347,7 +9481,7 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         op,
                         has_result.then_some(vi),
@@ -9668,7 +9802,10 @@ fn build_function(
                 emit_store_site_homes(
                     &mut sink,
                     value_types,
-                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    site_store_homes
+                        .get(op_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     (!OpRef::raw_is_constant(vi)).then_some(vi),
                     frame,
                 );
@@ -9782,7 +9919,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -9853,7 +9993,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -9935,7 +10078,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -9973,7 +10119,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -10068,7 +10217,7 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
@@ -10125,7 +10274,7 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
@@ -10180,7 +10329,7 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
@@ -10257,7 +10406,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -10325,7 +10477,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -10380,7 +10535,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -10437,7 +10595,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         (!OpRef::raw_is_constant(vi)).then_some(vi),
                         frame,
                     );
@@ -10621,7 +10782,10 @@ fn build_function(
                 emit_store_site_homes(
                     &mut sink,
                     value_types,
-                    site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                    site_store_homes
+                        .get(op_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     skip,
                     frame,
                 );
@@ -10987,7 +11151,10 @@ fn build_function(
                     emit_store_site_homes(
                         &mut sink,
                         value_types,
-                        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
                         skip,
                         frame,
                     );
@@ -11051,7 +11218,10 @@ fn build_function(
                         emit_store_site_homes(
                             &mut sink,
                             value_types,
-                            site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
                             skip,
                             frame,
                         );
@@ -11099,7 +11269,10 @@ fn build_function(
                         emit_store_site_homes(
                             &mut sink,
                             value_types,
-                            site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
                             None,
                             frame,
                         );
@@ -11143,7 +11316,7 @@ fn build_function(
                         params,
                         func_ptr_ref,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         skip,
                         type_idx,
@@ -11209,7 +11382,10 @@ fn build_function(
                         emit_store_site_homes(
                             &mut sink,
                             value_types,
-                            site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
                             None,
                             frame,
                         );
@@ -11255,7 +11431,7 @@ fn build_function(
                         func_ptr_ref,
                         &arg_refs,
                         &site_gcmap,
-                        &site_homes,
+                        &site_store_homes,
                         op_idx,
                         op,
                         home,
@@ -14265,10 +14441,11 @@ mod tests {
 
     #[test]
     fn site_map_marks_a_value_at_the_first_collecting_site_after_def() {
-        // `get_gcmap` at site S names the homes `emit_store_site_homes` writes
-        // there. A producer is dated at the first collecting site after its
-        // def, so a value defined between two sites and live across the second
-        // is marked at the second and not at the first.
+        // `get_gcmap` at site S names `site_live_homes`. `emit_store_site_homes`
+        // writes `site_store_homes ⊆ site_live_homes` (`_sync_var_to_stack` /
+        // `before_call`). A producer is dated at the first collecting site
+        // after its def, so a value defined between two sites and live across
+        // the second is marked at the second and not at the first.
         let _cpu = cpu();
         use majit_ir::forwarding::bound_operand_from_opref;
         let arena = CompileArena::new();
@@ -14452,6 +14629,194 @@ mod tests {
             at_malloc,
             vec![(0, h0)],
             "the malloc site map names the LABEL arg that site stores"
+        );
+    }
+
+    fn force_call_op(pos: u32, arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let call = Op::new(
+            OpCode::CallMayForceI,
+            &[bound_operand_from_opref(OpRef::const_int(42), arena)],
+        );
+        call.pos().set(OpRef::int_op(pos));
+        call
+    }
+
+    fn malloc_op(pos: u32, arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let op = Op::new(
+            OpCode::CallMallocNursery,
+            &[bound_operand_from_opref(OpRef::const_int(32), arena)],
+        );
+        op.pos().set(OpRef::ref_op(pos));
+        op
+    }
+
+    fn live_and_store_homes(
+        inputargs: &[InputArgRc],
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        nursery: bool,
+    ) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
+        let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
+        let store_at = HomeStoreAt::build(inputargs, ops, regions);
+        let ref_homes = RefHomes::collect(inputargs, ops, true, &[], regions);
+        let mut site_homes = Vec::with_capacity(ops.len());
+        for at in 0..ops.len() {
+            if collecting_site(&ops[at]) {
+                site_homes.push(site_live_homes(
+                    &ref_homes, &liveness, &store_at, ops, regions, at,
+                ));
+            } else {
+                site_homes.push(Vec::new());
+            }
+        }
+        let num_vars = collect_guards_and_vars(inputargs, ops).1;
+        let value_types = ValueLocals::collect(inputargs, ops, num_vars, 1);
+        let store = build_site_store_homes(ops, &site_homes, regions, &value_types, nursery);
+        (site_homes, store)
+    }
+
+    #[test]
+    fn site_store_homes_skips_a_ref_already_stored_on_the_straight_line() {
+        // Two unconditional CallMayForce sites, input Ref live across both.
+        // `_sync_var_to_stack` / `before_call`: the second site's gcmap still
+        // names the home; only the STORE is skipped.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            force_call_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], false);
+        assert_eq!(live[0].len(), 1, "p0 is site-live at the first call");
+        assert_eq!(
+            live[1], live[0],
+            "gcmap/reload set is unchanged at the second call"
+        );
+        assert_eq!(store[0], live[0], "the first unconditional site stores p0");
+        assert!(
+            store[1].is_empty(),
+            "the second site skips the already-clean home: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_malloc_overflow_does_not_make_a_home_clean() {
+        // Call, inlined malloc (overflow arm only), call. p0 is clean from
+        // the first call so the second skips it; the malloc result is born
+        // after the first call and is stored at the second.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let r2 = OpRef::ref_op(2);
+        let ops = vec![
+            force_call_op(1, &arena),
+            malloc_op(2, &arena),
+            force_call_op(3, &arena),
+            Op::new(OpCode::Finish, &[rb(p0), rb(r2)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        assert!(
+            !site_store_runs_unconditionally(&ops[1], true),
+            "inlined CallMallocNursery stores only on the overflow arm"
+        );
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], true);
+        let p0_pair = live[0][0];
+        assert_eq!(store[0], vec![p0_pair]);
+        assert!(
+            !store[1].contains(&p0_pair),
+            "overflow arm may skip a home already clean from the first call"
+        );
+        assert!(
+            live[2].contains(&p0_pair),
+            "the second call's gcmap still marks p0"
+        );
+        assert!(
+            !store[2].contains(&p0_pair),
+            "p0 stays clean across the conditional malloc: {store:?}"
+        );
+        let r2_pair = live[2]
+            .iter()
+            .copied()
+            .find(|&(raw, _)| raw == 2)
+            .expect("r2 is site-live at the second call");
+        assert!(
+            store[2].contains(&r2_pair),
+            "r2 is defined after the first call and must be stored at the second: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_label_ends_the_scope_for_every_value() {
+        // A LABEL with no args still ends the clean scope (JUMP fall-through
+        // rebinds label args; dating already treats a LABEL as a rebinding
+        // point). Simplest safe rule: every value, not just the args.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            Op::new(OpCode::Label, &[]),
+            force_call_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], false);
+        assert_eq!(live[0].len(), 1);
+        assert_eq!(live[2], live[0]);
+        assert_eq!(store[0], live[0]);
+        assert_eq!(
+            store[2], live[2],
+            "the call after LABEL stores p0 again: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_region_start_ends_the_scope() {
+        // An inlined region is a separate entry: the region move writes
+        // locals only, so a region start drops every clean pair even when
+        // `site_live_homes` still names the same (raw, h) at both sites.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            malloc_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let num_vars = collect_guards_and_vars(&inputargs, &ops).1;
+        let value_types = ValueLocals::collect(&inputargs, &ops, num_vars, 1);
+        let pair = (0, 0);
+        let site_homes = vec![vec![pair], vec![pair], Vec::new()];
+        let without = build_site_store_homes(&ops, &site_homes, &[], &value_types, false);
+        assert_eq!(without[0], vec![pair]);
+        assert!(
+            without[1].is_empty(),
+            "without a region the second site skips the clean home"
+        );
+        let regions = [InlinedRegionSpan {
+            ops_start: 1,
+            inputarg_ids: vec![0],
+        }];
+        let with = build_site_store_homes(&ops, &site_homes, &regions, &value_types, false);
+        assert_eq!(with[0], vec![pair]);
+        assert_eq!(
+            with[1],
+            vec![pair],
+            "a region live-in is stored at the first in-region site"
         );
     }
 
