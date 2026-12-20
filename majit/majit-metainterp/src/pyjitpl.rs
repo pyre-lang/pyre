@@ -19250,7 +19250,9 @@ impl<M: Clone> MetaInterp<M> {
     /// Pendingfields replay through `replay_pending_fields` only when this
     /// is the executing reader (`execute_replay = true`); a recording-only
     /// reader already had the direct reader apply those writes, and the
-    /// frontend's `prepare_bridge_resume` records them.
+    /// frontend's `prepare_bridge_resume` records them. A false return
+    /// after that replay is phase 1 of the applying reader: no pending
+    /// field reached a pre-existing heap object.
     ///
     pub fn apply_state_independent_bridge_resume(
         &mut self,
@@ -19269,10 +19271,12 @@ impl<M: Clone> MetaInterp<M> {
         if reader.allocator().is_some()
             && !crate::replay_pending_fields(ctx, resume_data, rd_virtuals, reader)
         {
-            debug_assert!(
-                false,
-                "applying bridge replay returned incomplete after the storage pre-check"
-            );
+            // `replay_pending_fields` phase 1 declined: no pending field
+            // reached a pre-existing heap object. Virtual materialization
+            // may have recorded NEW / SETFIELD on a fresh object; those
+            // writes are not observable on a trace that is about to abort.
+            // `AbstractResumeDataReader._prepare_pendingfields` applies
+            // every pending field or applies none.
             ctx.mark_bridge_replay_incomplete();
             return false;
         }

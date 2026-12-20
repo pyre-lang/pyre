@@ -548,6 +548,76 @@ fn decode_box(
     }
 }
 
+/// Type-checked store payload `apply_setfield` / `apply_setarrayitem`
+/// resolved from `operand_concrete`. The write half takes this and has
+/// no failure branch.
+#[derive(Clone, Copy)]
+enum ResolvedStore {
+    Ref(i64),
+    Float(i64),
+    Int(i64),
+}
+
+/// One pending entry after the applying reader's phase 1: descr, ops and
+/// concretes already type-checked. Phase 2 records and writes this with
+/// no further lookup.
+enum ResolvedPendingField {
+    Field {
+        target_op: OpRef,
+        value_op: OpRef,
+        descr: majit_ir::DescrRef,
+        target: i64,
+        stored: ResolvedStore,
+        info: majit_ir::FieldDescrInfo,
+    },
+    Array {
+        target_op: OpRef,
+        value_op: OpRef,
+        item_index: i32,
+        descr: majit_ir::DescrRef,
+        array: i64,
+        stored: ResolvedStore,
+    },
+}
+
+/// `operand_concrete` + field-type bank check, the failure set of
+/// `apply_setfield` before it writes.
+fn resolve_setfield(
+    ctx: &crate::TraceCtx,
+    cache: &BridgeVirtualCache<'_>,
+    struct_op: OpRef,
+    value_op: OpRef,
+    field_type: majit_ir::Type,
+) -> Option<(i64, ResolvedStore)> {
+    use majit_ir::Value;
+    let Some(Value::Ref(target)) = operand_concrete(ctx, cache, struct_op) else {
+        return None;
+    };
+    let Some(value) = operand_concrete(ctx, cache, value_op) else {
+        return None;
+    };
+    let stored = match (field_type, value) {
+        (majit_ir::Type::Ref, Value::Ref(r)) => ResolvedStore::Ref(r.as_usize() as i64),
+        (majit_ir::Type::Float, Value::Float(f)) => ResolvedStore::Float(f.to_bits() as i64),
+        (majit_ir::Type::Int, Value::Int(i)) => ResolvedStore::Int(i),
+        _ => return None,
+    };
+    Some((target.as_usize() as i64, stored))
+}
+
+fn write_setfield(
+    allocator: &dyn crate::resume::BlackholeAllocator,
+    target: i64,
+    stored: ResolvedStore,
+    info: &majit_ir::FieldDescrInfo,
+) {
+    match stored {
+        ResolvedStore::Ref(v) => allocator.bh_setfield_gc_r(target, v, info),
+        ResolvedStore::Float(bits) => allocator.bh_setfield_gc_f(target, bits, info),
+        ResolvedStore::Int(i) => allocator.bh_setfield_gc_i(target, i, info),
+    }
+}
+
 /// resume.py `ResumeDataBoxReader.setfield` applying half.
 ///
 /// `metainterp.execute_setfield_gc` executes the store as well as recording
@@ -568,25 +638,62 @@ fn apply_setfield(
     value_op: OpRef,
     info: &majit_ir::FieldDescrInfo,
 ) -> bool {
-    use majit_ir::Value;
-    let Some(Value::Ref(target)) = operand_concrete(ctx, cache, struct_op) else {
+    let Some((target, stored)) = resolve_setfield(ctx, cache, struct_op, value_op, info.field_type)
+    else {
         return false;
+    };
+    write_setfield(allocator, target, stored, info);
+    true
+}
+
+/// `as_array_descr` + `operand_concrete` + element-kind bank check, the
+/// failure set of `apply_setarrayitem` before it writes.
+fn resolve_setarrayitem(
+    ctx: &crate::TraceCtx,
+    cache: &BridgeVirtualCache<'_>,
+    array_op: OpRef,
+    value_op: OpRef,
+    descr: &majit_ir::DescrRef,
+) -> Option<(i64, ResolvedStore)> {
+    use majit_ir::Value;
+    let ad = descr.as_array_descr()?;
+    let Some(Value::Ref(array)) = operand_concrete(ctx, cache, array_op) else {
+        return None;
     };
     let Some(value) = operand_concrete(ctx, cache, value_op) else {
-        return false;
+        return None;
     };
-    let target = target.as_usize() as i64;
-    match (info.field_type, value) {
-        (majit_ir::Type::Ref, Value::Ref(r)) => {
-            allocator.bh_setfield_gc_r(target, r.as_usize() as i64, info)
-        }
-        (majit_ir::Type::Float, Value::Float(f)) => {
-            allocator.bh_setfield_gc_f(target, f.to_bits() as i64, info)
-        }
-        (majit_ir::Type::Int, Value::Int(i)) => allocator.bh_setfield_gc_i(target, i, info),
-        _ => return false,
+    let stored = if ad.is_array_of_pointers() {
+        let Value::Ref(r) = value else {
+            return None;
+        };
+        ResolvedStore::Ref(r.as_usize() as i64)
+    } else if ad.is_array_of_floats() {
+        let Value::Float(f) = value else {
+            return None;
+        };
+        ResolvedStore::Float(f.to_bits() as i64)
+    } else {
+        let Value::Int(i) = value else {
+            return None;
+        };
+        ResolvedStore::Int(i)
+    };
+    Some((array.as_usize() as i64, stored))
+}
+
+fn write_setarrayitem(
+    allocator: &dyn crate::resume::BlackholeAllocator,
+    array: i64,
+    index: usize,
+    stored: ResolvedStore,
+    descr: &majit_ir::DescrRef,
+) {
+    match stored {
+        ResolvedStore::Ref(v) => allocator.bh_setarrayitem_gc_r(array, index, v, descr),
+        ResolvedStore::Float(bits) => allocator.bh_setarrayitem_gc_f(array, index, bits, descr),
+        ResolvedStore::Int(i) => allocator.bh_setarrayitem_gc_i(array, index, i, descr),
     }
-    true
 }
 
 /// resume.py `ResumeDataBoxReader.setarrayitem` applying half.
@@ -606,34 +713,10 @@ fn apply_setarrayitem(
     value_op: OpRef,
     descr: &majit_ir::DescrRef,
 ) -> bool {
-    use majit_ir::Value;
-    let Some(ad) = descr.as_array_descr() else {
+    let Some((array, stored)) = resolve_setarrayitem(ctx, cache, array_op, value_op, descr) else {
         return false;
     };
-    let Some(Value::Ref(array)) = operand_concrete(ctx, cache, array_op) else {
-        return false;
-    };
-    let Some(value) = operand_concrete(ctx, cache, value_op) else {
-        return false;
-    };
-    let array = array.as_usize() as i64;
-    let index = index as usize;
-    if ad.is_array_of_pointers() {
-        let Value::Ref(r) = value else {
-            return false;
-        };
-        allocator.bh_setarrayitem_gc_r(array, index, r.as_usize() as i64, descr);
-    } else if ad.is_array_of_floats() {
-        let Value::Float(f) = value else {
-            return false;
-        };
-        allocator.bh_setarrayitem_gc_f(array, index, f.to_bits() as i64, descr);
-    } else {
-        let Value::Int(i) = value else {
-            return false;
-        };
-        allocator.bh_setarrayitem_gc_i(array, index, i, descr);
-    }
+    write_setarrayitem(allocator, array, index as usize, stored, descr);
     true
 }
 
@@ -1596,10 +1679,101 @@ pub fn rebuilt_value_to_opref(
     }
 }
 
+fn pending_field_descr_info(descr: &majit_ir::DescrRef) -> Option<majit_ir::FieldDescrInfo> {
+    let fd = descr.as_field_descr()?;
+    Some(majit_ir::FieldDescrInfo {
+        index: descr.index(),
+        offset: fd.offset(),
+        field_type: fd.field_type(),
+        field_size: fd.field_size(),
+    })
+}
+
+fn record_pending_setfield(
+    ctx: &mut crate::TraceCtx,
+    target_op: OpRef,
+    value_op: OpRef,
+    descr: &majit_ir::DescrRef,
+) {
+    use majit_ir::OpCode;
+    // resume.py `_prepare_pendingfields` replays through
+    // `execute_and_record`.
+    ctx.profiler()
+        .count_ops(OpCode::SetfieldGc, crate::counters::OPS);
+    ctx.profiler()
+        .count_ops(OpCode::SetfieldGc, crate::counters::RECORDED_OPS);
+    // `_record_helper`'s `invalidate_caches`, which for a store is
+    // `mark_escaped` alone — see the same call in `setfields`.
+    ctx.heap_cache_mut()
+        .mark_escaped(OpCode::SetfieldGc, None, &[target_op, value_op]);
+    ctx.record_op_with_descr(OpCode::SetfieldGc, &[target_op, value_op], descr.clone());
+}
+
+fn record_pending_setarrayitem(
+    ctx: &mut crate::TraceCtx,
+    target_op: OpRef,
+    value_op: OpRef,
+    item_index: i32,
+    descr: &majit_ir::DescrRef,
+) -> OpRef {
+    use majit_ir::OpCode;
+    // resume.py `_prepare_pendingfields` → `setarrayitem` →
+    // `execute_setarrayitem_gc`.
+    let index_op = ctx.const_int(item_index as i64);
+    ctx.profiler()
+        .count_ops(OpCode::SetarrayitemGc, crate::counters::OPS);
+    ctx.profiler()
+        .count_ops(OpCode::SetarrayitemGc, crate::counters::RECORDED_OPS);
+    ctx.record_op_with_descr(
+        OpCode::SetarrayitemGc,
+        &[target_op, index_op, value_op],
+        descr.clone(),
+    );
+    index_op
+}
+
+fn write_resolved_pending_field(
+    ctx: &mut crate::TraceCtx,
+    allocator: &dyn crate::resume::BlackholeAllocator,
+    entry: &ResolvedPendingField,
+) {
+    match entry {
+        ResolvedPendingField::Field {
+            target_op,
+            value_op,
+            descr,
+            target,
+            stored,
+            info,
+        } => {
+            record_pending_setfield(ctx, *target_op, *value_op, descr);
+            write_setfield(allocator, *target, *stored, info);
+            ctx.heapcache_setfield_cached(*target_op, descr.index(), *value_op);
+        }
+        ResolvedPendingField::Array {
+            target_op,
+            value_op,
+            item_index,
+            descr,
+            array,
+            stored,
+        } => {
+            let index_op =
+                record_pending_setarrayitem(ctx, *target_op, *value_op, *item_index, descr);
+            write_setarrayitem(allocator, *array, *item_index as usize, *stored, descr);
+            ctx.heapcache_setarrayitem(*target_op, index_op, descr.index(), *value_op);
+        }
+    }
+}
+
 /// resume.py `_prepare_pendingfields` op-emission: replay one deferred
 /// heap write as a bridge-entry `SETFIELD_GC` / `SETARRAYITEM_GC` and seed the
 /// heapcache so a later same-slot get folds against it. `item_index < 0` marks
 /// a struct field; `>= 0` an array element.
+///
+/// Record, then (when an allocator is present) resolve concretes and write,
+/// then seed the heapcache. The applying `replay_pending_fields` path uses
+/// the resolve and write halves separately so phase 2 cannot fail.
 pub fn emit_pending_field_op(
     ctx: &mut crate::TraceCtx,
     target_op: OpRef,
@@ -1608,55 +1782,29 @@ pub fn emit_pending_field_op(
     descr: &majit_ir::DescrRef,
     cache: &BridgeVirtualCache<'_>,
 ) -> bool {
-    use majit_ir::OpCode;
     if item_index < 0 {
-        // resume.py `_prepare_pendingfields` replays through
-        // `execute_and_record`.
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldGc, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldGc, crate::counters::RECORDED_OPS);
-        // `_record_helper`'s `invalidate_caches`, which for a store is
-        // `mark_escaped` alone — see the same call in `setfields`.
-        ctx.heap_cache_mut()
-            .mark_escaped(OpCode::SetfieldGc, None, &[target_op, value_op]);
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[target_op, value_op], descr.clone());
+        record_pending_setfield(ctx, target_op, value_op, descr);
         if let Some(allocator) = cache.allocator() {
-            let Some(fd) = descr.as_field_descr() else {
+            let Some(info) = pending_field_descr_info(descr) else {
                 return false;
             };
-            let info = majit_ir::FieldDescrInfo {
-                index: descr.index(),
-                offset: fd.offset(),
-                field_type: fd.field_type(),
-                field_size: fd.field_size(),
-            };
-            if !apply_setfield(ctx, cache, allocator, target_op, value_op, &info) {
+            let Some((target, stored)) =
+                resolve_setfield(ctx, cache, target_op, value_op, info.field_type)
+            else {
                 return false;
-            }
+            };
+            write_setfield(allocator, target, stored, &info);
         }
         ctx.heapcache_setfield_cached(target_op, descr.index(), value_op);
     } else {
-        // resume.py `_prepare_pendingfields` → `setarrayitem` →
-        // `execute_setarrayitem_gc`. Record the store and, when this
-        // is the applying reader, write it through the same
-        // `bh_setarrayitem_gc_*` split the direct reader uses.
-        let index_op = ctx.const_int(item_index as i64);
-        ctx.profiler()
-            .count_ops(OpCode::SetarrayitemGc, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::SetarrayitemGc, crate::counters::RECORDED_OPS);
-        ctx.record_op_with_descr(
-            OpCode::SetarrayitemGc,
-            &[target_op, index_op, value_op],
-            descr.clone(),
-        );
-        if let Some(allocator) = cache.allocator()
-            && !apply_setarrayitem(
-                ctx, cache, allocator, target_op, item_index, value_op, descr,
-            )
-        {
-            return false;
+        let index_op = record_pending_setarrayitem(ctx, target_op, value_op, item_index, descr);
+        if let Some(allocator) = cache.allocator() {
+            let Some((array, stored)) =
+                resolve_setarrayitem(ctx, cache, target_op, value_op, descr)
+            else {
+                return false;
+            };
+            write_setarrayitem(allocator, array, item_index as usize, stored, descr);
         }
         ctx.heapcache_setarrayitem(target_op, index_op, descr.index(), value_op);
     }
@@ -1669,6 +1817,18 @@ pub fn emit_pending_field_op(
 /// blackhole would rebuild. Symbolic-only — a consumer that also seeds concrete
 /// shadows or routes a magic descr (e.g. an exception channel) wraps this or
 /// re-implements the loop with those extensions.
+///
+/// The applying reader (allocator present) is two-phase:
+/// `AbstractResumeDataReader._prepare_pendingfields` applies every pending
+/// field or does not apply a prefix. Phase 1 walks each entry through
+/// `rebuilt_value_to_opref` and the same `operand_concrete` / descr checks
+/// `apply_setfield` / `apply_setarrayitem` use before writing. Virtual
+/// materialization may allocate a fresh object and record its NEW /
+/// SETFIELD ops; those writes never touch a pre-existing heap object.
+/// A failure returns false having written no pending field to a
+/// pre-existing heap object. Phase 2 records each `SETFIELD_GC` /
+/// `SETARRAYITEM_GC` and writes the already-resolved concretes; it has
+/// no failure branch. The recording-only path (no allocator) is unchanged.
 pub fn replay_pending_fields(
     ctx: &mut crate::TraceCtx,
     resume_data: &crate::jit_state::ResumeDataResult,
@@ -1691,18 +1851,99 @@ pub fn replay_pending_fields(
         );
     }
     let num_virtuals = storage.rd_virtuals().map_or(0, <[_]>::len);
-    // Decide completeness before any `SETFIELD_GC` / `SETARRAYITEM_GC`
-    // apply. `resume.py AbstractResumeDataReader._prepare_pendingfields`
-    // writes every pending field before any frame runs; a false return
-    // after a prefix of this loop would leave the heap half-applied.
-    if cache.allocator().is_some()
-        && pending_fields_cannot_apply(
-            storage.as_ref(),
-            resume_data.num_failargs,
-            &resume_data.fail_arg_types,
-        )
-    {
-        return false;
+    if cache.allocator().is_some() {
+        let mut resolved: Vec<ResolvedPendingField> = Vec::new();
+        let rd_consts = storage.rd_consts().unwrap_or(&[]);
+        for pending in storage.rd_pendingfields().unwrap_or(&[]) {
+            let Some(descr) = pending.descr.as_ref() else {
+                if __diag {
+                    eprintln!(
+                        "[replay]   pending item_index={} descr=None FAIL",
+                        pending.item_index
+                    );
+                }
+                return false;
+            };
+            // resume.py `_prepare_pendingfields`: `struct = decode_ref(num)` then
+            // `setfield`/`setarrayitem` decode the value. Tagged decode and
+            // `rebuilt_value_to_opref` follow that order (target then value).
+            // This path has no value-first pre-decode.
+            let target = majit_ir::resumedata::decode_tagged_value(
+                pending.target_tagged,
+                resume_data.num_failargs,
+                rd_consts,
+                &resume_data.fail_arg_types,
+                num_virtuals,
+            );
+            let value = majit_ir::resumedata::decode_tagged_value(
+                pending.value_tagged,
+                resume_data.num_failargs,
+                rd_consts,
+                &resume_data.fail_arg_types,
+                num_virtuals,
+            );
+            if __diag {
+                eprintln!(
+                    "[replay]   pending item_index={} target_tag={} value_tag={} target={:?} value={:?}",
+                    pending.item_index,
+                    pending.target_tagged,
+                    pending.value_tagged,
+                    std::mem::discriminant(&target),
+                    std::mem::discriminant(&value),
+                );
+            }
+            let target_op = rebuilt_value_to_opref(ctx, &target, rd_virtuals, resume_data, cache);
+            let value_op = rebuilt_value_to_opref(ctx, &value, rd_virtuals, resume_data, cache);
+            if target_op.is_none() || value_op.is_none() {
+                if __diag {
+                    eprintln!(
+                        "[replay]   -> FAIL (target_op none={} value_op none={})",
+                        target_op.is_none(),
+                        value_op.is_none()
+                    );
+                }
+                return false;
+            }
+            if pending.item_index < 0 {
+                let Some(info) = pending_field_descr_info(descr) else {
+                    return false;
+                };
+                let Some((target, stored)) =
+                    resolve_setfield(ctx, cache, target_op, value_op, info.field_type)
+                else {
+                    return false;
+                };
+                resolved.push(ResolvedPendingField::Field {
+                    target_op,
+                    value_op,
+                    descr: descr.clone(),
+                    target,
+                    stored,
+                    info,
+                });
+            } else {
+                let Some((array, stored)) =
+                    resolve_setarrayitem(ctx, cache, target_op, value_op, descr)
+                else {
+                    return false;
+                };
+                resolved.push(ResolvedPendingField::Array {
+                    target_op,
+                    value_op,
+                    item_index: pending.item_index,
+                    descr: descr.clone(),
+                    array,
+                    stored,
+                });
+            }
+        }
+        let allocator = cache
+            .allocator()
+            .expect("applying replay_pending_fields already observed an allocator");
+        for entry in &resolved {
+            write_resolved_pending_field(ctx, allocator, entry);
+        }
+        return true;
     }
     for pending in storage.rd_pendingfields().unwrap_or(&[]) {
         let Some(descr) = pending.descr.as_ref() else {
@@ -1711,10 +1952,6 @@ pub fn replay_pending_fields(
                     "[replay]   pending item_index={} descr=None SKIP",
                     pending.item_index
                 );
-            }
-            if cache.allocator().is_some() {
-                debug_assert!(false, "pending.descr is None after the storage pre-check");
-                return false;
             }
             continue;
         };
@@ -1757,13 +1994,6 @@ pub fn replay_pending_fields(
                     value_op.is_none()
                 );
             }
-            if cache.allocator().is_some() {
-                debug_assert!(
-                    false,
-                    "pending-field target/value OpRef::NONE after the storage pre-check"
-                );
-                return false;
-            }
             continue;
         }
         if __diag {
@@ -1774,10 +2004,6 @@ pub fn replay_pending_fields(
             );
         }
         if !emit_pending_field_op(ctx, target_op, value_op, pending.item_index, descr, cache) {
-            debug_assert!(
-                false,
-                "emit_pending_field_op returned false after the storage pre-check"
-            );
             return false;
         }
     }
@@ -1812,8 +2038,10 @@ pub fn bridge_replay_would_be_incomplete(
     )
 }
 
-/// Storage-only twin of the false-return cases in [`replay_pending_fields`]
-/// when an allocator is present.
+/// Storage-only twin of the descr / tagged-value false-return cases in
+/// [`replay_pending_fields`] when an allocator is present. Runtime
+/// `operand_concrete` misses are resolved in phase 1 of that walk, not
+/// here; this predicate is the decline before `start_bridge_tracing`.
 fn pending_fields_cannot_apply(
     storage: &dyn majit_ir::FailDescr,
     num_failargs: i32,
