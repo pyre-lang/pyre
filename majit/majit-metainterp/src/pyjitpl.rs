@@ -7131,6 +7131,7 @@ impl<M: Clone> MetaInterp<M> {
         // `warmstate.py maybe_compile_and_run` searches `lookup_chain` before
         // the miss arm. Reconstruct `*greenargs` when the door did not pass
         // them, then hash / `comparekey` with that tuple.
+        let had_caller_greenargs = green_key_values.is_some();
         let mut owned_live = match green_key_values {
             Some(key) => Some(key),
             None => match self
@@ -7159,12 +7160,22 @@ impl<M: Clone> MetaInterp<M> {
             },
         };
         let matched = Some(resolved.clone());
+        // `confirm_enter_jit(*args)` is this invocation's greens, never the
+        // cell's stored words (`equal_whatever` can match +0.0 with -0.0).
+        let confirm_greenargs = if had_caller_greenargs {
+            owned_live
+                .as_ref()
+                .map(|k| (k.values.as_slice(), k.types.as_slice()))
+        } else {
+            None
+        };
         match self
-            .maybe_compile_and_run_step_on_driver(
+            .maybe_compile_and_run_step_on_driver_with_greenargs(
                 jd_no,
                 resolved,
                 code_slot,
                 target_pc,
+                confirm_greenargs,
                 live_values,
             )
             .0
@@ -13847,6 +13858,63 @@ impl<M: Clone> MetaInterp<M> {
         self.maybe_compile_and_run_step_on_driver(0, resolved, code_slot, pc, reds)
     }
 
+    /// `warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)` for
+    /// this invocation. Preference: this invocation's greens (explicit
+    /// `greenargs` / live pin / typed decision key); an empty
+    /// `_green_args_spec` packs just the reds; otherwise the resolved
+    /// cell's stored greens when their count matches the spec
+    /// (`JitCell.__init__` `setattr`); else refuse (`mc_diag` 95).
+    fn confirm_enter_jit_for_invocation(
+        &self,
+        hook: crate::warmstate::ConfirmEnterJitFn,
+        greenargs: Option<(&[i64], &[majit_ir::GreenType])>,
+        jd_no: usize,
+        resolved: &crate::warmstate::ResolvedJitCell,
+        code_slot: usize,
+        pc: usize,
+        reds: &[Value],
+    ) -> bool {
+        if let Some((values, types)) = greenargs {
+            let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
+            let key = majit_ir::GreenKey::from_greenargs(values, types);
+            let mut live = pin.live_clone(&key);
+            pin.reload(&mut live);
+            return crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds);
+        }
+        if let Some(confirmed) =
+            Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
+                let mut live = typed_pin.live_clone(key);
+                typed_pin.reload(&mut live);
+                crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
+            })
+        {
+            return confirmed;
+        }
+        let types = self
+            .staticdata
+            .with_jitdriver_sd(jd_no, |d| d.green_args_spec())
+            .unwrap_or_default();
+        if !types.is_empty() {
+            if let Some(cell) = resolved.cell.as_ref() {
+                // Non-portal driver: `confirm_enter_jit(*args)` still needs
+                // the greens `JitCell` stored (`warmstate.py maybe_compile_and_run`).
+                let greens = cell.current_greens();
+                if greens.len() == types.len() {
+                    let pin = crate::warmstate::GreenRefPin::pin_slices(&greens, &types);
+                    let mut live = majit_ir::GreenKey::with_types(greens.to_vec(), types);
+                    pin.reload(&mut live);
+                    return crate::warmstate::call_confirm_enter_jit(
+                        hook,
+                        &live.values,
+                        &live.types,
+                        reds,
+                    );
+                }
+            }
+        }
+        crate::warmstate::call_confirm_enter_jit_with(hook, None, &types, reds)
+    }
+
     /// `warmstate.py maybe_compile_and_run` with `increment_threshold`, bound
     /// on that driver's WarmEnterState.
     ///
@@ -13863,6 +13931,26 @@ impl<M: Clone> MetaInterp<M> {
         resolved: crate::warmstate::ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        reds: &[Value],
+    ) -> (
+        crate::warmstate::HotResult,
+        u64,
+        Option<std::sync::Arc<majit_backend::JitCellToken>>,
+    ) {
+        self.maybe_compile_and_run_step_on_driver_with_greenargs(
+            jd_no, resolved, code_slot, pc, None, reds,
+        )
+    }
+
+    /// [`Self::maybe_compile_and_run_step_on_driver`] with this invocation's
+    /// greens when the door holds them (`confirm_enter_jit(*args)`).
+    pub fn maybe_compile_and_run_step_on_driver_with_greenargs(
+        &mut self,
+        jd_no: usize,
+        resolved: crate::warmstate::ResolvedJitCell,
+        code_slot: usize,
+        pc: usize,
+        greenargs: Option<(&[i64], &[majit_ir::GreenType])>,
         reds: &[Value],
     ) -> (
         crate::warmstate::HotResult,
@@ -13892,39 +13980,9 @@ impl<M: Clone> MetaInterp<M> {
         if !matches!(step.0, crate::warmstate::HotResult::RunCompiled) {
             return step;
         }
-        let confirmed =
-            match Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
-                let mut live = typed_pin.live_clone(key);
-                typed_pin.reload(&mut live);
-                crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
-            }) {
-                Some(confirmed) => confirmed,
-                None => match resolved.cell.as_ref() {
-                    // Non-portal driver: `confirm_enter_jit(*args)` still needs
-                    // the greens `JitCell` stored (`warmstate.py maybe_compile_and_run`).
-                    Some(cell) => {
-                        let types = self
-                            .staticdata
-                            .with_jitdriver_sd(jd_no, |d| d.green_args_spec())
-                            .unwrap_or_default();
-                        let greens = cell.current_greens();
-                        if greens.len() != types.len() {
-                            crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds)
-                        } else {
-                            let pin = crate::warmstate::GreenRefPin::pin_slices(&greens, &types);
-                            let mut live = majit_ir::GreenKey::with_types(greens.to_vec(), types);
-                            pin.reload(&mut live);
-                            crate::warmstate::call_confirm_enter_jit(
-                                hook,
-                                &live.values,
-                                &live.types,
-                                reds,
-                            )
-                        }
-                    }
-                    None => crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds),
-                },
-            };
+        let confirmed = self.confirm_enter_jit_for_invocation(
+            hook, greenargs, jd_no, &resolved, code_slot, pc, reds,
+        );
         if confirmed {
             step
         } else {
@@ -13974,20 +14032,9 @@ impl<M: Clone> MetaInterp<M> {
         if !matches!(step, crate::warmstate::FunctionEntryStep::RunCompiled(_)) {
             return step;
         }
-        let confirmed = if let Some((values, types)) = greenargs {
-            let pin = crate::warmstate::GreenRefPin::adopt(code_slot);
-            let key = majit_ir::GreenKey::from_greenargs(values, types);
-            let mut live = pin.live_clone(&key);
-            pin.reload(&mut live);
-            crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
-        } else {
-            Self::with_typed_decision_key(resolved.hash, code_slot, pc, |key, typed_pin| {
-                let mut live = typed_pin.live_clone(key);
-                typed_pin.reload(&mut live);
-                crate::warmstate::call_confirm_enter_jit(hook, &live.values, &live.types, reds)
-            })
-            .unwrap_or_else(|| crate::warmstate::call_confirm_enter_jit_with(hook, None, &[], reds))
-        };
+        let confirmed = self.confirm_enter_jit_for_invocation(
+            hook, greenargs, jd_no, &resolved, code_slot, pc, reds,
+        );
         if confirmed {
             step
         } else {
@@ -19194,6 +19241,10 @@ impl<M: Clone> MetaInterp<M> {
         if reader.allocator().is_some()
             && !crate::replay_pending_fields(ctx, resume_data, rd_virtuals, reader)
         {
+            debug_assert!(
+                false,
+                "applying bridge replay returned incomplete after the storage pre-check"
+            );
             ctx.mark_bridge_replay_incomplete();
             return false;
         }
@@ -26026,9 +26077,9 @@ mod metainterp_static_data_tests {
     }
 
     /// `warmstate.py maybe_compile_and_run`: a non-portal driver still
-    /// packs `confirm_enter_jit(*args)` from the matched cell's stored
-    /// greens when `with_typed_decision_key` cannot rebuild the portal
-    /// 3-tuple.
+    /// runs `confirm_enter_jit(*args)` when `with_typed_decision_key`
+    /// cannot rebuild the portal 3-tuple. The matched cell's stored
+    /// greens pack the green prefix (`JitCell` `setattr`).
     #[test]
     fn maybe_compile_and_run_step_on_non_portal_driver_confirms_matched_cell_greens() {
         let _test_gil = crate::test_gil();
@@ -26081,8 +26132,237 @@ mod metainterp_static_data_tests {
         assert_eq!(
             CALLS.load(std::sync::atomic::Ordering::Relaxed),
             1,
-            "confirm_enter_jit ran with the cell's stored greens"
+            "confirm_enter_jit ran before RunCompiled"
         );
+    }
+
+    /// `equal_whatever(Float)` is `f64 ==`, so a cell installed with +0.0
+    /// matches an invocation with -0.0. `confirm_enter_jit(*args)` still
+    /// receives this invocation's bits (`warmstate.py maybe_compile_and_run`).
+    #[test]
+    fn confirm_enter_jit_sees_this_invocations_minus_zero_not_the_cells_plus_zero() {
+        let _test_gil = crate::test_gil();
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn record(args: &[majit_ir::Value]) -> bool {
+            SEEN.store(
+                args[0].as_float().to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            true
+        }
+
+        let pos_bits = 0.0f64.to_bits();
+        let neg_bits = (-0.0f64).to_bits();
+        assert_ne!(pos_bits, neg_bits);
+
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first =
+            crate::jitdriver::JitDriverStaticData::new(vec![("g0", majit_ir::Type::Float)], vec![]);
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let pos =
+            majit_ir::GreenKey::with_types(vec![pos_bits as i64], vec![majit_ir::GreenType::Float]);
+        let neg =
+            majit_ir::GreenKey::with_types(vec![neg_bits as i64], vec![majit_ir::GreenType::Float]);
+        let mut token = majit_backend::JitCellToken::new(78);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&pos, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(record));
+
+        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let action = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            meta.on_back_edge_typed(pos.get_uhash(), _zbh_pin.save(), 0, Some(neg), None, &[])
+        };
+        assert!(
+            matches!(action, crate::BackEdgeAction::RunCompiled),
+            "the +0.0 cell is entered for a -0.0 invocation"
+        );
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            neg_bits,
+            "confirm_enter_jit sees this invocation's -0.0, not the cell's +0.0"
+        );
+    }
+
+    /// A compiled driver with `_green_args_spec == []` has no greens to
+    /// reconstruct. `confirm_enter_jit(*args)` is just the reds
+    /// (`warmstate.py maybe_compile_and_run`); an always-true hook must
+    /// still enter.
+    #[test]
+    fn confirm_enter_jit_on_a_zero_green_compiled_driver_without_greenargs_enters() {
+        let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_RED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        fn allow(args: &[majit_ir::Value]) -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SEEN_LEN.store(args.len(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(red) = args.first() {
+                SEEN_RED.store(red.as_int(), std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first =
+            crate::jitdriver::JitDriverStaticData::new(vec![], vec![("y", majit_ir::Type::Int)]);
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let key = majit_ir::GreenKey::from_greenargs(&[], &[]);
+        let mut token = majit_backend::JitCellToken::new(79);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(allow));
+
+        let reds = [majit_ir::Value::Int(9)];
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
+            meta.function_entry_step(resolved, _zbh_pin.save(), 0, &reds)
+        };
+        assert!(
+            matches!(decided, crate::warmstate::FunctionEntryStep::RunCompiled(_)),
+            "a zero-green compiled driver enters after confirm_enter_jit"
+        );
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "an always-true hook must run when greenargs are absent"
+        );
+        assert_eq!(SEEN_LEN.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 9);
+    }
+
+    /// A driver with greens and no invocation tuple must not pack only the
+    /// reds. No cell refuses (`mc_diag` 95); a matching cell packs its
+    /// stored greens then the reds (`warmstate.py maybe_compile_and_run`).
+    #[test]
+    fn confirm_enter_jit_on_a_one_green_driver_without_a_tuple_uses_the_cell_or_refuses() {
+        let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_GREEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        static SEEN_RED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        fn record(args: &[majit_ir::Value]) -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            SEEN_LEN.store(args.len(), std::sync::atomic::Ordering::Relaxed);
+            if let Some(green) = args.first() {
+                SEEN_GREEN.store(green.as_int(), std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(red) = args.get(1) {
+                SEEN_RED.store(red.as_int(), std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first = crate::jitdriver::JitDriverStaticData::new(
+            vec![("g0", majit_ir::Type::Int)],
+            vec![("y", majit_ir::Type::Int)],
+        );
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(record));
+
+        let reds = [majit_ir::Value::Int(9)];
+        let missing_slot = crate::mc_diag_slot("confirm_enter_jit_missing_key");
+        let missing_before = crate::mc_diag(missing_slot);
+        let refused = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let hook = meta
+                .warm_state_for_driver(idx0)
+                .confirm_enter_jit_hook()
+                .expect("hook installed");
+            meta.confirm_enter_jit_for_invocation(
+                hook,
+                None,
+                idx0,
+                &crate::warmstate::ResolvedJitCell::miss(0),
+                _zbh_pin.save(),
+                0,
+                &reds,
+            )
+        };
+        assert!(
+            !refused,
+            "a one-green driver without a tuple refuses compiled entry"
+        );
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the hook is not called when the green tuple is unavailable"
+        );
+        assert!(
+            crate::mc_diag(missing_slot) > missing_before,
+            "diag 95 bumps when a driver with greens has no tuple"
+        );
+
+        let key = majit_ir::GreenKey::new(vec![42]);
+        let mut token = majit_backend::JitCellToken::new(80);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
+            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &reds)
+                .0
+        };
+        assert!(
+            matches!(decided, crate::warmstate::HotResult::RunCompiled),
+            "a matching cell is entered after confirm_enter_jit"
+        );
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(SEEN_LEN.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), 42);
+        assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 9);
     }
 
     #[test]

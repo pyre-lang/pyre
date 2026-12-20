@@ -1691,6 +1691,19 @@ pub fn replay_pending_fields(
         );
     }
     let num_virtuals = storage.rd_virtuals().map_or(0, <[_]>::len);
+    // Decide completeness before any `SETFIELD_GC` / `SETARRAYITEM_GC`
+    // apply. `resume.py AbstractResumeDataReader._prepare_pendingfields`
+    // writes every pending field before any frame runs; a false return
+    // after a prefix of this loop would leave the heap half-applied.
+    if cache.allocator().is_some()
+        && pending_fields_cannot_apply(
+            storage.as_ref(),
+            resume_data.num_failargs,
+            &resume_data.fail_arg_types,
+        )
+    {
+        return false;
+    }
     for pending in storage.rd_pendingfields().unwrap_or(&[]) {
         let Some(descr) = pending.descr.as_ref() else {
             if __diag {
@@ -1700,6 +1713,7 @@ pub fn replay_pending_fields(
                 );
             }
             if cache.allocator().is_some() {
+                debug_assert!(false, "pending.descr is None after the storage pre-check");
                 return false;
             }
             continue;
@@ -1744,6 +1758,10 @@ pub fn replay_pending_fields(
                 );
             }
             if cache.allocator().is_some() {
+                debug_assert!(
+                    false,
+                    "pending-field target/value OpRef::NONE after the storage pre-check"
+                );
                 return false;
             }
             continue;
@@ -1756,10 +1774,158 @@ pub fn replay_pending_fields(
             );
         }
         if !emit_pending_field_op(ctx, target_op, value_op, pending.item_index, descr, cache) {
+            debug_assert!(
+                false,
+                "emit_pending_field_op returned false after the storage pre-check"
+            );
             return false;
         }
     }
     true
+}
+
+/// Whether an applying [`replay_pending_fields`] would return false, or
+/// whether `start_bridge_tracing(..., execute_replay=true)` with no
+/// allocator would mark the session incomplete.
+///
+/// Looks only at the guard's resume storage (`rd_pendingfields`,
+/// `rd_virtuals`, field/array descrs, tagged values) and whether an
+/// allocator is present. No allocation, no heap write, no trace recording.
+///
+/// `compile.py AbstractResumeGuardDescr.handle_fail` runs either the
+/// bridge or `resume_in_blackhole`; this predicate is how the bridge
+/// entry declines before `start_bridge_tracing` so the blackhole reader
+/// is the only applier.
+pub fn bridge_replay_would_be_incomplete(
+    storage: &dyn majit_ir::FailDescr,
+    allocator_present: bool,
+) -> bool {
+    if !allocator_present {
+        let pending_empty = storage.rd_pendingfields().is_none_or(<[_]>::is_empty);
+        let virtuals_empty = storage.rd_virtuals().is_none_or(<[_]>::is_empty);
+        return !pending_empty || !virtuals_empty;
+    }
+    pending_fields_cannot_apply(
+        storage,
+        storage.fail_arg_types().len() as i32,
+        storage.fail_arg_types(),
+    )
+}
+
+/// Storage-only twin of the false-return cases in [`replay_pending_fields`]
+/// when an allocator is present.
+fn pending_fields_cannot_apply(
+    storage: &dyn majit_ir::FailDescr,
+    num_failargs: i32,
+    fail_arg_types: &[majit_ir::Type],
+) -> bool {
+    let pending = storage.rd_pendingfields().unwrap_or(&[]);
+    if pending.is_empty() {
+        return false;
+    }
+    let rd_consts = storage.rd_consts().unwrap_or(&[]);
+    let virtuals = storage.rd_virtuals().unwrap_or(&[]);
+    pending.iter().any(|field| {
+        !pending_field_can_apply(field, rd_consts, virtuals, fail_arg_types, num_failargs)
+    })
+}
+
+fn pending_field_can_apply(
+    pending: &majit_ir::GuardPendingFieldEntry,
+    rd_consts: &[majit_ir::Const],
+    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+    fail_arg_types: &[majit_ir::Type],
+    num_failargs: i32,
+) -> bool {
+    let Some(descr) = pending.descr.as_ref() else {
+        return false;
+    };
+    let num_virtuals = virtuals.len();
+    let target = majit_ir::resumedata::decode_tagged_value(
+        pending.target_tagged,
+        num_failargs,
+        rd_consts,
+        fail_arg_types,
+        num_virtuals,
+    );
+    let value = majit_ir::resumedata::decode_tagged_value(
+        pending.value_tagged,
+        num_failargs,
+        rd_consts,
+        fail_arg_types,
+        num_virtuals,
+    );
+    // `rebuilt_value_to_opref` panics on `Unassigned` rather than
+    // returning false; leave that path to the replay.
+    if matches!(target, majit_ir::resumedata::RebuiltValue::Unassigned)
+        || matches!(value, majit_ir::resumedata::RebuiltValue::Unassigned)
+    {
+        return true;
+    }
+    if rebuilt_would_be_none(&target, virtuals) || rebuilt_would_be_none(&value, virtuals) {
+        return false;
+    }
+    let Some(target_ty) = rebuilt_apply_type(&target, rd_consts, virtuals) else {
+        return true;
+    };
+    let Some(value_ty) = rebuilt_apply_type(&value, rd_consts, virtuals) else {
+        return true;
+    };
+    if target_ty != majit_ir::Type::Ref {
+        return false;
+    }
+    if pending.item_index < 0 {
+        let Some(fd) = descr.as_field_descr() else {
+            return false;
+        };
+        value_ty == fd.field_type()
+    } else {
+        let Some(ad) = descr.as_array_descr() else {
+            return false;
+        };
+        let expected = if ad.is_array_of_pointers() {
+            majit_ir::Type::Ref
+        } else if ad.is_array_of_floats() {
+            majit_ir::Type::Float
+        } else {
+            majit_ir::Type::Int
+        };
+        value_ty == expected
+    }
+}
+
+fn rebuilt_would_be_none(
+    value: &majit_ir::resumedata::RebuiltValue,
+    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+) -> bool {
+    let majit_ir::resumedata::RebuiltValue::Virtual(vidx) = value else {
+        return false;
+    };
+    match virtuals.get(*vidx).map(|entry| entry.as_ref()) {
+        Some(majit_ir::RdVirtualInfo::VirtualInfo { descr, .. }) => descr.is_none(),
+        Some(majit_ir::RdVirtualInfo::VStructInfo { typedescr, .. }) => typedescr.is_none(),
+        _ => false,
+    }
+}
+
+fn rebuilt_apply_type(
+    value: &majit_ir::resumedata::RebuiltValue,
+    rd_consts: &[majit_ir::Const],
+    virtuals: &[std::rc::Rc<majit_ir::RdVirtualInfo>],
+) -> Option<majit_ir::Type> {
+    use majit_ir::resumedata::RebuiltValue;
+    match value {
+        RebuiltValue::Box(_, tp) => Some(*tp),
+        RebuiltValue::Const(c) => Some(c.get_type()),
+        RebuiltValue::ConstRef(idx) => rd_consts.get(*idx).map(|c| c.get_type()),
+        RebuiltValue::Virtual(vidx) => match virtuals.get(*vidx).map(|entry| entry.as_ref()) {
+            Some(majit_ir::RdVirtualInfo::VRawBufferInfo { .. })
+            | Some(majit_ir::RdVirtualInfo::VRawSliceInfo { .. }) => Some(majit_ir::Type::Int),
+            Some(_) => Some(majit_ir::Type::Ref),
+            None => None,
+        },
+        RebuiltValue::Unassigned => None,
+    }
 }
 
 /// `resume.py ResumeDataBoxReader.consume_virtualref_info`, the

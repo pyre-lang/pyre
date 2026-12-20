@@ -293,9 +293,10 @@ pub use pyjitpl::{
     trace_jitcode_with_args_and_runtime,
 };
 pub use resume_box_reader::{
-    BridgeVirtualCache, PendingRefArrayWrite, decode_fieldnum, emit_pending_field_op,
-    live_bridge_ref_addr, materialize_bridge_virtual, rebuilt_value_to_opref,
-    reconnect_virtualrefs, replay_pending_fields, seed_bridge_virtualizable_boxes,
+    BridgeVirtualCache, PendingRefArrayWrite, bridge_replay_would_be_incomplete, decode_fieldnum,
+    emit_pending_field_op, live_bridge_ref_addr, materialize_bridge_virtual,
+    rebuilt_value_to_opref, reconnect_virtualrefs, replay_pending_fields,
+    seed_bridge_virtualizable_boxes,
 };
 pub use trace_ctx::AbortedWalkImage;
 pub use trace_ctx::BridgeInlineCarrier;
@@ -2093,12 +2094,16 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // `abort_trace`, and slot 41 holds that abort together with the
     // unclassified default, so a single total here would reproduce exactly the
     // ambiguity these slots exist to remove. 83 = nothing to enter at (no
-    // rebuilt resume data, no frame, no position, or no live session); 84 =
+    // rebuilt resume data, no frame, no position, or no live session) — also
+    // a negative section pc (`NO_JITCODE_PC`) declined before
+    // `start_bridge_tracing`; 84 =
     // the frame names a jitcode other than the dispatch one, whose positions
-    // are offsets into different code; 85 = the applying reader met a write it
-    // has no applying twin for, so the trace records a store the heap did not
-    // receive; 86 = the
-    // register-index count and the rebuilt-value count disagree; 87 = a live
+    // are offsets into different code; 85 = the guard's pending-field storage
+    // would make the applying reader incomplete, so the entry declines
+    // before `start_bridge_tracing` and the blackhole arm is the only
+    // applier (`resume.py _prepare_pendingfields`); 86 = the
+    // register-index count and the rebuilt-value count disagree, including
+    // the same mismatch declined before `start_bridge_tracing`; 87 = a live
     // register holds a virtual or nothing at all, and the walk executes.
     //
     // 85 and 87 are properties of the guard the failing trace stopped at, not
@@ -2115,7 +2120,8 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // the resume stream's frame chain and the bytecode that pushed it, and a
     // nonzero one is worth reading as a defect rather than as a workload
     // property: 88 = a section names a `jitcode_index` the flat registry does
-    // not hand out; 89 = a section below the top is not suspended on the far
+    // not hand out, including that miss declined before `start_bridge_tracing`;
+    // 89 = a section below the top is not suspended on the far
     // side of a `BC_INLINE_CALL`, so nothing names its callee or its result
     // register; 90 = that call's `j` operand does not resolve to a JitCode; 91
     // = it names a different callee than the section stacked on it; 92 = the
@@ -2130,9 +2136,10 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // names stay so later `mc_diag_bump(N)` indices do not shift.
     "guard_resume_decline_reserved_identity",
     "inline_frame_trim_blanked_live_int",
-    // A `confirm_enter_jit` hook was installed, but the caller had no greens
-    // to pass it. The door declines rather than inventing a tuple; a nonzero
-    // value identifies callers that still need the cell's stored greens.
+    // A driver with a non-empty `_green_args_spec` reached `confirm_enter_jit`
+    // without this invocation's greens, a reconstructible portal key, or a
+    // matching cell tuple. The door refuses rather than packing the wrong
+    // arity (`maybe_compile_and_run` `confirm_enter_jit(*args)`).
     "confirm_enter_jit_missing_key",
     // A bridge close resolved a head target token that carries a virtual
     // state. `unroll.py jump_to_preamble` asserts the head has none before
