@@ -1065,11 +1065,8 @@ impl<'a> GraphFlattener<'a> {
         // dst is always `Register` (Variable inputarg).
         let mut lst: Vec<(RegOrConst, Register)> = Vec::with_capacity(link.args.len());
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-            // `flatten.py` `insert_renamings`: skip `v` that is
-            // `link.last_exception` or `link.last_exc_value`, Constant
-            // included. `generate_last_exc` uses the same
-            // `Some(v) == link.last_exception.as_ref()` comparison to
-            // write that extra's destination. A link with no extras
+            // `flatten.py insert_renamings` skips `v in (link.last_exception,
+            // link.last_exc_value)` (equality). A link with no extras
             // (`None`) keeps merge constants (`Some(v) == None` is false).
             if Some(v) == link.last_exception.as_ref() || Some(v) == link.last_exc_value.as_ref() {
                 continue;
@@ -1219,7 +1216,11 @@ impl<'a> GraphFlattener<'a> {
             let c_class = overflow_error_class();
             let c_inst = overflow_error_instance();
             for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-                if Some(v) == link.last_exception.as_ref() {
+                if link
+                    .last_exception
+                    .as_ref()
+                    .is_some_and(|extra| v.is_same_wrapper(extra))
+                {
                     let dst = self.getcolor(dst_var);
                     self.emitline(FlatOp::Move {
                         dst,
@@ -1228,7 +1229,11 @@ impl<'a> GraphFlattener<'a> {
                 }
             }
             for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-                if Some(v) == link.last_exc_value.as_ref() {
+                if link
+                    .last_exc_value
+                    .as_ref()
+                    .is_some_and(|extra| v.is_same_wrapper(extra))
+                {
                     let dst = self.getcolor(dst_var);
                     self.emitline(FlatOp::Move {
                         dst,
@@ -1238,18 +1243,23 @@ impl<'a> GraphFlattener<'a> {
             }
             return;
         }
-        // Upstream `generate_last_exc` writes `v is link.last_exception`
-        // (identity). A Rust `Constant` has no object identity, so both
-        // `insert_renamings` and this method compare by value; that writes
-        // every destination `insert_renamings` skipped.
+        // `flatten.py insert_renamings` skips `v in (link.last_exception, link.last_exc_value)` (equality); `generate_last_exc` writes only `v is link.last_exception` / `v is link.last_exc_value` (identity).
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-            if Some(v) == link.last_exception.as_ref() {
+            if link
+                .last_exception
+                .as_ref()
+                .is_some_and(|extra| v.is_same_wrapper(extra))
+            {
                 let dst = self.getcolor(dst_var);
                 self.emitline(FlatOp::LastException { dst });
             }
         }
         for (v, dst_var) in link.args.iter().zip(target_inputargs.iter()) {
-            if Some(v) == link.last_exc_value.as_ref() {
+            if link
+                .last_exc_value
+                .as_ref()
+                .is_some_and(|extra| v.is_same_wrapper(extra))
+            {
                 let dst = self.getcolor(dst_var);
                 self.emitline(FlatOp::LastExcValue { dst });
             }
@@ -2499,9 +2509,10 @@ mod tests {
             graph.returnblock,
             None,
         );
+        let last_exception = LinkArg::from(value_error.clone());
         let typed_link = crate::model::Link::new_mixed(
             vec![
-                LinkArg::from(value_error.clone()),
+                last_exception.clone(),
                 LinkArg::Value(last_exc_value_var.clone()),
             ],
             handler,
@@ -2509,7 +2520,7 @@ mod tests {
         )
         .with_llexitcase(ConstValue::Int(123))
         .extravars(
-            Some(LinkArg::from(value_error)),
+            Some(last_exception),
             Some(LinkArg::Value(last_exc_value_var.clone())),
         );
         let catchall_link = crate::model::Link::from_variables(
@@ -2661,16 +2672,17 @@ mod tests {
         let overflow_error = ConstValue::builtin("OverflowError");
         let normal_link =
             crate::model::Link::from_variables(&graph, vec![sum_var], graph.returnblock, None);
+        let last_exception = LinkArg::from(overflow_error.clone());
         let typed_link = crate::model::Link::new_mixed(
             vec![
-                LinkArg::from(overflow_error.clone()),
+                last_exception.clone(),
                 LinkArg::Value(last_exc_value_var.clone()),
             ],
             handler,
             Some(ExitCase::Const(overflow_error.clone())),
         )
         .extravars(
-            Some(LinkArg::from(overflow_error)),
+            Some(last_exception),
             Some(LinkArg::Value(last_exc_value_var)),
         );
         graph.set_control_flow_metadata(
@@ -2730,16 +2742,17 @@ mod tests {
         let overflow_error = ConstValue::builtin("OverflowError");
         let normal_link =
             crate::model::Link::from_variables(&graph, vec![sum_var], graph.returnblock, None);
+        let last_exception = LinkArg::from(overflow_error.clone());
         let typed_link = crate::model::Link::new_mixed(
             vec![
-                LinkArg::from(overflow_error.clone()),
+                last_exception.clone(),
                 LinkArg::Value(last_exc_value_var.clone()),
             ],
             exc_block,
             Some(ExitCase::Const(overflow_error.clone())),
         )
         .extravars(
-            Some(LinkArg::from(overflow_error)),
+            Some(last_exception),
             Some(LinkArg::Value(last_exc_value_var)),
         );
         graph.set_control_flow_metadata(
@@ -3108,6 +3121,59 @@ mod tests {
                 FlatOp::LastExcValue { dst: ref_reg(0) },
             ]
         );
+    }
+
+    #[test]
+    fn generate_last_exc_writes_by_wrapper_identity() {
+        for handling_ovf in [false, true] {
+            let mut graph = FunctionGraph::new("last_exc_wrapper_id");
+            let dest_a = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            let dest_b = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            let value = ConstValue::builtin("OverflowError");
+            let const_a = Constant::new(value.clone());
+            let const_b = Constant::new(value);
+            assert_eq!(const_a, const_b);
+            assert_ne!(const_a.id, const_b.id);
+            let extra = LinkArg::Const(const_a.clone());
+            let link = Link::new_mixed(
+                vec![LinkArg::Const(const_a), LinkArg::Const(const_b)],
+                BlockId(0),
+                None,
+            )
+            .extravars(Some(extra), None);
+            let mut coloring = crate::regalloc::Coloring::default();
+            coloring.insert(dest_a.clone(), 0);
+            coloring.insert(dest_b.clone(), 1);
+            let mut regallocs = HashMap::new();
+            regallocs.insert(
+                RegKind::Int,
+                crate::regalloc::RegAllocator {
+                    coloring,
+                    num_regs: 2,
+                },
+            );
+            let mut f = GraphFlattener::new(&graph, &regallocs, false);
+            f.generate_last_exc(&link, &[dest_a, dest_b], handling_ovf);
+            match (handling_ovf, f.ssarepr.insns.as_slice()) {
+                (false, [FlatOp::LastException { dst }]) => {
+                    assert_eq!(*dst, int_reg(0), "writes only wrapper A's dest");
+                }
+                (
+                    true,
+                    [
+                        FlatOp::Move {
+                            dst,
+                            src: RegOrConst::Const(_),
+                        },
+                    ],
+                ) => {
+                    assert_eq!(*dst, int_reg(0), "writes only wrapper A's dest");
+                }
+                (_, ops) => panic!(
+                    "generate_last_exc handling_ovf={handling_ovf} wrote {ops:?}, expected only dest A"
+                ),
+            }
+        }
     }
 
     fn exception_pair_link(graph: &FunctionGraph, target: BlockId) -> Link {
@@ -3746,24 +3812,26 @@ mod tests {
         let key_error = ConstValue::builtin("KeyError");
         graph.set_goto(entry, graph.returnblock, vec![result_var.clone()]);
         let normal_link = Link::from_variables(&graph, vec![result_var], graph.returnblock, None);
+        let last_exception_a = LinkArg::from(value_error.clone());
         let typed_a = Link::new_mixed(
-            vec![LinkArg::from(value_error.clone()), LinkArg::Value(ha_v_var)],
+            vec![last_exception_a.clone(), LinkArg::Value(ha_v_var)],
             handler_a,
             Some(ExitCase::Const(value_error.clone())),
         )
         .with_llexitcase(ConstValue::Int(1))
         .extravars(
-            Some(LinkArg::from(value_error)),
+            Some(last_exception_a),
             Some(LinkArg::Value(last_exc_value_var.clone())),
         );
+        let last_exception_b = LinkArg::from(key_error.clone());
         let typed_b = Link::new_mixed(
-            vec![LinkArg::from(key_error.clone()), LinkArg::Value(hb_v_var)],
+            vec![last_exception_b.clone(), LinkArg::Value(hb_v_var)],
             handler_b,
             Some(ExitCase::Const(key_error.clone())),
         )
         .with_llexitcase(ConstValue::Int(2))
         .extravars(
-            Some(LinkArg::from(key_error)),
+            Some(last_exception_b),
             Some(LinkArg::Value(last_exc_value_var.clone())),
         );
         let catchall_link = Link::from_variables(

@@ -2933,6 +2933,17 @@ impl LinkArg {
             Self::Const(value) => Self::Const(value.clone()),
         }
     }
+
+    /// `flatten.py generate_last_exc` writes `v is link.last_exception`
+    /// (wrapper identity). A `Variable` is its own identity;
+    /// `Constant.id` is assigned at `Constant::new` and kept by `clone`.
+    pub fn is_same_wrapper(&self, other: &LinkArg) -> bool {
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => a == b,
+            (Self::Const(a), Self::Const(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
 }
 
 impl From<ConstValue> for LinkArg {
