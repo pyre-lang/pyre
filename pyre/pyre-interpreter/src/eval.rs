@@ -2236,13 +2236,13 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
 /// ec.exception_trace(self, operr)
 /// ```
 ///
-/// `bytecode_trace_after_exception` and `exception_trace` are gated on a live
-/// tracefunc so the no-tracer path skips the `f_trace` save/restore;
-/// `record_application_traceback` runs unconditionally. An error from
-/// `bytecode_trace_after_exception` is caught and replaces `operr`; `Ok`
-/// carries the possibly replaced `operr` on to the handler search. An error
-/// from `exception_trace` stands outside that `except`, so it is `Err` and
-/// propagates without searching this frame for a handler (as does a failed
+/// `bytecode_trace_after_exception` runs whenever a tracer is installed or an
+/// action is pending; `exception_trace` checks the tracefunc itself.
+/// `record_application_traceback` runs unconditionally. An
+/// error from `bytecode_trace_after_exception` is caught and replaces `operr`;
+/// `Ok` carries the possibly replaced `operr` on to the handler search. An
+/// error from `exception_trace` stands outside that `except`, so it is `Err`
+/// and propagates without searching this frame for a handler (as does a failed
 /// allocation). RERAISE (`RaiseWithExplicitTraceback`) clears `attach_tb`, so
 /// the caller skips this block for it.
 ///
@@ -2287,7 +2287,17 @@ pub fn handle_operation_error_attach_tb(
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(instance);
     let frame = unsafe { &mut *frame_anchor.live() };
-    if !ec.is_null() && unsafe { !(*ec).gettrace().is_null() } {
+    // `bytecode_trace_after_exception` does work only when `bytecode_only_trace`
+    // will call the trace function (which needs `gettrace()`) or when
+    // `get_ticker() < 0` sends it to the action dispatcher. Otherwise the block
+    // only clears and restores `w_f_trace` with nothing running in between,
+    // which no code can observe, so it is skipped. That keeps the two residual
+    // calls and the in-flight publication (which makes the exception escape)
+    // off compiled exception edges, where upstream's inlined checks cost one
+    // field read each. The ticker read is the same constant-address load as upstream.
+    if !ec.is_null()
+        && unsafe { !(*ec).gettrace().is_null() || crate::executioncontext::space_get_ticker() < 0 }
+    {
         // The materialized exception is a nursery object and lives only in
         // the carrier field plus the pin above. Publish the forwarded
         // address as the in-flight root before the trace hook runs

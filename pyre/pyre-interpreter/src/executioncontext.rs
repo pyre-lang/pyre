@@ -2035,10 +2035,8 @@ impl ExecutionContext {
     ///         actionflag.action_dispatcher(self, frame)     # slow path
     /// ```
     ///
-    /// pyre's action_dispatcher slow path is not yet wired (the
-    /// pre-existing stub only decremented the ticker once); the
-    /// `bytecode_only_trace` call mirrors upstream so a tracer error
-    /// surfaces through this helper's `Result`.
+    /// The slow path goes through `perform_pending_actions`, the same residual
+    /// boundary as `bytecode_trace`.
     pub fn bytecode_trace_after_exception(
         &mut self,
         frame: *mut PyFrame,
@@ -3542,6 +3540,16 @@ pub extern "C" fn space_decrement_ticker_jit_abi(ec: *mut ExecutionContext, by: 
     // graph read it from; it outlives the call.
     let ec = unsafe { &mut *(ec) };
     space_decrement_ticker(ec, by as isize) as i64
+}
+
+/// `interp_signal.py SignalActionFlag.get_ticker`: `pypysig_getaddr_occurred()` (elidable) then
+/// `p.c_value`. The space's action flag is always the signal flag, whose ticker is this cell, so the
+/// read skips `SpaceActionFlag`'s interior pointer (which the codewriter does not lower) and the
+/// JIT sees a constant address and one load.
+#[inline(always)]
+pub fn space_get_ticker() -> isize {
+    let p = majit_rlib::rsignal::pypysig_getaddr_occurred();
+    unsafe { (*p).c_value.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 /// One-word C-ABI entry for [`ExecutionContext::bytecode_only_trace`].
