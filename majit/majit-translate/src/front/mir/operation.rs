@@ -12855,6 +12855,26 @@ impl<'a> Lowering<'a> {
         } else {
             base
         };
+        // Only a struct field flattens into int leaves; an enum variant's
+        // payload stays the Option instance its variant class holds.
+        if !container_is_enum
+            && let Some(payload_ty) = tyref_tagged_option_word_int_payload_ty(&place_ty, self.llbc)
+        {
+            let field = FieldDescriptor::new(field_name, Some(owner_root))
+                .with_owner_id(owner_id)
+                .with_owner_declared_gc(owner_declared_gc)
+                .with_base_is_deref(base_is_deref)
+                .with_host_index(host_index);
+            let option_owner = tyref_to_ast_string(&place_ty, self.llbc);
+            return Ok(emit_tagged_int_option_field_read(
+                &mut self.graph,
+                bb_id,
+                base,
+                field,
+                &option_owner,
+                payload_ty,
+            ));
+        }
         // The field's DECLARED ty is the polymorphic decl's
         // (monomorphize=false): for a generic container
         // (`ControlFlow<B, C>`, `Result<T, E>`) it is a bare
@@ -13445,6 +13465,19 @@ impl<'a> Lowering<'a> {
 
         if tyref_is_charon_tagged_option_of_raw_ptr(dest_ty, self.llbc) {
             emit_tagged_raw_option_field_writes(&mut self.graph, bb_id, base, field, value)?;
+            return Ok(());
+        }
+        if !tyref_is_enum_free(&field_base_ty, self.llbc)
+            && let Some(payload_ty) = tyref_tagged_option_word_int_payload_ty(dest_ty, self.llbc)
+        {
+            emit_tagged_int_option_field_writes(
+                &mut self.graph,
+                bb_id,
+                base,
+                field,
+                value,
+                payload_ty,
+            )?;
             return Ok(());
         }
         let (value, ty) = if tyref_option_of_rust_vec_item_kind(dest_ty, self.llbc).is_some() {
@@ -16698,6 +16731,12 @@ impl<'a> Lowering<'a> {
                         .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some()),
                     tagged_raw_option: declared_ty
                         .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
+                    tagged_int_option: if adt_is_struct {
+                        declared_ty
+                            .and_then(|ty| tyref_tagged_option_word_int_payload_ty(ty, self.llbc))
+                    } else {
+                        None
+                    },
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
                         || field_ty == "*mut u8"
                         || field_ty == "*const u8",

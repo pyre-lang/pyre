@@ -37,15 +37,18 @@
 //!   (`codewriter::error_carrier_edges`).
 //!   A shell the callee did not build — `__pos_0` of
 //!   `Option<Result<T, carrier>>::Some` (or another container variant
-//!   whose payload is that Result) — is split on the incoming edge when
-//!   that slot is a pure forward to the function return and the target
-//!   join already mixes it with a non-shell (an `Ok`/`Err` ctor or a
-//!   raw payload), including a cleanup/epilogue hop such as
-//!   `root_scope_close_word`. A uniform join of those shells is left for
-//!   the post-constructor scan, which splits the joined value once.
-//!   Tag 0 links `T` to the original target; tag 1 raises.
+//!   whose payload is that Result), or `__pos_N` of a `Tuple<…>` (or
+//!   other struct) whose Nth field is that Result — is split on the
+//!   incoming edge when that slot is a pure forward to the function
+//!   return and the target join already mixes it with a non-shell (an
+//!   `Ok`/`Err` ctor or a raw payload), including a cleanup/epilogue
+//!   hop such as `root_scope_close_word`. A uniform join of those shells
+//!   is left for the post-constructor scan, which splits the joined
+//!   value once. Tag 0 links `T` to the original target; tag 1 raises.
 //!   `exceptiontransform` carries `T` on the normal edge and the error
-//!   in `last_exc_value`.
+//!   in `last_exc_value`. A leftover shell still returned as a Ref
+//!   after that scan is a lowering error
+//!   (`exceptiontransform.py` `transform_completely`).
 //!
 //! - **Returned-shell rule** ([`unwrap_returned_scalar_result_shells`]):
 //!   the same callee can `return` an `Option<Result<T, PyError>>::Some`
@@ -4142,6 +4145,12 @@ fn lower_result_exc_returns_inner(
     // edge split covers the shared-epilogue case; this scan is the
     // remaining return-edge fixed point (`exceptiontransform`).
     rewritten += unwrap_forwarded_carrier_returns(graph, spec, &ok_payloads)?;
+    // `exceptiontransform.py` `transform_completely` never returns the
+    // Result shell: the normal edge is `T` and the error edge raises.
+    // A remaining non-scalar carrier shell here would have been a
+    // silent `ref_return` of the aggregate (an `Ok`/`Err` packed into a
+    // tuple or struct field and extracted at the return). Fail closed.
+    reject_unerased_carrier_shell_returns(graph, spec, &ok_payloads)?;
     if rewritten == 0 && tail_forwarded_returns == 0 {
         // A scoped callee whose body is `return f(...)?` where the
         // caller rule never recorded `f`'s `?`-site — `f`'s return is not
@@ -4316,6 +4325,7 @@ fn collapse_jit_merge_point_option_matches(
         return;
     }
     let n = graph.blocks.len();
+    let mut collapsed = false;
     for bi in 0..n {
         let Some(ExitSwitch::Value(disc)) = &graph.blocks[bi].exitswitch else {
             continue;
@@ -4335,6 +4345,13 @@ fn collapse_jit_merge_point_option_matches(
         link.exitcase = None;
         link.llexitcase = None;
         graph.set_control_flow_metadata(BlockId(bi), None, vec![link]);
+        collapsed = true;
+    }
+    // `Transformer.follow_constant_exit` leaves the untaken arm in the
+    // block list; `remove_dead` / `join_blocks` then `checkgraph` drop it
+    // before any later exceptiontransform scan.
+    if collapsed {
+        crate::model::clear_unreachable_blocks(graph);
     }
 }
 
@@ -5109,9 +5126,10 @@ fn split_forwarded_carrier_edges(
     Ok(split)
 }
 
-/// `getattr(<container variant>, "__pos_0")` produced in `block`,
-/// including a `same_as` of that read. Inputargs are not followed: a
-/// later forwarding hop is not a second shell to split.
+/// Field projection of a carrier Result produced in `block` — container
+/// `__pos_0` or tuple `__pos_N` — including a `same_as` of that read.
+/// Inputargs are not followed: a later forwarding hop is not a second
+/// shell to split.
 fn local_container_shell_base(
     graph: &FunctionGraph,
     block: usize,
@@ -5129,10 +5147,7 @@ fn local_container_shell_base(
         .rev()
         .find(|op| op.result.as_ref() == Some(var))?;
     match &op.kind {
-        OpKind::FieldRead { field, .. } if field.name == "__pos_0" => field
-            .owner_root
-            .as_deref()
-            .and_then(|owner| container_payload_result_base(owner, spec)),
+        OpKind::FieldRead { field, ty, .. } => field_payload_result_base(field, ty, spec),
         OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
             local_container_shell_base(graph, block, operand, spec, seen)
         }
@@ -5241,13 +5256,8 @@ fn classify_join_incoming_var(
             .find(|op| op.result.as_ref() == Some(var))
         {
             return match &op.kind {
-                OpKind::FieldRead { field, .. } if field.name == "__pos_0" => {
-                    if field
-                        .owner_root
-                        .as_deref()
-                        .and_then(|owner| container_payload_result_base(owner, spec))
-                        .is_some()
-                    {
+                OpKind::FieldRead { field, ty, .. } => {
+                    if field_payload_result_base(field, ty, spec).is_some() {
                         JoinIncoming::ContainerShell
                     } else {
                         JoinIncoming::Other
@@ -5444,8 +5454,12 @@ fn classify_slot_forward(op: &SpaceOperation, aliases: &[Variable]) -> SlotForwa
 /// The ctor loop rewrites `Ok`/`Err` aggregates. A `?`-free
 /// `return some_option_of_result` survives as a `FieldRead` of
 /// `Option<Result<T, carrier>>::Some.__pos_0` (or a `same_as` of one)
-/// linked at `returnblock`. That value is the shell. Tag 0 forwards
-/// `__pos_0`; tag 1 materialises the carrier and raises.
+/// linked at `returnblock`. A Result packed into a tuple (or other
+/// struct) field and extracted (`Tuple<…>::__pos_N`, or the matching
+/// `FieldWrite` of that field) is the same shell: the ctor SSA never
+/// reaches `returnblock`, so the constructor loop leaves it
+/// materialised. Tag 0 forwards `__pos_0`; tag 1 materialises the
+/// carrier and raises.
 ///
 /// FieldRead owners are the instantiated `Result<{args}>` recovered by
 /// `carrier_result_spelling` (`Result<{args}>`, `Result<{args}>::Ok`,
@@ -5543,6 +5557,59 @@ fn unwrap_forwarded_carrier_returns(
     Ok(split)
 }
 
+/// A scoped Result-exc callee whose returnblock still carries a
+/// non-scalar carrier Result shell as a Ref. `exceptiontransform.py`
+/// `transform_completely` never returns that shell.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn reject_unerased_carrier_shell_returns(
+    graph: &FunctionGraph,
+    spec: crate::ErrorCarrierSpec<'_>,
+    ok_payloads: &std::collections::HashSet<Variable>,
+) -> Result<(), String> {
+    if spec.carrier_path.is_empty() {
+        return Ok(());
+    }
+    let returnblock = graph.returnblock;
+    // `FunctionGraph.iterblocks` and `checkgraph` walk the
+    // startblock-reachable closure. `reject_reachable_sum_ctors` already
+    // skips the rest; a leftover Some arm after
+    // `handle_jit_marker__jit_merge_point` is not a returned shell.
+    for bi in 0..graph.blocks.len() {
+        if !block_reachable_from_start(graph, bi) {
+            continue;
+        }
+        for (ei, link) in graph.blocks[bi].exits.iter().enumerate() {
+            if link.target != returnblock {
+                continue;
+            }
+            for arg in &link.args {
+                let LinkArg::Value(var) = arg else {
+                    continue;
+                };
+                let mut seen = Vec::new();
+                let Some(found) =
+                    forwarded_shell_base(graph, bi, var, spec, ok_payloads, &mut seen)
+                else {
+                    continue;
+                };
+                if result_spelling_ok_is_scalar(&found) {
+                    continue;
+                }
+                return Err(format!(
+                    "{}: block {bi} exit {ei} still returns a carrier Result \
+                     shell as a Ref ({found}); exceptiontransform.py \
+                     transform_completely never returns that shell",
+                    graph.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The carrier-`Result` spelling stored in `var`, when `var` is a
 /// forwarded container payload rather than a value this pass built.
 ///
@@ -5585,10 +5652,24 @@ fn forwarded_shell_base(
             .find(|op| op.result.as_ref() == Some(var))
         {
             return match &op.kind {
-                OpKind::FieldRead { field, .. } if field.name == "__pos_0" => field
-                    .owner_root
-                    .as_deref()
-                    .and_then(|owner| container_payload_result_base(owner, spec)),
+                OpKind::FieldRead {
+                    base, field, ty, ..
+                } => {
+                    if let Some(found) = field_payload_result_base(field, ty, spec) {
+                        return Some(found);
+                    }
+                    let mut field_seen = Vec::new();
+                    stored_field_shell_base(
+                        graph,
+                        block,
+                        base,
+                        field,
+                        spec,
+                        ok_payloads,
+                        seen,
+                        &mut field_seen,
+                    )
+                }
                 OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
                     forwarded_shell_base(graph, block, operand, spec, ok_payloads, seen)
                 }
@@ -5640,7 +5721,7 @@ fn forwarded_shell_base(
 /// variant whose first type argument is that Result.
 ///
 /// `Ok` / `Err` payload reads are not the shell. The first type
-/// argument must be a `Result` whose error type, after the spec's
+/// argument must itself be a `Result` whose error type, after the spec's
 /// wrappers, is the carrier. The returned spelling drops the `Result`
 /// module prefix and keeps the original arguments.
 fn container_payload_result_base(owner: &str, spec: crate::ErrorCarrierSpec<'_>) -> Option<String> {
@@ -5651,7 +5732,233 @@ fn container_payload_result_base(owner: &str, spec: crate::ErrorCarrierSpec<'_>)
     }
     let args = generic_args_body(head)?;
     let first = split_top_level_args(args).into_iter().next()?;
-    carrier_result_spelling(first, spec)
+    carrier_result_head(first, spec)
+}
+
+/// Field whose payload is a carrier Result: a tuple `__pos_N` (Nth type
+/// argument), a container `__pos_0` (first type argument), or a
+/// FieldRead whose declared type is itself that Result.
+fn field_payload_result_base(
+    field: &crate::model::FieldDescriptor,
+    ty: &ValueType,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Option<String> {
+    if let Some(owner) = field.owner_root.as_deref() {
+        if let Some(base) = tuple_field_result_base(owner, &field.name, spec) {
+            return Some(base);
+        }
+        if field.name == "__pos_0"
+            && let Some(base) = container_payload_result_base(owner, spec)
+        {
+            return Some(base);
+        }
+    }
+    match ty {
+        ValueType::Ref(Some(spelling)) => carrier_result_head(spelling, spec),
+        _ => None,
+    }
+}
+
+/// `Tuple<…>::__pos_N` / `tupleN<…>::__pos_N` whose Nth type argument is
+/// a carrier Result. Tuples have no `::Variant`, so
+/// [`container_payload_result_base`] cannot see them, and the Result is
+/// often not the first type argument.
+fn tuple_field_result_base(
+    owner: &str,
+    field: &str,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Option<String> {
+    if !majit_ir::descr::is_shaped_tuple_name(owner) && !majit_ir::descr::is_ll_tuple_name(owner) {
+        return None;
+    }
+    let idx = positional_field_index(field)?;
+    let args = generic_args_body(owner)?;
+    let items = split_top_level_args(args);
+    let item = items.get(idx)?;
+    carrier_result_head(item, spec)
+}
+
+fn positional_field_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("__pos_")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// Head of `ty` is `Result<…>` (not a type that merely contains that
+/// spelling). `carrier_result_spelling` uses `find_result_span`, which
+/// would accept `Tuple<…, Result<…>>` as a Result.
+fn carrier_result_head(ty: &str, spec: crate::ErrorCarrierSpec<'_>) -> Option<String> {
+    let head = match split_owner_variant(ty) {
+        Some((head, variant)) if variant == "Ok" || variant == "Err" => head,
+        _ => ty,
+    };
+    if type_leaf(head) != "Result" {
+        return None;
+    }
+    carrier_result_spelling(ty, spec)
+}
+
+/// `FieldWrite` of `field` on `base` (or a phi of `base`) whose stored
+/// value is a carrier Result ctor or shell. Covers a named struct field
+/// whose owner spelling is not a Tuple and whose FieldRead type is
+/// erased to `Ref(None)`.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn stored_field_shell_base(
+    graph: &FunctionGraph,
+    block: usize,
+    base: &Variable,
+    field: &crate::model::FieldDescriptor,
+    spec: crate::ErrorCarrierSpec<'_>,
+    ok_payloads: &std::collections::HashSet<Variable>,
+    seen: &mut Vec<(usize, Variable, Option<String>)>,
+    field_seen: &mut Vec<(usize, Variable, String)>,
+) -> Option<String> {
+    let field_name = field.name.as_str();
+    if field_seen
+        .iter()
+        .any(|(bi, var, name)| *bi == block && var == base && name == field_name)
+    {
+        return None;
+    }
+    field_seen.push((block, base.clone(), field_name.to_string()));
+    if let Some(found) =
+        field_write_result_in_block(graph, block, base, field_name, spec, ok_payloads, seen)
+    {
+        return Some(found);
+    }
+    if let Some(op) = graph.blocks[block]
+        .operations
+        .iter()
+        .rev()
+        .find(|op| op.result.as_ref() == Some(base))
+    {
+        return match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "same_as" => stored_field_shell_base(
+                graph,
+                block,
+                operand,
+                field,
+                spec,
+                ok_payloads,
+                seen,
+                field_seen,
+            ),
+            _ => None,
+        };
+    }
+    let aliases = aliases_in_block(graph, block, base);
+    let slot = graph.blocks[block]
+        .inputargs
+        .iter()
+        .position(|arg| aliases.iter().any(|alias| alias == arg))?;
+    let preds = graph.predecessors(BlockId(block));
+    if preds.is_empty() {
+        return None;
+    }
+    let mut found_base: Option<String> = None;
+    for pred in preds {
+        let mut found_link = false;
+        for link in graph.blocks[pred.0]
+            .exits
+            .iter()
+            .filter(|link| link.target == BlockId(block))
+        {
+            let LinkArg::Value(incoming) = link.args.get(slot)? else {
+                return None;
+            };
+            let incoming_base = stored_field_shell_base(
+                graph,
+                pred.0,
+                incoming,
+                field,
+                spec,
+                ok_payloads,
+                seen,
+                field_seen,
+            )?;
+            if let Some(prev) = &found_base
+                && prev != &incoming_base
+            {
+                return None;
+            }
+            found_base = Some(incoming_base);
+            found_link = true;
+        }
+        if !found_link {
+            return None;
+        }
+    }
+    found_base
+}
+
+fn field_write_result_in_block(
+    graph: &FunctionGraph,
+    block: usize,
+    base: &Variable,
+    field_name: &str,
+    spec: crate::ErrorCarrierSpec<'_>,
+    ok_payloads: &std::collections::HashSet<Variable>,
+    seen: &mut Vec<(usize, Variable, Option<String>)>,
+) -> Option<String> {
+    let aliases = aliases_in_block(graph, block, base);
+    for op in graph.blocks[block].operations.iter().rev() {
+        let OpKind::FieldWrite {
+            base: write_base,
+            field: write_field,
+            value,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if write_field.name != field_name || aliases.iter().all(|alias| alias != write_base) {
+            continue;
+        }
+        // The last write is the value the field holds; an earlier
+        // Result write it overwrote is not what the read returns.
+        let stored = value.as_variable()?;
+        return forwarded_shell_base(graph, block, stored, spec, ok_payloads, seen);
+    }
+    None
+}
+
+fn aliases_in_block(graph: &FunctionGraph, block: usize, var: &Variable) -> Vec<Variable> {
+    let mut aliases = vec![var.clone()];
+    loop {
+        let n = aliases.len();
+        for op in &graph.blocks[block].operations {
+            let OpKind::UnaryOp {
+                op: name, operand, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if name != "same_as" {
+                continue;
+            }
+            let Some(result) = &op.result else {
+                continue;
+            };
+            let operand_known = aliases.iter().any(|alias| alias == operand);
+            let result_known = aliases.iter().any(|alias| alias == result);
+            if operand_known && !result_known {
+                aliases.push(result.clone());
+            } else if result_known && !operand_known {
+                aliases.push(operand.clone());
+            }
+        }
+        if aliases.len() == n {
+            break;
+        }
+    }
+    aliases
 }
 
 /// Instantiated `Result<{args}>` of a `Result::Ok` / `Result::Err` ctor,
@@ -7626,6 +7933,36 @@ pub(crate) fn option_of_thin_raw_ptr_spelling(ty: &str) -> bool {
     )
 }
 
+/// Host `Option` of a word-sized integer (`usize` / `isize`, and the
+/// matching fixed-width word). rustc stores a tag plus the payload;
+/// `None` is disc 0 and payload 0, and `Some(0)` is a live value, so the
+/// tag cannot be recovered from the payload. `descr.py get_type_flag` of
+/// that STRUCT is `FLAG_STRUCT` two words; `heaptracker.all_fielddescrs`
+/// walks the leaves.
+pub(crate) fn option_of_word_integer_spelling(ty: &str) -> bool {
+    option_of_word_integer_payload_ty(ty).is_some()
+}
+
+/// Payload leaf of a tagged word-int Option spelling. `descr.py
+/// get_type_flag` follows the storage TYPE: `isize` / `i64` / `i32` is
+/// `ValueType::Int`, `usize` / `u64` / `u32` is `ValueType::Unsigned`.
+/// `None` when the spelling is not that two-word Option.
+pub(crate) fn option_of_word_integer_payload_ty(ty: &str) -> Option<ValueType> {
+    let payload = option_spelling_payload(ty)?;
+    let payload = payload.trim();
+    let leaf = payload.rsplit("::").next().unwrap_or(payload);
+    let word = crate::layout::target_word_size();
+    match leaf {
+        "usize" => Some(ValueType::Unsigned),
+        "isize" => Some(ValueType::Int),
+        "u64" if word == 8 => Some(ValueType::Unsigned),
+        "i64" if word == 8 => Some(ValueType::Int),
+        "u32" if word == 4 => Some(ValueType::Unsigned),
+        "i32" if word == 4 => Some(ValueType::Int),
+        _ => None,
+    }
+}
+
 /// Leaf equality after a path prefix, with identical generic arguments.
 pub(crate) fn same_type_spelling(a: &str, b: &str) -> bool {
     if a == b {
@@ -7767,6 +8104,54 @@ mod uninhabited_atom_tests {
             "String",
         ] {
             assert!(!option_of_thin_raw_ptr_spelling(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn option_of_word_integer_spelling_matches_tagged_word_payload() {
+        use super::option_of_word_integer_spelling;
+        let word = crate::layout::target_word_size();
+        for ty in [
+            "Option<usize>",
+            "core::option::Option<usize>",
+            "std::option::Option<isize>",
+            "option::Option<usize>",
+        ] {
+            assert!(option_of_word_integer_spelling(ty), "{ty}");
+        }
+        if word == 8 {
+            assert!(option_of_word_integer_spelling("Option<u64>"));
+            assert!(option_of_word_integer_spelling("core::option::Option<i64>"));
+        }
+        for ty in [
+            "Option<u8>",
+            "Option<bool>",
+            "Option<*mut PyObject>",
+            "Option<&PyObject>",
+            "Option<Vec<u8>>",
+            "String",
+        ] {
+            assert!(!option_of_word_integer_spelling(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn option_of_word_integer_payload_ty_follows_signedness() {
+        use super::option_of_word_integer_payload_ty;
+        use crate::model::ValueType;
+        assert_eq!(
+            option_of_word_integer_payload_ty("Option<isize>"),
+            Some(ValueType::Int)
+        );
+        assert_eq!(
+            option_of_word_integer_payload_ty("Option<usize>"),
+            Some(ValueType::Unsigned)
+        );
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(
+                option_of_word_integer_payload_ty("core::option::Option<i64>"),
+                Some(ValueType::Int)
+            );
         }
     }
 }
@@ -21931,6 +22316,112 @@ mod static_result_shell_tests {
         push_ok_ctor_for(graph, block, "*mut PyObject,PyError", Some(payload))
     }
 
+    fn push_err_ctor(graph: &mut FunctionGraph, block: BlockId, payload: Variable) -> Variable {
+        let result_args = "*mut PyObject,PyError";
+        let owner = format!("core::result::Result<{result_args}>");
+        let shell = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec![
+                            "core".into(),
+                            "result".into(),
+                            format!("Result<{result_args}>"),
+                        ],
+                        "Err",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(format!("{owner}::Err"))),
+                },
+                true,
+            )
+            .expect("err shell");
+        let disc = graph
+            .push_op_var(block, OpKind::ConstInt(1), true)
+            .expect("tag");
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor::new("__discriminant", Some(owner.clone())),
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(format!("{owner}::Err"))),
+                value: LinkArg::Value(payload),
+                ty: ValueType::Ref(None),
+            },
+        });
+        shell
+    }
+
+    const TUPLE_CARRIED_OWNER: &str = "Tuple<bool, u64, Result<*mut PyObject,PyError>>";
+
+    fn push_tuple_carried_result(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        shell: Variable,
+        tuple_owner: &str,
+        read_owner: Option<&str>,
+        read_ty: ValueType,
+    ) -> Variable {
+        let tuple = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor(tuple_owner),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(tuple_owner.to_string())),
+                },
+                true,
+            )
+            .expect("tuple");
+        let flag = graph
+            .push_op_var(block, OpKind::ConstInt(0), true)
+            .expect("flag");
+        let word = graph
+            .push_op_var(block, OpKind::ConstInt(0), true)
+            .expect("word");
+        for (name, value, ty) in [
+            ("__pos_0", flag, ValueType::Int),
+            ("__pos_1", word, ValueType::Int),
+            ("__pos_2", shell, ValueType::Ref(None)),
+        ] {
+            graph.block_mut(block).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: tuple.clone(),
+                    field: crate::model::FieldDescriptor::new(name, Some(tuple_owner.to_string())),
+                    value: LinkArg::Value(value),
+                    ty,
+                },
+            });
+        }
+        graph.push_op_var(
+            block,
+            OpKind::Call {
+                target: CallTarget::function_path(["call", "genentry_resume_note_finish"]),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        push_field_read(
+            graph,
+            block,
+            tuple,
+            "__pos_2",
+            read_owner.unwrap_or(tuple_owner),
+            read_ty,
+        )
+    }
+
     fn push_ok_ctor_for(
         graph: &mut FunctionGraph,
         block: BlockId,
@@ -22634,6 +23125,367 @@ mod static_result_shell_tests {
                 boxed
             ),
             None
+        );
+        assert_eq!(
+            tuple_field_result_base(
+                "Tuple<bool, u64, Result<*mut PyObject,PyError>>",
+                "__pos_2",
+                spec
+            )
+            .as_deref(),
+            Some("Result<*mut PyObject,PyError>")
+        );
+        assert_eq!(
+            tuple_field_result_base(
+                "Tuple<bool, u64, Result<*mut PyObject,PyError>>",
+                "__pos_0",
+                spec
+            ),
+            None
+        );
+        assert_eq!(
+            tuple_field_result_base("Tuple<bool, u64, i64>", "__pos_2", spec),
+            None
+        );
+        assert_eq!(
+            container_payload_result_base("Tuple<bool, u64, Result<*mut PyObject,PyError>>", spec),
+            None
+        );
+        assert_eq!(
+            carrier_result_head("Result<*mut PyObject,PyError>", spec).as_deref(),
+            Some("Result<*mut PyObject,PyError>")
+        );
+        assert_eq!(
+            carrier_result_head("Tuple<bool, Result<*mut PyObject,PyError>>", spec),
+            None
+        );
+    }
+
+    fn assert_result_shell_erased_at_return(graph: &FunctionGraph, extracted: &Variable) {
+        let inst = "Result<*mut PyObject,PyError>";
+        assert!(!return_link_values(graph).contains(extracted));
+        assert!(field_read_owners(graph, "__discriminant").contains(&inst.to_string()));
+        assert!(field_read_owners(graph, "__pos_0").contains(&format!("{inst}::Ok")));
+        assert!(field_read_owners(graph, "__pos_0").contains(&format!("{inst}::Err")));
+        assert!(graph.blocks.iter().any(|block| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        }));
+        assert!(
+            graph.blocks.iter().flat_map(|block| &block.operations).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("genentry_resume_note_finish")
+                )
+            }),
+            "intervening note_finish stays"
+        );
+    }
+
+    /// `return { let t = (flag, word, Ok(v)); note_finish(); t.2 }` — the
+    /// Result ctor is stored in a tuple field and only the FieldRead
+    /// reaches `returnblock`.
+    #[test]
+    fn tuple_carried_result_return_splits_at_return() {
+        let mut graph = FunctionGraph::new("tuple_carried_result");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let extracted = push_tuple_carried_result(
+            &mut graph,
+            entry,
+            ctor,
+            TUPLE_CARRIED_OWNER,
+            Some(TUPLE_CARRIED_OWNER),
+            ValueType::Ref(None),
+        );
+        graph.set_goto(entry, graph.returnblock, vec![extracted.clone()]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("tuple-carried Result splits"),
+            1
+        );
+        assert_result_shell_erased_at_return(&graph, &extracted);
+        assert_ne!(graph.blocks[entry.0].exits[0].target, graph.returnblock);
+    }
+
+    /// An `Err` ctor on a sibling arm rewrites in the constructor loop
+    /// (`rewritten > 0`) while the Ok arm packs the shell into a tuple.
+    /// The leftover check must not see that shell, and the Ok arm must
+    /// not `ref_return` it.
+    #[test]
+    fn tuple_carried_result_beside_an_err_ctor_is_erased() {
+        let mut graph = FunctionGraph::new("tuple_carried_beside_err");
+        let entry = graph.startblock;
+        let (err_arm, _) = graph.create_block_with_arg_vars(0);
+        let (ok_arm, _) = graph.create_block_with_arg_vars(0);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstInt(1), true)
+            .expect("cond");
+        graph.set_branch(entry, cond, err_arm, vec![], ok_arm, vec![]);
+        let err_payload = graph.alloc_value_var();
+        let err = push_err_ctor(&mut graph, err_arm, err_payload);
+        graph.set_goto(err_arm, graph.returnblock, vec![err]);
+        let ok_payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, ok_arm, ok_payload);
+        let extracted = push_tuple_carried_result(
+            &mut graph,
+            ok_arm,
+            ctor,
+            TUPLE_CARRIED_OWNER,
+            Some(TUPLE_CARRIED_OWNER),
+            ValueType::Ref(None),
+        );
+        graph.set_goto(ok_arm, graph.returnblock, vec![extracted.clone()]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("Err ctor and tuple-carried Ok both erase"),
+            2
+        );
+        assert_result_shell_erased_at_return(&graph, &extracted);
+        assert!(
+            graph.blocks[err_arm.0]
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        );
+    }
+
+    /// Named struct field whose owner is not a Tuple and whose FieldRead
+    /// type is erased to `Ref(None)`: recover the shell from the
+    /// matching `FieldWrite`.
+    #[test]
+    fn struct_field_write_of_result_splits_at_return() {
+        let mut graph = FunctionGraph::new("struct_field_carried_result");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let extracted = push_tuple_carried_result(
+            &mut graph,
+            entry,
+            ctor,
+            "HostNote",
+            Some("HostNote"),
+            ValueType::Ref(None),
+        );
+        graph.set_goto(entry, graph.returnblock, vec![extracted.clone()]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("struct-field Result splits via FieldWrite"),
+            1
+        );
+        assert_result_shell_erased_at_return(&graph, &extracted);
+    }
+
+    /// A field overwritten after its Result write holds the later value:
+    /// the read is not a Result shell.
+    #[test]
+    fn struct_field_result_overwritten_by_a_later_write_is_not_split() {
+        let mut graph = FunctionGraph::new("struct_field_overwritten_result");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let other = graph.alloc_value_var();
+        let note = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("HostNote"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("HostNote".to_string())),
+                },
+                true,
+            )
+            .expect("note");
+        for value in [ctor, other] {
+            graph.block_mut(entry).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: note.clone(),
+                    field: crate::model::FieldDescriptor::new(
+                        "__pos_2",
+                        Some("HostNote".to_string()),
+                    ),
+                    value: LinkArg::Value(value),
+                    ty: ValueType::Ref(None),
+                },
+            });
+        }
+        let extracted = push_field_read(
+            &mut graph,
+            entry,
+            note,
+            "__pos_2",
+            "HostNote",
+            ValueType::Ref(None),
+        );
+        graph.set_goto(entry, graph.returnblock, vec![extracted]);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("the returned field holds no Result shell");
+        assert!(err.contains("no rewritable returns"), "{err}");
+    }
+
+    /// Declared FieldRead type is the Result itself, even when the owner
+    /// spelling does not name a Tuple.
+    #[test]
+    fn struct_field_result_type_splits_at_return() {
+        let mut graph = FunctionGraph::new("struct_field_typed_result");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let extracted = push_tuple_carried_result(
+            &mut graph,
+            entry,
+            ctor,
+            "HostNote",
+            Some("HostNote"),
+            ValueType::Ref(Some("Result<*mut PyObject,PyError>".into())),
+        );
+        graph.set_goto(entry, graph.returnblock, vec![extracted.clone()]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("Result-typed field splits"),
+            1
+        );
+        assert_result_shell_erased_at_return(&graph, &extracted);
+    }
+
+    #[test]
+    fn leftover_tuple_carried_result_shell_is_a_lowering_error() {
+        let mut graph = FunctionGraph::new("leftover_tuple_shell");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let extracted = push_tuple_carried_result(
+            &mut graph,
+            entry,
+            ctor,
+            TUPLE_CARRIED_OWNER,
+            Some(TUPLE_CARRIED_OWNER),
+            ValueType::Ref(None),
+        );
+        graph.set_goto(entry, graph.returnblock, vec![extracted]);
+        let empty = std::collections::HashSet::new();
+        let err = reject_unerased_carrier_shell_returns(&graph, pyerror_spec(), &empty)
+            .expect_err("unerased tuple-carried Result shell");
+        assert!(
+            err.contains("still returns a carrier Result shell as a Ref"),
+            "expected leftover-shell lowering error, got {err}"
+        );
+    }
+
+    /// Portal `if let Some(result) = jit_merge_point(...) { return result }`:
+    /// collapse (`handle_jit_marker__jit_merge_point`,
+    /// `Transformer.follow_constant_exit`) disconnects the Some arm, and
+    /// that arm still returns a non-scalar carrier Result shell. Upstream
+    /// `checkgraph` / `iterblocks` / `remove_dead` never visit it.
+    #[test]
+    fn collapsed_jit_merge_point_some_arm_is_not_an_unerased_shell() {
+        use crate::flowspace::model::ConstValue;
+        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
+
+        let mut graph = FunctionGraph::new("portal_marker_option_pyobject");
+        let entry = graph.startblock;
+        let (match_block, match_in) = graph.create_block_with_arg_vars(1);
+        let (some_arm, some_in) = graph.create_block_with_arg_vars(1);
+        let (none_arm, _) = graph.create_block_with_arg_vars(0);
+        let option_ty = "option::Option<Result<*mut PyObject,PyError>>";
+        let some_ty = "option::Option<Result<*mut PyObject,PyError>>::Some";
+
+        let receiver = graph
+            .push_op_var(entry, OpKind::ConstRefNull, true)
+            .expect("receiver");
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("GeneratorEntryJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver]),
+                    result_ty: ValueType::Ref(Some(option_ty.into())),
+                },
+                true,
+            )
+            .expect("marker");
+        graph.set_goto(entry, match_block, vec![opt]);
+
+        let casted = graph
+            .push_op_var(
+                match_block,
+                crate::model::cast_instance_call(option_ty, match_in[0].clone()),
+                true,
+            )
+            .expect("option cast");
+        let disc = graph
+            .push_op_var(
+                match_block,
+                OpKind::FieldRead {
+                    base: casted,
+                    field: FieldDescriptor::new("__discriminant", Some(option_ty.into())),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("option disc");
+        graph.block_mut(match_block).exitswitch = Some(ExitSwitch::Value(disc));
+        let some_link = Link::from_variables(
+            &graph,
+            vec![match_in[0].clone()],
+            some_arm,
+            Some(ExitCase::Const(ConstValue::Int(1))),
+        )
+        .with_llexitcase_from_exitcase();
+        let none_link = Link::from_variables(
+            &graph,
+            vec![],
+            none_arm,
+            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
+        );
+        graph.closeblock(match_block, vec![some_link, none_link]);
+
+        let some_cast = graph
+            .push_op_var(
+                some_arm,
+                crate::model::cast_instance_call(some_ty, some_in[0].clone()),
+                true,
+            )
+            .expect("some cast");
+        let shell = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: some_cast,
+                    field: FieldDescriptor::new("__pos_0", Some(some_ty.into())),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("some payload");
+        graph.set_return(some_arm, Some(shell));
+
+        let payload = graph
+            .push_op_var(none_arm, OpKind::ConstRefNull, true)
+            .expect("none payload");
+        let ctor = push_ok_ctor(&mut graph, none_arm, payload);
+        graph.set_goto(none_arm, graph.returnblock, vec![ctor]);
+
+        assert!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("disconnected Some arm is not a leftover shell")
+                >= 1
+        );
+        assert!(
+            !block_reachable_from_start(&graph, some_arm.0),
+            "Some arm of jit_merge_point Option must be unreachable"
         );
     }
 

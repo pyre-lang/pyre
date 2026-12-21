@@ -7119,6 +7119,29 @@ fn bh_skip_flattened_field(
         || local_name.starts_with("c__pad")
 }
 
+fn bh_tagged_option_payload_kind(
+    type_str: &str,
+) -> Option<(majit_ir::value::Type, majit_ir::descr::ArrayFlag)> {
+    if crate::front::result_exc::option_of_thin_raw_ptr_spelling(type_str) {
+        Some((
+            majit_ir::value::Type::Ref,
+            majit_ir::descr::ArrayFlag::Pointer,
+        ))
+    } else if let Some(payload_ty) =
+        crate::front::result_exc::option_of_word_integer_payload_ty(type_str)
+    {
+        Some((
+            majit_ir::value::Type::Int,
+            match payload_ty {
+                crate::model::ValueType::Int => majit_ir::descr::ArrayFlag::Signed,
+                _ => majit_ir::descr::ArrayFlag::Unsigned,
+            },
+        ))
+    } else {
+        None
+    }
+}
+
 fn bh_push_tagged_raw_option_specs(
     specs: &mut Vec<crate::jitcode::BhFieldSpec>,
     root_owner: &str,
@@ -7129,6 +7152,8 @@ fn bh_push_tagged_raw_option_specs(
     is_immutable: bool,
     is_quasi: bool,
     is_atomic: bool,
+    payload_type: majit_ir::value::Type,
+    payload_flag: majit_ir::descr::ArrayFlag,
 ) {
     let word = crate::layout::target_word_size();
     let disc_name = crate::front::mir::tagged_raw_option_disc_field_name(field_name);
@@ -7139,12 +7164,7 @@ fn bh_push_tagged_raw_option_specs(
             majit_ir::value::Type::Int,
             majit_ir::descr::ArrayFlag::Signed,
         ),
-        (
-            field_name,
-            field_offset + word,
-            majit_ir::value::Type::Ref,
-            majit_ir::descr::ArrayFlag::Pointer,
-        ),
+        (field_name, field_offset + word, payload_type, payload_flag),
     ] {
         let index_in_parent = specs.len();
         let field_key = format!("{field_prefix}{name}");
@@ -7332,7 +7352,8 @@ fn bh_all_field_specs_for_struct_into(
                 .map(|row| row.ty.as_str());
             if fl.flag == majit_ir::descr::ArrayFlag::Struct
                 && fl.size > crate::layout::target_word_size()
-                && inner_ty.is_some_and(crate::front::result_exc::option_of_thin_raw_ptr_spelling)
+                && let Some((payload_type, payload_flag)) =
+                    inner_ty.and_then(bh_tagged_option_payload_kind)
             {
                 let is_atomic = entries
                     .iter()
@@ -7347,6 +7368,8 @@ fn bh_all_field_specs_for_struct_into(
                     fl.is_immutable(),
                     fl.is_quasi_immutable(),
                     is_atomic,
+                    payload_type,
+                    payload_flag,
                 );
                 continue;
             }
@@ -7472,7 +7495,8 @@ fn bh_all_field_specs_for_struct_into(
         if !is_skipped_field {
             if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && field_size > crate::layout::target_word_size()
-                && crate::front::result_exc::option_of_thin_raw_ptr_spelling(field_type_str)
+                && let Some((payload_type, payload_flag)) =
+                    bh_tagged_option_payload_kind(field_type_str)
             {
                 let rank = cc.field_immutability(Some(owner), field_name);
                 let is_quasi = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
@@ -7486,6 +7510,8 @@ fn bh_all_field_specs_for_struct_into(
                     rank.is_some(),
                     is_quasi,
                     is_quasi && row.is_atomic,
+                    payload_type,
+                    payload_flag,
                 );
             } else if field_flag == majit_ir::descr::ArrayFlag::Struct
                 && bh_nested_struct_to_flatten(cc, field_type_str)
@@ -9075,6 +9101,153 @@ mod tests {
         assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
         assert_eq!(payload.offset, disc.offset + word);
     }
+
+    /// A tagged `Option<usize>` field is two word descrs (disc Signed,
+    /// payload Unsigned), never a single-register store wider than a word.
+    #[test]
+    fn flatten_splits_tagged_int_option_field_into_word_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "eval::ResumePins".to_string(),
+            vec![
+                ("roots".to_string(), "usize".to_string()),
+                (
+                    "arg_slot".to_string(),
+                    "core::option::Option<usize>".to_string(),
+                ),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, "eval::ResumePins");
+        let word = crate::layout::target_word_size();
+        assert!(
+            specs.iter().all(|spec| spec.field_size <= word),
+            "no single-register store wider than a word: {:?}",
+            specs
+                .iter()
+                .map(|s| (s.field_key().to_string(), s.field_size))
+                .collect::<Vec<_>>()
+        );
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter().any(|k| k == "arg_slot.__discriminant"),
+            "discriminant leaf: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "arg_slot"),
+            "payload leaf: {keys:?}"
+        );
+        let disc = specs
+            .iter()
+            .find(|s| s.field_key() == "arg_slot.__discriminant")
+            .expect("disc");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "arg_slot")
+            .expect("payload");
+        assert_eq!(disc.field_size, word);
+        assert_eq!(disc.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_size, word);
+        assert_eq!(payload.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Unsigned);
+        assert_eq!(payload.offset, disc.offset + word);
+    }
+
+    /// Payload leaf of a tagged word-int Option follows the storage TYPE
+    /// (`descr.py get_type_flag`): Signed for `isize`, Unsigned for `usize`.
+    #[test]
+    fn bh_tagged_option_payload_kind_follows_integer_signedness() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        assert_eq!(
+            bh_tagged_option_payload_kind("Option<isize>"),
+            Some((Type::Int, ArrayFlag::Signed))
+        );
+        assert_eq!(
+            bh_tagged_option_payload_kind("Option<usize>"),
+            Some((Type::Int, ArrayFlag::Unsigned))
+        );
+    }
+
+    /// A tagged `Option<isize>` field is two word descrs (disc Signed,
+    /// payload Signed).
+    #[test]
+    fn flatten_splits_tagged_signed_int_option_field_into_word_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "eval::ResumePins".to_string(),
+            vec![(
+                "arg_slot".to_string(),
+                "core::option::Option<isize>".to_string(),
+            )],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, "eval::ResumePins");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "arg_slot")
+            .expect("payload");
+        assert_eq!(payload.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Signed);
+    }
+
+    /// Source Option object leaves: `fielddescrof` has no STRUCT owner
+    /// (`Size.owner` is empty), so `ScalarFieldWord` supplies the
+    /// `heaptracker.all_fielddescrs` offsets. Without the word both
+    /// leaves mint at offset 0.
+    #[test]
+    fn fielddescrof_tagged_int_option_object_leaves_use_scalar_words() {
+        use crate::call::CallControl;
+        use crate::model::{FieldDescriptor, ScalarFieldWidth, ScalarFieldWord, ValueType};
+
+        let word = crate::layout::target_word_size();
+        let disc = FieldDescriptor::new("__discriminant", None).with_scalar_word(ScalarFieldWord {
+            offset: 0,
+            size: word,
+            width: ScalarFieldWidth::Signed,
+        });
+        let payload = FieldDescriptor::new("__pos_0", None).with_scalar_word(ScalarFieldWord {
+            offset: word,
+            size: word,
+            width: ScalarFieldWidth::Unsigned,
+        });
+        let crate::jitcode::BhDescr::Field {
+            offset,
+            field_flag,
+            is_field_signed,
+            ..
+        } = fielddescrof(&disc, &ValueType::Int, Some(&CallControl::new()), true)
+        else {
+            panic!("disc fielddescrof");
+        };
+        assert_eq!(offset, 0);
+        assert_eq!(field_flag, majit_ir::descr::ArrayFlag::Signed);
+        assert!(is_field_signed);
+
+        let crate::jitcode::BhDescr::Field {
+            offset,
+            field_flag,
+            is_field_signed,
+            ..
+        } = fielddescrof(
+            &payload,
+            &ValueType::Unsigned,
+            Some(&CallControl::new()),
+            true,
+        )
+        else {
+            panic!("payload fielddescrof");
+        };
+        assert_eq!(offset, word);
+        assert_eq!(field_flag, majit_ir::descr::ArrayFlag::Unsigned);
+        assert!(!is_field_signed);
+    }
+
     /// `descr.py get_type_flag` of the canonical RustVec header-pointer
     /// spellings is FLAG_UNSIGNED / Int / word, matching `get_type_flag`.
     #[test]

@@ -9050,6 +9050,21 @@ pub(crate) fn rec_op_has_side_effects(
                 .expect("jtransform model-call projection must name an lloperation")
                 .sideeffects
         }
+        // `rlib/jit.py ExtEnterLeaveMarker.specialize_call` /
+        // `ExtLoopHeader.specialize_call` rewrite these to `jit_marker`
+        // (`LL_OPERATIONS['jit_marker'].sideeffects` is true) before
+        // `simplify.transform_dead_op_vars`. A skip-arm graph still has
+        // the Method call; looking inside the untranslated no-op body
+        // would drop the marker.
+        OpKind::Call { target, .. }
+            if crate::codewriter::jtransform::jit_marker_key_from_target(
+                target,
+                &crate::codewriter::jtransform::default_jitdriver_receiver_roots(),
+            )
+            .is_some() =>
+        {
+            true
+        }
         OpKind::Call { target, .. } => {
             let Some((path, graph)) = lookup.direct_graph(target) else {
                 return true;
@@ -15012,6 +15027,75 @@ mod tests {
         transform_dead_op_vars(&mut graph, &lookup);
 
         assert!(graph_has_call(&graph, &call));
+    }
+
+    /// A skip-arm portal still has the Method `jit_merge_point` call
+    /// (`ExtEnterLeaveMarker.specialize_call` never rewrote it to
+    /// `jit_marker`). Its callee is the untranslated no-op body, already
+    /// specialized. TDOV must not look inside that body: upstream
+    /// `ExtEnterLeaveMarker.specialize_call` / `ExtLoopHeader.specialize_call`
+    /// rewrite the call to `jit_marker` (`LL_OPERATIONS['jit_marker'].sideeffects`
+    /// is true) before `simplify.transform_dead_op_vars`.
+    ///
+    /// The existing fixture portal never registers that specialized no-op
+    /// graph, so TDOV keeps the call by the unspecialized-graph arm. This
+    /// is the product shape that fixture missed.
+    #[test]
+    fn dead_direct_call_removal_keeps_a_jit_marker_method_call_to_a_specialized_noop() {
+        let merge = CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into()));
+        let enter = CallTarget::method("can_enter_jit", Some("PyPyJitDriver".into()));
+        let other = CallTarget::method("helper", Some("PyPyJitDriver".into()));
+        let lookup = TestModelGraphLookup {
+            direct: vec![
+                (merge.clone(), Rc::new(pure_callee("jit_merge_point"))),
+                (enter.clone(), Rc::new(pure_callee("can_enter_jit"))),
+                (other.clone(), Rc::new(pure_callee("helper"))),
+            ],
+            ..Default::default()
+        };
+        let mut graph = FunctionGraph::new("portal");
+        let entry = graph.startblock;
+        graph.push_op_var(
+            entry,
+            OpKind::Call {
+                target: merge.clone(),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.push_op_var(
+            entry,
+            OpKind::Call {
+                target: enter.clone(),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.push_op_var(
+            entry,
+            OpKind::Call {
+                target: other.clone(),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+
+        transform_dead_op_vars(&mut graph, &lookup);
+
+        let calls: Vec<&CallTarget> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call { target, .. } => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![&merge, &enter]);
     }
 
     /// A dead pure op is removed, so the dead call it reads is unread too

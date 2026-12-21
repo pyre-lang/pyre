@@ -126,6 +126,23 @@ pub(crate) fn emit_sum_variant(
     res
 }
 
+/// Option object from already-lowered disc and payload SSA
+/// (`write_option_fields`). The shell is the `Some` variant so `__pos_0`
+/// resolves; a disc of 0 is `None` (`InstanceRepr.setfield` of the tag).
+pub(crate) fn emit_option_from_disc_and_payload(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    option_owner: &str,
+    disc: Variable,
+    payload: Option<(&str, Variable, ValueType)>,
+    variant_id: Option<majit_ir::descr::StructId>,
+) -> Variable {
+    let res = graph.alloc_value_var();
+    push_option_variant_ctor(graph, block, res.clone(), option_owner, "Some");
+    write_option_fields(graph, block, &res, option_owner, disc, payload, variant_id);
+    res
+}
+
 /// Validate the continuation before a caller removes its residual operation.
 /// Dynamic construction needs a plain goto whose arguments can be threaded
 /// through both new arms.

@@ -7359,7 +7359,10 @@ fn field_decl_name(index: usize, field: &FieldDecl) -> String {
         .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(index))
 }
 
-/// Discriminant + payload rows of a host-tagged `Option<*mut T>` field.
+/// Discriminant + payload rows of a host-tagged `Option<*mut T>` field,
+/// or of a tagged `Option` of a word-sized integer. The integer payload
+/// leaf follows the storage TYPE (`descr.py get_type_flag`): `isize`
+/// when signed, `usize` when unsigned.
 fn tagged_raw_option_field_rows(
     index: usize,
     field: &FieldDecl,
@@ -7367,12 +7370,25 @@ fn tagged_raw_option_field_rows(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<Vec<crate::front::semantic::FieldRow>> {
-    let payload_ty = tyref_tagged_raw_option_payload_spelling(ty, llbc)?;
     let disc = tagged_raw_option_disc_field_name(fname);
-    Some(vec![
-        crate::front::semantic::FieldRow::named(disc, "isize"),
-        field_decl_row(index, field, payload_ty),
-    ])
+    if let Some(payload_ty) = tyref_tagged_raw_option_payload_spelling(ty, llbc) {
+        return Some(vec![
+            crate::front::semantic::FieldRow::named(disc, "isize"),
+            field_decl_row(index, field, payload_ty),
+        ]);
+    }
+    if let Some(payload_vt) = tyref_tagged_option_word_int_payload_ty(ty, llbc) {
+        let payload_spelling = if payload_vt == ValueType::Int {
+            "isize"
+        } else {
+            "usize"
+        };
+        return Some(vec![
+            crate::front::semantic::FieldRow::named(disc, "isize"),
+            field_decl_row(index, field, payload_spelling),
+        ]);
+    }
+    None
 }
 
 fn record_tagged_raw_option_field_offsets(
@@ -7694,7 +7710,9 @@ fn record_exact_field_offset(
         let words = crate::vec_layout::slice_probe();
         field_offsets.insert(pair_len_field_name(&fname), off + words.len_offset as u64);
         field_offsets.insert(fname, off + words.ptr_offset as u64);
-    } else if tyref_is_charon_tagged_option_of_raw_ptr(ty, llbc) {
+    } else if tyref_is_charon_tagged_option_of_raw_ptr(ty, llbc)
+        || tyref_is_tagged_option_of_word_int(ty, llbc)
+    {
         record_tagged_raw_option_field_offsets(field_offsets, &fname, off);
     } else {
         if let Some(size) = explicit_size.filter(|&s| s > 0) {
@@ -9001,6 +9019,10 @@ fn struct_decl_field_attr_rows(
                     (disc, ValueType::Int),
                     (fname.clone(), ValueType::Ref(None)),
                 ];
+            }
+            if let Some(payload_ty) = tyref_tagged_option_word_int_payload_ty(ty, llbc) {
+                let disc = tagged_raw_option_disc_field_name(fname);
+                return vec![(disc, ValueType::Int), (fname.clone(), payload_ty)];
             }
             let handle_ty = if handle_field_index == Some(i) {
                 handle_attr.clone()

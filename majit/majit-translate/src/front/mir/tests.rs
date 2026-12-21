@@ -67069,6 +67069,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             dyn_fat: false,
             pair_slice: false,
             tagged_raw_option: false,
+            tagged_int_option: None,
             raw_u8: false,
             str_value: false,
             list_of_str: false,
@@ -67129,6 +67130,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             dyn_fat: false,
             pair_slice: false,
             tagged_raw_option: false,
+            tagged_int_option: None,
             raw_u8: false,
             str_value: false,
             list_of_str: false,
@@ -103249,4 +103251,46 @@ fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
         CallTarget::function_path(["result", "Result", "unwrap_or"]),
         1,
     )));
+}
+
+/// Real-LLBC: `setitem_value` matches `self.fast_local_index(key)?`, a
+/// `Result<Option<usize>, _>::Ok` whose `__pos_0` is a tagged
+/// `Option<usize>`. An enum variant's payload stays the Option instance
+/// its variant class holds, so the read is one `__pos_0` getattr; only a
+/// struct field flattens into `{field}.__discriminant` + payload int
+/// leaves. `#[ignore]`d (loads the interpreter ULLBC); run with
+/// `--ignored`.
+#[test]
+#[ignore]
+fn setitem_value_reads_enum_payload_option_usize_unflattened() {
+    use crate::model::OpKind;
+
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::setitem_value",
+    )
+    .expect("lower frame_locals_proxy::setitem_value");
+    let flattened: Vec<String> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name.ends_with(".__discriminant")
+                    && field.owner_root.as_deref().is_some_and(|owner| {
+                        owner.contains("Result") || owner.contains("Option")
+                    }) =>
+            {
+                Some(format!("{:?}.{}", field.owner_root, field.name))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        flattened.is_empty(),
+        "enum payload Option<usize> must not flatten into int leaves: {flattened:?}; graph={}",
+        graph.dump()
+    );
 }

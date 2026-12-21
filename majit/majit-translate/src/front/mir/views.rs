@@ -2535,6 +2535,7 @@ impl<'a> Lowering<'a> {
                 dyn_fat: false,
                 pair_slice: false,
                 tagged_raw_option: false,
+                tagged_int_option: None,
                 raw_u8: false,
                 str_value: false,
                 list_of_str: false,

@@ -2520,6 +2520,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         dyn_fat: false,
         pair_slice: false,
         tagged_raw_option: false,
+        tagged_int_option: None,
         raw_u8: false,
         str_value: false,
         list_of_str: false,
@@ -2592,6 +2593,497 @@ fn emit_aggregate_ctor_splits_tagged_raw_option_field() {
             .filter(|(name, _)| name.contains("application_traceback"))
             .count(),
         2
+    );
+}
+
+/// Tagged `Option<usize>` is two int stores (`{field}.__discriminant` and
+/// `{field}`), never a Ref store of the Option object. `None` is disc 0
+/// plus payload 0 so `rewrite_op_setfield` sees `'i'` and does not emit
+/// `setfield_raw_r`.
+#[test]
+fn emit_aggregate_ctor_splits_tagged_int_option_field() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_ctor");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let none = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("none");
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Unsigned);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, none]).expect("ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } => Some((field.name.as_str(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| *name == "arg_slot.__discriminant" && *ty == ValueType::Int),
+        "discriminant write: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| *name == "arg_slot" && *ty == ValueType::Unsigned),
+        "payload write: {writes:?}"
+    );
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|(name, _)| name.contains("arg_slot"))
+            .count(),
+        2
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::Abort { .. })),
+        "tagged int Option ctor must not abort"
+    );
+}
+
+/// Tagged `Option<isize>` payload leaf is `ValueType::Int`
+/// (`descr.py get_type_flag` of a Signed TYPE).
+#[test]
+fn emit_aggregate_ctor_splits_tagged_signed_int_option_field() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_signed_int_option_ctor");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let none = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("none");
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Int);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, none]).expect("ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } => Some((field.name.as_str(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| *name == "arg_slot.__discriminant" && *ty == ValueType::Int),
+        "discriminant write: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(name, ty)| *name == "arg_slot" && *ty == ValueType::Int),
+        "signed payload write: {writes:?}"
+    );
+}
+
+/// `Option<usize>` Some object: copy `__discriminant` and `__pos_0` as
+/// two int stores of the same SSA the constructor wrote.
+/// `InstanceRepr.setfield` / `heaptracker.all_fielddescrs` flatten;
+/// a Ref store of that object is `setfield_raw_r`.
+#[test]
+fn emit_aggregate_ctor_copies_tagged_int_option_leaves_from_value() {
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_some_ctor");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let payload = graph
+        .push_op_var(block, OpKind::ConstInt(21), true)
+        .expect("payload");
+    let some = crate::front::option_variant::emit_option_variant(
+        &mut graph,
+        block,
+        "core::option::Option<usize>",
+        1,
+        Some((
+            "core::option::Option<usize>::Some",
+            payload.clone(),
+            ValueType::Unsigned,
+        )),
+        None,
+    );
+    let mut option_disc = None;
+    let mut option_payload = None;
+    for op in &graph.blocks[block.0].operations {
+        let OpKind::FieldWrite {
+            base,
+            field,
+            value: LinkArg::Value(stored),
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if base != &some {
+            continue;
+        }
+        if field.name == "__discriminant" {
+            option_disc = Some(stored.clone());
+        } else if field.name == "__pos_0" {
+            option_payload = Some(stored.clone());
+        }
+    }
+    let option_disc = option_disc.expect("Some disc write");
+    let option_payload = option_payload.expect("Some payload write");
+    assert_eq!(option_payload, payload);
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Unsigned);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite {
+                field,
+                ty,
+                value: LinkArg::Value(stored),
+                ..
+            } => Some((field.name.clone(), ty.clone(), stored.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes.iter().any(|(name, ty, stored)| {
+            name == "arg_slot.__discriminant" && *ty == ValueType::Int && *stored == option_disc
+        }),
+        "discriminant write reuses Some disc SSA: {writes:?}"
+    );
+    assert!(
+        writes.iter().any(|(name, ty, stored)| {
+            name == "arg_slot" && *ty == ValueType::Unsigned && *stored == option_payload
+        }),
+        "payload write reuses Some payload SSA: {writes:?}"
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+        "constructed Some must not round-trip through getfield"
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::Abort { .. })),
+        "tagged int Option Some ctor must not abort"
+    );
+}
+
+/// Charon `AggregateKind::Adt` `Some` names the variant on the ctor leaf
+/// (`option_variant_ctor_tag`) and writes only `__pos_0`. The container
+/// field copies that tag plus the payload SSA; it does not getfield the
+/// Option object (`sum_variant_ctor` / `heaptracker.all_fielddescrs`).
+#[test]
+fn emit_aggregate_ctor_copies_enum_variant_ctor_tagged_int_option_leaves() {
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_enum_variant_ctor");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let payload = graph
+        .push_op_var(block, OpKind::ConstInt(21), true)
+        .expect("payload");
+    let some = super::emit_aggregate_ctor(
+        &mut graph,
+        block,
+        &super::AggregateCtor {
+            target: CallTarget::synthetic_transparent_enum_variant_ctor(
+                vec!["core::option::Option<usize>".into()],
+                "Some",
+                1,
+            ),
+            result_owner: "core::option::Option<usize>::Some".into(),
+            owner_id: None,
+            owner_path: vec!["core::option::Option<usize>".into()],
+            ctor_name: "Some".into(),
+            fields: vec![scalar_aggregate_field("__pos_0")],
+        },
+        &[payload.clone()],
+    )
+    .expect("Some");
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Unsigned);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite {
+                field,
+                ty,
+                value: LinkArg::Value(stored),
+                ..
+            } => Some((field.name.clone(), ty.clone(), stored.clone())),
+            _ => None,
+        })
+        .collect();
+    let disc_write = writes
+        .iter()
+        .find(|(name, ty, _)| name == "arg_slot.__discriminant" && *ty == ValueType::Int);
+    assert!(disc_write.is_some(), "discriminant write: {writes:?}");
+    let disc_var = &disc_write.unwrap().2;
+    let disc_is_one = graph.blocks[block.0]
+        .operations
+        .iter()
+        .any(|op| op.result.as_ref() == Some(disc_var) && matches!(op.kind, OpKind::ConstInt(1)));
+    assert!(disc_is_one, "Some tag is ConstInt(1), disc={disc_var:?}");
+    assert!(
+        writes.iter().any(|(name, ty, stored)| {
+            name == "arg_slot" && *ty == ValueType::Unsigned && *stored == payload
+        }),
+        "payload write reuses Some __pos_0 SSA: {writes:?}"
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+        "Charon Some ctor must not round-trip through getfield"
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::Abort { .. })),
+        "tagged int Option Charon Some ctor must not abort"
+    );
+}
+
+/// FieldRead of a tagged `Option<usize>` field loads the two int leaves
+/// and rebuilds the Option object. A Ref getfield of `{field}` would be
+/// the payload word (`rewrite_op_getfield` `'r'` of that usize).
+#[test]
+fn emit_tagged_int_option_field_read_rebuilds_from_int_leaves() {
+    use crate::model::{CallTarget, FieldDescriptor, LinkArg, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_field_read");
+    let block = graph.startblock;
+    let pins = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("pins");
+    let field = FieldDescriptor::new("arg_slot", Some("eval::ResumePins".into()));
+    let opt = super::emit_tagged_int_option_field_read(
+        &mut graph,
+        block,
+        pins.clone(),
+        field,
+        "core::option::Option<usize>",
+        ValueType::Unsigned,
+    );
+    let reads: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead {
+                base, field, ty, ..
+            } if *base == pins => Some((field.name.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reads
+            .iter()
+            .any(|(name, ty)| name == "arg_slot.__discriminant" && *ty == ValueType::Int),
+        "disc leaf read: {reads:?}"
+    );
+    assert!(
+        reads
+            .iter()
+            .any(|(name, ty)| name == "arg_slot" && *ty == ValueType::Unsigned),
+        "payload leaf read: {reads:?}"
+    );
+    assert!(
+        !reads.iter().any(|(_, ty)| matches!(ty, ValueType::Ref(_))),
+        "must not load the payload word as a Ref: {reads:?}"
+    );
+    let rebuilt = graph.blocks[block.0].operations.iter().any(|op| {
+        op.result.as_ref() == Some(&opt)
+            && matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } if name == "Some"
+            )
+    });
+    assert!(rebuilt, "rebuilds an Option object from the leaves");
+    let disc_written = graph.blocks[block.0].operations.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldWrite {
+                base,
+                field,
+                value: LinkArg::Value(_),
+                ty: ValueType::Int,
+                ..
+            } if *base == opt && field.name == "__discriminant"
+        )
+    });
+    assert!(disc_written, "copied disc leaf onto the rebuilt object");
+}
+
+/// FieldRead of a tagged `Option<isize>` field loads the payload as
+/// `ValueType::Int` (`descr.py get_type_flag` of a Signed TYPE).
+#[test]
+fn emit_tagged_signed_int_option_field_read_rebuilds_from_int_leaves() {
+    use crate::model::{FieldDescriptor, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_signed_int_option_field_read");
+    let block = graph.startblock;
+    let pins = graph
+        .push_op_var(block, OpKind::ConstNone, true)
+        .expect("pins");
+    let field = FieldDescriptor::new("arg_slot", Some("eval::ResumePins".into()));
+    let _opt = super::emit_tagged_int_option_field_read(
+        &mut graph,
+        block,
+        pins.clone(),
+        field,
+        "core::option::Option<isize>",
+        ValueType::Int,
+    );
+    let reads: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead {
+                base, field, ty, ..
+            } if *base == pins => Some((field.name.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reads
+            .iter()
+            .any(|(name, ty)| name == "arg_slot.__discriminant" && *ty == ValueType::Int),
+        "disc leaf read: {reads:?}"
+    );
+    assert!(
+        reads
+            .iter()
+            .any(|(name, ty)| name == "arg_slot" && *ty == ValueType::Int),
+        "signed payload leaf read: {reads:?}"
+    );
+}
+
+/// An Option value that is not constructed in this block still copies
+/// `__discriminant` / `__pos_0` as two int FieldReads, never a Ref store.
+#[test]
+fn emit_aggregate_ctor_fieldreads_opaque_tagged_int_option() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_opaque");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let some = graph
+        .push_op_var(
+            block,
+            OpKind::Input {
+                name: "opt".into(),
+                ty: ValueType::Ref(Some("core::option::Option<usize>".into())),
+                class_root: None,
+                param: None,
+            },
+            true,
+        )
+        .expect("some");
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Unsigned);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
+    let reads: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. } => Some((field.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect();
+    let word = crate::layout::target_word_size();
+    let disc_read = reads
+        .iter()
+        .find(|(field, ty)| field.name == "__discriminant" && *ty == ValueType::Int);
+    assert!(disc_read.is_some(), "source disc read: {reads:?}");
+    assert_eq!(
+        disc_read.unwrap().0.scalar_word.map(|w| w.offset),
+        Some(0),
+        "disc leaf offset"
+    );
+    let payload_read = reads
+        .iter()
+        .find(|(field, ty)| field.name == "__pos_0" && *ty == ValueType::Unsigned);
+    assert!(payload_read.is_some(), "source payload read: {reads:?}");
+    assert_eq!(
+        payload_read.unwrap().0.scalar_word.map(|w| w.offset),
+        Some(word),
+        "payload leaf offset"
+    );
+    assert!(
+        graph.blocks[block.0]
+            .operations
+            .iter()
+            .all(|op| !matches!(op.kind, OpKind::Abort { .. })),
+        "tagged int Option opaque ctor must not abort"
     );
 }
 
@@ -2699,6 +3191,7 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         window: false,
         dyn_fat: false,
         tagged_raw_option: false,
+        tagged_int_option: None,
         raw_u8: false,
         str_value: false,
         list_of_str: false,

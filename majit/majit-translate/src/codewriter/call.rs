@@ -21066,6 +21066,15 @@ pub(crate) fn get_type_flag_known(
             majit_ir::value::Type::Int,
             2 * crate::layout::target_word_size(),
         ),
+        // Tagged `Option<usize>` / `Option<isize>`: tag plus payload,
+        // two words. Before the `Option<` pointer arm so a qualified
+        // `core::option::Option<usize>` is not a one-word Ref.
+        // `descr.py get_type_flag` `FLAG_STRUCT`.
+        s if crate::front::result_exc::option_of_word_integer_spelling(s) => (
+            ArrayFlag::Struct,
+            majit_ir::value::Type::Int,
+            2 * crate::layout::target_word_size(),
+        ),
         // Other raw-pointer Options carry layout facts from the caller
         // (for example VOIDP or a fat payload). Leaving them to the same
         // fallback prevents a bare `Option` from guessing a Ref field.
@@ -21223,8 +21232,12 @@ pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<Stri
     if let Some(inner) = transparent_cell_payload(type_str) {
         return type_align(inner, raw_alloc_flavor_structs);
     }
+    // A tagged `Option<*mut T>` / `Option<usize>` is `{disc, payload}`,
+    // two word fields, so it aligns to one word like `Vec<T>`.
     if crate::vec_layout::field_layout_is_inline_vec(type_str)
         || crate::fat_ptr_layout::spelling_is_fat_ptr(type_str)
+        || crate::front::result_exc::option_of_thin_raw_ptr_spelling(type_str)
+        || crate::front::result_exc::option_of_word_integer_spelling(type_str)
     {
         return crate::layout::target_word_size();
     }
@@ -25002,6 +25015,41 @@ mod tests {
             cc.is_candidate(&access_directly_path(&profile)),
             "the family's AccessDirect path must be a candidate for check_access_directly_sanity"
         );
+    }
+
+    /// Tagged `Option<usize>` is two words (`descr.py get_type_flag`
+    /// `FLAG_STRUCT`). A qualified spelling must not fall through to the
+    /// `Option<` pointer arm.
+    #[test]
+    fn get_type_flag_option_of_word_integer_is_two_word_struct() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        let expected = (ArrayFlag::Struct, Type::Int, 2 * word);
+        assert_eq!(get_type_flag("Option<usize>", &empty), expected);
+        assert_eq!(
+            get_type_flag("core::option::Option<usize>", &empty),
+            expected
+        );
+        assert_eq!(get_type_flag("option::Option<isize>", &empty), expected);
+        assert_eq!(
+            get_type_flag_known("core::option::Option<usize>", &empty),
+            Some(expected)
+        );
+        let pointer = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(get_type_flag("Option<&PyObject>", &empty), pointer);
+    }
+
+    /// A tagged two-word `Option` aligns to one word, not to its size:
+    /// a `{usize, Option<usize>}` row list is three words, not four.
+    #[test]
+    fn type_align_tagged_two_word_option_is_one_word() {
+        let word = crate::layout::target_word_size();
+        let empty = HashSet::new();
+        assert_eq!(type_align("Option<usize>", &empty), word);
+        assert_eq!(type_align("core::option::Option<isize>", &empty), word);
+        assert_eq!(type_align("Option<*mut PyObject>", &empty), word);
     }
 
     /// A shared `&[u8]` is two words (`two_word_fat_struct`). A W1

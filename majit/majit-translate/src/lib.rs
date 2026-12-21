@@ -8907,6 +8907,189 @@ mod portal_driver_tests {
         assert_eq!(jd0.numreds, Some(2));
     }
 
+    /// Product skip-arm portals keep a Method `jit_merge_point` whose
+    /// callee is the specialized no-op body. `simplify.transform_dead_op_vars`
+    /// must not drop it (`ExtEnterLeaveMarker.specialize_call` would already
+    /// have rewritten it to `jit_marker`). The assembled portal then has
+    /// `jit_merge_point` at the dispatch-loop head, and `can_enter_jit`'s
+    /// `loop_header` successor reaches that merge.
+    #[test]
+    fn make_jitcodes_keeps_portal_merge_when_tdov_sees_a_specialized_marker_noop() {
+        use crate::codewriter::flatten::FlatOp;
+        use crate::codewriter::type_state::ConcreteType;
+        use std::rc::Rc;
+
+        let mut call_control = call::CallControl::new();
+        let portal = CallPath::from_segments(["fixture", "dispatch_portal"]);
+        let mut graph = FunctionGraph::new("dispatch_portal");
+        let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let is_being_profiled = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let pycode = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let frame = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let ec = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        graph.blocks[graph.startblock.0].inputargs = vec![
+            next_instr.clone(),
+            is_being_profiled.clone(),
+            pycode.clone(),
+            frame.clone(),
+            ec.clone(),
+        ];
+        let marker_args = crate::model::call_args(vec![
+            frame.clone(),
+            next_instr.clone(),
+            is_being_profiled.clone(),
+            pycode.clone(),
+            frame.clone(),
+            ec.clone(),
+        ]);
+        graph.blocks[graph.startblock.0]
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
+                    args: marker_args.clone(),
+                    result_ty: ValueType::Void,
+                },
+            });
+        graph.blocks[graph.startblock.0]
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::method("can_enter_jit", Some("PyPyJitDriver".into())),
+                    args: marker_args,
+                    result_ty: ValueType::Void,
+                },
+            });
+        graph.set_return(graph.startblock, None);
+        call_control.register_function_graph(portal.clone(), graph);
+
+        let config = pipeline::PipelineConfig {
+            transform: GraphTransformConfig::default(),
+            jit_drivers: vec![pipeline::JitDriverSpec {
+                portal: portal.clone(),
+                portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
+                greens: vec![
+                    "next_instr".into(),
+                    "is_being_profiled".into(),
+                    "pycode".into(),
+                ],
+                reds: vec!["frame".into(), "ec".into()],
+                green_kinds: Vec::new(),
+                red_kinds: Vec::new(),
+                autoreds: false,
+                virtualizables: vec!["frame".into()],
+                red_types: vec!["PyFrame".into(), "ExecutionContext".into()],
+                split_portal: true,
+                extends: None,
+            }],
+            register_trait_families: Vec::new(),
+            helper_graphs: Vec::new(),
+            builtin_graphs: Vec::new(),
+        };
+        register_configured_jitdrivers(
+            &mut call_control,
+            &config.jit_drivers,
+            &config.transform.jitdriver_receiver_roots,
+        );
+        let split_portal = CallPath::from_segments(["fixture", "dispatch_portal_portal"]);
+        assert_eq!(call_control.jitdrivers_sd()[0].portal_graph, split_portal);
+
+        let merge_target = CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into()));
+        let mut noop = FunctionGraph::new("jit_merge_point");
+        noop.set_return(noop.startblock, None);
+        struct MarkerNoopLookup {
+            merge: CallTarget,
+            graph: Rc<FunctionGraph>,
+        }
+        impl crate::model::ModelGraphLookup for MarkerNoopLookup {
+            fn direct_graph(&self, target: &CallTarget) -> Option<(CallPath, Rc<FunctionGraph>)> {
+                (target == &self.merge).then(|| {
+                    (
+                        CallPath::from_segments(["jit_merge_point"]),
+                        Rc::clone(&self.graph),
+                    )
+                })
+            }
+            fn indirect_graph(&self, _: &CallPath) -> Option<Rc<FunctionGraph>> {
+                None
+            }
+            fn rtyper_already_seen(&self, _: &CallPath) -> bool {
+                true
+            }
+        }
+        let lookup = MarkerNoopLookup {
+            merge: merge_target,
+            graph: Rc::new(noop),
+        };
+        {
+            let split_graph = call_control
+                .function_graphs_mut()
+                .get_mut(&split_portal)
+                .expect("split portal graph must be registered under its derived path");
+            crate::model::transform_dead_op_vars(split_graph, &lookup);
+            let kept = split_graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call { target, .. }
+                            if crate::codewriter::jtransform::jit_marker_key_from_target(
+                                target,
+                                &config.transform.jitdriver_receiver_roots,
+                            ) == Some(crate::codewriter::jtransform::JitMarkerKey::JitMergePoint)
+                    )
+                })
+            });
+            assert!(
+                kept,
+                "TDOV must keep the skip-arm portal jit_merge_point Method call"
+            );
+        }
+
+        let mut policy = policy::DefaultJitPolicy::new();
+        call_control.find_all_graphs(&mut policy);
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
+            &config.transform.jitdriver_receiver_roots,
+        );
+
+        let (jitcodes, _, _, _, _, _) = make_jitcodes(
+            &config,
+            &mut call_control,
+            &mut PhaseProfiler::new(),
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(jitcodes[0].name, "dispatch_portal_portal");
+        let insns = &jitcodes[0]
+            .body()
+            ._ssarepr
+            .as_ref()
+            .and_then(|ssarepr| ssarepr.as_any().downcast_ref::<SSARepr>())
+            .expect("assembled portal keeps its SSA representation")
+            .insns;
+        let merge_idx = insns.iter().position(|flat_op| {
+            matches!(
+                flat_op,
+                FlatOp::Op(inner) if matches!(inner.kind, OpKind::JitMergePoint { .. })
+            )
+        });
+        let header_idx = insns.iter().position(|flat_op| {
+            matches!(
+                flat_op,
+                FlatOp::Op(inner) if matches!(inner.kind, OpKind::LoopHeader { .. })
+            )
+        });
+        let merge_idx = merge_idx.expect("portal emits a jit_merge_point");
+        let header_idx = header_idx.expect("portal emits a loop_header from can_enter_jit");
+        assert!(
+            merge_idx < header_idx,
+            "jit_merge_point must sit at the dispatch-loop head, before loop_header"
+        );
+    }
+
     /// `interp_jit.py PyFrame.dispatch` callers must see the rewritten
     /// origportal stub (`return portal_runner(*args)`), so a look-inside
     /// resume meets `do_recursive_call`.

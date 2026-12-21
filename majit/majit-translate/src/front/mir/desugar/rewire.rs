@@ -594,6 +594,12 @@ pub(in crate::front::mir) struct AggregateField {
     /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
     /// `{field}.__discriminant` at +0 and `{field}` at +word.
     pub(in crate::front::mir) tagged_raw_option: bool,
+    /// Tagged `Option` of a word-sized integer: store `{disc, payload}` as
+    /// `{field}.__discriminant` at +0 (`Int`) and `{field}` at +word
+    /// (payload `ValueType`: `Int` when signed, `Unsigned` when unsigned).
+    /// `Some(0)` is live, so the tag is copied from the Option object, not
+    /// recovered from the payload. `None` is not this shape.
+    pub(in crate::front::mir) tagged_int_option: Option<ValueType>,
     /// Declared field type is `*mut u8` / `*const u8` (`rffi.py` `CCHARP`).
     pub(in crate::front::mir) raw_u8: bool,
     /// Declared value type is `ValueType::Str` (`Ptr(STR)`). A by-value
@@ -850,6 +856,17 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             )?;
             continue;
         }
+        if let Some(payload_ty) = field.tagged_int_option.clone() {
+            emit_tagged_int_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+                payload_ty,
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -882,6 +899,7 @@ fn emit_two_word_tuple(
         dyn_fat: false,
         pair_slice: false,
         tagged_raw_option: false,
+        tagged_int_option: None,
         raw_u8: false,
         str_value: false,
         list_of_str: false,
@@ -950,6 +968,17 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
             )?;
             continue;
         }
+        if let Some(payload_ty) = field.tagged_int_option.clone() {
+            emit_tagged_int_option_field_writes(
+                graph,
+                block,
+                res.clone(),
+                field_desc,
+                crate::model::LinkArg::Value(value),
+                payload_ty,
+            )?;
+            continue;
+        }
         graph.block_mut(block).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -997,6 +1026,342 @@ pub(in crate::front::mir) fn emit_tagged_raw_option_field_writes(
         },
     });
     Ok(())
+}
+
+/// Write a tagged `Option` of a word-sized integer as two int stores:
+/// `{field}.__discriminant` and the payload under the original name.
+/// `None` is disc 0 plus payload 0. `Some(0)` copies disc 1 from the
+/// Option object (`jtransform.py rewrite_op_setfield` would abort a
+/// Ref store of that object into a raw owner).
+pub(in crate::front::mir) fn emit_tagged_int_option_field_writes(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    value: crate::model::LinkArg,
+    payload_ty: ValueType,
+) -> Result<(), LowerError> {
+    let (disc, payload) =
+        materialize_tagged_int_option_leaves(graph, block, value, payload_ty.clone())?;
+    let mut disc_field = field.clone();
+    disc_field.name = tagged_raw_option_disc_field_name(&field.name);
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base: base.clone(),
+            field: disc_field,
+            value: crate::model::LinkArg::Value(disc),
+            ty: ValueType::Int,
+        },
+    });
+    graph.block_mut(block).operations.push(SpaceOperation {
+        result: None,
+        kind: OpKind::FieldWrite {
+            base,
+            field,
+            value: crate::model::LinkArg::Value(payload),
+            ty: payload_ty,
+        },
+    });
+    Ok(())
+}
+
+/// Inverse of [`emit_tagged_int_option_field_writes`]: load the two int
+/// leaves and rebuild the Option object (`heaptracker.all_fielddescrs`
+/// flatten / `InstanceRepr.getfield` of a nested STRUCT). A Ref load of
+/// `{field}` would be the payload word, which is not a GC pointer.
+pub(in crate::front::mir) fn emit_tagged_int_option_field_read(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    option_owner: &str,
+    payload_ty: ValueType,
+) -> Variable {
+    let mut disc_field = field.clone();
+    disc_field.name = tagged_raw_option_disc_field_name(&field.name);
+    let disc = graph
+        .push_op_var(
+            block,
+            OpKind::FieldRead {
+                base: base.clone(),
+                field: disc_field,
+                ty: ValueType::Int,
+                pure: true,
+            },
+            true,
+        )
+        .expect("tagged int Option discriminant");
+    let payload = graph
+        .push_op_var(
+            block,
+            OpKind::FieldRead {
+                base,
+                field,
+                ty: payload_ty.clone(),
+                pure: true,
+            },
+            true,
+        )
+        .expect("tagged int Option payload");
+    let some_owner = format!("{option_owner}::Some");
+    crate::front::option_variant::emit_option_from_disc_and_payload(
+        graph,
+        block,
+        option_owner,
+        disc,
+        Some((some_owner.as_str(), payload, payload_ty)),
+        None,
+    )
+}
+
+/// Leaf FieldDescriptors of a tagged two-word Option object when the
+/// object's constructor is not in this block. `ScalarFieldWord` is the
+/// leaf offset `heaptracker.all_fielddescrs` would record (`disc` at 0,
+/// payload at one word). An `owner_root` from the object's class lets
+/// `fielddescrof` `getattr` the STRUCT the way `write_option_fields`
+/// does; without it the SizeDescr has an empty owner.
+fn tagged_int_option_object_leaf(
+    name: &str,
+    offset: usize,
+    width: crate::model::ScalarFieldWidth,
+    owner: Option<String>,
+) -> crate::model::FieldDescriptor {
+    let word = crate::layout::target_word_size();
+    let owner_id = owner
+        .as_deref()
+        .and_then(struct_id_from_enum_owner_spelling);
+    crate::model::FieldDescriptor::new(name, owner)
+        .with_owner_id(owner_id)
+        .with_scalar_word(crate::model::ScalarFieldWord {
+            offset,
+            size: word,
+            width,
+        })
+}
+
+/// Discriminant of a tagged `Option<usize>`-shaped object already in
+/// SSA: a `__discriminant` store (`SetDiscriminant` / `write_option_fields`),
+/// or the language-fixed tag on a variant ctor leaf
+/// (`option_variant_ctor_tag`, the same source `sum_variant_ctor` uses
+/// when the Charon aggregate named `Some`/`None` and emitted no tag write).
+enum TaggedIntOptionDisc {
+    Ssa(Variable),
+    Tag(i64),
+}
+
+fn graph_defining_op<'a>(
+    graph: &'a FunctionGraph,
+    var: &Variable,
+) -> Option<&'a crate::model::SpaceOperation> {
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if op.result.as_ref() == Some(var) {
+                return Some(op);
+            }
+        }
+    }
+    None
+}
+
+/// `InstanceRepr.setfield` of a nested STRUCT writes the leaf SSA
+/// (`write_option_fields` already stored `__discriminant` / `__pos_0`).
+/// A Charon `AggregateKind::Adt` `Some`/`None` ctor carries the tag on
+/// the leaf (`option_ctor.rs` `option_variant_ctor_tag`) and only writes
+/// `__pos_0`. A getfield round-trip of that object is not the rtyper
+/// shape: `heaptracker.all_fielddescrs` flattens, and
+/// `rewrite_op_setfield` would abort a Ref store of the object into a
+/// raw owner.
+fn tagged_int_option_leaves_from_constructed_object(
+    graph: &FunctionGraph,
+    obj: &Variable,
+) -> Option<(TaggedIntOptionDisc, Option<Variable>)> {
+    let obj = peel_cast_instance(graph, obj);
+    let mut disc = None;
+    let mut payload = None;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite {
+                base,
+                field,
+                value: crate::model::LinkArg::Value(stored),
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if base != &obj {
+                continue;
+            }
+            if field.name == "__discriminant" {
+                disc = Some(stored.clone());
+            } else if field.name == "__pos_0" {
+                payload = Some(stored.clone());
+            }
+        }
+    }
+    if let Some(d) = disc {
+        return Some((TaggedIntOptionDisc::Ssa(d), payload));
+    }
+    let tag = graph_defining_op(graph, &obj).and_then(|op| match &op.kind {
+        OpKind::Call { target, .. } => {
+            crate::front::option_ctor::option_variant_ctor_tag(target).map(|(_, tag)| tag)
+        }
+        _ => None,
+    })?;
+    Some((TaggedIntOptionDisc::Tag(tag), payload))
+}
+
+fn peel_cast_instance(graph: &FunctionGraph, obj: &Variable) -> Variable {
+    let mut cur = obj.clone();
+    for _ in 0..8 {
+        let Some(op) = graph_defining_op(graph, &cur) else {
+            break;
+        };
+        if crate::model::cast_instance_root(&op.kind).is_none() {
+            break;
+        }
+        let OpKind::Call { args, .. } = &op.kind else {
+            break;
+        };
+        let Some(crate::model::LinkArg::Value(inner)) = args.first() else {
+            break;
+        };
+        if inner == &cur {
+            break;
+        }
+        cur = inner.clone();
+    }
+    cur
+}
+
+fn variable_is_none_like(graph: &FunctionGraph, v: &Variable) -> bool {
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if op.result.as_ref() != Some(v) {
+                continue;
+            }
+            return matches!(
+                &op.kind,
+                OpKind::ConstNone | OpKind::ConstInt(0) | OpKind::ConstUInt(0)
+            );
+        }
+    }
+    false
+}
+
+fn tagged_int_option_enum_owner(graph: &FunctionGraph, obj: &Variable) -> Option<String> {
+    let obj = peel_cast_instance(graph, obj);
+    let op = graph_defining_op(graph, &obj)?;
+    let owner = match &op.kind {
+        OpKind::Call {
+            result_ty: ValueType::Ref(Some(owner)),
+            ..
+        }
+        | OpKind::Input {
+            ty: ValueType::Ref(Some(owner)),
+            ..
+        } => owner.as_str(),
+        _ => return None,
+    };
+    Some(
+        owner
+            .strip_suffix("::Some")
+            .or_else(|| owner.strip_suffix("::None"))
+            .unwrap_or(owner)
+            .to_string(),
+    )
+}
+
+fn materialize_tagged_int_option_leaves(
+    graph: &mut FunctionGraph,
+    block: BlockId,
+    value: crate::model::LinkArg,
+    payload_ty: ValueType,
+) -> Result<(Variable, Variable), LowerError> {
+    match value {
+        crate::model::LinkArg::Value(v) => {
+            if let Some((disc, payload)) =
+                tagged_int_option_leaves_from_constructed_object(graph, &v)
+            {
+                let disc = match disc {
+                    TaggedIntOptionDisc::Ssa(d) => d,
+                    TaggedIntOptionDisc::Tag(tag) => graph
+                        .push_op_var(block, OpKind::ConstInt(tag), true)
+                        .expect("ConstInt"),
+                };
+                let payload = match payload {
+                    Some(p) => p,
+                    None => graph
+                        .push_op_var(block, OpKind::ConstInt(0), true)
+                        .expect("ConstInt"),
+                };
+                return Ok((disc, payload));
+            }
+            if variable_is_none_like(graph, &v) {
+                let zero = graph
+                    .push_op_var(block, OpKind::ConstInt(0), true)
+                    .expect("ConstInt");
+                return Ok((zero.clone(), zero));
+            }
+            let option_owner = tagged_int_option_enum_owner(graph, &v);
+            let some_owner = option_owner.as_ref().map(|owner| format!("{owner}::Some"));
+            let word = crate::layout::target_word_size();
+            let payload_width = if matches!(payload_ty, ValueType::Int) {
+                crate::model::ScalarFieldWidth::Signed
+            } else {
+                crate::model::ScalarFieldWidth::Unsigned
+            };
+            let disc = graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: v.clone(),
+                        field: tagged_int_option_object_leaf(
+                            "__discriminant",
+                            0,
+                            crate::model::ScalarFieldWidth::Signed,
+                            option_owner,
+                        ),
+                        ty: ValueType::Int,
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("tagged int Option discriminant");
+            let payload = graph
+                .push_op_var(
+                    block,
+                    OpKind::FieldRead {
+                        base: v,
+                        field: tagged_int_option_object_leaf(
+                            "__pos_0",
+                            word,
+                            payload_width,
+                            some_owner,
+                        ),
+                        ty: payload_ty,
+                        pure: true,
+                    },
+                    true,
+                )
+                .expect("tagged int Option payload");
+            Ok((disc, payload))
+        }
+        crate::model::LinkArg::Const(constant) => match &constant.value {
+            crate::flowspace::model::ConstValue::None
+            | crate::flowspace::model::ConstValue::Int(0)
+            | crate::flowspace::model::ConstValue::UInt(0) => {
+                let zero = graph
+                    .push_op_var(block, OpKind::ConstInt(0), true)
+                    .expect("ConstInt");
+                Ok((zero.clone(), zero))
+            }
+            _ => Err(LowerError::Unsupported(
+                "tagged int Option field store of a non-None constant".to_string(),
+            )),
+        },
+    }
 }
 
 fn materialize_tagged_raw_option_payload(

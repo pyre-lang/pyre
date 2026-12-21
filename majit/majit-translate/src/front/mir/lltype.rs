@@ -10097,6 +10097,24 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
             });
             continue;
         }
+        if let Some(payload_ty) = tyref_tagged_option_word_int_payload_ty(&field_ty, llbc) {
+            let disc = tagged_raw_option_disc_field_name(&name);
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(disc, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false),
+                super_path: String::new(),
+                ty: ValueType::Int,
+            });
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(name, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false),
+                super_path: String::new(),
+                ty: payload_ty,
+            });
+            continue;
+        }
         if let Some(nested) = tyref_by_value_struct_decl(
             &field_ty,
             llbc,
@@ -14973,6 +14991,49 @@ pub(in crate::front::mir) fn tyref_is_charon_tagged_option_of_raw_ptr(
     tyref_is_host_tagged_option_of_raw_ptr(ty, llbc)
         && tyref_is_niche_option(ty, llbc)
         && !tyref_enum_layout_is_pointer_niche(ty, llbc)
+}
+
+/// Tagged `Option` of a word-sized integer. rustc stores `{disc, payload}`
+/// in two words (`Some(0)` is live, so the tag is not a null niche).
+/// `heaptracker.all_fielddescrs` walks those leaves; `jtransform.py`
+/// `rewrite_op_setfield` would abort a Ref store of the Option object
+/// into a raw owner (`setfield_raw_r not supported`).
+pub(in crate::front::mir) fn tyref_is_tagged_option_of_word_int(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_tagged_option_word_int_payload_ty(ty, llbc).is_some()
+}
+
+/// Payload leaf of a tagged word-int `Option`. `descr.py get_type_flag`
+/// follows the storage TYPE: a Signed integer is `ValueType::Int`, an
+/// Unsigned integer is `ValueType::Unsigned`. `None` when `ty` is not
+/// that two-word Option.
+pub(in crate::front::mir) fn tyref_tagged_option_word_int_payload_ty(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<ValueType> {
+    if !crate::front::result_exc::tyref_is_option(ty, llbc) {
+        return None;
+    }
+    if tyref_is_host_tagged_option_of_raw_ptr(ty, llbc) {
+        return None;
+    }
+    if tyref_option_of_rust_vec_item_kind(ty, llbc).is_some() {
+        return None;
+    }
+    if tyref_enum_layout_is_pointer_niche(ty, llbc) {
+        return None;
+    }
+    let payload = crate::front::result_exc::tyref_option_payload(ty, llbc)?;
+    if !tyref_is_integer_scalar(&payload, llbc) {
+        return None;
+    }
+    let node = tyref_node(&payload, llbc).and_then(|n| strip_ty_indirections(n, llbc))?;
+    if json_ty_literal_byte_size(node) != Some(crate::layout::target_word_size() as i64) {
+        return None;
+    }
+    match node.as_object()?.get("Scalar").and_then(scalar_value_type) {
+        Some(vt @ (ValueType::Int | ValueType::Unsigned)) => Some(vt),
+        _ => None,
+    }
 }
 
 /// Payload pointer spelling of a Charon two-word tagged Option field.
