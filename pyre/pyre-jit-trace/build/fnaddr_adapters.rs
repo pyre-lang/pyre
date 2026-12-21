@@ -425,19 +425,54 @@ fn cfg_before_mod(text: &str, name: &str, form: ModForm) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(inner) = trimmed.strip_prefix("#[cfg(") {
+        // An attribute may span lines (`#[cfg(all(` ... `))]`); join it back
+        // to the line that opens it.
+        let Some(start) = attr_start_line(&lines, j) else {
+            break;
+        };
+        let attr = lines[start..=j]
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        j = start;
+        if let Some(inner) = attr.strip_prefix("#[cfg(") {
             if let Some(inner) = inner.strip_suffix(")]") {
                 cfgs.push(inner.to_string());
                 continue;
             }
         }
-        if trimmed.starts_with("#[") && trimmed.ends_with(']') {
+        if attr.starts_with("#[") && attr.ends_with(']') {
             continue;
         }
         break;
     }
     cfgs.reverse();
     cfgs
+}
+
+/// The line opening the attribute that ends on `end`, or `None` when `end`
+/// does not end an attribute.
+fn attr_start_line(lines: &[&str], end: usize) -> Option<usize> {
+    let last = lines[end].trim();
+    if last.starts_with("#[") {
+        return Some(end);
+    }
+    if !last.ends_with(']') {
+        return None;
+    }
+    let mut k = end;
+    while k > 0 {
+        k -= 1;
+        let trimmed = lines[k].trim();
+        if trimmed.starts_with("#[") {
+            return Some(k);
+        }
+        if trimmed.ends_with(';') || trimmed.ends_with('{') || trimmed.ends_with('}') {
+            return None;
+        }
+    }
+    None
 }
 
 fn child_source_file(parent_rs: &Path, seg: &str) -> Option<PathBuf> {
@@ -5720,6 +5755,28 @@ crate::pyre_module_init!(interp_posix_wasm);
             cfg_before_mod(src, "interp_posix_wasm", ModForm::File),
             vec!["all(target_arch = \"wasm32\", feature = \"host_env\")".to_string()]
         );
+    }
+
+    #[test]
+    fn cfg_before_mod_joins_a_multi_line_cfg() {
+        let src = r#"
+pub mod builtins;
+#[cfg(all(
+    feature = "cpyext",
+    not(feature = "sandbox"),
+    any(target_os = "macos", target_os = "linux")
+))]
+pub mod cpyext;
+"#;
+        assert_eq!(
+            cfg_before_mod(src, "cpyext", ModForm::File),
+            vec![
+                "all( feature = \"cpyext\", not(feature = \"sandbox\"), \
+                 any(target_os = \"macos\", target_os = \"linux\") )"
+                    .to_string()
+            ]
+        );
+        assert!(cfg_before_mod(src, "builtins", ModForm::File).is_empty());
     }
 
     #[test]
