@@ -27,6 +27,7 @@ import tempfile
 import time
 import tomllib
 import typing
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -48,6 +49,14 @@ def install_charon():
 # Charon compiles and must not invalidate every multi-minute LLBC artefact.
 FINGERPRINT_SCHEMA = "5"
 
+# Default native extract matches `pypyoption.py working_modules`: `cpyext` is
+# on, so the JIT is generated from the same cfg the product binary compiles.
+# `dynasm` is the lighter backend; `dynasm` and `cranelift` extraction yield
+# byte-identical generated code, so this skips compiling the cranelift-codegen
+# tree. wasm32 layout sidecars strip `cpyext` in the driver. Override with
+# `CARGO_FEATURES`.
+DEFAULT_CARGO_FEATURES = "dynasm,cpyext"
+
 
 @dataclass
 class CrateSpec:
@@ -59,6 +68,9 @@ class CrateSpec:
     - `cargo_args`: extra flags passed after `--`; each arg may contain the
       `{features}` placeholder, substituted with the active cargo feature set
       (e.g. `["--features", "{features}"]` or `["--no-default-features"]`).
+      A callable takes that feature set and returns the list, for flags a
+      placeholder cannot spell; `--check` calls it with the stamp's
+      replayed `features=`.
     - `charon_args`: extra flags passed to Charon itself, before the `--`
       separator (e.g. `["--include", "somecrate::module::_"]` to translate the
       bodies of items in a foreign dependency instead of keeping them opaque).
@@ -74,17 +86,17 @@ class CrateSpec:
     - `layout_cargo_args`: `cargo_args` replacement for the sidecar passes.
       A cross target usually needs a different feature set than the host
       (a native code generator does not build for wasm32). `None` reuses
-      `cargo_args`.
+      `cargo_args`. May be a callable, as for `cargo_args`.
     """
 
     name: str
     crate_dir: Path
     output_name: str
-    cargo_args: list[str] = field(default_factory=list)
+    cargo_args: list[str] | Callable[[str], list[str]] = field(default_factory=list)
     charon_args: list[str] = field(default_factory=list)
     fingerprint_pathspecs: list[str] | None = None
     layout_targets: tuple[str, ...] | None = None
-    layout_cargo_args: list[str] | None = None
+    layout_cargo_args: list[str] | Callable[[str], list[str]] | None = None
 
     def layout_sidecar_name(self, target: str) -> str:
         """Artefact name of this crate's `target` layout sidecar."""
@@ -185,11 +197,21 @@ def expand_features(arg: str, cargo_features: str) -> str:
     return ",".join(arg.format(features=feature) for feature in features)
 
 
+def spec_cargo_args(
+    args: list[str] | Callable[[str], list[str]], cargo_features: str
+) -> list[str]:
+    """A `CrateSpec` cargo arg list, calling it with `cargo_features` if callable."""
+    return args(cargo_features) if callable(args) else args
+
+
 def crate_flags(spec: CrateSpec, cargo_features: str) -> list[str]:
     # Charon's rustc is the nightly-2026-09-17 toolchain (1.100.0-nightly).
     # That is newer than every rust-version this workspace's crates declare,
     # so cargo does not need `--ignore-rust-version`.
-    return [expand_features(arg, cargo_features) for arg in spec.cargo_args]
+    return [
+        expand_features(arg, cargo_features)
+        for arg in spec_cargo_args(spec.cargo_args, cargo_features)
+    ]
 
 
 def charon_crate_flags(spec: CrateSpec, cargo_features: str) -> list[str]:
@@ -208,7 +230,10 @@ def crate_layout_flags(
         return flags
     return [
         "--ignore-rust-version",
-        *[expand_features(arg, cargo_features) for arg in spec.layout_cargo_args],
+        *[
+            expand_features(arg, cargo_features)
+            for arg in spec_cargo_args(spec.layout_cargo_args, cargo_features)
+        ],
     ]
 
 
@@ -5341,13 +5366,8 @@ def run_cli(
     )
     args = parser.parse_args()
 
-    # Default feature set is `dynasm`, matching the default JIT backend. The
-    # ULLBC that feeds trace codegen is backend-agnostic — `dynasm` and
-    # `cranelift` extraction yield byte-identical generated code — so the
-    # lighter backend skips compiling the cranelift-codegen tree (~33 crates)
-    # the dynasm build never needs. A driver whose crates ignore `{features}`
-    # is unaffected by this default. Override with `CARGO_FEATURES`.
-    cargo_features = os.environ.get("CARGO_FEATURES", "dynasm")
+    # Default feature set is `dynasm,cpyext`. See `DEFAULT_CARGO_FEATURES`.
+    cargo_features = os.environ.get("CARGO_FEATURES", DEFAULT_CARGO_FEATURES)
     # `LLBC_LAYOUT_TARGETS` overrides the driver's cross-target layout set
     # (comma-separated); the empty string or `none` extracts host layouts only.
     layout_override = os.environ.get("LLBC_LAYOUT_TARGETS")

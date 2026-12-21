@@ -17560,7 +17560,7 @@ fn spec_segments_distinguishes_inherent_impls_that_share_name_path() {
     assert_eq!(outer.item_meta.name_path(), inner.item_meta.name_path());
     assert_eq!(
         outer.item_meta.name_path(),
-        "fixture::bytecode::_::<Impl>::combine"
+        "fixture::bytecode::_#5::<Impl>::combine"
     );
     assert_eq!(super::impl_method_owner_for_fundecl(&llbc, outer), None);
     assert_eq!(super::impl_method_owner_for_fundecl(&llbc, inner), None);
@@ -17569,11 +17569,11 @@ fn spec_segments_distinguishes_inherent_impls_that_share_name_path() {
     assert_ne!(outer_path, inner_path);
     assert_eq!(
         outer_path,
-        super::trait_impl_identity_path("bytecode::_::<Impl>", "usize", "combine")
+        super::trait_impl_identity_path("bytecode::_#5::<Impl>", "usize", "combine")
     );
     assert_eq!(
         inner_path,
-        super::trait_impl_identity_path("bytecode::_::<Impl>", "i64", "combine")
+        super::trait_impl_identity_path("bytecode::_#5::<Impl>", "i64", "combine")
     );
     let outer_unique = super::registered_path_for_fun_decl(&llbc, outer).segments;
     let inner_unique = super::registered_path_for_fun_decl(&llbc, inner).segments;
@@ -17763,7 +17763,7 @@ fn spec_segments_keeps_unique_primitive_inherent_impl_name_path() {
     let method = llbc.fn_by_id(1).expect("combine");
     assert_eq!(
         method.item_meta.name_path(),
-        "fixture::bytecode::_::<Impl>::combine"
+        "fixture::bytecode::_#5::<Impl>::combine"
     );
     assert_eq!(super::impl_method_owner_for_fundecl(&llbc, method), None);
     assert_eq!(
@@ -17773,7 +17773,7 @@ fn spec_segments_keeps_unique_primitive_inherent_impl_name_path() {
     let harvest = super::fundecl_fn_item_segments(&llbc, method);
     assert_eq!(
         harvest,
-        vec!["bytecode", "_", "<Impl>", "combine"]
+        vec!["bytecode", "_#5", "<Impl>", "combine"]
             .into_iter()
             .map(str::to_string)
             .collect::<Vec<_>>()

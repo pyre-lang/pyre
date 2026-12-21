@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from llbc_extract import (  # noqa: E402
+    DEFAULT_CARGO_FEATURES,
     CrateSpec,
     child_dirs_whose_rs_mention,
     llbc_dest_path,
@@ -398,25 +399,57 @@ CHARON_ARGS = [
 ]
 
 
+def _cargo_feature_names(cargo_features: str | None = None) -> list[str]:
+    if cargo_features is None:
+        cargo_features = os.environ.get("CARGO_FEATURES", DEFAULT_CARGO_FEATURES)
+    return [f.strip() for f in cargo_features.split(",") if f.strip()]
+
+
 def _majit_rlib_cargo_args() -> list[str]:
     """Features pyre-interpreter enables on majit-rlib for this `CARGO_FEATURES`.
 
     `node.py new_funcnode` substitutes `rsandbox.get_sandbox_stub` only when
     `db.sandbox`. majit-rlib's `host_env` is not a default; the interpreter's
-    default `host_env` enables `majit-rlib/host_env`. `dynasm` is a
-    pyre-interpreter / pyre-jit feature majit-rlib does not have, so
+    default `host_env` enables `majit-rlib/host_env`. `dynasm` / `cpyext` are
+    pyre-interpreter / pyre-jit features majit-rlib does not have, so
     `{features}` is not passed through. `layout_cargo_args` stays unset:
     wasm32 reuses these flags, matching the interpreter layout pass that
     already compiles `majit-rlib/host_env`.
     """
-    names = {
-        f.strip()
-        for f in os.environ.get("CARGO_FEATURES", "dynasm").split(",")
-        if f.strip()
-    }
+    names = set(_cargo_feature_names())
     if "sandbox" in names:
         return ["--features", "sandbox"]
     return ["--features", "host_env"]
+
+
+def _pyre_module_cargo_args(cargo_features: str) -> list[str]:
+    """Host extract: each feature prefixed with `pyre-interpreter/`, plus this
+    crate's own `cpyext`.
+
+    `run_cpyext_deallocs_now` is `cfg(feature = "cpyext")` on this crate, so
+    `pyre-interpreter/cpyext` alone would leave those arms out of the artefact.
+    """
+    names = _cargo_feature_names(cargo_features)
+    parts = [f"pyre-interpreter/{name}" for name in names]
+    if "cpyext" in names:
+        parts.append("cpyext")
+    return ["--features", ",".join(parts)]
+
+
+def _pyre_module_layout_cargo_args(cargo_features: str) -> list[str]:
+    """wasm32 layout sidecars stay without cpyext (`dlopen` is native-only)."""
+    names = [n for n in _cargo_feature_names(cargo_features) if n != "cpyext"]
+    if not names:
+        return []
+    return ["--features", ",".join(f"pyre-interpreter/{name}" for name in names)]
+
+
+def _interpreter_layout_cargo_args(cargo_features: str) -> list[str]:
+    """wasm32 layout sidecars stay without cpyext (`dlopen` is native-only)."""
+    names = [n for n in _cargo_feature_names(cargo_features) if n != "cpyext"]
+    if not names:
+        return []
+    return ["--features", ",".join(names)]
 
 
 # `pyre-native` is the stable native/backend boundary.  Charon follows local
@@ -521,7 +554,9 @@ SPECS: dict[str, CrateSpec] = {
             "--opaque",
             "pyre_object",
         ],
-        cargo_args=["--features", "pyre-interpreter/{features}"],
+        cargo_args=_pyre_module_cargo_args,
+        # wasm32 layouts keep today's non-cpyext flags.
+        layout_cargo_args=_pyre_module_layout_cargo_args,
     ),
     "pyre-interpreter": CrateSpec(
         name="pyre-interpreter",
@@ -529,6 +564,7 @@ SPECS: dict[str, CrateSpec] = {
         output_name="pyre-interpreter.ullbc",
         charon_args=interpreter_charon_args(ROOT / "pyre" / "pyre-interpreter"),
         cargo_args=["--features", "{features}"],
+        layout_cargo_args=_interpreter_layout_cargo_args,
     ),
     "pyre-jit": CrateSpec(
         name="pyre-jit",
@@ -549,7 +585,7 @@ SPECS: dict[str, CrateSpec] = {
         # pyre-jit's own type layouts (the enum host tag of
         # `pyre_jit::eval::LoopResult`). A layout sidecar is required so
         # those lookups do not take the extraction-host numbers.
-        # Host `{features}` is `dynasm`; that backend does not compile
+        # Host `{features}` is `dynasm,cpyext`; that backend does not compile
         # for wasm32 (`CrateSpec.layout_cargo_args`).
         layout_cargo_args=["--no-default-features"],
     ),

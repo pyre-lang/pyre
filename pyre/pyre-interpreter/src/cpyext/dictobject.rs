@@ -148,11 +148,22 @@ pub unsafe extern "C" fn PyDict_GetItemString(
         unsafe { super::pyerrors::PyErr_Clear() };
         return std::ptr::null_mut();
     };
-    let Some(key) = key_name(key) else {
-        unsafe { super::pyerrors::PyErr_Clear() };
-        return std::ptr::null_mut();
+    let found = {
+        let roots = pyre_object::gc_roots::push_roots();
+        let dict_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = roots.pin_root(dict);
+        let Some(key) = key_name(key) else {
+            unsafe { super::pyerrors::PyErr_Clear() };
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            pyre_object::dictmultiobject::w_dict_getitem_str(
+                pyre_object::gc_roots::shadow_stack_get(dict_slot),
+                &key,
+            )
+        }
     };
-    match unsafe { pyre_object::dictmultiobject::w_dict_getitem_str(dict, &key) } {
+    match found {
         Some(value) => pyobject::borrow_from(object, value),
         None => std::ptr::null_mut(),
     }

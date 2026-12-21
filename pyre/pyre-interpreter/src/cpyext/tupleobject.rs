@@ -330,9 +330,16 @@ pub unsafe extern "C" fn _PyTuple_SET_ITEM(
     if !is_array_backed(value) {
         return;
     }
+    let roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(value);
     let w_item = unsafe { pyobject::from_ref(item) };
     let written = unsafe {
-        pyre_object::tupleobject::w_tuple_setitem_unchecked(value, index as usize, w_item)
+        pyre_object::tupleobject::w_tuple_setitem_unchecked(
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
+            index as usize,
+            w_item,
+        )
     };
     if written.is_some() {
         // What comes back is dropped rather than released: see above.
@@ -363,10 +370,17 @@ pub unsafe extern "C" fn PyTuple_SetItem(
         ));
         return -1;
     }
+    let roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(value);
     let w_item = unsafe { pyobject::from_ref(item) };
-    let stored = is_array_backed(value)
+    let stored = is_array_backed(pyre_object::gc_roots::shadow_stack_get(value_slot))
         .then(|| unsafe {
-            pyre_object::tupleobject::w_tuple_setitem_unchecked(value, index as usize, w_item)
+            pyre_object::tupleobject::w_tuple_setitem_unchecked(
+                pyre_object::gc_roots::shadow_stack_get(value_slot),
+                index as usize,
+                w_item,
+            )
         })
         .flatten();
     if stored.is_none() {

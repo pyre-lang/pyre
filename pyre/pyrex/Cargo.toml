@@ -31,9 +31,9 @@ name = "allocsites"
 path = "examples/allocsites.rs"
 
 [features]
-default = ["dynasm", "host_env", "mimalloc", "pyre-module", "prepass", "prepass-module"]
+default = ["dynasm", "host_env", "mimalloc", "pyre-module", "prepass", "prepass-module", "cpyext"]
 # The builtin modules `pyre-module` owns. Off, the launcher is the
-# fast-building core: `--no-default-features --features dynasm,prepass,mimalloc`.
+# fast-building core: `--no-default-features --features dynasm,cpyext,prepass,mimalloc`.
 pyre-module = ["dep:pyre-module", "pyre-jit/pyre-module"]
 # Prepass build modes forwarded to `pyre-jit` / `pyre-jit-trace`:
 # - `prepass`: core prepass (no host `pyre-module` build-dep)
@@ -56,7 +56,7 @@ jit-audits = ["pyre-jit/jit-audits", "majit-metainterp/jit-audits"]
 # fresh limb Vec per rbigint op, and Python call/GC bookkeeping also performs
 # enough small host allocations for the platform allocator to be measurable.
 # Keep the feature separate so allocator-sensitive diagnostics can still use
-# `--no-default-features --features dynasm`.
+# `--no-default-features --features dynasm,cpyext`.
 mimalloc = ["dep:mimalloc"]
 # Deterministic GC stress: forces a full collection at the start of every
 # allocation (opt in at runtime via MAJIT_GC_STRESS). Test/diagnostic only —
@@ -67,9 +67,10 @@ mimalloc = ["dep:mimalloc"]
 # call routes through host_seam's marshalling trampoline (see pyre-interpreter).
 sandbox = ["pyre-interpreter/sandbox", "pyre-jit/sandbox", "pyre-module?/sandbox"]
 # Load C extension modules built against pyre's own ABI (see pyre-interpreter).
-# Off by default; it also exports the C-API entry points the loaded object
-# resolves against, see build.rs.
-cpyext = ["pyre-interpreter/cpyext", "pyre-module?/cpyext"]
+# On by default, matching `pypyoption.py working_modules`. Also exports the
+# C-API entry points the loaded object resolves against, see build.rs.
+# wasm launchers leave this off (`pyre-wasm` `default-features = false`).
+cpyext = ["pyre-interpreter/cpyext", "pyre-jit/cpyext", "pyre-module?/cpyext"]
 
 [dependencies]
 parking_lot = { workspace = true }

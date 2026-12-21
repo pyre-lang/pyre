@@ -2503,7 +2503,7 @@ fn opaque_f64_nan_global_read_folds_to_const_float() {
 
 /// Charon records a function-local static as
 /// `Ident [leaf, n]` under the enclosing function. `name_path`
-/// drops `n` (except `closure#N`), so two `OWNER` statics inside
+/// drops `n` (except `closure#N` and `_#N`), so two `OWNER` statics inside
 /// `method_owner` collapse onto one key. The Global-place key keeps
 /// `n` as `leaf#n` for `n > 0`.
 #[test]

@@ -72,8 +72,17 @@ pub unsafe extern "C" fn PyList_SetItem(
         unsafe { pyobject::decref(item) };
         return -1;
     };
+    let roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(value);
     let w_item = unsafe { pyobject::from_ref(item) };
-    let stored = unsafe { pyre_object::listobject::w_list_setitem(value, index as i64, w_item) };
+    let stored = unsafe {
+        pyre_object::listobject::w_list_setitem(
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
+            index as i64,
+            w_item,
+        )
+    };
     unsafe { pyobject::decref(item) };
     if !stored {
         super::pyerrors::set_pending_error(crate::PyError::new(
@@ -123,10 +132,20 @@ pub unsafe extern "C" fn PyList_Append(object: *mut CPyObject, item: *mut CPyObj
     let Some(value) = list_argument(object, "PyList_Append") else {
         return -1;
     };
+    let roots = pyre_object::gc_roots::push_roots();
+    let value_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(value);
     let Some(item) = argument(item) else {
         return -1;
     };
-    unsafe { pyre_object::listobject::w_list_append(value, item) };
+    let item_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = roots.pin_root(item);
+    unsafe {
+        pyre_object::listobject::w_list_append(
+            pyre_object::gc_roots::shadow_stack_get(value_slot),
+            pyre_object::gc_roots::shadow_stack_get(item_slot),
+        )
+    };
     0
 }
 
