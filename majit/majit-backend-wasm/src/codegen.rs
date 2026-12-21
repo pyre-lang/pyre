@@ -297,7 +297,8 @@ impl ValueLocals {
         // identity at the wasm-local boundary: an SSA alias can share
         // its source local for its whole lifetime. Ref homes remain value-id
         // based below, so an aliased Ref that needs a distinct force/resume
-        // home still mirrors this shared local into that home after the op.
+        // home is written from this shared local at the next collecting
+        // site's `emit_store_site_homes`.
         // LABEL args are mutable phi locations in this backend: terminal JUMP
         // rebinds them on every iteration. Never coalesce either side with a
         // label local, because two equal values at SAME_AS can diverge after
@@ -399,11 +400,12 @@ impl ValueLocals {
     }
 
     fn local(&self, id: u32) -> u32 {
-        self.by_id
-            .get(id as usize)
-            .copied()
-            .flatten()
+        self.mapped_local(id)
             .unwrap_or_else(|| panic!("wasm value local is unmapped for id {id}"))
+    }
+
+    fn mapped_local(&self, id: u32) -> Option<u32> {
+        self.by_id.get(id as usize).copied().flatten()
     }
 
     fn ty(&self, id: u32) -> ValType {
@@ -812,11 +814,16 @@ impl FrameGeometry {
 
 /// Byte offset of the Ref-home region within the frame. Each Ref value that is
 /// live across a collecting call is given a dedicated home slot here: it is
-/// null-initialized at trace entry and written on every definition
-/// (store-on-def), so a home slot only ever holds null or a valid GcRef.
-/// A collecting allocation registers these slots as GC roots and forwards them,
-/// then the trace reloads the live Ref locals from their homes — making object
-/// movement transparent without rooting Refs that never cross a collection.
+/// null-initialized at trace entry and written by `emit_store_site_homes`
+/// immediately before that site (`regalloc.py` `before_call` /
+/// `_sync_var_to_stack` / `get_gcmap`, `assembler.py` `_build_malloc_slowpath`
+/// `_push_all_regs_to_frame` on overflow), plus the entry / LABEL-resume
+/// loaders and [`emit_label_capture_restore`]. JUMP and the inlined-region
+/// move write locals only. A home slot only ever holds null or a valid
+/// GcRef at a safepoint that names it. A collecting allocation registers
+/// these slots as GC roots and forwards them, then the trace reloads the
+/// live Ref locals from their homes — making object movement transparent
+/// without rooting Refs that never cross a collection.
 ///
 /// In compact geometries this region follows the dispatch key and precedes the
 /// force slots. Inert while `wasm_jit_alloc` is no-collect (epic B): the
@@ -1469,9 +1476,12 @@ fn emit_residual_trampoline_call(
     func: OpRef,
     call_args: &[OpRef],
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
     op: &Op,
     home: Option<u32>,
+    frame: FrameGeometry,
+    store_homes: bool,
 ) -> Result<(), BackendError> {
     if call_args.len() > MAX_CALL_ARGS {
         return Err(BackendError::Unsupported(format!(
@@ -1491,6 +1501,15 @@ fn emit_residual_trampoline_call(
         sink.i64_store(mem64(STATIC_CALL_ARGS_OFS + i as u64 * SLOT_SIZE));
     }
     emit_store_call_result_facts(sink, call_descr_result_facts(op));
+    if store_homes {
+        emit_store_site_homes(
+            sink,
+            value_types,
+            site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+            home,
+            frame,
+        );
+    }
     emit_push_site(sink, site_gcmap, op_idx);
     emit_jit_call(sink, jit_call);
     if let Some(vi) = home {
@@ -1953,8 +1972,9 @@ impl RefHomes {
         }
 
         // Same JUMP→LABEL coloring as ValueLocals: one home for the
-        // coalesced pair so store-on-def of the def already updates
-        // the slot the next iteration reloads.
+        // coalesced pair so the next collecting site's
+        // `emit_store_site_homes` (`before_call` / `_sync_var_to_stack`)
+        // writes the slot the next iteration reloads.
         for (jid, lid) in phi_pairs {
             let j = jid as usize;
             let l = lid as usize;
@@ -2420,17 +2440,69 @@ impl ParkedGcmaps {
     }
 }
 
+/// CALL-range helpers whose emission arms never invoke a callee.
+/// `CheckMemoryError` is an inline null/exit test (`assembler.py`
+/// `genop_discard_check_memory_error`); `RecordKnownResult` is optimizer
+/// metadata and emits nothing. Shared with [`has_trampoline_calls`].
+fn call_emits_no_callee(opcode: OpCode) -> bool {
+    matches!(opcode, OpCode::CheckMemoryError | OpCode::RecordKnownResult)
+}
+
+/// Residual call, malloc, or CALL_ASSEMBLER that can collect. Excludes
+/// [`call_emits_no_callee`]: those opcodes sit in the CALL range and
+/// `call_can_collect` conservatively answers true without a descr, but
+/// neither arm is a safepoint.
+fn collecting_site(op: &Op) -> bool {
+    (op.opcode.is_call() && !call_emits_no_callee(op.opcode) && call_can_collect(op))
+        || op.opcode.is_malloc()
+        || op.opcode.is_call_assembler()
+}
+
+/// First [`collecting_site`] in `ops[start..end]`, or `i32::MAX` if none.
+fn first_collecting_in(ops: &[Op], start: usize, end: usize) -> i32 {
+    let end = end.min(ops.len());
+    if start >= end {
+        return i32::MAX;
+    }
+    ops[start..end]
+        .iter()
+        .position(collecting_site)
+        .and_then(|k| i32::try_from(start + k).ok())
+        .unwrap_or(i32::MAX)
+}
+
 /// First op index at which each value id's home has been stored.
 ///
 /// `regalloc.py` `get_gcmap` marks a slot only while a live box is bound
-/// there. Built in one pass: an input is stored before op 0, an inlined
-/// region's live-in at `region.ops_start` (`emit_guard_inline_bridge_move`),
-/// and a producer at `i` from op `i + 1`. A LABEL phi dated at the label is
-/// not a store on the key-0 path (`consider_label` spills only when the
-/// allocator wrote the slot). "Stored before `at`" is `threshold <= at`.
+/// there. `before_call` / `_sync_var_to_stack` write those slots immediately
+/// before a collecting call. `assembler.py` `_build_malloc_slowpath`
+/// `_push_all_regs_to_frame` does the same on overflow. Built in one pass:
+/// an input is stored before op 0 (entry loader); an inlined region's
+/// live-in at the first [`collecting_site`] in `[ops_start, region_end)`
+/// (`i32::MAX` if none) — the region move writes locals only; a producer
+/// at the first collecting site after its def; a LABEL arg at the first
+/// collecting site after *that* LABEL (`i32::MAX` if none). The keyed
+/// LABEL resume loader and [`emit_label_capture_restore`] still store
+/// ordinary homes; JUMP fall-through skips the loader, so those writes do
+/// not count as "stored" on the back edge. "Stored before `at`" is
+/// `store_index <= at`, so the map at site `S` includes the values whose
+/// store dominates `S`. [`emit_store_site_homes`] writes
+/// `site_store_homes ⊆ site_live_homes`: a later site on the same
+/// straight-line path skips a home already sitting in its frame slot
+/// (`_sync_var_to_stack` / `before_call`).
+struct LabelArgStore {
+    label_pos: usize,
+    first_collect: i32,
+    args: Vec<u32>,
+}
+
 struct HomeStoreAt {
     /// `i32::MAX` — the home is never stored.
     at: Vec<i32>,
+    /// Per LABEL: first collecting site after that LABEL, and the args
+    /// it rebinds. Overlay on [`Self::stored_before`]: the latest LABEL
+    /// at or before `at` that lists `raw` wins over [`Self::threshold`].
+    labels: Vec<LabelArgStore>,
 }
 
 impl HomeStoreAt {
@@ -2449,9 +2521,16 @@ impl HomeStoreAt {
             note(&mut at, ia.index, 0);
         }
         // Region live-ins override a function input: the id is not stored on
-        // the entry path, only from the region's first op.
-        for region in regions {
-            let when = i32::try_from(region.ops_start).unwrap_or(i32::MAX);
+        // the entry path. The region move writes locals only
+        // (`regalloc.py` `_sync_var_to_stack` / `before_call` at the first
+        // in-region collecting site, `assembler.py` `_build_malloc_slowpath`
+        // on overflow), so date them there rather than at `ops_start`.
+        for (r, region) in regions.iter().enumerate() {
+            let end = regions
+                .get(r + 1)
+                .map(|later| later.ops_start)
+                .unwrap_or(ops.len());
+            let when = first_collecting_in(ops, region.ops_start, end);
             for &id in &region.inputarg_ids {
                 let i = id as usize;
                 if i >= at.len() {
@@ -2464,27 +2543,69 @@ impl HomeStoreAt {
             let Some(id) = result_value_raw(op) else {
                 continue;
             };
-            let when = i32::try_from(i + 1).unwrap_or(i32::MAX);
+            let when = first_collecting_in(ops, i + 1, ops.len());
             note(&mut at, id, when);
         }
-        Self { at }
+        let mut labels = Vec::new();
+        for (label_pos, op) in ops.iter().enumerate() {
+            if op.opcode != OpCode::Label {
+                continue;
+            }
+            let args: Vec<u32> = op
+                .getarglist()
+                .iter()
+                .filter_map(|a| value_box_raw(a.to_opref()))
+                .collect();
+            if args.is_empty() {
+                continue;
+            }
+            labels.push(LabelArgStore {
+                label_pos,
+                first_collect: first_collecting_in(ops, label_pos + 1, ops.len()),
+                args,
+            });
+        }
+        Self { at, labels }
     }
 
     fn threshold(&self, raw: u32) -> i32 {
         self.at.get(raw as usize).copied().unwrap_or(i32::MAX)
     }
 
+    /// Latest LABEL at or before `at_op` that lists `raw`.
+    fn last_label_for(&self, raw: u32, at_op: usize) -> Option<&LabelArgStore> {
+        self.labels
+            .iter()
+            .rev()
+            .find(|label| label.label_pos <= at_op && label.args.contains(&raw))
+    }
+
+    /// Op index at which `raw`'s home is first stored on the path that
+    /// reaches `at_op`. A LABEL arg uses that LABEL's first collecting
+    /// site, not the entry-loader date of 0: JUMP fall-through skips the
+    /// resume loader, so the home still holds the pre-JUMP value until
+    /// the next `emit_store_site_homes`.
+    fn store_index(&self, raw: u32, at_op: usize) -> i32 {
+        if let Some(label) = self.last_label_for(raw, at_op) {
+            label.first_collect
+        } else {
+            self.threshold(raw)
+        }
+    }
+
     fn stored_before(&self, raw: u32, at_op: usize) -> bool {
-        self.threshold(raw) <= i32::try_from(at_op).unwrap_or(i32::MAX)
+        self.store_index(raw, at_op) <= i32::try_from(at_op).unwrap_or(i32::MAX)
     }
 }
 
 /// `get_gcmap` marks a frame slot only when a live Ref binding is in it.
-/// An inlined region is a separate entry: only the live-in move at
-/// `ops_start` and stores inside the region have written the slot.
-/// A LABEL does not clear homes. The key-0 path stored them before the
-/// `br` over the resume loader, and that loader (plus capture restore)
-/// rewrites the same ordinary homes on the resume path.
+/// An inlined region is a separate entry: only stores inside the region
+/// have written the slot (`before_call` / `_sync_var_to_stack` /
+/// `_build_malloc_slowpath`). A LABEL does not clear homes. JUMP
+/// fall-through leaves the home holding the pre-JUMP value until the
+/// first collecting site after that LABEL; the resume loader (plus
+/// capture restore) rewrites the same ordinary homes on the resume path
+/// only.
 fn ref_home_stored_for_site(
     raw: u32,
     at: usize,
@@ -2499,7 +2620,7 @@ fn ref_home_stored_for_site(
             .map(|later| later.ops_start)
             .unwrap_or(ops.len());
         if at < end {
-            let t = store_at.threshold(raw);
+            let t = store_at.store_index(raw, at);
             return t != i32::MAX && (t as usize) >= region.ops_start && (t as usize) <= at;
         }
     }
@@ -2529,12 +2650,6 @@ fn site_live_homes(
         homes.push((raw, h));
     }
     homes
-}
-
-fn collecting_site(op: &Op) -> bool {
-    (op.opcode.is_call() && call_can_collect(op))
-        || op.opcode.is_malloc()
-        || op.opcode.is_call_assembler()
 }
 
 /// One parked pointer per op, plus the `(raw, home)` list that pointer marks.
@@ -2577,6 +2692,119 @@ fn build_site_gcmaps(
         homes.push(live);
     }
     (ptrs, homes)
+}
+
+/// True when this op's `emit_store_site_homes` runs on the straight-line
+/// path. Nursery overflow (`assembler.py` `_build_malloc_slowpath`) and
+/// `CondCall*` taken arms store only inside an `if`; those sites never
+/// make a home clean for a later site. `New`/`NewArray*` are rewritten
+/// before emit; `CallMallocNurseryVarsizeHeaderless` is declined.
+fn site_store_runs_unconditionally(op: &Op, nursery: bool) -> bool {
+    if !collecting_site(op) {
+        return false;
+    }
+    match op.opcode {
+        OpCode::CondCallN
+        | OpCode::CondCallValueI
+        | OpCode::CondCallValueR
+        | OpCode::CondCallGcWb
+        | OpCode::CondCallGcWbArray => false,
+        OpCode::CallMallocNursery => !nursery_malloc_overflow_only(op, nursery),
+        OpCode::CallMallocNurseryHeaderless => !nursery_headerless_overflow_only(op, nursery),
+        OpCode::CallMallocNurseryVarsize | OpCode::CallMallocNurseryVarsizeFrame => !nursery,
+        OpCode::CallMallocNurseryVarsizeHeaderless
+        | OpCode::New
+        | OpCode::NewWithVtable
+        | OpCode::NewArray
+        | OpCode::NewArrayClear => false,
+        _ => true,
+    }
+}
+
+/// `CallMallocNursery` with a const size inlines `malloc_cond`; the helper
+/// CALL and its home store sit on the overflow then-arm only.
+fn nursery_malloc_overflow_only(op: &Op, nursery: bool) -> bool {
+    nursery
+        && const_operand_value(op.arg(0).to_opref())
+            .and_then(|size| u32::try_from(size).ok())
+            .is_some()
+}
+
+/// `CallMallocNurseryHeaderless` inlines when the size is a const bump.
+fn nursery_headerless_overflow_only(op: &Op, nursery: bool) -> bool {
+    nursery
+        && const_operand_value(op.arg(0).to_opref())
+            .and_then(aligned_varsize_frame_bump)
+            .is_some()
+}
+
+/// Per-site store list: `site_store_homes(at) ⊆ site_live_homes(at)`.
+///
+/// x86 `regalloc.py` `_sync_var_to_stack` (from `before_call` /
+/// `save_all_regs`) is a no-op when `frame_manager.get(v)` already names a
+/// frame location. Wasm mirrors that: after an unconditional collecting
+/// site stored home `h` for value `raw` and `emit_reload_refs_from_homes`
+/// rewrote `raw`'s local from `h`, a later site on the same straight-line
+/// path skips the STORE. The gcmap and the reload set stay
+/// `site_live_homes`.
+///
+/// A LABEL op ends the scope for every value (JUMP fall-through rebinds
+/// label args; dating already treats a LABEL as a rebinding point). An
+/// inlined-region start ends the scope (the region move writes locals
+/// only). A conditional site may skip a home already clean from an
+/// earlier unconditional site and never makes a home clean.
+fn build_site_store_homes(
+    ops: &[Op],
+    site_homes: &[Vec<(u32, u32)>],
+    regions: &[InlinedRegionSpan],
+    value_types: &ValueLocals,
+    nursery: bool,
+) -> Vec<Vec<(u32, u32)>> {
+    let mut clean: Vec<(u32, u32)> = Vec::new();
+    let mut out = Vec::with_capacity(ops.len());
+    for (at, op) in ops.iter().enumerate() {
+        if op.opcode == OpCode::Label || regions.iter().any(|region| region.ops_start == at) {
+            clean.clear();
+        }
+        if collecting_site(op) {
+            let live = site_homes.get(at).map(Vec::as_slice).unwrap_or(&[]);
+            let mut store = Vec::new();
+            for &(raw, h) in live {
+                if clean.contains(&(raw, h)) {
+                    continue;
+                }
+                store.push((raw, h));
+                // A different value occupying `h` (recycled home) drops
+                // the previous occupant. Disjoint `[def_pos, last_use]`
+                // plus pinned LABEL/region/phi homes keep two live ids
+                // off one home; this is the closed form.
+                clean.retain(|&(_, hh)| hh != h);
+            }
+            if site_store_runs_unconditionally(op, nursery) {
+                for &(raw, h) in live {
+                    if !clean.contains(&(raw, h)) {
+                        clean.push((raw, h));
+                    }
+                }
+            }
+            out.push(store);
+        } else {
+            out.push(Vec::new());
+        }
+        // Result locals are written after this op's store/call. SAME_AS
+        // is a location remap (`ValueLocals`); the local already holds
+        // the value. A later def that shares a local (JUMP→LABEL
+        // `jump_phi_coalesce_pairs`) invalidates the previous occupant.
+        if !matches!(
+            op.opcode,
+            OpCode::SameAsI | OpCode::SameAsR | OpCode::SameAsF
+        ) && let Some(id) = result_value_raw(op)
+            && let Some(local) = value_types.mapped_local(id)
+        {
+            clean.retain(|&(raw, _)| raw == id || value_types.mapped_local(raw) != Some(local));
+        }
+    }
+    out
 }
 
 /// assembler.py `push_gcmap(..., store=True)`: one `i32.store`/`i64.store`
@@ -3238,9 +3466,9 @@ fn call_can_collect(op: &Op) -> bool {
 /// position only where [`call_can_collect`] admits it, which is the predicate
 /// the reload side already applies: a home exists so a collection can forward
 /// the value, so a call that cannot collect would buy a home that nothing ever
-/// reloads, and its store-on-def and back-edge refresh are stores cranelift
-/// does not remove. A value live across some other collecting position still
-/// takes a home from that position.
+/// reloads, and its site store is a store cranelift does not remove. A value
+/// live across some other collecting position still takes a home from that
+/// position.
 fn collecting_call_positions(ops: &[Op], include_ca_collects: bool) -> Vec<usize> {
     ops.iter()
         .enumerate()
@@ -3322,6 +3550,61 @@ fn emit_check_frame_depth(
     sink.local_set(0);
     sink.sync_gcmap_frame();
     sink.end();
+}
+
+/// Publish each live Ref the site's precise map names into its ordinary home.
+///
+/// x86 `regalloc.py` `before_call` / `_sync_var_to_stack` / `save_all_regs`
+/// spill surviving GCREFs to their frame locations before a collecting call.
+/// `x86/assembler.py` `_build_malloc_slowpath` does the same on the nursery
+/// overflow arm (`_push_all_regs_to_frame` before the helper CALL). Wasm
+/// homes are those frame locations. The triple `local.get 0; local.get
+/// <value>; i64.store home_ofs` is stack-neutral, so helper arguments may
+/// already sit on the operand stack.
+///
+/// `homes` is `site_store_homes[op_idx]`, a subset of `site_live_homes`.
+/// The gcmap and [`emit_reload_refs_from_homes`] keep the live set;
+/// `_sync_var_to_stack` / `before_call` skip a home already sitting in
+/// its frame slot. Skip constants/NONE, a value whose local is not yet
+/// defined, and `skip_raw` (the site's own result from
+/// [`result_value_raw`]: None on a void op, never `pos().raw()`).
+fn emit_store_site_homes(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    homes: &[(u32, u32)],
+    skip_raw: Option<u32>,
+    frame: FrameGeometry,
+) {
+    for &(raw, h) in homes {
+        if Some(raw) == skip_raw {
+            continue;
+        }
+        if OpRef::raw_is_constant(raw) || raw == u32::MAX {
+            continue;
+        }
+        let Some(local) = value_types.mapped_local(raw) else {
+            continue;
+        };
+        sink.local_get(0);
+        sink.local_get(local);
+        if value_types.ty(raw) == ValType::F64 {
+            sink.i64_reinterpret_f64();
+        }
+        sink.i64_store(mem64(frame.home_ofs(h as u64)));
+    }
+}
+
+fn live_failarg_homes(op: &Op, ref_homes: &RefHomes) -> Vec<(u32, u32)> {
+    let mut homes = Vec::new();
+    for arg in live_exit_fail_args(op) {
+        if arg.is_none() || arg.is_constant() {
+            continue;
+        }
+        if let Some(h) = ref_homes.home(arg) {
+            homes.push((arg.raw(), h));
+        }
+    }
+    homes
 }
 
 fn emit_reload_refs_from_homes(
@@ -3496,60 +3779,6 @@ fn emit_ca_reload_caller(sink: &mut PeepSink<'_, '_>, top_addr: u32) {
     }
     sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
     sink.i32_add();
-}
-
-/// Zero the callee's reserved Ref-home region before the frame is a root.
-///
-/// `build_home_gcmap` marks only the used prefix and the LABEL tail, but a
-/// redirect widens that set up to `home_slots` without reallocating the
-/// frame. Slots past the homes are not in the map. A zero-length region
-/// emits nothing.
-///
-/// Writes the same bytes as a `memory.fill` of
-/// `[object + FIRST_ITEM_OFFSET + home_slot_base, + home_slots*8)` with 0.
-/// Wasmtime implements `memory.fill` as a builtin libcall, so an inline
-/// `i64.store` loop stays in generated code instead of crossing to the host
-/// on every in-wasm CALL_ASSEMBLER.
-fn emit_clear_reserved_homes(
-    sink: &mut PeepSink<'_, '_>,
-    object_local: u32,
-    target_local: u32,
-    scratch: u32,
-    end_local: u32,
-) {
-    use crate::failguard::{WASM_CA_TARGET_HOME_SLOT_BASE_OFS, WASM_CA_TARGET_HOME_SLOTS_OFS};
-    sink.local_get(target_local);
-    sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOTS_OFS));
-    sink.i32_const(3);
-    sink.i32_shl();
-    sink.local_tee(end_local);
-    sink.i32_eqz();
-    sink.if_(BlockType::Empty);
-    sink.else_();
-    // ptr = start; end = start + bytes. `scratch` walks, `end_local` is fixed.
-    sink.local_get(object_local);
-    sink.i32_const(majit_backend::jitframe::FIRST_ITEM_OFFSET as i32);
-    sink.i32_add();
-    sink.local_get(target_local);
-    sink.i32_load(mem32(WASM_CA_TARGET_HOME_SLOT_BASE_OFS));
-    sink.i32_add();
-    sink.local_tee(scratch);
-    sink.local_get(end_local);
-    sink.i32_add();
-    sink.local_set(end_local);
-    sink.loop_(BlockType::Empty);
-    sink.local_get(scratch);
-    sink.i64_const(0);
-    sink.i64_store(mem64(0));
-    sink.local_get(scratch);
-    sink.i32_const(8);
-    sink.i32_add();
-    sink.local_tee(scratch);
-    sink.local_get(end_local);
-    sink.i32_lt_u();
-    sink.br_if(0);
-    sink.end();
-    sink.end();
 }
 
 /// `_call_header_shadowstack` (`assembler.py`). `ca_cfp_local` holds the
@@ -4023,6 +4252,7 @@ fn conditional_call_typed_sig(op: &Op) -> Option<TypedResidualSig> {
 /// `_emit_call` / `simple_call`: one lowering for CALL and COND_CALL.
 /// Arguments follow the descr `ValType`, the func slot is the table index,
 /// then `call_indirect`. The caller handles the result.
+#[allow(clippy::too_many_arguments)]
 fn emit_typed_residual_call(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -4030,8 +4260,12 @@ fn emit_typed_residual_call(
     params: &[ValType],
     func: OpRef,
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
+    skip_raw: Option<u32>,
     type_idx: u32,
+    frame: FrameGeometry,
+    store_homes: bool,
 ) {
     for (arg, ty) in args.iter().zip(params) {
         match *ty {
@@ -4060,6 +4294,15 @@ fn emit_typed_residual_call(
     }
     emit_resolve(sink, value_types, func);
     sink.i32_wrap_i64();
+    if store_homes {
+        emit_store_site_homes(
+            sink,
+            value_types,
+            site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+            skip_raw,
+            frame,
+        );
+    }
     emit_push_site(sink, site_gcmap, op_idx);
     sink.call_indirect(0, type_idx);
 }
@@ -4355,10 +4598,7 @@ fn has_trampoline_calls(inputargs: &[InputArgRc], ops: &[Op], emit_ca: bool) -> 
         // CALL arm, lowering it directly to the callee-loop table slot. It
         // therefore never uses the residual trampoline.
         opcode if opcode.is_call_assembler() && emit_ca => false,
-        // These live in resoperation's CALL range for effect classification,
-        // but neither emission arm calls anything: CheckMemoryError is an
-        // inline null/exit test and RecordKnownResult is optimizer metadata.
-        OpCode::CheckMemoryError | OpCode::RecordKnownResult => false,
+        opcode if call_emits_no_callee(opcode) => false,
         // Every residual CALL uses the trampoline unless its exact lowering
         // predicate supplies an i64, typed float, or true-void helper ABI.
         _ if op.opcode.is_call() => {
@@ -4809,6 +5049,7 @@ fn nursery_header_tid_store(next: &Op, malloc_result: OpRef) -> Option<NurseryTi
 /// (`wasm_jit_alloc_array(type_id, base_size, item_size, length, len_offset)`).
 /// x86 `MallocCondVarsizeSlowPath.generate_body` `push_gcmap`s before the
 /// call; the caller's `emit_reload_refs_from_homes` pops it.
+#[allow(clippy::too_many_arguments)]
 fn emit_alloc_array_helper(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -4820,7 +5061,10 @@ fn emit_alloc_array_helper(
     new_array_fn_ptr: i64,
     residual_type_base: u32,
     site_gcmap: &[i64],
+    site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
+    skip_raw: Option<u32>,
+    frame: FrameGeometry,
 ) {
     sink.i64_const(type_id);
     sink.i64_const(base_size);
@@ -4828,6 +5072,13 @@ fn emit_alloc_array_helper(
     emit_resolve(sink, value_types, length);
     sink.i64_const(len_offset);
     sink.i32_const(new_array_fn_ptr as i32);
+    emit_store_site_homes(
+        sink,
+        value_types,
+        site_homes.get(op_idx).map(Vec::as_slice).unwrap_or(&[]),
+        skip_raw,
+        frame,
+    );
     emit_push_site(sink, site_gcmap, op_idx);
     sink.call_indirect(0, residual_type_base + 5);
 }
@@ -6663,8 +6914,12 @@ fn emit_dynamic_exit_header(sink: &mut PeepSink<'_, '_>, field: u64, word_byte: 
     sink.i32_store(memarg(field, 2));
 }
 
-/// Byte offset of a fail arg `emit_resolve_failarg` would load from a Ref
-/// home, or `None` when the exit resolves it any other way.
+/// Byte offset of a homed Ref fail arg the outlined helper copies home →
+/// spill (`outline_guard_record` / `build_guard_exit_helper`), or `None`
+/// when that exit rematerializes from the GC table or has no home and
+/// stays inline. The fail edge stores those homes from the locals before
+/// the helper runs. Inline failarg values themselves go through
+/// [`emit_resolve_failarg`] (the wasm local).
 fn home_load_offset(
     opref: OpRef,
     gc_table_slots: &HashMap<u32, (u32, i64)>,
@@ -6674,7 +6929,8 @@ fn home_load_offset(
     if opref.is_none() || opref.is_constant() {
         return None;
     }
-    // `emit_resolve_failarg` prefers a preamble `LoadFromGcTable` over the home.
+    // Outlined copy skips a preamble `LoadFromGcTable` the same way
+    // `emit_resolve_failarg` rematerializes it instead of the home.
     if gc_table_slots.contains_key(&opref.raw()) {
         return None;
     }
@@ -7119,8 +7375,10 @@ fn build_function(
             guard_idx: fail_index_base + bridge.source_fail_index,
             inputargs: &bridge.inputargs,
             // Blocks open in reverse attach order, making region 0 of each
-            // family innermost. The guard `if` contributes the final +1 in
-            // `emit_guard_if_exit`.
+            // family innermost. The enclosing frame the exit sits in
+            // contributes the final +1: the failing `if` in
+            // `emit_guard_if_exit`, or GuardNonnullClass's `$ok` block in
+            // `emit_guard_exit_after_fail_block`.
             region_ordinal: if region < body_region_count {
                 region as u32
             } else {
@@ -7257,6 +7515,13 @@ fn build_function(
         &region_spans,
         ca.gcmap_sink,
         ca.compute_home_gcmap,
+    );
+    let site_store_homes = build_site_store_homes(
+        ops,
+        &site_homes,
+        &region_spans,
+        value_types,
+        nursery.is_some(),
     );
     sink.sync_gcmap_frame();
 
@@ -7499,9 +7764,11 @@ fn build_function(
             sink.end(); // end C_j (the br_table lands here for key j+1)
             // Resume loader: a loop-closing bridge wrote each label arg into
             // frame slot i (positionally, matching the in-loop JUMP move);
-            // load them into the label-arg locals and refresh their Ref
-            // homes, mirroring the JUMP's ref-home refresh below. The
-            // fall-through path skipped this via the `br 1` above.
+            // load them into the label-arg locals and store their Ref homes.
+            // JUMP fall-through skipped this via the `br 1` above, so dating
+            // must not treat this store as "stored" on the back edge
+            // (`HomeStoreAt` dates a LABEL arg at the first collecting site
+            // after that LABEL: `before_call` / `_sync_var_to_stack`).
             for (i, la) in all_label_args[labels_passed].iter().enumerate() {
                 if label_param_entry {
                     sink.local_get(i as u32 + 1);
@@ -7683,8 +7950,7 @@ fn build_function(
                 }
                 None => emit_cond(&mut sink, value_types, op, kind),
             }
-            // A comparison result is never a Ref, so the store-on-def tail has
-            // nothing to do for it.
+            // A comparison result is never a Ref, so it has no home to publish.
             continue;
         }
         // The whole-function target is the one a label-less bridge module
@@ -7847,8 +8113,7 @@ fn build_function(
                 // nothing: every read precedes every write, and no other pair
                 // writes the same target (a LABEL's args are distinct boxes,
                 // asserted below), so dropping the pair leaves every remaining
-                // read and write unchanged. The home-refresh loop below already
-                // skips this case for the same reason.
+                // read and write unchanged.
                 let moved: Vec<usize> = (0..n)
                     .filter(|&i| {
                         let jarg = jump_args[i].to_opref();
@@ -7882,34 +8147,11 @@ fn build_function(
                 for &i in moved.iter().rev() {
                     sink.local_set(value_types.local(label_args[i].raw()));
                 }
-                // The parallel move rebinds loop-carried locals without going
-                // through store-on-def, so a Ref label arg that is REBOUND to a
-                // new value has a stale home slot; refresh it before branching
-                // back so the next iteration's reload-after-allocation sees the
-                // current value. Skip identity self-moves (jump arg == label
-                // arg): the value is loop-invariant, so the home written by the
-                // entry/resume loader already holds it and re-storing it every
-                // iteration is redundant.
-                for i in 0..n {
-                    let la = label_args[i];
-                    if let Some(h) = ref_homes.home(la) {
-                        // Skip the refresh for a loop-invariant self-move (the jump arg
-                        // is the label arg itself, so the value flows back unchanged and
-                        // the home written by the entry/resume loader is still current).
-                        // A constant jump arg is never a self-move, and OpRef::raw() must
-                        // not be called on an inline constant, so guard the comparison.
-                        let jarg = jump_args[i].to_opref();
-                        if !jarg.is_constant()
-                            && (jarg.raw() == la.raw()
-                                || value_types.local(jarg.raw()) == value_types.local(la.raw()))
-                        {
-                            continue;
-                        }
-                        sink.local_get(0);
-                        sink.local_get(value_types.local(la.raw()));
-                        sink.i64_store(mem64(frame.home_ofs(h as u64)));
-                    }
-                }
+                // Locals only. A rebound LABEL-arg home still holds the
+                // pre-JUMP value; the first collecting site after that
+                // LABEL stores it (`regalloc.py` `before_call` /
+                // `_sync_var_to_stack` / `get_gcmap`). Identity self-moves
+                // are already dropped from `moved`.
                 // A region closing at a LABEL it has no `br` to re-enters the
                 // dispatch at the key that lands past that label's resume
                 // loader: the parallel move above already left the label args
@@ -7966,6 +8208,19 @@ fn build_function(
                 // the pop is what the collector sees in the window
                 // before the frame is unrooted. A host-entered loop
                 // still publishes in `execute_token`.
+                //
+                // `pending_finish` copies GNF2's `force_ref_home_indices`
+                // into this exit's gcmap (`_finish_gcmap`). Those slots
+                // are indices; the collector reads their contents. Store
+                // the GNF2 failarg homes before the publish.
+                if let Some(gnf2) = ops[..op_idx]
+                    .iter()
+                    .rev()
+                    .find(|op| op.opcode == OpCode::GuardNotForced2)
+                {
+                    let homes = live_failarg_homes(gnf2, ref_homes);
+                    emit_store_site_homes(&mut sink, value_types, &homes, None, frame);
+                }
                 emit_guard_exit(
                     &mut sink,
                     value_types,
@@ -8051,7 +8306,7 @@ fn build_function(
                 );
                 guard_idx += 1;
             }
-            OpCode::GuardClass | OpCode::GuardNonnullClass => {
+            OpCode::GuardClass => {
                 // x86/assembler.py _cmp_guard_class:
                 //   offset = self.cpu.vtable_offset
                 //   if offset is not None: CMP(mem(loc_ptr, offset), classptr)
@@ -8060,60 +8315,19 @@ fn build_function(
                 //       expected_typeid = gc_ll_descr.
                 //           get_typeid_from_classptr_if_gcremovetypeptr(...)
                 //       _cmp_guard_gc_type(loc_ptr, ImmedLoc(expected_typeid))
-                if let Some(off_usize) = vtable_offset {
-                    let off = off_usize as u64;
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    sink.i32_wrap_i64(); // struct ptr (i64) → i32 address
-                    // The typeptr (`ob_type`) is a pointer-width field: 4
-                    // bytes on wasm32. Reading it as i64 would fold in the
-                    // following field's bytes and never match the class
-                    // immediate. Load 4 bytes and zero-extend.
-                    sink.i64_load32_u(memarg(off, 2));
-                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
-                    sink.i64_ne();
-                } else {
-                    // x86/assembler.py `_cmp_guard_class` hands the
-                    // gcremovetypeptr case to `_cmp_guard_gc_type`, whose
-                    // layout keeps the type id in the object's first word.
-                    // majit keeps it in the GC header word placed immediately
-                    // before the payload — the lower `TYPE_ID_BITS` of
-                    // `majit_gc::header::GcHeader`'s `tid_and_flags`, the
-                    // address the `GuardGcType`, `GuardIsObject` and
-                    // `GuardSubclass` arms read. Under that layout `obj[0]` is
-                    // a payload field, so comparing it against a type id
-                    // answers a different question.
-                    //
-                    // Reading the header instead is not enough on its own
-                    // here: this arm evaluates the class compare
-                    // unconditionally and ORs the null test in afterwards, so
-                    // for a NULL receiver `obj - GcHeader::SIZE` addresses
-                    // below linear memory and traps instead of failing the
-                    // guard — `genop_guard_guard_nonnull_class` avoids that
-                    // with a forward jump this arm does not have. Decline: a
-                    // frontend that emits GUARD_CLASS configures the vtable
-                    // offset (pyre passes `OB_TYPE_OFFSET`), so no trace pays
-                    // for the decline.
-                    return Err(BackendError::Unsupported(format!(
-                        "wasm backend: {:?} with cpu.vtable_offset = None \
-                         (gcremovetypeptr) is unsupported; the type id lives \
-                         in the GC header and this arm has no null-safe \
-                         header compare",
-                        op.opcode
-                    )));
-                }
-                if op.opcode == OpCode::GuardNonnullClass {
-                    // x86/assembler.py genop_guard_guard_nonnull_class wraps
-                    // `_cmp_guard_class` in `CMP(ptr, 1)` plus a forward `B`
-                    // jump, so a NULL receiver reaches the guard already
-                    // failing and never has its class read. Here the class
-                    // compare above has already run — harmlessly, since the
-                    // only shape this arm lowers reads the vtable offset, and
-                    // a NULL receiver puts that read inside the first page —
-                    // so the guard's answer is the disjunction.
-                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                    sink.i64_eqz();
-                    sink.i32_or();
-                }
+                let Some(off_usize) = vtable_offset else {
+                    return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
+                };
+                let off = off_usize as u64;
+                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                sink.i32_wrap_i64(); // struct ptr (i64) → i32 address
+                // The typeptr (`ob_type`) is a pointer-width field: 4
+                // bytes on wasm32. Reading it as i64 would fold in the
+                // following field's bytes and never match the class
+                // immediate. Load 4 bytes and zero-extend.
+                sink.i64_load32_u(memarg(off, 2));
+                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                sink.i64_ne();
                 emit_guard_if_exit(
                     &mut sink,
                     value_types,
@@ -8121,6 +8335,40 @@ fn build_function(
                     op,
                     block_exit_depth,
                     guard_dispatch,
+                );
+                guard_idx += 1;
+            }
+            OpCode::GuardNonnullClass => {
+                // x86/assembler.py genop_guard_guard_nonnull_class:
+                //   CMP(ptr, 1); forward JB to the failure path;
+                //   _cmp_guard_class; success CC is E (class matches).
+                // A NULL receiver never has its class word read. The wasm
+                // shape is the same skip: `$fail` on eqz, `$ok` on class
+                // match, and one shared exit body after the inner block.
+                let Some(off_usize) = vtable_offset else {
+                    return Err(gcremovetypeptr_class_guard_unsupported(op.opcode));
+                };
+                let off = off_usize as u64;
+                let ptr = op.arg(0).to_opref();
+                let class = op.arg(1).to_opref();
+                emit_guard_exit_after_fail_block(
+                    &mut sink,
+                    value_types,
+                    guard_idx,
+                    op,
+                    block_exit_depth,
+                    guard_dispatch,
+                    |sink, value_types| {
+                        emit_resolve(sink, value_types, ptr);
+                        sink.i64_eqz();
+                        sink.br_if(0);
+                        emit_resolve(sink, value_types, ptr);
+                        sink.i32_wrap_i64();
+                        sink.i64_load32_u(memarg(off, 2));
+                        emit_resolve(sink, value_types, class);
+                        sink.i64_eq();
+                        sink.br_if(1);
+                    },
                 );
                 guard_idx += 1;
             }
@@ -8229,6 +8477,11 @@ fn build_function(
                 // to test, it is what `store_token_in_vable` emits before a
                 // FINISH so a force arriving while the virtualizable is still
                 // armed can still rebuild a deadframe. Arm, do not test.
+                // `emit_force_arm` publishes home offsets, not contents;
+                // store the failarg homes first so `decoded_force_word` /
+                // `_finish_gcmap` read the current pointers.
+                let homes = live_failarg_homes(op, ref_homes);
+                emit_store_site_homes(&mut sink, value_types, &homes, None, frame);
                 emit_force_arm(
                     &mut sink,
                     value_types,
@@ -8327,8 +8580,9 @@ fn build_function(
                     OpCode::IntMulOvf => BinOp::I64Mul,
                     _ => unreachable!(),
                 };
-                // Every overflow form leaves its predicate on the stack, so
-                // any of them can hand it straight to an adjacent guard.
+                // Add/sub leave a one-bit predicate on the stack. Mul's fused
+                // form tests signed-32 fit with `br_if` and emits the guard
+                // itself (`FusedEmitted`); unpaired mul still yields the bit.
                 let fused_guard = next_ovf_guard(ops, op_idx);
                 ovf_flag_live = match emit_ovf_binop(
                     &mut sink,
@@ -8338,6 +8592,7 @@ fn build_function(
                     value_types.last_local(),
                     ovf_flag_local,
                     fused_guard.map(|guard| guard.opcode),
+                    fused_guard.map(|guard| (guard, guard_idx, block_exit_depth, guard_dispatch)),
                 ) {
                     OvfFlag::Absent => false,
                     OvfFlag::InLocal => true,
@@ -8351,6 +8606,11 @@ fn build_function(
                             block_exit_depth,
                             guard_dispatch,
                         );
+                        guard_idx += 1;
+                        fused_guard_at = Some(op_idx + 1);
+                        false
+                    }
+                    OvfFlag::FusedEmitted => {
                         guard_idx += 1;
                         fused_guard_at = Some(op_idx + 1);
                         false
@@ -9002,6 +9262,16 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     // COND_CALL_N ignores the historical dummy word.
@@ -9015,6 +9285,16 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        None,
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                 } else if let Some((sig, &type_idx)) =
@@ -9032,8 +9312,12 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        None,
                         type_idx,
+                        frame,
+                        true,
                     );
                     if result_ty.is_some() {
                         sink.drop();
@@ -9051,9 +9335,12 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
                         op,
                         None,
+                        frame,
+                        true,
                     )?;
                 } else {
                     return Err(BackendError::Unsupported(
@@ -9139,6 +9426,16 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func);
                     sink.i32_wrap_i64();
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        has_result.then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     if has_result {
@@ -9161,8 +9458,12 @@ fn build_function(
                         params,
                         func,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        has_result.then_some(vi),
                         type_idx,
+                        frame,
+                        true,
                     );
                     if has_result {
                         widen_direct_call_result(&mut sink, op, *result_ty);
@@ -9180,9 +9481,12 @@ fn build_function(
                         func,
                         &arg_refs,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
                         op,
                         has_result.then_some(vi),
+                        frame,
+                        true,
                     )?;
                 } else {
                     return Err(BackendError::Unsupported(
@@ -9495,6 +9799,16 @@ fn build_function(
                 emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                 sink.i64_const(len_offset);
                 sink.i32_const(alloc.new_array_fn_ptr as i32);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_store_homes
+                        .get(op_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    (!OpRef::raw_is_constant(vi)).then_some(vi),
+                    frame,
+                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 sink.call_indirect(0, base + 5);
                 if !OpRef::raw_is_constant(vi) {
@@ -9602,6 +9916,16 @@ fn build_function(
                     sink.i64_const(0);
                     sink.i64_const(payload);
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -9666,6 +9990,16 @@ fn build_function(
                         sink.i64_sub();
                     }
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                 }
@@ -9741,6 +10075,16 @@ fn build_function(
                     sink.if_(BlockType::Result(ValType::I64));
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 1);
                     emit_reload_frame_if_necessary(
@@ -9772,6 +10116,16 @@ fn build_function(
                 } else {
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                     sink.i32_const(alloc.headerless_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 1);
                 }
@@ -9863,7 +10217,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
@@ -9917,7 +10274,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
@@ -9969,7 +10329,10 @@ fn build_function(
                         alloc.new_array_fn_ptr,
                         base,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
                     );
                 }
                 if !OpRef::raw_is_constant(vi) {
@@ -10040,6 +10403,16 @@ fn build_function(
                     sink.i64_const(0);
                     sink.i64_const(payload);
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10101,6 +10474,16 @@ fn build_function(
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10149,6 +10532,16 @@ fn build_function(
                     sink.i64_const(GcHeader::SIZE as i64);
                     sink.i64_sub();
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                     emit_reload_frame_if_necessary(
@@ -10199,6 +10592,16 @@ fn build_function(
                         sink.i64_sub();
                     }
                     sink.i32_const(alloc.new_fn_ptr as i32);
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        (!OpRef::raw_is_constant(vi)).then_some(vi),
+                        frame,
+                    );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + 2);
                 }
@@ -10371,6 +10774,21 @@ fn build_function(
             // Refs still hold pre-call (from-space) addresses on return, so
             // reload them from the (forwarded) homes after the call.
             opcode if opcode.is_call_assembler() && ca.emit_ca => {
+                let vi = op.pos().get().raw();
+                // The site's own result, not `pos().raw()`. A void CA is
+                // `VoidOp(_count)`; that count collides with a value-box
+                // `_index` and must not skip a live Ref home.
+                let skip = result_value_raw(op);
+                emit_store_site_homes(
+                    &mut sink,
+                    value_types,
+                    site_store_homes
+                        .get(op_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    skip,
+                    frame,
+                );
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
@@ -10381,7 +10799,6 @@ fn build_function(
                     guard_idx,
                     guard_dispatch,
                 );
-                let vi = op.pos().get().raw();
                 let descr = op
                     .getdescr()
                     .expect("CALL_ASSEMBLER op must carry a descriptor");
@@ -10430,23 +10847,22 @@ fn build_function(
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
                 );
-                // Recycled nursery bytes. The entry publish unions with the
-                // live map, so a fresh frame must start with a null map or
-                // that union walks a garbage length.
+                // Recycled nursery bytes. A leftover non-null `jf_gcmap`
+                // would make `jitframe_trace_gcmap` walk a garbage length,
+                // so the caller stores 0. `rewrite.py` `gen_malloc_frame`
+                // zeros only the named header GC fields (`jf_savedata`,
+                // `jf_force_descr`, `jf_descr`, `jf_guard_exc`,
+                // `jf_forward`), not `jf_gcmap` and not `jf_frame` items.
+                // x86 `_call_assembler_emit_call` does not clear callee
+                // homes. IncrementalMiniMark `malloc_zero_filled` is
+                // False, so the nursery payload stays dirty. Precise
+                // `emit_push_site` maps name only homes `stored_before`
+                // the site (`site_live_homes`); `jitframe_trace` walks
+                // `jf_gcmap` only. Unwritten reserved homes are therefore
+                // never traced.
                 sink.local_get(ca_cfp_local);
                 sink.i64_const(0);
                 emit_word_store(&mut sink, majit_backend::jitframe::JF_GCMAP_OFS as u64);
-                // Used homes are a prefix of `home_slots`. A later redirect
-                // marks further reserved homes in the same frame, so the
-                // whole reserved region has to be null before the push.
-                // Bytes outside it are not in the static home gcmap.
-                emit_clear_reserved_homes(
-                    &mut sink,
-                    ca_cfp_local,
-                    ca_target_local,
-                    alloc_scratch_local,
-                    alloc_size_local,
-                );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
                 emit_ca_push_frame(
                     &mut sink,
@@ -10617,10 +11033,11 @@ fn build_function(
                 }
                 // The callee recursion minor-collected; this bridge's other live
                 // Ref locals are now stale. Reload them from the forwarded homes.
-                // Skip the result `vi`: its local holds the just-read callee output
-                // and its home is not written until the store-on-def below, so a
-                // reload would clobber it with the home's pre-call (stale) value.
-                let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
+                // Skip the site's own result: its local holds the just-read
+                // callee output and its home is first written at the next
+                // collecting site. A void CA has no result; `pos().raw()` is
+                // `_count` and must not skip a colliding live Ref.
+                let skip = result_value_raw(op);
                 // Simple `_call_footer_shadowstack` does not collect, and
                 // local 0 already holds the caller from the post-call reload.
                 // The helper path can collect; that is a property of the
@@ -10719,6 +11136,29 @@ fn build_function(
                     };
                     Some(base)
                 };
+                let vi = op.pos().get().raw();
+                let can_collect = call_can_collect(op);
+                // The site's own result. Void `CallMayForceN` / `CallReleaseGilN`
+                // have none: `pos().raw()` is opencoder `_count` and collides
+                // with a value-box `_index` (`value_id_space_skips_void_count`).
+                let skip = result_value_raw(op);
+                // CallMayForce* / CallReleaseGil* / CALL_ASSEMBLER: one store
+                // before `emit_force_arm`. Nothing between the force arm and
+                // the call redefines a live Ref local (`emit_resolve` reads;
+                // errno helpers and `emit_force_arm` write force slots).
+                let force_publishes = call_publishes_force_descr(op.opcode);
+                if force_publishes {
+                    emit_store_site_homes(
+                        &mut sink,
+                        value_types,
+                        site_store_homes
+                            .get(op_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        skip,
+                        frame,
+                    );
+                }
                 emit_force_bracket_before_call(
                     &mut sink,
                     value_types,
@@ -10729,8 +11169,6 @@ fn build_function(
                     guard_idx,
                     guard_dispatch,
                 );
-                let vi = op.pos().get().raw();
-                let can_collect = call_can_collect(op);
 
                 // pyjitpl.py `direct_call_release_gil` records CALL_RELEASE_GIL_*
                 // as `[savebox, funcbox] + argboxes[1:]`, so its callee is arg 1
@@ -10776,6 +11214,18 @@ fn build_function(
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
                     // call_indirect(table_index, type_index): table 0, type for arity n.
+                    if !force_publishes {
+                        emit_store_site_homes(
+                            &mut sink,
+                            value_types,
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            skip,
+                            frame,
+                        );
+                    }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     if !OpRef::raw_is_constant(vi) {
@@ -10801,8 +11251,8 @@ fn build_function(
                             op_idx,
                         );
                     }
-                    // store-on-def (end of loop) homes a Ref result, so the
-                    // direct path must NOT `continue` past it.
+                    // A Ref result is first homed at the next collecting site
+                    // (`emit_store_site_homes`), not here.
                 } else if let (Some(base), Some(nargs)) =
                     (residual_type_base, residual_call_void_word_arity(op))
                 {
@@ -10815,6 +11265,18 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
+                    if !force_publishes {
+                        emit_store_site_homes(
+                            &mut sink,
+                            value_types,
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            None,
+                            frame,
+                        );
+                    }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     sink.drop();
@@ -10854,8 +11316,12 @@ fn build_function(
                         params,
                         func_ptr_ref,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
+                        skip,
                         type_idx,
+                        frame,
+                        !force_publishes,
                     );
                     let is_void_op = matches!(
                         op.opcode,
@@ -10912,6 +11378,18 @@ fn build_function(
                     }
                     emit_resolve(&mut sink, value_types, func_ptr_ref);
                     sink.i32_wrap_i64();
+                    if !force_publishes {
+                        emit_store_site_homes(
+                            &mut sink,
+                            value_types,
+                            site_store_homes
+                                .get(op_idx)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            None,
+                            frame,
+                        );
+                    }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.call_indirect(0, base + nargs as u32);
                     read_real_errno(&mut sink);
@@ -10953,9 +11431,12 @@ fn build_function(
                         func_ptr_ref,
                         &arg_refs,
                         &site_gcmap,
+                        &site_store_homes,
                         op_idx,
                         op,
                         home,
+                        frame,
+                        !force_publishes,
                     )?;
                     // Mirror the direct path: a trampoline residual call may force and collect.
                     read_real_errno(&mut sink);
@@ -11095,20 +11576,6 @@ fn build_function(
                     )));
                 }
             }
-        }
-
-        // store-on-def: mirror a freshly-defined Ref result into its home slot
-        // so a (future) collecting allocation can forward it. The local
-        // The mapped value local holds the value the matched arm just set; `ref_homes` only
-        // keys Ref-typed value ids, so non-Ref / void / constant ops are
-        // skipped. Each value-producing arm is operand-stack-neutral, so this
-        // appended store is balanced.
-        if let Some(id) = result_value_raw(op)
-            && let Some(h) = ref_homes.home_id(id)
-        {
-            sink.local_get(0);
-            sink.local_get(value_types.local(id));
-            sink.i64_store(mem64(frame.home_ofs(h as u64)));
         }
     }
 
@@ -11572,11 +12039,13 @@ fn resolve_const_bits(opref: OpRef) -> i64 {
 }
 
 /// Reload the backend-only live-ins captured at `label` into their locals and
-/// refresh their Ref homes, the ordinary homes the resumed body's
-/// collecting-call reload path reads. Both resume paths need it: the entry
-/// `br_table` arrives with every local zero-initialised, and an inlined region
-/// arrives after the loop's own back edge may have rebound one of these locals
-/// since the peeled pass wrote it.
+/// store their Ref homes. JUMP fall-through does not run this; dating a
+/// LABEL arg must not treat these stores as "stored" on that path
+/// (`HomeStoreAt` uses the first collecting site after the LABEL:
+/// `before_call` / `_sync_var_to_stack`). Both resume paths need it: the
+/// entry `br_table` arrives with every local zero-initialised, and an
+/// inlined region arrives after the loop's own back edge may have rebound
+/// one of these locals since the peeled pass wrote it.
 fn emit_label_capture_restore(
     sink: &mut PeepSink<'_, '_>,
     label_resume: &LabelResumeData,
@@ -11611,17 +12080,21 @@ fn emit_gc_table_load(sink: &mut PeepSink<'_, '_>, base: u32, index: i64) {
 
 /// Failarg counterpart of cranelift `resolve_failarg_opref`: rematerialize a
 /// preamble `LoadFromGcTable` (or SameAs of one) instead of spilling the
-/// local the back edge does not refresh. A Ref with a home is loaded from
-/// that slot — the same contract `emit_force_arm` uses — because the local
-/// can be a stale from-space pointer after a collecting call, and
-/// `build_home_gcmap` only traces homes.
+/// local the back edge does not refresh. A homed Ref is read from its wasm
+/// local (`emit_resolve`), matching x86 `regalloc.py` `locs_for_fail` /
+/// `assembler.py` `genop_guard_*` / `_build_failure_recovery`: failargs are
+/// read from their current locations. After a collecting site,
+/// `emit_reload_refs_from_homes` has already rewritten that local. GC-table
+/// / `ConstPtr` rematerialize as before. Outlined exits copy home → spill
+/// (`outline_guard_record` / `build_guard_exit_helper`) after the fail edge
+/// stores those homed failargs from their locals.
 fn emit_resolve_failarg(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     opref: OpRef,
     gc_table_slots: &HashMap<u32, (u32, i64)>,
-    ref_homes: &RefHomes,
-    frame: FrameGeometry,
+    _ref_homes: &RefHomes,
+    _frame: FrameGeometry,
     const_tables: &ConstPtrTables,
     const_table_base: u32,
 ) {
@@ -11640,14 +12113,6 @@ fn emit_resolve_failarg(
         && let Some(&(base, index)) = gc_table_slots.get(&opref.raw())
     {
         emit_gc_table_load(sink, base, index);
-        return;
-    }
-    if !opref.is_none()
-        && !opref.is_constant()
-        && let Some(home) = ref_homes.home(opref)
-    {
-        sink.local_get(0);
-        sink.i64_load(mem64(frame.home_ofs(home as u64)));
         return;
     }
     emit_resolve(sink, value_types, opref);
@@ -12206,8 +12671,9 @@ fn next_op_can_accept_cc<'a>(
     if label_resume.storage(result).is_some() {
         return None;
     }
-    // The store-on-def tail reads the result local for a Ref-homed value. A
-    // comparison result is never a Ref, so this only pins the invariant.
+    // `emit_store_site_homes` reads the result local for a Ref-homed value
+    // (`before_call` / `_sync_var_to_stack`). A comparison result is never
+    // a Ref, so this only pins the invariant.
     if ref_homes.home(result).is_some() {
         return None;
     }
@@ -12265,6 +12731,58 @@ fn emit_guard_if_exit(
     sink.end();
 }
 
+/// GuardNonnullClass skip-the-load shape: `$ok { $fail { tests } exit }`.
+///
+/// `emit_tests` runs inside `$fail`. `br_if 0` is the inner end (fail);
+/// `br_if 1` is `$ok` (success, class matches). After `$fail` closes, the
+/// exit body sits inside `$ok` — the same single enclosing frame
+/// `emit_guard_if_exit` opens with its `if`. `block_exit_depth + 1` and
+/// `enclosing_frames = 1` are therefore the same numbers an `if` would
+/// give, so inlined-bridge `br`, outlined exits, param-dispatch tail
+/// calls, and the guard-value counter all keep their existing depths.
+fn emit_guard_exit_after_fail_block(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    guard_idx: u32,
+    op: &Op,
+    block_exit_depth: u32,
+    dispatch: BridgeDispatch<'_>,
+    emit_tests: impl FnOnce(&mut PeepSink<'_, '_>, &ValueLocals),
+) {
+    sink.block(BlockType::Empty);
+    sink.block(BlockType::Empty);
+    emit_tests(sink, value_types);
+    sink.end();
+    emit_guard_exit(
+        sink,
+        value_types,
+        guard_idx,
+        op,
+        block_exit_depth + 1,
+        dispatch,
+        1,
+    );
+    sink.end();
+}
+
+fn gcremovetypeptr_class_guard_unsupported(opcode: OpCode) -> BackendError {
+    // x86/assembler.py `_cmp_guard_class` hands the gcremovetypeptr case
+    // to `_cmp_guard_gc_type`, whose layout keeps the type id in the
+    // object's first word. majit keeps it in the GC header word placed
+    // immediately before the payload — the lower `TYPE_ID_BITS` of
+    // `majit_gc::header::GcHeader`'s `tid_and_flags`, the address the
+    // `GuardGcType`, `GuardIsObject` and `GuardSubclass` arms read.
+    // Under that layout `obj[0]` is a payload field, so comparing it
+    // against a type id answers a different question. A frontend that
+    // emits GUARD_CLASS configures the vtable offset (pyre passes
+    // `OB_TYPE_OFFSET`), so no trace pays for the decline.
+    BackendError::Unsupported(format!(
+        "wasm backend: {opcode:?} with cpu.vtable_offset = None \
+         (gcremovetypeptr) is unsupported; the type id lives \
+         in the GC header and this arm has no header compare"
+    ))
+}
+
 /// Branch depth from the emitting instruction out to the `block` opened for
 /// `inline`'s region.
 ///
@@ -12274,11 +12792,12 @@ fn emit_guard_if_exit(
 /// own ops, which is what keeps this subtraction from going negative.
 ///
 /// `enclosing_frames` is what the caller opened between those blocks and this
-/// instruction — one for the failing `if` of a conditional guard, none for an
-/// exit emitted at statement level. Assuming the `if` unconditionally sends a
-/// statement-level exit one frame too far out: for a region inside the header
-/// `loop`, to the `loop` itself, which turns the exit into a back edge over the
-/// owner's ops alone and leaves the region unreachable.
+/// instruction — one for the failing `if` of a conditional guard, one for
+/// GuardNonnullClass's `$ok` block around the same exit body, none for an
+/// exit emitted at statement level. Charging a statement-level exit for a
+/// frame it never opened sends the branch one too far out: for a region
+/// inside the header `loop`, to the `loop` itself, which turns the exit into
+/// a back edge over the owner's ops alone and leaves the region unreachable.
 fn inline_region_br_depth(
     inline: &InlineGuard<'_>,
     dispatch: &BridgeDispatch<'_>,
@@ -12440,7 +12959,10 @@ fn emit_guard_param_tail_call(
 
 /// Transfer a failing guard directly into an inlined bridge.  All sources are
 /// pushed before any destination local is written, preserving parallel-move
-/// semantics when fail arguments overlap bridge input locals.
+/// semantics when fail arguments overlap bridge input locals. Homes are
+/// stored at the first in-region collecting site (`regalloc.py`
+/// `before_call` / `_sync_var_to_stack` / `get_gcmap`, `assembler.py`
+/// `_build_malloc_slowpath`), not here.
 fn emit_guard_inline_bridge_move(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
@@ -12476,13 +12998,6 @@ fn emit_guard_inline_bridge_move(
     }
     for input in inputargs.iter().rev() {
         sink.local_set(value_types.local(input.index));
-    }
-    for input in inputargs {
-        if let Some(home) = ref_homes.home_id(input.index) {
-            sink.local_get(0);
-            sink.local_get(value_types.local(input.index));
-            sink.i64_store(mem64(frame.home_ofs(home as u64)));
-        }
     }
 }
 
@@ -12554,7 +13069,8 @@ fn emit_force_bracket_before_call(
     }
     // Everything the guard names is defined by an op at or before the call --
     // except the call's own result, whose local still holds the PREVIOUS
-    // iteration's value here.
+    // iteration's value here. A void call has no result; `pos().raw()` is
+    // `_count` and must not blank a failarg whose `_index` equals that count.
     emit_force_arm(
         sink,
         value_types,
@@ -12562,7 +13078,7 @@ fn emit_force_bracket_before_call(
         frame,
         next_op,
         exit_index(next_op, guard_idx, dispatch.attached),
-        Some(ops[op_idx].pos().get().raw()),
+        result_value_raw(&ops[op_idx]),
         dispatch.const_tables,
         dispatch.const_table_base,
         dispatch.exit_table_base,
@@ -12684,6 +13200,11 @@ fn emit_outlined_guard_exit(
     if addr == 0 {
         return false;
     }
+    // The helper copies home → spill and cannot see wasm locals. A homed
+    // failarg is current in its local; the home may still hold a previous
+    // occupant. Publish it from the local first (`regalloc.py` `locs_for_fail`).
+    let homes = live_failarg_homes(op, dispatch.ref_homes);
+    emit_store_site_homes(sink, value_types, &homes, None, dispatch.frame);
     sink.local_get(0);
     sink.i32_const(addr as i32);
     if let Some(operand) = counter_value_spill(op, &exit_fail_args(op))
@@ -13453,6 +13974,10 @@ enum OvfFlag {
     /// The following guard's failure condition is on the stack as an i32,
     /// ready for `emit_guard_if_exit`.
     FusedCond,
+    /// The overflow op already emitted the fused guard's `$ok`/`$fail` frame
+    /// (`emit_guard_exit_after_fail_block`). The caller only advances
+    /// `guard_idx` and skips the next op.
+    FusedEmitted,
 }
 
 /// The comparison a fused guard makes on the overflow predicate.
@@ -13475,6 +14000,42 @@ fn overflow_failure_cmp(cmp: CmpOp, fused_guard: OpCode) -> CmpOp {
     }
 }
 
+/// `i64.ne(i64.extend32_s(x), x)`: 1 iff `x` is outside signed 32-bit.
+fn emit_not_signed32(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, arg: OpRef) {
+    emit_resolve(sink, value_types, arg);
+    sink.i64_extend32_s();
+    emit_resolve(sink, value_types, arg);
+    sink.i64_ne();
+}
+
+/// Software `smulhi` versus `result >>s 63`, leaving the two i64s for `apply_cmp`.
+fn emit_mul_ovf_high_and_sign(
+    sink: &mut PeepSink<'_, '_>,
+    value_types: &ValueLocals,
+    op: &Op,
+    value_local_count: u32,
+    result_local: u32,
+) {
+    let high_local = value_local_count + 1;
+    emit_umulhi_to_local(sink, value_types, op, value_local_count, high_local);
+    sink.local_get(high_local);
+    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    sink.i64_const(63);
+    sink.i64_shr_s();
+    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    sink.i64_and();
+    sink.i64_sub();
+    emit_resolve(sink, value_types, op.arg(1).to_opref());
+    sink.i64_const(63);
+    sink.i64_shr_s();
+    emit_resolve(sink, value_types, op.arg(0).to_opref());
+    sink.i64_and();
+    sink.i64_sub();
+    sink.local_get(result_local);
+    sink.i64_const(63);
+    sink.i64_shr_s();
+}
+
 /// Overflow binary op: stores the wrapping result in pos and either leaves the
 /// overflow flag for a following guard or writes it to the scratch local.
 fn emit_ovf_binop(
@@ -13485,6 +14046,7 @@ fn emit_ovf_binop(
     value_local_count: u32,
     ovf_flag_local: u32,
     fused_guard: Option<OpCode>,
+    fused_exit: Option<(&Op, u32, u32, BridgeDispatch<'_>)>,
 ) -> OvfFlag {
     let vi = op.pos().get().raw();
     if OpRef::raw_is_constant(vi) {
@@ -13554,54 +14116,65 @@ fn emit_ovf_binop(
             // every multiplication into a software 64x64->128 product. The
             // exact sign-extension checks preserve the full-width slow path
             // for every value outside that proven-safe domain.
-            // Resolving an operand is the same single `local.get` that reading
-            // a scratch copy of it would be, so the check reads the operands
-            // and the umulhi bank stays the slow arm's alone.
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_extend32_s();
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_eq();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_extend32_s();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_eq();
-            sink.i32_and();
-            // Both arms answer the same one-bit predicate, so the block
-            // yields it rather than each arm storing it: an adjacent guard
-            // reads it off the stack the way the add and sub forms do, and
-            // only an unpaired op pays for the flag local. With no paired
-            // guard the predicate to yield is `GuardNoOverflow`'s -- "it
-            // overflowed" -- which is what that local is defined to hold.
-            let failure_of = fused_guard.unwrap_or(OpCode::GuardNoOverflow);
-            sink.if_(BlockType::Result(ValType::I32));
-            sink.i32_const(i32::from(matches!(failure_of, OpCode::GuardOverflow)));
-            sink.else_();
-
-            // Convert the unsigned high word to the signed high word:
-            // smulhi = umulhi - ((a >>s 63) & b) - ((b >>s 63) & a).
-            let high_local = value_local_count + 1;
-            emit_umulhi_to_local(sink, value_types, op, value_local_count, high_local);
-            sink.local_get(high_local);
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_and();
-            sink.i64_sub();
-            emit_resolve(sink, value_types, op.arg(1).to_opref());
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            emit_resolve(sink, value_types, op.arg(0).to_opref());
-            sink.i64_and();
-            sink.i64_sub();
-            sink.local_get(result_local);
-            sink.i64_const(63);
-            sink.i64_shr_s();
-            apply_cmp(sink, overflow_failure_cmp(CmpOp::I64Ne, failure_of));
-            sink.end();
-            if fused_guard.is_some() {
-                return OvfFlag::FusedCond;
+            //
+            // `i64.eq(extend32_s x, x)` plus `i32.and` plus `if (result i32)`
+            // lowers to `sxtw`/`cmp`/`cset eq` twice, then `and`/`tst`.
+            // `i64.ne` + `br_if` is the same test as `cmp`/`b.ne` without
+            // materializing the bit. A fused overflow guard goes further:
+            // both-fit is no overflow, so the fast path `br`s to `$ok` and
+            // never yields a value; the slow arm's sign-word compare
+            // `br_if`s to `$ok` or falls into the fail body.
+            if let Some((guard, guard_idx, block_exit_depth, dispatch)) = fused_exit {
+                emit_guard_exit_after_fail_block(
+                    sink,
+                    value_types,
+                    guard_idx,
+                    guard,
+                    block_exit_depth,
+                    dispatch,
+                    |sink, value_types| {
+                        sink.block(BlockType::Empty);
+                        emit_not_signed32(sink, value_types, op.arg(0).to_opref());
+                        sink.br_if(0);
+                        emit_not_signed32(sink, value_types, op.arg(1).to_opref());
+                        sink.br_if(0);
+                        if matches!(guard.opcode, OpCode::GuardNoOverflow) {
+                            sink.br(2);
+                        } else {
+                            sink.br(1);
+                        }
+                        sink.end();
+                        emit_mul_ovf_high_and_sign(
+                            sink,
+                            value_types,
+                            op,
+                            value_local_count,
+                            result_local,
+                        );
+                        let success = match guard.opcode {
+                            OpCode::GuardNoOverflow => CmpOp::I64Eq,
+                            OpCode::GuardOverflow => CmpOp::I64Ne,
+                            _ => unreachable!("overflow fusion requires an overflow guard"),
+                        };
+                        apply_cmp(sink, success);
+                        sink.br_if(1);
+                    },
+                );
+                return OvfFlag::FusedEmitted;
             }
+
+            sink.block(BlockType::Result(ValType::I32));
+            sink.block(BlockType::Empty);
+            emit_not_signed32(sink, value_types, op.arg(0).to_opref());
+            sink.br_if(0);
+            emit_not_signed32(sink, value_types, op.arg(1).to_opref());
+            sink.br_if(0);
+            sink.i32_const(0);
+            sink.br(1);
+            sink.end();
+            emit_mul_ovf_high_and_sign(sink, value_types, op, value_local_count, result_local);
+            apply_cmp(sink, CmpOp::I64Ne);
+            sink.end();
             sink.i64_extend_i32_u();
             sink.local_set(ovf_flag_local);
             return OvfFlag::InLocal;
@@ -13864,6 +14437,387 @@ mod tests {
         let _cpu = cpu();
         assert_eq!(aligned_varsize_frame_bump(20), Some(24));
         assert_eq!(aligned_varsize_frame_bump(0xffff_fffc), None);
+    }
+
+    #[test]
+    fn site_map_marks_a_value_at_the_first_collecting_site_after_def() {
+        // `get_gcmap` at site S names `site_live_homes`. `emit_store_site_homes`
+        // writes `site_store_homes ⊆ site_live_homes` (`_sync_var_to_stack` /
+        // `before_call`). A producer is dated at the first collecting site
+        // after its def, so a value defined between two sites and live across
+        // the second is marked at the second and not at the first.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let first = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        first.pos().set(OpRef::ref_op(1));
+        let second = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        second.pos().set(OpRef::ref_op(2));
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+        let ops = vec![first, second, finish];
+        assert!(collecting_site(&ops[0]));
+        assert!(collecting_site(&ops[1]));
+        assert!(!collecting_site(&ops[2]));
+        assert!(!collecting_site(&Op::new(OpCode::Jump, &[])));
+        let inputargs: &[InputArgRc] = &[];
+        let liveness = HomeLiveness::collect_with_regions(inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(inputargs, &ops, &[]);
+        assert_eq!(store_at.threshold(1), 1);
+        assert_eq!(store_at.threshold(2), i32::MAX);
+        let ref_homes = RefHomes::collect(inputargs, &ops, true, &[], &[]);
+        let h1 = ref_homes
+            .home(OpRef::ref_op(1))
+            .expect("r1 lives across the second malloc");
+        assert!(ref_homes.home(OpRef::ref_op(2)).is_none());
+        let at_first = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 0);
+        let at_second = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        assert!(
+            at_first.is_empty(),
+            "the first site must not mark a home written only at the second: {at_first:?}"
+        );
+        assert_eq!(at_second, vec![(1, h1)]);
+    }
+
+    #[test]
+    fn site_map_marks_a_label_arg_at_the_first_collecting_site_after_label() {
+        // JUMP fall-through skips the resume loader, so a LABEL-arg home
+        // holds the pre-JUMP value until the first collecting site after
+        // that LABEL (`before_call` / `_sync_var_to_stack`). Dating at 0
+        // (entry loader) would claim the home is already stored between
+        // LABEL and that site. Per-LABEL dating puts the arg in the map
+        // at the first collecting site, which is also where
+        // `emit_store_site_homes` writes it.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let label = Op::new(OpCode::Label, &[rb(p0)]);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+        let ops = vec![label, malloc, finish];
+        assert!(collecting_site(&ops[1]));
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let liveness = HomeLiveness::collect_with_regions(&inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(&inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(0),
+            0,
+            "entry loader still dates inputs at 0"
+        );
+        assert!(
+            !store_at.stored_before(0, 0),
+            "the LABEL-arg home is not stored on JUMP fall-through at the LABEL"
+        );
+        assert!(
+            store_at.stored_before(0, 1),
+            "the first collecting site after LABEL stores the LABEL arg"
+        );
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let at_label = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 0);
+        let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        assert!(
+            at_label.is_empty(),
+            "LABEL is not a collecting site: {at_label:?}"
+        );
+        assert_eq!(
+            at_malloc,
+            vec![(0, h0)],
+            "the malloc site map names the LABEL arg that site stores"
+        );
+    }
+
+    #[test]
+    fn site_map_skips_check_memory_error_between_def_and_collect() {
+        // CheckMemoryError sits in the CALL range and has no descr, so
+        // call_can_collect is true, but the arm is an inline null test, not
+        // a safepoint (`assembler.py` genop_discard_check_memory_error).
+        // Dating and the interned map must skip it and use the next real
+        // collecting site (CallMayForceN here).
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let check = Op::new(OpCode::CheckMemoryError, &[rb(OpRef::ref_op(1))]);
+        let force = Op::new(
+            OpCode::CallMayForceN,
+            &[rb(OpRef::const_int(2)), rb(OpRef::ref_op(1))],
+        );
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+        let ops = vec![malloc, check, force, finish];
+        assert!(collecting_site(&ops[0]));
+        assert!(!collecting_site(&ops[1]));
+        assert!(collecting_site(&ops[2]));
+        assert!(!collecting_site(&Op::new(OpCode::RecordKnownResult, &[])));
+        let inputargs: &[InputArgRc] = &[];
+        let liveness = HomeLiveness::collect_with_regions(inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(1),
+            2,
+            "r1 is dated at CallMayForceN, not at CheckMemoryError"
+        );
+        assert!(
+            !store_at.stored_before(1, 1),
+            "CheckMemoryError does not store r1"
+        );
+        assert!(
+            store_at.stored_before(1, 2),
+            "CallMayForceN is the first collecting site after def"
+        );
+        let ref_homes = RefHomes::collect(inputargs, &ops, true, &[], &[]);
+        let h1 = ref_homes
+            .home(OpRef::ref_op(1))
+            .expect("r1 lives across CallMayForceN");
+        let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        let at_force = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
+        assert!(
+            at_check.is_empty(),
+            "CheckMemoryError must intern no map: {at_check:?}"
+        );
+        assert_eq!(at_force, vec![(1, h1)]);
+    }
+
+    #[test]
+    fn site_map_skips_check_memory_error_between_label_and_collect() {
+        // JUMP fall-through skips the resume loader. A CheckMemoryError
+        // between LABEL and the first malloc is not that malloc's
+        // `before_call` store, so the LABEL overlay must date at the malloc.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let label = Op::new(OpCode::Label, &[rb(p0)]);
+        let check = Op::new(OpCode::CheckMemoryError, &[rb(OpRef::const_int(1))]);
+        let malloc = Op::new(OpCode::CallMallocNursery, &[rb(OpRef::const_int(32))]);
+        malloc.pos().set(OpRef::ref_op(1));
+        let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+        let ops = vec![label, check, malloc, finish];
+        assert!(!collecting_site(&ops[1]));
+        assert!(collecting_site(&ops[2]));
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let liveness = HomeLiveness::collect_with_regions(&inputargs, &ops, &[]);
+        let store_at = HomeStoreAt::build(&inputargs, &ops, &[]);
+        assert_eq!(
+            store_at.threshold(0),
+            0,
+            "entry loader still dates inputs at 0"
+        );
+        assert!(
+            !store_at.stored_before(0, 1),
+            "CheckMemoryError is not the first collecting site after LABEL"
+        );
+        assert!(
+            store_at.stored_before(0, 2),
+            "the malloc after CheckMemoryError stores the LABEL arg"
+        );
+        let ref_homes = RefHomes::collect(&inputargs, &ops, true, &[], &[]);
+        let h0 = ref_homes.home(p0).expect("p0 lives across the malloc");
+        let at_check = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 1);
+        let at_malloc = site_live_homes(&ref_homes, &liveness, &store_at, &ops, &[], 2);
+        assert!(
+            at_check.is_empty(),
+            "CheckMemoryError must intern no map: {at_check:?}"
+        );
+        assert_eq!(
+            at_malloc,
+            vec![(0, h0)],
+            "the malloc site map names the LABEL arg that site stores"
+        );
+    }
+
+    fn force_call_op(pos: u32, arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let call = Op::new(
+            OpCode::CallMayForceI,
+            &[bound_operand_from_opref(OpRef::const_int(42), arena)],
+        );
+        call.pos().set(OpRef::int_op(pos));
+        call
+    }
+
+    fn malloc_op(pos: u32, arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let op = Op::new(
+            OpCode::CallMallocNursery,
+            &[bound_operand_from_opref(OpRef::const_int(32), arena)],
+        );
+        op.pos().set(OpRef::ref_op(pos));
+        op
+    }
+
+    fn live_and_store_homes(
+        inputargs: &[InputArgRc],
+        ops: &[Op],
+        regions: &[InlinedRegionSpan],
+        nursery: bool,
+    ) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
+        let liveness = HomeLiveness::collect_with_regions(inputargs, ops, regions);
+        let store_at = HomeStoreAt::build(inputargs, ops, regions);
+        let ref_homes = RefHomes::collect(inputargs, ops, true, &[], regions);
+        let mut site_homes = Vec::with_capacity(ops.len());
+        for at in 0..ops.len() {
+            if collecting_site(&ops[at]) {
+                site_homes.push(site_live_homes(
+                    &ref_homes, &liveness, &store_at, ops, regions, at,
+                ));
+            } else {
+                site_homes.push(Vec::new());
+            }
+        }
+        let num_vars = collect_guards_and_vars(inputargs, ops).1;
+        let value_types = ValueLocals::collect(inputargs, ops, num_vars, 1);
+        let store = build_site_store_homes(ops, &site_homes, regions, &value_types, nursery);
+        (site_homes, store)
+    }
+
+    #[test]
+    fn site_store_homes_skips_a_ref_already_stored_on_the_straight_line() {
+        // Two unconditional CallMayForce sites, input Ref live across both.
+        // `_sync_var_to_stack` / `before_call`: the second site's gcmap still
+        // names the home; only the STORE is skipped.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            force_call_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], false);
+        assert_eq!(live[0].len(), 1, "p0 is site-live at the first call");
+        assert_eq!(
+            live[1], live[0],
+            "gcmap/reload set is unchanged at the second call"
+        );
+        assert_eq!(store[0], live[0], "the first unconditional site stores p0");
+        assert!(
+            store[1].is_empty(),
+            "the second site skips the already-clean home: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_malloc_overflow_does_not_make_a_home_clean() {
+        // Call, inlined malloc (overflow arm only), call. p0 is clean from
+        // the first call so the second skips it; the malloc result is born
+        // after the first call and is stored at the second.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let r2 = OpRef::ref_op(2);
+        let ops = vec![
+            force_call_op(1, &arena),
+            malloc_op(2, &arena),
+            force_call_op(3, &arena),
+            Op::new(OpCode::Finish, &[rb(p0), rb(r2)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        assert!(
+            !site_store_runs_unconditionally(&ops[1], true),
+            "inlined CallMallocNursery stores only on the overflow arm"
+        );
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], true);
+        let p0_pair = live[0][0];
+        assert_eq!(store[0], vec![p0_pair]);
+        assert!(
+            !store[1].contains(&p0_pair),
+            "overflow arm may skip a home already clean from the first call"
+        );
+        assert!(
+            live[2].contains(&p0_pair),
+            "the second call's gcmap still marks p0"
+        );
+        assert!(
+            !store[2].contains(&p0_pair),
+            "p0 stays clean across the conditional malloc: {store:?}"
+        );
+        let r2_pair = live[2]
+            .iter()
+            .copied()
+            .find(|&(raw, _)| raw == 2)
+            .expect("r2 is site-live at the second call");
+        assert!(
+            store[2].contains(&r2_pair),
+            "r2 is defined after the first call and must be stored at the second: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_label_ends_the_scope_for_every_value() {
+        // A LABEL with no args still ends the clean scope (JUMP fall-through
+        // rebinds label args; dating already treats a LABEL as a rebinding
+        // point). Simplest safe rule: every value, not just the args.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            Op::new(OpCode::Label, &[]),
+            force_call_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let (live, store) = live_and_store_homes(&inputargs, &ops, &[], false);
+        assert_eq!(live[0].len(), 1);
+        assert_eq!(live[2], live[0]);
+        assert_eq!(store[0], live[0]);
+        assert_eq!(
+            store[2], live[2],
+            "the call after LABEL stores p0 again: {store:?}"
+        );
+    }
+
+    #[test]
+    fn site_store_homes_region_start_ends_the_scope() {
+        // An inlined region is a separate entry: the region move writes
+        // locals only, so a region start drops every clean pair even when
+        // `site_live_homes` still names the same (raw, h) at both sites.
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let p0 = OpRef::input_arg_ref(0);
+        let ops = vec![
+            force_call_op(1, &arena),
+            malloc_op(2, &arena),
+            Op::new(OpCode::Finish, &[rb(p0)]),
+        ];
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let num_vars = collect_guards_and_vars(&inputargs, &ops).1;
+        let value_types = ValueLocals::collect(&inputargs, &ops, num_vars, 1);
+        let pair = (0, 0);
+        let site_homes = vec![vec![pair], vec![pair], Vec::new()];
+        let without = build_site_store_homes(&ops, &site_homes, &[], &value_types, false);
+        assert_eq!(without[0], vec![pair]);
+        assert!(
+            without[1].is_empty(),
+            "without a region the second site skips the clean home"
+        );
+        let regions = [InlinedRegionSpan {
+            ops_start: 1,
+            inputarg_ids: vec![0],
+        }];
+        let with = build_site_store_homes(&ops, &site_homes, &regions, &value_types, false);
+        assert_eq!(with[0], vec![pair]);
+        assert_eq!(
+            with[1],
+            vec![pair],
+            "a region live-in is stored at the first in-region site"
+        );
     }
 
     #[test]
@@ -14473,8 +15427,9 @@ mod tests {
 
     /// A guard exit that jumps into a merged region counts only the frames its
     /// own emission opened. A conditional guard branches from inside its
-    /// failing `if`; `GUARD_ALWAYS_FAILS` and `FINISH` branch at statement
-    /// level, and charging them for an `if` they never open would send the
+    /// failing `if` (or GuardNonnullClass's `$ok` block, the same one
+    /// enclosing frame); `GUARD_ALWAYS_FAILS` and `FINISH` branch at statement
+    /// level, and charging them for a frame they never open would send the
     /// branch to the enclosing `loop` instead of the region's block.
     #[test]
     fn inline_region_br_depth_counts_only_the_frames_the_caller_opened() {

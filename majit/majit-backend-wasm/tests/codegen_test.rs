@@ -163,8 +163,7 @@ fn stat_value(stderr: &str, name: &str) -> u64 {
 /// bump leaves `jf_gcmap` unset. Expected `memory.fill`s are the entry
 /// home clear of marked slots, leftover `NEW_ARRAY_CLEAR` ZERO_ARRAY,
 /// and rewriter `ZeroArray` payload zeros of a freshly allocated Python
-/// array. The CA caller nulls the callee home range with an inline
-/// `i64.store` loop (`emit_clear_reserved_homes`); a historical
+/// array. The CA arm no longer clears reserved homes; a historical
 /// `memory.fill` of `home_slots << 3` is still classified here if a
 /// dump still emits one.
 #[track_caller]
@@ -200,13 +199,13 @@ fn assert_no_call_assembler_frame_fill(stderr: &str) {
             && lines[index - 3].starts_with("local.get ")
             && lines[index - 2] == "i32.const 0"
             && lines[index - 1].starts_with("i32.const ");
-        // Historical `emit_clear_reserved_homes` `memory.fill`: size =
-        // home_slots << 3, skipped when zero; dest = frame +
-        // FIRST_ITEM_OFFSET + home_slot_base (the guest's wasm32 offset, not
-        // this host's). The three `local.get` of the dispatch-entry pointer
-        // must name the same local, the loads must be the snapshot home
-        // fields, and the fill length must be the local the size was teed
-        // into. Current emission is an `i64.store` loop, not a fill.
+        // Historical CA reserved-home `memory.fill`: size = home_slots << 3,
+        // skipped when zero; dest = frame + FIRST_ITEM_OFFSET +
+        // home_slot_base (the guest's wasm32 offset, not this host's). The
+        // three `local.get` of the dispatch-entry pointer must name the
+        // same local, the loads must be the snapshot home fields, and the
+        // fill length must be the local the size was teed into. The CA arm
+        // no longer emits this fill or an `i64.store` substitute.
         let ca_target = lines[index.saturating_sub(16)]
             .strip_prefix("local.get ")
             .filter(|s| !s.is_empty());
@@ -298,8 +297,8 @@ memory.fill
 #[test]
 fn call_assembler_home_range_fill_is_not_a_frame_refill() {
     // Historical CA home-range `memory.fill` shape, still classified as
-    // allowed if a dump emits it. Current `emit_clear_reserved_homes` uses
-    // an `i64.store` loop (see `call_assembler_clear_reserved_homes_uses_i64_store_loop`).
+    // allowed if a dump emits it. The CA arm no longer clears reserved
+    // homes (see `call_assembler_does_not_clear_reserved_homes`).
     assert_no_call_assembler_frame_fill(
         "\
 local.get 267
@@ -924,6 +923,19 @@ fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> 
     let op = Op::new(opcode, &bx);
     op.pos().set(pos);
     op
+}
+
+fn collecting_may_force_i(pos: OpRef, func: i64, arena: &CompileArena) -> Op {
+    let call = make_op(OpCode::CallMayForceI, &[OpRef::const_int(func)], pos, arena);
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    call
 }
 
 use majit_ir::forwarding::bound_operand_from_opref;
@@ -1748,6 +1760,43 @@ fn guard_exit_one_home_stays_inline() {
     assert!(!body_has_loop(&bodies[0]));
 }
 
+/// A homed Ref failarg is spilled from its wasm local (`emit_resolve`), not
+/// from `i64.load` of the home. x86 `regalloc.py` `locs_for_fail` /
+/// `assembler.py` `_build_failure_recovery` / `genop_guard_*` read failargs
+/// from their current locations. The collecting call still reloads the home
+/// into the local; the guard-exit store must not load that offset again.
+#[test]
+fn homed_ref_failarg_resolves_from_the_local() {
+    let bytes = guard_exit_module(1, true, 0);
+    validate_wasm(&bytes);
+    let frame = codegen::FrameGeometry::compact(8, 4, 0, 0);
+    let home = frame.home_ofs(0);
+    let spill = frame.spill_slot_ofs(0);
+    let bodies = code_bodies(&bytes);
+    assert_eq!(bodies.len(), 1, "exit_table_base 0 keeps the exit inline");
+    let ops = &bodies[0];
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == spill
+        )),
+        "the inline exit spills the homed failarg"
+    );
+    let home_then_spill = ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Load { memarg: load },
+                wasmparser::Operator::I64Store { memarg: store }
+            ) if load.offset == home && store.offset == spill
+        )
+    });
+    assert!(
+        !home_then_spill,
+        "the guard-exit path must not i64.load the homed failarg at {home}"
+    );
+}
+
 #[test]
 fn guard_exit_home_loads_outline_past_the_fixed_cost() {
     // 24 * 12 = 288, past the helper's fixed cost of 160.
@@ -2163,39 +2212,89 @@ fn test_int_mul_ovf_fuses_its_adjacent_overflow_guard() {
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
-    let (mut widened, mut i32_result_blocks) = (0usize, 0usize);
+    let (mut widened, mut i32_result_blocks, mut i32_and, mut br_if0, mut br_if1, mut br2) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut seq = Vec::new();
     count_operators(&bytes, |op| match op {
         wasmparser::Operator::I64ExtendI32U => widened += 1,
         wasmparser::Operator::If {
             blockty: wasmparser::BlockType::Type(wasmparser::ValType::I32),
         } => i32_result_blocks += 1,
+        wasmparser::Operator::I32And => i32_and += 1,
+        wasmparser::Operator::I64Ne => seq.push("ne"),
+        wasmparser::Operator::I64Eq => seq.push("eq"),
+        wasmparser::Operator::I64Extend32S => seq.push("extend32"),
+        wasmparser::Operator::BrIf { relative_depth } => {
+            seq.push(if *relative_depth == 0 {
+                br_if0 += 1;
+                "br_if0"
+            } else if *relative_depth == 1 {
+                br_if1 += 1;
+                "br_if1"
+            } else {
+                "br_if"
+            });
+        }
+        wasmparser::Operator::Br { relative_depth } if *relative_depth == 2 => {
+            br2 += 1;
+            seq.push("br2");
+        }
         _ => {}
     });
-    // Both arms of the signed-32 split answer the same one-bit predicate, so
-    // the block yields it and the guard reads it off the stack -- the shape the
-    // add and sub forms already take, and the one every sibling backend takes
-    // by publishing a condition code instead of a stored flag.
-    assert_eq!(i32_result_blocks, 1, "the split yields the guard predicate");
+    // Fit tests are `i64.ne(extend32_s x, x)` + `br_if $slow`, then `br $ok`
+    // when both fit. Cranelift lowers that to `cmp`/`b.ne` instead of
+    // materializing `cset eq` + `and` + `if (result i32)`.
+    assert_eq!(
+        i32_result_blocks, 0,
+        "fused mul must not yield an i32 if-result: {seq:?}"
+    );
+    assert_eq!(
+        i32_and, 0,
+        "fused mul must not AND the two fit bits: {seq:?}"
+    );
     assert_eq!(
         widened, 0,
         "a fused predicate never widens into a flag local"
+    );
+    assert!(
+        br_if0 >= 2 && br2 == 1 && br_if1 >= 1,
+        "signed-32 miss -> $slow, both-fit -> $ok, slow success -> $ok: {seq:?}"
+    );
+    let extend = seq.iter().position(|s| *s == "extend32").expect("fit test");
+    assert!(
+        seq[extend..]
+            .windows(3)
+            .any(|w| w == ["extend32", "ne", "br_if0"]),
+        "each fit test is extend32_s + ne + br_if 0: {seq:?}"
     );
 }
 
 #[test]
 fn test_int_mul_ovf_guard_overflow_inverts_on_both_split_arms() {
     // `GuardOverflow` fails when the multiply did NOT overflow, so the fused
-    // predicate is the inverse of `GuardNoOverflow`'s on both arms of the
-    // signed-32 split: the constant the fast arm yields flips, and the
-    // full-width arm's sign-word comparison flips with it.
-    for (a, b) in [(6_i64, 7_i64), (i32::MAX as i64 + 1, 2)] {
+    // fast path (both operands signed-32) branches to `$fail` and the slow
+    // arm's sign-word comparison is the inverse of `GuardNoOverflow`.
+    for (a, b) in [
+        (6_i64, 7_i64),
+        (i32::MAX as i64, i32::MAX as i64),
+        (i32::MIN as i64, i32::MIN as i64),
+        (i64::MIN, 1),
+        (3_037_000_499, 3_037_000_499),
+        (i32::MAX as i64 + 1, 2),
+    ] {
         assert_eq!(
             execute_ovf_trace_with_guard(OpCode::IntMulOvf, OpCode::GuardOverflow, a, b).0,
             0,
             "{a} * {b} does not overflow, so GuardOverflow exits"
         );
     }
-    for (a, b) in [(i64::MIN, -1_i64), (1_i64 << 62, 3)] {
+    for (a, b) in [
+        (i64::MIN, -1_i64),
+        (-1_i64, i64::MIN),
+        (1_i64 << 32, 1_i64 << 31),
+        (3_037_000_500, 3_037_000_500),
+        (1_i64 << 62, 3),
+    ] {
         assert_eq!(
             execute_ovf_trace_with_guard(OpCode::IntMulOvf, OpCode::GuardOverflow, a, b).0,
             1,
@@ -2206,27 +2305,46 @@ fn test_int_mul_ovf_guard_overflow_inverts_on_both_split_arms() {
 
 #[test]
 fn test_int_mul_ovf_guards_overflow() {
+    // Fast arm (both operands fit i32) cannot overflow i64. Slow arm covers
+    // every pair outside that domain, including i64::MIN * ±1 and products
+    // that fit i64 only after the software smulhi path.
     for (a, b, expected) in [
         (6, 7, 42),
         (-9, -7, 63),
-        (i32::MIN as i64, i32::MIN as i64, 1_i64 << 62),
         (
             i32::MAX as i64,
             i32::MAX as i64,
             (i32::MAX as i64) * (i32::MAX as i64),
         ),
+        (i32::MIN as i64, i32::MIN as i64, 1_i64 << 62),
         (i64::MIN, 1, i64::MIN),
         (i32::MAX as i64 + 1, 2, 1_i64 << 32),
+        (
+            3_037_000_499,
+            3_037_000_499,
+            3_037_000_499i64 * 3_037_000_499,
+        ),
     ] {
-        assert_eq!(execute_ovf_trace(OpCode::IntMulOvf, a, b), (1, expected));
+        assert_eq!(
+            execute_ovf_trace(OpCode::IntMulOvf, a, b),
+            (1, expected),
+            "{a} * {b} must take GuardNoOverflow"
+        );
     }
     for (a, b) in [
+        (1_i64 << 32, 1_i64 << 31),
         (i64::MIN, -1),
+        (-1, i64::MIN),
+        (3_037_000_500, 3_037_000_500),
         (i64::MAX, 2),
         (1_i64 << 62, 3),
         (i32::MAX as i64 + 1, 1_i64 << 32),
     ] {
-        assert_eq!(execute_ovf_trace(OpCode::IntMulOvf, a, b).0, 0);
+        assert_eq!(
+            execute_ovf_trace(OpCode::IntMulOvf, a, b).0,
+            0,
+            "{a} * {b} must overflow"
+        );
     }
 }
 
@@ -2272,6 +2390,43 @@ fn test_int_mul_ovf_emits_signed32_fast_path_and_full_width_fallback() {
         i64_mul > 1,
         "the software full-width overflow fallback must remain in the module"
     );
+}
+
+#[test]
+fn test_int_mul_ovf_unpaired_fit_test_is_br_if_not_if_result() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = vec![
+        make_op(
+            OpCode::IntMulOvf,
+            &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            OpRef::int_op(2),
+            &arena,
+        ),
+        Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
+    ];
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&bytes);
+
+    let (mut i32_result_if, mut i32_and, mut br_if) = (0usize, 0usize, 0usize);
+    count_operators(&bytes, |op| match op {
+        wasmparser::Operator::If {
+            blockty: wasmparser::BlockType::Type(wasmparser::ValType::I32),
+        } => i32_result_if += 1,
+        wasmparser::Operator::I32And => i32_and += 1,
+        wasmparser::Operator::BrIf { .. } => br_if += 1,
+        _ => {}
+    });
+    assert_eq!(
+        i32_result_if, 0,
+        "unpaired mul must not use if (result i32)"
+    );
+    assert_eq!(i32_and, 0, "unpaired mul must not AND the two fit bits");
+    assert!(br_if >= 2, "each operand's signed-32 miss is a br_if");
 }
 
 /// Each guard spills its own fail arguments before it branches to the shared
@@ -3190,11 +3345,13 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
     );
 }
 
-/// `emit_clear_reserved_homes` zeros `[object + FIRST_ITEM_OFFSET +
-/// home_slot_base, + home_slots*8)` with an `i64.store` loop, not
-/// `memory.fill`.
+/// CALL_ASSEMBLER does not zero the callee reserved-home range.
+/// Precise `site_live_homes` maps name only homes stored at or before
+/// the site, and `jitframe_trace` walks `jf_gcmap` only, so dirty
+/// recycled-nursery bytes in unwritten homes are never traced.
+/// `_call_assembler_emit_call` does not clear them either.
 #[test]
-fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
+fn call_assembler_does_not_clear_reserved_homes() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let token = test_ca_token();
@@ -3255,7 +3412,7 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
         arena: std::rc::Rc::clone(&arena),
     };
     let bytes = codegen::build_wasm_module(&inputs)
-        .expect("CALL_ASSEMBLER home clear should compile")
+        .expect("CALL_ASSEMBLER without a home clear should compile")
         .0;
     validate_wasm(&bytes);
 
@@ -3276,10 +3433,12 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
     let mut saw_lt_u = false;
     let mut saw_br_if = false;
     let mut fill_in_clear = false;
+    let mut loaded_home_slots = false;
     count_operators(&bytes, |op| {
         if scan != Scan::InClear {
             match op {
                 wasmparser::Operator::I32Load { memarg } if memarg.offset == home_slots_ofs => {
+                    loaded_home_slots = true;
                     scan = Scan::AfterSlotsLoad;
                 }
                 wasmparser::Operator::I32Const { value: 3 } if scan == Scan::AfterSlotsLoad => {
@@ -3321,15 +3480,170 @@ fn call_assembler_clear_reserved_homes_uses_i64_store_loop() {
             _ => {}
         }
     });
-    assert!(saw_clear, "CA arm must emit emit_clear_reserved_homes");
     assert!(
-        !fill_in_clear,
-        "emit_clear_reserved_homes must not memory.fill"
+        !loaded_home_slots,
+        "CA arm must not load WASM_CA_TARGET_HOME_SLOTS_OFS"
     );
     assert!(
-        saw_loop && saw_i64_store && saw_step_8 && saw_lt_u && saw_br_if,
-        "emit_clear_reserved_homes must be an i64.store loop (loop={saw_loop} store={saw_i64_store} step8={saw_step_8} lt_u={saw_lt_u} br_if={saw_br_if})"
+        !saw_clear && !fill_in_clear,
+        "CA arm must not clear reserved homes (clear={saw_clear} fill={fill_in_clear})"
     );
+    assert!(
+        !(saw_loop && saw_i64_store && saw_step_8 && saw_lt_u && saw_br_if),
+        "CA arm must not emit the former i64.store zero loop"
+    );
+}
+
+fn gcmap_marks_item(map: &[usize], item_index: usize) -> bool {
+    if map.is_empty() {
+        return false;
+    }
+    let nwords = map[0];
+    let bits = std::mem::size_of::<usize>() * 8;
+    let word = item_index / bits;
+    if word >= nwords {
+        return false;
+    }
+    map.get(1 + word)
+        .is_some_and(|w| w & (1usize << (item_index % bits)) != 0)
+}
+
+/// A callee-shaped module collects at its first site with reserved homes
+/// it has not stored yet. The map it publishes (`emit_push_site` /
+/// `site_live_homes`) names only the home the entry loader stored; dirty
+/// words in the unstored range are unmarked, so `jitframe_trace` does
+/// not visit them.
+#[test]
+fn callee_first_site_map_does_not_trace_unstored_homes() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let r1 = OpRef::ref_op(1);
+    let ops = vec![
+        call_malloc_nursery(1, 32, &arena),
+        call_malloc_nursery(2, 32, &arena),
+        Op::new(OpCode::Finish, &[rb(p0), rb(r1)]),
+    ];
+    let reserved = 4usize;
+    let mut inputs = inline_region_inputs(
+        &[InputArg::from_type_rc(Type::Ref, 0)],
+        ops,
+        vec![],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.frame = codegen::FrameGeometry::compact(5, reserved, 0, 0);
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.ca.compute_home_gcmap = true;
+    let frame = inputs.frame;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(
+        homes, 2,
+        "the input and the first malloc result each cross a later site"
+    );
+    validate_wasm(&bytes);
+
+    const LIVE: i64 = 0x4000;
+    const DEAD: i64 = 0xDEAD;
+    let items = majit_backend::jitframe::FIRST_ITEM_OFFSET;
+    let sign = majit_backend::jitframe::SIZEOFSIGNED;
+    let home_addrs: Vec<usize> = (0..reserved)
+        .map(|h| items + frame.home_ofs(h as u64) as usize)
+        .collect();
+    let home_items: Vec<usize> = (0..reserved)
+        .map(|h| frame.home_ofs(h as u64) as usize / sign)
+        .collect();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, 0usize);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let home_addrs_h = home_addrs.clone();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, usize>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let n = *caller.data();
+            if n == 0 {
+                let mut word = vec![0u8; sign];
+                memory
+                    .read(
+                        &caller,
+                        majit_backend::jitframe::JF_GCMAP_OFS as usize,
+                        &mut word,
+                    )
+                    .unwrap();
+                let gcmap = if sign == 4 {
+                    u32::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                } else {
+                    u64::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                };
+                let map: &[usize] = if gcmap == 0 {
+                    &[]
+                } else {
+                    // Direct `build_wasm_module` parks via `Box::into_raw`.
+                    unsafe {
+                        let p = gcmap as *const usize;
+                        std::slice::from_raw_parts(p, 1 + *p)
+                    }
+                };
+                let mut live_homes = 0usize;
+                for h in 0..reserved {
+                    let mut bits = [0u8; 8];
+                    memory.read(&caller, home_addrs_h[h], &mut bits).unwrap();
+                    let value = i64::from_le_bytes(bits);
+                    let marked = gcmap_marks_item(map, home_items[h]);
+                    if value == LIVE {
+                        live_homes += 1;
+                        assert!(
+                            marked,
+                            "home {h} holds the stored input but the published map does not mark it (gcmap={gcmap:#x})"
+                        );
+                    } else {
+                        assert_eq!(
+                            value, DEAD,
+                            "unstored home {h} must keep its recycled-nursery word"
+                        );
+                        assert!(
+                            !marked,
+                            "unstored home {h} is marked in the published map (gcmap={gcmap:#x})"
+                        );
+                    }
+                }
+                assert_eq!(
+                    live_homes, 1,
+                    "exactly the entry-stored input home is live at the first site"
+                );
+            }
+            *caller.data_mut() = n + 1;
+            0x5000 + n as i64 * 0x1000
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    let write_i64 = |store: &mut Store<usize>, offset: usize, value: i64| {
+        memory.write(store, offset, &value.to_le_bytes()).unwrap();
+    };
+    write_i64(&mut store, items + codegen::FRAME_SLOT_BASE as usize, LIVE);
+    for &addr in &home_addrs {
+        write_i64(&mut store, addr, DEAD);
+    }
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, items as i32)
+        .unwrap();
+    assert_eq!(*store.data(), 2, "both malloc helpers ran");
 }
 
 /// Key-0 nulls only the homes `build_home_gcmap` marks. Frozen
@@ -7657,6 +7971,25 @@ fn i64_store_offsets(bytes: &[u8]) -> Vec<u64> {
     offsets
 }
 
+fn i64_load_offsets(bytes: &[u8]) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut operators = body.get_operators_reader().unwrap();
+            while let Ok(op) = operators.read() {
+                if let wasmparser::Operator::I64Load { memarg } = op {
+                    offsets.push(memarg.offset);
+                }
+            }
+        }
+    }
+    offsets
+}
+
+fn count_ofs(offsets: &[u64], ofs: u64) -> usize {
+    offsets.iter().filter(|&&o| o == ofs).count()
+}
+
 fn i32_consts(bytes: &[u8]) -> Vec<i32> {
     let mut values = Vec::new();
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
@@ -8021,8 +8354,9 @@ fn region_closing_at_a_non_header_label_reenters_and_runs_the_segment() {
 }
 
 /// The same trace with a Ref label arg carried through both LABELs and rebound
-/// by the region's JUMP, so the region's back edge has to refresh a Ref home
-/// exactly as the resume loader does.
+/// by the region's JUMP. The back edge writes locals only; failarg resolve
+/// reads those locals (`regalloc.py` `locs_for_fail`). The next collecting
+/// site stores the home (`before_call` / `_sync_var_to_stack`).
 #[test]
 fn region_closing_at_a_non_header_label_carries_a_ref_label_arg() {
     assert_eq!(run_non_header_region_repro(true), (5005, 5004, 5003));
@@ -8123,7 +8457,8 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
     )];
     if with_ref {
         // The region rebinds the Ref label arg to its own live-in copy, so the
-        // back edge must move it AND refresh its home.
+        // back edge must move the local. Homes are stored at the next
+        // collecting site (`before_call` / `_sync_var_to_stack`).
         region_ops.push(make_op(
             OpCode::SameAsR,
             &[OpRef::ref_op(13)],
@@ -9623,7 +9958,8 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
 }
 
 /// A region closing at the loop HEADER must rebind the header LABEL's Ref arg
-/// and refresh its home, exactly as the non-header back edge does.
+/// into its local, exactly as the non-header back edge does. Homes are stored
+/// at the next collecting site (`before_call` / `_sync_var_to_stack`).
 ///
 /// `region_closing_at_a_non_header_label_carries_a_ref_label_arg` threads a Ref
 /// that is already zero on entry, so it cannot tell a preserved Ref from a
@@ -9656,8 +9992,8 @@ fn region_closing_at_the_header_exits_through_its_own_guard() {
 }
 
 /// The shape a real loop-closing bridge actually reaches the merge with: the
-/// region's closing JUMP PERMUTES the header LABEL's args, two Refs whose homes
-/// both have to be refreshed cross the back edge, and the region opens with a
+/// region's closing JUMP PERMUTES the header LABEL's args, two Refs whose
+/// locals both have to move across the back edge, and the region opens with a
 /// guard of an inputarg against an inline `ConstPtr` — the extra guard
 /// `_jump_to_existing_trace` prepends when a bridge closes onto an existing
 /// loop.
@@ -11167,11 +11503,13 @@ fn cond_call_n_reloads_when_effectinfo_cannot_collect() {
     );
 }
 
-/// x86/assembler.py `genop_guard_guard_nonnull_class` guards the class compare
-/// with `CMP(ptr, 1)`; sharing the GUARD_CLASS arm let a NULL receiver be
-/// decided by a read of linear-memory address 0, which on wasm does not trap.
+/// x86/assembler.py `genop_guard_guard_nonnull_class` is `CMP(ptr, 1)`,
+/// forward `JB` to the failure path, then `_cmp_guard_class`. The wasm
+/// shape is `$ok { $fail { eqz br_if 0; load; eq br_if 1 } exit }`: the
+/// class load sits after the null branch, and the exit body is emitted
+/// once.
 #[test]
-fn guard_nonnull_class_also_tests_for_null() {
+fn guard_nonnull_class_branches_on_null_before_the_class_load() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let build = |opcode: OpCode| {
@@ -11187,23 +11525,253 @@ fn guard_nonnull_class_also_tests_for_null() {
         ];
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
-        let (mut eqz, mut ors) = (0, 0);
+        let mut seq = Vec::new();
         count_operators(&bytes, |op| match op {
-            wasmparser::Operator::I64Eqz => eqz += 1,
-            wasmparser::Operator::I32Or => ors += 1,
+            wasmparser::Operator::I64Eqz => seq.push("eqz"),
+            wasmparser::Operator::BrIf { relative_depth } => {
+                seq.push(if *relative_depth == 0 {
+                    "br_if0"
+                } else if *relative_depth == 1 {
+                    "br_if1"
+                } else {
+                    "br_if"
+                });
+            }
+            wasmparser::Operator::I64Load32U { .. } => seq.push("load32"),
+            wasmparser::Operator::I64Eq => seq.push("eq"),
+            wasmparser::Operator::I64Ne => seq.push("ne"),
+            wasmparser::Operator::I32Or => seq.push("or"),
+            wasmparser::Operator::If { .. } => seq.push("if"),
             _ => {}
         });
-        (eqz, ors)
+        seq
     };
+    let class = build(OpCode::GuardClass);
+    assert!(
+        !class.iter().any(|s| *s == "eqz" || *s == "or"),
+        "GUARD_CLASS is the class compare alone: {class:?}"
+    );
+    assert!(
+        class.windows(2).any(|w| w == ["ne", "if"]),
+        "GUARD_CLASS still fails through `if`: {class:?}"
+    );
+
+    let gnc = build(OpCode::GuardNonnullClass);
+    assert!(
+        !gnc.iter().any(|s| *s == "or" || *s == "if"),
+        "GUARD_NONNULL_CLASS must not OR or open an `if`: {gnc:?}"
+    );
+    let eqz = gnc.iter().position(|s| *s == "eqz").expect("null test");
+    let br0 = gnc
+        .iter()
+        .position(|s| *s == "br_if0")
+        .expect("NULL -> $fail");
+    // The entry loader already used `i64.load32_u` for the Ref input.
+    let load = br0
+        + 1
+        + gnc[br0 + 1..]
+            .iter()
+            .position(|s| *s == "load32")
+            .expect("class load after the null branch");
+    let eq = gnc.iter().position(|s| *s == "eq").expect("class match");
+    let br1 = gnc
+        .iter()
+        .position(|s| *s == "br_if1")
+        .expect("match -> $ok");
+    assert!(
+        eqz < br0 && br0 < load && load < eq && eq < br1,
+        "eqz + br_if must precede the class load: {gnc:?}"
+    );
+}
+
+fn gnc_trace_bytes() -> Vec<u8> {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let ops = vec![
+        make_guard(
+            OpCode::GuardNonnullClass,
+            &[OpRef::input_arg_ref(0), OpRef::const_int(0x55)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]),
+    ];
+    let (bytes, _) = build_module(
+        &inputargs,
+        &ops,
+        Some(16),
+        &codegen::GuardGcTypeInfo::default(),
+    );
+    validate_wasm(&bytes);
+    bytes
+}
+
+fn run_gnc_trace(ptr: i64, class_at_off: Option<u32>, poison_at_off: Option<u32>) -> (i64, i64) {
+    const OBJ: usize = 0x100;
+    const OFF: usize = 16;
+    let bytes = gnc_trace_bytes();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).expect("generated trace should compile");
+    let mut store = Store::new(&engine, ());
+    let memory =
+        Memory::new(&mut store, MemoryType::new(1, None)).expect("test memory should allocate");
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &ptr.to_le_bytes(),
+        )
+        .unwrap();
+    if let Some(class) = class_at_off {
+        memory
+            .write(&mut store, OBJ + OFF, &class.to_le_bytes())
+            .unwrap();
+    }
+    if let Some(poison) = poison_at_off {
+        // Address `off` from a NULL pointer. Today's OR-form would load
+        // this word; the skip-the-load shape must not.
+        memory
+            .write(&mut store, OFF, &poison.to_le_bytes())
+            .unwrap();
+    }
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .expect("generated trace should instantiate");
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .expect("generated trace should execute");
+    let mut fail_index = [0; 8];
+    let mut slot0 = [0; 8];
+    memory.read(&store, 0, &mut fail_index).unwrap();
+    memory
+        .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut slot0)
+        .unwrap();
+    (i64::from_le_bytes(fail_index), i64::from_le_bytes(slot0))
+}
+
+/// A GNC on NULL exits the guard without reading `ptr+off`. A wrong class
+/// exits; the matching class falls through to Finish.
+#[test]
+fn guard_nonnull_class_null_wrong_and_matching_class() {
+    const OBJ: i64 = 0x100;
+    const CLASS: u32 = 0x55;
+    let (fail, spilled) = run_gnc_trace(0, None, Some(CLASS));
+    assert_eq!(fail, 0, "NULL must take the guard exit");
+    assert_eq!(spilled, 0, "NULL failarg is the pointer");
+
+    let (fail, spilled) = run_gnc_trace(OBJ, Some(0x11), None);
+    assert_eq!(fail, 0, "a wrong class must take the guard exit");
+    assert_eq!(spilled, OBJ);
+
+    let (fail, spilled) = run_gnc_trace(OBJ, Some(CLASS), None);
+    assert_eq!(fail, 1, "the matching class falls through to Finish");
+    assert_eq!(spilled, OBJ);
+}
+
+/// A GNC source guard of an inlined-bridge region uses the `$ok` enclosing
+/// frame the same way a failing `if` does: NULL enters the region, a
+/// matching class continues in the owner.
+#[test]
+fn guard_nonnull_class_source_of_inlined_bridge() {
+    const OBJ: i64 = 0x100;
+    const CLASS: i64 = 0x55;
+    const OFF: usize = 0;
+
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(10, false);
+    let label = Op::new(OpCode::Label, &[rb(OpRef::input_arg_ref(0))]);
+    label.setdescr(descr.clone());
+    let jump = Op::new(OpCode::Jump, &[rb(OpRef::input_arg_ref(0))]);
+    jump.setdescr(descr);
+    let owner_ops = vec![
+        label,
+        make_guard(
+            OpCode::GuardNonnullClass,
+            &[OpRef::input_arg_ref(0), OpRef::const_int(CLASS)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::const_int(0)],
+            &[OpRef::input_arg_ref(0)],
+            &arena,
+        ),
+        jump,
+    ];
+    let region_finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(10))]);
+    region_finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(10))]);
+    let region_ops = vec![region_finish];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![InputArg::from_type_rc(Type::Ref, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("GNC region merges");
+    validate_wasm(&bytes);
+
+    let run = |ptr: i64, class_word: Option<u32>| {
+        let engine = Engine::default();
+        let module = Module::new(&engine, &bytes).expect("generated trace should compile");
+        let mut store = Store::new(&engine, ());
+        let memory =
+            Memory::new(&mut store, MemoryType::new(1, None)).expect("test memory should allocate");
+        memory
+            .write(
+                &mut store,
+                codegen::FRAME_SLOT_BASE as usize,
+                &ptr.to_le_bytes(),
+            )
+            .unwrap();
+        if let Some(class) = class_word {
+            memory
+                .write(&mut store, ptr as usize + OFF, &class.to_le_bytes())
+                .unwrap();
+        }
+        let mut linker = Linker::new(&engine);
+        linker.define("env", "memory", memory).unwrap();
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .expect("generated trace should instantiate");
+        instance
+            .get_typed_func::<i32, i32>(&store, "trace")
+            .unwrap()
+            .call(&mut store, 0)
+            .expect("generated trace should execute");
+        let mut fail_index = [0; 8];
+        memory.read(&store, 0, &mut fail_index).unwrap();
+        i64::from_le_bytes(fail_index)
+    };
+
     assert_eq!(
-        build(OpCode::GuardClass),
-        (0, 0),
-        "GUARD_CLASS is the class compare alone"
+        run(0, None),
+        2,
+        "NULL GNC must `br` into the region, whose Finish is fail index 2"
     );
     assert_eq!(
-        build(OpCode::GuardNonnullClass),
-        (1, 1),
-        "GUARD_NONNULL_CLASS ors in a null test"
+        run(OBJ, Some(CLASS as u32)),
+        1,
+        "matching class continues in the owner and hits GuardTrue(0)"
     );
 }
 
@@ -12602,6 +13170,455 @@ fn consecutive_allocations_home_and_reload_before_each_collection() {
     }
 }
 
+/// Two `CallMallocNursery` helpers (`nursery = None`). The first result is
+/// live across the second: it is stored from its local immediately before
+/// site 2 (`before_call` / `_sync_var_to_stack`), not at the def. The second
+/// helper therefore sees home 0 already holding the first result.
+#[test]
+fn two_malloc_helpers_store_the_prior_result_from_the_local_at_the_second_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let refs = [OpRef::ref_op(1), OpRef::ref_op(2)];
+    let mut ops: Vec<_> = refs
+        .iter()
+        .map(|&result| call_malloc_nursery(result.raw(), 32, &arena))
+        .collect();
+    ops.push(Op::new(OpCode::Finish, &[rb(refs[0])]));
+    let mut inputs = inline_region_inputs(&[], ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 1, 0, 0);
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    let home_base = inputs.frame.home_ofs(0) as usize;
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(
+        homes, 1,
+        "only the first object crosses the second allocation"
+    );
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 1,
+        "the first result is stored once, at the second site, not at its def"
+    );
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            let home0 = i64::from_le_bytes(bits);
+            if caller.data().is_empty() {
+                assert_eq!(home0, 0, "site 1 does not store its own result");
+            } else {
+                assert_eq!(
+                    home0, 0x4000,
+                    "site 2 stores the first result from its local"
+                );
+                let moved = home0 + 0x100;
+                memory
+                    .write(&mut caller, home_base, &moved.to_le_bytes())
+                    .unwrap();
+                caller.data_mut()[0] = moved;
+            }
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().len(), 2);
+}
+
+/// A Ref defined after the last collecting site and used only as a
+/// `GUARD_NOT_FORCED` failarg is homed, but nothing writes that home. The
+/// inline guard exit spills it from the wasm local (`locs_for_fail`).
+#[test]
+fn ref_defined_after_last_collect_is_not_stored_to_its_home() {
+    use majit_ir::descr::SimpleFieldDescr;
+    use std::sync::Arc;
+
+    let arena = CompileArena::new();
+    let malloc = call_malloc_nursery(1, 32, &arena);
+    let getfield = make_op(
+        OpCode::GetfieldGcR,
+        &[OpRef::ref_op(1)],
+        OpRef::ref_op(2),
+        &arena,
+    );
+    getfield.setdescr(Arc::new(SimpleFieldDescr::new(0, 8, 4, Type::Ref, false)));
+    let guard = make_guard(OpCode::GuardNotForced, &[], &[OpRef::ref_op(2)], &arena);
+    let finish = Op::new(OpCode::Finish, &[]);
+    let ops = vec![malloc, getfield, guard, finish];
+    let homes = codegen::count_ref_homes(&[], &ops);
+    assert_eq!(
+        homes, 1,
+        "the GNF failarg is homed and the malloc result is not"
+    );
+    let force_slots = codegen::frame_force_slots(&[], &ops);
+    let frame = codegen::FrameGeometry::compact(8, homes.max(1), 0, force_slots);
+    let home = frame.home_ofs(0);
+    let spill = frame.spill_slot_ofs(0);
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: vec![],
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers {
+            new_fn_ptr: 1,
+            ..codegen::AllocHelpers::default()
+        },
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_key: 0,
+        frame,
+        ca: codegen::CaParams::default(),
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let (bytes, _, emitted_homes, _) =
+        codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
+    assert_eq!(emitted_homes, 1);
+    validate_wasm(&bytes);
+    assert!(
+        !i64_store_offsets(&bytes).contains(&home),
+        "a Ref never live across a later collect must not be stored to home_ofs {home}"
+    );
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == spill
+        )),
+        "the inline GNF exit spills the failarg from its local"
+    );
+    let home_then_spill = ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Load { memarg: load },
+                wasmparser::Operator::I64Store { memarg: store }
+            ) if load.offset == home && store.offset == spill
+        )
+    });
+    assert!(
+        !home_then_spill,
+        "the guard-exit path must not i64.load the unwritten home at {home}"
+    );
+}
+
+/// True when an `i64.store` at `offset` is immediately followed by `br`.
+/// That was the JUMP LABEL-arg refresh and the inlined-bridge region-move
+/// home store; both now write locals only (`before_call` /
+/// `_sync_var_to_stack` store at the next collecting site).
+fn i64_store_immediately_before_br(ops: &[wasmparser::Operator], offset: u64) -> bool {
+    ops.windows(2).any(|window| {
+        matches!(
+            (&window[0], &window[1]),
+            (
+                wasmparser::Operator::I64Store { memarg },
+                wasmparser::Operator::Br { .. }
+            ) if memarg.offset == offset
+        )
+    })
+}
+
+/// Loop + JUMP that rebinds a Ref LABEL arg, with a collecting
+/// `CallMallocNursery` (`nursery = None`) in the body and the LABEL arg live
+/// across it. Previously asserted a JUMP `i64.store` at `home_ofs` so the
+/// next iteration's helper would see the rebound pointer. That store is gone:
+/// JUMP writes locals only, and the malloc site's `emit_store_site_homes`
+/// publishes the current local (`regalloc.py` `before_call` /
+/// `_sync_var_to_stack` / `get_gcmap`). Iteration 2 of the helper must see
+/// the iteration-2 value, not iteration 1's.
+#[test]
+fn jump_rebind_of_a_ref_label_arg_is_stored_at_the_next_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(1, false);
+    let p0 = OpRef::input_arg_ref(1);
+    let i0 = OpRef::input_arg_int(0);
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let i1 = make_op(
+        OpCode::IntAdd,
+        &[i0, OpRef::const_int(1)],
+        OpRef::int_op(3),
+        &arena,
+    );
+    let cmp = make_op(
+        OpCode::IntLt,
+        &[OpRef::int_op(3), OpRef::const_int(2)],
+        OpRef::int_op(4),
+        &arena,
+    );
+    let guard = make_guard(
+        OpCode::GuardTrue,
+        &[OpRef::int_op(4)],
+        &[OpRef::int_op(3), p0],
+        &arena,
+    );
+    let jump = Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::ref_op(2))]);
+    jump.setdescr(descr);
+    let ops = vec![label, malloc, i1, cmp, guard, jump];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let home_base = home as usize;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(homes, 1, "only the LABEL arg crosses the malloc");
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 2,
+        "entry loader + the malloc site store the LABEL-arg home; JUMP does not"
+    );
+    let bodies = code_bodies(&bytes);
+    assert!(
+        !i64_store_immediately_before_br(&bodies[0], home),
+        "no i64.store at home_ofs {home} between JUMP's parallel move and the br"
+    );
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &0i64.to_le_bytes(),
+        )
+        .unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize + 8,
+            &0x1000i64.to_le_bytes(),
+        )
+        .unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            let home0 = i64::from_le_bytes(bits);
+            if caller.data().is_empty() {
+                assert_eq!(home0, 0x1000, "iteration 1 stores the entry LABEL arg");
+            } else {
+                assert_eq!(
+                    home0, 0x4000,
+                    "iteration 2 must see the JUMP-rebound value, not iteration 1's"
+                );
+            }
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000, 0x5000]);
+}
+
+/// Inlined-bridge region with a Ref region inputarg live across a collecting
+/// call inside the region. Previously asserted `emit_guard_inline_bridge_move`
+/// stored that home so the helper would see the current pointer. The move
+/// writes locals only; the in-region malloc site stores the home
+/// (`before_call` / `_sync_var_to_stack` / `_build_malloc_slowpath`).
+#[test]
+fn inlined_bridge_region_input_is_stored_at_the_first_in_region_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(2, false);
+    let i0 = OpRef::input_arg_int(0);
+    let p0 = OpRef::input_arg_ref(1);
+    // p0 is a LABEL arg (a semantic phi), not a capture. The failing
+    // guard transfers it into the region as input 11.
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let guard = make_guard(OpCode::GuardTrue, &[i0], &[i0, p0], &arena);
+    let jump = Op::new(OpCode::Jump, &[rb(i0), rb(p0)]);
+    jump.setdescr(descr);
+    let owner_ops = vec![label, guard, jump];
+    let malloc = call_malloc_nursery(12, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(11))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(11))]);
+    let region_ops = vec![malloc, finish];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Int, 10),
+                InputArg::from_type_rc(Type::Ref, 11),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let home_base = home as usize;
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(
+        homes, 1,
+        "the region input lives across the in-region malloc"
+    );
+    validate_wasm(&bytes);
+    let home_stores = i64_store_offsets(&bytes)
+        .into_iter()
+        .filter(|&ofs| ofs == home)
+        .count();
+    assert_eq!(
+        home_stores, 1,
+        "only the in-region malloc stores the region-input home; the move does not"
+    );
+    let bodies = code_bodies(&bytes);
+    assert!(
+        !i64_store_immediately_before_br(&bodies[0], home),
+        "the region move emits no i64.store at home_ofs {home}"
+    );
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize,
+            &0i64.to_le_bytes(),
+        )
+        .unwrap();
+    memory
+        .write(
+            &mut store,
+            codegen::FRAME_SLOT_BASE as usize + 8,
+            &0x1000i64.to_le_bytes(),
+        )
+        .unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let mut bits = [0; 8];
+            memory.read(&caller, home_base, &mut bits).unwrap();
+            assert_eq!(
+                i64::from_le_bytes(bits),
+                0x1000,
+                "the helper must see the current region input, stored at the malloc site"
+            );
+            let result = 0x4000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000]);
+}
+
 fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInputs {
     let mut plain_tids = std::collections::HashSet::new();
     plain_tids.insert(plain_tid);
@@ -12730,6 +13747,50 @@ fn nursery_malloc_arm_stores(bytes: &[u8]) -> (NurseryArmStores, NurseryArmStore
                 None => {}
             }
         }
+    });
+    (slow, fast)
+}
+
+/// `I64Store` offsets in the `CallMallocNursery` overflow `if` (slow) and `else` (fast).
+fn nursery_malloc_arm_i64_store_offsets(bytes: &[u8]) -> (Vec<u64>, Vec<u64>) {
+    let mut slow = Vec::new();
+    let mut fast = Vec::new();
+    let mut pending_overflow = false;
+    let mut depth = 0i32;
+    let mut arm: Option<bool> = None;
+    count_operators(bytes, |op| match op {
+        wasmparser::Operator::I32GtU => pending_overflow = true,
+        wasmparser::Operator::If { .. } if pending_overflow && arm.is_none() => {
+            pending_overflow = false;
+            arm = Some(false);
+            depth = 1;
+        }
+        wasmparser::Operator::If { .. }
+        | wasmparser::Operator::Block { .. }
+        | wasmparser::Operator::Loop { .. }
+            if arm.is_some() =>
+        {
+            pending_overflow = false;
+            depth += 1;
+        }
+        wasmparser::Operator::Else if arm == Some(false) && depth == 1 => {
+            arm = Some(true);
+        }
+        wasmparser::Operator::End if arm.is_some() => {
+            depth -= 1;
+            if depth == 0 {
+                arm = None;
+            }
+        }
+        wasmparser::Operator::I64Store { memarg } => {
+            pending_overflow = false;
+            match arm {
+                Some(false) => slow.push(memarg.offset),
+                Some(true) => fast.push(memarg.offset),
+                None => {}
+            }
+        }
+        _ => pending_overflow = false,
     });
     (slow, fast)
 }
@@ -13568,6 +14629,86 @@ fn call_malloc_nursery_without_tid_store_still_zeros_the_header() {
     );
 }
 
+/// A Ref live across `CallMallocNursery` is stored to its home only on the
+/// overflow then-arm (`_build_malloc_slowpath` `_push_all_regs_to_frame`).
+/// The bump else-arm does not collect and must not grow an extra home store.
+#[test]
+fn call_malloc_nursery_site_home_store_is_overflow_arm_only() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let mut plain_tids = std::collections::HashSet::new();
+    plain_tids.insert(53);
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: vec![
+            InputArg::from_type_rc(Type::Ref, 0),
+            InputArg::from_type_rc(Type::Int, 1),
+        ],
+        arg_producers: codegen::arg_producers(&[malloc.clone(), finish.clone()]),
+        arg_inputargs: codegen::arg_inputargs(&[malloc.clone(), finish.clone()]),
+        ops: vec![malloc, finish],
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers {
+            new_fn_ptr: 0x11,
+            new_array_fn_ptr: 0x22,
+            headerless_fn_ptr: 0x55,
+            threadlocal_fn_ptr: 0x66,
+            fmod_fn_ptr: 0,
+            write_real_errno_fn_ptr: 0x77,
+            read_real_errno_fn_ptr: 0x78,
+        },
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: Some(codegen::NurseryAllocParams {
+            free_addr: 0x1000,
+            top_addr: 0x1004,
+            large_threshold: 4096,
+            plain_tids,
+        }),
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
+        ca: codegen::CaParams::default(),
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let inputs = rewrite_module_inputs(inputs);
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, _, _) =
+        codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
+    validate_wasm(&bytes);
+    let (slow, fast) = nursery_malloc_arm_stores(&bytes);
+    assert_eq!(fast.i32_off0, 1, "one nursery_free bump store: {fast:?}");
+    assert_eq!(
+        fast.i64_off0, 1,
+        "fast path still zeros the header word: {fast:?}"
+    );
+    assert_eq!(fast.i64, 1, "fast path has no extra home store: {fast:?}");
+    let (slow_offs, fast_offs) = nursery_malloc_arm_i64_store_offsets(&bytes);
+    assert!(
+        slow_offs.contains(&home),
+        "overflow then-arm stores the live Ref at home_ofs {home}: {slow_offs:?} {slow:?}"
+    );
+    assert!(
+        !fast_offs.contains(&home),
+        "fast arm must not store home_ofs {home}: {fast_offs:?}"
+    );
+}
+
 #[test]
 fn inline_nursery_new_does_not_fill_payload() {
     let arena = CompileArena::new();
@@ -13704,7 +14845,7 @@ fn call_malloc_nursery_variants_lower() {
     assert_eq!(
         memory_fill_count(&bytes),
         0,
-        "CallMallocNurseryVarsizeFrame leaves home clears to the CA arm"
+        "CallMallocNurseryVarsizeFrame zeros the header word only"
     );
 
     let varsize = make_op(
@@ -13989,6 +15130,461 @@ fn plain_call_before_guard_not_forced_does_not_arm_the_force_descr() {
     assert!(
         stores_force_descr(&may_force),
         "CallMayForce must store jf_force_descr before GuardNotForced"
+    );
+}
+
+/// A Ref live across a collecting residual call is stored to its ordinary
+/// home between the last op before the site and the call (`before_call` /
+/// `_sync_var_to_stack`).
+#[test]
+fn collecting_call_stores_live_ref_home_before_the_call() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let add = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(1), OpRef::const_int(1)],
+        OpRef::int_op(2),
+        &arena,
+    );
+    let call = make_op(
+        OpCode::CallMayForceI,
+        &[OpRef::const_int(42)],
+        OpRef::int_op(3),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let inputargs = [
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = [add, call, finish];
+    let frame =
+        codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(&inputargs, &ops));
+    let home = frame.home_ofs(0);
+    let bytes = build_module_with_write_barrier_target(&inputargs, &ops, 127);
+    validate_wasm(&bytes);
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    let add_at = ops
+        .iter()
+        .rposition(|op| matches!(op, wasmparser::Operator::I64Add))
+        .expect("IntAdd emits i64.add");
+    let call_at = add_at
+        + 1
+        + ops[add_at + 1..]
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    wasmparser::Operator::CallIndirect { .. } | wasmparser::Operator::Call { .. }
+                )
+            })
+            .expect("the residual call follows IntAdd");
+    let stored = ops[add_at + 1..call_at].iter().any(|op| {
+        matches!(
+            op,
+            wasmparser::Operator::I64Store { memarg } if memarg.offset == home
+        )
+    });
+    assert!(
+        stored,
+        "live Ref home_ofs {home} must be stored between IntAdd and the call"
+    );
+}
+
+/// `CallMayForceN` is `VoidOp(_count)`. `skip_raw` must be `result_value_raw`
+/// (None), not `pos().raw()`. `_count` shares the u32 space with a value
+/// box `_index`, so `skip = Some(void_count)` drops a live `RefOp(N)` home
+/// at the pre-call store and the true-void reload (`skip_raw = None`) then
+/// reads that never-written slot — the `call_ex_kwargs_bound_by_name` step-3
+/// guest clobber.
+#[test]
+fn void_force_call_store_does_not_skip_a_live_ref_whose_id_equals_the_void_count() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let malloc = call_malloc_nursery(1, 32, &arena);
+    let call = make_op(
+        OpCode::CallMayForceN,
+        &[OpRef::const_int(2)],
+        OpRef::void_op(1),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Void,
+        false,
+        0,
+        EffectInfo::default(),
+    ));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(1))]);
+    let ops = vec![malloc, call, finish];
+    let homes = codegen::count_ref_homes(&[], &ops);
+    assert_eq!(
+        homes, 1,
+        "the malloc result lives across the void force call"
+    );
+    let force_slots = codegen::frame_force_slots(&[], &ops);
+    let frame = codegen::FrameGeometry::compact(5, homes.max(1), 0, force_slots);
+    let home = frame.home_ofs(0);
+    let home_base = home as usize;
+    let mut inputs = inline_region_inputs(&[], ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = frame;
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    let (bytes, _, emitted_homes, _) =
+        codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    assert_eq!(emitted_homes, 1);
+    validate_wasm(&bytes);
+    let bodies = code_bodies(&bytes);
+    let ops = &bodies[0];
+    let first_home = ops.iter().find_map(|op| match op {
+        wasmparser::Operator::I64Store { memarg } if memarg.offset == home => Some(true),
+        wasmparser::Operator::I64Load { memarg } if memarg.offset == home => Some(false),
+        _ => None,
+    });
+    assert_eq!(
+        first_home,
+        Some(true),
+        "home_ofs {home} must be stored from the malloc local before any reload reads it"
+    );
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, Vec::<i64>::new());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let alloc = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, Vec<i64>>, tid: i64, _size: i64| -> i64 {
+            assert_eq!(tid, 0, "CallMallocNursery slow path stamps tid later");
+            let result = 0x4000 + caller.data().len() as i64 * 0x1000;
+            caller.data_mut().push(result);
+            result
+        },
+    );
+    let void_callee = wasmi::Func::wrap(&mut store, move |caller: wasmi::Caller<'_, Vec<i64>>| {
+        let mut bits = [0; 8];
+        memory.read(&caller, home_base, &mut bits).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(bits),
+            0x4000,
+            "CallMayForceN must store the live malloc result before the call"
+        );
+    });
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 3, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(alloc)).unwrap();
+    table.set(&mut store, 2, Val::from(void_callee)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, 0)
+        .unwrap();
+    assert_eq!(store.data().as_slice(), &[0x4000]);
+    let mut bits = [0; 8];
+    memory
+        .read(&store, codegen::FRAME_SLOT_BASE as usize, &mut bits)
+        .unwrap();
+    assert_eq!(
+        i64::from_le_bytes(bits),
+        0x4000,
+        "FINISH must see the malloc result, not a stale empty home"
+    );
+}
+
+/// Two residual CALLs with one Ref live across both: `_sync_var_to_stack` /
+/// `before_call` store the home once, before the first. The second call's
+/// gcmap still marks it; the local is reloaded after both.
+#[test]
+fn consecutive_collecting_calls_store_a_live_ref_home_once() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+    finish.setfailargs(smallvec![rb(p0)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 1, &arena),
+        collecting_may_force_i(OpRef::int_op(2), 1, &arena),
+        finish,
+    ];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 2, 0, force_slots);
+    inputs.ca.compute_home_gcmap = true;
+    let frame = inputs.frame;
+    let home = frame.home_ofs(0);
+    let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home),
+        2,
+        "entry loader + first call store home_ofs {home}; the second call skips: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home),
+        2,
+        "the local is reloaded after both calls: {loads:?}"
+    );
+
+    const LIVE: i64 = 0x4000;
+    let items = majit_backend::jitframe::FIRST_ITEM_OFFSET;
+    let sign = majit_backend::jitframe::SIZEOFSIGNED;
+    let home_item = frame.home_ofs(0) as usize / sign;
+    let engine = Engine::default();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, 0usize);
+    let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let callee = wasmi::Func::wrap(
+        &mut store,
+        move |mut caller: wasmi::Caller<'_, usize>| -> i64 {
+            let n = *caller.data();
+            if n == 1 {
+                let mut word = vec![0u8; sign];
+                memory
+                    .read(
+                        &caller,
+                        majit_backend::jitframe::JF_GCMAP_OFS as usize,
+                        &mut word,
+                    )
+                    .unwrap();
+                let gcmap = if sign == 4 {
+                    u32::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                } else {
+                    u64::from_le_bytes(word.as_slice().try_into().unwrap()) as usize
+                };
+                let map: &[usize] = if gcmap == 0 {
+                    &[]
+                } else {
+                    unsafe {
+                        let p = gcmap as *const usize;
+                        std::slice::from_raw_parts(p, 1 + *p)
+                    }
+                };
+                assert!(
+                    gcmap_marks_item(map, home_item),
+                    "the second call's gcmap must still mark home 0 (gcmap={gcmap:#x})"
+                );
+            }
+            *caller.data_mut() = n + 1;
+            0
+        },
+    );
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 2, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    table.set(&mut store, 1, Val::from(callee)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+    memory
+        .write(
+            &mut store,
+            items + codegen::FRAME_SLOT_BASE as usize,
+            &LIVE.to_le_bytes(),
+        )
+        .unwrap();
+    instance
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, items as i32)
+        .unwrap();
+    assert_eq!(*store.data(), 2, "both residual calls ran");
+}
+
+/// Call, inlined `CallMallocNursery` (overflow arm only), call. p0 is clean
+/// from the first call so the second skips it; a Ref defined after the first
+/// call is stored at the second.
+#[test]
+fn collecting_call_after_inlined_malloc_skips_clean_and_stores_new_ref() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let r2 = OpRef::ref_op(2);
+    let malloc = call_malloc_nursery(2, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(p0), rb(r2)]);
+    finish.setfailargs(smallvec![rb(p0), rb(r2)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 0x33, &arena),
+        malloc,
+        collecting_may_force_i(OpRef::int_op(3), 0x33, &arena),
+        finish,
+    ];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let mut plain_tids = std::collections::HashSet::new();
+    plain_tids.insert(53);
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.alloc.new_fn_ptr = 0x11;
+    inputs.nursery = Some(codegen::NurseryAllocParams {
+        free_addr: 0x1000,
+        top_addr: 0x1004,
+        large_threshold: 4096,
+        plain_tids,
+    });
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, force_slots);
+    let inputs = rewrite_module_inputs(inputs);
+    let home0 = inputs.frame.home_ofs(0);
+    let home1 = inputs.frame.home_ofs(1);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(homes, 2, "p0 and the malloc result each cross a later call");
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home0),
+        2,
+        "p0: entry + first call; malloc overflow and second call skip: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&stores, home1),
+        1,
+        "the malloc result is stored at the second call: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home0),
+        3,
+        "p0 reloads after both residual calls and on the malloc overflow arm: {loads:?}"
+    );
+}
+
+/// A LABEL between two calls ends the clean scope for every value, not just
+/// its args. The home is stored again after the LABEL.
+#[test]
+fn label_between_collecting_calls_stores_the_live_ref_again() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let p0 = OpRef::input_arg_ref(0);
+    let finish = Op::new(OpCode::Finish, &[rb(p0)]);
+    finish.setfailargs(smallvec![rb(p0)]);
+    // p0 is a LABEL arg so it is a phi, not a capture. A no-arg LABEL would
+    // reserve a capture slot the compact frame does not have.
+    let label = Op::new(OpCode::Label, &[rb(p0)]);
+    let ops = vec![
+        collecting_may_force_i(OpRef::int_op(1), 1, &arena),
+        label,
+        collecting_may_force_i(OpRef::int_op(2), 1, &arena),
+        finish,
+    ];
+    let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+    let force_slots = codegen::frame_force_slots(&inputargs, &ops);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
+    inputs.frame = codegen::FrameGeometry::compact(5, 2, 0, force_slots);
+    let home = inputs.frame.home_ofs(0);
+    let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs)).unwrap();
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    let loads = i64_load_offsets(&bytes);
+    let home_stores = count_ofs(&stores, home);
+    assert!(
+        home_stores >= 3,
+        "LABEL ends the clean scope so the next call stores again (entry + first call + after LABEL); got {home_stores} at {home}: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&loads, home),
+        2,
+        "the local is reloaded after both calls: {loads:?}"
+    );
+}
+
+/// Inlined region: a region live-in is stored at the first in-region
+/// collecting site even if a live Ref was stored on the owner before the
+/// region (the region move writes locals only).
+#[test]
+fn inlined_region_live_in_is_stored_after_owner_collecting_site() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let descr = majit_ir::make_loop_target_descr(2, false);
+    let i0 = OpRef::input_arg_int(0);
+    let p0 = OpRef::input_arg_ref(1);
+    let label = Op::new(OpCode::Label, &[rb(i0), rb(p0)]);
+    label.setdescr(descr.clone());
+    let owner_call = collecting_may_force_i(OpRef::int_op(2), 1, &arena);
+    let guard = make_guard(OpCode::GuardTrue, &[i0], &[i0, p0], &arena);
+    let jump = Op::new(OpCode::Jump, &[rb(i0), rb(p0)]);
+    jump.setdescr(descr);
+    let owner_ops = vec![label, owner_call, guard, jump];
+    let malloc = call_malloc_nursery(12, 32, &arena);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(11))]);
+    finish.setfailargs(smallvec![rb(OpRef::ref_op(11))]);
+    let region_ops = vec![malloc, finish];
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Ref, 1),
+    ];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Int, 10),
+                InputArg::from_type_rc(Type::Ref, 11),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.alloc.new_fn_ptr = 1;
+    inputs.nursery = None;
+    inputs.frame = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let inputs = rewrite_module_inputs(inputs);
+    let home0 = inputs.frame.home_ofs(0);
+    let home1 = inputs.frame.home_ofs(1);
+    let (bytes, _, homes, _) = codegen::build_wasm_module(&inputs).unwrap();
+    assert_eq!(
+        homes, 2,
+        "owner p0 crosses the owner call; region input 11 crosses the malloc"
+    );
+    validate_wasm(&bytes);
+    let stores = i64_store_offsets(&bytes);
+    assert_eq!(
+        count_ofs(&stores, home0),
+        2,
+        "owner p0: entry loader + owner call: {stores:?}"
+    );
+    assert_eq!(
+        count_ofs(&stores, home1),
+        1,
+        "region live-in is stored at the first in-region site: {stores:?}"
     );
 }
 

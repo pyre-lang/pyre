@@ -776,8 +776,9 @@ fn guard_fail_args_advanced(
 
 use failguard::{
     CallAssemblerTarget, CompiledWasmLoop, LabelTarget, WasmFailDescr, WasmFrameData, descr_at,
-    ensure_ca_cell, fill_exit_cell, label_target, mark_gnf2_token, publish_label_target,
-    publish_token_target, target_from_token,
+    ensure_ca_cell, fill_exit_cell, label_target, mark_gnf2_token, publish_entry_target,
+    publish_label_target, publish_token_target, target_from_entry, target_from_token,
+    token_ca_cells,
 };
 use majit_backend::{AsmInfo, BackendError, DeadFrame, JitCellToken};
 use majit_gc::GcAllocator;
@@ -7205,7 +7206,9 @@ impl majit_backend::Backend for WasmBackend {
             // Host-buffer frame path, for an embedder that registered no
             // `JitFrame` type id: fail_index at item[0], inputs/outputs at
             // item[1 + i]. A home slot only ever holds null (entry init) or a
-            // valid GcRef (store-on-def), so forwarding is safe. No collection
+            // valid GcRef (`emit_store_site_homes` / entry / LABEL-resume
+            // loader), so
+            // forwarding is safe. No collection
             // moves this buffer; a body reload simply reads the same stack
             // root. The release below is straight-line and the wasm32 build is
             // `panic=abort`, so `glue::execute` cannot unwind past the pop.
@@ -7442,8 +7445,12 @@ impl majit_backend::Backend for WasmBackend {
         new: &JitCellToken,
     ) -> Result<(), BackendError> {
         // `x86/assembler.py` `redirect_call_assembler` copies frame info, then
-        // patches the target at `oldlooptoken._ll_function_addr`. It does not
-        // refuse. The wasm cell is that address; callers already baked it.
+        // JMP-patches the code at `oldlooptoken._ll_function_addr`. A token A
+        // previously redirected to P therefore reaches N after `redirect(P → N)`
+        // (the JMP is transitive). Wasm stores a per-cell snapshot instead of
+        // patchable code. `model.py` `update_frame_info` copies
+        // `old.looptokens_redirected_to` plus `old` into `new`'s chain; every
+        // live alias cell in that chain must receive `new_target`.
         if let (Some(new_clt), Some(old_clt)) =
             (new.compiled_loop_token(), old.compiled_loop_token())
         {
@@ -7463,10 +7470,29 @@ impl majit_backend::Backend for WasmBackend {
                     }
                 }
             }
-            let old_target = target_from_token(old);
-            publish_token_target(old, &new_target);
-            if let Some(old_target) = old_target.as_ref() {
-                transfer_call_assembler_target_activity(old_target, &new_target);
+            let new_cell = new.ll_function_addr();
+            let mut cells =
+                if new.compiled_loop_token().is_some() && old.compiled_loop_token().is_some() {
+                    token_ca_cells(new)
+                } else {
+                    Vec::new()
+                };
+            cells.push(ensure_ca_cell(old));
+            let mut seen: Vec<*const failguard::WasmCaDispatchEntry> = Vec::new();
+            for entry in cells {
+                let ptr = entry as *const failguard::WasmCaDispatchEntry;
+                if new_cell != 0 && ptr as usize == new_cell {
+                    continue;
+                }
+                if seen.iter().any(|&p| p == ptr) {
+                    continue;
+                }
+                seen.push(ptr);
+                let old_target = target_from_entry(entry);
+                publish_entry_target(entry, &new_target);
+                if let Some(old_target) = old_target.as_ref() {
+                    transfer_call_assembler_target_activity(old_target, &new_target);
+                }
             }
         }
         majit_rlib::rjitlog::redirect_assembler(
@@ -8641,55 +8667,60 @@ mod tests {
         );
     }
 
+    fn compile_redirect_loop(
+        backend: &mut WasmBackend,
+        token: &JitCellToken,
+        value_count: u32,
+        arena: &CompileArena,
+    ) {
+        let rb = |r| bound_operand_from_opref(r, arena);
+        let inputargs = vec![InputArg::new_int_rc(0)];
+        let mut previous = majit_ir::OpRef::input_arg_int(0);
+        let mut ops = Vec::new();
+        let mut values = Vec::new();
+        for position in 1..=value_count {
+            let op = Op::new(
+                majit_ir::OpCode::IntAdd,
+                &[rb(previous), rb(majit_ir::OpRef::const_int(1))],
+            );
+            op.pos().set(majit_ir::OpRef::int_op(position));
+            previous = op.pos().get();
+            values.push(previous);
+            ops.push(OpRc::new(op));
+        }
+        if value_count > 1 {
+            let guard = Op::new(
+                majit_ir::OpCode::GuardTrue,
+                &[rb(majit_ir::OpRef::const_int(1))],
+            );
+            guard.pos().set(majit_ir::OpRef::void_op(value_count + 1));
+            guard.setfailargs(values.iter().copied().map(rb).collect::<Vec<_>>().into());
+            guard.set_fail_arg_types(vec![majit_ir::Type::Int; values.len()]);
+            ops.push(OpRc::new(guard));
+        }
+        let finish = Op::new(majit_ir::OpCode::Finish, &[rb(previous)]);
+        finish.pos().set(majit_ir::OpRef::void_op(value_count + 2));
+        finish.set_fail_arg_types(vec![majit_ir::Type::Int]);
+        ops.push(OpRc::new(finish));
+        backend
+            .compile_loop(&inputargs, &ops, token)
+            .expect("compile wasm redirect target");
+    }
+
+    fn cell_func_and_ptr(token: &JitCellToken) -> (u32, u64) {
+        let target = target_from_token(token).expect("published CA target");
+        (target.func_handle, target.compiled_ptr)
+    }
+
     #[test]
     fn redirect_call_assembler_grows_tmp_callback_frame_info() {
         let _compile_guard = failguard::lock_cpu();
         let arena = CompileArena::new();
-        fn compile_with_depth(
-            backend: &mut WasmBackend,
-            token: &JitCellToken,
-            value_count: u32,
-            arena: &CompileArena,
-        ) {
-            let rb = |r| bound_operand_from_opref(r, arena);
-            let inputargs = vec![InputArg::new_int_rc(0)];
-            let mut previous = majit_ir::OpRef::input_arg_int(0);
-            let mut ops = Vec::new();
-            let mut values = Vec::new();
-            for position in 1..=value_count {
-                let op = Op::new(
-                    majit_ir::OpCode::IntAdd,
-                    &[rb(previous), rb(majit_ir::OpRef::const_int(1))],
-                );
-                op.pos().set(majit_ir::OpRef::int_op(position));
-                previous = op.pos().get();
-                values.push(previous);
-                ops.push(OpRc::new(op));
-            }
-            if value_count > 1 {
-                let guard = Op::new(
-                    majit_ir::OpCode::GuardTrue,
-                    &[rb(majit_ir::OpRef::const_int(1))],
-                );
-                guard.pos().set(majit_ir::OpRef::void_op(value_count + 1));
-                guard.setfailargs(values.iter().copied().map(rb).collect::<Vec<_>>().into());
-                guard.set_fail_arg_types(vec![majit_ir::Type::Int; values.len()]);
-                ops.push(OpRc::new(guard));
-            }
-            let finish = Op::new(majit_ir::OpCode::Finish, &[rb(previous)]);
-            finish.pos().set(majit_ir::OpRef::void_op(value_count + 2));
-            finish.set_fail_arg_types(vec![majit_ir::Type::Int]);
-            ops.push(OpRc::new(finish));
-            backend
-                .compile_loop(&inputargs, &ops, token)
-                .expect("compile wasm redirect target");
-        }
-
         let mut backend = WasmBackend::new();
         let tmp = JitCellToken::new(9_900_060);
         let real = JitCellToken::new(9_900_061);
-        compile_with_depth(&mut backend, &tmp, 1, &arena);
-        compile_with_depth(&mut backend, &real, 96, &arena);
+        compile_redirect_loop(&mut backend, &tmp, 1, &arena);
+        compile_redirect_loop(&mut backend, &real, 96, &arena);
 
         let tmp_clt = tmp.compiled_loop_token().expect("tmp callback CLT");
         let real_clt = real.compiled_loop_token().expect("real loop CLT");
@@ -8717,6 +8748,49 @@ mod tests {
         assert_eq!(target.callee_frame_bytes, installed.callee_frame_bytes);
         assert_eq!(target.dispatch_key_ofs as u64, installed.dispatch_key_ofs);
         assert_eq!(target.callee_gcmap_ptr, installed.callee_gcmap_ptr);
+    }
+
+    #[test]
+    fn redirect_call_assembler_rewrites_cells_already_redirected_to_old() {
+        let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let mut backend = WasmBackend::new();
+        fn make_token(number: i64) -> std::sync::Arc<JitCellToken> {
+            let token = std::sync::Arc::new(JitCellToken::new(number));
+            token
+                .compiled_loop_token()
+                .expect("eager CLT")
+                .set_loop_token_wref(std::sync::Arc::downgrade(&token));
+            token
+        }
+        let a = make_token(9_900_080);
+        let p = make_token(9_900_081);
+        let n = make_token(9_900_082);
+        compile_redirect_loop(&mut backend, &a, 1, &arena);
+        compile_redirect_loop(&mut backend, &p, 8, &arena);
+        compile_redirect_loop(&mut backend, &n, 96, &arena);
+
+        let p_orig = cell_func_and_ptr(&p);
+        let n_orig = cell_func_and_ptr(&n);
+        assert_ne!(p_orig, n_orig);
+
+        backend
+            .redirect_call_assembler(&a, &p)
+            .expect("redirect A to P");
+        assert_eq!(cell_func_and_ptr(&a), p_orig);
+        assert_eq!(cell_func_and_ptr(&p), p_orig);
+        assert_eq!(cell_func_and_ptr(&n), n_orig);
+
+        let n_entry = ca_entry(n.ll_function_addr()).expect("N cell");
+        let n_snapshots_before = n_entry.targets.lock().unwrap().len();
+
+        backend
+            .redirect_call_assembler(&p, &n)
+            .expect("redirect P to N");
+        assert_eq!(cell_func_and_ptr(&a), n_orig);
+        assert_eq!(cell_func_and_ptr(&p), n_orig);
+        assert_eq!(cell_func_and_ptr(&n), n_orig);
+        assert_eq!(n_entry.targets.lock().unwrap().len(), n_snapshots_before);
     }
 
     #[test]
