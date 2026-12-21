@@ -4771,8 +4771,16 @@ impl Struct {
             Some(ConstValue::Opaque(opaque)) => {
                 if let Some(accessor) = opaque.downcast_ref::<Mutex<FieldListAccessor>>() {
                     let accessor = accessor.lock();
-                    // Uninitialized accessor (`TYPE` is None): `fields` is absent; treat missing as False.
-                    if let (Some(_), Some(rank)) = (&accessor.TYPE, accessor.fields.get(field)) {
+                    // `Struct._immutable_field` reads `accessor.fields[field]`
+                    // and catches `KeyError`. `FieldListAccessor.initialize`
+                    // has not run when `TYPE` is None (`AttributeError`).
+                    if accessor.TYPE.is_none() {
+                        panic!(
+                            "FieldListAccessor not initialized: STRUCT {} field {field}",
+                            self._name
+                        );
+                    }
+                    if let Some(rank) = accessor.fields.get(field) {
                         return ImmutableField::Rank(*rank);
                     }
                 }

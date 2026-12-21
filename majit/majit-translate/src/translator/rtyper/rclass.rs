@@ -3862,6 +3862,13 @@ impl InstanceRepr {
             let Some((mangled_name, r)) = self._get_field(name) else {
                 continue;
             };
+            if quasi && hints.get("immutable") == Some(&ConstValue::Bool(true)) {
+                return Err(TyperError::message(format!(
+                    "can't have _immutable_ = True and a quasi-immutable field {name} \
+                     in class {:?}",
+                    self.classdef.as_ref().map(|cd| cd.borrow().name.clone())
+                )));
+            }
             // `rclass.py _parse_field_list`: `isinstance(r, AbstractBaseListRepr)`.
             // Both `ListRepr` and `FixedSizeListRepr` inherit that base
             // (`rlist.py AbstractFixedSizeListRepr(AbstractBaseListRepr)`);
@@ -3878,13 +3885,6 @@ impl InstanceRepr {
                      (got {})",
                     self.classdef.as_ref().map(|cd| cd.borrow().name.clone()),
                     r.class_name(),
-                )));
-            }
-            if quasi && hints.get("immutable") == Some(&ConstValue::Bool(true)) {
-                return Err(TyperError::message(format!(
-                    "can't have _immutable_ = True and a quasi-immutable field {name} \
-                     in class {:?}",
-                    self.classdef.as_ref().map(|cd| cd.borrow().name.clone())
                 )));
             }
             ranking.insert(mangled_name, rank);

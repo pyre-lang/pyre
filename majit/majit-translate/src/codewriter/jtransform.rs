@@ -12216,10 +12216,84 @@ impl<'a> Transformer<'a> {
                 },
             }]);
         }
+        // `rewrite_op_getfield`: `immut = STRUCT._immutable_field(...)`;
+        // `if immut:` is `ImmutableRanking.__nonzero__` (`rank.is_immutable()`),
+        // so `IR_QUASIIMMUTABLE` is falsy and `pure = ''`.
         let rank = self
             .callcontrol
             .as_deref()
             .and_then(|cc| cc.field_immutability(field.owner_root.as_deref(), &field.name));
+        let op_pure = match &op.kind {
+            OpKind::FieldRead { pure, .. } => *pure,
+            _ => false,
+        };
+        let pure = rank.map(|r| r.is_immutable()).unwrap_or(op_pure);
+        // `rewrite_op_getfield` `check_field_access(STRUCT)` follows `pure`.
+        // `jtransform.py rewrite_op_getfield`: a raw STRUCT with
+        // `(kind, pure) == ('r', '')` raises. The assembler keys raw vs gc
+        // off the *base register* (`is_gc = kc == 'r'`), not the owner's
+        // recorded gckind. When that base is already Int, stamp the loaded
+        // word into the int bank so assemble emits `getfield_raw_i`.
+        //
+        // A GC owner with a Signed base is not that raw-struct arm:
+        // `promote_gc_field_bases` rehomes the base (`cast_int_to_ptr` /
+        // stamp). Stamping the loaded GC pointer Int puts it in the
+        // caller's `args_i` while the callee jitcode still banks it as
+        // Ref (`ObjectKey` pointer → `dict_entries_probe_hashed`).
+        if let OpKind::FieldRead { base, .. } = &op.kind
+            && !pure
+            && self.get_value_kind_var(base) == 'i'
+            && op
+                .result
+                .as_ref()
+                .is_some_and(|r| self.get_value_kind_var(r) == 'r')
+        {
+            if self.gc_pointer_field_stays_ref(field, ty, op.result.as_ref()) {
+                self.stamp_value_kind_from_value_type(graph, op.result.clone(), ty);
+            } else {
+                self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
+                return RewriteResult::Replace(vec![SpaceOperation {
+                    result: op.result.clone(),
+                    kind: OpKind::FieldRead {
+                        base: base.clone(),
+                        field: field.clone(),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                }]);
+            }
+        }
+        // Remaining `getfield_raw_r` (Ref base, raw owner, Ref result,
+        // `pure == ''`): `rewrite_op_getfield` raises before the quasi
+        // `record_quasiimmut_field` branch. A truthy-pure raw-ref load is
+        // kept (class attributes that are GC objects).
+        let result_kind = match &typed_ty {
+            ValueType::Ref(_) => 'r',
+            ValueType::Float => 'f',
+            ValueType::Void => 'v',
+            _ => 'i',
+        };
+        if !crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
+            && result_kind == 'r'
+            && !pure
+        {
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: format!(
+                    "rewrite: getfield({}.{}) → abort (getfield_raw_r without _pure)",
+                    field.owner_root.as_deref().unwrap_or("<?>"),
+                    field.name,
+                ),
+            });
+            return RewriteResult::Replace(vec![SpaceOperation {
+                result: op.result.clone(),
+                kind: OpKind::Abort {
+                    kind: crate::model::UnknownKind::UnsupportedExpr {
+                        variant: crate::model::UnsupportedExprKind::RawAddr,
+                    },
+                },
+            }]);
+        }
         if let Some(rank) = rank {
             let OpKind::FieldRead {
                 base,
@@ -12297,77 +12371,6 @@ impl<'a> Transformer<'a> {
                     },
                 }]);
             }
-        }
-        // `jtransform.py rewrite_op_getfield`: a raw STRUCT with
-        // `(kind, pure) == ('r', '')` raises. The assembler keys raw vs gc
-        // off the *base register* (`is_gc = kc == 'r'`), not the owner's
-        // recorded gckind. When that base is already Int, stamp the loaded
-        // word into the int bank so assemble emits `getfield_raw_i`.
-        // Immutable fields already returned `_pure` above (a raw
-        // overlay GCREF).
-        //
-        // A GC owner with a Signed base is not that raw-struct arm:
-        // `promote_gc_field_bases` rehomes the base (`cast_int_to_ptr` /
-        // stamp). Stamping the loaded GC pointer Int puts it in the
-        // caller's `args_i` while the callee jitcode still banks it as
-        // Ref (`ObjectKey` pointer → `dict_entries_probe_hashed`).
-        if let OpKind::FieldRead { base, pure, .. } = &op.kind
-            && !*pure
-            && self.get_value_kind_var(base) == 'i'
-            && op
-                .result
-                .as_ref()
-                .is_some_and(|r| self.get_value_kind_var(r) == 'r')
-        {
-            if self.gc_pointer_field_stays_ref(field, ty, op.result.as_ref()) {
-                self.stamp_value_kind_from_value_type(graph, op.result.clone(), ty);
-            } else {
-                self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
-                return RewriteResult::Replace(vec![SpaceOperation {
-                    result: op.result.clone(),
-                    kind: OpKind::FieldRead {
-                        base: base.clone(),
-                        field: field.clone(),
-                        ty: ValueType::Int,
-                        pure: false,
-                    },
-                }]);
-            }
-        }
-        // Remaining `getfield_raw_r` (Ref base, raw owner, mutable Ref
-        // result): RPython raises; pyre Aborts so the rest of prepass can
-        // continue (`handler_abort_marker`). A pure raw-ref load is kept
-        // (class attributes that are GC objects).
-        let result_kind = match &typed_ty {
-            ValueType::Ref(_) => 'r',
-            ValueType::Float => 'f',
-            ValueType::Void => 'v',
-            _ => 'i',
-        };
-        let pure = match &op.kind {
-            OpKind::FieldRead { pure, .. } => *pure,
-            _ => false,
-        };
-        if !crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            && result_kind == 'r'
-            && !pure
-        {
-            self.notes.push(GraphTransformNote {
-                function: graph_name.to_string(),
-                detail: format!(
-                    "rewrite: getfield({}.{}) → abort (getfield_raw_r without _pure)",
-                    field.owner_root.as_deref().unwrap_or("<?>"),
-                    field.name,
-                ),
-            });
-            return RewriteResult::Replace(vec![SpaceOperation {
-                result: op.result.clone(),
-                kind: OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::RawAddr,
-                    },
-                },
-            }]);
         }
         if &typed_ty != ty {
             let OpKind::FieldRead { base, pure, .. } = &op.kind else {
@@ -54483,6 +54486,68 @@ mod tests {
                     .all(|op| !matches!(op.kind, OpKind::FieldRead { .. }))
             }),
             "mutable getfield_raw_r must not stay a FieldRead for the assembler"
+        );
+    }
+
+    /// `rewrite_op_getfield` raises `getfield_raw_r (without _pure) not
+    /// supported` before `record_quasiimmut_field`: `IR_QUASIIMMUTABLE`
+    /// is falsy (`ImmutableRanking.__nonzero__`), so `pure == ''`.
+    #[test]
+    fn rewrite_op_getfield_quasi_raw_r_is_aborted() {
+        use crate::call::CallControl;
+        use crate::model::ImmutableRank;
+
+        let mut cc = CallControl::new();
+        cc.set_layout_field_rank(
+            "FrameResumeArgs",
+            "w_inputvalue",
+            ImmutableRank::QuasiImmutable,
+        );
+        let mut graph = FunctionGraph::new("quasi_raw_ref_load");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let field =
+            crate::model::FieldDescriptor::new("w_inputvalue", Some("FrameResumeArgs".into()))
+                .with_owner_declared_gc(Some(false));
+        let result = graph
+            .push_op_var(
+                bb,
+                OpKind::FieldRead {
+                    base,
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(
+            &result,
+            crate::codewriter::type_state::ConcreteType::GcRef,
+        );
+        graph.set_return(bb, Some(result));
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "quasi getfield_raw_r must abort"
+        );
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block.operations.iter().all(|op| {
+                    !matches!(op.kind, OpKind::FieldRead { .. })
+                        && !matches!(op.kind, OpKind::RecordQuasiImmutField { .. })
+                })
+            }),
+            "quasi getfield_raw_r must not emit record_quasiimmut_field or stay a FieldRead"
         );
     }
 

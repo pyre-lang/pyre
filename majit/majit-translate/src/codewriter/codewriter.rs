@@ -3045,14 +3045,15 @@ fn opname_spine_defer_reason_in_graph(
                             if op.opname == "getfield"
                                 && hlv_ir_type(&op.result) == majit_ir::value::Type::Ref
                             {
-                                // Declared rank, not truthiness: `rewrite_op_getfield` emits a supported pure raw-r load for every rank (quasi included, via `record_quasiimmut_field` + `_pure`).
+                                // `rewrite_op_getfield` computes `pure` from `if immut:` (`ImmutableRanking.__nonzero__`);
+                                // a quasi raw-r read raises `getfield_raw_r (without _pure) not supported` before `record_quasiimmut_field`.
                                 let is_pure = matches!(
                                     hlv_lltype(base),
                                     Some(LowLevelType::Ptr(p))
                                         if matches!(
                                             &p.TO,
                                             crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st)
-                                                if st._immutable_field(&ll_fname).is_declared()
+                                                if st._immutable_field(&ll_fname).is_truthy()
                                         )
                                 );
                                 if !is_pure {
