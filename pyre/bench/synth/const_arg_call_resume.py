@@ -1,8 +1,9 @@
-# pyre-check: max-pypy-ratio=34
+# pyre-check: max-pypy-ratio=20
 # pyre-check: ungated-jitstats=bridges_compiled,guard_failures
 # pypy JITs these tiny list loops to a near-zero denominator, so the ratio is
-# dominated by measurement noise on the CI runner (measured 35-43x); the gate
-# is set above that band rather than tightened onto the collapsed baseline.
+# dominated by measurement noise on the CI runner. Measured 6.0-15.5x on the
+# ubuntu, windows and macOS legs (dynasm and cranelift); the ceiling keeps that
+# band inside 5x..20x (`perf_gate_floor`), above the noise in both directions.
 # A hot call whose positional argument is a literal (`build(1000)`) into a
 # callee that grows a list over `range(n)`. The list's realloc-boundary append
 # declines the FBW fold, so a guard resumes the caller frame at the CALL site.

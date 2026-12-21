@@ -2200,6 +2200,26 @@ fn fat_box_field_lltype(
     two_word_fat_struct(spelling)
 }
 
+/// `ARRAY.OF` of a raw C array of `spelling` items: the C storage type
+/// (`rffi.py` `UCHARP = CArray(UCHAR)`, `SHORTP`, `INTP`, ...).
+/// [`scalar_lltype`] is the value type, which widens a sub-word integer to
+/// `Signed` / `Unsigned`; as an `OF` that would stride every item by a
+/// word (`symbolic.get_array_token` itemsize is `sizeof(ARRAY.OF)`).
+fn raw_array_item_lltype(
+    spelling: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::rffi;
+    Some(match spelling {
+        "i8" => (*rffi::SIGNEDCHAR).clone(),
+        "u8" => (*rffi::UCHAR).clone(),
+        "i16" => (*rffi::SHORT).clone(),
+        "u16" => (*rffi::USHORT).clone(),
+        "i32" => (*rffi::INT).clone(),
+        "u32" => (*rffi::UINT).clone(),
+        _ => return scalar_lltype(spelling),
+    })
+}
+
 /// A `Box<[T]>` field of an `_alloc_flavor_ = "raw"` owner, annotated as
 /// the two words [`fat_box_field_lltype`] lays out (`two_word_fat_struct`),
 /// in `fat_ptr_layout::probe()` order. The data word is a raw nolength
@@ -2220,7 +2240,7 @@ pub(crate) fn raw_owner_boxed_slice_annotation(spelling: &str) -> Option<SomeVal
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .map(str::trim)?;
-    let item = scalar_lltype(item_spelling)?;
+    let item = raw_array_item_lltype(item_spelling)?;
     let data = crate::translator::rtyper::llannotation::lltype_to_annotation(
         crate::translator::rtyper::rlist::rust_vec_items_array_ptr_lltype(&item),
     );
@@ -12129,6 +12149,36 @@ mod tests {
             flexible_gcarray_primitive_item("[f64; 0]"),
             Some(LowLevelType::Float)
         );
+    }
+
+    /// The data word of a raw owner's `Box<[T]>` is `Ptr(CArray(T))` with
+    /// the C storage type as `OF` (`rffi.py` `UCHARP`), so a `u8` item
+    /// strides by one byte rather than by the `Unsigned` value word.
+    #[test]
+    fn raw_owner_boxed_slice_item_keeps_its_storage_width() {
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let data_of = |spelling: &str| -> LowLevelType {
+            let Some(SomeValue::Tuple(pair)) = raw_owner_boxed_slice_annotation(spelling) else {
+                panic!("{spelling} is a raw two-word pair");
+            };
+            pair.items
+                .iter()
+                .find_map(|item| match item {
+                    SomeValue::Ptr(p) => match &p.ll_ptrtype.TO {
+                        PtrTarget::Array(arr) => Some(arr.OF.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{spelling} has a Ptr(Array) data word"))
+        };
+        assert_eq!(data_of("Box<[u8]>"), *rffi::UCHAR);
+        assert_eq!(data_of("Box<[i8]>"), *rffi::SIGNEDCHAR);
+        assert_eq!(data_of("Box<[u16]>"), *rffi::USHORT);
+        assert_eq!(data_of("Box<[i32]>"), *rffi::INT);
+        assert_eq!(data_of("Box<[usize]>"), LowLevelType::Unsigned);
+        assert_eq!(data_of("Box<[f64]>"), LowLevelType::Float);
     }
 
     #[test]
