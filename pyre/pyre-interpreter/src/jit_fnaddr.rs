@@ -6485,12 +6485,29 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (hooks.publish_fnaddrs)(&mut entries);
     }
     if let Some(rows) = GENERATED_FNADDR_ROWS.get() {
-        for (path, addr) in rows() {
-            if entries.iter().any(|(existing, _)| *existing == path) {
+        // A generated row fills a path the hand-written publication left open;
+        // the first row for a path wins. Sorted lookups keep this linear in the
+        // row count instead of rescanning `entries` per row.
+        let rows = rows();
+        let mut published: Vec<&'static str> = entries.iter().map(|&(path, _)| path).collect();
+        published.sort_unstable();
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i].0);
+        let mut keep = vec![false; rows.len()];
+        let mut previous: Option<&'static str> = None;
+        for i in order {
+            let path = rows[i].0;
+            if previous == Some(path) {
                 continue;
             }
-            entries.push((path, addr));
+            previous = Some(path);
+            keep[i] = published.binary_search(&path).is_err();
         }
+        entries.extend(
+            rows.into_iter()
+                .zip(keep)
+                .filter_map(|(row, kept)| kept.then_some(row)),
+        );
     }
     // `dont_look_inside` residual append targets for the StringBuilder value:
     // `guess_call_kind` residualizes a call whose leaf is `ll_append_res0` /

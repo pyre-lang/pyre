@@ -10049,6 +10049,15 @@ fn try_walker_force_quasi_immut_mapdict_write<Sym: WalkSym>(
     // `walker_capture_snapshot_for_last_guard` stamps on the drained
     // `GUARD_NOT_INVALIDATED`, the same one every other fold guard uses. It is
     // not the Python pc the operand-stack latch below carries.
+    // Intern the mapdict owner before `record_quasiimmut_field` (`history.py`
+    // `ConstPtr`; `rewrite.py` `_gcref_index`). Same intern-then-reload as
+    // `intern_apparent_super_class` / `live_apparent_super_class`.
+    let interned = match target {
+        T::PlainEverMutated(plain) => ctx.trace_ctx.const_ref(plain as i64),
+        T::TerminatorAllowUnboxing(term) => ctx.trace_ctx.const_ref(term as i64),
+        T::HolderTyp(holder) => ctx.trace_ctx.const_ref(holder as i64),
+        T::HolderAttr(holder) => ctx.trace_ctx.const_ref(holder as i64),
+    };
     match target {
         T::PlainEverMutated(plain) => walker_pin_plain_ever_mutated(ctx, op_pc, plain).ok()?,
         T::TerminatorAllowUnboxing(term) => {
@@ -10061,6 +10070,30 @@ fn try_walker_force_quasi_immut_mapdict_write<Sym: WalkSym>(
             crate::jitcode_dispatch::walker_pin_holder_attr(ctx, op_pc, holder).ok()?
         }
     }
+    let live = live_box_ref(
+        ctx,
+        interned,
+        match target {
+            T::PlainEverMutated(plain) => plain as pyre_object::PyObjectRef,
+            T::TerminatorAllowUnboxing(term) => term as pyre_object::PyObjectRef,
+            T::HolderTyp(holder) => holder as pyre_object::PyObjectRef,
+            T::HolderAttr(holder) => holder as pyre_object::PyObjectRef,
+        },
+    );
+    let target = match target {
+        T::PlainEverMutated(_) => T::PlainEverMutated(
+            live as *const pyre_interpreter::objspace::std::mapdict::PlainAttribute,
+        ),
+        T::TerminatorAllowUnboxing(_) => T::TerminatorAllowUnboxing(
+            live as *const pyre_interpreter::objspace::std::mapdict::Terminator,
+        ),
+        T::HolderTyp(_) => T::HolderTyp(
+            live as *const pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder,
+        ),
+        T::HolderAttr(_) => T::HolderAttr(
+            live as *const pyre_interpreter::objspace::std::mapdict::CachedAttributeHolder,
+        ),
+    };
     let installed = unsafe {
         match target {
             T::PlainEverMutated(plain) => pyre_interpreter::objspace::std::mapdict::plain_attribute_ever_mutated_qmut_installed(plain),

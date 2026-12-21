@@ -1135,6 +1135,21 @@ fn conversion_needs_pyobject(conversion: &ArgConversion) -> bool {
     }
 }
 
+fn conversion_copies_object_gcarray_items(conversion: &ArgConversion) -> bool {
+    match conversion {
+        ArgConversion::GcArraySlice {
+            elem: SliceElem::Object,
+            ..
+        }
+        | ArgConversion::OwnedVec {
+            elem: SliceElem::Object,
+            gcarray: true,
+        } => true,
+        ArgConversion::Receiver { inner, .. } => conversion_copies_object_gcarray_items(inner),
+        _ => false,
+    }
+}
+
 fn conversion_needs_wtf8(conversion: &ArgConversion) -> bool {
     match conversion {
         ArgConversion::Str { wtf8: true, .. }
@@ -2889,8 +2904,10 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     out.push_str("    ::majit_ir::icf_identity!(\"");
     out.push_str(&escape_rust_string(&icf_identity_key(adapter)));
     out.push_str("\");\n");
-    // Copy STR/slice payloads before `pin_roots`, which may collect.
+    // Copy STR/u8 slice payloads before `pin_roots`, which may collect.
+    // Object-element GcArray copies wait until after the pin reloads `aN`.
     // Graph-cell handles unpack after pin (`HandleRefPlan` / MutRef<T>).
+    let delay_object_gcarray = crate_can_pin(adapter.crate_head);
     let mut bind_slot = 0usize;
     for (i, arg) in plan.args.iter().enumerate() {
         let is_cell = arg_is_cell(adapter, i);
@@ -2898,6 +2915,7 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
             && frame_anchor_binding(&arg.conversion).is_none()
             && borrowed_scalar_binding(&arg.conversion).is_none()
             && !matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. })
+            && !(delay_object_gcarray && conversion_copies_object_gcarray_items(&arg.conversion))
         {
             if let Some(name) = arg_local_name(arg, bind_slot, false) {
                 emit_conversion_binding(
@@ -2990,6 +3008,28 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     // so `from_raw`'s push sits above the pinned slots and drops first.
     emit_borrowed_scalar_bindings(out, adapter);
     emit_frame_anchor_bindings(out, adapter);
+    // The array GCREF is the livevar: `framework.py` `gct_fv_gc_malloc`
+    // `push_roots` / `pop_roots` first, then copy items from the reloaded `aN`.
+    // Nothing that can collect sits between this copy and the native call.
+    if delay_object_gcarray {
+        let mut bind_slot = 0usize;
+        for (i, arg) in plan.args.iter().enumerate() {
+            if !arg_is_cell(adapter, i) && conversion_copies_object_gcarray_items(&arg.conversion) {
+                if let Some(name) = arg_local_name(arg, bind_slot, false) {
+                    emit_conversion_binding(
+                        out,
+                        &arg.conversion,
+                        bind_slot,
+                        adapter.crate_head,
+                        &name,
+                        prefix,
+                        arg.pyerror_ref == Some(true),
+                    );
+                }
+            }
+            bind_slot += arg_formal_slots(&arg.conversion);
+        }
+    }
     let writebacks =
         crate_can_pin(adapter.crate_head) && !adapter_mutable_cell_slots(adapter).is_empty();
     if writebacks {

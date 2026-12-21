@@ -2486,21 +2486,45 @@ unsafe fn get_and_call_function_slow(
         Some(w_bound) => w_bound,
         None => _roots.get(base),
     };
-    // PyPy `descroperation.py:get_and_call_function` constructs
-    // `Arguments(space, list(args_w))`. One `Vec` at every arity preserves
-    // that shape and matches the fast path above:
-    // `with_capacity`/`push` lower to `newlist`/`append`.  The fixed
-    // `[PY_NULL; N]` leg this replaced ended in `<[T; N]>::index(&array,
-    // ..len)` — a RangeTo subslice stays an inherent-impl call where a scalar
-    // index would be a place projection — and that call has no registry
-    // entry, so this graph and every dunder dispatch reaching one through it
-    // dropped to the legacy walker.  `with_capacity` reserves the exact
-    // length, so no push reallocates between the shadow-stack reads.
-    let mut reloaded = Vec::with_capacity(args_w.len());
-    for i in 0..args_w.len() {
-        reloaded.push(_roots.get(args_base + i));
+    // `descroperation.py get_and_call_function` keeps
+    // `Arguments(space, list(args_w))` as a GC list.  A host `Vec` of
+    // GCREFs is untraced memory in the blackhole.  Spell the common
+    // fixed-arity cases as ordinary locals reloaded from the root slots
+    // right before the call, the way `call_builtin_code_positional` does.
+    // The uncommon n > 4 case still rebuilds a `Vec`.
+    let n = args_w.len();
+    match n {
+        0 => crate::call::call_function_impl_result(w_impl, &[]),
+        1 => {
+            let a0 = _roots.get(args_base);
+            crate::call::call_function_impl_result(w_impl, &[a0])
+        }
+        2 => {
+            let a0 = _roots.get(args_base);
+            let a1 = _roots.get(args_base + 1);
+            crate::call::call_function_impl_result(w_impl, &[a0, a1])
+        }
+        3 => {
+            let a0 = _roots.get(args_base);
+            let a1 = _roots.get(args_base + 1);
+            let a2 = _roots.get(args_base + 2);
+            crate::call::call_function_impl_result(w_impl, &[a0, a1, a2])
+        }
+        4 => {
+            let a0 = _roots.get(args_base);
+            let a1 = _roots.get(args_base + 1);
+            let a2 = _roots.get(args_base + 2);
+            let a3 = _roots.get(args_base + 3);
+            crate::call::call_function_impl_result(w_impl, &[a0, a1, a2, a3])
+        }
+        _ => {
+            let mut reloaded = Vec::with_capacity(args_w.len());
+            for i in 0..args_w.len() {
+                reloaded.push(_roots.get(args_base + i));
+            }
+            crate::call::call_function_impl_result(w_impl, reloaded.as_slice())
+        }
     }
-    crate::call::call_function_impl_result(w_impl, reloaded.as_slice())
 }
 
 /// `isinstance(w_obj, Coroutine) or gen_is_coroutine(w_obj)` from PyPy

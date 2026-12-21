@@ -1881,7 +1881,15 @@ fn gcref_rooted(conversion: &ArgConversion) -> bool {
         ArgConversion::GcRef { rooted: true }
         | ArgConversion::RtypedInstance { .. }
         | ArgConversion::BorrowedScalarAdt { gc: true, .. }
-        | ArgConversion::OptionPyErrorRef { .. } => true,
+        | ArgConversion::OptionPyErrorRef { .. }
+        | ArgConversion::GcArraySlice {
+            elem: SliceElem::Object,
+            ..
+        }
+        | ArgConversion::OwnedVec {
+            elem: SliceElem::Object,
+            gcarray: true,
+        } => true,
         ArgConversion::Receiver { inner, .. } => gcref_rooted(inner),
         _ => false,
     }
@@ -4112,7 +4120,7 @@ mod tests {
                 copy_owned: true,
             }
         );
-        assert_eq!(plan.roots.slots, vec![0]);
+        assert_eq!(plan.roots.slots, vec![0, 1]);
     }
 
     #[test]
