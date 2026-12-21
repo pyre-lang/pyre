@@ -129,6 +129,7 @@ fn mint_array(array_id: u64, spec: &DescrMintSpec) -> Option<DescrRef> {
         length_offset,
         is_pure,
         concrete_type,
+        is_gc,
     } = spec
     else {
         return None;
@@ -143,6 +144,7 @@ fn mint_array(array_id: u64, spec: &DescrMintSpec) -> Option<DescrRef> {
         *length_offset,
         *is_pure,
         *concrete_type,
+        *is_gc,
     ))
 }
 
@@ -234,4 +236,27 @@ fn mint_field_rejects_a_cached_offset_that_differs_from_the_recipe() {
     let struct_id = 0xD12F_1E1D;
     assert!(mint_field(struct_id, name, &spec(0)).is_some());
     let _ = mint_field(struct_id, name, &spec(8));
+}
+
+#[cfg(test)]
+mod mint_array_tests {
+    use super::*;
+
+    #[test]
+    fn mint_array_raw_is_not_gc_managed() {
+        let spec = DescrMintSpec::Array {
+            base_size: 0,
+            item_size: 8,
+            flag: majit_ir::descr::ArrayFlag::Signed,
+            item_type: majit_ir::value::Type::Int,
+            nolength: true,
+            length_offset: 0,
+            is_pure: false,
+            concrete_type: '\x00',
+            is_gc: false,
+        };
+        let array_id = 0xA11A_15C0_0000_0001;
+        let descr = mint_array(array_id, &spec).expect("mint_array");
+        assert!(!descr.as_array_descr().expect("ArrayDescr").is_gc_managed());
+    }
 }

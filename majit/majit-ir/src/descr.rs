@@ -2549,10 +2549,14 @@ impl GcCache {
             return;
         }
         arraydescr.set_all_interiorfielddescrs(descrs);
-        if arraydescr.cache_key() != 0 {
-            self.init_array_descr(&LLType::Array(arraydescr.cache_key()), arraydescr);
-        } else {
-            self.stamp_simple_array_descr(arraydescr);
+        // descr.py get_array_descr assigns interiors for any Struct item
+        // and calls init_array_descr only for `_gckind == 'gc'`.
+        if arraydescr.is_gc_managed() {
+            if arraydescr.cache_key() != 0 {
+                self.init_array_descr(&LLType::Array(arraydescr.cache_key()), arraydescr);
+            } else {
+                self.stamp_simple_array_descr(arraydescr);
+            }
         }
     }
 }
@@ -3831,6 +3835,7 @@ impl GcCache {
     /// `length_offset`: offset of the length field (only used when !nolength).
     /// `is_pure`: descr.py bool(ARRAY_INSIDE._immutable_field(None)).
     /// `concrete_type`: descr.py '\x00' or 'f' for Float/SingleFloat.
+    /// `is_gc`: descr.py `ARRAY_OR_STRUCT._gckind == 'gc'`.
     #[expect(
         clippy::too_many_arguments,
         reason = "The argument order is the stable JIT IR/descriptor or generated-interpreter ABI shape; grouping it into a Rust-only options object would obscure opcode-field correspondence and macro call-site parity"
@@ -3846,6 +3851,7 @@ impl GcCache {
         length_offset: usize,
         is_pure: bool,
         concrete_type: char,
+        is_gc: bool,
     ) -> DescrRef {
         // descr.py:350-351: cache hit
         if let Some(descr) = self._cache_array.get(&key) {
@@ -3873,11 +3879,15 @@ impl GcCache {
         if let LLType::Array(k) = &key {
             ad.set_cache_key(*k);
         }
-        // descr.py: gccache.init_array_descr(ARRAY_OR_STRUCT, arraydescr)
+        ad.set_is_gc_managed(is_gc);
+        // descr.py get_array_descr `_gckind == 'gc'`:
+        // gccache.init_array_descr(ARRAY_OR_STRUCT, arraydescr)
         // gc.py GcLLDescr_framework.init_array_descr stamps descr.tid.
         // Struct arrays wait for attach_array_interiorfielddescrs
         // (`descr.py get_array_descr` assigns interiors first).
-        self.init_array_descr(&key, &ad);
+        if is_gc {
+            self.init_array_descr(&key, &ad);
+        }
         let descr: DescrRef = Arc::new(ad);
         // descr.py: cache[ARRAY_OR_STRUCT] = arraydescr
         self._cache_array.insert(key, descr.clone());
@@ -10544,12 +10554,78 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         assert_eq!(descr.as_array_descr().unwrap().type_id(), 99);
         let count = gc.register_unresolved_array_tids(|_, _, _, _, _| {
             panic!("mint-time array stamp leaves the census with no per-entry work")
         });
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn get_array_descr_raw_miss_skips_init_array_descr() {
+        let mut gc = GcCache::new();
+        gc.set_collector_tid_register(None, Some(test_mint_array_tid));
+        let raw = gc.get_array_descr(
+            LLType::Array(0x0aaa_0001),
+            0,
+            8,
+            ArrayFlag::Signed,
+            Type::Int,
+            true,
+            0,
+            false,
+            '\x00',
+            false,
+        );
+        let raw_ad = raw.as_array_descr().expect("ArrayDescr");
+        assert!(!raw_ad.is_gc_managed());
+        assert_eq!(raw_ad.type_id(), 0);
+
+        let gc_arr = gc.get_array_descr(
+            LLType::Array(0x0aaa_0002),
+            8,
+            8,
+            ArrayFlag::Pointer,
+            Type::Ref,
+            false,
+            0,
+            false,
+            '\x00',
+            true,
+        );
+        let gc_ad = gc_arr.as_array_descr().expect("ArrayDescr");
+        assert!(gc_ad.is_gc_managed());
+        assert_eq!(gc_ad.type_id(), 99);
+    }
+
+    #[test]
+    fn attach_array_interiorfielddescrs_raw_struct_skips_init_array_descr() {
+        let mut gc = GcCache::new();
+        gc.set_collector_tid_register(None, Some(test_mint_array_tid));
+        let descr = gc.get_array_descr(
+            LLType::Array(0x0aaa_0003),
+            8,
+            16,
+            ArrayFlag::Struct,
+            Type::Ref,
+            false,
+            0,
+            false,
+            '\x00',
+            false,
+        );
+        let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(descr.clone())
+            .expect("SimpleArrayDescr")
+            as Arc<dyn ArrayDescr>;
+        let field: Arc<dyn FieldDescr> = Arc::new(SimpleFieldDescr::new(0, 8, 8, Type::Ref, false));
+        let interior: DescrRef = Arc::new(SimpleInteriorFieldDescr::new(0, array_arc, field));
+        gc.attach_array_interiorfielddescrs(&descr, vec![interior]);
+        let raw_ad = descr.as_array_descr().expect("ArrayDescr");
+        assert!(raw_ad.get_all_interiorfielddescrs().is_some());
+        assert!(!raw_ad.is_gc_managed());
+        assert_eq!(raw_ad.type_id(), 0);
     }
 
     #[test]
@@ -10613,6 +10689,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         assert_eq!(descr.as_array_descr().unwrap().type_id(), UNSET_GC_TYPE_ID);
         let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(descr.clone())
@@ -10646,6 +10723,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         assert_eq!(descr.as_array_descr().unwrap().type_id(), UNSET_GC_TYPE_ID);
         let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(descr.clone())
@@ -10682,6 +10760,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         assert_eq!(again.as_array_descr().unwrap().type_id(), UNSET_GC_TYPE_ID);
         let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(again.clone())
@@ -10718,6 +10797,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         let strukt = gc.get_array_descr(
             LLType::Array(0x11),
@@ -10729,6 +10809,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         let prim = gc.get_array_descr(
             LLType::Array(0x12),
@@ -10740,6 +10821,7 @@ mod register_keyed_size_authority_tests {
             0,
             false,
             '\x00',
+            true,
         );
         let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(strukt.clone())
             .expect("SimpleArrayDescr")

@@ -106,6 +106,8 @@ pub enum DescrMintSpec {
         length_offset: usize,
         is_pure: bool,
         concrete_type: char,
+        /// `descr.py get_array_descr` `ARRAY._gckind == 'gc'`.
+        is_gc: bool,
     },
     /// `descr.py:429-436` — an interior field is minted out of the array descr
     /// and the element-struct field descr, so it carries both halves rather

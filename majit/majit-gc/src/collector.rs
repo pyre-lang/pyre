@@ -16171,6 +16171,7 @@ mod tests {
             0,
             false,
             '\x00',
+            true,
         );
         assert_eq!(descr.as_array_descr().unwrap().type_id(), UNSET_GC_TYPE_ID);
         let array_arc: Arc<dyn ArrayDescr> = try_downcast_arc::<SimpleArrayDescr>(descr.clone())

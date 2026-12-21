@@ -6060,17 +6060,6 @@ pub struct CallControl {
     /// By-value field-0 parents (`DeclaredGcFacts::field0_parent_ids`).
     /// A named struct in this set is an rclass instance root.
     pub field0_parents: HashSet<majit_ir::descr::StructId>,
-    /// `descr.py:364 is_pure = ARRAY_INSIDE._immutable_field(None)` parity.
-    /// Pre-computed at `set_struct_fields` time by walking
-    /// `immutable_fields_by_struct` for fields with `ImmutableRank::is_array()
-    /// && is_immutable()` (i.e. the `field[*]` syntax) and recording the
-    /// field's type string.  `arraydescrof_concrete` consults this set
-    /// when minting an `ArrayDescr` so the `is_pure` flag propagates from
-    /// the field-level annotation to the array-level descr — matching
-    /// `lltype.Array(_immutable=True)` semantics where the array TYPE
-    /// itself carries the immutability.  Pyre annotates per-field; the
-    /// summary collapses field-level marks to type-level lookup keys.
-    pub immutable_array_types: HashSet<String>,
     /// Metadata-only registration carrier — `(name_path segments,
     /// Signature, return token)`.  Populated in `lib.rs` from
     /// `program.unsafe_fn_stubs`, which chains unsafe path aliases and
@@ -7408,7 +7397,6 @@ impl CallControl {
             raw_alloc_flavor_structs: HashSet::new(),
             exception_class_hints: Vec::new(),
             field0_parents: HashSet::new(),
-            immutable_array_types: HashSet::new(),
             unsafe_fn_stubs: Vec::new(),
             fun_decl_identity_aliases: Vec::new(),
             symbolic_fnaddr_identities: std::cell::RefCell::new(Vec::new()),
@@ -7505,35 +7493,6 @@ impl CallControl {
             let ext = llexternal(row.name);
             let path = CallPath::from_segments(["ll_math", row.name]);
             self.func_effects_mut(&path).canraise = ext.canraise;
-        }
-    }
-
-    /// Recompute `immutable_array_types` from
-    /// `immutable_fields_by_struct` + `struct_fields`.  Walks every
-    /// `(struct_name, field_name, rank)` triple, and when `rank` is an
-    /// `ImmutableArray` (or `QuasiImmutableArray` for the future quasi-
-    /// array path), records the field's type string into the set.
-    /// Called after both `immutable_fields_by_struct` and `struct_fields`
-    /// have been populated (`lib.rs::analyze_pipeline_from_module_paths`).
-    pub fn recompute_immutable_array_types(&mut self) {
-        self.immutable_array_types.clear();
-        for (struct_name, fields) in self.immutable_fields_by_struct.iter() {
-            for (field_name, rank) in fields {
-                if rank.is_array()
-                    && rank.is_immutable()
-                    && let Some(field_ty) = self.struct_fields.field_type(struct_name, field_name)
-                    // `[i64]` / `[f64]` name the shared `TypedItemsBlock` /
-                    // `FloatItemsBlock` storage, which mutable arrays use too
-                    // (int and float lists, `d.indexes`, the range-strategy
-                    // state). `rbigint.py`'s `_digits[*]` makes its own
-                    // immutable ARRAY upstream, so the field cannot make the
-                    // shared identity `_pure`; jtransform still recognises
-                    // its reads from the `_digits` FieldRead.
-                    && !matches!(field_ty, "[i64]" | "[f64]")
-                {
-                    self.immutable_array_types.insert(field_ty.to_string());
-                }
-            }
         }
     }
 
@@ -8855,19 +8814,19 @@ impl CallControl {
                 // `descr.rs`'s `get_array_descr`), kept fully separate
                 // from `type_id` per the trait doc on `descr.rs`'s
                 // `ArrayDescr::cache_key`.
-                // `descr.py is_pure = ARRAY_INSIDE._immutable_field(None)`
-                // parity: consult the array-type-keyed
-                // `immutable_array_types` set populated from `field[*]`
-                // annotations.  Field-level immutability collapses onto the
-                // array-type identity here so the shared per-ARRAY descr's
-                // `is_pure` propagates without per-call owner threading.
-                let is_pure = self.immutable_array_types.contains(atid)
-                    || array_type_id
-                        .as_deref()
-                        .is_some_and(|raw| self.immutable_array_types.contains(raw))
-                    || dump_array_type_id
-                        .as_deref()
-                        .is_some_and(|raw| self.immutable_array_types.contains(raw));
+                // `descr.py get_array_descr` `is_pure =
+                // bool(ARRAY_INSIDE._immutable_field(None))`. The ARRAY
+                // is the interned lltype (`arr`); dump-only mints have
+                // no ARRAY (`lltype.py Array._immutable_field`).
+                let is_pure = arr.is_some_and(|a| a._immutable_field());
+                // descr.py get_array_descr `_gckind == 'gc'`.
+                let is_gc = match arr {
+                    Some(a) => effect_array_gckind(a).is_gc(),
+                    None => {
+                        crate::front::typestr::gckind_from_array_type_id(array_type_id.as_deref())
+                            .is_gc()
+                    }
+                };
                 let cached: majit_ir::descr::DescrRef =
                     majit_ir::descr::gc_cache().lock().get_array_descr(
                         majit_ir::descr::LLType::Array(path_hash_u64),
@@ -8881,6 +8840,7 @@ impl CallControl {
                         length_offset,
                         is_pure,
                         concrete_type, // descr.py:366-370 Float-only marker
+                        is_gc,
                     );
                 let from_gc: std::sync::Arc<dyn majit_ir::descr::ArrayDescr> =
                     majit_ir::descr::descr_arc_as_array_descr(cached.clone())
@@ -8906,6 +8866,9 @@ impl CallControl {
                     let array_key = majit_ir::descr::LLType::Array(path_hash_u64);
                     let (descrs, _) =
                         all_interiorfielddescrs(self, struct_name, array_key, ad_arc.clone());
+                    // `all_interiorfielddescrs` returns an empty list when it
+                    // resolves no layout for the element struct. The slot
+                    // stays unset so a later lookup can attach (first-wins).
                     if !descrs.is_empty() {
                         majit_ir::descr::gc_cache()
                             .lock()
@@ -8929,6 +8892,7 @@ impl CallControl {
                         length_offset,
                         is_pure,
                         concrete_type,
+                        is_gc,
                     },
                 );
                 (ad_arc, Some(key))
@@ -10188,6 +10152,10 @@ impl CallControl {
             name: field_name.to_string(),
         };
         let array_key = majit_ir::descr::LLType::Array(array_id);
+        // descr.py get_array_descr `_gckind == 'gc'` and
+        // `is_pure = bool(ARRAY_INSIDE._immutable_field(None))`.
+        let is_gc = array_gckind_or_spelling(array, array_type_id.as_deref()).is_gc();
+        let is_pure = array.as_ref().is_some_and(|a| a._immutable_field());
         let cached: majit_ir::descr::DescrRef = {
             let mut gc = majit_ir::descr::gc_cache().lock();
             gc.get_array_descr(
@@ -10198,13 +10166,33 @@ impl CallControl {
                 majit_ir::value::Type::Ref,
                 nolength, // ARRAY._hints['nolength']
                 0,        // length_offset
-                false,    // is_pure
+                is_pure,
                 '\x00',
+                is_gc,
             )
         };
         let array_descr: std::sync::Arc<dyn majit_ir::descr::ArrayDescr> =
-            majit_ir::descr::descr_arc_as_array_descr(cached)
+            majit_ir::descr::descr_arc_as_array_descr(cached.clone())
                 .expect("gc_cache._cache_array slot held a non-ArrayDescr Arc");
+        // descr.py get_array_descr: ARRAY.OF Struct always sets
+        // `arraydescr.all_interiorfielddescrs =
+        // heaptracker.all_interiorfielddescrs(...)` then
+        // `init_array_descr`. `get_interiorfield_descr` reaches that
+        // `get_array_descr` first on a miss, so populate here too.
+        // `all_interiorfielddescrs` takes the gc_cache lock itself
+        // (non-reentrant); attach is a separate lock.
+        if array_descr.get_all_interiorfielddescrs().is_none() {
+            let (descrs, _) =
+                all_interiorfielddescrs(self, &elem_name, array_key.clone(), array_descr.clone());
+            // `all_interiorfielddescrs` returns an empty list when it
+            // resolves no layout for the element struct. The slot stays
+            // unset so a later lookup can attach (first-wins).
+            if !descrs.is_empty() {
+                majit_ir::descr::gc_cache()
+                    .lock()
+                    .attach_array_interiorfielddescrs(&cached, descrs);
+            }
+        }
         // `descr.py` `get_interiorfield_descr` builds an interior field out of the array
         // descr and the element-struct field descr, so both halves
         // travel — the runtime miss branch has to rebuild the same two.
@@ -10222,8 +10210,9 @@ impl CallControl {
                     item_type: majit_ir::value::Type::Ref,
                     nolength,
                     length_offset: 0,
-                    is_pure: false,
+                    is_pure,
                     concrete_type: '\x00',
+                    is_gc,
                 }),
                 field_struct_id,
                 field_name: field_name.to_string(),
@@ -23592,32 +23581,41 @@ fn effect_transduce_op(
 mod tests {
     use super::*;
 
-    /// `RBigInt._digits[*]` is published as `[i64]`, the identity every
-    /// `TypedItemsBlock` int array shares (`d.indexes` included). Only the
-    /// tuple's own `[*mut PyObject]` row becomes an immutable ARRAY type.
+    /// `descr.py get_array_descr` `is_pure =
+    /// bool(ARRAY_INSIDE._immutable_field(None))`. Construction-time
+    /// `hints={'immutable': True}` is the only source
+    /// (`lltype.py Array._immutable_field`); `Array::gc(Signed)` and
+    /// the shared object item ARRAY (`[*mut PyObject]`) stay unhinted.
     #[test]
-    fn shared_typed_items_identity_is_not_an_immutable_array_type() {
-        use crate::model::ImmutableRank;
-        let mut cc = CallControl::new();
-        cc.struct_fields.fields.insert(
-            "RBigInt".to_string(),
-            vec![("_digits".to_string(), "[i64]".to_string())],
+    fn arraydescrof_is_pure_follows_array_immutable_field() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType};
+        use crate::translator::rtyper::rclass::OBJECTPTR;
+        let cc = CallControl::new();
+        let hinted = Array::with_hints(
+            LowLevelType::Signed,
+            vec![("immutable".into(), ConstValue::Bool(true))],
         );
-        cc.struct_fields.fields.insert(
-            "W_TupleObject".to_string(),
-            vec![("wrappeditems".to_string(), "[*mut PyObject]".to_string())],
+        assert!(
+            cc.arraydescrof_array(&hinted).is_always_pure(),
+            "Array::with_hints(immutable=true) is_pure"
         );
-        cc.immutable_fields_by_struct.insert(
-            "RBigInt".to_string(),
-            vec![("_digits".to_string(), ImmutableRank::ImmutableArray)],
+        let signed = Array::gc(LowLevelType::Signed);
+        assert!(
+            !cc.arraydescrof_array(&signed).is_always_pure(),
+            "Array::gc(Signed) is_pure"
         );
-        cc.immutable_fields_by_struct.insert(
-            "W_TupleObject".to_string(),
-            vec![("wrappeditems".to_string(), ImmutableRank::ImmutableArray)],
+        let object_items = Array::gc(OBJECTPTR.clone());
+        assert!(
+            !cc.arraydescrof_array(&object_items).is_always_pure(),
+            "GcArray(OBJECTPTR) / [*mut PyObject] is_pure"
         );
-        cc.recompute_immutable_array_types();
-        assert!(!cc.immutable_array_types.contains("[i64]"));
-        assert!(cc.immutable_array_types.contains("[*mut PyObject]"));
+        let dump = cc.arraydescrof(
+            0,
+            &Some("[*mut PyObject]".to_string()),
+            majit_ir::value::Type::Ref,
+            Some(0),
+        );
+        assert!(!dump.is_always_pure(), "dump [*mut PyObject] is_pure");
     }
 
     /// `rclass.py _check_for_immutable_hints` keys `_immutable_fields_` on
@@ -27082,6 +27080,65 @@ mod tests {
             .interiorfielddescrof_with_array(1, &spelling, &Some(float), "v", None, None)
             .expect("float interiorfield");
         assert!(!std::sync::Arc::ptr_eq(&d_signed, &d_float));
+    }
+
+    /// A standalone `get_interiorfield_descr` miss calls `get_array_descr`
+    /// first (`descr.py get_interiorfield_descr`). That `get_array_descr`
+    /// must still set `all_interiorfielddescrs` and `init_array_descr`
+    /// (`descr.py get_array_descr` / `heaptracker.py all_interiorfielddescrs`).
+    #[test]
+    fn interiorfielddescrof_first_attaches_all_interiorfielddescrs() {
+        use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, Struct};
+        let elem = "standalone_interior_lookup_first::Slot";
+        let atid = format!("GcArray<{elem}>");
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names([elem.to_string()].into_iter().collect());
+        let mut registry = crate::front::StructFieldRegistry::default();
+        registry.fields.insert(
+            elem.to_string(),
+            vec![
+                ("head".to_string(), "i64".to_string()),
+                ("tail".to_string(), "*mut PyObject".to_string()),
+            ],
+        );
+        cc.set_struct_fields(registry);
+        let arr = Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+            elem,
+            vec![
+                ("head".into(), LowLevelType::Signed),
+                ("tail".into(), LowLevelType::Address),
+            ],
+        ))));
+        let spelling = Some(atid);
+        let descr = cc
+            .interiorfielddescrof_with_array(0, &spelling, &Some(arr.clone()), "tail", None, None)
+            .expect("interior field descr");
+        let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
+        let array_descr = ifd.array_descr();
+        let interiors = array_descr
+            .get_all_interiorfielddescrs()
+            .expect("descr.py get_array_descr all_interiorfielddescrs");
+        assert_eq!(interiors.len(), 2);
+        let named = interiors
+            .iter()
+            .find(|entry| {
+                entry.as_interior_field_descr().is_some_and(|entry_ifd| {
+                    let stored = entry_ifd.field_descr().field_name();
+                    stored == "tail" || stored.ends_with(".tail")
+                })
+            })
+            .expect("tail in all_interiorfielddescrs");
+        assert!(std::sync::Arc::ptr_eq(&descr, named));
+        let later = cc.arraydescrof_array(&arr);
+        let later_ad = majit_ir::descr::descr_arc_as_array_descr(later)
+            .expect("later arraydescrof ArrayDescr");
+        assert!(
+            std::ptr::addr_eq(
+                std::sync::Arc::as_ptr(&later_ad),
+                array_descr as *const dyn majit_ir::descr::ArrayDescr,
+            ),
+            "later arraydescrof must return the same array Arc"
+        );
     }
 
     #[test]

@@ -12713,13 +12713,11 @@ impl<'a> Transformer<'a> {
         {
             array = Some(from_ct);
         }
-        // `rewrite_op_getarrayitem`: `immut = ARRAY._immutable_field(None)`
-        // → `pure = '_pure'`. The front leaves ordinary reads `pure: false`;
-        // the array type's immutability lives on
-        // `CallControl.immutable_array_types` (`descr.py is_pure`).
-        // Object arrays share one type id, so a `name[*]` field's array
-        // is also recognised from the FieldRead that produced the base
-        // (`rclass.py _parse_field_list` IR_IMMUTABLE_ARRAY).
+        // `jtransform.py rewrite_op_getarrayitem`: `immut =
+        // ARRAY._immutable_field(None)` → `pure = '_pure'`. ARRAY is
+        // `op.args[0].concretetype.TO` (`lltype.py Array._immutable_field`).
+        // `from_star_field` / `collect_immutable_array_vars` is a
+        // separate origin term for tuple `wrappeditems[*]` reads.
         // `OpHelpers.is_pure_with_descr` does not consult the descr for
         // `GETARRAYITEM_GC_*`, so the opcode itself must be the `_pure`
         // form.
@@ -12735,12 +12733,7 @@ impl<'a> Transformer<'a> {
                 .as_ref()
                 .is_some_and(|vars| vars.contains(&origin) || vars.contains(base))
         };
-        let immutable = from_star_field
-            || array_type_id.as_deref().is_some_and(|aid| {
-                self.callcontrol
-                    .as_deref()
-                    .is_some_and(|cc| cc.immutable_array_types.contains(aid))
-            });
+        let immutable = from_star_field || array.as_ref().is_some_and(|arr| arr._immutable_field());
         // `rewrite_op_getarrayitem`: `ARRAY._gckind` chooses the opcode
         // family. A raw array strips `_pure` (`pure = ''`). `ARRAY` is
         // `op.args[0].concretetype.TO`.
@@ -17110,8 +17103,11 @@ impl<'a> Transformer<'a> {
                     .unwrap_or(item_ty_from_array);
                 // `do_fixed_list_getitem(self, op, args, arraydescr, pure=False)`:
                 // `_pure` is only the `pure` argument, True solely from
-                // `do_fixed_list_getitem_foldable`. `ARRAY._immutable_field`
-                // belongs to `rewrite_op_getarrayitem`, not this lane.
+                // `do_fixed_list_getitem_foldable`. Upstream does not call
+                // `rewrite_op_getarrayitem`, so `ARRAY._immutable_field`
+                // is not consulted. Re-enter that rewrite only for
+                // `vable_array_vars` (upstream's first branch); that arm
+                // returns before the hint.
                 let pure = oopspec_name == "list.getitem_foldable";
                 let array_op = SpaceOperation {
                     result: op.result.clone(),
@@ -17126,14 +17122,21 @@ impl<'a> Transformer<'a> {
                         pure,
                     },
                 };
-                Some(
-                    match self
-                        .rewrite_op_getarrayitem(&array_op, &l, &index, &item_ty, graph_name, graph)
-                    {
-                        RewriteResult::Keep => RewriteResult::Replace(vec![array_op]),
-                        other => other,
-                    },
-                )
+                if self
+                    .vable_array_vars
+                    .contains_key(&resolve_alias(&l, &self.aliases))
+                {
+                    Some(
+                        match self.rewrite_op_getarrayitem(
+                            &array_op, &l, &index, &item_ty, graph_name, graph,
+                        ) {
+                            RewriteResult::Keep => RewriteResult::Replace(vec![array_op]),
+                            other => other,
+                        },
+                    )
+                } else {
+                    Some(RewriteResult::Replace(vec![array_op]))
+                }
             }
             "list.setitem" => {
                 let index = args.get(1)?.clone();

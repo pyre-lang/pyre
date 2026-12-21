@@ -15072,8 +15072,8 @@ mod tests {
 
         let gc = gc_cache().lock();
         assert!(
-            !gc._cache_size.contains_key(&LLType::Struct(owner_id)),
-            "an empty owner list must not register a field-less size",
+            gc._cache_size.contains_key(&LLType::Struct(owner_id)),
+            "descr.py get_size_descr(gccache, REALARRAY.OF) parents the interior field",
         );
         let stored = |name: &str| {
             gc._cache_interiorfield
@@ -15092,12 +15092,132 @@ mod tests {
             .field_descr();
         assert_eq!(hash_field.offset(), 24);
         assert_eq!(hash_field.index_in_parent(), 3);
+        assert!(hash_field.get_parent_descr().is_some());
         let key_field = key_descr
             .as_interior_field_descr()
             .expect("key InteriorFieldDescr")
             .field_descr();
         assert_eq!(key_field.offset(), 0);
         assert_eq!(key_field.index_in_parent(), 0);
+        assert!(key_field.get_parent_descr().is_some());
+    }
+
+    /// `descr.py get_interiorfield_descr` miss: the field half is
+    /// `get_field_descr(gc_ll_descr, REALARRAY.OF, name)` after
+    /// `get_size_descr(gccache, REALARRAY.OF)`, so two empty-owner
+    /// resolutions share the `_cache_field[(STRUCT, fieldname)]` Arc
+    /// and that parent.
+    #[test]
+    fn empty_owner_interior_field_is_the_gccache_field_entry() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_ir::descr::{LLType, gc_cache};
+        use majit_jitcode::jitcode::{BhFieldSpec, BhInteriorFieldSpec, BhSizeSpec};
+        use std::sync::Arc;
+
+        let owner_id = majit_ir::descr::path_hash(
+            "pyre_jit_trace::descr::tests::empty_owner_interior_gccache::Entry",
+        );
+        let array_id_a = majit_ir::descr::path_hash(
+            "pyre_jit_trace::descr::tests::empty_owner_interior_gccache::GcArrayA",
+        );
+        let array_id_b = majit_ir::descr::path_hash(
+            "pyre_jit_trace::descr::tests::empty_owner_interior_gccache::GcArrayB",
+        );
+        assert_ne!(owner_id, 0);
+        assert_ne!(array_id_a, 0);
+        assert_ne!(array_id_b, 0);
+        assert_ne!(array_id_a, array_id_b);
+
+        let owner = BhSizeSpec {
+            owner: String::new(),
+            size: 32,
+            type_id: owner_id,
+            vtable: 0,
+            is_gc_managed: true,
+            headerless: false,
+            is_immutable: false,
+            all_fielddescrs: Vec::new(),
+        };
+        let field = BhFieldSpec {
+            index: 0,
+            field_key: "f_hash".into(),
+            declaring_struct_key: 0,
+            name: format!("T{owner_id}.f_hash"),
+            offset: 24,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: majit_ir::descr::ArrayFlag::Unsigned,
+            is_field_signed: false,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: 3,
+            is_class_word: None,
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let interiors = [BhInteriorFieldSpec {
+            index: 0,
+            field: field.clone(),
+            owner,
+        }];
+        let resolve = |array_id| {
+            make_struct_array_descr_full_keyed(
+                u32::MAX,
+                8,
+                32,
+                Some(0),
+                0,
+                array_id,
+                Type::Ref,
+                &interiors,
+                true,
+            )
+        };
+        let cached_leaf = |owner_id: u64, field_key: &str| {
+            gc_cache()
+                .lock()
+                ._cache_field
+                .get(&LLType::Struct(owner_id))
+                .and_then(|inner| inner.get(field_key))
+                .cloned()
+                .expect("_cache_field[(owner STRUCT, field_key)]")
+        };
+        let interior_leaf = |array: &DescrRef| {
+            array
+                .as_array_descr()
+                .expect("ArrayDescr")
+                .get_all_interiorfielddescrs()
+                .expect("interior fields")[0]
+                .clone()
+        };
+        let first = resolve(array_id_a);
+        let cached_first = cached_leaf(owner_id, field.field_key());
+        let second = resolve(array_id_b);
+        let cached_second = cached_leaf(owner_id, field.field_key());
+        assert!(
+            Arc::ptr_eq(&cached_first, &cached_second),
+            "two empty-owner resolutions share the _cache_field Arc"
+        );
+        let first_ifd = interior_leaf(&first);
+        let second_ifd = interior_leaf(&second);
+        let first_leaf = first_ifd
+            .as_interior_field_descr()
+            .expect("InteriorFieldDescr")
+            .field_descr();
+        let second_leaf = second_ifd
+            .as_interior_field_descr()
+            .expect("InteriorFieldDescr")
+            .field_descr();
+        assert!(
+            std::ptr::addr_eq(first_leaf, second_leaf),
+            "two empty-owner resolutions share one field-half Arc"
+        );
+        assert!(
+            std::ptr::addr_eq(first_leaf, cached_first.as_ref() as &dyn FieldDescr),
+            "field half is the _cache_field entry"
+        );
+        assert!(first_leaf.get_parent_descr().is_some());
+        assert!(second_leaf.get_parent_descr().is_some());
     }
 
     /// `BhDescr::from_field_descr` stores `FieldDescr.field_key()` as
@@ -20419,35 +20539,70 @@ pub(crate) fn bh_field_cache_key<'a>(owner: &str, name: &'a str) -> &'a str {
     majit_jitcode::jitcode::bh_field_cache_key(owner, name)
 }
 
-/// Field half of an interior descr whose owner list has no row for it.
+/// STRUCT identity `simple_descr_group_from_bh_size` uses for `owner`.
+///
+/// `descr.py get_interiorfield_descr` then does
+/// `get_field_descr(gc_ll_descr, REALARRAY.OF, name)` under that STRUCT.
+fn interior_element_struct_key(
+    owner: &majit_jitcode::jitcode::BhSizeSpec,
+    field: &majit_jitcode::jitcode::BhFieldSpec,
+) -> majit_ir::descr::LLType {
+    if owner.type_id != 0 {
+        majit_ir::descr::LLType::Struct(owner.type_id)
+    } else {
+        let display = owner
+            .all_fielddescrs
+            .first()
+            .map(|f| f.name.as_str())
+            .unwrap_or(field.name.as_str());
+        majit_ir::descr::struct_key_from_owner_or_name(&owner.owner, display).0
+    }
+}
+
+/// Field half of `descr.py get_interiorfield_descr` on a cache miss:
+/// `fielddescr = get_field_descr(gc_ll_descr, REALARRAY.OF, name)` after
+/// `parent_descr = get_size_descr(gccache, REALARRAY.OF)`.
 ///
 /// `get_size_descr` mints the parent before any field is attached, and
 /// `bh_interior_field_specs_from_array_descr` copies that empty
-/// `all_fielddescrs`. Running `simple_descr_group_from_bh_size` on the
-/// empty list registers the empty size and leaves
-/// `_cache_interiorfield` without the member
-/// `opcode_published_descr_members` names by `BhFieldSpec::field_key`.
-/// The spec already carries the offset, so the caller publishes that
-/// field through `get_interiorfield_descr` under `field_key`.
-fn field_descr_from_unlisted_interior_spec(
+/// `all_fielddescrs`. Intern the leaf through
+/// `GcCache::get_field_descr_declaring` so it is the
+/// `_cache_field[(STRUCT, fieldname)]` entry and carries the parent.
+/// One `gc_cache()` guard covers the size shell and the field; the
+/// mutex is not reentrant, so this must not call `gc_cache()` again
+/// (and must not force a `LazyLock`) while the guard is held.
+fn field_descr_from_interior_element_struct(
+    owner: &majit_jitcode::jitcode::BhSizeSpec,
     field: &majit_jitcode::jitcode::BhFieldSpec,
 ) -> Arc<dyn majit_ir::descr::FieldDescr> {
-    let mut descr = majit_ir::descr::SimpleFieldDescr::new_with_name(
-        field.index,
+    use majit_ir::descr::{FieldlessShell, gc_cache};
+    let struct_key = interior_element_struct_key(owner, field);
+    let mut gc = gc_cache().lock();
+    // descr.py get_size_descr(gccache, REALARRAY.OF) — fieldless first half.
+    let _parent = gc.get_size_descr_fieldless(
+        struct_key.clone(),
+        owner.size,
+        owner.vtable as usize,
+        owner.is_immutable,
+        FieldlessShell::HostGroupPending,
+    );
+    gc.get_field_descr_declaring(
+        struct_key,
+        field.field_key(),
+        Some(field.name.as_str()),
         field.offset,
         field.field_size,
         field.field_type,
         field.is_immutable,
+        field.is_quasi_immutable,
         field.field_flag,
-        field.name.clone(),
-        field.field_key(),
-    )
-    .with_quasi_immutable(field.is_quasi_immutable)
-    .with_index_in_parent(field.index_in_parent);
-    if let Some(is_class_word) = field.is_class_word {
-        descr = descr.with_class_word(is_class_word);
-    }
-    Arc::new(descr)
+        field.index,
+        false,
+        Some(field.index_in_parent),
+        field.is_class_word,
+        field.load_is_acquire,
+        field.store_is_release,
+    ) as Arc<dyn majit_ir::descr::FieldDescr>
 }
 
 /// `descr.py get_interiorfield_descr` keys `(ARRAY, name, arrayfieldname)`
@@ -20504,6 +20659,7 @@ pub fn make_struct_array_descr_full_keyed(
     cache_key: u64,
     item_type: Type,
     interior_fields: &[majit_jitcode::jitcode::BhInteriorFieldSpec],
+    is_gc: bool,
 ) -> DescrRef {
     use majit_ir::descr::{ArrayFlag, LLType, SimpleArrayDescr, gc_cache, try_downcast_arc};
     // `descr.py get_array_descr(gccache, ARRAY)` cache-or-mint:
@@ -20528,6 +20684,7 @@ pub fn make_struct_array_descr_full_keyed(
             len_offset.unwrap_or(0),
             false,
             '\x00',
+            is_gc,
         );
         // PyPy `gc.py init_array_descr` stamps `descr.tid`
         // from `layoutbuilder.get_type_id(A)` — a dense sequential
@@ -20558,6 +20715,7 @@ pub fn make_struct_array_descr_full_keyed(
             item_type,
             ArrayFlag::Struct,
         );
+        raw_array_descr.set_is_gc_managed(is_gc);
         raw_array_descr.lendescr = maybe_array_lendescr_at_offset(len_offset);
         let arc: DescrRef = Arc::new(raw_array_descr);
         majit_ir::descr_registry::register_array(arc.clone());
@@ -20580,13 +20738,17 @@ pub fn make_struct_array_descr_full_keyed(
     for interior in interior_fields {
         let field = &interior.field;
         // A parent list that already holds this row keeps that group's
-        // Arc. An empty list (or a list with no matching row) is minted
-        // from the spec: `simple_descr_group_from_bh_size` on an empty
-        // owner would register a field-less size and skip the slot.
+        // Arc. An empty list (or a list with no matching row) is
+        // `descr.py get_interiorfield_descr`'s miss arm:
+        // `fielddescr = get_field_descr(gc_ll_descr, REALARRAY.OF, name)`
+        // after `get_size_descr(gccache, REALARRAY.OF)`. The SizeDescr
+        // `get_size_descr` minted before `heaptracker.all_fielddescrs`
+        // has an empty list; intern the leaf through gccache rather than
+        // minting a parentless `SimpleFieldDescr` outside `_cache_field`.
         let (field_dyn, cache_name): (Arc<dyn majit_ir::descr::FieldDescr>, String) =
             if interior.owner.all_fielddescrs.is_empty() {
                 (
-                    field_descr_from_unlisted_interior_spec(field),
+                    field_descr_from_interior_element_struct(&interior.owner, field),
                     field.field_key().to_string(),
                 )
             } else {
@@ -20614,7 +20776,7 @@ pub fn make_struct_array_descr_full_keyed(
                     (field_descr.clone(), cache_name)
                 } else {
                     (
-                        field_descr_from_unlisted_interior_spec(field),
+                        field_descr_from_interior_element_struct(&interior.owner, field),
                         field.field_key().to_string(),
                     )
                 }
@@ -21545,6 +21707,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     majit_ir::descr::array_cache_key(*type_id, array_type_id.as_deref(), 0),
                     *item_type,
                     interior_fields,
+                    *is_gc_managed,
                 )
             } else if let Some(runtime) = array_type_id
                 .as_deref()
@@ -21770,6 +21933,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 item_type,
                 interior_fields,
                 array_type_id,
+                is_gc_managed,
             ) = match array.as_ref() {
                 BhDescr::Array {
                     base_size,
@@ -21780,6 +21944,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     item_type,
                     interior_fields,
                     array_type_id,
+                    is_gc_managed,
                     ..
                 } => (
                     *base_size,
@@ -21790,6 +21955,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     *item_type,
                     interior_fields,
                     array_type_id,
+                    *is_gc_managed,
                 ),
                 other => panic!(
                     "BhDescr::InteriorField array slot must be BhDescr::Array, got {other:?}"
@@ -21824,6 +21990,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 array_slot_key,
                 item_type,
                 interior_fields,
+                is_gc_managed,
             );
             // The cache slot always holds a concrete `SimpleArrayDescr`
             // (analyzer / gc_cache / runtime mint).
@@ -22322,6 +22489,7 @@ fn mint_array(
         length_offset,
         is_pure,
         concrete_type,
+        is_gc,
     } = spec
     else {
         return None;
@@ -22336,6 +22504,7 @@ fn mint_array(
         *length_offset,
         *is_pure,
         *concrete_type,
+        *is_gc,
     ))
 }
 
