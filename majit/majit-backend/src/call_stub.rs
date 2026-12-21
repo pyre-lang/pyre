@@ -467,6 +467,15 @@ pub fn call_stub_arm_exists(classes: &[ArgClass]) -> bool {
     n <= MAX_HOST_CALL_ARITY && (n <= 5 || !wide_float)
 }
 
+/// Residual `cpu.bh_call_*` must see `_we_are_jitted == 0`
+/// (`rlib/jit.py` `CDefinedIntSymbolic('0 /* we are not jitted here */')`).
+/// Tracing / blackhole jitcode dispatch hold [`crate::JittedGuard`]; the stub
+/// is the residual object file `descr.py` `create_call_stub` produces.
+#[inline]
+fn residual_call<R>(f: impl FnOnce() -> R) -> R {
+    crate::JittedGuard::with_residual_helper(f)
+}
+
 fn wasm_residual_host_call(
     func: usize,
     args: &[i64],
@@ -483,15 +492,17 @@ fn wasm_residual_host_call(
 /// are a machine word. `result` is `'i'` or `'r'`, the class the host hook
 /// compares with the table signature.
 unsafe fn dispatch_word_stub(func: usize, classes: &[ArgClass], args: &[i64], result: char) -> i64 {
-    assert_eq!(
-        classes.len(),
-        args.len(),
-        "bh_call dispatch: class sequence and positional arg list length differ"
-    );
-    if let Some(value) = wasm_residual_host_call(func, args, classes, result, false, 8) {
-        return value;
-    }
-    unsafe { (lookup_stub_i(classes))(func, args) }
+    residual_call(|| {
+        assert_eq!(
+            classes.len(),
+            args.len(),
+            "bh_call dispatch: class sequence and positional arg list length differ"
+        );
+        if let Some(value) = wasm_residual_host_call(func, args, classes, result, false, 8) {
+            return value;
+        }
+        unsafe { (lookup_stub_i(classes))(func, args) }
+    })
 }
 
 /// llmodel.py bh_call_i call_stub_i: ABI-correct dispatch in calldescr declaration
@@ -541,15 +552,17 @@ pub unsafe fn bh_call_r_dispatch(func: usize, classes: &[ArgClass], args: &[i64]
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn bh_call_v_dispatch(func: usize, classes: &[ArgClass], args: &[i64]) {
-    assert_eq!(
-        classes.len(),
-        args.len(),
-        "bh_call dispatch: class sequence and positional arg list length differ"
-    );
-    if wasm_residual_host_call(func, args, classes, 'v', false, 0).is_some() {
-        return;
-    }
-    unsafe { (lookup_stub_v(classes))(func, args) }
+    residual_call(|| {
+        assert_eq!(
+            classes.len(),
+            args.len(),
+            "bh_call dispatch: class sequence and positional arg list length differ"
+        );
+        if wasm_residual_host_call(func, args, classes, 'v', false, 0).is_some() {
+            return;
+        }
+        unsafe { (lookup_stub_v(classes))(func, args) }
+    })
 }
 
 /// llmodel.py bh_call_f: f64-typed parallel of `bh_call_i_dispatch`.
@@ -563,15 +576,17 @@ pub unsafe fn bh_call_v_dispatch(func: usize, classes: &[ArgClass], args: &[i64]
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn bh_call_f_dispatch(func: usize, classes: &[ArgClass], args: &[i64]) -> f64 {
-    assert_eq!(
-        classes.len(),
-        args.len(),
-        "bh_call dispatch: class sequence and positional arg list length differ"
-    );
-    if let Some(bits) = wasm_residual_host_call(func, args, classes, 'f', false, 8) {
-        return f64::from_bits(bits as u64);
-    }
-    unsafe { (lookup_stub_f(classes))(func, args) }
+    residual_call(|| {
+        assert_eq!(
+            classes.len(),
+            args.len(),
+            "bh_call dispatch: class sequence and positional arg list length differ"
+        );
+        if let Some(bits) = wasm_residual_host_call(func, args, classes, 'f', false, 8) {
+            return f64::from_bits(bits as u64);
+        }
+        unsafe { (lookup_stub_f(classes))(func, args) }
+    })
 }
 
 /// The ordered class sequence and matching positional argument list that
@@ -918,11 +933,13 @@ pub unsafe fn call_stub_i(
     args_f: &[i64],
     calldescr: &BhCallDescr,
 ) -> i64 {
-    if let Some(stub) = calldescr.call_stub.get() {
-        let raw = unsafe { stub.call_i(func, args_i, args_r, args_f) };
-        return stub.cast_result_i(raw);
-    }
-    unsafe { call_stub_i_init_and_call(func, args_i, args_r, args_f, calldescr) }
+    residual_call(|| {
+        if let Some(stub) = calldescr.call_stub.get() {
+            let raw = unsafe { stub.call_i(func, args_i, args_r, args_f) };
+            return stub.cast_result_i(raw);
+        }
+        unsafe { call_stub_i_init_and_call(func, args_i, args_r, args_f, calldescr) }
+    })
 }
 
 #[cold]
@@ -981,7 +998,7 @@ pub unsafe fn call_stub_f(
     args_f: &[i64],
     calldescr: &BhCallDescr,
 ) -> f64 {
-    unsafe { call_stub_for(calldescr).call_f(func, args_i, args_r, args_f) }
+    residual_call(|| unsafe { call_stub_for(calldescr).call_f(func, args_i, args_r, args_f) })
 }
 
 /// `llmodel.py AbstractLLCPU.bh_call_f` parallel of [`bh_call_i_with_descr`].
@@ -1025,7 +1042,7 @@ pub unsafe fn call_stub_v(
     args_f: &[i64],
     calldescr: &BhCallDescr,
 ) {
-    unsafe { call_stub_for(calldescr).call_v(func, args_i, args_r, args_f) }
+    residual_call(|| unsafe { call_stub_for(calldescr).call_v(func, args_i, args_r, args_f) })
 }
 
 /// `llmodel.py AbstractLLCPU.bh_call_v` parallel of [`bh_call_i_with_descr`].
@@ -1352,6 +1369,21 @@ mod tests {
 
     fn hold_hook_test_lock() -> std::sync::MutexGuard<'static, ()> {
         HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    extern "C" fn reports_we_are_jitted(_ignored: i64) -> i64 {
+        i64::from(crate::we_are_jitted())
+    }
+
+    #[test]
+    fn residual_stub_sees_we_are_jitted_false_under_jitted_guard() {
+        let _lock = hold_hook_test_lock();
+        let _jitted = crate::JittedGuard::enter();
+        assert!(crate::we_are_jitted());
+        let seen =
+            unsafe { bh_call_i_dispatch(reports_we_are_jitted as usize, &[ArgClass::Int], &[0]) };
+        assert_eq!(seen, 0);
+        assert!(crate::we_are_jitted());
     }
 
     extern "C" fn single_int(a: f32, b: i64) -> i64 {
