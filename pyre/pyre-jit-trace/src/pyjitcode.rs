@@ -1474,11 +1474,16 @@ impl PyJitCode {
     /// offset — falls back to the predecessor row (`pcdep_for_jitcode_pc`),
     /// matching `get_live_vars_info` (`jitcode.py`) walking BACK onto a
     /// `-live-` and the pre-`pcdep_for_snapshot_entry` decode path.
-    pub fn pcdep_for_snapshot_entry(&self, jit_pc: usize) -> Vec<(u8, u16, u16)> {
+    pub fn pcdep_for_snapshot_entry(
+        &self,
+        jit_pc: usize,
+    ) -> std::borrow::Cow<'_, [(u8, u16, u16)]> {
         let table = &self.metadata.pcdep_by_jit_pc;
         match table.binary_search_by_key(&jit_pc, |&(off, _)| off) {
-            Ok(i) => table[i].1.clone(),
-            Err(_) => self.pcdep_for_jitcode_pc(jit_pc).unwrap_or_default(),
+            Ok(i) => std::borrow::Cow::Borrowed(table[i].1.as_slice()),
+            Err(_) => {
+                std::borrow::Cow::Owned(self.pcdep_for_jitcode_pc(jit_pc).unwrap_or_default())
+            }
         }
     }
 

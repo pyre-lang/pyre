@@ -1046,6 +1046,7 @@ pub struct WalkSession {
     pub(crate) snapshot_vref: Vec<majit_metainterp::recorder::SnapshotTagged>,
     pub(crate) snapshot_stack_sync: Vec<(usize, OpRef)>,
     pub(crate) snapshot_saved_shadow: Vec<(usize, Option<OpRef>)>,
+    pub(crate) snapshot_live_ref: Vec<u32>,
 }
 
 impl Default for WalkSession {
@@ -1083,6 +1084,7 @@ impl Default for WalkSession {
             snapshot_vref: Vec::new(),
             snapshot_stack_sync: Vec::new(),
             snapshot_saved_shadow: Vec::new(),
+            snapshot_live_ref: Vec::new(),
         }
     }
 }
@@ -8467,6 +8469,8 @@ fn collect_outer_active_boxes<Sym: WalkSym>(
     entry_twin: OuterActiveBoxesEntryTwin,
 ) -> Vec<OpRef> {
     let mut active = Vec::new();
+    let all_liveness = crate::state::liveness_info_snapshot();
+    let op_live = crate::state::op_live();
     collect_outer_active_boxes_into(
         sym,
         trace_ctx,
@@ -8477,6 +8481,9 @@ fn collect_outer_active_boxes<Sym: WalkSym>(
         carried_jitcode_pc,
         entry_jitcode_pc,
         entry_twin,
+        &all_liveness,
+        op_live,
+        None,
         &mut active,
     );
     active
@@ -8496,6 +8503,11 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     carried_jitcode_pc: i32,
     entry_jitcode_pc: i32,
     entry_twin: OuterActiveBoxesEntryTwin,
+    all_liveness: &[u8],
+    op_live: u8,
+    // Already-resolved `-live-` from the same capture
+    // (`resolve_resume_pc_with_jitcode_pc`); `None` repeats that lookup.
+    resolved_live_pc: Option<usize>,
     active: &mut Vec<OpRef>,
 ) {
     // `#124` Approach B: resolve the base live-box set through the carried
@@ -8507,22 +8519,26 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // Iterate `LivenessIterator` (`liveness.py`) over the `-live-` record
     // (`get_list_of_active_boxes`) instead of materializing three index Vecs.
     active.clear();
-    let op_live = crate::state::op_live();
-    let all_liveness = crate::state::liveness_info_snapshot();
-    let live_header =
-        crate::state::jitcode_payload_at(outer_jitcode_index as i32).and_then(|payload| {
-            let jit_pc = payload.resolve_resume_pc_with_jitcode_pc(carried_jitcode_pc, op_live)?;
-            let off = payload.jitcode.get_live_vars_info(jit_pc, op_live);
-            if off + 2 >= all_liveness.len() {
-                return None;
-            }
-            Some((
-                all_liveness[off] as u32,
-                all_liveness[off + 1] as u32,
-                all_liveness[off + 2] as u32,
-                off + 3,
-            ))
-        });
+    let jc = if sym.jitcode().is_null() {
+        None
+    } else {
+        Some(unsafe { &*sym.jitcode() })
+    };
+    let payload = jc.map(|j| &j.payload);
+    let live_header = payload.and_then(|payload| {
+        let jit_pc = resolved_live_pc
+            .or_else(|| payload.resolve_resume_pc_with_jitcode_pc(carried_jitcode_pc, op_live))?;
+        let off = payload.jitcode.get_live_vars_info(jit_pc, op_live);
+        if off + 2 >= all_liveness.len() {
+            return None;
+        }
+        Some((
+            all_liveness[off] as u32,
+            all_liveness[off + 1] as u32,
+            all_liveness[off + 2] as u32,
+            off + 3,
+        ))
+    });
     let (length_i, length_r, length_f, mut live_cursor) = live_header.unwrap_or((0, 0, 0, 0));
     active.reserve((length_i + length_r + length_f) as usize);
     // RPython `pyjitpl.py _get_list_of_active_boxes` reads
@@ -8544,53 +8560,53 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // `semantic_ref_slot_for_reg_color`, read the vable shadow for
     // portal-owner frames, and route the two portal red regs through
     // `sym.frame` / `sym.execution_context` directly.
-    let (nlocals, valid_stack_only, owns_vable, portal_frame_reg, portal_ec_reg) =
-        if sym.jitcode().is_null() {
-            (0usize, 0usize, false, u16::MAX, u16::MAX)
-        } else {
-            unsafe {
-                let jc = &*sym.jitcode();
-                let payload = &jc.payload;
-                // Operand-stack depth at the snapshot coordinate. The liveness
-                // banks (`frame_liveness_reg_indices_by_bank_at`) are read at
-                // that coordinate too, so the per-PC color→slot window
-                // (`pcdep_opt`'s stack clamp below) must use its depth — NOT
-                // `sym.valuestackdepth` (the walker's *current* position). For
-                // the per-opcode entry caller the two coincide. A branch guard
-                // captures at the jump's own `-live-` (`generate_guard(resumepc=orgpc)`,
-                // pyjitpl.py `opimpl_goto_if_not`), so this depth is the jump's
-                // live set (condition included).
-                let stack_depth_at_pc = if payload.code_ptr.is_null() {
-                    0usize
-                } else {
-                    match (entry_twin, entry_jitcode_pc >= 0) {
-                        (OuterActiveBoxesEntryTwin::Plain, true) => {
-                            crate::state::stack_depth_at_resume_live(
-                                outer_jitcode_index as i32,
-                                entry_jitcode_pc,
-                                payload
-                                    .depth_for_jitcode_pc_pred(entry_jitcode_pc as usize)
-                                    .unwrap_or(0) as usize,
-                            )
-                        }
-                        (OuterActiveBoxesEntryTwin::Trivia, true) => payload
-                            .depth_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
-                            .unwrap_or(0)
-                            as usize,
-                        // Defensive default for a genuinely absent entry
-                        // coordinate (marker miss); 0-fire across the corpus.
-                        _ => 0,
+    let (nlocals, valid_stack_only, owns_vable, portal_frame_reg, portal_ec_reg) = match payload {
+        None => (0usize, 0usize, false, u16::MAX, u16::MAX),
+        Some(payload) => {
+            // Operand-stack depth at the snapshot coordinate. The liveness
+            // banks (`frame_liveness_reg_indices_by_bank_at`) are read at
+            // that coordinate too, so the per-PC color→slot window
+            // (`pcdep_opt`'s stack clamp below) must use its depth — NOT
+            // `sym.valuestackdepth` (the walker's *current* position). For
+            // the per-opcode entry caller the two coincide. A branch guard
+            // captures at the jump's own `-live-` (`generate_guard(resumepc=orgpc)`,
+            // pyjitpl.py `opimpl_goto_if_not`), so this depth is the jump's
+            // live set (condition included).
+            let stack_depth_at_pc = if payload.code_ptr.is_null() {
+                0usize
+            } else if carried_jitcode_pc >= 0 {
+                // Replaced by `carried_stack_only` when `use_carried_map`.
+                0
+            } else {
+                match (entry_twin, entry_jitcode_pc >= 0) {
+                    (OuterActiveBoxesEntryTwin::Plain, true) => {
+                        crate::state::stack_depth_at_resume_live_from(
+                            payload,
+                            outer_jitcode_index as i32,
+                            entry_jitcode_pc,
+                            payload
+                                .depth_for_jitcode_pc_pred(entry_jitcode_pc as usize)
+                                .unwrap_or(0) as usize,
+                        )
                     }
-                };
-                (
-                    sym.nlocals(),
-                    stack_depth_at_pc,
-                    sym.owns_virtualizable_shadow(),
-                    payload.metadata.portal_frame_reg,
-                    payload.metadata.portal_ec_reg,
-                )
-            }
-        };
+                    (OuterActiveBoxesEntryTwin::Trivia, true) => payload
+                        .depth_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
+                        .unwrap_or(0)
+                        as usize,
+                    // Defensive default for a genuinely absent entry
+                    // coordinate (marker miss); 0-fire across the corpus.
+                    _ => 0,
+                }
+            };
+            (
+                sym.nlocals(),
+                stack_depth_at_pc,
+                sym.owns_virtualizable_shadow(),
+                payload.metadata.portal_frame_reg,
+                payload.metadata.portal_ec_reg,
+            )
+        }
+    };
     // #348: per-snapshot-coordinate color→slot entries — the color→slot source
     // the inversions below consult for every drained (non-portal) jitcode, the
     // per-program-point color space the `-live-` markers carry. A per-opcode-entry
@@ -8601,47 +8617,58 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // so for them `pcdep_opt` is `None`, `semantic_ref_slot_for_reg_color`
     // returns `None`, and every live color falls to the `regs_r[color]`
     // walk-bank read.
-    let jc = if sym.jitcode().is_null() {
-        None
-    } else {
-        Some(unsafe { &*sym.jitcode() })
-    };
     // Plain entries use `pcdep_for_snapshot_entry`: an exact
     // `pcdep_by_jit_pc` hit is that coordinate's own row; an absent
     // coordinate inherits the predecessor row (`pcdep_for_jitcode_pc`,
     // `jitcode.py get_live_vars_info` walking BACK onto a `-live-`).
-    let entry_pcdep_owned: Vec<(u8, u16, u16)> = match (jc, entry_twin, entry_jitcode_pc >= 0) {
-        (Some(jc), OuterActiveBoxesEntryTwin::Plain, true) => jc
-            .payload
-            .pcdep_for_snapshot_entry(entry_jitcode_pc as usize),
-        (Some(jc), OuterActiveBoxesEntryTwin::Trivia, true) => jc
-            .payload
-            .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let entry_pcdep_owned: std::borrow::Cow<'_, [(u8, u16, u16)]> =
+        match (payload, entry_twin, entry_jitcode_pc >= 0) {
+            (Some(payload), OuterActiveBoxesEntryTwin::Plain, true) => {
+                payload.pcdep_for_snapshot_entry(entry_jitcode_pc as usize)
+            }
+            (Some(payload), OuterActiveBoxesEntryTwin::Trivia, true) => payload
+                .pcdep_trivia_for_jitcode_pc(entry_jitcode_pc as usize)
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or_default(),
+            _ => std::borrow::Cow::Borrowed(&[]),
+        };
     let entry_pcdep_entries: &[(u8, u16, u16)] = &entry_pcdep_owned;
-    let (carried_pcdep_entries, carried_stack_only) = match jc {
+    let hide_dest_locals = match payload {
+        Some(payload) => crate::state::resume_pc_hides_pop_dests_from(
+            payload,
+            outer_jitcode_index as i32,
+            carried_jitcode_pc,
+        ),
+        None => {
+            crate::state::resume_pc_hides_pop_dests(outer_jitcode_index as i32, carried_jitcode_pc)
+        }
+    };
+    let (carried_pcdep_entries, carried_stack_only) = match payload {
         None => (Vec::new(), 0usize),
-        Some(jc) => {
+        Some(payload) => {
             let cjc = carried_jitcode_pc;
             let entries = if cjc >= 0 {
-                jc.payload
+                payload
                     .pcdep_for_jitcode_pc(cjc as usize)
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let depth = if jc.payload.code_ptr.is_null() {
+            let depth = if payload.code_ptr.is_null() {
                 0usize
             } else if cjc >= 0 {
-                crate::state::stack_depth_at_resume_live(
-                    outer_jitcode_index as i32,
-                    cjc,
-                    jc.payload
-                        .depth_for_jitcode_pc_pred(cjc as usize)
-                        .unwrap_or(0) as usize,
-                )
+                let published =
+                    payload.depth_for_jitcode_pc_pred(cjc as usize).unwrap_or(0) as usize;
+                if hide_dest_locals {
+                    crate::state::stack_depth_at_resume_live_hiding(
+                        payload,
+                        outer_jitcode_index as i32,
+                        cjc,
+                        published,
+                    )
+                } else {
+                    published
+                }
             } else {
                 0
             };
@@ -8690,10 +8717,30 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
     // keeps those dests in leftover (`pop_slot_color_by_py_pc` keyed by
     // the CALL exact py) and must hide them too: otherwise CONST_NULL
     // dest walk loses to the local shadow (`InputArgRef` `self`).
-    let pop_dest_colors =
-        crate::state::pop_dest_ref_colors(outer_jitcode_index as i32, carried_jitcode_pc);
-    let hide_dest_locals =
-        crate::state::resume_pc_hides_pop_dests(outer_jitcode_index as i32, carried_jitcode_pc);
+    // Dest colors are consulted only when hide is set
+    // (`snapshot_ref_slot_for_reg_color`).
+    let pop_dest_colors = if hide_dest_locals {
+        match payload {
+            Some(payload) => crate::state::pop_dest_ref_colors_from(
+                payload,
+                outer_jitcode_index as i32,
+                carried_jitcode_pc,
+            ),
+            None => {
+                crate::state::pop_dest_ref_colors(outer_jitcode_index as i32, carried_jitcode_pc)
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut hide_dest = [false; 256];
+    if hide_dest_locals {
+        for &c in &pop_dest_colors {
+            if let Some(slot) = hide_dest.get_mut(c as usize) {
+                *slot = true;
+            }
+        }
+    }
 
     // Int / Float bank diagnostic panic: pyre's banks are sized to the
     // jitcode's `num_regs_X`, which the codewriter co-publishes with the
@@ -8731,6 +8778,27 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
               {int_hint})"
         )
     };
+    let mut carried_color_slots = [u16::MAX; 256];
+    crate::state::fill_pcdep_ref_color_slots(
+        nlocals,
+        carried_stack_only,
+        &carried_pcdep_entries,
+        &mut carried_color_slots,
+    );
+    // Carried resume uses one color→slot row for both lookups
+    // (`get_list_of_active_boxes` at that `-live-`).
+    let mut entry_color_slots = [u16::MAX; 256];
+    let entry_slots: &[u16; 256] = if use_carried_map {
+        &carried_color_slots
+    } else {
+        crate::state::fill_pcdep_ref_color_slots(
+            nlocals,
+            valid_stack_only,
+            pcdep_opt.unwrap_or(&[]),
+            &mut entry_color_slots,
+        );
+        &entry_color_slots
+    };
     use majit_jitcode::liveness::LivenessIterator;
     if length_i != 0 {
         // SAFETY: `all_liveness` bank at `live_cursor` is a complete
@@ -8759,11 +8827,9 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
             // Semantic slot this color owns at the carried coordinate's `-live-`.
             // Where it equals the sourced slot, `regs_r[color]` is
             // `registers_r[index]` (`pyjitpl.py get_list_of_active_boxes`).
-            let carried_owned_slot = crate::state::snapshot_ref_slot_for_reg_color(
-                nlocals,
-                carried_stack_only,
-                &carried_pcdep_entries,
-                &pop_dest_colors,
+            let carried_owned_slot = crate::state::snapshot_ref_slot_from_color_table(
+                &carried_color_slots,
+                &hide_dest,
                 hide_dest_locals,
                 color,
             );
@@ -8772,11 +8838,9 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                     .get_box(color)
                     .unwrap_or_else(|| panic!("{}", dump_ctx("ref", idx)))
             };
-            let semantic_idx = crate::state::snapshot_ref_slot_for_reg_color(
-                nlocals,
-                valid_stack_only,
-                pcdep_opt.unwrap_or(&[]),
-                &pop_dest_colors,
+            let semantic_idx = crate::state::snapshot_ref_slot_from_color_table(
+                entry_slots,
+                &hide_dest,
                 hide_dest_locals,
                 color,
             );
@@ -15032,18 +15096,8 @@ fn record_synthetic_debug_merge_point<Sym: WalkSym>(
     is_being_profiled: bool,
     w_code: usize,
 ) {
-    let portal_call_depth = ctx
-        .trace_ctx
-        .portal_call_depth_fn
-        .as_ref()
-        .map(|f| f() as usize)
-        .unwrap_or(0);
-    let current_call_id = ctx
-        .trace_ctx
-        .current_call_id_fn
-        .as_ref()
-        .map(|f| f())
-        .unwrap_or(0);
+    let portal_call_depth = ctx.trace_ctx.portal_call_depth() as usize;
+    let current_call_id = ctx.trace_ctx.current_call_id();
     let debug_args = [
         ctx.trace_ctx.const_int(i64::from(python_portal_jdindex())),
         ctx.trace_ctx.const_int(portal_call_depth as i64),
@@ -15072,10 +15126,7 @@ fn green_has_compiled_targets<Sym: WalkSym>(
         },
     };
     let key = crate::driver::make_green_key(code_ptr, next_instr, is_being_profiled);
-    ctx.trace_ctx
-        .has_compiled_targets_fn
-        .as_ref()
-        .is_some_and(|has_targets| has_targets(key))
+    ctx.trace_ctx.has_compiled_targets(key)
 }
 
 /// `_create_segmented_trace_and_blackhole` at a synthesized Python opcode
@@ -15099,12 +15150,7 @@ fn maybe_segment_python_merge<Sym: WalkSym>(
         if let Some(code_ptr) = top_level_live_code(ctx) {
             let key =
                 crate::driver::make_green_key(code_ptr, py_pc, live_frame_is_being_profiled(ctx));
-            if ctx
-                .trace_ctx
-                .has_compiled_targets_fn
-                .as_ref()
-                .is_some_and(|has_targets| has_targets(key))
-            {
+            if ctx.trace_ctx.has_compiled_targets(key) {
                 return Ok(None);
             }
         }
@@ -18360,18 +18406,8 @@ fn handle<Sym: WalkSym>(
             // empty-history Continue must not see this record, or a retrace
             // at a header that already has targets would auto-close here.
             let any_operation = ctx.trace_ctx.num_ops() > 0;
-            let portal_call_depth = ctx
-                .trace_ctx
-                .portal_call_depth_fn
-                .as_ref()
-                .map(|f| f() as usize)
-                .unwrap_or(0);
-            let current_call_id = ctx
-                .trace_ctx
-                .current_call_id_fn
-                .as_ref()
-                .map(|f| f())
-                .unwrap_or(0);
+            let portal_call_depth = ctx.trace_ctx.portal_call_depth() as usize;
+            let current_call_id = ctx.trace_ctx.current_call_id();
             let mut debug_args = Vec::with_capacity(3 + green_ops.len());
             debug_args.push(ctx.trace_ctx.const_int(jdindex as i64));
             debug_args.push(ctx.trace_ctx.const_int(portal_call_depth as i64));
@@ -18819,12 +18855,7 @@ fn handle<Sym: WalkSym>(
                     // pyjitpl.py: fall-through arrival counts as
                     // an automatic loop_header only when compiled targets
                     // already exist for the crossed green key.
-                    let has_targets = ctx
-                        .trace_ctx
-                        .has_compiled_targets_fn
-                        .as_ref()
-                        .map(|f| f(key))
-                        .unwrap_or(false);
+                    let has_targets = ctx.trace_ctx.has_compiled_targets(key);
                     if !has_targets {
                         // pyjitpl.py `opimpl_jit_merge_point`: a new
                         // `next_instr` green is not a loop close.

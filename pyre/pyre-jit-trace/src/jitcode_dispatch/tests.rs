@@ -39842,7 +39842,8 @@ fn append_virtualizable_boxes_includes_every_declared_slot() {
         &mut regs_f,
         &descr_pool,
         |wc| {
-            let _saved = super::resume_snapshot::publish_frame_array_slots_for_snapshot(
+            let mut saved = Vec::new();
+            super::resume_snapshot::publish_frame_array_slots_for_snapshot(
                 wc,
                 0,
                 array_len,
@@ -39850,6 +39851,7 @@ fn append_virtualizable_boxes_includes_every_declared_slot() {
                 &[],
                 None,
                 None,
+                &mut saved,
             );
             assert_eq!(
                 wc.trace_ctx.last_op_opcode(),
@@ -39909,7 +39911,8 @@ fn snapshot_stack_slot_live_pcdep_ref_color_fills_hole() {
         |wc| {
             let nvs = crate::virtualizable_gen::NUM_VABLE_SCALARS;
             let pcdep_entries: [(u8, u16, u16); 1] = [(1, 0, 0)];
-            let _saved = super::resume_snapshot::publish_frame_array_slots_for_snapshot(
+            let mut saved = Vec::new();
+            super::resume_snapshot::publish_frame_array_slots_for_snapshot(
                 wc,
                 0,
                 1,
@@ -39917,6 +39920,7 @@ fn snapshot_stack_slot_live_pcdep_ref_color_fills_hole() {
                 &[0],
                 None,
                 None,
+                &mut saved,
             );
             assert_eq!(
                 wc.trace_ctx.virtualizable_box_at(nvs),
@@ -39973,7 +39977,8 @@ fn snapshot_stack_slot_dead_pcdep_ref_color_leaves_hole() {
         &descr_pool,
         |wc| {
             let pcdep_entries: [(u8, u16, u16); 1] = [(1, 0, 0)];
-            let _saved = super::resume_snapshot::publish_frame_array_slots_for_snapshot(
+            let mut saved = Vec::new();
+            super::resume_snapshot::publish_frame_array_slots_for_snapshot(
                 wc,
                 0,
                 1,
@@ -39981,6 +39986,7 @@ fn snapshot_stack_slot_dead_pcdep_ref_color_leaves_hole() {
                 &[],
                 None,
                 None,
+                &mut saved,
             );
         },
     );
@@ -40032,7 +40038,8 @@ fn snapshot_stack_slot_keeps_stored_live_null() {
         &descr_pool,
         |wc| {
             let pcdep_entries: [(u8, u16, u16); 1] = [(1, 0, 0)];
-            let _saved = super::resume_snapshot::publish_frame_array_slots_for_snapshot(
+            let mut saved = Vec::new();
+            super::resume_snapshot::publish_frame_array_slots_for_snapshot(
                 wc,
                 0,
                 1,
@@ -40040,6 +40047,7 @@ fn snapshot_stack_slot_keeps_stored_live_null() {
                 &[0],
                 None,
                 None,
+                &mut saved,
             );
             assert_eq!(
                 wc.trace_ctx.virtualizable_box_at(nvs),
