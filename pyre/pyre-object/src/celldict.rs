@@ -1293,6 +1293,35 @@ impl ModuleDictStrategy {
         self.setitem_str_cell_known_inner(cell, w_dict, key, Some(key_block), w_value);
     }
 
+    /// `celldict.py setdefault` for a str key, storing `w_key._utf8`:
+    ///
+    /// ```python
+    /// cell = self.getdictvalue_no_unwrapping(w_dict, key)
+    /// w_result = unwrap_cell(self.space, cell)
+    /// if w_result is not None:
+    ///     return w_result
+    /// self._setitem_str_cell_known(cell, w_dict, key, w_default)
+    /// return w_default
+    /// ```
+    ///
+    /// `None` means `w_default` was stored; the store can collect, so the
+    /// caller returns its rooted default.
+    pub fn setdefault_str_storage(
+        &mut self,
+        w_dict: PyObjectRef,
+        key_block: *mut crate::unicodeobject::Utf8Str,
+        w_default: PyObjectRef,
+    ) -> Option<PyObjectRef> {
+        let key = unsafe { crate::unicodeobject::utf8_payload_wtf8(key_block) };
+        let cell = self.getdictvalue_no_unwrapping(w_dict, key);
+        let w_result = unsafe { unwrap_cell(cell.unwrap_or(PY_NULL)) };
+        if !w_result.is_null() {
+            return Some(w_result);
+        }
+        self.setitem_str_cell_known_inner(cell, w_dict, key, Some(key_block), w_default);
+        None
+    }
+
     /// `celldict.py _setitem_str_cell_known`:
     ///
     /// ```python

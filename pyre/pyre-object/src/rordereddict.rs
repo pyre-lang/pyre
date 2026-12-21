@@ -2183,6 +2183,61 @@ where
         None
     }
 
+    /// `ll_dict_setdefault` (rordereddict.py) — `d.keyhash(key)`, one
+    /// `FLAG_STORE` probe, then either the stored value or
+    /// `_ll_dict_setitem_lookup_done` with the default.
+    ///
+    /// `Some` is the value already stored under `key`; `None` means `default`
+    /// was stored.  `_ll_dict_setitem_lookup_done` can collect, so the caller
+    /// answers `return default` with its own rooted copy.
+    ///
+    /// The hash and the probe collect nothing: a `DirectCompare` key compares
+    /// without user code, and the keys that hash themselves (int, bytes,
+    /// identity) run no user code either; an `ObjectKey`'s digest is
+    /// `Entry.f_hash`.  So only the insert arm is a root bracket, as
+    /// `framework.py` roots a livevar across a collecting call alone.
+    pub fn setdefault(&mut self, key: K, default: V) -> Option<V>
+    where
+        K: GcRefOffsets + DirectCompare,
+        V: GcRefOffsets + Copy,
+    {
+        let hash = self.hash_of(&key);
+        let probed = if self.index_len() == 0 {
+            None
+        } else {
+            match self.lookup_for_store(hash, &key) {
+                Ok(slot) => return Some(self.slot_value(slot)),
+                Err(index_slot) => Some(index_slot),
+            }
+        };
+        let _roots = crate::gc_roots::push_roots();
+        let mut key = key;
+        let mut default = default;
+        let value_slot = pin_gcrefs(&_roots, &default);
+        let key_slot = pin_gcrefs(&_roots, &key);
+        let entries_slot = self.pin_table_and_entries();
+        let index_slot = match probed {
+            Some(index_slot) => index_slot,
+            None => {
+                if !self.reindex(DICT_INITSIZE) {
+                    self.reload_table_and_entries(entries_slot);
+                    return None;
+                }
+                self.publish_table_to_pin(entries_slot);
+                reload_gcrefs(&_roots, &mut key, key_slot);
+                match self.lookup_for_store(hash, &key) {
+                    Ok(slot) => return Some(self.slot_value(slot)),
+                    Err(index_slot) => index_slot,
+                }
+            }
+        };
+        self.reload_table_and_entries(entries_slot);
+        reload_gcrefs(&_roots, &mut default, value_slot);
+        reload_gcrefs(&_roots, &mut key, key_slot);
+        self.setitem_lookup_done(hash, Some(index_slot), key, default);
+        None
+    }
+
     /// Place a key the caller has already proven absent, running no key
     /// comparison of its own.
     ///
