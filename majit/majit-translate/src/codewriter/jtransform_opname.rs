@@ -919,11 +919,10 @@ fn transduce_op(
             }
             let field = field_descriptor_of_hlvalue(&op.args[0], &field_name, "getfield");
             let pure = match &op.args[0] {
-                Hlvalue::Variable(base) => {
-                    owner_struct_of(base).is_some_and(|s| s._immutable_field(&field_name))
-                }
+                Hlvalue::Variable(base) => owner_struct_of(base)
+                    .is_some_and(|s| s._immutable_field(&field_name).is_truthy()),
                 Hlvalue::Constant(c) => owner_struct_of_lltype(c.concretetype.as_ref().unwrap())
-                    .is_some_and(|s| s._immutable_field(&field_name)),
+                    .is_some_and(|s| s._immutable_field(&field_name).is_truthy()),
             };
             let base = materialize(out, block, &op.args[0]);
             let result = expect_var(&op.result);

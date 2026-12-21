@@ -128,6 +128,30 @@ pub const IR_QUASIIMMUTABLE_ARRAY: ImmutableRanking = ImmutableRanking {
     is_immutable: false,
 };
 
+/// Harvest `ImmutableRank` → `IR_*` (`rclass.py _parse_field_list`).
+pub fn ranking_from_immutable_rank(rank: crate::model::ImmutableRank) -> ImmutableRanking {
+    match rank {
+        crate::model::ImmutableRank::Immutable => IR_IMMUTABLE,
+        crate::model::ImmutableRank::QuasiImmutable => IR_QUASIIMMUTABLE,
+        crate::model::ImmutableRank::ImmutableArray => IR_IMMUTABLE_ARRAY,
+        crate::model::ImmutableRank::QuasiImmutableArray => IR_QUASIIMMUTABLE_ARRAY,
+    }
+}
+
+impl ImmutableRanking {
+    /// Look up an `IR_*` constant by `ImmutableRanking.name`.
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "mutable" => Some(IR_MUTABLE),
+            "immutable" => Some(IR_IMMUTABLE),
+            "immutable_array" => Some(IR_IMMUTABLE_ARRAY),
+            "quasiimmutable" => Some(IR_QUASIIMMUTABLE),
+            "quasiimmutable_array" => Some(IR_QUASIIMMUTABLE_ARRAY),
+            _ => None,
+        }
+    }
+}
+
 /// RPython `class FieldListAccessor(object)` (`rclass.py`).
 #[derive(Clone, Debug, Default)]
 pub struct FieldListAccessor {

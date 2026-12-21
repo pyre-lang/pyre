@@ -425,7 +425,7 @@ fn fold_constant_getfield(c: &Constant, field: &str) -> Option<Hlvalue> {
     let PtrTarget::Struct(struct_type) = &ptrtype.TO else {
         return None;
     };
-    if !struct_type._immutable_field(field) {
+    if !struct_type._immutable_field(field).is_truthy() {
         return None;
     }
     // Upstream `:100-101`: read the LL field and its concretetype.

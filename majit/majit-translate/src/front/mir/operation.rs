@@ -664,6 +664,30 @@ fn interior_annotations_equal(a: &Variable, b: &Variable) -> bool {
     ) && aa == bb
 }
 
+/// Overlay STRUCT is rebuilt per op and compared by value, so its
+/// `FieldListAccessor` ranking is carried by value.
+pub(in crate::front::mir) fn stamp_raw_struct_immutable_fields(
+    body: &mut crate::translator::rtyper::lltypesystem::lltype::Struct,
+    ranks: &[(String, crate::model::ImmutableRank)],
+) {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::lltype::frozendict;
+    use crate::translator::rtyper::rclass::ranking_from_immutable_rank;
+
+    let mut dict = indexmap::IndexMap::new();
+    for (fname, rank) in ranks {
+        let ranking = ranking_from_immutable_rank(*rank);
+        dict.insert(
+            ConstValue::byte_str(fname),
+            ConstValue::byte_str(ranking.name),
+        );
+    }
+    body._hints = frozendict::new(vec![(
+        "immutable_fields".into(),
+        ConstValue::Dict(std::sync::Arc::new(dict)),
+    )]);
+}
+
 impl<'a> Lowering<'a> {
     /// `ptr::add` of a named struct pointee.
     ///
@@ -9697,10 +9721,7 @@ impl<'a> Lowering<'a> {
         decl: &TypeDecl,
         gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-        use crate::flowspace::model::ConstValue;
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            LowLevelType, Ptr, Struct, frozendict,
-        };
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, Struct};
         let TypeDeclKind::Struct(fields) = &decl.kind else {
             return None;
         };
@@ -9721,14 +9742,7 @@ impl<'a> Lowering<'a> {
         // source GC struct schemas use (`program.immutable_fields`).
         // `with_hints` rejects underscore names; overlay has `_discriminant`.
         if let Some(ranks) = type_decl_immutable_fields(decl, self.immutable_fields) {
-            let mut dict = indexmap::IndexMap::new();
-            for (fname, _) in ranks {
-                dict.insert(ConstValue::byte_str(fname), ConstValue::Bool(true));
-            }
-            body._hints = frozendict::new(vec![(
-                "immutable_fields".into(),
-                ConstValue::Dict(std::sync::Arc::new(dict)),
-            )]);
+            stamp_raw_struct_immutable_fields(&mut body, ranks);
         }
         let ptr = Ptr::from_container_type(LowLevelType::Struct(Box::new(body))).ok()?;
         Some(LowLevelType::Ptr(Box::new(ptr)))
