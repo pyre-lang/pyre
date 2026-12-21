@@ -6119,12 +6119,10 @@ pub struct CallControl {
     /// constant is emitted as the address of its `interp_exceptions`
     /// `PyType` static, which the load-time patch rewrites.
     exc_pytype_rows: Vec<(String, i64)>,
-    /// RPython: `_immutable_fields_` per class. Maps struct_name →
-    /// `(field_name, rank)` pairs declared immutable / quasi-immutable.
-    /// Consulted by the heuristic fallback in `all_interiorfielddescrs`
-    /// when a struct has no registered StructLayout (Path 1 already carries
-    /// `rank` on `StructFieldLayout`).  Rank encoding follows
-    /// `rpython/rtyper/rclass.py _parse_field_list`.
+    /// Harvest construction input, analogue of `classdesc.immutable_fields`.
+    /// `CodeWriter::dual_gate_registry` clones it onto the bookkeeper for
+    /// ClassDesc intern. Getfield and descr readers use
+    /// `StructLayout.fields[*].rank` (`STRUCT._immutable_field`).
     pub immutable_fields_by_struct: HashMap<String, Vec<(String, crate::model::ImmutableRank)>>,
     /// Classes whose inherent `_freeze_` is a harvested translation-time
     /// bool (`bookkeeper.py` `immutablevalue`). Threaded onto the dual-gate
@@ -7677,12 +7675,12 @@ impl CallControl {
         }
     }
 
-    /// RPython `rpython/rtyper/rclass.py _parse_field_list` —
-    /// `STRUCT._immutable_field(fieldname)` returns the `ImmutableRanking`
-    /// when the field is listed in `_immutable_fields_`, or `None` for
-    /// plain mutable fields.  Called by `jtransform.rewrite_op_getfield`
-    /// (`rpython/jit/codewriter/jtransform.py`) to decide between
-    /// mutable read, pure read, and the quasi-immut guard/record pair.
+    /// `STRUCT._immutable_field(fieldname)` via the owner layout rank
+    /// (`StructFieldLayout.rank` is `STRUCT._immutable_field`). Exact
+    /// spelling, then `canonical_struct_name`, then `strip_generic_args`,
+    /// then enum `X::V` → `X` (`ClassDesc.get_param` MRO).
+    /// `jtransform.rewrite_op_getfield` uses the result for mutable vs
+    /// pure vs the quasi-immut guard/record pair.
     pub fn field_immutability(
         &self,
         owner_root: Option<&str>,
@@ -7729,6 +7727,8 @@ impl CallControl {
         })
     }
 
+    /// Exact owner spelling, then `canonical_struct_name`. Rank is
+    /// `STRUCT._immutable_field` on that owner's `StructLayout`.
     fn rank_for_owner_spelling(
         &self,
         owner: &str,
@@ -7754,15 +7754,17 @@ impl CallControl {
         None
     }
 
+    /// `STRUCT._immutable_field(fieldname)` from the owner
+    /// `StructLayout.fields[*].rank`. Identity is `struct_layout_for`
+    /// (`struct_id_for_name` else `StructId::from_canonical`).
     fn rank_in(&self, owner: &str, field_name: &str) -> Option<crate::model::ImmutableRank> {
-        self.immutable_fields_by_struct
-            .get(owner)
-            .and_then(|fields| {
-                fields
-                    .iter()
-                    .find(|(n, _)| n == field_name)
-                    .map(|(_, rank)| *rank)
-            })
+        self.struct_layout_for(owner).and_then(|layout| {
+            layout
+                .fields
+                .iter()
+                .find(|f| f.name == field_name)
+                .and_then(|f| f.rank)
+        })
     }
 
     /// RPython: register struct type names for get_type_flag(ARRAY.OF).
@@ -8080,6 +8082,58 @@ impl CallControl {
             drop(table);
             self.clear_fielddescrof_memo();
         }
+    }
+
+    /// Seed `StructFieldLayout.rank` (`STRUCT._immutable_field`).
+    /// Patches a unique existing layout; otherwise `set_struct_layout`.
+    pub fn set_layout_field_rank(
+        &mut self,
+        owner: &str,
+        field_name: &str,
+        rank: crate::model::ImmutableRank,
+    ) {
+        let sid = majit_ir::descr::struct_id_for_name(owner)
+            .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(owner));
+        let word = crate::layout::target_word_size();
+        let field = || StructFieldLayout {
+            name: field_name.to_string(),
+            offset: 0,
+            size: word,
+            flag: majit_ir::descr::ArrayFlag::Signed,
+            field_type: majit_ir::value::Type::Int,
+            rank: Some(rank),
+        };
+        let patched = {
+            let mut table = self.struct_layouts.borrow_mut();
+            if let Some(layout) = table.get_mut(&sid) {
+                let layout = std::rc::Rc::make_mut(layout);
+                if let Some(existing) = layout.fields.iter_mut().find(|f| f.name == field_name) {
+                    existing.rank = Some(rank);
+                } else {
+                    layout.fields.push(field());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if patched {
+            self.clear_fielddescrof_memo();
+            return;
+        }
+        self.set_struct_layout(
+            sid,
+            StructLayout {
+                size: word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![field()],
+                host: None,
+                ll_struct: Default::default(),
+                ll_struct_by_args: Default::default(),
+            },
+        );
     }
 
     /// The layout table the annotator seeds from. Same `Rc` `set_struct_layout`
@@ -9589,13 +9643,12 @@ impl CallControl {
         // HeapCache identity of `(STRUCT, fieldname)`.
         //
         // `descr.py get_field_descr is_pure = STRUCT._immutable_field(
-        // fieldname) != False`: consult `self.immutable_fields_by_struct`
-        // populated from the program's `#[jit_immutable_fields("name",
-        // "name?", "name[*]", ...)]` attribute declarations. Every declared
+        // fieldname) != False`: `field_immutability` reads
+        // `StructFieldLayout.rank` on the owner layout. Every declared
         // rank stamps `is_immutable`; `QuasiImmutable*` ranks also stamp
-        // `is_quasi_immutable` (the `record_quasiimmut_field` path in
-        // `jtransform.py` `rewrite_op_getfield`). Missing entry retains
-        // the mutable default.
+        // `is_quasi_immutable` (`jtransform.py` `rewrite_op_getfield`
+        // `record_quasiimmut_field`). Missing entry retains the mutable
+        // default.
         // Runtime publication hashes a struct's definition path,
         // whereas analyzer input can carry a use-site-qualified owner.
         // Normalize through `STRUCT_ORIGIN_REGISTRY` so both paths use
@@ -10265,7 +10318,8 @@ impl CallControl {
         }
         let mut found: Option<std::sync::Arc<dyn majit_ir::descr::FieldDescr>> = None;
         let rank = self.field_immutability(Some(&elem_name), field_name);
-        let is_immutable = rank.map(|r| r.is_immutable()).unwrap_or(false);
+        // `get_interiorfield_descr` → `get_field_descr`: is_pure = STRUCT._immutable_field(name) != False
+        let is_immutable = rank.is_some();
         let is_quasi_immutable = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
         let size_descr_arc = self.get_size_descr(&elem_name, sid, &struct_key, struct_size);
         // Field-walk pass (same convergence pattern as
@@ -20957,13 +21011,8 @@ fn all_interiorfielddescrs(
             return (Vec::new(), 0);
         }
     }
-    // RPython: STRUCT._immutable_field(fieldname) — class-level
-    // `_immutable_fields_` declaration. Honored by all_fielddescrs.
-    let immutable_ranks: std::collections::HashMap<&str, crate::model::ImmutableRank> = cc
-        .immutable_fields_by_struct
-        .get(struct_name)
-        .map(|v| v.iter().map(|(n, r)| (n.as_str(), *r)).collect())
-        .unwrap_or_default();
+    // STRUCT._immutable_field(fieldname) via `field_immutability`
+    // (owner layout rank). Honored by all_fielddescrs.
     let mut offset: usize = 0;
     let mut entries: Vec<(
         String,
@@ -20992,7 +21041,7 @@ fn all_interiorfielddescrs(
         if align > 0 {
             offset = (offset + align - 1) & !(align - 1);
         }
-        let rank = immutable_ranks.get(field_name.as_str()).copied();
+        let rank = cc.field_immutability(Some(struct_name), field_name);
         entries.push((
             field_name.clone(),
             offset,
@@ -24191,14 +24240,8 @@ mod tests {
     fn field_immutability_does_not_borrow_another_types_bare_leaf() {
         use crate::model::ImmutableRank;
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Foo".to_string(),
-            vec![("x".to_string(), ImmutableRank::Immutable)],
-        );
-        cc.immutable_fields_by_struct.insert(
-            "a::Foo".to_string(),
-            vec![("x".to_string(), ImmutableRank::Immutable)],
-        );
+        cc.set_layout_field_rank("Foo", "x", ImmutableRank::Immutable);
+        cc.set_layout_field_rank("a::Foo", "x", ImmutableRank::Immutable);
         assert_eq!(
             cc.field_immutability(Some("a::Foo"), "x"),
             Some(ImmutableRank::Immutable)
@@ -24216,9 +24259,10 @@ mod tests {
     fn field_immutability_falls_back_to_generic_template() {
         use crate::model::ImmutableRank;
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "bytecode::CodeObject".to_string(),
-            vec![("varnames".to_string(), ImmutableRank::ImmutableArray)],
+        cc.set_layout_field_rank(
+            "bytecode::CodeObject",
+            "varnames",
+            ImmutableRank::ImmutableArray,
         );
         assert_eq!(
             cc.field_immutability(Some("bytecode::CodeObject"), "varnames"),
@@ -24240,10 +24284,7 @@ mod tests {
     fn field_immutability_enum_variant_inherits_enum_class() {
         use crate::model::ImmutableRank;
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "bufferview::BufferView".to_string(),
-            vec![("w_obj".to_string(), ImmutableRank::Immutable)],
-        );
+        cc.set_layout_field_rank("bufferview::BufferView", "w_obj", ImmutableRank::Immutable);
         assert_eq!(
             cc.field_immutability(Some("bufferview::BufferView::Simple"), "w_obj"),
             Some(ImmutableRank::Immutable)
@@ -43858,10 +43899,7 @@ mod tests {
             (parent, &[("x", "i64")]),
             (child, &[("base", parent), ("y", "i64")]),
         ]);
-        cc.immutable_fields_by_struct.insert(
-            parent.to_string(),
-            vec![("x".to_string(), ImmutableRank::Immutable)],
-        );
+        cc.set_layout_field_rank(parent, "x", ImmutableRank::Immutable);
         let (from_parent, parent_member) = cc
             .fielddescrof_keyed(0, parent, None, "x")
             .expect("direct Parent.x");

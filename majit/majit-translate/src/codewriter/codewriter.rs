@@ -6377,13 +6377,6 @@ mod opname_spine_prejit_tests {
         let mut cc = CallControl::new();
         for owner in owners {
             let id = majit_ir::descr::StructId::from_canonical(owner);
-            cc.immutable_fields_by_struct.insert(
-                (*owner).to_string(),
-                vec![(
-                    "version".to_string(),
-                    crate::model::ImmutableRank::QuasiImmutable,
-                )],
-            );
             cc.set_struct_layout(
                 id,
                 StructLayout {

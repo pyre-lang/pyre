@@ -37354,10 +37354,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Function".to_string(),
-            vec![("code".to_string(), ImmutableRank::QuasiImmutable)],
-        );
+        cc.set_layout_field_rank("Function", "code", ImmutableRank::QuasiImmutable);
 
         let mut graph = FunctionGraph::new("function_set_func_code");
         let inst = graph
@@ -37452,12 +37449,10 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "W_TypeObject".to_string(),
-            vec![(
-                "compares_by_identity_status".to_string(),
-                ImmutableRank::QuasiImmutable,
-            )],
+        cc.set_layout_field_rank(
+            "W_TypeObject",
+            "compares_by_identity_status",
+            ImmutableRank::QuasiImmutable,
         );
 
         let mut graph = FunctionGraph::new("w_type_set_compares_by_identity_status");
@@ -37555,10 +37550,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Function".to_string(),
-            vec![("name".to_string(), ImmutableRank::Immutable)],
-        );
+        cc.set_layout_field_rank("Function", "name", ImmutableRank::Immutable);
 
         let mut graph = FunctionGraph::new("function_set_name_obj");
         let inst = graph
@@ -37653,10 +37645,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Function".to_string(),
-            vec![("code".to_string(), ImmutableRank::QuasiImmutable)],
-        );
+        cc.set_layout_field_rank("Function", "code", ImmutableRank::QuasiImmutable);
 
         let mut graph = FunctionGraph::new("force_qmut_raw");
         let inst = graph
@@ -39470,10 +39459,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Cell".to_string(),
-            vec![("value".to_string(), ImmutableRank::QuasiImmutable)],
-        );
+        cc.set_layout_field_rank("Cell", "value", ImmutableRank::QuasiImmutable);
 
         let mut graph = FunctionGraph::new("read_cell");
         let base_var = graph
@@ -39544,10 +39530,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Point".to_string(),
-            vec![("x".to_string(), ImmutableRank::Immutable)],
-        );
+        cc.set_layout_field_rank("Point", "x", ImmutableRank::Immutable);
 
         let mut graph = FunctionGraph::new("read_x");
         let base_var = graph
@@ -39616,10 +39599,7 @@ mod tests {
         use crate::model::{FieldDescriptor, ImmutableRank};
 
         let mut cc = CallControl::new();
-        cc.immutable_fields_by_struct.insert(
-            "Holder".to_string(),
-            vec![("payload".to_string(), ImmutableRank::ImmutableArray)],
-        );
+        cc.set_layout_field_rank("Holder", "payload", ImmutableRank::ImmutableArray);
 
         let mut graph = FunctionGraph::new("read_star_item");
         let holder = graph

@@ -1909,7 +1909,11 @@ fn orig_gil_ready_word_transforms_to_quasiimmut_field_read() {
         "gil_ready_word front graph must FieldRead gil_ready: {graph:?}"
     );
     let mut cc = CallControl::new();
-    cc.immutable_fields_by_struct = ranks;
+    for (owner, fields) in &ranks {
+        for (name, rank) in fields {
+            cc.set_layout_field_rank(owner, name, *rank);
+        }
+    }
     cc.raw_alloc_flavor_structs = flavors;
     let out = Transformer::new(&GraphTransformConfig::default())
         .with_callcontrol(&mut cc)
