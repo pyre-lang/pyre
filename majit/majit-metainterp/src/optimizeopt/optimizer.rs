@@ -7196,6 +7196,166 @@ mod tests {
         assert_eq!(Optimizer::get_count_of_ops(&ctx), 0); // empty ctx
     }
 
+    /// optimizer.py emit_guard_operation: a descrless unrecorded guard
+    /// (`rd_resume_position < 0`, `getdescr() is None`) after a
+    /// side-effect-free op copies the donor's resume data
+    /// (`ResumeGuardCopiedDescr`).
+    #[test]
+    fn unrecorded_descrless_guard_after_sef_copies_donor_resume_data() {
+        use crate::history::test_support::TraceBuilder;
+        let mut opt = Optimizer::default_pipeline();
+        let mut b = TraceBuilder::new();
+        let x = b.input(Type::Int, 0);
+        let y = b.input(Type::Int, 1);
+        let donor = crate::compile::make_resume_guard_descr_typed(Vec::new());
+        b.op_with_descr(OpCode::GuardTrue, std::slice::from_ref(&x), donor.clone());
+        b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
+        b.op(OpCode::GuardTrue, std::slice::from_ref(&y));
+        b.op(OpCode::Finish, &[]);
+        let (ops, inputs, _arena) = b.build();
+        opt.trace_inputargs = vec![x.clone(), y.clone()];
+        opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
+        // Donor needs a snapshot for store_final_boxes_in_guard; the
+        // follow-up stays unrecorded (`rd_resume_position == -1`).
+        let follow = ops
+            .iter()
+            .filter(|op| op.opcode == OpCode::GuardTrue && !op.has_descr())
+            .last()
+            .expect("descrless follow-up GuardTrue");
+        follow.set_rd_resume_position(-1);
+        assert!(
+            follow.rd_resume_position() < 0,
+            "follow-up GuardTrue is unrecorded"
+        );
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(
+                &ops,
+                &mut majit_ir::ConstMap::default(),
+                inputs.len(),
+            )
+            .expect("test: unexpected InvalidLoop");
+        let guards: Vec<_> = result
+            .iter()
+            .filter(|op| op.opcode == OpCode::GuardTrue)
+            .cloned()
+            .collect();
+        assert_eq!(guards.len(), 2, "both GuardTrue ops survive");
+        let donor_descr = guards[0].getdescr().expect("unique donor has a descr");
+        assert!(
+            donor_descr.is_resume_guard() && !donor_descr.is_resume_guard_copied(),
+            "first GuardTrue is the unique ResumeGuardDescr donor"
+        );
+        let sharer_descr = guards[1]
+            .getdescr()
+            .expect("shared GuardTrue must have a descr");
+        assert!(
+            sharer_descr.is_resume_guard_copied(),
+            "emit_guard_operation: descrless follow-up is ResumeGuardCopiedDescr"
+        );
+        let prev = sharer_descr
+            .prev_descr()
+            .expect("compile.py ResumeGuardCopiedDescr.prev");
+        assert_eq!(
+            prev.index(),
+            donor_descr.index(),
+            "copied descr hops to the donor"
+        );
+    }
+
+    /// optimizer.py emit_guard_operation: a descrless recorded guard
+    /// (`rd_resume_position >= 0`, `getdescr() is None`) after a
+    /// side-effect-free op copies the donor's resume data
+    /// (`ResumeGuardCopiedDescr`), the same as an unrecorded follow-up.
+    #[test]
+    fn recorded_descrless_guard_after_sef_copies_donor_resume_data() {
+        use crate::history::test_support::TraceBuilder;
+        let mut opt = Optimizer::default_pipeline();
+        let mut b = TraceBuilder::new();
+        let x = b.input(Type::Int, 0);
+        let y = b.input(Type::Int, 1);
+        let donor = crate::compile::make_resume_guard_descr_typed(Vec::new());
+        b.op_with_descr(OpCode::GuardTrue, std::slice::from_ref(&x), donor.clone());
+        b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
+        b.op(OpCode::GuardTrue, std::slice::from_ref(&y));
+        b.op(OpCode::Finish, &[]);
+        let (ops, inputs, _arena) = b.build();
+        opt.trace_inputargs = vec![x.clone(), y.clone()];
+        opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
+        assert!(
+            ops.iter()
+                .filter(|op| op.opcode.is_guard())
+                .all(|op| op.rd_resume_position() >= 0),
+            "seed_empty_guard_snapshots_oprc records a snapshot on every guard"
+        );
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(
+                &ops,
+                &mut majit_ir::ConstMap::default(),
+                inputs.len(),
+            )
+            .expect("test: unexpected InvalidLoop");
+        let guards: Vec<_> = result
+            .iter()
+            .filter(|op| op.opcode == OpCode::GuardTrue)
+            .cloned()
+            .collect();
+        assert_eq!(guards.len(), 2, "both GuardTrue ops survive");
+        let donor_descr = guards[0].getdescr().expect("unique donor has a descr");
+        assert!(
+            donor_descr.is_resume_guard() && !donor_descr.is_resume_guard_copied(),
+            "first GuardTrue is the unique ResumeGuardDescr donor"
+        );
+        let sharer_descr = guards[1]
+            .getdescr()
+            .expect("shared GuardTrue must have a descr");
+        assert!(
+            sharer_descr.is_resume_guard_copied(),
+            "emit_guard_operation: descrless recorded follow-up is ResumeGuardCopiedDescr"
+        );
+        let prev = sharer_descr
+            .prev_descr()
+            .expect("compile.py ResumeGuardCopiedDescr.prev");
+        assert_eq!(
+            prev.index(),
+            donor_descr.index(),
+            "copied descr hops to the donor"
+        );
+    }
+
+    /// optimizer.py emit_guard_operation: GUARD_ALWAYS_FAILS never shares,
+    /// even after a side-effect-free op.
+    #[test]
+    fn guard_always_fails_does_not_copy_resume_data() {
+        use crate::history::test_support::TraceBuilder;
+        let mut opt = Optimizer::default_pipeline();
+        let mut b = TraceBuilder::new();
+        let x = b.input(Type::Int, 0);
+        let donor = crate::compile::make_resume_guard_descr_typed(Vec::new());
+        b.op_with_descr(OpCode::GuardTrue, std::slice::from_ref(&x), donor);
+        b.op(OpCode::IntAdd, &[x.clone(), x.clone()]);
+        b.op(OpCode::GuardAlwaysFails, &[]);
+        b.op(OpCode::Finish, &[]);
+        let (ops, inputs, _arena) = b.build();
+        opt.trace_inputargs = vec![x.clone()];
+        opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(
+                &ops,
+                &mut majit_ir::ConstMap::default(),
+                inputs.len(),
+            )
+            .expect("test: unexpected InvalidLoop");
+        let always = result
+            .iter()
+            .find(|op| op.opcode == OpCode::GuardAlwaysFails)
+            .expect("GUARD_ALWAYS_FAILS survives");
+        let descr = always.getdescr().expect("unique path mints a descr");
+        assert!(
+            !descr.is_resume_guard_copied(),
+            "emit_guard_operation: GUARD_ALWAYS_FAILS must not share"
+        );
+    }
+
     #[test]
     fn test_ref_guard_value_is_not_bool_specialized() {
         let mut opt = Optimizer::new();
