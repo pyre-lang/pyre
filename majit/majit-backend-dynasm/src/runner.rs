@@ -868,17 +868,14 @@ pub(crate) fn dynasm_nursery_recycle_window_addr() -> usize {
     with_dynasm_active_gc(|gc| gc.nursery_recycle_window_addr()).unwrap_or(0)
 }
 
-/// Per-backend `CPU.load_supported_factors` (rewrite.py:1124 /
-/// x86/runner.py / llmodel.py:39). x86 addressing scales natively by  allow-line-citation
-/// 1/2/4/8, aarch64 has no scaled store form and always expects factor 1.
-#[cfg(target_arch = "x86_64")]
+/// Per-backend `CPU.load_supported_factors` (`rewrite.py`
+/// `emit_gc_load_or_indexed` / `cpu_simplify_scale`, `x86/runner.py`
+/// `load_supported_factors`). x86 addressing scales natively by 1/2/4/8.
+/// Upstream aarch64 keeps factor 1 (`aarch64/regalloc.py`
+/// `_prepare_op_gc_load_indexed`); this backend accepts the x86 factor set
+/// on aarch64 as well so the rewriter does not emit a leading `IntLshift`.
 fn gc_store_supported_factors() -> &'static [i64] {
     &[1, 2, 4, 8]
-}
-
-#[cfg(target_arch = "aarch64")]
-fn gc_store_supported_factors() -> &'static [i64] {
-    &[1]
 }
 
 /// Per-backend `CPU.supports_load_effective_address` — x86/runner.py
