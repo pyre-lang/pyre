@@ -1382,8 +1382,7 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
         return None;
     }
     let implied = llbc
-        .trait_impls_raw()
-        .get(impl_id as usize)?
+        .trait_impl_by_id(impl_id)?
         .get("implied_trait_refs")?
         .as_array()?;
     let implied =
@@ -1414,7 +1413,7 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
 /// match against an impl with no parameters. Argument counts that differ
 /// from the impl's `types`, `const_generics` and `trait_clauses` stay
 /// unresolved rather than half-substituted.
-fn instantiate_implied_trait_ref(
+pub(crate) fn instantiate_implied_trait_ref(
     implied: &Value,
     parent_ref: &Value,
     impl_id: u64,
@@ -1475,7 +1474,7 @@ fn parent_args_match_impl(
     n_consts: usize,
     n_traits: usize,
 ) -> bool {
-    let Some(lens) = llbc.trait_impl_generics(impl_id as usize) else {
+    let Some(lens) = llbc.trait_impl_generics_of_def(impl_id) else {
         return n_types == 0 && n_consts == 0 && n_traits == 0;
     };
     let declared_types = lens.types_len.unwrap_or(0) as usize;
@@ -2063,7 +2062,7 @@ fn substitute_clauses_at(
         *v = replacement.clone();
         return;
     }
-    if let Some(mut plain) = indirect_body_with_clause(v, llbc, space) {
+    if let Some(mut plain) = indirect_body_with_clause(v, llbc, space, binder_depth) {
         substitute_clauses_at(
             &mut plain,
             llbc,
@@ -2116,10 +2115,18 @@ fn substitute_clauses_at(
 }
 
 /// Resolved body of a dedup wrapper when that body mentions a depth-0
-/// `Clause`. `None` when `v` is not a wrapper or the body has no such clause.
-fn indirect_body_with_clause(v: &Value, llbc: &Llbc, space: Space) -> Option<Value> {
+/// `Clause`. `binder_depth` is the wrapper's own depth: the body sits
+/// where the wrapper does, so a clause under the binders already entered
+/// is counted from there. `None` when `v` is not a wrapper or the body has
+/// no such clause.
+fn indirect_body_with_clause(
+    v: &Value,
+    llbc: &Llbc,
+    space: Space,
+    binder_depth: u64,
+) -> Option<Value> {
     let body = indirect_body(v, llbc, space)?;
-    if mentions_own_clause(&body, llbc, space) {
+    if mentions_own_clause_at(&body, llbc, space, None, 0, binder_depth) {
         Some(body)
     } else {
         None
@@ -4858,6 +4865,10 @@ mod tests {
         trait_impls.push(row(Value::Array(dedup_pairs)));
         // Row 16: `implied_trait_refs[0]` is the shared builtin body by id.
         trait_impls.push(row(json!([{"Deduplicated": 7}])));
+        // Charon numbers `trait_impls` by `def_id`; impls are found by it.
+        for (def_id, row) in trait_impls.iter_mut().enumerate() {
+            row["def_id"] = json!(def_id);
+        }
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -5304,6 +5315,12 @@ mod tests {
     /// plus the clause's own binder; the type and const variables are
     /// `Bound(1, _)` under the implied binder alone.
     fn parent_clause_instantiation_llbc() -> Llbc {
+        parent_clause_instantiation_llbc_with_ids(0, 1)
+    }
+
+    /// The same two impls stored at rows 0 and 1 under `def_id`s
+    /// `generic_id` and `bare_id`.
+    fn parent_clause_instantiation_llbc_with_ids(generic_id: u64, bare_id: u64) -> Llbc {
         let empty = empty_generic_args();
         let poly_clause = json!({
             "regions": [],
@@ -5334,6 +5351,28 @@ mod tests {
             "regions": [],
             "skip_binder": {"Deduplicated": 40}
         });
+        // A `Deduplicated` wrapper under the implied binder whose body is a
+        // composite that mentions the impl clause and no type variable, so
+        // only the clause pass can expand it. The clause inside is counted
+        // from the wrapper's depth, not from zero. Entry 4 declares id 41.
+        let wrapped_body = json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": 5,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": [poly_clause.clone()]
+                    }
+                }
+            },
+            "trait_decl_ref": {"id": 2, "generics": empty.clone()}
+        });
+        let implied_wrapped_clause = json!({
+            "regions": [],
+            "skip_binder": {"Deduplicated": 41}
+        });
         let builtin = json!({
             "kind": {
                 "BuiltinOrAuto": {
@@ -5345,7 +5384,7 @@ mod tests {
             "trait_decl_ref": {"id": 1, "generics": empty}
         });
         let generic_row = json!({
-            "def_id": 0,
+            "def_id": generic_id,
             "generics": {
                 "regions": [],
                 "types": [{"index": 0, "name": "T"}],
@@ -5369,11 +5408,13 @@ mod tests {
             "implied_trait_refs": [
                 implied_inline,
                 implied_dedup,
-                {"Value": [40, implied_body]}
+                {"Value": [40, implied_body]},
+                implied_wrapped_clause,
+                {"Value": [41, wrapped_body]}
             ]
         });
         let bare_row = json!({
-            "def_id": 1,
+            "def_id": bare_id,
             "generics": {
                 "regions": [],
                 "types": [],
@@ -5467,7 +5508,7 @@ mod tests {
             "concrete parent arguments close the implied ref"
         );
 
-        let dedup = parent_clause(0, 1, Some(concrete_args));
+        let dedup = parent_clause(0, 1, Some(concrete_args.clone()));
         let resolved_dedup = resolve_trait_ref(&dedup, &llbc, &mut Vec::new())
             .expect("deduped implied ref resolves");
         assert_instantiated(&resolved_dedup, "dedup");
@@ -5518,6 +5559,46 @@ mod tests {
             "argument counts that differ from the impl stay unresolved"
         );
         assert!(!trait_ref_is_closed(&mismatched, &llbc));
+
+        let wrapped = parent_clause(0, 3, Some(concrete_args.clone()));
+        let resolved_wrapped =
+            resolve_trait_ref(&wrapped, &llbc, &mut Vec::new()).expect("wrapped clause resolves");
+        assert_eq!(
+            resolved_generics(&resolved_wrapped).pointer("/trait_refs/0"),
+            Some(&evidence),
+            "a clause behind a wrapper under the implied binder is substituted"
+        );
+
+        // `instantiate.rs bind_trait_ref` resolves the same entry: the impl
+        // clause is the parent's argument, not the caller's binding.
+        let caller_binding = json!({
+            "kind": {"TraitImpl": {"id": 9, "generics": empty_generic_args()}},
+            "trait_decl_ref": {"id": 3, "generics": empty_generic_args()}
+        });
+        let bound = crate::memory::gctransform::instantiate::bind_trait_ref(
+            &llbc,
+            &concrete,
+            std::slice::from_ref(&caller_binding),
+            0,
+        )
+        .expect("bind_trait_ref resolves a concrete ParentClause");
+        assert_instantiated(&bound, "bind_trait_ref");
+
+        // Impls are looked up by `def_id`, not by row: the generic impl is
+        // `def_id` 7 at row 0, and its parameter lens is read from that row.
+        let shifted = parent_clause_instantiation_llbc_with_ids(7, 8);
+        let concrete_shifted = parent_clause(7, 0, Some(concrete_args.clone()));
+        let resolved_shifted = resolve_trait_ref(&concrete_shifted, &shifted, &mut Vec::new())
+            .expect("an impl whose def_id is not its row resolves");
+        assert_instantiated(&resolved_shifted, "shifted");
+        let bound_shifted = crate::memory::gctransform::instantiate::bind_trait_ref(
+            &shifted,
+            &concrete_shifted,
+            std::slice::from_ref(&caller_binding),
+            0,
+        )
+        .expect("bind_trait_ref resolves an impl whose def_id is not its row");
+        assert_instantiated(&bound_shifted, "shifted bind_trait_ref");
 
         let bare = parent_clause(1, 0, Some(empty_generic_args()));
         assert!(

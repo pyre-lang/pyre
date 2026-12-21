@@ -1203,6 +1203,12 @@ impl Llbc {
             .as_ref()
     }
 
+    /// [`Self::trait_impl_generics`] for the row [`Self::trait_impl_by_id`]
+    /// names. `None` when that impl is absent or its row has no lens.
+    pub fn trait_impl_generics_of_def(&self, def_id: u64) -> Option<&ImplGenericsLens> {
+        self.trait_impl_generics(self.trait_impl_row_index(def_id)?)
+    }
+
     /// Associated types of the `trait_impls` row at `row_index`. Holes
     /// stay `None`. A missing `types` key, a null row, or an out-of-range
     /// index is an empty slice.

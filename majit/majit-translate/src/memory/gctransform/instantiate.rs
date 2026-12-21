@@ -10,7 +10,8 @@
 //! `ParentClause` refs. A Regular call whose `generics.trait_refs` already
 //! name a `TraitImpl` supplies the binding: the copy substitutes each
 //! depth-0 `Clause` with that ref, and a `ParentClause` of a resolved impl
-//! reads that impl's `implied_trait_refs`. Each concrete instantiation is
+//! reads that impl's `implied_trait_refs` instantiated with the parent
+//! `TraitImpl`'s generic arguments. Each concrete instantiation is
 //! its own node (`FunctionDesc.cachedgraph`): the graph is stored under
 //! the key on first request, before the body is walked. Bodies are flowed
 //! later from `RPythonAnnotator.genpendingblocks` (`schedulependingblock`
@@ -130,7 +131,12 @@ pub(crate) fn subst_call_trait_refs(
 
 /// Unwrap `Deduplicated` / `Value` / `skip_binder`, then:
 /// - `Clause` Bound[0, i] (after counting binders) → `bindings[i]`
-/// - `ParentClause` → that impl's `implied_trait_refs[index]`
+/// - `ParentClause` → that impl's `implied_trait_refs[index]`, instantiated
+///   with the parent `TraitImpl`'s arguments
+///   ([`crate::front::clause_spec::instantiate_implied_trait_ref`]). The
+///   entry is written in the impl binder, so its own `Clause`s name the
+///   impl's clauses, not `bindings`; what remains after instantiation comes
+///   from the parent's arguments and is bound under `bindings`.
 /// - `TraitImpl` / `BuiltinOrAuto` → the unwrapped object
 /// - `Dyn` → `None`
 pub(crate) fn bind_trait_ref(
@@ -160,8 +166,13 @@ pub(crate) fn bind_trait_ref(
             let index = pair.get(1)?.as_u64()? as usize;
             let impl_id = trait_impl_id(&parent, llbc)?;
             let implied = implied_trait_refs(llbc, impl_id)?;
-            let child = implied.get(index)?;
-            bind_trait_ref(llbc, child, bindings, depth + 1)
+            let child = crate::front::clause_spec::instantiate_implied_trait_ref(
+                implied.get(index)?,
+                &parent,
+                impl_id,
+                llbc,
+            )?;
+            bind_trait_ref(llbc, &child, bindings, depth + 1)
         }
         "TraitImpl" | "BuiltinOrAuto" => Some(obj.clone()),
         _ => Some(obj.clone()),
