@@ -19,6 +19,9 @@ pub enum PortalControl {
     Legacy(PortalResume),
 }
 
+// Guard-failure `handle_fail` / `execute_assembler` (`warmstate.py execute_assembler`) must not sret-copy a 152-byte CRN payload.
+const _: () = assert!(std::mem::size_of::<PortalControl>() <= 32);
+
 impl PortalControl {
     pub fn resume_pc(&self) -> Option<usize> {
         match self {
@@ -378,7 +381,8 @@ pub fn drive_single_frame_blackhole(
     }
 
     let mut bh = {
-        let mut builder = metainterp_sd.blackholeinterpbuilder.borrow_mut();
+        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
+        let mut builder = unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() };
         builder.debug_assert_cpu(cpu);
         for ((index, value), forwarded) in ref_roots.iter_mut().zip(&packed_ref_roots) {
             *value = *forwarded;
@@ -444,10 +448,8 @@ pub fn drive_single_frame_blackhole(
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
     };
-    metainterp_sd
-        .blackholeinterpbuilder
-        .borrow_mut()
-        .release_interp(bh);
+    // SAFETY: GIL held; the guard is a statement temporary used only to recycle the interpreter and no other builder guard is live.
+    unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
     result
 }
 
@@ -4001,7 +4003,7 @@ impl<S: JitState> JitDriver<S> {
     #[inline]
     pub fn take_single_pass_outcome(
         &mut self,
-    ) -> Option<(usize, Vec<crate::Value>, ContinueRunningNormallyArgs)> {
+    ) -> Option<(usize, Vec<crate::Value>, Box<ContinueRunningNormallyArgs>)> {
         let ptr = self.current_attempt_ptr_or_null();
         if ptr.is_null() {
             return None;
@@ -4014,35 +4016,41 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// `warmspot.py ll_portal_runner` rebuilds every portal green from
     /// `jitexc.py ContinueRunningNormally`. The banks are the live
-    /// merge-point or header registers (`TraceCtx::portal_resume_args`).
+    /// merge-point or header registers (`TraceCtx::portal_resume_args`),
+    /// filled into the recycled portal-resume Box.
     fn publish_single_pass_outcome(&mut self, pc: usize) {
-        let args = self
-            .attempt_mut()
-            .meta
-            .trace_ctx()
-            .map(|ctx| ctx.portal_resume_args())
-            .expect(
+        if let Some((_, _, prev)) = self.attempt_mut().meta.single_pass_outcome.take() {
+            self.put_portal_resume_scratch(prev);
+        }
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        {
+            let ctx = self.attempt_mut().meta.trace_ctx().expect(
                 "single-pass outcome needs ContinueRunningNormally banks \
                  (warmspot.py handle_jitexception getattr(e, attrname)[count])",
             );
+            ctx.fill_portal_resume_args(args.as_mut());
+        }
         self.attempt_mut().meta.single_pass_outcome = Some((pc, Vec::new(), args));
+    }
+
+    /// Return a consumed CRN Box to `portal_resume_scratch`. Occupied
+    /// scratch means this Box belongs to the merge-point pool.
+    pub fn put_portal_resume_scratch(&mut self, args: Box<ContinueRunningNormallyArgs>) {
+        if let Some(overflow) = self.attempt_mut().meta.put_portal_resume_scratch(args) {
+            self.recycle_merge_point_args(overflow);
+        }
     }
 
     /// Return `ContinueRunningNormally` banks to `portal_resume_scratch`.
     ///
     /// The `#[jit_interp]` expansion calls this after assigning greens so
-    /// the next compiled entry reuses the Vec capacities. `ResumeAt` has
-    /// no banks (`jtransform.py` `promote_greens` already passed).
-    pub fn recycle_portal_resume(&mut self, resume: &mut PortalResume) {
-        if let Some(args) = resume.args_mut() {
-            args.green_int.clear();
-            args.green_ref.clear();
-            args.green_float.clear();
-            args.red_int.clear();
-            args.red_ref.clear();
-            args.red_float.clear();
-            std::mem::swap(args, &mut self.attempt_mut().meta.portal_resume_scratch);
-        }
+    /// the next compiled entry reuses the Box and Vec capacities. `ResumeAt`
+    /// has no banks (`jtransform.py` `promote_greens` already passed).
+    pub fn recycle_portal_resume(&mut self, resume: PortalResume) {
+        let Some(args) = resume.into_args() else {
+            return;
+        };
+        self.put_portal_resume_scratch(args);
     }
 
     /// Function-entry maps `PortalResume` to a pc and would otherwise drop
@@ -4050,9 +4058,9 @@ impl<S: JitState> JitDriver<S> {
     /// in for `bhimpl_jit_merge_point` allocating fresh lists on
     /// `ContinueRunningNormally`; the GC reclaims them after
     /// `handle_jitexception` unpacks them.
-    fn resume_pc_recycling(&mut self, mut resume: PortalResume) -> Option<usize> {
+    fn resume_pc_recycling(&mut self, resume: PortalResume) -> Option<usize> {
         let pc = resume.resume_pc();
-        self.recycle_portal_resume(&mut resume);
+        self.recycle_portal_resume(resume);
         pc
     }
 
@@ -4285,12 +4293,15 @@ impl<S: JitState> JitDriver<S> {
         }
 
         let cpu = self.attempt().meta.blackhole_cpu();
-        self.attempt()
-            .meta
-            .staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .debug_assert_cpu(cpu);
+        // SAFETY: GIL held; the guard is a statement temporary for debug_assert_cpu and no other builder guard is live.
+        unsafe {
+            self.attempt()
+                .meta
+                .staticdata
+                .blackholeinterpbuilder
+                .borrow_mut()
+        }
+        .debug_assert_cpu(cpu);
         let outcome = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &self.attempt().meta.staticdata.blackholeinterpbuilder,
@@ -4365,7 +4376,6 @@ impl<S: JitState> JitDriver<S> {
             // (`blackhole.py:1068-1069`): resume the interpreter at the green
             // pc it reported.  Every `greens` declaration puts `pc` first.
             crate::jitexc::JitException::ContinueRunningNormally(args) => {
-                let args = *args;
                 // `bhimpl_jit_merge_point` already built the six lists.
                 // `warmspot.py handle_jitexception` reads them in place.
                 let Some(&resume_pc) = args.green_int.first() else {
@@ -4455,7 +4465,7 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::DoneWithThisFrame(
-                    greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
                 ))
             }
             // `blackhole.py _exit_frame_with_exception` → the exception
@@ -4499,12 +4509,13 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::BailToInterpreter(
-                    greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
                 ))
             }
             crate::jitexc::JitException::ExitFrameWithExceptionRef(exc) => {
                 let portal = self.dispatch_jitcode();
-                let args = greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref());
+                let args =
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref());
                 let Some(resume_pc) = state.deliver_blackhole_exception(exc) else {
                     // `convert_and_run_from_pyjitpl` raises
                     // `ExitFrameWithExceptionRef`; PortalResume does not
@@ -8072,12 +8083,11 @@ impl<S: JitState> JitDriver<S> {
         // `ResumeAt` would skip the loop-carried greens
         // `warmspot.py handle_jitexception` assigns.
         crate::mc_diag_bump(79); // guard_resume_bridge_no_handoff
-        if let Some(args) = self
-            .attempt_mut()
-            .meta
-            .trace_ctx()
-            .map(|ctx| ctx.portal_resume_args())
-        {
+        if self.attempt_mut().meta.trace_ctx().is_some() {
+            let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+            if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
+                ctx.fill_portal_resume_args(args.as_mut());
+            }
             state.recover_after_compiled_run();
             return Some(continue_with_args(args));
         }
@@ -9020,16 +9030,16 @@ impl<S: JitState> JitDriver<S> {
             // Forced / Exc / Copied / Finish / Propagate are the only descrs
             // that need `consume_executed_frame` +
             // `consume_compiled_entry_result`.
-            // `pyjitpl.py` `self.jitdriver_sd.virtualizable_info` — this
-            // driver's slot. `MetaInterp::virtualizable_info` scans for an
-            // elected sibling; `handle_fail` is a method on this portal.
+            // `warmstate.py make_entry_point` captures
+            // `vinfo = jitdriver_sd.virtualizable_info`; the raw-entry
+            // gate already reads `portal_entry.vinfo`. `handle_fail` is a
+            // method on this portal (`self.index()`, jd 0 when unregistered).
             let jitdriver_sd = self.index().unwrap_or(0);
-            let has_vable = self
-                .meta_shared
-                .staticdata
-                .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
-                .unwrap_or(false);
-            if has_vable {
+            debug_assert_eq!(
+                self.portal_entry.vinfo,
+                self.this_driver_virtualizable_info_ptr(),
+            );
+            if !self.portal_entry.vinfo.is_null() {
                 let saved_absent;
                 let saved = match saved_vable_ptr {
                     Some(saved) => saved,
@@ -9652,11 +9662,9 @@ impl<S: JitState> JitDriver<S> {
         let _ = env;
         // SAFETY: see `resume_in_blackhole_control`. Uses before
         // `seed_state_field_layout_slow` (`state.state_field_layout`),
-        // `blackhole_from_resumedata`, and `resume_in_blackhole` may keep
-        // it (`jitcodes_snapshot`). Those later calls re-resolve. The
-        // allocator borrow is of a different field (`blackhole_allocator`)
-        // and does not alias the attempt.
-        let jitcodes = unsafe { &mut *attempt }.meta.jitcodes_snapshot();
+        // `blackhole_from_resumedata`, and `resume_in_blackhole` re-resolve
+        // after those calls. The allocator borrow is of a different field
+        // (`blackhole_allocator`) and does not alias the attempt.
         if self.state_field_layout.total_live_values() == 0 {
             self.state_field_layout = Self::seed_state_field_layout_slow(
                 &unsafe { &mut *attempt }
@@ -9702,15 +9710,14 @@ impl<S: JitState> JitDriver<S> {
             let attempt = unsafe { &mut *attempt };
             #[cfg(debug_assertions)]
             let cpu = attempt.meta.blackhole_cpu();
-            let liveness_info = attempt.meta.staticdata.liveness_info();
-            let all_liveness = attempt.liveness_cache.slice(&liveness_info);
+            let all_liveness = attempt
+                .meta
+                .staticdata
+                .with_liveness_info(|shared| attempt.liveness_cache.slice(shared));
             let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
                 as *const crate::pyjitpl::SharedBlackholeInterpBuilder;
-            // SAFETY: `blackholeinterpbuilder` is a disjoint field from the
-            // `bh_jitdrivers_sd` GilCell `with_bh_jitdrivers_sd` borrows.
-            // `blackhole.py` `resume_in_blackhole` reads both as fields of
-            // `metainterp_sd`.
-            let mut bh_builder = unsafe { &*builder_cell }.borrow_mut();
+            // SAFETY: GIL held; builder_cell is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
+            let mut bh_builder = unsafe { (*builder_cell).borrow_mut() };
             #[cfg(debug_assertions)]
             bh_builder.debug_assert_cpu(cpu);
             // SAFETY: the closure only compares Arc identity of the
@@ -9732,25 +9739,30 @@ impl<S: JitState> JitDriver<S> {
             // SAFETY: `finish_setup` runs before any compiled code exists, so
             // no guard failure can be resumed while it runs.
             let vrefinfo = unsafe { attempt.meta.staticdata.virtualref_info_ref() };
-            crate::resume::blackhole_from_resumedata(
-                &mut bh_builder,
-                &jitcodes,
-                rd_consts_slice,
-                all_liveness,
-                fail_args,
-                rd_virtuals_slice,
-                Some(rd_pendingfields),
-                Some(vrefinfo as &dyn crate::resume::VRefInfo),
-                // SAFETY: `seed_vinfo_ptr` is the driver's
-                // `JitDriverStaticData.virtualizable_info` payload; it
-                // outlives every guard failure.
-                unsafe { seed_vinfo_ptr.as_ref() }
-                    .map(|v| v as &dyn crate::resume::VirtualizableInfo),
-                None,
-                all_virtuals,
-                allocator,
-                rd_numb,
-            )
+            // `resume.py blackhole_from_resumedata` decodes and allocates
+            // virtuals only: no Python, no `push_jitcode`, no liveness
+            // publication.
+            attempt.meta.staticdata.with_jitcodes(|jitcodes| {
+                crate::resume::blackhole_from_resumedata(
+                    &mut bh_builder,
+                    jitcodes,
+                    rd_consts_slice,
+                    all_liveness,
+                    fail_args,
+                    rd_virtuals_slice,
+                    Some(rd_pendingfields),
+                    Some(vrefinfo as &dyn crate::resume::VRefInfo),
+                    // SAFETY: `seed_vinfo_ptr` is the driver's
+                    // `JitDriverStaticData.virtualizable_info` payload; it
+                    // outlives every guard failure.
+                    unsafe { seed_vinfo_ptr.as_ref() }
+                        .map(|v| v as &dyn crate::resume::VirtualizableInfo),
+                    None,
+                    all_virtuals,
+                    allocator,
+                    rd_numb,
+                )
+            })
         };
         if !seed_vinfo_ptr.is_null() {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
@@ -9837,7 +9849,8 @@ impl<S: JitState> JitDriver<S> {
         state: &S,
     ) -> crate::blackhole::StateFieldLayout {
         let layout = state.state_field_layout();
-        bh_builder_cell.borrow_mut().state_field_layout = layout.clone();
+        // SAFETY: GIL held; the guard is a statement temporary that writes state_field_layout and no other builder guard is live.
+        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout.clone();
         layout
     }
 
@@ -9875,11 +9888,14 @@ impl<S: JitState> JitDriver<S> {
     /// the portal runner, not through a MetaInterp; the builder is sd-level state.
     #[inline(always)]
     pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
-        self.meta_shared
-            .staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .recycle_merge_point_args(args);
+        // SAFETY: GIL held; the guard is a statement temporary for recycle_merge_point_args and no other builder guard is live.
+        unsafe {
+            self.meta_shared
+                .staticdata
+                .blackholeinterpbuilder
+                .borrow_mut()
+        }
+        .recycle_merge_point_args(args);
     }
 
     #[cold]
@@ -10245,10 +10261,7 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 self.apply_portal_crn(state, compiled_meta, args.as_mut(), published, target_pc);
-                let mut dest = self.attempt_mut().meta.take_portal_resume_scratch();
-                std::mem::swap(&mut dest, args.as_mut());
-                self.recycle_merge_point_args(args);
-                Some(continue_with_args(dest))
+                Some(continue_with_args(args))
             }
             other => self.consume_terminal_portal_control(other, state, compiled_meta, green_key),
         }
@@ -10281,7 +10294,10 @@ impl<S: JitState> JitDriver<S> {
     /// `jitdriver_sd is None` walk (`_handle_jitexception`) publishes
     /// nothing; the old loop kept that raising frame live, so the mapping
     /// still returns with empty green banks.
-    fn banks_from_published_terminal(&mut self, published: bool) -> ContinueRunningNormallyArgs {
+    fn banks_from_published_terminal(
+        &mut self,
+        published: bool,
+    ) -> Box<ContinueRunningNormallyArgs> {
         if !published {
             let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
             args.copy_green_banks_from(&[], &[], &[]);
@@ -10329,6 +10345,28 @@ impl<S: JitState> JitDriver<S> {
             _ => args.copy_green_banks_from(&[], &[], &[]),
         }
         args
+    }
+
+    fn take_greens_from_blackhole_registers(
+        &mut self,
+        portal_jitcode: Option<&crate::jitcode::JitCode>,
+        terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
+    ) -> Option<Box<ContinueRunningNormallyArgs>> {
+        // `blackhole.py _done_with_this_frame` raises `DoneWithThisFrame*` with
+        // no merge-point greens; `warmspot.py handle_jitexception` propagates
+        // that exception and never reads a terminal register image. A rebuilt
+        // jitcode that only `void_return`s publishes none. Missing portal
+        // jitcode is the same gap. `None` greens, matching
+        // `PortalResume::DoneWithThisFrame(None)`: `Some(empty)` would panic in
+        // `green_local_assigns` for a mutable non-pc green.
+        // `ContinueRunningNormally` already holds its six lists on the
+        // exception (`bhimpl_jit_merge_point`) and does not use this helper.
+        let (Some(jitcode), Some(terminal)) = (portal_jitcode, terminal) else {
+            return None;
+        };
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        fill_greens_from_blackhole_registers(args.as_mut(), jitcode, terminal);
+        Some(args)
     }
 
     fn back_edge_or_run_compiled_internal(
@@ -14703,25 +14741,14 @@ fn greens_from_named_registers(
     args
 }
 
-fn greens_from_blackhole_registers(
-    portal_jitcode: Option<&crate::jitcode::JitCode>,
-    terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
-) -> Option<ContinueRunningNormallyArgs> {
-    // `blackhole.py _done_with_this_frame` raises `DoneWithThisFrame*` with
-    // no merge-point greens; `warmspot.py handle_jitexception` propagates
-    // that exception and never reads a terminal register image. A rebuilt
-    // jitcode that only `void_return`s publishes none. Missing portal
-    // jitcode is the same gap. `None` greens, matching
-    // `PortalResume::DoneWithThisFrame(None)`: `Some(empty)` would panic in
-    // `green_local_assigns` for a mutable non-pc green.
-    // `ContinueRunningNormally` already holds its six lists on the
-    // exception (`bhimpl_jit_merge_point`) and does not use this helper.
-    let (Some(jitcode), Some(terminal)) = (portal_jitcode, terminal) else {
-        return None;
-    };
-    let mut args = ContinueRunningNormallyArgs::default();
+fn fill_greens_from_blackhole_registers(
+    args: &mut ContinueRunningNormallyArgs,
+    jitcode: &crate::jitcode::JitCode,
+    terminal: &crate::blackhole::BlackholeTerminalImage,
+) {
     let Some((gi, gr, gf)) = jitcode.merge_point_green_regs() else {
-        return Some(args);
+        args.copy_green_banks_from(&[], &[], &[]);
+        return;
     };
     args.fill_greens_from_named_registers(
         gi,
@@ -14731,7 +14758,6 @@ fn greens_from_blackhole_registers(
         &terminal.registers_r,
         &terminal.registers_f,
     );
-    Some(args)
 }
 
 fn continue_at_pc(pc: usize) -> PortalResume {
@@ -14757,7 +14783,7 @@ mod green_bank_mapping_tests {
     }
 }
 
-fn continue_with_args(args: ContinueRunningNormallyArgs) -> PortalResume {
+fn continue_with_args(args: Box<ContinueRunningNormallyArgs>) -> PortalResume {
     PortalResume::ContinueRunningNormally(args)
 }
 
@@ -14813,6 +14839,17 @@ mod tests {
     use super::*;
     use crate::test_greens::{gk, gk_with_uhash};
     use majit_ir::operand::Operand;
+
+    #[test]
+    fn portal_control_fits_in_32_bytes() {
+        let n = std::mem::size_of::<PortalControl>();
+        assert!(n <= 32, "PortalControl is {n} bytes");
+        eprintln!(
+            "size_of PortalControl={n} PortalResume={} Option<PortalControl>={}",
+            std::mem::size_of::<PortalResume>(),
+            std::mem::size_of::<Option<PortalControl>>(),
+        );
+    }
 
     fn jump_boxes_from_recorder(meta: &mut MetaInterp<()>, oprefs: &[OpRef]) -> Vec<Operand> {
         let rec = &mut meta.trace_ctx().expect("compile_loop test seed").recorder;
@@ -18839,9 +18876,9 @@ mod tests {
         let outcome = driver.back_edge_resolved(hash, token, None, 19, &mut state, &(), || {});
         assert_eq!(
             outcome,
-            Some(PortalResume::DoneWithThisFrame(Some(
+            Some(PortalResume::DoneWithThisFrame(Some(Box::new(
                 ContinueRunningNormallyArgs::default()
-            ))),
+            )))),
             "the fixture token's GuardFalse fail is the compiled finish"
         );
         assert_eq!(

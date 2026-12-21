@@ -2345,7 +2345,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
         ) -> ::core::option::Option<(
             usize,
             ::std::vec::Vec<majit_metainterp::Value>,
-            majit_metainterp::ContinueRunningNormallyArgs,
+            ::std::boxed::Box<majit_metainterp::ContinueRunningNormallyArgs>,
         )> {
             #(#carried_ref_mut_errors)*
             // Clone the dispatch JitCode Arc before the mutable
@@ -3980,14 +3980,21 @@ fn rewrite_body(
                                     &mut #state, #env,
                                 ) {
                                     // `bhimpl_jit_merge_point` already built
-                                    // the banks on the resume. Do not clone
-                                    // them into the walk-close tuple; the
-                                    // empty banks here are discarded when
-                                    // `__mp_crn` is taken below.
+                                    // the banks on the resume. Return the
+                                    // published portal-resume Box to scratch
+                                    // before the merge-point Box is recycled.
+                                    if let Some((_, _, __published_args)) = __mp_out.take() {
+                                        #driver.put_portal_resume_scratch(__published_args);
+                                    }
+                                    // Dummy banks discarded when `__mp_crn`
+                                    // is taken below. Once per abort, not
+                                    // per loop iteration.
                                     __mp_out = Some((
                                         __bh.resume_pc().unwrap_or(usize::MAX),
                                         ::std::vec::Vec::new(),
-                                        majit_metainterp::ContinueRunningNormallyArgs::default(),
+                                        ::std::boxed::Box::new(
+                                            majit_metainterp::ContinueRunningNormallyArgs::default(),
+                                        ),
                                     ));
                                     __mp_crn = Some(__bh);
                                 }
@@ -4078,7 +4085,7 @@ fn rewrite_body(
                                     // An abort blackhole already built those
                                     // banks; a single-pass close carries them
                                     // as `TraceCtx::portal_resume_args`.
-                                    let mut __crn_resume = match __mp_crn {
+                                    let __crn_resume = match __mp_crn {
                                         Some(__resume) => __resume,
                                         None => {
                                             majit_metainterp::PortalResume::ContinueRunningNormally(
@@ -4090,7 +4097,7 @@ fn rewrite_body(
                                     if let Some(__crn_args) = __crn_resume.args() {
                                         #green_assigns
                                     }
-                                    #driver.recycle_portal_resume(&mut __crn_resume);
+                                    #driver.recycle_portal_resume(__crn_resume);
                                     // A terminal dispatch return (Finish) means
                                     // the interpreted function has returned:
                                     // exit the native dispatch loop and run its
@@ -4438,8 +4445,8 @@ fn rewrite_body(
                                                     #green_assigns
                                                 }
                                             }
-                                            if let Some(mut __crn_resume) = __back_edge_resume {
-                                                #driver_expr.recycle_portal_resume(&mut __crn_resume);
+                                            if let Some(__crn_resume) = __back_edge_resume {
+                                                #driver_expr.recycle_portal_resume(__crn_resume);
                                             }
                                             #finish_drain
                                             if __had_resume {

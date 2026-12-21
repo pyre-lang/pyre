@@ -3131,10 +3131,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     let (driver, driver_vinfo) = crate::eval::driver_pair();
     let staticdata = std::sync::Arc::clone(&driver.meta_interp().staticdata);
     let release_bh_rd = |bh: Box<majit_metainterp::blackhole::BlackholeInterpreter>| {
-        staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .release_interp(bh);
+        // SAFETY: GIL held; the guard is a statement temporary that recycles the interpreter after the run and no other builder guard is live.
+        unsafe { staticdata.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
     };
 
     // `resume.py` `blackhole_from_resumedata` indexes `jitcodes[jitcode_pos]`,
@@ -3188,7 +3186,8 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // `borrow_mut` only for `blackhole_from_resumedata` chain construction;
     // `bh.run()` below must not hold it.
     let bh = {
-        let mut builder = staticdata.blackholeinterpbuilder.borrow_mut();
+        // SAFETY: GIL held; the guard is dropped before bh.run() and no other builder guard is live.
+        let mut builder = unsafe { staticdata.blackholeinterpbuilder.borrow_mut() };
         builder.debug_assert_cpu(driver.meta_interp().blackhole_cpu());
         resume::blackhole_from_resumedata_with(
             &mut builder,

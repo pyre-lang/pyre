@@ -1888,19 +1888,21 @@ pub(crate) fn must_compile(
                 return false;
             }
         };
-    // compile.py AbstractResumeGuardDescr.must_compile: increment =
+    // compile.py AbstractResumeGuardDescr.must_compile /
+    // warmspot.py WarmRunnerDesc.jitcounter: increment =
     // jitdriver_sd.warmstate.increment_trace_eagerness, then
-    // warmrunnerdesc.jitcounter.tick. jitdriver_sd is the
+    // metainterp_sd.jitcounter.tick. jitdriver_sd is the
     // handle_fail argument, not rd_loop_token.outermost_jitdriver_sd.
     // warmspot.py make_enter_function(jd) already installed the slot.
-    let fired = metainterp_sd
+    let increment = metainterp_sd
         .with_jitdriver_sd(jitdriver_sd, |jd| {
             jd.warmstate
                 .as_ref()
-                .map(|ws| ws.borrow_mut().tick_guard_failure(hash))
+                .map(|ws| ws.borrow().increment_trace_eagerness())
         })
         .flatten()
         .expect("make_enter_function has not run for this jitdriver_sd");
+    let fired = metainterp_sd.jitcounter.tick(hash, increment);
     if fired {
         crate::mc_diag_bump(4);
     }

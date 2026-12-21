@@ -92,10 +92,8 @@ fn metainterp_finish_setup_publishes_canonical_liveness() {
 
     assert_eq!(meta.staticdata.liveness_info(), expected);
     assert!(
-        meta.staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .has_cpu(),
+        // SAFETY: test is single-threaded; the guard is a statement temporary and no other builder guard is live.
+        unsafe { meta.staticdata.blackholeinterpbuilder.borrow_mut() }.has_cpu(),
         "finish_setup install_wired rebinds BlackholeInterpBuilder.cpu"
     );
 }

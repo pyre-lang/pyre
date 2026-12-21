@@ -3705,26 +3705,27 @@ impl TraceCtx {
     /// `warmspot.py` `getattr(e, attrname)[count]` fails on a short list
     /// rather than inventing a pc-only `ContinueRunningNormally`.
     pub fn portal_resume_args(&self) -> crate::jitexc::ContinueRunningNormallyArgs {
-        if let Some((ints, refs, floats, _)) = self.close_greens.clone() {
-            return crate::jitexc::ContinueRunningNormallyArgs::from_green_banks(
-                ints, refs, floats,
-            );
+        let mut args = crate::jitexc::ContinueRunningNormallyArgs::default();
+        self.fill_portal_resume_args(&mut args);
+        args
+    }
+
+    /// Fill `dest` from the close / live / header green banks, keeping
+    /// `dest`'s Vec capacities (`ContinueRunningNormallyArgs::copy_green_banks_from`).
+    pub fn fill_portal_resume_args(&self, dest: &mut crate::jitexc::ContinueRunningNormallyArgs) {
+        if let Some((ints, refs, floats, _)) = self.close_greens.as_ref() {
+            dest.copy_green_banks_from(ints, refs, floats);
+            return;
         }
-        if let Some((ints, refs, floats, _)) = self.live_portal_greens.clone() {
-            return crate::jitexc::ContinueRunningNormallyArgs::from_green_banks(
-                ints, refs, floats,
-            );
+        if let Some((ints, refs, floats, _)) = self.live_portal_greens.as_ref() {
+            dest.copy_green_banks_from(ints, refs, floats);
+            return;
         }
-        if let Some((ints, refs, floats, _)) = self.header_greens.clone() {
-            return crate::jitexc::ContinueRunningNormallyArgs::from_green_banks(
-                ints, refs, floats,
-            );
+        if let Some((ints, refs, floats, _)) = self.header_greens.as_ref() {
+            dest.copy_green_banks_from(ints, refs, floats);
+            return;
         }
-        crate::jitexc::ContinueRunningNormallyArgs::from_green_banks(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
+        dest.copy_green_banks_from(&[], &[], &[]);
     }
 
     /// Re-read declaration-order greens off a live frame's registers.

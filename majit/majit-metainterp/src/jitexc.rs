@@ -205,16 +205,16 @@ impl ContinueRunningNormallyArgs {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PortalResume {
     /// jitexc.py ContinueRunningNormally
-    ContinueRunningNormally(ContinueRunningNormallyArgs),
+    ContinueRunningNormally(Box<ContinueRunningNormallyArgs>),
     /// jitexc.py DoneWithThisFrame*. `Some` only when a blackhole Halt
     /// still runs the native epilogue (`bhimpl_jit_merge_point` mapping).
-    DoneWithThisFrame(Option<ContinueRunningNormallyArgs>),
+    DoneWithThisFrame(Option<Box<ContinueRunningNormallyArgs>>),
     /// pyre-only BailToInterpreter
-    BailToInterpreter(Option<ContinueRunningNormallyArgs>),
+    BailToInterpreter(Option<Box<ContinueRunningNormallyArgs>>),
     /// jitexc.py ExitFrameWithExceptionRef
     ExitFrameWithException {
         pc: usize,
-        args: Option<ContinueRunningNormallyArgs>,
+        args: Option<Box<ContinueRunningNormallyArgs>>,
     },
     /// Successful compiled-loop JUMP, a tracing start, or a counter tick.
     ///
@@ -228,20 +228,30 @@ pub enum PortalResume {
 impl PortalResume {
     pub fn args(&self) -> Option<&ContinueRunningNormallyArgs> {
         match self {
-            Self::ContinueRunningNormally(args) => Some(args),
+            Self::ContinueRunningNormally(args) => Some(args.as_ref()),
             Self::DoneWithThisFrame(args)
             | Self::BailToInterpreter(args)
-            | Self::ExitFrameWithException { args, .. } => args.as_ref(),
+            | Self::ExitFrameWithException { args, .. } => args.as_deref(),
             Self::ResumeAt(_) => None,
         }
     }
 
     pub fn args_mut(&mut self) -> Option<&mut ContinueRunningNormallyArgs> {
         match self {
+            Self::ContinueRunningNormally(args) => Some(args.as_mut()),
+            Self::DoneWithThisFrame(args)
+            | Self::BailToInterpreter(args)
+            | Self::ExitFrameWithException { args, .. } => args.as_deref_mut(),
+            Self::ResumeAt(_) => None,
+        }
+    }
+
+    pub fn into_args(self) -> Option<Box<ContinueRunningNormallyArgs>> {
+        match self {
             Self::ContinueRunningNormally(args) => Some(args),
             Self::DoneWithThisFrame(args)
             | Self::BailToInterpreter(args)
-            | Self::ExitFrameWithException { args, .. } => args.as_mut(),
+            | Self::ExitFrameWithException { args, .. } => args,
             Self::ResumeAt(_) => None,
         }
     }

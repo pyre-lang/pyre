@@ -699,7 +699,7 @@ const DEFAULT_DISABLE_UNROLLING: u32 = 200;
 /// warmspot.py `WarmRunnerDesc.__init__`: `self.jitcounter = JitCounter(...)`
 /// with the `rlib/jit.py PARAMETERS` decay default.
 pub fn new_runner_jitcounter() -> JitCounter {
-    let mut counter = JitCounter::new(DEFAULT_SIZE);
+    let counter = JitCounter::new(DEFAULT_SIZE);
     counter.set_decay(40);
     counter
 }
@@ -1501,7 +1501,7 @@ impl WarmEnterState {
     /// else. The hash is the bucket itself — there is no minted cell key to
     /// map back — matching `tick(hash, …)` on the `else` of that walk.
     #[inline]
-    pub fn tick_empty_chain(&mut self, hash: u64) -> bool {
+    pub fn tick_empty_chain(&self, hash: u64) -> bool {
         self.counter.tick(hash, self.increment_threshold)
     }
 
@@ -1929,7 +1929,7 @@ impl WarmEnterState {
     }
 
     /// Decay all counters (e.g., periodically to avoid stale counts).
-    pub fn decay_counters(&mut self) {
+    pub fn decay_counters(&self) {
         self.counter.decay_all_counters();
     }
 
@@ -2044,18 +2044,19 @@ impl WarmEnterState {
         self.increment_trace_eagerness
     }
 
-    /// compile.py:783-784: jitcounter.tick(hash, increment_trace_eagerness).
+    /// `compile.py AbstractResumeGuardDescr.must_compile`:
+    /// `jitcounter.tick(hash, increment_trace_eagerness)`.
     /// Increment the guard failure counter using the shared timetable.
     /// Returns true when counter reaches 1.0 (trace_eagerness ticks).
     #[inline]
-    pub fn tick_guard_failure(&mut self, guard_hash: u64) -> bool {
+    pub fn tick_guard_failure(&self, guard_hash: u64) -> bool {
         self.counter
             .tick(guard_hash, self.increment_trace_eagerness)
     }
 
     /// compile.py: store_hash — allocate a jitcounter hash for
     /// a new guard. Called at compile time (or lazily on first failure).
-    pub fn fetch_next_hash(&mut self) -> u64 {
+    pub fn fetch_next_hash(&self) -> u64 {
         self.counter.fetch_next_hash()
     }
 
@@ -2166,7 +2167,7 @@ impl WarmEnterState {
     }
 
     /// warmstate.py set_param_decay — delegates to the jit counter.
-    pub fn set_param_decay(&mut self, value: u32) {
+    pub fn set_param_decay(&self, value: u32) {
         self.counter.set_decay(value as i32);
     }
 
@@ -5809,7 +5810,7 @@ mod tests {
         let _test_gil = crate::test_gil();
         // warmstate.py:465-469: no cell → `jitcounter.tick(hash, increment)`.
         // Threshold 2 fires on the second add (compute_threshold(2) ≈ 0.5).
-        let mut ws = WarmEnterState::new(2);
+        let ws = WarmEnterState::new(2);
         let hash = 0xA11C_u64;
         assert!(ws.lookup_chain(hash).is_none());
         assert!(!ws.tick_empty_chain(hash));

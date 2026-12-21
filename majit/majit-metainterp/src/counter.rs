@@ -611,7 +611,7 @@ impl JitCounter {
     }
 
     /// counter.py fetch_next_hash
-    pub fn fetch_next_hash(&mut self) -> u64 {
+    pub fn fetch_next_hash(&self) -> u64 {
         self.inner.borrow_mut().fetch_next_hash()
     }
 
@@ -629,24 +629,24 @@ impl JitCounter {
 
     /// counter.py tick(self, hash, increment)
     #[inline(always)]
-    pub fn tick(&mut self, hash: u64, increment: f64) -> bool {
+    pub fn tick(&self, hash: u64, increment: f64) -> bool {
         self.inner.borrow_mut().tick(hash, increment)
     }
 
     /// counter.py change_current_fraction(hash, new_fraction)
-    pub fn change_current_fraction(&mut self, hash: u64, new_fraction: f64) {
+    pub fn change_current_fraction(&self, hash: u64, new_fraction: f64) {
         self.inner
             .borrow_mut()
             .change_current_fraction(hash, new_fraction)
     }
 
     /// counter.py reset(hash)
-    pub fn reset(&mut self, hash: u64) {
+    pub fn reset(&self, hash: u64) {
         self.inner.borrow_mut().reset(hash)
     }
 
     /// counter.py set_decay(decay)
-    pub fn set_decay(&mut self, decay: i32) {
+    pub fn set_decay(&self, decay: i32) {
         self.inner.borrow_mut().set_decay(decay)
     }
 
@@ -656,7 +656,7 @@ impl JitCounter {
     }
 
     /// counter.py decay_all_counters()
-    pub fn decay_all_counters(&mut self) {
+    pub fn decay_all_counters(&self) {
         self.inner.borrow_mut().decay_all_counters()
     }
 
@@ -857,7 +857,7 @@ mod tests {
     #[test]
     fn test_basic_counting() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
         assert!(!counter.tick(42, increment));
         assert!(!counter.tick(42, increment));
@@ -867,7 +867,7 @@ mod tests {
     #[test]
     fn test_different_hashes() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
         let shift = counter.inner.borrow().shift;
         let h1 = 1u64 << shift;
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn test_reset() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
         let h = 1u64 << counter.inner.borrow().shift;
         counter.tick(h, increment);
@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn test_decay() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(10);
         let h = 1u64 << counter.inner.borrow().shift;
         for _ in 0..8 {
@@ -925,7 +925,7 @@ mod tests {
     fn test_tick_applies_every_pending_decay_generation() {
         let _test_gil = crate::test_gil();
         let _generation_guard = DECAY_GENERATION_TEST_LOCK.lock();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         counter.set_decay(40);
         let h = 3u64 << counter.inner.borrow().shift;
         counter.change_current_fraction(h, 0.5);
@@ -946,7 +946,7 @@ mod tests {
     fn test_change_current_fraction_is_not_retro_decayed() {
         let _test_gil = crate::test_gil();
         let _generation_guard = DECAY_GENERATION_TEST_LOCK.lock();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         counter.set_decay(40);
         let h = 4u64 << counter.inner.borrow().shift;
         counter.change_current_fraction(h, 0.5);
@@ -964,7 +964,7 @@ mod tests {
     #[test]
     fn test_auto_reset_on_fire() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(3);
         let h = 1u64 << counter.inner.borrow().shift;
         assert!(!counter.tick(h, increment));
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn test_fetch_next_hash() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let h1 = counter.fetch_next_hash();
         let h2 = counter.fetch_next_hash();
         assert_ne!(h1, h2);
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn test_change_current_fraction() {
         let _test_gil = crate::test_gil();
-        let mut counter = JitCounter::new(DEFAULT_SIZE);
+        let counter = JitCounter::new(DEFAULT_SIZE);
         let increment = counter.compute_threshold(100);
         let h = 1u64 << counter.inner.borrow().shift;
         counter.change_current_fraction(h, 0.98);
@@ -1012,8 +1012,8 @@ mod tests {
         // warmspot.py WarmRunnerDesc.jitcounter is one object; Clone is
         // another handle, not a second table.
         let _generation_guard = DECAY_GENERATION_TEST_LOCK.lock();
-        let mut a = JitCounter::new(DEFAULT_SIZE);
-        let mut b = a.clone();
+        let a = JitCounter::new(DEFAULT_SIZE);
+        let b = a.clone();
         assert!(a.ptr_eq(&b));
         a.set_decay(77);
         assert_eq!(b.decay(), 77);
