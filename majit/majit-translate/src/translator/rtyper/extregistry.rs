@@ -39,6 +39,13 @@ use crate::flowspace::model::{ConstValue, Hlvalue, HostObject};
 use crate::rlib::jit::{
     JitDriverMeta, JitMarkerKind, ext_enter_leave_marker_compute_result_annotation,
 };
+use crate::rlib::rawrefcount::{
+    create_link_pyobj_specialize_call, create_link_pypy_specialize_call,
+    from_obj_compute_result_annotation, from_obj_specialize_call,
+    link_entry_compute_result_annotation, mark_deallocating_specialize_call,
+    next_dead_compute_result_annotation, next_dead_specialize_call,
+    to_obj_compute_result_annotation, to_obj_specialize_call,
+};
 
 use super::error::TyperError;
 use super::lltypesystem::lltype;
@@ -319,6 +326,18 @@ pub enum ExtRegistryEntry {
     /// `majit_gc::add_memory_pressure`. `compute_result_annotation` returns
     /// `s_None`; `specialize_call` genops `gc_add_memory_pressure`.
     AddMemoryPressure,
+    /// `rawrefcount.py Entry(from_obj)`.
+    GcRawrefcountFromObj,
+    /// `rawrefcount.py Entry(to_obj)`.
+    GcRawrefcountToObj,
+    /// `rawrefcount.py Entry(create_link_pypy)`.
+    GcRawrefcountCreateLinkPypy,
+    /// `rawrefcount.py Entry(create_link_pyobj)`.
+    GcRawrefcountCreateLinkPyobj,
+    /// `rawrefcount.py Entry(mark_deallocating)`.
+    GcRawrefcountMarkDeallocating,
+    /// `rawrefcount.py Entry(next_dead)`.
+    GcRawrefcountNextDead,
 }
 
 /// Small Send-able annotation payload for static HostObject type
@@ -461,6 +480,12 @@ pub enum ExtRegistryEntryKey {
     GcRootReload,
     /// Singleton key for `rgc.py` `AddMemoryPressureEntry`.
     AddMemoryPressure,
+    GcRawrefcountFromObj,
+    GcRawrefcountToObj,
+    GcRawrefcountCreateLinkPypy,
+    GcRawrefcountCreateLinkPyobj,
+    GcRawrefcountMarkDeallocating,
+    GcRawrefcountNextDead,
 }
 
 impl ExtRegistryEntry {
@@ -526,6 +551,18 @@ impl ExtRegistryEntry {
             ExtRegistryEntry::HintPromoteOrString => ExtRegistryEntryKey::HintPromoteOrString,
             ExtRegistryEntry::GcRootReload => ExtRegistryEntryKey::GcRootReload,
             ExtRegistryEntry::AddMemoryPressure => ExtRegistryEntryKey::AddMemoryPressure,
+            ExtRegistryEntry::GcRawrefcountFromObj => ExtRegistryEntryKey::GcRawrefcountFromObj,
+            ExtRegistryEntry::GcRawrefcountToObj => ExtRegistryEntryKey::GcRawrefcountToObj,
+            ExtRegistryEntry::GcRawrefcountCreateLinkPypy => {
+                ExtRegistryEntryKey::GcRawrefcountCreateLinkPypy
+            }
+            ExtRegistryEntry::GcRawrefcountCreateLinkPyobj => {
+                ExtRegistryEntryKey::GcRawrefcountCreateLinkPyobj
+            }
+            ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
+                ExtRegistryEntryKey::GcRawrefcountMarkDeallocating
+            }
+            ExtRegistryEntry::GcRawrefcountNextDead => ExtRegistryEntryKey::GcRawrefcountNextDead,
         }
     }
 
@@ -786,6 +823,42 @@ impl ExtRegistryEntry {
                 None,
                 Some("add_memory_pressure".to_string()),
             ))),
+            ExtRegistryEntry::GcRawrefcountFromObj => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ,
+                None,
+                Some("gc_rawrefcount_from_obj".to_string()),
+            ))),
+            ExtRegistryEntry::GcRawrefcountToObj => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ,
+                None,
+                Some("gc_rawrefcount_to_obj".to_string()),
+            ))),
+            ExtRegistryEntry::GcRawrefcountCreateLinkPypy => {
+                Ok(SomeValue::Builtin(SomeBuiltin::new(
+                    crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
+                    None,
+                    Some("gc_rawrefcount_create_link_pypy".to_string()),
+                )))
+            }
+            ExtRegistryEntry::GcRawrefcountCreateLinkPyobj => {
+                Ok(SomeValue::Builtin(SomeBuiltin::new(
+                    crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
+                    None,
+                    Some("gc_rawrefcount_create_link_pyobj".to_string()),
+                )))
+            }
+            ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
+                Ok(SomeValue::Builtin(SomeBuiltin::new(
+                    crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
+                    None,
+                    Some("gc_rawrefcount_mark_deallocating".to_string()),
+                )))
+            }
+            ExtRegistryEntry::GcRawrefcountNextDead => Ok(SomeValue::Builtin(SomeBuiltin::new(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
+                None,
+                Some("gc_rawrefcount_next_dead".to_string()),
+            ))),
         }
     }
 
@@ -824,6 +897,20 @@ impl ExtRegistryEntry {
             // `bookkeeper.memory_pressure_types` needs the bookkeeper field,
             // which this port does not have.
             ExtRegistryEntry::AddMemoryPressure => Ok(s_none()),
+            ExtRegistryEntry::GcRawrefcountFromObj => {
+                from_obj_compute_result_annotation(bookkeeper, &[], kwds_s)
+            }
+            ExtRegistryEntry::GcRawrefcountNextDead => {
+                next_dead_compute_result_annotation(bookkeeper, &[], kwds_s)
+            }
+            ExtRegistryEntry::GcRawrefcountToObj => {
+                to_obj_compute_result_annotation(bookkeeper, &[], kwds_s)
+            }
+            ExtRegistryEntry::GcRawrefcountCreateLinkPypy
+            | ExtRegistryEntry::GcRawrefcountCreateLinkPyobj
+            | ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
+                link_entry_compute_result_annotation(bookkeeper, &[], kwds_s)
+            }
             // `ForTypeEntry.compute_result_annotation(self, *args_s,
             // **kwds_s)` returns `SomeInteger(knowntype=int_type)`.
             // Signedness is derived inside `new_with_knowntype`
@@ -1016,6 +1103,22 @@ impl ExtRegistryEntry {
             // `hop.genop('gc_add_memory_pressure', [v_size(, v_obj)], Void)`.
             ExtRegistryEntry::AddMemoryPressure => {
                 Ok(super::rbuiltin::rtype_add_memory_pressure as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::GcRawrefcountFromObj => {
+                Ok(from_obj_specialize_call as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::GcRawrefcountToObj => Ok(to_obj_specialize_call as BuiltinTyperFn),
+            ExtRegistryEntry::GcRawrefcountCreateLinkPypy => {
+                Ok(create_link_pypy_specialize_call as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::GcRawrefcountCreateLinkPyobj => {
+                Ok(create_link_pyobj_specialize_call as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::GcRawrefcountMarkDeallocating => {
+                Ok(mark_deallocating_specialize_call as BuiltinTyperFn)
+            }
+            ExtRegistryEntry::GcRawrefcountNextDead => {
+                Ok(next_dead_specialize_call as BuiltinTyperFn)
             }
         }
     }
@@ -1391,6 +1494,25 @@ fn lookup_host_object(host: &HostObject) -> Option<ExtRegistryEntry> {
     // The majit-owned rgc API is `majit_gc::add_memory_pressure`.
     if host.qualname() == crate::runtime_names::modules::ADD_MEMORY_PRESSURE {
         return Some(ExtRegistryEntry::AddMemoryPressure);
+    }
+    // `rawrefcount.py Entry._about_` for the six upstream wrappers.
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ {
+        return Some(ExtRegistryEntry::GcRawrefcountFromObj);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ {
+        return Some(ExtRegistryEntry::GcRawrefcountToObj);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY {
+        return Some(ExtRegistryEntry::GcRawrefcountCreateLinkPypy);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ {
+        return Some(ExtRegistryEntry::GcRawrefcountCreateLinkPyobj);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING {
+        return Some(ExtRegistryEntry::GcRawrefcountMarkDeallocating);
+    }
+    if host.qualname() == crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD {
+        return Some(ExtRegistryEntry::GcRawrefcountNextDead);
     }
     // `BigInt.from` residual external — keyed by the qualname the
     // `BigInt.from` `BUILTIN_ANALYZERS` annotation entry uses, so the

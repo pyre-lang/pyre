@@ -175,6 +175,8 @@ pub fn type_mirror(w_obj: PyObjectRef) -> *mut CPyTypeObject {
 /// first: `Py_TYPE(x)->tp_basicsize` is read off any type mirror, so a type may
 /// never receive the plain `PyObject`-sized block a non-type receives — a
 /// `PyModule_AddObject` of a class would otherwise decide the shape.
+// `pyobject.py create_ref`.
+#[majit_macros::dont_look_inside]
 pub(super) fn ensure_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
     // pyobject.py `as_pyobj` / `create_ref`: the interpreter object must stay
     // live across the allocation. A nursery collection inside `type_mirror`
@@ -440,6 +442,8 @@ pub(super) fn borrow_mirror(w_obj: PyObjectRef) -> *mut CPyObject {
 /// The result is only valid while some other owner keeps the mirror alive, so
 /// this is for reading a mirror the caller already owns; use [`make_ref`] for
 /// anything handed out to C.
+// `pyobject.py as_pyobj`.
+#[majit_macros::dont_look_inside]
 pub fn as_pyobj(w_obj: PyObjectRef) -> *mut CPyObject {
     if w_obj.is_null() {
         return std::ptr::null_mut();
@@ -582,6 +586,8 @@ pub(super) unsafe fn realize(raw: *mut CPyObject) {
 /// on the shadow stack) across anything that allocates.  Realizing allocates,
 /// so converting several mirrors in a row goes through
 /// [`super::object::arguments`], which realizes all of them first.
+// `pyobject.py from_ref`.
+#[majit_macros::dont_look_inside]
 pub unsafe fn from_ref(raw: *mut CPyObject) -> PyObjectRef {
     if raw.is_null() {
         return PY_NULL;
