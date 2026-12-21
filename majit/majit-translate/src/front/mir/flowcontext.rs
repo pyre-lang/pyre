@@ -2540,6 +2540,13 @@ impl<'a> Lowering<'a> {
         {
             extra_live[*bb_idx].push(*slice_local);
         }
+        // Rewritten leftover `get(base + len + i)` is `getarrayitem` of
+        // that slice at the runtime index; the original `get` names
+        // neither.
+        for (bb_idx, slice_local, index_local) in &root_bracket.slice_gets_runtime {
+            extra_live[*bb_idx].push(*slice_local);
+            extra_live[*bb_idx].push(*index_local);
+        }
         // The STR chars view aliases its slice to `base`, which the
         // `from_raw_parts` block does not spell. Keep `base` live there so
         // the alias names the block's own input, the same synthetic-use
@@ -5564,11 +5571,17 @@ impl<'a> Lowering<'a> {
         // write).  `build_rvalue` reads it to pick a cast's result bank.
         // `_a = &_scope` for a bracket [`RootBracketPlan`] erased: the borrow
         // has no reader left, so it mints no Variable and the guard stays
-        // unbound for the rest of the body.
+        // unbound for the rest of the body. `Some(Move(guard))` / `None` of
+        // an Option-wrapped opener is the same alias: the holder is stripped
+        // from live-in, and reading the unbound guard would fail.
         if let PlaceKind::Local(alias) = dest.kind
-            && let Some(scope) = self.root_bracket.aliases.get(&(alias as usize)).copied()
-            && self.root_bracket.is_erased_scope(scope)
-            && matches!(&rvalue, Rvalue::Ref { place, .. } if matches!(place.kind, PlaceKind::Local(l) if l as usize == scope))
+            && self.root_bracket.is_erased_alias(alias as usize)
+            && match &rvalue {
+                Rvalue::Ref { .. } | Rvalue::Aggregate(..) => true,
+                Rvalue::Use(op, _) => operand_local(Some(op))
+                    .is_some_and(|src| self.root_bracket.is_erased_scope(src)),
+                _ => false,
+            }
         {
             return Ok(());
         }
