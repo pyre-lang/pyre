@@ -9633,6 +9633,7 @@ impl<'a> Lowering<'a> {
                             owner_typeptr_hint: false,
                             host_index: None,
                             scalar_word: None,
+                            declared_fn_ptr: false,
                         },
                         ty: ValueType::Int,
                         pure: true,
@@ -10160,6 +10161,7 @@ impl<'a> Lowering<'a> {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     ty: ValueType::Int,
                     pure: true,
@@ -14354,6 +14356,12 @@ impl<'a> Lowering<'a> {
             .with_owner_declared_gc(owner_declared_gc)
             .with_base_is_deref(base_is_deref)
             .with_host_index(host_index)
+            .with_declared_fn_ptr(
+                tyref_is_declared_fn_ptr(&field_ty, self.llbc)
+                    || (owner_is_closure_env
+                        && (tyref_closure_env_borrowed_fn_ptr(&field_ty, self.llbc)
+                            || tyref_closure_env_borrowed_fn_ptr(&place_ty, self.llbc))),
+            )
             .with_inline_vec(
                 !read_list_of_str
                     && !read_raw_owned
@@ -21072,6 +21080,7 @@ impl<'a> Lowering<'a> {
                         owner_typeptr_hint: false,
                         host_index: None,
                         scalar_word: None,
+                        declared_fn_ptr: false,
                     },
                     value: LinkArg::Value(value),
                     ty,
