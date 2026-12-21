@@ -378,7 +378,6 @@ spec_folds! {
     LoadSpecialMethod    => ("load_special_method",      "residual_call", "-"),
     FormatWithSpecInt    => ("format_with_spec_int",     "residual_call", "-"),
     SubscrUserGetitem    => ("subscr_user_getitem",      "inline_call",   "subscr"),
-    LenUserDunder        => ("len_user_dunder",          "inline_call",   "-"),
 }
 
 const SPEC_FOLD_COUNT: usize = SPEC_FOLD_ROWS.len();
