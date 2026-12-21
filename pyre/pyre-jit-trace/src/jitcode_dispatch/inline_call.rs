@@ -21594,11 +21594,10 @@ fn finish_index_after_inline(
     }
 }
 
-/// Length of the `args_w` GcArray word the residual trampoline of
-/// `get_and_call_function` carries. A zero word is the empty slice
-/// (`object_gcarray_slice`); that is the `DescrOperation.index` /
-/// `_index` call shape: `get_and_call_function(w_impl, w_obj)` — one
-/// receiver, zero extra args.
+/// Length of the `args_w` GcArray word `get_and_call_function` carries.
+/// A zero word is the empty slice (`object_gcarray_slice`): `_len` /
+/// `DescrOperation.index` call `get_and_call_function(w_impl, w_obj)` with
+/// one receiver and zero extra args.
 fn residual_args_w_len<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     args_w: OpRef,
@@ -34104,6 +34103,11 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
             // args_w)` then `w_descr.funccall(w_obj, *args_w)`. Calldescr
             // `rrrr`. Positionals are `w_obj` plus the `args_w` `GcArray`;
             // the count is `1 + len(args_w)`, never guessed from `nparams`.
+            // `w_obj` is the receiver: user instances carry a static layout
+            // vtable on `ob_type` (`W_ObjectObject` / `INSTANCE_USER_TYPE`),
+            // so `walker_ref_is_python_object` (which asks `is_type` of that
+            // word) is the GcArray-length filter, not a receiver check.
+            // `w_type` is already the Python class.
             if rest.len() != 3 {
                 return None;
             }
@@ -34112,7 +34116,7 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
             let args_op = rest[2];
             let obj = walker_concrete_ref_object(ctx, obj_op)?;
             let ty = walker_concrete_ref_object(ctx, type_op)?;
-            if !walker_ref_is_python_object(obj) || !unsafe { pyre_object::is_type(ty) } {
+            if !unsafe { pyre_object::is_type(ty) } {
                 return None;
             }
             let (extra_ops, extra_concretes) = unpack_get_and_call_extra_args(ctx, args_op)?;
@@ -34134,9 +34138,11 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
 ///
 /// `descroperation.py` `get_and_call_function` calls
 /// `w_descr.funccall(w_obj, *args_w)`, so the extras are the concrete
-/// `args_w` `GcArray` length — a null pointer is length 0. The length is
-/// not taken from callee `nparams`: a 1-parameter function with a
-/// non-empty `args_w` must decline so `Function.funccall` can raise
+/// `args_w` `GcArray` length. An empty `&[]` is a zero word
+/// (`object_gcarray_slice`); `walker_concrete_ref_object` rejects null, so
+/// that length is the box word (`residual_args_w_len`). The length is not
+/// taken from callee `nparams`: a 1-parameter function with a non-empty
+/// `args_w` must decline so `Function.funccall` can raise
 /// (`function.py` `Function.funccall`, `pyjitpl.py` `MIFrame.perform_call`).
 fn unpack_get_and_call_extra_args<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -34149,10 +34155,10 @@ fn unpack_get_and_call_extra_args<Sym: WalkSym>(
     if let Some(len) = helper_funccall_gcarray_len(ctx, args_op) {
         return unpack_helper_funccall_gcarray(ctx, args_op, len);
     }
+    if residual_args_w_len(ctx, args_op) == Some(0) {
+        return Some((Vec::new(), Vec::new()));
+    }
     if let Some(args_obj) = walker_concrete_ref_object(ctx, args_op) {
-        if args_obj.is_null() {
-            return Some((Vec::new(), Vec::new()));
-        }
         if walker_ref_is_python_object(args_obj) {
             return None;
         }

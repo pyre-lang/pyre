@@ -46208,6 +46208,78 @@ fn helper_reached_get_and_call_function_empty_args_w_admits_1param() {
     assert_eq!(concretes, vec![ConcreteValue::Ref(obj)]);
 }
 
+/// Generated `_len` / `index` call `get_and_call_function(w_impl, w_obj)`
+/// with `args_w = &[]`. That slice is a zero word (`object_gcarray_slice`),
+/// not a heapcache `arraylen` on a non-Const box.
+#[test]
+fn helper_reached_get_and_call_function_zero_word_args_w_admits_1param() {
+    use crate::state::ConcreteValue;
+    use pyre_interpreter::{ConstantData, compile_exec};
+
+    let _hook_guard = WalkerQmutHookGuard::install();
+    pyre_interpreter::typedef::init_typeobjects();
+
+    let module = compile_exec("def f(x):\n    return x").expect("compile");
+    let nested = module
+        .constants
+        .iter()
+        .find_map(|constant| match constant {
+            ConstantData::Code { code } => Some(code.as_ref().clone()),
+            _ => None,
+        })
+        .expect("nested function code");
+    let code_ptr = Box::into_raw(Box::new(nested)) as *const ();
+    let w_code = pyre_interpreter::w_code_new(code_ptr).unwrap();
+    let func = pyre_interpreter::function_new_from_code(w_code, pyre_object::w_module_dict_new());
+    let obj = pyre_object::w_int_new_unique(1000);
+    // Live user instances keep a static layout vtable on `ob_type` and the
+    // Python class on `w_class`. The intercept must admit that shape; it
+    // does not rewrite `ob_type`.
+    let ty = unsafe { (*obj).w_class };
+    assert!(
+        !ty.is_null() && unsafe { pyre_object::is_type(ty) },
+        "fixture w_type must be the interned int type object"
+    );
+    let _restore = [
+        RestoreConstPtr::intern(func as usize),
+        RestoreConstPtr::intern(w_code as usize),
+        RestoreConstPtr::intern(obj as usize),
+        RestoreConstPtr::intern(ty as usize),
+    ];
+    let resolved = unsafe { resolve_inlinable_callee(func) };
+    assert!(
+        resolved.is_some_and(|(_, nparams, _)| nparams == 1),
+        "fixture must be an inlinable 1-arg Function"
+    );
+
+    let mut tc = fresh_trace_ctx();
+    let func_op = tc.const_ref(func as i64);
+    let obj_op = tc.const_ref(obj as i64);
+    let type_op = tc.const_ref(ty as i64);
+    let array_op = tc.const_ref(0);
+    assert!(
+        array_op.is_constant(),
+        "generated empty args_w is a Const zero word"
+    );
+    let ref_args = [func_op, obj_op, type_op, array_op];
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let extracted = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
+        extract_helper_reached_funccall_args(
+            wc,
+            w_code as *const (),
+            1,
+            HelperReachedFunccallBody::GetAndCallFunction,
+            &ref_args,
+        )
+    });
+    let (args, concretes) = extracted
+        .expect("1-parameter get_and_call_function with a zero-word args_w must be admitted");
+    assert_eq!(args.len(), 1, "positionals are w_obj plus zero extras");
+    assert_eq!(args[0], obj_op);
+    assert_eq!(concretes, vec![ConcreteValue::Ref(obj)]);
+}
+
 /// A portal Finish (`fbw_terminate_with_finish`) must write the walker's
 /// virtualizable image — post-pop `valuestackdepth` and the cleared TOS
 /// slot — onto the live `PyFrame` before `Done` is delivered. The YIELD
