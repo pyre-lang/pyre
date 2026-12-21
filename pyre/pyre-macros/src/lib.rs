@@ -942,6 +942,11 @@ fn unwrap_arg_named(
 /// `__fastfunc_*`. `getarrayitem` does not collect, so `__run_*` holds no
 /// shadow-stack pin of `scope_w`. The host never forms a slice of the
 /// array, and the function returns only `PyObjectRef`.
+///
+/// `bytecode_for_address` keys the jitcode by the `run` word, so two bodies
+/// that compile to the same code (`get_ident` / `get_native_id` where the
+/// platform has no thread id call) must keep distinct addresses:
+/// `icf_identity!` holds them apart under a folding linker.
 fn emit_run_activation(
     name: &syn::Ident,
     fastfunc: &syn::Ident,
@@ -949,6 +954,7 @@ fn emit_run_activation(
 ) -> proc_macro2::TokenStream {
     let run_name = format_ident!("__run_{}", name);
     let activation_name = format_ident!("__pyre_activation_{}", name);
+    let descriptor_name = format_ident!("__majit_builtin_activation_target_{}", name);
     let ws = w_param_idents(n);
     let body = if n == 0 {
         quote! {
@@ -985,6 +991,11 @@ fn emit_run_activation(
         fn #run_name(
             scope_w: ::pyre_object::PyObjectRef,
         ) -> ::std::result::Result<::pyre_object::PyObjectRef, ::pyre_interpreter::PyError> {
+            ::majit_ir::icf_identity!(::core::concat!(
+                ::core::module_path!(),
+                "::",
+                ::core::stringify!(#run_name)
+            ));
             #body
         }
 
@@ -993,6 +1004,26 @@ fn emit_run_activation(
             ::pyre_interpreter::gateway::BuiltinActivation {
                 run: #run_name,
             };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[::linkme::distributed_slice(::pyre_interpreter::gateway::BUILTIN_ACTIVATION_DESCRIPTORS)]
+        #[allow(non_upper_case_globals)]
+        static #descriptor_name: ::pyre_interpreter::gateway::BuiltinActivationDescriptor =
+            ::pyre_interpreter::gateway::BuiltinActivationDescriptor {
+                path: concat!(module_path!(), "::", stringify!(#run_name)),
+                run: #run_name,
+            };
+
+        // `distributed_slice` rejects wasm32. Register from a constructor
+        // the way `#[pyre_methods]` registers wrapper descriptors.
+        #[cfg(target_arch = "wasm32")]
+        #[::ctor::ctor(unsafe)]
+        fn #descriptor_name() {
+            ::pyre_interpreter::gateway::register_builtin_activation_descriptor(
+                concat!(module_path!(), "::", stringify!(#run_name)),
+                #run_name,
+            );
+        }
     }
 }
 
@@ -4876,6 +4907,14 @@ mod tests {
             without.contains("BuiltinActivation"),
             "required positionals emit a BuiltinActivation static: {without}"
         );
+        assert!(
+            without.contains("BuiltinActivationDescriptor"),
+            "required positionals emit an activation census descriptor: {without}"
+        );
+        assert!(
+            without.contains("BUILTIN_ACTIVATION_DESCRIPTORS"),
+            "required positionals join the activation census slice: {without}"
+        );
     }
 
     #[test]
@@ -4894,7 +4933,19 @@ mod tests {
             stamp.contains("__pyre_activation_pair"),
             "stamp names the later activation static: {stamp}"
         );
+        assert!(
+            expanded.contains("__majit_builtin_activation_target_pair"),
+            "defaulted positionals emit an activation census target: {expanded}"
+        );
+        assert!(
+            expanded.contains("BuiltinActivationDescriptor"),
+            "defaulted positionals emit an activation census descriptor: {expanded}"
+        );
         let run = fn_item_until_next(&expanded, "__run_pair", "pair_pyre_apply_kwonly_defaults");
+        assert!(
+            run.contains("icf_identity"),
+            "__run_ keeps its own address under a folding linker: {run}"
+        );
         assert!(
             run.contains("FixedObjectArray"),
             "__run_ loads scope slots from the GC array: {run}"

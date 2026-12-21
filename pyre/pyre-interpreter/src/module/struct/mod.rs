@@ -2438,39 +2438,6 @@ crate::py_module! {
             let fmt = format_to_string(fmt_obj)?;
             parse_format(&fmt)?.calcsize()
         }
-        fn unpack(fmt_obj: PyObjectRef, mut buffer: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
-            let fmt = pyre_object::with_roots!(buffer => format_to_string(fmt_obj))?;
-            do_unpack(&fmt, buffer)
-        }
-        // `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`.
-        // [3.15-spec] `format` positional-only (`unpack_from(format, /,
-        // buffer, offset=0)`; upstream has no `__posonly__` and accepts
-        // `format=`). `buffer` / `offset` positional-or-keyword.
-        // `offset` is `Option` rather than `#[default]` so an omitted slot
-        // (`None`) becomes `0` while an explicit `offset=None` reaches
-        // `space_index_w` and raises the "cannot be interpreted as an integer"
-        // TypeError.
-        fn unpack_from(
-            fmt_obj: PyObjectRef,
-            #[posonly] mut buffer: PyObjectRef,
-            offset: Option<PyObjectRef>,
-        ) -> Result<PyObjectRef, crate::PyError> {
-            let has_offset = offset.is_some();
-            let roots = pyre_object::gc_roots::push_roots();
-            let base =
-                roots.pin_roots(&[fmt_obj, buffer, offset.unwrap_or(pyre_object::PY_NULL)]);
-            let fmt = format_to_string(roots.get(base))?;
-            // Coerce `offset` before borrowing the buffer: `space_index_w` may
-            // run `__index__`, which can resize or free the backing store
-            // `readbuf` hands back as a raw slice.
-            let offset = if has_offset {
-                unsafe { crate::builtins::space_index_w(roots.get(base + 2)) }?
-            } else {
-                0
-            };
-            buffer = roots.get(base + 1);
-            do_unpack_from(&fmt, buffer, offset)
-        }
     },
     functions: {
         // `iter_unpack(fmt, buffer)` — an iterator over the records.
@@ -2510,6 +2477,40 @@ crate::py_module! {
         // vararg `Signature`.  `has_vararg()` forces `HOPELESS`, routing the
         // positional path through the binder, which packs the excess
         // positionals into the tuple the body reads.
+        crate::__pyre_store!(ns, "unpack", crate::gateway::with_module(
+                "_struct",
+                struct_unpack_pyre_apply_kwonly_defaults(
+                    crate::gateway::function_set_null_positional_defaults(
+                        crate::gateway::function_set_text_signature(
+                            crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                                "unpack",
+                                struct_unpack,
+                                struct_unpack_pyre_arity(),
+                                struct_unpack_pyre_sig(),
+                            ),
+                            struct_unpack_pyre_text_sig(),
+                        ),
+                        struct_unpack_pyre_ndef(),
+                    ),
+                ),
+            ));
+        crate::__pyre_store!(ns, "unpack_from", crate::gateway::with_module(
+                "_struct",
+                struct_unpack_from_pyre_apply_kwonly_defaults(
+                    crate::gateway::function_set_null_positional_defaults(
+                        crate::gateway::function_set_text_signature(
+                            crate::make_module_builtin_function_with_arity_and_maybe_sig(
+                                "unpack_from",
+                                struct_unpack_from,
+                                struct_unpack_from_pyre_arity(),
+                                struct_unpack_from_pyre_sig(),
+                            ),
+                            struct_unpack_from_pyre_text_sig(),
+                        ),
+                        struct_unpack_from_pyre_ndef(),
+                    ),
+                ),
+            ));
         crate::__pyre_store!(ns, "pack", crate::gateway::with_module(
                 "_struct",
                 crate::make_module_builtin_function_with_arity_and_maybe_sig(
@@ -2619,6 +2620,49 @@ crate::py_module! {
             );
         }
     },
+}
+
+// Module-level `unpack` / `unpack_from` cannot use `inline_functions:`:
+// `W_Struct` methods of those names already emit `__run_unpack` /
+// `__run_unpack_from` in this module. Rust names differ; Python names stay
+// `unpack` / `unpack_from` via extra_init.
+#[crate::pyre_function]
+fn struct_unpack(
+    fmt_obj: PyObjectRef,
+    mut buffer: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let fmt = pyre_object::with_roots!(buffer => format_to_string(fmt_obj))?;
+    do_unpack(&fmt, buffer)
+}
+
+// `interp_struct.py unpack_from(space, w_format, w_buffer, offset=0)`.
+// [3.15-spec] `format` positional-only (`unpack_from(format, /,
+// buffer, offset=0)`; upstream has no `__posonly__` and accepts
+// `format=`). `buffer` / `offset` positional-or-keyword.
+// `offset` is `Option` rather than `#[default]` so an omitted slot
+// (`None`) becomes `0` while an explicit `offset=None` reaches
+// `space_index_w` and raises the "cannot be interpreted as an integer"
+// TypeError.
+#[crate::pyre_function]
+fn struct_unpack_from(
+    fmt_obj: PyObjectRef,
+    #[posonly] mut buffer: PyObjectRef,
+    offset: Option<PyObjectRef>,
+) -> Result<PyObjectRef, crate::PyError> {
+    let has_offset = offset.is_some();
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[fmt_obj, buffer, offset.unwrap_or(pyre_object::PY_NULL)]);
+    let fmt = format_to_string(roots.get(base))?;
+    // Coerce `offset` before borrowing the buffer: `space_index_w` may
+    // run `__index__`, which can resize or free the backing store
+    // `readbuf` hands back as a raw slice.
+    let offset = if has_offset {
+        unsafe { crate::builtins::space_index_w(roots.get(base + 2)) }?
+    } else {
+        0
+    };
+    buffer = roots.get(base + 1);
+    do_unpack_from(&fmt, buffer, offset)
 }
 
 #[cfg(majit_fnaddr_fragments)]

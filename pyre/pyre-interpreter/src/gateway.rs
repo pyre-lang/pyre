@@ -1051,6 +1051,68 @@ pub fn for_each_builtin_fastfunc_2_descriptor(mut visit: impl FnMut(&BuiltinFast
     }
 }
 
+/// Translation-visible registry of generated `BuiltinActivation._run` bodies.
+///
+/// RPython's `BuiltinActivation._run` is a PBC whose possible function values
+/// are discovered by the annotator and become the candidate graph list on the
+/// eventual `indirect_call`. Rust erases that family to
+/// [`BuiltinActivationRunFn`], so `#[pyre_function]` publishes the same set
+/// here. The registry is process-global, matching the immutable generated
+/// function objects; it is not runtime interpreter state.
+#[derive(Clone, Copy)]
+pub struct BuiltinActivationDescriptor {
+    pub path: &'static str,
+    pub run: BuiltinActivationRunFn,
+}
+
+/// `distributed_slice` rejects wasm32, which carries the same set in
+/// [`WASM_BUILTIN_ACTIVATION_DESCRIPTORS`]; read both through
+/// [`for_each_builtin_activation_descriptor`].
+#[cfg(not(target_arch = "wasm32"))]
+#[linkme::distributed_slice]
+pub static BUILTIN_ACTIVATION_DESCRIPTORS: [BuiltinActivationDescriptor];
+
+/// The same registry on wasm32, populated at constructor time.
+///
+/// `linkme` has no wasm32 arm: a static with a custom `link_section` must be
+/// a plain list of bytes there, with no relocation for a pointer field, and a
+/// descriptor holds a path and a function pointer. A constructor runs before
+/// any exported function of the module, so the set is complete by the time
+/// `jit_trace_fnaddrs` binds addresses, and it is emitted beside the
+/// activation so it inherits that module's `cfg` gates.
+#[cfg(target_arch = "wasm32")]
+pub static WASM_BUILTIN_ACTIVATION_DESCRIPTORS: std::sync::Mutex<Vec<BuiltinActivationDescriptor>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Append one generated `_run` body to [`WASM_BUILTIN_ACTIVATION_DESCRIPTORS`].
+///
+/// Called only from the constructor `#[pyre_function]` emits. An entry
+/// appended after `jit_trace_fnaddrs` has been read is not published.
+#[cfg(target_arch = "wasm32")]
+pub fn register_builtin_activation_descriptor(path: &'static str, run: BuiltinActivationRunFn) {
+    WASM_BUILTIN_ACTIVATION_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BuiltinActivationDescriptor { path, run });
+}
+
+/// Visit every registered `BuiltinActivation._run` body, whichever
+/// population the target carries.
+pub fn for_each_builtin_activation_descriptor(mut visit: impl FnMut(&BuiltinActivationDescriptor)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for descr in BUILTIN_ACTIVATION_DESCRIPTORS {
+        visit(&descr);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for descr in WASM_BUILTIN_ACTIVATION_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        visit(descr);
+    }
+}
+
 /// The type a method descriptor belongs to, and the layout test its receiver
 /// must satisfy — `PyDescrObject.d_type`, and the `self` entry of PyPy's
 /// `interp2app` unwrap_spec.

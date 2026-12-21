@@ -3325,6 +3325,26 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         );
     });
 
+    // RPython `MetaInterpStaticData.bytecode_for_address` keys
+    // `jitcode.fnaddr` = `getfunctionptr(graph)`. The heap
+    // `BuiltinActivation.run` word is the raw `__run_*` FunDecl, so the
+    // published address for that graph must be the same raw pointer —
+    // otherwise the walker residual-calls a Result-returning fn. Harvest
+    // / `CallPath::display_name` is crate-stripped; first-wins over
+    // generated adapters needs that spelling as well as the wrap-style
+    // `concat!(module_path!(), "::", stringify!(name))` full path.
+    crate::gateway::for_each_builtin_activation_descriptor(|activation| {
+        push_abi_unsound_fnaddr(
+            &mut entries,
+            &mut abi_unsound_results,
+            activation.path,
+            activation.run as *const (),
+        );
+        if let Some((_crate_seg, rest)) = activation.path.split_once("::") {
+            push_raw_fnaddr(&mut entries, rest, activation.run as *const ());
+        }
+    });
+
     // `type_object()` accessors are `dont_look_inside` (`majit-translate`
     // `front::llbc_hints` stamps them: the JIT residualizes the `OnceLock` body
     // rather than lifting its unliftable `CELL` read), so each residual call
@@ -14125,6 +14145,27 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::typedef::__majit_wrap_int_descr_bit_length"],
             expected,
+        );
+    }
+
+    #[test]
+    fn jit_trace_fnaddrs_covers_raw_run_activation() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let mut found: Option<(&'static str, i64)> = None;
+        crate::gateway::for_each_builtin_activation_descriptor(|activation| {
+            if activation.path.ends_with("::__run_readbuffer_encode") {
+                found = Some((activation.path, activation.run as *const () as usize as i64));
+            }
+        });
+        let (full_path, expected) = found.expect("readbuffer_encode activation is in the census");
+        assert_eq!(bindings[full_path], expected);
+        assert_eq!(
+            bindings["module::_codecs::__run_readbuffer_encode"],
+            expected,
+        );
+        assert!(
+            is_abi_unsound_result_residual(expected as usize),
+            "{full_path} is a raw __run_* with a Result<*mut T, E> return"
         );
     }
 
