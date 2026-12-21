@@ -643,13 +643,26 @@ trait AssemblerEncode {
         state: &mut AssemblyState,
     ) -> (u8, char);
 
-    fn emit_const_i_from_ref_addr(&mut self, addr: i64, state: &mut AssemblyState) -> (u8, char);
+    fn emit_const_i_from_ref_addr(
+        &mut self,
+        addr: i64,
+        allow_short: bool,
+        state: &mut AssemblyState,
+    ) -> (u8, char);
 
     fn emit_llexitcase(
         &mut self,
         value: &ConstValue,
         state: &mut AssemblyState,
         callcontrol: Option<&CallControl>,
+    ) -> u8;
+
+    fn emit_exception_class_host_const_i(
+        &mut self,
+        obj: &crate::flowspace::model::HostObject,
+        state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
+        site: &str,
     ) -> u8;
 
     fn emit_class_vtable_const_i(
@@ -1099,6 +1112,8 @@ fn finish_const_copy(
 
 /// A GC HostObject cannot land in an Int dest (`history.py getkind` of a
 /// GC Ptr is `"ref"`). Raw `_alloc_flavor_` pointees are the Int case.
+/// An exception class is `flatten.py generate_last_exc`'s
+/// `Constant(ll_ovf.typeptr)` (`assembler.py emit_const` kind `'int'`).
 fn panic_if_gc_host_object_int_dest(
     obj: &crate::flowspace::model::HostObject,
     asm: &Assembler,
@@ -1112,8 +1127,6 @@ fn panic_if_gc_host_object_int_dest(
         Some("unit-variant PBC")
     } else if exception_instance_spec(obj).is_some() {
         Some("exception instance")
-    } else if exception_class_of(obj).is_some() {
-        Some("exception class")
     } else if asm
         .type_static_const_by_addr(obj.identity_id() as i64)
         .is_some()
@@ -2257,7 +2270,8 @@ impl AssemblerEncode for Assembler {
                     .map(|result| self.lookup_reg_with_kind_var(result, regallocs));
                 match dest.map(|(_, kc)| kc).unwrap_or('r') {
                     'i' => {
-                        let (idx, src_argcode) = self.emit_const_i_from_ref_addr(*addr, state);
+                        let (idx, src_argcode) =
+                            self.emit_const_i_from_ref_addr(*addr, use_c_form("int_copy"), state);
                         finish_const_copy(
                             self,
                             startposition,
@@ -4417,21 +4431,19 @@ impl AssemblerEncode for Assembler {
         }
     }
 
+    /// Integer-kind `Assembler.emit_const`. Upstream has one encoder; the
+    /// short form is only a `write_insn` pre-check (`allow_short` and
+    /// `-128 <= value <= 127`). This path always pools (`allow_short = false`).
     fn emit_const_i_from_const(
         &mut self,
         value: &ConstValue,
         state: &mut AssemblyState,
         callcontrol: Option<&CallControl>,
     ) -> u8 {
-        if let ConstValue::Vtable {
-            impl_key,
-            trait_leaf,
-        } = value
-        {
-            return self.emit_vtable_const(impl_key, trait_leaf, state);
-        }
-        let value = Self::resolve_const_i_value(value, callcontrol);
-        self.emit_const_i(value, state)
+        let (byte, argcode) =
+            self.emit_const_i_from_const_allow_short(value, false, state, callcontrol);
+        debug_assert_eq!(argcode, 'i');
+        byte
     }
 
     /// Resolve an integer-kind [`ConstValue`] to its concrete `i64`
@@ -4457,6 +4469,25 @@ impl AssemblerEncode for Assembler {
         } = value
         {
             return (self.emit_vtable_const(impl_key, trait_leaf, state), 'i');
+        }
+        // `assembler.py emit_const` kind `'int'`: `flatten.py
+        // generate_last_exc` `Constant(ll_ovf.typeptr)` is the HOST
+        // exception class. Pyre's `ClassRepr.getvtable` for that class
+        // is the pytype static row `emit_llexitcase` already encodes.
+        if let ConstValue::HostObject(obj) = value {
+            if exception_class_of(obj).is_some()
+                || minted_exception_static_name(obj, callcontrol).is_some()
+            {
+                return (
+                    self.emit_exception_class_host_const_i(
+                        obj,
+                        state,
+                        callcontrol,
+                        "Assembler.emit_const",
+                    ),
+                    'i',
+                );
+            }
         }
         // `Assembler.emit_const` kind `'int'`: `Ptr` → `see_raw_object` →
         // `cast_ptr_to_adr` → `Address` → `adr2int` (`assembler.py`). A
@@ -4504,7 +4535,7 @@ impl AssemblerEncode for Assembler {
             crate::translator::rtyper::lltypesystem::lltype::_address::IntCast(n),
         ) = value
         {
-            return self.emit_const_i_from_ref_addr(*n, state);
+            return self.emit_const_i_from_ref_addr(*n, allow_short, state);
         }
         let value = Self::resolve_const_i_value(value, callcontrol);
         self.emit_const_i_allow_short(value, allow_short, state)
@@ -4666,8 +4697,13 @@ impl AssemblerEncode for Assembler {
     /// `'i'` decision of `OpKind::ConstRefAddr` (`Assembler.emit_const`
     /// Address → int via `adr2int`): a type-static is GC so dest Int
     /// panics; a catalogued host static is `ConstIRelocKind::StaticAddr`;
-    /// otherwise raw bits, short-form when `int_copy` allows it.
-    fn emit_const_i_from_ref_addr(&mut self, addr: i64, state: &mut AssemblyState) -> (u8, char) {
+    /// otherwise raw bits, short-form when `allow_short`.
+    fn emit_const_i_from_ref_addr(
+        &mut self,
+        addr: i64,
+        allow_short: bool,
+        state: &mut AssemblyState,
+    ) -> (u8, char) {
         if let Some(name) = self.type_static_const_by_addr(addr) {
             panic!(
                 "ConstRefAddr of type-static {name} dest is Int; \
@@ -4687,7 +4723,7 @@ impl AssemblerEncode for Assembler {
                 'i',
             )
         } else {
-            self.emit_const_i_allow_short(addr, use_c_form("int_copy"), state)
+            self.emit_const_i_allow_short(addr, allow_short, state)
         }
     }
 
@@ -4700,32 +4736,12 @@ impl AssemblerEncode for Assembler {
         match value {
             ConstValue::Int(value) => self.emit_const_i(*value, state),
             ConstValue::UInt(value) => self.emit_const_i(*value as i64, state),
-            // Builtin host class (`StopIteration`, `OverflowError`, the
-            // carrier): pytype row, `StaticAddr` reloc. A minted class
-            // is recognised by identity before that lookup and uses the
-            // same reloc channel. The static for its intern key is the
-            // `PyType` in `minted_exception_classes.rs`; the runtime map
-            // rebinds the name.
-            // `ClassRepr.getvtable` / `Assembler.emit_const` keys the
-            // slot on the symbol.
-            ConstValue::HostObject(obj) => {
-                if let Some(name) = minted_exception_static_name(obj, callcontrol) {
-                    return self.emit_const_i_reloc(0, ConstIRelocKind::StaticAddr { name }, state);
-                }
-                let bits = exception_class_addr(obj, callcontrol, "goto_if_exception_mismatch")
-                    .unwrap_or_else(|| {
-                        panic!("goto_if_exception_mismatch: llexitcase {obj:?} is not an exception class")
-                    });
-                let name = exception_class_of(obj).expect("exception class llexitcase");
-                let pytypes = callcontrol.map_or(&[][..], CallControl::exc_pytype_rows);
-                let row_name =
-                    lookup_exc_static_row_name(pytypes, &name, "_TYPE").unwrap_or_else(|| {
-                        panic!(
-                            "goto_if_exception_mismatch: no interp_exceptions pytype row for {name}"
-                        )
-                    });
-                self.emit_const_i_reloc(bits, ConstIRelocKind::StaticAddr { name: row_name }, state)
-            }
+            ConstValue::HostObject(obj) => self.emit_exception_class_host_const_i(
+                obj,
+                state,
+                callcontrol,
+                "goto_if_exception_mismatch",
+            ),
             // RPython exception class: `get_type_repr().convert_const`
             // (`ClassRepr.getvtable` / `cast_vtable_to_typeptr`). The
             // pooled word is `_ptr._cast_to_int` (container `_getid`),
@@ -4738,6 +4754,33 @@ impl AssemblerEncode for Assembler {
                 panic!("goto_if_exception_mismatch: unsupported llexitcase constant {other:?}")
             }
         }
+    }
+
+    /// `assembler.py emit_const` of a HOST exception class
+    /// (`flatten.py generate_last_exc` `Constant(ll_ovf.typeptr)`).
+    /// Builtin classes (`StopIteration`, `OverflowError`, the carrier)
+    /// and minted classes recognised by identity use the pytype
+    /// `StaticAddr` reloc. The static for a minted intern key is the
+    /// `PyType` in `minted_exception_classes.rs`; the runtime map
+    /// rebinds the name. `ClassRepr.getvtable` / `Assembler.emit_const`
+    /// keys the slot on the symbol.
+    fn emit_exception_class_host_const_i(
+        &mut self,
+        obj: &crate::flowspace::model::HostObject,
+        state: &mut AssemblyState,
+        callcontrol: Option<&CallControl>,
+        site: &str,
+    ) -> u8 {
+        if let Some(name) = minted_exception_static_name(obj, callcontrol) {
+            return self.emit_const_i_reloc(0, ConstIRelocKind::StaticAddr { name }, state);
+        }
+        let bits = exception_class_addr(obj, callcontrol, site)
+            .unwrap_or_else(|| panic!("{site}: llexitcase {obj:?} is not an exception class"));
+        let name = exception_class_of(obj).expect("exception class llexitcase");
+        let pytypes = callcontrol.map_or(&[][..], CallControl::exc_pytype_rows);
+        let row_name = lookup_exc_static_row_name(pytypes, &name, "_TYPE")
+            .unwrap_or_else(|| panic!("{site}: no interp_exceptions pytype row for {name}"));
+        self.emit_const_i_reloc(bits, ConstIRelocKind::StaticAddr { name: row_name }, state)
     }
 
     fn emit_class_vtable_const_i(
@@ -12512,6 +12555,39 @@ mod tests {
     }
 
     #[test]
+    fn emit_const_kind_i_matches_allow_short_false_pool_slot() {
+        use crate::flowspace::model::HOST_ENV;
+        use crate::jitcode::ConstIRelocKind;
+
+        let overflow = HOST_ENV
+            .lookup_exception_class("OverflowError")
+            .expect("OverflowError");
+        let class_value = ConstValue::HostObject(overflow);
+        let cc = cc_with_exc_rows(&[("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 0x40)]);
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let via_emit_const = asm.emit_const(&class_value, 'i', &mut state, Some(&cc));
+        let (via_allow_short, argcode) =
+            asm.emit_const_i_from_const_allow_short(&class_value, false, &mut state, Some(&cc));
+        assert_eq!(argcode, 'i');
+        assert_eq!(via_emit_const, via_allow_short);
+        assert_eq!(state.constants_i, vec![0x40]);
+        assert_eq!(state.reloc_consts_i.len(), 1);
+        assert!(matches!(
+            &state.reloc_consts_i[0].kind,
+            ConstIRelocKind::StaticAddr { name }
+                if name.contains("EXC_OVERFLOW_ERROR_TYPE")
+        ));
+
+        let mut asm = Assembler::new();
+        let mut state = empty_state();
+        let byte = asm.emit_const(&ConstValue::Int(5), 'i', &mut state, None);
+        assert_eq!(byte, state.num_regs_i as u8);
+        assert_eq!(state.constants_i, vec![5]);
+    }
+
+    #[test]
     fn emit_const_i_does_not_share_a_slot_with_a_relocatable_fnaddr() {
         let mut asm = Assembler::new();
         let mut state = empty_state();
@@ -13408,6 +13484,80 @@ mod tests {
         assert!(matches!(
             &host_body.reloc_consts_i[0].kind,
             crate::jitcode::ConstIRelocKind::StaticAddr { name }
+                if name.contains("EXC_OVERFLOW_ERROR_TYPE")
+        ));
+    }
+
+    /// `flatten.py generate_last_exc` `handling_ovf`: `Constant(ll_ovf.typeptr)`
+    /// into the int dest of `last_exception` and `Constant(ll_ovf)` into the
+    /// ref dest of `last_exc_value`. The class Move is `assembler.py emit_const`
+    /// kind `'int'` of the HOST exception class, the same pytype `StaticAddr`
+    /// `emit_llexitcase` encodes for OverflowError.
+    #[test]
+    fn assemble_handling_ovf_last_exc_class_is_pytype_static_addr() {
+        use crate::flatten::{GraphFlattener, RegOrConst};
+        use crate::jitcode::ConstIRelocKind;
+        use crate::model::{BlockId, FunctionGraph, Link, LinkArg};
+
+        let mut graph = FunctionGraph::new("ovf_last_exc_assemble");
+        let etype = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        let evalue = graph.alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+        let last_exception = LinkArg::Value(etype.clone());
+        let last_exc_value = LinkArg::Value(evalue.clone());
+        let link = Link::new_mixed(
+            vec![last_exception.clone(), last_exc_value.clone()],
+            BlockId(0),
+            None,
+        )
+        .extravars(Some(last_exception), Some(last_exc_value));
+        let mut int_coloring = crate::regalloc::Coloring::default();
+        int_coloring.insert(etype.clone(), 0);
+        let mut ref_coloring = crate::regalloc::Coloring::default();
+        ref_coloring.insert(evalue.clone(), 0);
+        let mut regallocs = HashMap::new();
+        regallocs.insert(
+            RegKind::Int,
+            crate::regalloc::RegAllocator {
+                coloring: int_coloring,
+                num_regs: 1,
+            },
+        );
+        regallocs.insert(
+            RegKind::Ref,
+            crate::regalloc::RegAllocator {
+                coloring: ref_coloring,
+                num_regs: 1,
+            },
+        );
+        let mut f = GraphFlattener::new(&graph, &regallocs, false);
+        f.insert_renamings(&link, &[etype, evalue], true);
+        let class_value = match f.ssarepr.insns.as_slice() {
+            [
+                FlatOp::Move {
+                    dst: class_dst,
+                    src: RegOrConst::Const(class_const),
+                },
+                FlatOp::Move {
+                    dst: inst_dst,
+                    src: RegOrConst::Const(_),
+                },
+            ] if class_dst.kind == RegKind::Int && inst_dst.kind == RegKind::Ref => {
+                class_const.value.clone()
+            }
+            ops => panic!("handling_ovf last_exc must emit int/ref Moves, got {ops:?}"),
+        };
+
+        let cc = cc_with_exc_rows(&[("interp_exceptions::EXC_OVERFLOW_ERROR_TYPE", 0x40)]);
+        let mismatch = assemble_mismatch(vec![class_value], Some(&cc));
+        let mut asm = Assembler::new();
+        let body = asm.assemble_with_callcontrol(f.ssarepr, &regallocs, Some(&cc));
+        assert_eq!(body.constants_i, mismatch.constants_i);
+        assert_eq!(body.reloc_consts_i, mismatch.reloc_consts_i);
+        assert_eq!(body.constants_i, vec![0x40]);
+        assert_eq!(body.reloc_consts_i.len(), 1);
+        assert!(matches!(
+            &body.reloc_consts_i[0].kind,
+            ConstIRelocKind::StaticAddr { name }
                 if name.contains("EXC_OVERFLOW_ERROR_TYPE")
         ));
     }
