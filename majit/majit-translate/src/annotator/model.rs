@@ -48,7 +48,9 @@ use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use super::super::flowspace::model::{BlockKey, BlockRef, Constant, HostObject, Variable};
+use super::super::flowspace::model::{
+    BlockKey, BlockRef, ConstValue, Constant, HostObject, Variable,
+};
 use super::bookkeeper::Bookkeeper;
 use super::classdesc::ClassDef;
 pub use crate::translator::rtyper::llannotation::{SomeInteriorPtr, SomeLLADTMeth};
@@ -4395,12 +4397,17 @@ pub fn r#typeof(args_v: &[Rc<Variable>]) -> SomeValue {
     if args_v.is_empty() {
         return SomeValue::Type(SomeType::new());
     }
-    let result = SomeTypeOf::new(args_v.iter().map(Rc::clone).collect());
-    // TODO(Commit 2+): Exception-const fast path (model.py)
-    // requires downcasting `v.annotation` to `SomeValue::Exception`
-    // and projecting `classdefs -> classdesc.pyobj` onto `result.const`.
-    // The HostObject plumbing for that path lands with the exception-
-    // handling commits.
+    let mut result = SomeTypeOf::new(args_v.iter().map(Rc::clone).collect());
+    // `if isinstance(s_arg, SomeException) and len(s_arg.classdefs) == 1:
+    //     cdef, = s_arg.classdefs; result.const = cdef.classdesc.pyobj`
+    if let [v] = args_v
+        && let Some(s_arg) = v.annotation.borrow().as_deref()
+        && let SomeValue::Exception(s_exc) = s_arg
+        && let [cdef] = s_exc.classdefs.as_slice()
+    {
+        let pyobj = cdef.borrow().classdesc.borrow().pyobj.clone();
+        result.base.const_box = Some(Constant::new(ConstValue::HostObject(pyobj)));
+    }
     SomeValue::TypeOf(result)
 }
 
@@ -4410,6 +4417,42 @@ mod tests {
     use crate::flowspace::model::ConstValue;
     use crate::flowspace::model::GraphFunc;
     use std::rc::Rc;
+
+    #[test]
+    fn typeof_a_single_class_exception_is_that_class_constant() {
+        // `model.py typeof`: `SomeException` with one classdef sets
+        // `result.const = cdef.classdesc.pyobj`; two classdefs leave it unset.
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::classdesc::{ClassDef, ClassDesc};
+        let bk = Rc::new(Bookkeeper::new());
+        let classdef = |name: &str| {
+            let desc = Rc::new(RefCell::new(ClassDesc::new_shell(
+                &bk,
+                HostObject::new_class(name, vec![]),
+                name.into(),
+            )));
+            ClassDef::new(&bk, &desc)
+        };
+        let (a, b) = (classdef("A"), classdef("B"));
+        let bound = |classdefs| {
+            let v = Variable::new();
+            *v.annotation.borrow_mut() =
+                Some(Rc::new(SomeValue::Exception(SomeException::new(classdefs))));
+            Rc::new(v)
+        };
+        let SomeValue::TypeOf(one) = r#typeof(&[bound(vec![a.clone()])]) else {
+            panic!("SomeTypeOf");
+        };
+        let pyobj = a.borrow().classdesc.borrow().pyobj.clone();
+        assert_eq!(
+            one.base.const_box.map(|c| c.value),
+            Some(ConstValue::HostObject(pyobj))
+        );
+        let SomeValue::TypeOf(two) = r#typeof(&[bound(vec![a, b])]) else {
+            panic!("SomeTypeOf");
+        };
+        assert!(two.base.const_box.is_none());
+    }
 
     #[test]
     fn rust_vec_unions_its_items_and_never_meets_a_list() {
