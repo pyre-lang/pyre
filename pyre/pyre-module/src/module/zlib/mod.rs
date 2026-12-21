@@ -1286,6 +1286,26 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     });
 }
 
+/// Host identities of the three process-global zlib type cells.
+/// A translated read of each static is this prebuilt address, not a nullary
+/// Call on the static's path.
+pub(crate) fn runtime_type_static_addrs() -> [(&'static str, *const ()); 3] {
+    [
+        (
+            "module::zlib::COMPRESS_RUNTIME_TYPE",
+            &COMPRESS_RUNTIME_TYPE as *const _ as *const (),
+        ),
+        (
+            "module::zlib::DECOMPRESS_RUNTIME_TYPE",
+            &DECOMPRESS_RUNTIME_TYPE as *const _ as *const (),
+        ),
+        (
+            "module::zlib::ZDECOMPRESS_RUNTIME_TYPE",
+            &ZDECOMPRESS_RUNTIME_TYPE as *const _ as *const (),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

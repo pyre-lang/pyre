@@ -9658,6 +9658,7 @@ impl<'a> Lowering<'a> {
                                 owner_typeptr_hint: false,
                                 host_index: None,
                                 scalar_word: None,
+                                declared_fn_ptr: false,
                             },
                             ty: ValueType::Int,
                             pure: true,
@@ -11666,12 +11667,19 @@ impl<'a> Lowering<'a> {
         // `?`-diamond rewiring pass (`front::result_exc`) that runs
         // after the body lowering completes.
         //
-        // A dyn vtable slot is `OpKind::IndirectCall` with `family_key`
-        // set. Trait methods stamp FUNC.RESULT as the Ok payload
-        // (`dont_look_inside_return_token`). A scalar payload lives in
-        // a different bank from the Result shell, so the same capture
-        // unwraps that call. A reference payload already shares the
-        // shell's Ref bank.
+        // A dyn vtable slot and a harvested struct FnPtr field are
+        // `OpKind::IndirectCall` with `family_key` set. Dest that
+        // `tyref_lowers_as_result_exc` accepts is the Result shell;
+        // `exceptiontransform.py` `create_exception_handling` gives
+        // the call an exception edge and the continue edge carries T.
+        // `remint_call_as_payload` mints a fresh variable for that T
+        // so the shell identity does not mix with the payload at phis.
+        // Sharing the Ref bank between a PyObject payload and the
+        // Result shell is why remint exists, not a reason to skip the
+        // site: skipping left a tail-forwarded IndirectCall with no
+        // LastException, and the callee rule then declined "no
+        // rewritable returns" (`has_tail_forwarded_call_result`
+        // matches only `Call`).
         let indirect_family_call = matches!(
             &op_kind,
             OpKind::IndirectCall {
@@ -11742,38 +11750,32 @@ impl<'a> Lowering<'a> {
                         })
                         .unwrap_or(ValueType::Ref(None))
                 };
-            let payload_shares_shell_bank = matches!(
-                payload_ty,
-                ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder
-            );
-            if !indirect_family_call || !payload_shares_shell_bank {
-                // The Ok payload of a `SomePtr.call` is the low-level
-                // pointer. `result_exc` erases the Result shell, so its
-                // `cast_base_ptr_to_instance` goes on the normal edge
-                // (`apply_payload_recasts`).
-                if lowlevel_call_result && let ValueType::Ref(Some(root)) = &payload_ty {
-                    self.lowlevel_payload_recasts.push(
-                        crate::front::result_exc::LowLevelPayloadRecast {
-                            result: result_var.clone(),
-                            root: root.clone(),
-                        },
-                    );
-                }
-                self.result_exc_call_results
-                    .push(crate::front::result_exc::ResultExcCall {
+            // The Ok payload of a `SomePtr.call` is the low-level pointer.
+            // `result_exc` erases the Result shell, so its
+            // `cast_base_ptr_to_instance` goes on the normal edge
+            // (`apply_payload_recasts`).
+            if lowlevel_call_result && let ValueType::Ref(Some(root)) = &payload_ty {
+                self.lowlevel_payload_recasts.push(
+                    crate::front::result_exc::LowLevelPayloadRecast {
                         result: result_var.clone(),
-                        suffix,
-                        payload_ty,
-                        sum: crate::front::result_exc::exception_sum_of_result(
-                            &call.dest.ty,
-                            self.llbc,
-                            self.static_addrs.error_carrier,
-                        ),
-                        ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
-                        err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
-                        ok_len: None,
-                    });
+                        root: root.clone(),
+                    },
+                );
             }
+            self.result_exc_call_results
+                .push(crate::front::result_exc::ResultExcCall {
+                    result: result_var.clone(),
+                    suffix,
+                    payload_ty,
+                    sum: crate::front::result_exc::exception_sum_of_result(
+                        &call.dest.ty,
+                        self.llbc,
+                        self.static_addrs.error_carrier,
+                    ),
+                    ok_vsid: self.stamp_variant_vsid(&call.dest.ty, "Ok")?,
+                    err_vsid: self.stamp_variant_vsid(&call.dest.ty, "Err")?,
+                    ok_len: None,
+                });
         }
         // Capture `Iterator::next()` results (`Option<T>`-typed) for the
         // `next`-diamond rewiring pass (`front::iter_next`).  Recognition

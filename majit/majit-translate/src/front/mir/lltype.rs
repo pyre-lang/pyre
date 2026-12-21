@@ -6538,8 +6538,12 @@ pub(in crate::front::mir) fn raw_field_address_value_type(
 /// (`Rvalue::Ref` aliases the referent, `resolve_place` collapses `Deref`,
 /// and `Ptr(Signed)` does not exist), so a captured `&usize` / `&mut i64`
 /// is the integer.  Without the peel the field stays `Ref` and a later
-/// `int_add` assembles as `int_add/ri>i`.  An ordinary struct's `&P` field
-/// is a pointer the program stores and compares, so it keeps the Ref bank.
+/// `int_add` assembles as `int_add/ri>i`.  A shared borrow of a function
+/// pointer (`&fn(..)`, `&Option<fn(..)>`) is the same scalar: the body reads
+/// the capture as the function address (`history.getkind` of `Ptr(FuncType)`
+/// is `'int'`).  An ordinary struct's `&P` field is a pointer the program
+/// stores and compares, so it keeps the Ref bank; a borrow of a function
+/// pointer is a raw address in any owner.
 ///
 /// A raw `*u8` field is CCHARP in any owner; a raw `*mut i8` field is
 /// an address: `history.py` `getkind` of a raw `Ptr` is `'int'`. [`fat_part_value_type`]
@@ -6558,6 +6562,24 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
 ) -> ValueType {
     if let Some(raw) = raw_field_address_value_type(place_ty, field_ty, llbc) {
         return raw;
+    }
+    // `history.getkind` of `Ptr(FuncType)` is `'int'`. The intern
+    // classifier already returns Int for a `FnPtr` / `Option<fn>` field.
+    // When `place_ty` is the GC owner (`Ref(Some(name))`), `declared` is
+    // that owner and `resolved => resolved` would keep Ref. Classify
+    // from `field_ty` only: a closure env that aliases a `FnOnce` fn-ptr
+    // must not paint captured PyObject slots Int.
+    if tyref_is_declared_fn_ptr(field_ty, llbc) {
+        return ValueType::Int;
+    }
+    // Closure-env `&fn(..)` / `&Option<fn(..)>`: the body reads the
+    // capture through that borrow as a scalar, the same way
+    // `tyref_shared_borrow_primitive_value` peels `&usize`.
+    if owner_is_closure_env
+        && (tyref_closure_env_borrowed_fn_ptr(field_ty, llbc)
+            || tyref_closure_env_borrowed_fn_ptr(place_ty, llbc))
+    {
+        return ValueType::Int;
     }
     let declared = if container_is_enum {
         tyref_enum_payload_value_type(
@@ -9650,6 +9672,9 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
             && tyref_inline_rust_vec_item_kind(ty, llbc).is_none()
         {
             return ValueType::Ref(None);
+        }
+        if tyref_closure_env_borrowed_fn_ptr(ty, llbc) {
+            return ValueType::Int;
         }
         if let Some(peeled) = closure_env_shared_word_value(ty, llbc, struct_fields).or_else(|| {
             tyref_is_borrowed_transparent_scalar(
@@ -17893,9 +17918,29 @@ pub(in crate::front::mir) fn type_node_is_mut_ref<'l>(
 /// `Ptr(Struct(raw) "RustVec")`). A raw buffer address (`*mut u8`) is the
 /// type-erased byte pointer, not this origin.
 pub(in crate::front::mir) fn tyref_is_ptr_to_int_cast_origin(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_declared_fn_ptr(ty, llbc) || tyref_ptr_pointee_is_vec(ty, llbc)
+}
+
+/// Declared type is a function pointer or `Option<fn>` (`Ptr(FuncType)`).
+/// `history.getkind` of that pointer is `'int'`.
+pub(in crate::front::mir) fn tyref_is_declared_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_option_payload_is_fn_ptr(ty, llbc)
         || tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
-        || tyref_ptr_pointee_is_vec(ty, llbc)
+}
+
+/// Shared borrow of a function pointer (`&fn(..)`, `&Option<fn(..)>`).
+/// Peels exactly one shared `&` and tests [`tyref_is_declared_fn_ptr`]
+/// on the pointee; `&&fn` is declined. Callers gate on
+/// `owner_is_closure_env`: an ordinary struct's `&P` is a pointer the
+/// program stores.
+pub(in crate::front::mir) fn tyref_closure_env_borrowed_fn_ptr(ty: &TyRef, llbc: &Llbc) -> bool {
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(pointee) = type_node_shared_ref_pointee(node, llbc) else {
+        return false;
+    };
+    tyref_is_declared_fn_ptr(&TyRef::Other(pointee.clone().into()), llbc)
 }
 
 /// `Option<fn(..)>` — the nullable raw function pointer, one machine address.
@@ -17950,9 +17995,7 @@ pub(in crate::front::mir) fn tyref_fn_ptr_input_class_root(
 ) -> Option<String> {
     let owned = tyref_shared_borrow_option_pointee(ty, llbc);
     let ty = owned.as_ref().unwrap_or(ty);
-    if tyref_option_payload_is_fn_ptr(ty, llbc)
-        || tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
-    {
+    if tyref_is_declared_fn_ptr(ty, llbc) {
         return Some(tyref_to_ast_string(ty, llbc));
     }
     None

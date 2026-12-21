@@ -3714,6 +3714,24 @@ fn vtable_word_guard_kind(var: &crate::flowspace::model::Variable) -> char {
     }
 }
 
+/// FieldRead of a function pointer: the field's declared type is
+/// `Ptr(FuncType)` (`FieldDescriptor.declared_fn_ptr`), or the dest
+/// already carries that lltype (`getkind(op.result.concretetype)`).
+/// `history.getkind` of `Ptr(FuncType)` is `'int'`.
+fn fnptr_field_read_banks_int(
+    field: &FieldDescriptor,
+    result: Option<&crate::flowspace::model::Variable>,
+) -> bool {
+    if field.declared_fn_ptr {
+        return true;
+    }
+    result.is_some_and(|r| {
+        r.concretetype()
+            .as_ref()
+            .is_some_and(FunctionGraph::lltype_is_fn_ptr)
+    })
+}
+
 /// True when `result` (or a phi alias) is the base of a `{vtable}` `method_*`
 /// FieldRead. Distinguishes a dyn-trait vtable word (`FatLen` after
 /// `dyn_fat`) from a slice length at the same metadata offset.
@@ -5650,6 +5668,14 @@ impl<'a> Transformer<'a> {
         ty: &ValueType,
         result: Option<&crate::flowspace::model::Variable>,
     ) -> bool {
+        // `history.getkind` of `Ptr(FuncType)` is `'int'`. A dest that
+        // still looks like a GC pointer (`ty: Ref`, owner declared gc)
+        // must not restamp that field back to Ref after the Int kind
+        // is applied (`jtransform.py rewrite_op_getfield` `kind =
+        // getkind(RESULT)[0]`).
+        if fnptr_field_read_banks_int(field, result) {
+            return false;
+        }
         if result.is_some_and(result_lltype_is_raw_ptr) {
             return false;
         }
@@ -12780,11 +12806,28 @@ impl<'a> Transformer<'a> {
                 return RewriteResult::Identity(base.clone());
             }
         }
-        let typed_ty = op
+        let mut typed_ty = op
             .result
             .as_ref()
             .and_then(|result| self.get_value_type(result))
             .unwrap_or_else(|| ty.clone());
+        // `jtransform.py rewrite_op_getfield`: `kind = getkind(RESULT)[0]`
+        // with `RESULT = op.result.concretetype`. `history.getkind` of
+        // `Ptr(FuncType)` is `'int'`. Stamp that kind here so the
+        // virtualizable / quasi-immutable / immutable / default arms
+        // all see it (`record_quasiimmut_field` included).
+        if fnptr_field_read_banks_int(field, op.result.as_ref()) {
+            typed_ty = ValueType::Int;
+            self.stamp_value_kind_from_value_type(graph, op.result.clone(), &ValueType::Int);
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: format!(
+                    "rewrite: getfield({}.{}) → int-kind fnptr",
+                    field.owner_root.as_deref().unwrap_or("<?>"),
+                    field.name
+                ),
+            });
+        }
         // `jtransform.py is_virtualizable_getset` — one predicate for the
         // array-tracking arm and the scalar `getfield_vable_*` arm.
         let getset = match &op.kind {
@@ -13082,6 +13125,8 @@ impl<'a> Transformer<'a> {
             };
             // rtyper may have typed a `*mut PyObject` field as Signed.
             // `history.getkind` of that GC pointer is still `"ref"`.
+            // A `Ptr(FuncType)` field stays Int (`fnptr_field_read_banks_int`
+            // makes `gc_pointer_field_stays_ref` false).
             if self.gc_pointer_field_stays_ref(field, ty, op.result.as_ref())
                 && matches!(typed_ty, ValueType::Int | ValueType::Unsigned)
             {
@@ -53377,6 +53422,346 @@ mod tests {
             !asm.insns.contains_key("int_guard_value/r"),
             "operand must be int-banked, got {:?}",
             asm.insns.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// FieldRead of a declared fn-pointer field
+    /// (`FieldDescriptor.declared_fn_ptr`). Dest starts as GcRef (the
+    /// `Ptr(FuncType)` stamp is lost). After rewrite + post_result it is
+    /// Int, dest Signed, and assemble emits `int_guard_value/i` plus a
+    /// residual_call whose funcptr argcode is `'i'`.
+    /// `handle_regular_indirect_call` / `history.getkind` of
+    /// `Ptr(FuncType)`.
+    #[test]
+    fn fnptr_field_indirect_call_assembles_int_guard_value_i() {
+        use crate::call::CallControl;
+        use crate::codewriter::assembler::{Assembler, AssemblerExt};
+        use crate::codewriter::type_state::authoritative_result_types;
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::legacy_annotator::annotate;
+        use crate::translator::rtyper::legacy_resolve::resolve_types;
+        use crate::translator::rtyper::rpbc::lower_indirect_calls;
+
+        let mut cc = CallControl::new();
+        let path_a = CallPath::from_segments(["__run_a"]);
+        let path_b = CallPath::from_segments(["__run_b"]);
+        cc.register_function_graph(path_a.clone(), build_handler_run_impl_graph("__run_a"));
+        cc.register_function_graph(path_b.clone(), build_handler_run_impl_graph("__run_b"));
+        cc.register_fnptr_field_family_path("gateway::BuiltinActivation", "run", path_a);
+        cc.register_fnptr_field_family_path("gateway::BuiltinActivation", "run", path_b);
+        cc.find_all_graphs_for_tests();
+
+        let mut graph = FunctionGraph::new("funcrun_obj_call_once");
+        let activation = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "activation".into(),
+                    ty: ValueType::Ref(Some("BuiltinActivation".into())),
+                    class_root: Some("BuiltinActivation".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, activation.clone());
+        let funcptr = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: activation.clone(),
+                    field: FieldDescriptor::new("run", Some("gateway::BuiltinActivation".into()))
+                        .with_owner_declared_gc(Some(true))
+                        .with_declared_fn_ptr(true),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&funcptr, ConcreteType::GcRef);
+        let result = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::IndirectCall {
+                    funcptr: funcptr.clone(),
+                    args: vec![activation],
+                    graphs: None,
+                    family_key: Some(IndirectFamilyKey::fnptr_field(
+                        "gateway::BuiltinActivation",
+                        "run",
+                    )),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result));
+
+        annotate(&graph);
+        resolve_types(&graph, &std::collections::HashSet::new());
+        lower_indirect_calls(&mut graph, &cc);
+
+        let mut graph = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph)
+            .graph;
+        let post_result = authoritative_result_types(&graph, &cc.raw_alloc_flavor_structs);
+        for (var, kind) in &post_result {
+            if !matches!(kind, ConcreteType::Unknown) {
+                FunctionGraph::set_concretetype_of_inline(var, *kind);
+            }
+        }
+        crate::codewriter::type_state::promote_gc_field_bases(&mut graph, Some(&cc));
+
+        let field = graph
+            .block(graph.startblock)
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. } if field.name == "run" => {
+                    Some((ty.clone(), op.result.clone()))
+                }
+                _ => None,
+            })
+            .expect("run FieldRead remains");
+        assert_eq!(
+            field.0,
+            ValueType::Int,
+            "FieldRead.ty must be Int for FLAG_SIGNED"
+        );
+        let dest = field.1.expect("run FieldRead dest");
+        assert_eq!(
+            FunctionGraph::concretetype_of(&dest),
+            ConcreteType::Signed,
+            "funcptr dest must be Signed through post_result"
+        );
+
+        crate::regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
+        let mut regallocs = crate::regalloc::perform_all_register_allocations(&graph);
+        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let mut asm = Assembler::new();
+        let _ = asm.assemble(&mut flat, &regallocs);
+        assert!(
+            asm.insns.contains_key("int_guard_value/i"),
+            "expected int_guard_value/i, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !asm.insns.contains_key("int_guard_value/r"),
+            "operand must be int-banked, got {:?}",
+            asm.insns.keys().collect::<Vec<_>>()
+        );
+        let residual_keys: Vec<_> = asm
+            .insns
+            .keys()
+            .filter(|k| k.starts_with("residual_call"))
+            .cloned()
+            .collect();
+        assert!(
+            residual_keys.iter().any(|k| k.contains("/i")),
+            "residual_call funcptr argcode must be i, got {residual_keys:?}"
+        );
+        assert!(
+            residual_keys
+                .iter()
+                .all(|k| !k.contains("/rR") && !k.contains("/rRd")),
+            "residual_call must not take a Ref funcptr, got {residual_keys:?}"
+        );
+    }
+
+    /// Quasi-immutable `Option<fn>`-declared field: dest starts as GcRef
+    /// (`Ptr(FuncType)` stamp is lost). `rewrite_op_getfield` stamps Int
+    /// and still emits `-live-` + `record_quasiimmut_field` + a pure Int
+    /// FieldRead (`jtransform.py rewrite_op_getfield` quasi-immutable arm).
+    #[test]
+    fn quasi_immut_option_fn_field_emits_record_quasiimmut_and_pure_int() {
+        use crate::call::CallControl;
+        use crate::model::{FieldDescriptor, ImmutableRank};
+
+        let mut cc = CallControl::new();
+        cc.immutable_fields_by_struct.insert(
+            "ExecutionContext".to_string(),
+            vec![("profilefunc".to_string(), ImmutableRank::QuasiImmutable)],
+        );
+
+        let mut graph = FunctionGraph::new("read_profilefunc");
+        let base_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "ec".to_string(),
+                    ty: ValueType::Ref(Some("ExecutionContext".into())),
+                    class_root: Some("ExecutionContext".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let value_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: base_var,
+                    field: FieldDescriptor::new(
+                        "profilefunc",
+                        Some("ExecutionContext".to_string()),
+                    )
+                    .with_owner_declared_gc(Some(true))
+                    .with_declared_fn_ptr(true),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&value_var, ConcreteType::GcRef);
+        graph.set_return(graph.startblock, Some(value_var));
+
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+        let result = transformer.transform(&graph);
+        let ops = &result.graph.block(graph.startblock).operations;
+        let kinds: Vec<&OpKind> = ops.iter().map(|o| &o.kind).collect();
+
+        let live_idx = kinds
+            .iter()
+            .position(|k| matches!(k, OpKind::Live { .. }))
+            .expect("Live marker present");
+        assert!(matches!(
+            kinds[live_idx + 1],
+            OpKind::RecordQuasiImmutField {
+                field, mutate_field, ..
+            } if field.name == "profilefunc"
+                && mutate_field.name == "mutate_profilefunc"
+                && mutate_field.owner_root.as_deref() == Some("ExecutionContext")
+        ));
+        assert!(matches!(
+            kinds[live_idx + 2],
+            OpKind::FieldRead {
+                field,
+                ty: ValueType::Int,
+                pure: true,
+                ..
+            } if field.name == "profilefunc"
+        ));
+        let dest = match &ops[live_idx + 2] {
+            crate::model::SpaceOperation {
+                result: Some(dest),
+                kind: OpKind::FieldRead { .. },
+            } => dest.clone(),
+            other => panic!("expected FieldRead dest, got {other:?}"),
+        };
+        assert_eq!(
+            FunctionGraph::concretetype_of(&dest),
+            ConcreteType::Signed,
+            "Option<fn> dest must be Signed after rewrite_op_getfield"
+        );
+    }
+
+    /// An integer field and a GC-pointer field on an owner whose leaf
+    /// matches a harvested fn-ptr struct stay non-funcptr. The rewrite
+    /// reads `FieldDescriptor.declared_fn_ptr`, not the owner leaf or
+    /// a harvested `(path, name)` key.
+    #[test]
+    fn sibling_fields_with_harvested_fnptr_owner_leaf_stay_non_funcptr() {
+        use crate::call::CallControl;
+        use crate::parse::CallPath;
+
+        let mut cc = CallControl::new();
+        let path_a = CallPath::from_segments(["__run_a"]);
+        cc.register_function_graph(path_a.clone(), build_handler_run_impl_graph("__run_a"));
+        cc.register_fnptr_field_family_path("gateway::BuiltinActivation", "run", path_a);
+        cc.find_all_graphs_for_tests();
+
+        let mut graph = FunctionGraph::new("unrelated_builtin_activation");
+        let activation = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "activation".into(),
+                    ty: ValueType::Ref(Some("BuiltinActivation".into())),
+                    class_root: Some("BuiltinActivation".into()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(graph.startblock, activation.clone());
+        let count = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: activation.clone(),
+                    field: FieldDescriptor::new("run", Some("unrelated::BuiltinActivation".into()))
+                        .with_owner_declared_gc(Some(true)),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&count, ConcreteType::Signed);
+        let obj = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: activation.clone(),
+                    field: FieldDescriptor::new("w", Some("unrelated::BuiltinActivation".into()))
+                        .with_owner_declared_gc(Some(true)),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&obj, ConcreteType::GcRef);
+        // FieldRead is pure (`is_pure_op`): an unread dest is dropped.
+        graph.push_op_var(
+            graph.startblock,
+            OpKind::FieldWrite {
+                base: activation,
+                field: FieldDescriptor::new("sink", Some("unrelated::BuiltinActivation".into()))
+                    .with_owner_declared_gc(Some(true)),
+                value: LinkArg::Value(count),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(graph.startblock, Some(obj));
+
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed
+                .notes
+                .iter()
+                .all(|n| !n.detail.contains("int-kind fnptr")),
+            "non-fnptr fields must not rewrite as fnptr, notes={:?}",
+            transformed.notes
+        );
+        let reads: Vec<(String, ValueType)> = transformed
+            .graph
+            .block(transformed.graph.startblock)
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. } => Some((field.name.clone(), ty.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reads
+                .iter()
+                .any(|(name, ty)| name == "run" && *ty == ValueType::Int),
+            "integer field stays Int, got {reads:?}"
+        );
+        assert!(
+            reads
+                .iter()
+                .any(|(name, ty)| name == "w" && matches!(ty, ValueType::Ref(_))),
+            "GC-pointer field stays Ref, got {reads:?}"
         );
     }
 

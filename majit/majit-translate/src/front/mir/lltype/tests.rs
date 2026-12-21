@@ -11,11 +11,12 @@ use super::{
     no_tombstoned_leaves, payload_tuple_suffix, positional_aggregate_field_rows,
     raw_field_address_value_type, raw_ptr_pointee_is_non_adt_spelling, repeat_array_result_ty,
     shaped_array_parts, ty_is_raw_address, type_decl_is_closure_env,
-    tyref_aggregate_field_value_type, tyref_array_suffix, tyref_enum_payload_value_type,
-    tyref_fn_ptr_input_class_root, tyref_input_class_root, tyref_is_closure_env, tyref_is_cow_str,
-    tyref_is_gcref_spelling, tyref_is_niche_option, tyref_is_option_of_string_value,
-    tyref_is_ptr_to_int_cast_origin, tyref_is_raw_byte_ptr, tyref_is_raw_c_void_pp,
-    tyref_is_raw_c_void_ptr, tyref_is_raw_struct_value, tyref_is_string_family, tyref_is_void_zst,
+    tyref_aggregate_field_value_type, tyref_array_suffix, tyref_closure_env_borrowed_fn_ptr,
+    tyref_enum_payload_value_type, tyref_fn_ptr_input_class_root, tyref_input_class_root,
+    tyref_is_closure_env, tyref_is_cow_str, tyref_is_declared_fn_ptr, tyref_is_gcref_spelling,
+    tyref_is_niche_option, tyref_is_option_of_string_value, tyref_is_ptr_to_int_cast_origin,
+    tyref_is_raw_byte_ptr, tyref_is_raw_c_void_pp, tyref_is_raw_c_void_ptr,
+    tyref_is_raw_struct_value, tyref_is_string_family, tyref_is_void_zst,
     tyref_niche_option_gc_payload_spelling, tyref_positional_aggregate_root,
     tyref_ptr_pointee_is_vec, tyref_raw_ptr_to_classed_instance_spelling,
     tyref_ref_param_class_root, tyref_shaped_tuple_root, tyref_std_cell_class_root,
@@ -24782,6 +24783,205 @@ fn adt_field_read_peels_shared_borrow_of_usize_to_unsigned() {
         ),
         ValueType::Unsigned,
         "FORCE-attr rows for a closure-env capture match the Int-banked getfield"
+    );
+}
+
+/// GC-owner FieldRead of a `FnPtr` field is Int (`history.getkind` of
+/// `Ptr(FuncType)`). The intern path already paints that field Int; the
+/// place type is the owner `Ref(Some(name))` and must not keep Ref.
+#[test]
+fn adt_field_read_of_fn_ptr_on_gc_owner_is_int() {
+    let owner = struct_decl(
+        0,
+        ident_path(&["gateway", "BuiltinActivation"]),
+        serde_json::json!([
+            {
+                "name": "run",
+                "ty": unit_fn_ptr(),
+                "attr_info": null
+            },
+            {
+                "name": "name",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    let alias = type_decl_alias(1, &["gateway", "BuiltinActivationRunFn"], unit_fn_ptr());
+    let llbc = fixture_llbc_with_gctype(vec![owner, alias], &[0], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = std::collections::HashSet::<String>::new();
+    let place = TyRef::Other(
+        serde_json::json!({
+            "RawPtr": [adt_node(0), "Mut"]
+        })
+        .into(),
+    );
+    let field = TyRef::Other(unit_fn_ptr().into());
+    let alias_field = TyRef::Other(adt_node(1).into());
+    let declared = tyref_to_value_type(&place, &llbc);
+    assert!(
+        matches!(declared, ValueType::Ref(Some(_))),
+        "place_ty must be the GC owner pointer Ref(Some), got {declared:?}"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &place, &field, false, false, &llbc, tomb, &gc, &flavors, None
+        ),
+        ValueType::Int,
+        "FnPtr field of a GC owner is the function address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &place,
+            &alias_field,
+            false,
+            false,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Int,
+        "type alias of FnPtr peels to the same int-banked address"
+    );
+    assert!(
+        tyref_is_declared_fn_ptr(&field, &llbc),
+        "FnPtr field_ty is a declared function pointer"
+    );
+    assert!(
+        tyref_is_declared_fn_ptr(&alias_field, &llbc),
+        "FnPtr type alias is a declared function pointer"
+    );
+    let int_field =
+        TyRef::Other(serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}).into());
+    assert!(
+        !tyref_is_declared_fn_ptr(&int_field, &llbc),
+        "signed integer field is not a function pointer"
+    );
+}
+
+/// Closure-env capture of `&fn(..)` / `&Option<fn(..)>` is the function
+/// address (`history.getkind` of `Ptr(FuncType)` is `'int'`), and an
+/// ordinary struct's field of either type is a raw address too. Peels
+/// exactly one shared `&`; `&&fn` is declined.
+#[test]
+fn adt_field_read_peels_closure_env_borrowed_fn_ptr_to_int() {
+    let llbc = llbc_with_types("fixture", vec![option_enum(0)], vec![]);
+    let tomb = no_tombstoned_leaves();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let flavors = std::collections::HashSet::<String>::new();
+    let borrowed_fn = fixture_ty(serde_json::json!({
+        "Ref": [{"Erased": null}, unit_fn_ptr(), "Shared"]
+    }));
+    let borrowed_opt_fn = fixture_ty(serde_json::json!({
+        "Ref": [{"Erased": null}, option_adt_node(0, unit_fn_ptr()), "Shared"]
+    }));
+    let double_borrowed_fn = fixture_ty(serde_json::json!({
+        "Ref": [
+            {"Erased": null},
+            {"Ref": [{"Erased": null}, unit_fn_ptr(), "Shared"]},
+            "Shared"
+        ]
+    }));
+    let owned_fn = TyRef::Other(unit_fn_ptr().into());
+    assert!(
+        tyref_closure_env_borrowed_fn_ptr(&borrowed_fn, &llbc),
+        "&fn peels to a declared function pointer"
+    );
+    assert!(
+        tyref_closure_env_borrowed_fn_ptr(&borrowed_opt_fn, &llbc),
+        "&Option<fn> peels to a declared function pointer"
+    );
+    assert!(
+        !tyref_closure_env_borrowed_fn_ptr(&owned_fn, &llbc),
+        "an owned fn pointer is not a shared borrow"
+    );
+    assert!(
+        !tyref_closure_env_borrowed_fn_ptr(&double_borrowed_fn, &llbc),
+        "&&fn peels only one shared borrow"
+    );
+    assert!(
+        !tyref_is_declared_fn_ptr(&borrowed_fn, &llbc),
+        "&fn is not itself a declared function pointer"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &borrowed_fn,
+            &borrowed_fn,
+            false,
+            false,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Int,
+        "a borrow of a function pointer is a raw address in any owner"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &borrowed_opt_fn,
+            &borrowed_opt_fn,
+            false,
+            false,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Int,
+        "a borrow of a nullable function pointer is a raw address in any owner"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &borrowed_fn,
+            &borrowed_fn,
+            false,
+            true,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Int,
+        "a closure-env &fn capture is the function address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &borrowed_opt_fn,
+            &borrowed_opt_fn,
+            false,
+            true,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Int,
+        "a closure-env &Option<fn> capture is the function address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &double_borrowed_fn,
+            &double_borrowed_fn,
+            false,
+            true,
+            &llbc,
+            tomb,
+            &gc,
+            &flavors,
+            None
+        ),
+        ValueType::Ref(None),
+        "&&fn is not a declared function pointer after one peel"
     );
 }
 

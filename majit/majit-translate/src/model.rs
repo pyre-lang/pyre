@@ -1152,6 +1152,13 @@ pub struct FieldDescriptor {
     /// the offset is the access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scalar_word: Option<ScalarFieldWord>,
+    /// The field's declared type is a function pointer or `Option<fn>`
+    /// (`Ptr(FuncType)`). `history.getkind` of that pointer is `'int'`.
+    /// Set from the field's Charon type at the FieldRead
+    /// (`tyref_is_declared_fn_ptr`). Excluded from `PartialEq` / `Hash`
+    /// like `owner_declared_gc`.
+    #[serde(default)]
+    pub declared_fn_ptr: bool,
 }
 
 /// One word of an inline aggregate the field read does not load whole.
@@ -1216,6 +1223,7 @@ impl FieldDescriptor {
             owner_typeptr_hint: false,
             host_index: None,
             scalar_word: None,
+            declared_fn_ptr: false,
         }
     }
 
@@ -1287,6 +1295,13 @@ impl FieldDescriptor {
     /// Record the layout word of an opaque scalar field.
     pub fn with_scalar_word(mut self, word: ScalarFieldWord) -> Self {
         self.scalar_word = Some(word);
+        self
+    }
+
+    /// The field's declared type is a function pointer or `Option<fn>`.
+    /// `history.getkind` of `Ptr(FuncType)` is `'int'`.
+    pub fn with_declared_fn_ptr(mut self, declared_fn_ptr: bool) -> Self {
+        self.declared_fn_ptr = declared_fn_ptr;
         self
     }
 
