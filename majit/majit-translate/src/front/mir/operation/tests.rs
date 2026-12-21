@@ -1185,14 +1185,14 @@ fn signedness_retype_op_stamps_signed_concretetype() {
 fn raw_struct_ptr_lltype_keeps_quasi_rank_by_value() {
     use crate::model::ImmutableRank;
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Struct};
-    use crate::translator::rtyper::rclass::IR_QUASIIMMUTABLE;
+    use crate::translator::rtyper::rclass::{IR_QUASIIMMUTABLE, stamp_immutable_fields_by_value};
 
     let ranks = [("value".into(), ImmutableRank::QuasiImmutable)];
     let fields = vec![("value".into(), LowLevelType::Signed)];
     let mut a = Struct::registry_fields("Overlay", fields.clone(), GcKind::Raw);
     let mut b = Struct::registry_fields("Overlay", fields, GcKind::Raw);
-    super::stamp_raw_struct_immutable_fields(&mut a, &ranks);
-    super::stamp_raw_struct_immutable_fields(&mut b, &ranks);
+    stamp_immutable_fields_by_value(&mut a, &ranks);
+    stamp_immutable_fields_by_value(&mut b, &ranks);
     assert_eq!(a, b);
     assert_eq!(
         LowLevelType::Struct(Box::new(a.clone())),

@@ -142,6 +142,30 @@ pub fn ranking_from_immutable_rank(rank: crate::model::ImmutableRank) -> Immutab
     }
 }
 
+/// Overlay STRUCT is rebuilt per op and compared by value, so its
+/// `FieldListAccessor` ranking is carried by value. The registry STRUCT
+/// is also rebuilt per (owner, gckind) and compared by value.
+pub(crate) fn stamp_immutable_fields_by_value(
+    body: &mut Struct,
+    ranks: &[(String, crate::model::ImmutableRank)],
+) {
+    if ranks.is_empty() {
+        return;
+    }
+    let mut dict = indexmap::IndexMap::new();
+    for (fname, rank) in ranks {
+        let ranking = ranking_from_immutable_rank(*rank);
+        dict.insert(
+            ConstValue::byte_str(fname),
+            ConstValue::byte_str(ranking.name),
+        );
+    }
+    body._hints = frozendict::new(vec![(
+        "immutable_fields".into(),
+        ConstValue::Dict(std::sync::Arc::new(dict)),
+    )]);
+}
+
 impl ImmutableRanking {
     /// Look up an `IR_*` constant by `ImmutableRanking.name`.
     pub fn by_name(name: &str) -> Option<Self> {

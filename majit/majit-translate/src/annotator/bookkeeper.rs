@@ -1273,6 +1273,7 @@ fn owner_ll_container_with_gckind(
     };
     building.insert((name.to_string(), gckind), fwd.clone());
     let mut fields = Vec::with_capacity(rows.len());
+    let mut ranks = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if row.name.is_empty() {
             continue;
@@ -1288,14 +1289,25 @@ fn owner_ll_container_with_gckind(
             field_spelling_lltype(registry, layouts, &concrete, gckind, index, building)
         };
         fields.push((row.name.clone(), field_t));
+        if let Some(rank) = layout
+            .fields
+            .iter()
+            .find(|field| field.name == row.name)
+            .and_then(|field| field.rank)
+        {
+            ranks.push((row.name.clone(), rank));
+        }
     }
     if fields.is_empty() {
         building.remove(&(name.to_string(), gckind));
         return None;
     }
-    let st = crate::translator::rtyper::lltypesystem::lltype::Struct::registry_fields(
+    let mut st = crate::translator::rtyper::lltypesystem::lltype::Struct::registry_fields(
         name, fields, gckind,
     );
+    // The ranking `InstanceRepr._setup_immutable_field_list` initializes
+    // on `object_type`, read from the owner layout ranks.
+    crate::translator::rtyper::rclass::stamp_immutable_fields_by_value(&mut st, &ranks);
     fwd.r#become(LowLevelType::Struct(Box::new(st.clone())))
         .expect("registry struct gckind matches its ForwardReference");
     if cache {
@@ -12234,6 +12246,173 @@ mod tests {
             "ClassDesc.immutable_fields={:?}",
             desc.borrow().immutable_fields
         );
+    }
+
+    #[test]
+    fn owner_ll_container_stamps_layout_immutable_ranks() {
+        use crate::front::StructFieldRegistry;
+        use crate::model::ImmutableRank;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            GcKind, ImmutableField, LowLevelType,
+        };
+        use crate::translator::rtyper::rclass::{IR_IMMUTABLE, IR_QUASIIMMUTABLE};
+
+        let owner = "Q2RankedRegistryOwner";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([(
+            owner.to_string(),
+            Some(owner_id),
+        )]));
+
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.to_string(),
+            vec![
+                ("plain".into(), "i64".into()),
+                ("quasi".into(), "i64".into()),
+                ("scratch".into(), "i64".into()),
+            ],
+        );
+        let registry = Rc::new(registry);
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 24,
+                align: 8,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "plain".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: Some(ImmutableRank::Immutable),
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "quasi".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: Some(ImmutableRank::QuasiImmutable),
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "scratch".into(),
+                        offset: 16,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: RefCell::new(None),
+                ll_struct_by_args: RefCell::new(HashMap::new()),
+            },
+        );
+        let layouts = cc.struct_layouts_handle();
+        let mut building = HashMap::new();
+        let container =
+            owner_ll_container(&registry, &layouts, owner, &mut building).expect("STRUCT");
+        let LowLevelType::Struct(st) = container else {
+            panic!("registry owner is a Struct, got {container:?}");
+        };
+        assert_eq!(
+            st._immutable_field("plain"),
+            ImmutableField::Rank(IR_IMMUTABLE)
+        );
+        assert_eq!(
+            st._immutable_field("quasi"),
+            ImmutableField::Rank(IR_QUASIIMMUTABLE)
+        );
+        assert_eq!(st._immutable_field("scratch"), ImmutableField::False);
+    }
+
+    #[test]
+    fn owner_ll_container_uncached_gckind_rebuilds_equal_structs() {
+        use crate::front::StructFieldRegistry;
+        use crate::model::ImmutableRank;
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+
+        let owner = "Q2RankedRegistryOwnerUncached";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([(
+            owner.to_string(),
+            Some(owner_id),
+        )]));
+
+        let mut registry = StructFieldRegistry::default();
+        registry.fields.insert(
+            owner.to_string(),
+            vec![
+                ("plain".into(), "i64".into()),
+                ("quasi".into(), "i64".into()),
+                ("scratch".into(), "i64".into()),
+            ],
+        );
+        let registry = Rc::new(registry);
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 24,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "plain".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: Some(ImmutableRank::Immutable),
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "quasi".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: Some(ImmutableRank::QuasiImmutable),
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "scratch".into(),
+                        offset: 16,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: RefCell::new(None),
+                ll_struct_by_args: RefCell::new(HashMap::new()),
+            },
+        );
+        let layouts = cc.struct_layouts_handle();
+        let first = {
+            let mut building = HashMap::new();
+            owner_ll_container_with_gckind(&registry, &layouts, owner, GcKind::Gc, &mut building)
+                .expect("first rebuild")
+        };
+        let second = {
+            let mut building = HashMap::new();
+            owner_ll_container_with_gckind(&registry, &layouts, owner, GcKind::Gc, &mut building)
+                .expect("second rebuild")
+        };
+        let LowLevelType::Struct(first) = first else {
+            panic!("first rebuild is a Struct, got {first:?}");
+        };
+        let LowLevelType::Struct(second) = second else {
+            panic!("second rebuild is a Struct, got {second:?}");
+        };
+        assert_eq!(first, second);
     }
 
     #[test]
