@@ -11537,31 +11537,6 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
-    // PyPy installs the builtin `__len__` implementations through
-    // `use_special_method_shortcut`, so an exact builtin receiver enters its
-    // layout body without visiting the generic lookup/error arms.  Admit that
-    // execution path even when the body-wide safety scan sees a blocker on a
-    // different arm.  Suppressing the row restores the conservative scan and
-    // is the A/B proof that the generated descent, rather than a hand emitter,
-    // supplies the trace.
-    let builtin_len_call = receiver.is_none()
-        && r_args.len() == 3
-        && pyre_interpreter::builtins::is_builtin_len_function(callable);
-    let len_receiver = match arg_concretes.get(2) {
-        Some(ConcreteValue::Ref(obj)) if builtin_len_call => *obj,
-        _ => pyre_object::PY_NULL,
-    };
-    // The receivers the shortcut below does not reach are the ones whose
-    // length is a Python call rather than a layout read.  They fail the same
-    // body-wide scan for the same reason, and the descent cannot serve them
-    // either, so they take their own route into the resolved `__len__`.
-    if builtin_len_call
-        && let Some(inlined) = spec_gate(SpecFold::LenUserDunder, || {
-            try_walker_inline_len_dunder(ctx, op, code, dst, r_args[2], len_receiver)
-        })?
-    {
-        return Ok(Some(inlined));
-    }
     // Rewind point for a clean executed-path decline.  Nothing above this
     // line records IR or touches the heap cache, so cutting back to it leaves
     // the caller's trace exactly as the ordinary residual call found it.
@@ -21387,7 +21362,7 @@ pub(crate) fn prepare_walker_inline_index<Sym: WalkSym>(
     // helper section rather than re-entering a CALL that would run
     // `__index__` twice. `index_inline_sample_safe` is the remaining re-run
     // predicate. Other specializers (`try_walker_inline_type_call`,
-    // `..._property_get`, `..._property_set`, `..._subscr_getitem`) still
+    // `..._property_get`, `..._property_set`) still
     // decline `inline_subwalk`; this one is the nested `_index` those
     // CallStack arms exist for.
     if !ctx.is_authoritative_executor {
@@ -21594,11 +21569,10 @@ fn finish_index_after_inline(
     }
 }
 
-/// Length of the `args_w` GcArray word the residual trampoline of
-/// `get_and_call_function` carries. A zero word is the empty slice
-/// (`object_gcarray_slice`); that is the `DescrOperation.index` /
-/// `_index` call shape: `get_and_call_function(w_impl, w_obj)` — one
-/// receiver, zero extra args.
+/// Length of the `args_w` GcArray word `get_and_call_function` carries.
+/// A zero word is the empty slice (`object_gcarray_slice`): `_len` /
+/// `DescrOperation.index` call `get_and_call_function(w_impl, w_obj)` with
+/// one receiver and zero extra args.
 fn residual_args_w_len<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
     args_w: OpRef,
@@ -21617,247 +21591,6 @@ fn residual_args_w_len<Sym: WalkSym>(
     Some(pyre_object::gcarray_len(
         word as *const pyre_object::GcTypedArray,
     ))
-}
-
-/// Inline `obj[key]` into the receiver type's Python `__getitem__`.
-///
-/// `descroperation.py DescrOperation.getitem` resolves `__getitem__`
-/// on the receiver's type and calls it; PyPy traces through that call and
-/// inlines the body.  pyre lowers BINARY_SUBSCR to one `binary_op` residual,
-/// and `try_walker_specialize_subscr` only recognizes the canonical tuple and
-/// exact-`list[int]` storage shapes — so a user `__getitem__` never reaches the
-/// inline plumbing at all and runs as a fresh interpreter frame behind a
-/// `CALL_MAY_FORCE` on every iteration.  This route closes that gap: pin the
-/// receiver class + version tag so the MRO lookup const-folds, then enter the
-/// resolved-callee inline with the receiver as `self`.
-///
-/// The gate is `getitem_fast_path`, which admits exactly the receivers whose
-/// subscript the type's own MRO owns — a user instance, or a builtin sequence
-/// layout that overrides `__getitem__`.  A callee owning a loop header is
-/// declined for the reason [`callee_body_owns_loop_header`] documents.  Unlike
-/// the property folds this admits a branching, raising body: `__getitem__`
-/// raising `IndexError` at the end of a sequence is the shape worth inlining,
-/// not an edge case.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_walker_inline_subscr_getitem<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op: &DecodedOp,
-    code: &[u8],
-    r_args: &[OpRef],
-    dst: usize,
-    dst_bank: char,
-) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    if !ctx.is_authoritative_executor || dst_bank != 'r' || ctx.fbw_mode.inline_subwalk {
-        return Ok(None);
-    }
-    // `binary_op_fn(obj, key, tag)` — the two Ref operands are the whole
-    // subscript; the operator tag rides the Int list.
-    let [obj, key] = r_args else {
-        return Ok(None);
-    };
-    let (obj, key) = (*obj, *key);
-    let (Some(concrete_obj), Some(concrete_key)) = (
-        walker_concrete_ref_object(ctx, obj),
-        walker_concrete_ref_object(ctx, key),
-    ) else {
-        return Ok(None);
-    };
-    let Some((w_type, version_tag, w_getitem, attr_cell)) =
-        (unsafe { pyre_interpreter::baseobjspace::getitem_fast_path(concrete_obj) })
-    else {
-        return Ok(None);
-    };
-    // Null unless the namespace entry is an `ObjectMutableCell`, which is what
-    // a rebound `__getitem__` leaves behind.  Baking the method on the version
-    // tag alone would keep calling the function the first store installed.
-    let cell_guard = (!attr_cell.is_null()).then_some((attr_cell, w_getitem));
-    let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(w_getitem) })
-    else {
-        return Ok(None);
-    };
-    // `__getitem__(self, key)` — any other arity is a shape
-    // `get_and_call_function` would reject before the body runs.
-    if nparams != 2 {
-        return Ok(None);
-    }
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if body_facts.owns_loop_header {
-        return Ok(None);
-    }
-
-    // `[__getitem__, <self-placeholder>, obj, key]`: the method-form call
-    // header the inline plumbing expects, then the two positional args.
-    let arg_concretes = vec![
-        ConcreteValue::Ref(w_getitem),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_obj),
-        ConcreteValue::Ref(concrete_key),
-    ];
-    let getitem_const = ctx.trace_ctx.const_ref(w_getitem as i64);
-    try_walker_inline_resolved_user_call(
-        ctx,
-        op,
-        code,
-        dst_bank,
-        dst,
-        w_getitem,
-        getitem_const,
-        w_getitem,
-        arg_concretes,
-        vec![obj, key],
-        vec![
-            ConcreteValue::Ref(concrete_obj),
-            ConcreteValue::Ref(concrete_key),
-        ],
-        None,
-        w_code,
-        nparams,
-        has_closure,
-        Some((obj, concrete_obj, w_type, version_tag, cell_guard)),
-        None,
-        // `entry_is_call_boundary`. What decides it is whether the abort
-        // can name this entry as a resume coordinate, not whether the entry
-        // is spelled CALL. `__getitem__` has no reflected half, so no body
-        // reached here can answer `NotImplemented` and demand its descent
-        // be taken back.
-        binop_rewind_enabled(),
-        false,
-        None,
-    )
-}
-
-/// Inline `len(obj)` into the receiver type's Python `__len__`.
-///
-/// `descroperation.py _len` resolves `__len__` on the receiver's type and
-/// calls it; `len` then runs `space.index` over the answer and checks it with
-/// `_check_len_result`.  pyre reaches that whole chain through the generated
-/// `space.len` wrapper, and the wrapper's generic lookup and error arms carry
-/// un-lowered helper calls, so the body-wide descent scan refuses the descent
-/// and every `len(obj)` over a user instance runs as a fresh interpreter frame
-/// behind a `CALL_MAY_FORCE`.
-/// The generated builtin wrapper is admitted by executing its selected
-/// path; this route is for receivers whose length really is a Python call.
-///
-/// The gate is `len_fast_path`, which admits exactly the receivers `_len`
-/// dispatches a method for — a user instance, or a builtin subclass overriding
-/// `__len__`.  Pinning the receiver's class and version tag is what makes that
-/// MRO answer constant for the trace, and the inline plumbing owes those
-/// guards the way the subscript route does.
-///
-/// Neither check around the call is dropped, on EITHER exit.  On the traced
-/// path an exact nonnegative machine int makes `space.index` the identity and
-/// `_check_len_result`'s nonnegative test is a guard; every other box records
-/// the tail residual `bh_len_tail` (`descroperation.py` `len` after `_len`:
-/// `index` then `_check_len_result`). On the deopt path the same
-/// `OperatorTail::Len` is the resume level that runs
-/// `baseobjspace::len_result_tail` for real.  Without the second half the
-/// first is decoration: a guard inside the inlined body returns the callee's
-/// raw box straight into `len`'s result register
-/// (`crate::operator_continuation`).
-#[allow(clippy::too_many_arguments)]
-fn try_walker_inline_len_dunder<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op: &DecodedOp,
-    code: &[u8],
-    dst: usize,
-    receiver_op: OpRef,
-    concrete_receiver: pyre_object::PyObjectRef,
-) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
-    let Some((w_type, version_tag, w_len, attr_cell)) =
-        (unsafe { pyre_interpreter::baseobjspace::len_fast_path(concrete_receiver) })
-    else {
-        return Ok(None);
-    };
-    // A rebound `__len__` leaves an `ObjectMutableCell` in the namespace; the
-    // version tag does not move when the next store updates it in place, so the
-    // payload is promoted rather than baked.  See the `__getitem__` route.
-    let cell_guard = (!attr_cell.is_null()).then_some((attr_cell, w_len));
-    let Some((w_code, nparams, has_closure)) = (unsafe { resolve_inlinable_callee(w_len) }) else {
-        return Ok(None);
-    };
-    // `__len__(self)` — any other arity is a shape `get_and_call_function`
-    // would reject before the body runs.
-    if nparams != 1 {
-        return Ok(None);
-    }
-    // Decided once per callee on its jitcode payload; `None` means no body or
-    // descr pool, which this route declines on either way.
-    let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
-        return Ok(None);
-    };
-    if body_facts.owns_loop_header {
-        return Ok(None);
-    }
-    // `capture_resumedata` (`pyjitpl.py`) needs the tail image before the
-    // call is entered. A later latch failure would replay `__len__`.
-    if !super::residual_call::operator_tail_resume_image_capturable(
-        ctx,
-        crate::operator_continuation::OperatorTail::Len,
-        None,
-    ) {
-        return Ok(None);
-    }
-
-    // `[__len__, <self-placeholder>, obj]`: the method-form call header the
-    // inline plumbing expects, then the one positional argument.
-    let arg_concretes = vec![
-        ConcreteValue::Ref(w_len),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_receiver),
-    ];
-    let len_const = ctx.trace_ctx.const_ref(w_len as i64);
-    let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    let inlined = try_walker_inline_resolved_user_call_inner(
-        ctx,
-        op,
-        code,
-        'r',
-        dst,
-        w_len,
-        len_const,
-        w_len,
-        arg_concretes,
-        vec![receiver_op],
-        vec![ConcreteValue::Ref(concrete_receiver)],
-        None,
-        w_code,
-        nparams,
-        has_closure,
-        Some((
-            receiver_op,
-            concrete_receiver,
-            w_type,
-            version_tag,
-            cell_guard,
-        )),
-        None,
-        // The entry is a Python CALL of its own, which is what the abort
-        // rewind names.
-        true,
-        false,
-        None,
-        None,
-        false,
-        false,
-        None,
-        Some(crate::operator_continuation::OperatorTail::Len),
-        None,
-        Vec::new(),
-        None,
-        None,
-        false,
-    )?;
-    // A residual the tail recorder refused declines from inside the call
-    // above after the body has been walked. Cut that emission back so the
-    // caller's residual runs the operator itself.
-    if inlined.is_none() {
-        cut_declined_subwalk(ctx, pre_fold_pos);
-    }
-    Ok(inlined)
 }
 
 /// Latch caller + operator tail after the dunder has returned, then abort.
@@ -22473,8 +22206,7 @@ pub(crate) fn try_walker_specialize_instance_next<Sym: WalkSym>(
     let Some(body_facts) = sub_jitcode_body_facts_for_code(w_code) else {
         return Ok(None);
     };
-    // Admit a raising `__next__` the way `try_walker_inline_subscr_getitem`
-    // admits a raising `__getitem__`: StopIteration at the end of the
+    // Admit a raising `__next__`: StopIteration at the end of the
     // iterator is the shape worth inlining.  A callee that owns a portal
     // loop header is still declined — that body is a trace of its own.
     if body_facts.owns_loop_header {
@@ -34104,6 +33836,11 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
             // args_w)` then `w_descr.funccall(w_obj, *args_w)`. Calldescr
             // `rrrr`. Positionals are `w_obj` plus the `args_w` `GcArray`;
             // the count is `1 + len(args_w)`, never guessed from `nparams`.
+            // `w_obj` is the receiver: user instances carry a static layout
+            // vtable on `ob_type` (`W_ObjectObject` / `INSTANCE_USER_TYPE`),
+            // so `walker_ref_is_python_object` (which asks `is_type` of that
+            // word) is the GcArray-length filter, not a receiver check.
+            // `w_type` is already the Python class.
             if rest.len() != 3 {
                 return None;
             }
@@ -34112,7 +33849,7 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
             let args_op = rest[2];
             let obj = walker_concrete_ref_object(ctx, obj_op)?;
             let ty = walker_concrete_ref_object(ctx, type_op)?;
-            if !walker_ref_is_python_object(obj) || !unsafe { pyre_object::is_type(ty) } {
+            if !unsafe { pyre_object::is_type(ty) } {
                 return None;
             }
             let (extra_ops, extra_concretes) = unpack_get_and_call_extra_args(ctx, args_op)?;
@@ -34134,9 +33871,11 @@ pub(crate) fn extract_helper_reached_funccall_args<Sym: WalkSym>(
 ///
 /// `descroperation.py` `get_and_call_function` calls
 /// `w_descr.funccall(w_obj, *args_w)`, so the extras are the concrete
-/// `args_w` `GcArray` length — a null pointer is length 0. The length is
-/// not taken from callee `nparams`: a 1-parameter function with a
-/// non-empty `args_w` must decline so `Function.funccall` can raise
+/// `args_w` `GcArray` length. An empty `&[]` is a zero word
+/// (`object_gcarray_slice`); `walker_concrete_ref_object` rejects null, so
+/// that length is the box word (`residual_args_w_len`). The length is not
+/// taken from callee `nparams`: a 1-parameter function with a non-empty
+/// `args_w` must decline so `Function.funccall` can raise
 /// (`function.py` `Function.funccall`, `pyjitpl.py` `MIFrame.perform_call`).
 fn unpack_get_and_call_extra_args<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -34149,10 +33888,10 @@ fn unpack_get_and_call_extra_args<Sym: WalkSym>(
     if let Some(len) = helper_funccall_gcarray_len(ctx, args_op) {
         return unpack_helper_funccall_gcarray(ctx, args_op, len);
     }
+    if residual_args_w_len(ctx, args_op) == Some(0) {
+        return Some((Vec::new(), Vec::new()));
+    }
     if let Some(args_obj) = walker_concrete_ref_object(ctx, args_op) {
-        if args_obj.is_null() {
-            return Some((Vec::new(), Vec::new()));
-        }
         if walker_ref_is_python_object(args_obj) {
             return None;
         }
@@ -34409,21 +34148,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
             pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
             Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
         );
-        // A receiver whose own type owns `__getitem__` resolves to a Python
-        // body.  Residual BINARY_OP admitted it here; flatten now lowers
-        // BINARY to an `inline_call` of the helper, so the residual gate no
-        // longer sees the subscript at all -- the same move the forward-dunder
-        // admission below had to be re-run for, and the storage folds around
-        // it are for builtin containers this declines.
-        if is_subscr
-            && let Ok(setup) = inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
-                try_walker_inline_subscr_getitem(ctx, op, code, &args, dst, dst_bank)
-            })?
-        {
-            return Ok(inlined);
-        }
         if is_subscr {
             match spec_gate(SpecFold::Subscr, || {
                 super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)
@@ -34713,20 +34437,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         )
     {
         let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-        // A receiver whose own type owns `__getitem__` resolves to a Python
-        // body.  Residual BINARY_OP admitted it; this lowering replaced that
-        // gate, so the route has to be re-run here the way the forward-dunder
-        // admission below is.  The storage folds after it are for builtin
-        // containers, which this declines.
-        if let Ok(setup) =
-            inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
-            && let Some(_) = setup.descr.as_call_descr()
-            && let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
-                try_walker_inline_subscr_getitem(ctx, op, code, &ref_args, dst, dst_bank)
-            })?
-        {
-            return Ok(inlined);
-        }
         // Residual BINARY_OP runs the full tuple/str/list/dict fold.
         // Flatten must not keep only list-int: `t[i]` / `s[i]` would
         // residualize (`pure_tupleload`, `str_subscr_hot`).  Identify

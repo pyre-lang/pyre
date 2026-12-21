@@ -40,7 +40,8 @@ impl<'a> Lowering<'a> {
         }
         // An erased bracket published nothing, so there is nothing to rewind.
         if let PlaceKind::Local(local) = place.kind
-            && self.root_bracket.is_erased_scope(local as usize)
+            && (self.root_bracket.is_erased_scope(local as usize)
+                || self.root_bracket.is_erased_alias(local as usize))
         {
             return true;
         }
@@ -94,6 +95,13 @@ impl<'a> Lowering<'a> {
     ) -> Result<bool, LowerError> {
         if drop_place_is_object_lock_guard(place, self.llbc) {
             self.emit_one_word_guard_release(mir_bb, place, OBJECT_LOCK_RELEASE_PATH)?;
+            return Ok(true);
+        }
+        // `Some(push_roots())`: the Option holder is an alias of the erased
+        // opener. Dropping it rewinds nothing.
+        if let PlaceKind::Local(local) = place.kind
+            && self.root_bracket.is_erased_alias(local as usize)
+        {
             return Ok(true);
         }
         // The guard type, not the glue FunId: an importer's Opaque
@@ -206,7 +214,9 @@ impl<'a> Lowering<'a> {
             if self.root_scope_moved_locals.contains(local as usize) {
                 return Ok(true);
             }
-            if self.root_bracket.is_erased_scope(local as usize) {
+            if self.root_bracket.is_erased_scope(local as usize)
+                || self.root_bracket.is_erased_alias(local as usize)
+            {
                 return Ok(true);
             }
         }
@@ -301,6 +311,7 @@ impl<'a> Lowering<'a> {
         if let PlaceKind::Local(local) = place.kind {
             if self.root_scope_moved_locals.contains(local as usize)
                 || self.root_bracket.is_erased_scope(local as usize)
+                || self.root_bracket.is_erased_alias(local as usize)
             {
                 return true;
             }
@@ -535,6 +546,22 @@ impl<'a> Lowering<'a> {
             {
                 None
             }
+            "normalize_moved" | "normalize_roots_moved" if receiver_scope.is_some() => {
+                // Erased pins are SSA values the jitframe gcmap already
+                // roots; nothing on the shadow stack moved. The bool
+                // twins of `normalize` / `normalize_roots` (`Leaf::NormalizeMoved`)
+                // therefore answer false, and a rebuild guarded on the
+                // flag is dead.
+                let bb_id = self.emit_bb(mir_bb);
+                let var = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(var.clone()),
+                    kind: OpKind::ConstBool(false),
+                });
+                Some(var)
+            }
             "shadow_stack_copy_range" | "shadow_stack_copy_range_into_vec"
                 if receiver_scope.is_some() =>
             {
@@ -619,6 +646,43 @@ impl<'a> Lowering<'a> {
                         result: Some(index.clone()),
                         kind: OpKind::ConstInt(k as i64),
                     });
+                    let loaded = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                        result: Some(loaded.clone()),
+                        kind: OpKind::ArrayRead {
+                            base: src,
+                            index,
+                            item_ty: ValueType::Ref(None),
+                            array_type_id: Some(OBJECT_REF_GCARRAY_TYPE_ID.to_string()),
+                            array: None,
+                            nolength: false,
+                            gckind: crate::model::ArrayGcKind::Gc,
+                            pure: false,
+                        },
+                    });
+                    Some(loaded)
+                } else if let Some((slice, index_local)) =
+                    self.root_bracket.slice_get_runtime_answer(mir_bb)
+                {
+                    let src = self.local_var[slice]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: erased slice get reads unbound local {slice}"
+                            ))
+                        })?
+                        .one()?;
+                    let index = self.local_var[index_local]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LowerError::Unsupported(format!(
+                                "bb{mir_bb}: erased slice get reads unbound index local {index_local}"
+                            ))
+                        })?
+                        .one()?;
+                    let bb_id = self.emit_bb(mir_bb);
                     let loaded = self
                         .graph
                         .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -2349,6 +2413,10 @@ pub(in crate::front::mir) struct RootBracketPlan {
     /// `get(base + k)` of a `pin_roots` of an incoming `&[PyObjectRef]`.
     /// `(block, slice local, k)`, answered with `getarrayitem`.
     pub(in crate::front::mir) slice_gets: Vec<(usize, usize, u64)>,
+    /// `get(root_base + ordered.len() + i)` of leftover `publish(args)`:
+    /// `(block, slice local, index local)`, answered with `getarrayitem`
+    /// of that runtime index.
+    pub(in crate::front::mir) slice_gets_runtime: Vec<(usize, usize, usize)>,
     /// `shadow_stack_copy_range(base + k, dest)` of that same pin.
     /// `(block, slice local, k)`, rewritten as a copy from the live list.
     pub(in crate::front::mir) slice_copies: Vec<(usize, usize, u64)>,
@@ -2371,6 +2439,15 @@ impl RootBracketPlan {
         self.enabled && self.scopes.contains(local)
     }
 
+    /// `Some(push_roots())` stores the guard in this Option local, recorded
+    /// as an alias of the erased opener. The holder binds no Variable.
+    pub(in crate::front::mir) fn is_erased_alias(&self, local: usize) -> bool {
+        self.aliases
+            .get(&local)
+            .copied()
+            .is_some_and(|scope| self.is_erased_scope(scope))
+    }
+
     /// The pinned local an erased `get` in `mir_bb` answers with.
     pub(in crate::front::mir) fn get_answer(&self, mir_bb: usize) -> Option<usize> {
         self.get_sites
@@ -2385,6 +2462,17 @@ impl RootBracketPlan {
             .iter()
             .find(|(bb, _, _)| *bb == mir_bb)
             .map(|(_, slice, k)| (*slice, *k))
+    }
+
+    /// The incoming list and runtime index an erased leftover `get` answers.
+    pub(in crate::front::mir) fn slice_get_runtime_answer(
+        &self,
+        mir_bb: usize,
+    ) -> Option<(usize, usize)> {
+        self.slice_gets_runtime
+            .iter()
+            .find(|(bb, _, _)| *bb == mir_bb)
+            .map(|(_, slice, index)| (*slice, *index))
     }
 
     /// The incoming list and start an erased `shadow_stack_copy_range` in
@@ -2412,6 +2500,7 @@ impl RootBracketPlan {
         self.base_results.contains_key(&dest_local)
             && (!self.get_sites.is_empty()
                 || !self.slice_gets.is_empty()
+                || !self.slice_gets_runtime.is_empty()
                 || !self.slice_copies.is_empty())
     }
 
@@ -2872,13 +2961,18 @@ impl<'a> RootStackAnalyzer<'a> {
     }
 
     /// The body's own result: some call it makes outside every bracket it
-    /// opens and closes itself can change the root stack.
+    /// opens and closes itself can change the root stack, or a call inside
+    /// such a bracket can read or write a slot this body did not publish
+    /// (`graphanalyze.py BoolGraphAnalyzer`).
     ///
-    /// A call inside such a bracket is not visited at all.  Its answer would
-    /// not reach this body's result, and `DependencyTracker` merges every
-    /// cycle it walks on the premise that each edge joins the callee's result
-    /// into the caller's: a cycle closed through a covered call would then
-    /// share one answer with graphs that cannot observe it.
+    /// A non-root-api call inside such a bracket is not visited at all.  Its
+    /// depth effect would not reach this body's result — the close truncates
+    /// to the opener's length — and `DependencyTracker` merges every cycle it
+    /// walks on the premise that each edge joins the callee's result into the
+    /// caller's: a cycle closed through a covered call would then share one
+    /// answer with graphs that cannot observe it.  A root-api get/set/copy
+    /// of an index this body did not publish is charged: that is a slot the
+    /// caller still owns.
     pub(in crate::front::mir) fn analyze_body(
         &self,
         body: &Unstructured,
@@ -2888,14 +2982,35 @@ impl<'a> RootStackAnalyzer<'a> {
         let owned = owned_root_scopes(self.llbc, body, &name_of, &|reg| {
             self.call_returns_owned_scope(reg)
         });
-        let covered = owned.covered_blocks(self.llbc, body, &name_of);
+        let must = owned.covered_blocks(self.llbc, body, &name_of);
+        let may = owned.reachable_inside_blocks(self.llbc, body, &name_of);
+        let published = owned_published_index_locals(self.llbc, body, &owned, &name_of);
+        let holder_locals: bit_set::BitSet = owned
+            .opener
+            .keys()
+            .filter_map(|&scope| option_some_holder_of_guard(body, scope))
+            .collect();
+        let closes_owned =
+            |local: usize| owned.opener.contains_key(&local) || holder_locals.contains(local);
         let forward_blocks = forward_reachable_mask(self.llbc, body);
         for (bb_idx, bb) in body.body().iter().enumerate() {
             if !forward_blocks[bb_idx] {
                 continue;
             }
-            if covered.contains(bb_idx) {
-                continue;
+            let in_must = must.contains(bb_idx);
+            let in_may = may.contains(bb_idx);
+            if in_must || in_may {
+                if covered_block_reads_unpublished_slot(self.llbc, bb, &name_of, &published) {
+                    return true;
+                }
+                // Dominated covering is truncated by this body's close.
+                // Reachable-inside covering also swallows this body's own
+                // root-api (the user-arm of `Some(push_roots())` after a
+                // join). A non-root-api call that is only MAY-covered can
+                // still run when the Option is None, so it is charged.
+                if in_must || call_is_root_stack_api(self.llbc, bb, &name_of) {
+                    continue;
+                }
             }
             let mut touches = bb
                 .statements
@@ -2910,8 +3025,10 @@ impl<'a> RootStackAnalyzer<'a> {
                     Ok(TermKind::Call { call, .. }) => {
                         // An explicit `drop` of a bracket this body opened is
                         // its close, the same balance a `Drop` terminator is.
+                        // `Some(push_roots())` stores the guard in the Option;
+                        // dropping that holder is the same close.
                         if explicit_drop_guard_local(bb, self.llbc, &name_of)
-                            .is_some_and(|local| owned.opener.contains_key(&local))
+                            .is_some_and(|local| closes_owned(local))
                         {
                             false
                         } else {
@@ -2935,7 +3052,7 @@ impl<'a> RootStackAnalyzer<'a> {
                     Ok(TermKind::Drop { place, fn_ptr, .. }) => {
                         let owned_local = matches!(place.kind, PlaceKind::Local(l) if {
                             let local = l as usize;
-                            owned.opener.contains_key(&local)
+                            closes_owned(local)
                                 || explicit_drop_temp_of_owned_guard(
                                     body,
                                     self.llbc,
@@ -2955,6 +3072,20 @@ impl<'a> RootStackAnalyzer<'a> {
         }
         false
     }
+}
+
+fn call_is_root_stack_api(
+    llbc: &Llbc,
+    bb: &majit_charon_reader::ullbc::BasicBlock,
+    name_of: &impl Fn(&RegularCall) -> Option<String>,
+) -> bool {
+    let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+        return false;
+    };
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    name_of(reg).is_some_and(|path| path.split("::").any(|s| s == ROOT_SCOPE_MODULE))
 }
 
 /// Root-stack API calls that leave the stack's depth alone and name no slot
@@ -2982,6 +3113,7 @@ pub(in crate::front::mir) fn root_stack_api_is_neutral(path: &str) -> bool {
                     | "shadow_stack_get"
                     | "shadow_stack_set"
                     | "shadow_stack_copy_range"
+                    | "shadow_stack_copy_range_into_vec"
                     | "get"
                     | "set"
                     | "take"
@@ -2989,6 +3121,7 @@ pub(in crate::front::mir) fn root_stack_api_is_neutral(path: &str) -> bool {
                     | "normalize"
                     | "normalize_moved"
                     | "normalize_roots"
+                    | "normalize_roots_moved"
                     | "gcarray_ref_items"
                     | "mark_prebuilt_roots_dirty"
                     | "prebuilt_roots_dirty"
@@ -3128,7 +3261,11 @@ pub(in crate::front::mir) fn owned_root_scopes(
         };
         let dest = dest as usize;
         if moved.contains(dest) && !explicit_drop_is_the_only_move(body, llbc, name_of, dest) {
-            continue;
+            // `if user { Some(push_roots()) } else { None }`: the dest is
+            // moved into the Option, and the Option drop is this body's close.
+            if option_some_holder_of_guard(body, dest).is_none() {
+                continue;
+            }
         }
         if opener.insert(dest, bb_idx).is_some() {
             twice.insert(dest);
@@ -3272,18 +3409,23 @@ impl OwnedRootScopes {
         let dom = block_dominators(llbc, body);
         let forward_blocks = forward_reachable_mask(llbc, body);
         for (&scope, &open_bb) in &self.opener {
+            let holder = option_some_holder_of_guard(body, scope);
             let drops: Vec<usize> = body
                 .body()
                 .iter()
                 .enumerate()
                 .filter(|(bb_idx, bb)| {
-                    forward_blocks[*bb_idx]
-                        && (bb
-                            .term_ref(llbc)
-                            .ok()
-                            .and_then(|term| term_dropped_local(term, name_of))
-                            == Some(scope as u64)
-                            || explicit_drop_guard_local(bb, llbc, name_of) == Some(scope))
+                    if !forward_blocks[*bb_idx] {
+                        return false;
+                    }
+                    let dropped = bb
+                        .term_ref(llbc)
+                        .ok()
+                        .and_then(|term| term_dropped_local(term, name_of))
+                        .map(|local| local as usize);
+                    let explicit = explicit_drop_guard_local(bb, llbc, name_of);
+                    option_wrapped_close_local(scope, holder, dropped)
+                        || option_wrapped_close_local(scope, holder, explicit)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -3312,6 +3454,318 @@ impl OwnedRootScopes {
             }
         }
         covered
+    }
+
+    /// Blocks reachable from an opener without passing that bracket's close.
+    ///
+    /// Dominator covering misses the user-arm of
+    /// `if user { Some(push_roots()) }` when a later `if user` joins through
+    /// the `None` arm: those blocks are not dominated by the opener. They
+    /// are still inside the live Option, and the Option drop truncates them.
+    pub(in crate::front::mir) fn reachable_inside_blocks(
+        &self,
+        llbc: &Llbc,
+        body: &Unstructured,
+        name_of: &impl Fn(&RegularCall) -> Option<String>,
+    ) -> bit_set::BitSet {
+        let mut covered = bit_set::BitSet::new();
+        if self.opener.is_empty() {
+            return covered;
+        }
+        let forward_blocks = forward_reachable_mask(llbc, body);
+        for (&scope, &open_bb) in &self.opener {
+            let holder = option_some_holder_of_guard(body, scope);
+            let is_close = |bb: usize| {
+                let bb_ref = &body.body()[bb];
+                let dropped = bb_ref
+                    .term_ref(llbc)
+                    .ok()
+                    .and_then(|term| term_dropped_local(term, name_of))
+                    .map(|local| local as usize);
+                let explicit = explicit_drop_guard_local(bb_ref, llbc, name_of);
+                option_wrapped_close_local(scope, holder, dropped)
+                    || option_wrapped_close_local(scope, holder, explicit)
+            };
+            let mut work: Vec<usize> = block_successors(llbc, body, open_bb);
+            let mut seen = bit_set::BitSet::new();
+            while let Some(bb) = work.pop() {
+                if bb == open_bb || !forward_blocks.get(bb).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !seen.insert(bb) {
+                    continue;
+                }
+                if is_close(bb) {
+                    continue;
+                }
+                covered.insert(bb);
+                work.extend(block_successors(llbc, body, bb));
+            }
+        }
+        covered
+    }
+}
+
+/// Slot-index locals this body published on a bracket it opened: `base()`,
+/// `pin_roots` / `publish` dests, `shadow_stack_len`, and copies / `+ k`
+/// of those. A get/set/copy of any other index is a slot the caller still
+/// owns (`BoolGraphAnalyzer` "read or write a slot it did not publish").
+pub(in crate::front::mir) fn owned_published_index_locals(
+    llbc: &Llbc,
+    body: &Unstructured,
+    owned: &OwnedRootScopes,
+    name_of: &impl Fn(&RegularCall) -> Option<String>,
+) -> bit_set::BitSet {
+    let mut aliases: std::collections::HashMap<usize, usize> =
+        owned.opener.keys().map(|&scope| (scope, scope)).collect();
+    let forward_blocks = forward_reachable_mask(llbc, body);
+    for bb in body.body() {
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(place, Rvalue::Ref { place: src, .. })) = stmt.stmt_kind_ref()
+            else {
+                continue;
+            };
+            if let (PlaceKind::Local(dest), PlaceKind::Local(from)) = (&place.kind, &src.kind)
+                && aliases.contains_key(&(*from as usize))
+            {
+                aliases.insert(*dest as usize, *from as usize);
+            }
+        }
+    }
+    let mut indexes = bit_set::BitSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+                && let CallFunc::Regular(reg) = &call.func
+                && let Some(path) = name_of(reg)
+                && path.split("::").any(|s| s == ROOT_SCOPE_MODULE)
+                && let PlaceKind::Local(dest) = call.dest.kind
+            {
+                let dest = dest as usize;
+                let leaf = path.rsplit("::").next().unwrap_or("");
+                let receiver_owned = operand_local(call.args.first())
+                    .is_some_and(|recv| aliases.contains_key(&recv));
+                let published_dest = matches!(
+                    leaf,
+                    "base"
+                        | "pin_root"
+                        | "pin_roots"
+                        | "publish"
+                        | "publish_roots"
+                        | "shadow_stack_len"
+                ) && (receiver_owned
+                    || matches!(
+                        leaf,
+                        "pin_root" | "pin_roots" | "publish_roots" | "shadow_stack_len"
+                    ) && (call.args.len() <= 1));
+                if published_dest && indexes.insert(dest) {
+                    changed = true;
+                }
+            }
+            for stmt in &bb.statements {
+                match stmt.stmt_kind_ref() {
+                    Ok(StmtKind::Assign(
+                        place,
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _),
+                    )) => {
+                        if let PlaceKind::Local(dest) = place.kind {
+                            let from = match &src.kind {
+                                PlaceKind::Local(from) => Some(*from as usize),
+                                _ => checked_sum_field_local(src, 0),
+                            };
+                            if from.is_some_and(|from| indexes.contains(from))
+                                && indexes.insert(dest as usize)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    Ok(StmtKind::Assign(place, Rvalue::BinaryOp(op, lhs, _)))
+                        if root_slot_arith(op).is_some() =>
+                    {
+                        if let PlaceKind::Local(dest) = place.kind
+                            && operand_local(Some(&lhs)).is_some_and(|src| indexes.contains(src))
+                            && indexes.insert(dest as usize)
+                        {
+                            changed = true;
+                        }
+                    }
+                    Ok(StmtKind::Assign(place, Rvalue::Cast(_, op, _))) => {
+                        if let PlaceKind::Local(dest) = place.kind
+                            && operand_local(Some(&op)).is_some_and(|src| indexes.contains(src))
+                            && indexes.insert(dest as usize)
+                        {
+                            changed = true;
+                        }
+                    }
+                    Ok(StmtKind::Assign(place, Rvalue::UnaryOp(kind, op)))
+                        if unary_op_is_cast(kind) =>
+                    {
+                        if let PlaceKind::Local(dest) = place.kind
+                            && operand_local(Some(&op)).is_some_and(|src| indexes.contains(src))
+                            && indexes.insert(dest as usize)
+                        {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    indexes
+}
+
+fn root_api_slot_index_operand<'a>(leaf: &str, args: &'a [Operand]) -> Option<&'a Operand> {
+    match leaf {
+        "get" | "set" => args.get(1),
+        "shadow_stack_get"
+        | "shadow_stack_set"
+        | "shadow_stack_copy_range"
+        | "shadow_stack_copy_range_into_vec" => args.first(),
+        _ => None,
+    }
+}
+
+pub(in crate::front::mir) fn covered_block_reads_unpublished_slot(
+    llbc: &Llbc,
+    bb: &majit_charon_reader::ullbc::BasicBlock,
+    name_of: &impl Fn(&RegularCall) -> Option<String>,
+    published: &bit_set::BitSet,
+) -> bool {
+    let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+        return false;
+    };
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let Some(path) = name_of(reg) else {
+        return false;
+    };
+    if !path.split("::").any(|s| s == ROOT_SCOPE_MODULE) {
+        return false;
+    }
+    let leaf = path.rsplit("::").next().unwrap_or("");
+    let Some(index) = root_api_slot_index_operand(leaf, &call.args) else {
+        return false;
+    };
+    let local = operand_local(Some(index)).or_else(|| match index {
+        Operand::Copy(place) | Operand::Move(place) => checked_sum_field_local(place, 0),
+        _ => None,
+    });
+    match local {
+        Some(local) => !published.contains(local),
+        None => true,
+    }
+}
+
+/// True when leftover-slice would answer a get/copy of an array `pin_roots`
+/// dest (or an offset of one) as `leftover[k]`. That is `get(first_dest)`
+/// rewritten as `args[0]` when `publish(&[callable])` and `publish(args)`
+/// share the bracket.
+pub(in crate::front::mir) fn leftover_slice_would_rewrite_array_pin(
+    scope: usize,
+    gets: &[(usize, usize, usize, u64)],
+    range_copies: &[(usize, usize, usize)],
+    pin_runs: &std::collections::HashMap<usize, (usize, Vec<usize>, Vec<usize>)>,
+    run_dests: &std::collections::HashMap<usize, (usize, usize)>,
+    bases: &std::collections::HashMap<usize, usize>,
+    offsets: &std::collections::HashMap<usize, RootSlotSum>,
+) -> bool {
+    let array_bbs: bit_set::BitSet = pin_runs
+        .iter()
+        .filter(|(_, (run_scope, _, _))| *run_scope == scope)
+        .map(|(bb, _)| *bb)
+        .collect();
+    if array_bbs.is_empty() {
+        return false;
+    }
+    let names_array_pin = |index: usize| {
+        run_dests
+            .get(&index)
+            .is_some_and(|(run_scope, pin_bb)| *run_scope == scope && array_bbs.contains(*pin_bb))
+            || offsets.get(&index).is_some_and(|slot| {
+                slot.scope == scope && slot.from_run.is_some_and(|bb| array_bbs.contains(bb))
+            })
+    };
+    let would_answer = |index: usize| {
+        names_array_pin(index) && root_read_const_slot(index, scope, bases, offsets).is_some()
+    };
+    gets.iter()
+        .any(|(_, get_scope, index, _)| *get_scope == scope && would_answer(*index))
+        || range_copies
+            .iter()
+            .any(|(_, copy_scope, index)| *copy_scope == scope && would_answer(*index))
+}
+
+/// Local that `Option::Some(move guard)` is assigned to, when that is how
+/// the body stores a bracket it opened (`if user { Some(push_roots()) }`).
+pub(in crate::front::mir) fn option_some_holder_of_guard(
+    body: &Unstructured,
+    guard: usize,
+) -> Option<usize> {
+    let mut holder = None;
+    for bb in body.body() {
+        for stmt in &bb.statements {
+            let Ok(StmtKind::Assign(place, Rvalue::Aggregate(kind, operands))) =
+                stmt.stmt_kind_ref()
+            else {
+                continue;
+            };
+            if adt_aggregate_variant_index(kind) != Some(1) || operands.len() != 1 {
+                continue;
+            }
+            if operand_local(operands.first()) != Some(guard) {
+                continue;
+            }
+            let PlaceKind::Local(dest) = place.kind else {
+                continue;
+            };
+            let dest = dest as usize;
+            if dest == guard {
+                continue;
+            }
+            if holder.is_some_and(|h| h != dest) {
+                return None;
+            }
+            holder = Some(dest);
+        }
+    }
+    holder
+}
+
+/// Innermost local of a place, walking every projection (Field, Downcast,
+/// Deref). Follows `Option<usize>` slot carriers through unwrap.
+pub(in crate::front::mir) fn place_innermost_local(place: &Place) -> Option<usize> {
+    let mut kind = &place.kind;
+    loop {
+        match kind {
+            PlaceKind::Local(local) => return Some(*local as usize),
+            PlaceKind::Projection(base, _) => kind = &base.kind,
+            _ => return None,
+        }
+    }
+}
+
+pub(in crate::front::mir) fn operand_innermost_local(op: &Operand) -> Option<usize> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_innermost_local(p),
+        Operand::Const(_) => None,
+    }
+}
+
+/// When the opener dest is moved into `Option::Some`, only the Option drop
+/// closes the bracket. A drop of the moved-from dest is not a close.
+fn option_wrapped_close_local(scope: usize, holder: Option<usize>, local: Option<usize>) -> bool {
+    match (holder, local) {
+        (Some(h), Some(local)) => local == h,
+        (None, Some(local)) => local == scope,
+        _ => false,
     }
 }
 
@@ -3485,17 +3939,18 @@ pub(in crate::front::mir) fn root_bracket_region(
     name_of: &impl Fn(&RegularCall) -> Option<String>,
 ) -> bit_set::BitSet {
     let mut region = bit_set::BitSet::new();
+    let holder = option_some_holder_of_guard(body, scope);
     let mut work = root_bracket_entry(llbc, body, opener);
     while let Some(bb) = work.pop() {
         if bb == opener || !region.insert(bb) {
             continue;
         }
-        if body.body()[bb]
+        let dropped = body.body()[bb]
             .term_ref(llbc)
             .ok()
             .and_then(|term| term_dropped_local(term, name_of))
-            == Some(scope as u64)
-        {
+            .map(|local| local as usize);
+        if option_wrapped_close_local(scope, holder, dropped) {
             continue;
         }
         work.extend(block_normal_successors(llbc, body, bb));
@@ -3697,6 +4152,7 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
         for_each_fn_def_const(llbc, v, &mut |reg| found = found || touches(reg));
         found
     };
+    let holder = option_some_holder_of_guard(body, scope);
     let mut seen = bit_set::BitSet::new();
     let mut work = root_bracket_entry(llbc, body, opener);
     while let Some(bb) = work.pop() {
@@ -3705,23 +4161,38 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
         }
         for stmt in &body.body()[bb].statements {
             match stmt.stmt_kind_ref() {
-                Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Borrowck(_)) => {
-                }
-                Ok(StmtKind::Assign(place, _)) if matches!(place.kind, PlaceKind::Local(_)) => {
+                Ok(StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Borrowck(_))
+                | Ok(StmtKind::PlaceMention(_))
+                | Ok(StmtKind::Assert(_)) => {}
+                // A statement does not change stack depth. A touching FnDef
+                // stored as a value is still a call this body can make.
+                Ok(StmtKind::Assign(..)) | Ok(_) => {
                     if fn_values_touch(stmt.kind_value()) {
                         return false;
                     }
                 }
-                // An indirect write could overwrite a saved slot too.
-                _ => return false,
+                Err(_) => {
+                    return false;
+                }
             }
         }
         match body.body()[bb].term_ref(llbc) {
-            Ok(term) if term_dropped_local(term, name_of) == Some(scope as u64) => {
+            Ok(term)
+                if option_wrapped_close_local(
+                    scope,
+                    holder,
+                    term_dropped_local(term, name_of).map(|local| local as usize),
+                ) =>
+            {
                 continue;
             }
-            Ok(TermKind::Drop { fn_ptr, .. }) => {
-                if touches(fn_ptr) {
+            Ok(TermKind::Drop { place, fn_ptr, .. }) => {
+                // After `Some(Move(guard))` Charon still stamps a Conditional
+                // drop of the moved-from dest. The destructor does not run;
+                // the Option holder is the close.
+                let moved_into_option = holder.is_some()
+                    && matches!(place.kind, PlaceKind::Local(local) if local as usize == scope);
+                if !moved_into_option && touches(fn_ptr) {
                     return false;
                 }
             }
@@ -3734,7 +4205,9 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
                         work.extend(block_normal_successors(llbc, body, bb));
                         continue;
                     }
-                    CallFunc::Unknown => return false,
+                    CallFunc::Unknown => {
+                        return false;
+                    }
                 };
                 let path = name_of(reg);
                 let root_api = path
@@ -3745,6 +4218,10 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
                     // all move this bracket's slots under it. A free
                     // `pin_root` or `shadow_stack_len` is this guard's own
                     // leaf only when `free_sites` recorded that call for it.
+                    // `normalize_moved` / `normalize_roots_moved` are the
+                    // bool-returning twins of `normalize` /
+                    // `normalize_roots` (`shadow_stack_erase.rs`
+                    // `Leaf::NormalizeMoved`).
                     let own_leaf = matches!(
                         path.as_deref().and_then(|path| path.rsplit("::").next()),
                         Some(
@@ -3754,8 +4231,13 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
                                 | "publish"
                                 | "publish_roots"
                                 | "normalize"
+                                | "normalize_moved"
                                 | "normalize_roots"
-                                | "get",
+                                | "normalize_roots_moved"
+                                | "get"
+                                | "shadow_stack_get"
+                                | "shadow_stack_len"
+                                | "shadow_stack_set",
                         )
                     ) && operand_local(call.args.first())
                         .and_then(|receiver| aliases.get(&receiver).copied())
@@ -3797,7 +4279,9 @@ pub(in crate::front::mir) fn root_bracket_stack_effects_are_known(
                 | TermKind::UnwindTerminate
                 | TermKind::UndefinedBehavior,
             ) => {}
-            _ => return false,
+            _ => {
+                return false;
+            }
         }
         work.extend(block_normal_successors(llbc, body, bb));
     }
@@ -4151,6 +4635,16 @@ pub(in crate::front::mir) fn adt_aggregate_variant_index(kind: &serde_json::Valu
     kind.get("Adt")?.as_array()?.get(1)?.as_u64()
 }
 
+/// Closure / struct aggregate: Charon spells the variant slot as `null`.
+pub(in crate::front::mir) fn adt_aggregate_is_struct(kind: &serde_json::Value) -> bool {
+    matches!(
+        kind.get("Adt")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.get(1)),
+        Some(v) if v.is_null()
+    )
+}
+
 pub(in crate::front::mir) fn place_is_field_projection(place: &Place) -> bool {
     matches!(
         &place.kind,
@@ -4498,6 +4992,7 @@ pub(in crate::front::mir) fn root_read_const_slot(
     if let Some(slot) = offsets.get(&index_local)
         && slot.scope == scope
         && slot.from_len.is_none()
+        && !slot.sub
     {
         return usize::try_from(slot.k).ok();
     }
@@ -4827,8 +5322,20 @@ pub(in crate::front::mir) fn len_names_next_pin(
     ordered: &[(usize, usize)],
     dom: &std::collections::HashMap<usize, bit_set::BitSet>,
 ) -> Option<usize> {
+    len_names_slot(len_bb, ordered, dom, 0)
+}
+
+/// Slot `n + delta` where `n` is the number of pins that dominate `len_bb`.
+/// `delta == 0` is the next pin (`shadow_stack_len` before that pin).
+/// `delta == -1` is the last pin (`shadow_stack_len() - 1` after that pin).
+pub(in crate::front::mir) fn len_names_slot(
+    len_bb: usize,
+    ordered: &[(usize, usize)],
+    dom: &std::collections::HashMap<usize, bit_set::BitSet>,
+    delta: isize,
+) -> Option<usize> {
     let len_dom = dom.get(&len_bb)?;
-    let mut n = 0usize;
+    let mut n = 0isize;
     for (pin_bb, _) in ordered {
         let pin_dom = dom.get(pin_bb)?;
         let pin_dominates_len = len_dom.contains(*pin_bb);
@@ -4840,11 +5347,20 @@ pub(in crate::front::mir) fn len_names_next_pin(
             n += 1;
         }
     }
-    let (next_bb, _) = ordered.get(n)?;
-    if *next_bb == len_bb || !dom.get(next_bb)?.contains(len_bb) {
+    let slot = n.checked_add(delta)?;
+    if slot < 0 {
         return None;
     }
-    Some(n)
+    let slot = slot as usize;
+    let (pin_bb, _) = ordered.get(slot)?;
+    if delta >= 0 {
+        if *pin_bb == len_bb || !dom.get(pin_bb)?.contains(len_bb) {
+            return None;
+        }
+    } else if !len_dom.contains(*pin_bb) {
+        return None;
+    }
+    Some(slot)
 }
 
 /// A `base + k`, `len + k`, or `pin_roots_dest + k` index.
@@ -4859,6 +5375,8 @@ pub(in crate::front::mir) struct RootSlotSum {
     pub(in crate::front::mir) k: u64,
     pub(in crate::front::mir) from_len: Option<usize>,
     pub(in crate::front::mir) from_run: Option<usize>,
+    /// `true` when the index is `src - k` rather than `src + k`.
+    pub(in crate::front::mir) sub: bool,
 }
 
 /// Whether `scope_gets` names this scope's `pin_roots` dest (or an
@@ -4886,6 +5404,33 @@ pub(in crate::front::mir) fn scope_gets_read_pin_run(
                 .get(index_local)
                 .is_some_and(|slot| slot.scope == scope && slot.from_run.is_some())
     })
+}
+
+/// `get(args_base + k)` of a leftover-slice `publish` that shares a
+/// bracket with an array `pin_roots`.
+pub(in crate::front::mir) fn root_slice_run_get(
+    index_local: usize,
+    addend: u64,
+    scope: usize,
+    slice_runs: &std::collections::HashMap<usize, (usize, usize, Vec<usize>)>,
+    run_dests: &std::collections::HashMap<usize, (usize, usize)>,
+    offsets: &std::collections::HashMap<usize, RootSlotSum>,
+) -> Option<(usize, u64)> {
+    for (slice_bb, (run_scope, slice_local, _)) in slice_runs {
+        if *run_scope != scope {
+            continue;
+        }
+        if run_dests.get(&index_local) == Some(&(*run_scope, *slice_bb)) {
+            return Some((*slice_local, addend));
+        }
+        if let Some(slot) = offsets.get(&index_local)
+            && slot.scope == scope
+            && slot.from_run == Some(*slice_bb)
+        {
+            return Some((*slice_local, slot.k.checked_add(addend)?));
+        }
+    }
+    None
 }
 
 /// The pin index of a `pin_roots` dest (or a copy of one) in `ordered`.
@@ -4924,6 +5469,16 @@ pub(in crate::front::mir) fn root_read_base_slot(
     if let Some(slot) = root_pin_run_slot(index_local, scope, run_dests, ordered) {
         return Some(slot);
     }
+    // A later leftover-slice `publish` dest is also in `bases`, but it is
+    // not slot 0 of the first run. Leave it for the leftover-slice answer.
+    if run_dests
+        .get(&index_local)
+        .is_some_and(|(run_scope, pin_bb)| {
+            *run_scope == scope && !ordered.iter().any(|(bb, _)| bb == pin_bb)
+        })
+    {
+        return None;
+    }
     if bases.get(&index_local) == Some(&scope) {
         return Some(0);
     }
@@ -4932,13 +5487,23 @@ pub(in crate::front::mir) fn root_read_base_slot(
     {
         let extra = usize::try_from(slot.k).ok()?;
         if let Some(len_bb) = slot.from_len {
-            return len_names_next_pin(len_bb, ordered, dom)?.checked_add(extra);
+            let delta = if slot.sub {
+                -isize::try_from(extra).ok()?
+            } else {
+                isize::try_from(extra).ok()?
+            };
+            return len_names_slot(len_bb, ordered, dom, delta);
         }
         if let Some(run_bb) = slot.from_run {
-            return ordered
-                .iter()
-                .position(|(bb, _)| *bb == run_bb)?
-                .checked_add(extra);
+            let start = ordered.iter().position(|(bb, _)| *bb == run_bb)?;
+            return if slot.sub {
+                start.checked_sub(extra)
+            } else {
+                start.checked_add(extra)
+            };
+        }
+        if slot.sub {
+            return None;
         }
         return Some(extra);
     }
@@ -6544,9 +7109,16 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         let PlaceKind::Local(dest) = call.dest.kind else {
             continue;
         };
-        if moved.contains(dest as usize) || opener_block.contains_key(&(dest as usize)) {
-            // A guard opened twice in one body, or moved out of it, is not a
-            // shape this pass models.
+        if opener_block.contains_key(&(dest as usize)) {
+            // A guard opened twice in one body is not a shape this pass models.
+            candidates.remove(dest as usize);
+            continue;
+        }
+        if moved.contains(dest as usize)
+            && option_some_holder_of_guard(body, dest as usize).is_none()
+        {
+            // A guard moved out of the body is not a shape this pass models,
+            // except `Some(push_roots())` which still drops the Option holder.
             candidates.remove(dest as usize);
             continue;
         }
@@ -6936,21 +7508,25 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             if !fresh(dest as usize) {
                 continue;
             }
+            let Some(arith) = root_slot_arith(op) else {
+                continue;
+            };
+            let (checked, sub) = match arith {
+                RootSlotArith::Add { checked } => (checked, false),
+                RootSlotArith::Sub { checked } => (checked, true),
+            };
             let slot = RootSlotSum {
                 scope,
                 k,
                 from_len,
                 from_run,
+                sub,
             };
-            match root_slot_sum_is_checked(op) {
-                Some(true) => {
-                    sums.insert(dest as usize, slot);
-                }
-                Some(false) => {
-                    offsets.insert(dest as usize, slot);
-                }
-                None => continue,
-            };
+            if checked {
+                sums.insert(dest as usize, slot);
+            } else {
+                offsets.insert(dest as usize, slot);
+            }
         }
     }
     for (bb_idx, bb) in body.body().iter().enumerate() {
@@ -7018,9 +7594,289 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             }
         }
     }
+    // `root_base + 1 + i` of leftover `publish(args)`: a published index
+    // plus a runtime local, not a const `k`. The leftover arm answers
+    // `get` of that dest as `getarrayitem(args, i)`.
+    #[derive(Clone, Copy)]
+    struct RuntimeLeftoverIndex {
+        scope: usize,
+        from_run: Option<usize>,
+        const_k: u64,
+        plus_local: usize,
+    }
+    let mut runtime_index: std::collections::HashMap<usize, RuntimeLeftoverIndex> =
+        std::collections::HashMap::new();
+    let runtime_src_of =
+        |src: usize,
+         runtime_index: &std::collections::HashMap<usize, RuntimeLeftoverIndex>|
+         -> Option<(usize, Option<usize>, u64)> {
+            if let Some(rt) = runtime_index.get(&src) {
+                return Some((rt.scope, rt.from_run, rt.const_k));
+            }
+            if let Some(&(scope, run_bb)) = run_dests.get(&src) {
+                return Some((scope, Some(run_bb), 0));
+            }
+            if let Some(&scope) = bases.get(&src) {
+                return Some((scope, None, 0));
+            }
+            if let Some(slot) = offsets.get(&src) {
+                return Some((slot.scope, slot.from_run, slot.k));
+            }
+            None
+        };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                match stmt.stmt_kind_ref() {
+                    Ok(StmtKind::Assign(place, Rvalue::BinaryOp(op, lhs, rhs)))
+                        if root_slot_sum_is_checked(op).is_some() =>
+                    {
+                        let PlaceKind::Local(dest) = place.kind else {
+                            continue;
+                        };
+                        let dest = dest as usize;
+                        if !fresh(dest)
+                            || runtime_index.contains_key(&dest)
+                            || offsets.contains_key(&dest)
+                            || sums.contains_key(&dest)
+                        {
+                            continue;
+                        }
+                        if let (Some(src), Some(k)) =
+                            (operand_local(Some(lhs)), operand_usize_literal(llbc, rhs))
+                        {
+                            if let Some(&rt) = runtime_index.get(&src) {
+                                runtime_index.insert(
+                                    dest,
+                                    RuntimeLeftoverIndex {
+                                        scope: rt.scope,
+                                        from_run: rt.from_run,
+                                        const_k: rt.const_k.saturating_add(k),
+                                        plus_local: rt.plus_local,
+                                    },
+                                );
+                                changed = true;
+                            }
+                            continue;
+                        }
+                        let Some(src) = operand_local(Some(lhs)) else {
+                            continue;
+                        };
+                        let Some(plus) = operand_local(Some(rhs)) else {
+                            continue;
+                        };
+                        if operand_usize_literal(llbc, rhs).is_some() {
+                            continue;
+                        }
+                        let Some((scope, from_run, const_k)) = runtime_src_of(src, &runtime_index)
+                        else {
+                            continue;
+                        };
+                        runtime_index.insert(
+                            dest,
+                            RuntimeLeftoverIndex {
+                                scope,
+                                from_run,
+                                const_k,
+                                plus_local: plus,
+                            },
+                        );
+                        changed = true;
+                    }
+                    Ok(StmtKind::Assign(
+                        place,
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _),
+                    )) => {
+                        let PlaceKind::Local(dest) = place.kind else {
+                            continue;
+                        };
+                        let dest = dest as usize;
+                        if runtime_index.contains_key(&dest) || !fresh(dest) {
+                            continue;
+                        }
+                        if let Some(sum) = checked_sum_field_local(src, 0)
+                            && let Some(&rt) = runtime_index.get(&sum)
+                        {
+                            runtime_index.insert(dest, rt);
+                            changed = true;
+                            continue;
+                        }
+                        if let Some(from) = match &src.kind {
+                            PlaceKind::Local(from) => Some(*from as usize),
+                            _ => None,
+                        } && let Some(&rt) = runtime_index.get(&from)
+                        {
+                            runtime_index.insert(dest, rt);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // A Cast / UnaryOp-Cast of a published index is still that index.
+    // rustc inserts these between `shadow_stack_len` / `base` / `+ k` and
+    // the get; without them the get is unnameable and the pin is unread.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Some((dest, src)) = index_cast_src(stmt) else {
+                    continue;
+                };
+                if assigned.get(&dest) != Some(&1)
+                    || candidates.contains(dest)
+                    || aliases.contains_key(&dest)
+                {
+                    continue;
+                }
+                if let Some(&scope) = bases.get(&src) {
+                    if bases.contains_key(&dest) {
+                        continue;
+                    }
+                    bases.insert(dest, scope);
+                    copies.insert(dest, src);
+                    if let Some(&run) = run_dests.get(&src) {
+                        run_dests.insert(dest, run);
+                    }
+                    changed = true;
+                } else if let Some(&len) = len_index.get(&src) {
+                    if len_index.contains_key(&dest) || bases.contains_key(&dest) {
+                        continue;
+                    }
+                    len_index.insert(dest, len);
+                    copies.insert(dest, src);
+                    changed = true;
+                } else if let Some(&slot) = offsets.get(&src) {
+                    if offsets.contains_key(&dest) {
+                        continue;
+                    }
+                    offsets.insert(dest, slot);
+                    copies.insert(dest, src);
+                    changed = true;
+                } else if let Some(&rt) = runtime_index.get(&src) {
+                    if runtime_index.contains_key(&dest) || offsets.contains_key(&dest) {
+                        continue;
+                    }
+                    runtime_index.insert(dest, rt);
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Slot indices wrapped in `Option<usize>` (or copied through a
+    // multi-assigned dest) still name the same published slot. `map_slot`
+    // is assigned `Some` on one arm and `None` on the other, so the
+    // assigned==1 maps above never record it; a later
+    // `alloc_typed(..., map_slot)` is a callee read of that slot and must
+    // retire the bracket.
+    //
+    // A leftover pin dest borrowed into a two-field capture (`&scope`,
+    // `&leftover_dest`) and passed to a residual callee is the same
+    // callee read: `peel_closure_capture` only names a one-field
+    // RootSlotGetter, so the leftover dest would otherwise stay in
+    // `base_results` while that callee still `get`s it. Direct `Ref` of
+    // a slot is a carrier; `Ref` of an existing carrier is not, so a
+    // one-field getter's `&closure` receiver stays unclassified.
+    let mut slot_carriers: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    let slot_scope_of =
+        |local: usize, slot_carriers: &std::collections::HashMap<usize, usize>| -> Option<usize> {
+            bases
+                .get(&local)
+                .copied()
+                .or_else(|| len_index.get(&local).map(|(scope, _)| *scope))
+                .or_else(|| offsets.get(&local).map(|slot| slot.scope))
+                .or_else(|| sums.get(&local).map(|slot| slot.scope))
+                .or_else(|| runtime_index.get(&local).map(|rt| rt.scope))
+                .or_else(|| slot_carriers.get(&local).copied())
+        };
+    let direct_slot_scope_of = |local: usize| -> Option<usize> {
+        bases
+            .get(&local)
+            .copied()
+            .or_else(|| len_index.get(&local).map(|(scope, _)| *scope))
+            .or_else(|| offsets.get(&local).map(|slot| slot.scope))
+            .or_else(|| sums.get(&local).map(|slot| slot.scope))
+            .or_else(|| runtime_index.get(&local).map(|rt| rt.scope))
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for stmt in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if slot_carriers.contains_key(&dest)
+                    || candidates.contains(dest)
+                    || aliases.contains_key(&dest)
+                    || bases.contains_key(&dest)
+                    || len_index.contains_key(&dest)
+                    || offsets.contains_key(&dest)
+                    || sums.contains_key(&dest)
+                    || runtime_index.contains_key(&dest)
+                {
+                    continue;
+                }
+                let src_scope = match rvalue {
+                    Rvalue::Aggregate(kind, operands)
+                        if adt_aggregate_variant_index(kind) == Some(1) && operands.len() == 1 =>
+                    {
+                        operands
+                            .first()
+                            .and_then(operand_innermost_local)
+                            .and_then(|src| slot_scope_of(src, &slot_carriers))
+                    }
+                    Rvalue::Aggregate(_, operands) if operands.len() >= 2 => {
+                        operands.iter().find_map(|op| {
+                            operand_innermost_local(op)
+                                .and_then(|src| slot_scope_of(src, &slot_carriers))
+                        })
+                    }
+                    Rvalue::Use(operand, _) => operand_innermost_local(operand)
+                        .and_then(|src| slot_scope_of(src, &slot_carriers)),
+                    Rvalue::Ref { place: src, .. } => match src.kind {
+                        PlaceKind::Local(src) => direct_slot_scope_of(src as usize),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(scope) = src_scope {
+                    slot_carriers.insert(dest, scope);
+                    changed = true;
+                }
+            }
+        }
+    }
     // (3) Classify every mention of a guard, one of its borrows, or one of its
     //     slot indices.  Anything this loop does not account for retires the
     //     guard.
+    let mut option_holders: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for scope in candidates.iter() {
+        if let Some(holder) = option_some_holder_of_guard(body, scope) {
+            option_holders.insert(holder, scope);
+            aliases.insert(holder, scope);
+        }
+    }
     let guards = {
         let mut set = candidates.clone();
         for local in aliases.keys() {
@@ -7034,6 +7890,8 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         .chain(sums.keys())
         .chain(offsets.keys())
         .chain(len_index.keys())
+        .chain(runtime_index.keys())
+        .chain(slot_carriers.keys())
     {
         watched.insert(*local);
     }
@@ -7047,6 +7905,8 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             .map(|(local, slot)| (*local, slot.scope)),
     );
     owner.extend(len_index.iter().map(|(local, (scope, _))| (*local, *scope)));
+    owner.extend(runtime_index.iter().map(|(local, rt)| (*local, rt.scope)));
+    owner.extend(slot_carriers.iter().map(|(local, scope)| (*local, *scope)));
     let call_dests = bit_set::BitSet::new();
     let getter_index = RootGetterIndex {
         assigned: &assigned,
@@ -7074,8 +7934,20 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 | Ok(StmtKind::StorageDead(_))
                 | Ok(StmtKind::Borrowck(_)) => continue,
                 Ok(StmtKind::Assign(place, Rvalue::Ref { place: src, .. }))
-                    if matches!(place.kind, PlaceKind::Local(d) if aliases.contains_key(&(d as usize)))
-                        && matches!(src.kind, PlaceKind::Local(s) if candidates.contains(s as usize)) =>
+                    if matches!(place.kind, PlaceKind::Local(d) if {
+                        let dest = d as usize;
+                        aliases.contains_key(&dest)
+                            || assigned.get(&dest) == Some(&1)
+                    }) && matches!(src.kind, PlaceKind::Local(s) if {
+                        let src = s as usize;
+                        candidates.contains(src)
+                            || bases.contains_key(&src)
+                            || len_index.contains_key(&src)
+                            || offsets.contains_key(&src)
+                            || sums.contains_key(&src)
+                            || runtime_index.contains_key(&src)
+                            || slot_carriers.contains_key(&src)
+                    }) =>
                 {
                     continue;
                 }
@@ -7102,15 +7974,21 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 // `_t = (slot0, slot1, …)`: the carrier whose fields (2.6)
                 // copies follow. Naming those slots here is that alias.
                 Ok(StmtKind::Assign(place, Rvalue::Aggregate(kind, operands)))
-                    if aggregate_kind_is_tuple(kind)
+                    if (aggregate_kind_is_tuple(kind)
+                        || adt_aggregate_variant_index(kind).is_some()
+                        || adt_aggregate_is_struct(kind))
                         && matches!(place.kind, PlaceKind::Local(d) if assigned.get(&(d as usize)) == Some(&1))
                         && operands.iter().all(|op| {
                             operand_local(Some(op)).is_none_or(|l| {
                                 !watched.contains(l)
+                                    || candidates.contains(l)
                                     || bases.contains_key(&l)
                                     || offsets.contains_key(&l)
                                     || len_index.contains_key(&l)
                                     || sums.contains_key(&l)
+                                    || runtime_index.contains_key(&l)
+                                    || aliases.contains_key(&l)
+                                    || slot_carriers.contains_key(&l)
                             })
                         }) =>
                 {
@@ -7119,16 +7997,83 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 // The `base + k` sum and the index read out of it, (2.6).
                 // Each is assigned once, so this is the statement (2.6)
                 // matched.
-                Ok(StmtKind::Assign(place, Rvalue::BinaryOp(..))) if matches!(place.kind, PlaceKind::Local(d) if sums.contains_key(&(d as usize)) || offsets.contains_key(&(d as usize))) =>
+                Ok(StmtKind::Assign(place, Rvalue::BinaryOp(..))) if matches!(place.kind, PlaceKind::Local(d) if sums.contains_key(&(d as usize)) || offsets.contains_key(&(d as usize)) || runtime_index.contains_key(&(d as usize))) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::Cast(..)))
+                    if matches!(place.kind, PlaceKind::Local(d) if {
+                        let dest = d as usize;
+                        bases.contains_key(&dest)
+                            || len_index.contains_key(&dest)
+                            || offsets.contains_key(&dest)
+                            || runtime_index.contains_key(&dest)
+                    }) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::UnaryOp(kind, _)))
+                    if unary_op_is_cast(kind)
+                        && matches!(place.kind, PlaceKind::Local(d) if {
+                            let dest = d as usize;
+                            bases.contains_key(&dest)
+                                || len_index.contains_key(&dest)
+                                || offsets.contains_key(&dest)
+                                || runtime_index.contains_key(&dest)
+                        }) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::Aggregate(kind, operands)))
+                    if adt_aggregate_variant_index(kind) == Some(1)
+                        && operands.len() == 1
+                        && matches!(place.kind, PlaceKind::Local(d) if option_holders.contains_key(&(d as usize)))
+                        && operand_local(operands.first())
+                            .is_some_and(|g| candidates.contains(g)) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::Aggregate(kind, operands)))
+                    if adt_aggregate_variant_index(kind) == Some(1)
+                        && operands.len() == 1
+                        && matches!(place.kind, PlaceKind::Local(d) if slot_carriers.contains_key(&(d as usize))) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::Aggregate(kind, operands)))
+                    if adt_aggregate_variant_index(kind) == Some(0)
+                        && operands.is_empty()
+                        && matches!(place.kind, PlaceKind::Local(d) if {
+                            option_holders.contains_key(&(d as usize))
+                                || slot_carriers.contains_key(&(d as usize))
+                        }) =>
+                {
+                    continue;
+                }
+                Ok(StmtKind::Assign(place, Rvalue::Use(operand, _)))
+                    if matches!(place.kind, PlaceKind::Local(d) if slot_carriers.contains_key(&(d as usize)))
+                        && operand_innermost_local(operand).is_some_and(|src| {
+                            slot_carriers.contains_key(&src)
+                                || bases.contains_key(&src)
+                                || len_index.contains_key(&src)
+                                || offsets.contains_key(&src)
+                                || sums.contains_key(&src)
+                                || runtime_index.contains_key(&src)
+                        }) =>
                 {
                     continue;
                 }
                 Ok(StmtKind::Assign(
                     place,
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _),
-                )) if matches!(place.kind, PlaceKind::Local(d) if offsets.contains_key(&(d as usize)))
-                    && checked_sum_field_local(src, 0)
-                        .is_some_and(|sum| sums.contains_key(&sum)) =>
+                )) if matches!(place.kind, PlaceKind::Local(d) if {
+                    let dest = d as usize;
+                    runtime_index.contains_key(&dest)
+                        || (offsets.contains_key(&dest)
+                            && checked_sum_field_local(src, 0).is_some_and(|sum| {
+                                sums.contains_key(&sum) || runtime_index.contains_key(&sum)
+                            }))
+                }) =>
                 {
                     continue;
                 }
@@ -7159,8 +8104,18 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         let term_kind = body.body()[bb_idx].terminator.kind_value();
         match bb.term_ref(llbc) {
             Ok(term)
-                if term_dropped_local(term, &name_of)
-                    .is_some_and(|local| candidates.contains(local as usize)) =>
+                if term_dropped_local(term, &name_of).is_some_and(|local| {
+                    let local = local as usize;
+                    candidates.contains(local)
+                        || option_holders.contains_key(&local)
+                        || slot_carriers.contains_key(&local)
+                }) =>
+            {
+                continue;
+            }
+            Ok(TermKind::Switch { discr, .. })
+                if operand_innermost_local(discr)
+                    .is_some_and(|local| slot_carriers.contains_key(&local)) =>
             {
                 continue;
             }
@@ -7168,7 +8123,9 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             // `usize::MAX`, and the lowering strips it like every assert.
             Ok(TermKind::Assert { assert, .. })
                 if matches!(&assert.cond, Operand::Copy(src) | Operand::Move(src)
-                    if checked_sum_field_local(src, 1).is_some_and(|sum| sums.contains_key(&sum))) =>
+                if checked_sum_field_local(src, 1).is_some_and(|sum| {
+                    sums.contains_key(&sum) || runtime_index.contains_key(&sum)
+                })) =>
             {
                 continue;
             }
@@ -7205,8 +8162,32 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 {
                     continue;
                 }
+                let copy_range_leaves: &[&str] = &[
+                    "shadow_stack_copy_range",
+                    "shadow_stack_copy_range_into_vec",
+                ];
+                if copy_range_leaves
+                    .iter()
+                    .any(|leaf| free_leaf.as_deref() == Some(*leaf))
+                {
+                    let index = operand_local(call.args.first());
+                    let scope = index.and_then(|i| {
+                        bases
+                            .get(&i)
+                            .copied()
+                            .or_else(|| offsets.get(&i).map(|slot| slot.scope))
+                    });
+                    if call.args.len() == 2
+                        && let (Some(index), Some(scope)) = (index, scope)
+                        && candidates.contains(scope)
+                    {
+                        range_copies.push((bb_idx, scope, index));
+                        free_sites.insert(bb_idx, scope);
+                        continue;
+                    }
+                }
                 if call.args.len() == 2
-                    && free_leaf.as_deref() == Some("shadow_stack_copy_range")
+                    && free_leaf.as_deref() == Some("normalize_roots_moved")
                     && let Some(index) = operand_local(call.args.first())
                     && let Some(scope) = bases
                         .get(&index)
@@ -7214,7 +8195,6 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                         .or_else(|| offsets.get(&index).map(|slot| slot.scope))
                     && candidates.contains(scope)
                 {
-                    range_copies.push((bb_idx, scope, index));
                     free_sites.insert(bb_idx, scope);
                     continue;
                 }
@@ -7252,6 +8232,7 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                                     .copied()
                                     .or_else(|| offsets.get(&index).map(|slot| slot.scope))
                                     .or_else(|| len_index.get(&index).map(|(scope, _)| *scope))
+                                    .or_else(|| runtime_index.get(&index).map(|rt| rt.scope))
                                 && candidates.contains(scope)
                             {
                                 gets.push((bb_idx, scope, index, 0));
@@ -7325,8 +8306,14 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                                         None => false,
                                     }
                                 }
-                                ("normalize", _) if call.args.len() == 3 => true,
-                                ("normalize_roots", _) if call.args.len() == 2 => true,
+                                ("normalize" | "normalize_moved", _) if call.args.len() == 3 => {
+                                    true
+                                }
+                                ("normalize_roots" | "normalize_roots_moved", _)
+                                    if call.args.len() == 2 =>
+                                {
+                                    true
+                                }
                                 _ => false,
                             }
                         }
@@ -7374,10 +8361,25 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         ) {
             continue;
         }
-        if let Some((pin_bb, slice_local, temps)) =
-            slice_runs.iter().find_map(|(bb, (run_scope, loc, temps))| {
-                (*run_scope == scope).then_some((*bb, *loc, temps.clone()))
-            })
+        // An array `pin_roots` / `publish(&[local, …])` and a leftover
+        // `publish(args)` can share a bracket. The leftover-slice arm
+        // would rewrite `get(first_dest)` as `args[0]` when that dest is
+        // the array run. Skip leftover-slice only for those gets; a
+        // leftover dest is still leftover[k].
+        let leftover_rewrites_array_pin = leftover_slice_would_rewrite_array_pin(
+            scope,
+            &gets,
+            &range_copies,
+            &pin_runs,
+            &run_dests,
+            &bases,
+            &offsets,
+        );
+        if !leftover_rewrites_array_pin
+            && let Some((pin_bb, slice_local, temps)) =
+                slice_runs.iter().find_map(|(bb, (run_scope, loc, temps))| {
+                    (*run_scope == scope).then_some((*bb, *loc, temps.clone()))
+                })
         {
             if !root_pin_runs_once_per_opening(llbc, body, opener, pin_bb) {
                 continue;
@@ -7445,38 +8447,50 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                 copies.push((*copy_bb, slice_local, k as u64));
             }
             if !ok {
+                if !pin_runs
+                    .values()
+                    .any(|(run_scope, _, _)| *run_scope == scope)
+                {
+                    continue;
+                }
+                // Mixed array pin + leftover slice: the exclusive leftover
+                // arm cannot name `get(array_dest)`. Fall through to mixed.
+            } else if sites.is_empty() && copies.is_empty() {
+                // `cdataobj.py` `descr_call` leftover-slice erasure answers
+                // `get(base + k)` as `getarrayitem`. Empty `sites` and
+                // `copies` is `dunder_import_inner` `reload_import`: the
+                // gets live in closures this pass did not classify.
+                // Erasing `pin_roots` then leaves residual
+                // `shadow_stack_get` of that dest (`shadowstack.py`
+                // `push_roots` keeps the pin).
+                if !pin_runs
+                    .values()
+                    .any(|(run_scope, _, _)| *run_scope == scope)
+                {
+                    continue;
+                }
+            } else {
+                plan.scopes.insert(scope);
+                plan.slice_gets.extend(sites);
+                plan.slice_copies.extend(copies);
+                for (base_local, base_scope) in &bases {
+                    if *base_scope == scope {
+                        base_results.insert(*base_local, scope);
+                    }
+                }
+                for (temp, slot) in sums.iter().chain(offsets.iter()) {
+                    if slot.scope == scope {
+                        slot_temps.insert(*temp, scope);
+                    }
+                }
+                for (temp, (temp_scope, _)) in &len_index {
+                    if *temp_scope == scope {
+                        slot_temps.insert(*temp, scope);
+                    }
+                }
+                pin_temps.extend(temps.iter().map(|temp| (*temp, scope)));
                 continue;
             }
-            // `cdataobj.py` `descr_call` leftover-slice erasure answers
-            // `get(base + k)` as `getarrayitem`. Empty `sites` and
-            // `copies` is `dunder_import_inner` `reload_import`: the
-            // gets live in closures this pass did not classify.
-            // Erasing `pin_roots` then leaves residual
-            // `shadow_stack_get` of that dest (`shadowstack.py`
-            // `push_roots` keeps the pin).
-            if sites.is_empty() && copies.is_empty() {
-                continue;
-            }
-            plan.scopes.insert(scope);
-            plan.slice_gets.extend(sites);
-            plan.slice_copies.extend(copies);
-            for (base_local, base_scope) in &bases {
-                if *base_scope == scope {
-                    base_results.insert(*base_local, scope);
-                }
-            }
-            for (temp, slot) in sums.iter().chain(offsets.iter()) {
-                if slot.scope == scope {
-                    slot_temps.insert(*temp, scope);
-                }
-            }
-            for (temp, (temp_scope, _)) in &len_index {
-                if *temp_scope == scope {
-                    slot_temps.insert(*temp, scope);
-                }
-            }
-            pin_temps.extend(temps.iter().map(|temp| (*temp, scope)));
-            continue;
         }
         if let Some((slice_local, elem_ks)) = incoming_elem {
             let scope_pins: &[(usize, usize)] = pins.get(&scope).map(Vec::as_slice).unwrap_or(&[]);
@@ -7605,7 +8619,18 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
             }) {
                 continue;
             }
+            // Leftover `publish(args)` occupies the slots immediately after
+            // the opening array `publish(&[callable])`. A later `pin_root`
+            // named by `shadow_stack_len` (generic-alias `result_slot`) is
+            // still in `ordered` so `len-1` can name it; leftover indexing
+            // must not count that pin as part of the array prefix.
+            let pin_run_len = ordered
+                .iter()
+                .take_while(|(bb, _)| pin_runs.contains_key(bb))
+                .count();
             let mut sites = Vec::new();
+            let mut mixed_slice_gets: Vec<(usize, usize, u64)> = Vec::new();
+            let mut mixed_slice_gets_runtime: Vec<(usize, usize, usize)> = Vec::new();
             let mut ok = true;
             for (get_bb, index_local, addend) in scope_gets {
                 // The index has to be this guard's own base, a `base + k`, a
@@ -7627,23 +8652,125 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
                         .ok()
                         .and_then(|extra| base.checked_add(extra))
                 });
-                let Some(&(pin_bb, value_local)) = slot.and_then(|k| ordered.get(k)) else {
-                    ok = false;
-                    break;
-                };
-                if !region.contains(get_bb)
-                    || !dom.get(&get_bb).is_some_and(|set| set.contains(pin_bb))
+                if let Some(&(pin_bb, value_local)) = slot.and_then(|k| ordered.get(k)) {
+                    if !region.contains(get_bb)
+                        || !dom.get(&get_bb).is_some_and(|set| set.contains(pin_bb))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    sites.push((get_bb, value_local));
+                    continue;
+                }
+                if let Some(k) = slot
+                    && let Some(leftover_k) = k.checked_sub(pin_run_len)
+                    && let Some((_, slice_local, _)) = slice_runs
+                        .values()
+                        .find(|(run_scope, _, _)| *run_scope == scope)
                 {
+                    if !region.contains(get_bb) {
+                        ok = false;
+                        break;
+                    }
+                    mixed_slice_gets.push((get_bb, *slice_local, leftover_k as u64));
+                    continue;
+                }
+                if let Some(rt) = runtime_index.get(&index_local)
+                    && rt.scope == scope
+                    && addend == 0
+                    && let Some((_, slice_local, _)) = slice_runs
+                        .values()
+                        .find(|(run_scope, _, _)| *run_scope == scope)
+                {
+                    let pin_slot = rt
+                        .from_run
+                        .and_then(|bb| ordered.iter().position(|(pin_bb, _)| *pin_bb == bb))
+                        .unwrap_or(0);
+                    let start = pin_slot.saturating_add(rt.const_k as usize);
+                    if start == pin_run_len && region.contains(get_bb) {
+                        mixed_slice_gets_runtime.push((get_bb, *slice_local, rt.plus_local));
+                        continue;
+                    }
                     ok = false;
                     break;
                 }
-                sites.push((get_bb, value_local));
+                let Some((slice_local, k)) = root_slice_run_get(
+                    index_local,
+                    addend,
+                    scope,
+                    &slice_runs,
+                    &run_dests,
+                    &offsets,
+                ) else {
+                    ok = false;
+                    break;
+                };
+                if !region.contains(get_bb) {
+                    ok = false;
+                    break;
+                }
+                mixed_slice_gets.push((get_bb, slice_local, k));
+            }
+            if !ok {
+                continue;
+            }
+            let mut mixed_slice_copies: Vec<(usize, usize, u64)> = Vec::new();
+            for (copy_bb, copy_scope, index_local) in &range_copies {
+                if *copy_scope != scope {
+                    continue;
+                }
+                let copy_slot = root_read_base_slot(
+                    *index_local,
+                    scope,
+                    &bases,
+                    &offsets,
+                    &len_index,
+                    &run_dests,
+                    &ordered,
+                    &dom,
+                );
+                if copy_slot.is_some_and(|k| k < pin_run_len) {
+                    ok = false;
+                    break;
+                }
+                if let Some(k) = copy_slot
+                    && let Some(leftover_k) = k.checked_sub(pin_run_len)
+                    && let Some((_, slice_local, _)) = slice_runs
+                        .values()
+                        .find(|(run_scope, _, _)| *run_scope == scope)
+                {
+                    if !region.contains(*copy_bb) {
+                        ok = false;
+                        break;
+                    }
+                    mixed_slice_copies.push((*copy_bb, *slice_local, leftover_k as u64));
+                    continue;
+                }
+                let Some((slice_local, k)) =
+                    root_slice_run_get(*index_local, 0, scope, &slice_runs, &run_dests, &offsets)
+                else {
+                    ok = false;
+                    break;
+                };
+                if !region.contains(*copy_bb) {
+                    ok = false;
+                    break;
+                }
+                mixed_slice_copies.push((*copy_bb, slice_local, k));
             }
             if !ok {
                 continue;
             }
             pinned.insert(scope, ordered.iter().map(|(_, value)| *value).collect());
             get_sites.extend(sites);
+            plan.slice_gets.extend(mixed_slice_gets);
+            plan.slice_gets_runtime.extend(mixed_slice_gets_runtime);
+            plan.slice_copies.extend(mixed_slice_copies);
+            for (run_scope, _, temps) in slice_runs.values() {
+                if *run_scope == scope {
+                    pin_temps.extend(temps.iter().map(|temp| (*temp, scope)));
+                }
+            }
         }
         plan.scopes.insert(scope);
         for (base_local, base_scope) in &bases {
@@ -7659,6 +8786,11 @@ pub(in crate::front::mir) fn analyze_root_brackets_with(
         // The len result and its copies only ever indexed a read-back.
         for (temp, (temp_scope, _)) in &len_index {
             if *temp_scope == scope {
+                slot_temps.insert(*temp, scope);
+            }
+        }
+        for (temp, rt) in &runtime_index {
+            if rt.scope == scope {
                 slot_temps.insert(*temp, scope);
             }
         }
@@ -7705,10 +8837,39 @@ pub(in crate::front::mir) fn operand_usize_literal(llbc: &Llbc, op: &Operand) ->
 /// Whether a `base + k` sum is the overflow-checked spelling (a `(sum,
 /// overflowed)` tuple) or the plain one.  `None` for any other operator.
 pub(in crate::front::mir) fn root_slot_sum_is_checked(op: &serde_json::Value) -> Option<bool> {
+    match root_slot_arith(op)? {
+        RootSlotArith::Add { checked } => Some(checked),
+        RootSlotArith::Sub { .. } => None,
+    }
+}
+
+/// Add or sub of a published slot index, checked or wrapping.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::front::mir) enum RootSlotArith {
+    Add { checked: bool },
+    Sub { checked: bool },
+}
+
+pub(in crate::front::mir) fn root_slot_arith(op: &serde_json::Value) -> Option<RootSlotArith> {
     match op {
-        serde_json::Value::String(name) if name == "AddChecked" => Some(true),
-        serde_json::Value::String(name) if name == "Add" => Some(false),
-        serde_json::Value::Object(map) if map.contains_key("Add") => Some(false),
+        serde_json::Value::String(name) if name == "AddChecked" => {
+            Some(RootSlotArith::Add { checked: true })
+        }
+        serde_json::Value::String(name) if name == "Add" => {
+            Some(RootSlotArith::Add { checked: false })
+        }
+        serde_json::Value::String(name) if name == "SubChecked" => {
+            Some(RootSlotArith::Sub { checked: true })
+        }
+        serde_json::Value::String(name) if name == "Sub" => {
+            Some(RootSlotArith::Sub { checked: false })
+        }
+        serde_json::Value::Object(map) if map.contains_key("Add") => {
+            Some(RootSlotArith::Add { checked: false })
+        }
+        serde_json::Value::Object(map) if map.contains_key("Sub") => {
+            Some(RootSlotArith::Sub { checked: false })
+        }
         _ => None,
     }
 }
@@ -7807,6 +8968,22 @@ pub(in crate::front::mir) fn aggregate_kind_is_tuple(kind: &serde_json::Value) -
         .and_then(|arr| arr.first())
         .and_then(serde_json::Value::as_str)
         == Some("Tuple")
+}
+
+/// Dest and source of a Cast / UnaryOp-Cast that copies a slot index.
+fn index_cast_src(stmt: &majit_charon_reader::ullbc::Statement) -> Option<(usize, usize)> {
+    let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
+        return None;
+    };
+    let PlaceKind::Local(dest) = place.kind else {
+        return None;
+    };
+    let src = match rvalue {
+        Rvalue::Cast(_, op, _) => operand_local(Some(op))?,
+        Rvalue::UnaryOp(kind, op) if unary_op_is_cast(kind) => operand_local(Some(op))?,
+        _ => return None,
+    };
+    Some((dest as usize, src))
 }
 
 /// The local a Use names: a plain copy, or field `N` of a single-assignment
