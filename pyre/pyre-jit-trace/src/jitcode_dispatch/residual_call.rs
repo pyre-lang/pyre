@@ -13655,16 +13655,6 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         {
                             return Ok(outcome);
                         }
-                        // A user-instance receiver resolves `__getitem__` on
-                        // its own type; inline that body instead of leaving
-                        // the subscript an opaque residual.  The storage folds
-                        // below are for builtin containers, which this
-                        // declines.
-                        if let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
-                            try_walker_inline_subscr_getitem(ctx, op, code, &r_args, dst, dst_bank)
-                        })? {
-                            return Ok(inlined);
-                        }
                         // BINARY_SUBSCR list/str/bytes getitem, and exact
                         // int/unicode-strategy dict through `getitem_slot`
                         // (`descr_getitem` / `ll_dict_get` / `raise_key_error`).
