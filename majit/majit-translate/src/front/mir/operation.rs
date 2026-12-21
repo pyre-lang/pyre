@@ -16084,15 +16084,8 @@ impl<'a> Lowering<'a> {
                         result_ty: self.value_type_of(&place_ty),
                     }
                 });
-                let res = self
-                    .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
                 let bb_id = self.emit_bb(mir_bb);
-                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                    result: Some(res.clone()),
-                    kind: op,
-                });
-                Ok(res)
+                Ok(self.emit_const_op_for_place(bb_id, &place_ty, op))
             }
             PlaceKind::Unknown => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: Place::Unknown"

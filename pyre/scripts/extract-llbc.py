@@ -108,6 +108,12 @@ CHARON_CORE_INCLUDE = [
     "--include",
     "core::char::convert::char_try_from_u32",
     "--include",
+    "core::char::convert::_::try_from",
+    # `CharTryFromError` itself, so the `try_from` bodies' error aggregate
+    # names a struct with its field rather than an opaque ADT.
+    "--include",
+    "core::char::convert::CharTryFromError",
+    "--include",
     "core::char::methods::len_utf8",
     "--include",
     "core::ops::range::_::contains",
@@ -264,6 +270,20 @@ CHARON_CORE_INCLUDE = [
     "core::convert::_::into",
     "--include",
     "core::convert::_::from",
+    # The integer conversions `impl TryFrom<u32> for u8` and the other
+    # `core::convert::num` impls (`lower_ascii` in the sre engine).
+    "--include",
+    "core::convert::num::_::try_from",
+    # `TryFromIntError` itself, so the `try_from` bodies' aggregate
+    # names a struct with its field rather than an opaque ADT.
+    "--include",
+    "core::num::error::TryFromIntError",
+    # Legacy integer module constants (`core::usize::MAX`); the `optional`
+    # crate's `Noned::get_none` for usize returns `std::usize::MAX`. The
+    # initializer reads the inherent `<int>::MAX`, which stays opaque and
+    # folds by the global's declared type (`const_eval_core_num_associated_const`).
+    "--include",
+    "core::legacy_int_modules::_::MAX",
 ]
 CHARON_ARGS = [
     "--hide-marker-traits",
@@ -292,9 +312,10 @@ CHARON_ARGS = [
     "--include",
     "rustpython_sre_engine::_",
     # `rustpython_sre_engine` keeps its marks as `optional::Optioned<usize>`;
-    # its methods (`some`, `none`, `unpack`, `is_none`, ...) and the `Noned`
-    # impls stay `opacity: Foreign` / `body: "Opaque"` unless included, so
-    # `_match` cannot lift `Optioned::unpack`.
+    # its methods (`some`, `none`, `unpack`, `is_none`, `get_none`, ...) and
+    # the `Noned` impls stay `opacity: Foreign` / `body: "Opaque"` unless
+    # included, so `_match` cannot lift `Optioned::unpack`. `Optioned::none`
+    # calls `Noned::get_none`.
     "--include",
     "optional::Optioned",
     "--include",
@@ -305,6 +326,8 @@ CHARON_ARGS = [
     "optional::_::none",
     "--include",
     "optional::_::is_none",
+    "--include",
+    "optional::_::get_none",
     "--include",
     "optional::_::is_some",
     "--include",
@@ -349,6 +372,9 @@ CHARON_ARGS = [
     "rustpython_wtf8::core_char::len_utf8",
     "--include",
     "rustpython_wtf8::core_char::encode_utf8_raw",
+    # `rustpython_sre_engine::string::is_space` calls this free function.
+    "--include",
+    "rustpython_wtf8::is_py_ascii_whitespace",
     # Primitive `Bits` associated consts (`EMPTY`) that `Flags::{intersects,
     # is_empty}` compare against. The impl lives outside the extraction set,
     # so the NamedConst initializer stays Opaque unless included; the

@@ -134,7 +134,7 @@ fn named_const_harvest_scopes_defining_crate_folds() {
     let mut folds = std::collections::HashMap::new();
     folds.insert(
         "pyre_object::intobject::W_INT_USER_GC_TYPE_ID".to_string(),
-        OpKind::ConstUInt(185),
+        Some(OpKind::ConstUInt(185)),
     );
     let _guard = super::push_named_const_folds(folds);
     assert!(matches!(
@@ -153,7 +153,7 @@ fn named_const_merge_restarts_when_a_crate_repeats() {
     use super::OpKind;
     let one = |path: &str, v: u64| {
         let mut m = std::collections::HashMap::new();
-        m.insert(path.to_string(), OpKind::ConstUInt(v));
+        m.insert(path.to_string(), Some(OpKind::ConstUInt(v)));
         m
     };
     // A fresh table for this test, restored when the guard drops.
@@ -190,9 +190,111 @@ fn harvest_named_const_folds_included_foreign_literal() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("foreign::THREADLOCAL_WORDS"),
-        Some(&OpKind::ConstUInt(33)),
+        Some(&Some(OpKind::ConstUInt(33))),
         "an --include'd foreign NamedConst with a translated literal init must harvest: {harvested:?}"
     );
+}
+
+#[test]
+fn harvest_named_const_folds_drops_ambiguous_normalized_path() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([
+            null,
+            init_fun(1, &path, literal_init_body("1")),
+            init_fun(2, &path, literal_init_body("2")),
+        ]),
+        serde_json::json!([
+            null,
+            named_const_global(1, &path, "pub const CONST: u32 = 1;", true, "NamedConst", 1),
+            named_const_global(2, &path, "pub const CONST: u32 = 2;", true, "NamedConst", 2),
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert_eq!(
+        harvested.get("fixture::shared::CONST"),
+        Some(&None),
+        "distinct values under one name_path must harvest as ambiguous: {harvested:?}"
+    );
+}
+
+#[test]
+fn harvest_named_const_folds_poisons_mixed_opacity_path() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null, init_fun(1, &path, literal_init_body("1"))]),
+        serde_json::json!([
+            null,
+            named_const_global(1, &path, "pub const CONST: u32 = 1;", true, "NamedConst", 1),
+            {
+                "def_id": 2,
+                "item_meta": item_meta_json(&path, "pub const CONST: u32;", true),
+                "global_kind": "NamedConst",
+                "ty": u32_ty(),
+                "value": "Opaque"
+            }
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert_eq!(
+        harvested.get("fixture::shared::CONST"),
+        Some(&None),
+        "mixed foldable and opaque decls at one name_path must poison: {harvested:?}"
+    );
+}
+
+#[test]
+fn harvest_named_const_folds_keeps_single_opaque_decl_absent() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null]),
+        serde_json::json!([
+            null,
+            {
+                "def_id": 1,
+                "item_meta": item_meta_json(&path, "pub const CONST: u32;", true),
+                "global_kind": "NamedConst",
+                "ty": u32_ty(),
+                "value": "Opaque"
+            }
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert!(
+        !harvested.contains_key("fixture::shared::CONST"),
+        "a single opaque decl must not harvest: {harvested:?}"
+    );
+}
+
+#[test]
+fn merge_named_const_folds_poisons_cross_artefact_ambiguity() {
+    use super::OpKind;
+    let some = |path: &str, v: u64| {
+        let mut m = std::collections::HashMap::new();
+        m.insert(path.to_string(), Some(OpKind::ConstUInt(v)));
+        m
+    };
+    let none = |path: &str| {
+        let mut m = std::collections::HashMap::new();
+        m.insert(path.to_string(), None);
+        m
+    };
+    let _guard = super::push_named_const_folds(std::collections::HashMap::new());
+    super::merge_named_const_folds("crate_a", some("shared::P", 1));
+    super::merge_named_const_folds("crate_b", none("shared::P"));
+    assert!(super::named_const_fold_for_path("shared::P").is_none());
+    super::merge_named_const_folds("crate_c", some("shared::Q", 1));
+    super::merge_named_const_folds("crate_d", some("shared::Q", 2));
+    assert!(super::named_const_fold_for_path("shared::Q").is_none());
+    super::merge_named_const_folds("crate_e", some("shared::R", 1));
+    super::merge_named_const_folds("crate_f", some("shared::R", 1));
+    assert!(matches!(
+        super::named_const_fold_for_path("shared::R"),
+        Some(OpKind::ConstUInt(1))
+    ));
 }
 
 #[test]
@@ -312,7 +414,7 @@ fn harvest_named_const_folds_included_foreign_overflow_init() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("foreign::TLFIELD_OFS"),
-        Some(&OpKind::ConstUInt(200)),
+        Some(&Some(OpKind::ConstUInt(200))),
         "an --include'd foreign NamedConst whose init is mul_with_overflow must harvest: {harvested:?}"
     );
 }
@@ -655,6 +757,30 @@ fn literal_init_body(value: &str) -> serde_json::Value {
                 "kind": {"Assign": [
                     {"kind": {"Local": 0}, "ty": ty},
                     {"Use": [{"Const": unsigned_const("U32", value)}, "No"]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
+fn char_as_u32_init_body(ch: &str) -> serde_json::Value {
+    let ty = u32_ty();
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": ty}
+        ]},
+        "body": [{
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": ty},
+                    {"UnaryOp": [
+                        {"Cast": {"Scalar": {"Integer": {"Unsigned": "U32"}}}},
+                        {"Const": [{"Char": ch}, {"Scalar": "Char"}]}
+                    ]}
                 ]}
             }],
             "kind": "Regular",
@@ -6902,7 +7028,7 @@ fn const_eval_init_body_folds_bitflags_from_bits_retain_newtype() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("fixture::flags::<Impl>::PREFIX"),
-        Some(&OpKind::ConstUInt(1)),
+        Some(&Some(OpKind::ConstUInt(1))),
         "harvest must see the folded PREFIX: {harvested:?}"
     );
     let graph = super::lower_function(&llbc, "read_prefix").expect("PREFIX global read lowers");
@@ -6922,6 +7048,72 @@ fn const_eval_init_body_folds_bitflags_from_bits_retain_newtype() {
         0,
         "PREFIX must not residualize: {graph:?}"
     );
+}
+
+/// `const UNDERSCORE: u32 = '_' as u32` is `_0 = UnaryOp(Cast(Scalar(U32)),
+/// Const(Char('_'))); Return`. The Char operand folds to its code point
+/// before the dest-only cast + destination narrowing.
+#[test]
+fn const_eval_init_body_folds_char_underscore_as_u32() {
+    let path = ["fixture", "UNDERSCORE"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null, init_fun(1, &path, char_as_u32_init_body("_"))]),
+        serde_json::json!([null]),
+    );
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("init body");
+    let op = super::const_eval_init_body(&llbc, &init).expect("'_' as u32 folds");
+    assert!(
+        matches!(op, OpKind::ConstUInt(95)),
+        "'_' as u32 is 95, got {op:?}"
+    );
+}
+
+#[test]
+fn const_eval_init_body_refuses_char_field_aggregate() {
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let holder_ty = bitflags_adt(0);
+    let holder = bitflags_struct(0, &["fixture", "Holder"], char_ty.clone(), false);
+    let init_fun = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "H"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": holder_ty},
+        "src": {"GlobalInitializer": {"id": 1}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": holder_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": holder_ty},
+                        {"Aggregate": [
+                            {"Adt": [0, null, null]},
+                            [{"Const": [{"Char": "_"}, char_ty]}]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![holder],
+        vec![serde_json::Value::Null, init_fun],
+        vec![],
+    );
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("init body");
+    assert!(super::const_eval_init_body(&llbc, &init).is_none());
 }
 
 #[test]

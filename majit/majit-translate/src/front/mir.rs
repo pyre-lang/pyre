@@ -475,12 +475,19 @@ fn is_core_num_primitive_self(seg: &str) -> bool {
 
 /// Leaf of a `core::num::<Impl>::{leaf}` call, including the
 /// crate-stripped `num::<Impl>::{leaf}` spelling `spec_segments`
-/// emits and the FunDecl-identity primitive Self
-/// `core::num::usize::{leaf}`. Identity segments are skipped, so a
+/// emits, the FunDecl-identity primitive Self
+/// `core::num::usize::{leaf}`, and crate-stripped
+/// `convert::num::<Impl>::try_from` (`core::convert::num` integer
+/// `TryFrom`). Identity segments are skipped, so a
 /// colliding primitive method keeps the leaf its matcher reads.
 pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     match path_without_impl_identity(segments).as_slice() {
         ["core", .., "num", "<Impl>", leaf] => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
+        ["convert", "num", "<Impl>", leaf]
+            if crate::front::clause_spec::template_callable_leaf(leaf) == "try_from" =>
+        {
             Some(crate::front::clause_spec::template_callable_leaf(leaf))
         }
         ["num", "<Impl>", leaf] => Some(crate::front::clause_spec::template_callable_leaf(leaf)),
@@ -720,7 +727,9 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
     let _named_const_folds = if llbcs.len() > 1 {
         let mut folds = std::collections::HashMap::new();
         for llbc in llbcs {
-            folds.extend(harvest_named_const_folds(llbc));
+            for (key, value) in harvest_named_const_folds(llbc) {
+                merge_named_const_fold_entry(&mut folds, key, value);
+            }
         }
         Some(push_named_const_folds(folds))
     } else {
