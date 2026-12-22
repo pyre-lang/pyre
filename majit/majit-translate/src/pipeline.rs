@@ -255,6 +255,13 @@ pub struct SymbolicTargetDecl {
     /// (`Llbc::crate_name`) when [`Self::registered_external`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_external_owner: Option<String>,
+    /// The body returns with slots still published above the depth it was
+    /// entered at (`Llbc::is_stack_leaves_above_fn`), or returns the index of
+    /// such a slot (`Llbc::is_stack_returns_index_fn`): it pins on its
+    /// caller's bracket, and the caller's close is what rewinds them. An
+    /// adapter around such a body must not open a bracket of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaves_caller_roots: bool,
 }
 
 /// The shape of one LLBC type, enough to choose a word conversion.

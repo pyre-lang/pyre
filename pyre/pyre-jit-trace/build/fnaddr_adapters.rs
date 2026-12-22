@@ -26,7 +26,7 @@ use serde::Serialize;
 
 /// Generator schema hashed into the extraction-owned publication key.
 /// Bump when `manifest.json` / `targets.json` fields change meaning.
-pub const FNADDR_PUBLICATION_SCHEMA: &str = "12";
+pub const FNADDR_PUBLICATION_SCHEMA: &str = "13";
 
 /// Crate stamps whose `source=`/config identity lines join the combined key.
 /// Order matches `scripts/llbc_extract.py` `FNADDR_PUBLICATION_CRATES`.
@@ -707,6 +707,8 @@ struct SelectedAdapter<'a> {
     layouts: &'a [Arc<BhSizeSpec>],
     /// Per-source-parameter graph `MutRef<T>` stamp (`SymbolicFnaddrTarget.cell_args`).
     cells: Vec<bool>,
+    /// `SymbolicTargetDecl::leaves_caller_roots`.
+    leaves_caller_roots: bool,
 }
 
 struct Skip {
@@ -929,6 +931,7 @@ fn select_target<'a>(
         instance_args: &target.identity.instance_args,
         layouts,
         cells,
+        leaves_caller_roots: decl.leaves_caller_roots,
     })
 }
 
@@ -3089,13 +3092,13 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     }
     // Root only interpreter fragments: `pin_roots` takes `PyObjectRef`.
     // majit-rlib has no `pyre_object`. Union GC slots with graph MutRef cells.
-    // `PyError::pin` publishes its handle on the caller's root bracket and
-    // returns that slot for `PyError::reload`. A bracket of the adapter's own
-    // would sit under the pin and closing it would truncate the pin away, so
-    // the handle goes to `pin` unrooted: nothing collects before `pin_root`
-    // has it on the stack.
+    // `RootScope::pin_roots`, `PyError::pin` and the like publish on the
+    // caller's root bracket and answer slots the caller reads back. A bracket
+    // of the adapter's own would sit under those pins and closing it would
+    // truncate them away, so the handles go to the callee unrooted: nothing
+    // collects before it has them on the stack.
     let pin_slots = adapter_pin_slots(adapter);
-    let bracketed = !publishes_caller_root(adapter.path);
+    let bracketed = !adapter.leaves_caller_roots;
     if crate_can_pin(adapter.crate_head) && !pin_slots.is_empty() {
         if bracketed {
             out.push_str("    let _roots = pyre_object::gc_roots::push_roots();\n");
@@ -3220,15 +3223,6 @@ fn emit_rows_static(out: &mut String, adapters: &[&SelectedAdapter<'_>]) {
         );
     }
     out.push_str("];\n\n");
-}
-
-/// A callee that leaves a root on the caller's bracket for the caller to read
-/// back by slot (`PyError::pin`).
-fn publishes_caller_root(path: &str) -> bool {
-    path.rsplit("::").next() == Some("pin")
-        && path
-            .split("::")
-            .any(|segment| segment == "PyError" || segment == "error")
 }
 
 fn emit_rows_to_vec(out: &mut String) {
@@ -3929,6 +3923,10 @@ pub fn emit_adapter_source(
         instance_args,
         layouts,
         cells,
+        leaves_caller_roots: target
+            .decl
+            .as_ref()
+            .is_some_and(|decl| decl.leaves_caller_roots),
     };
     let mut out = String::new();
     emit_adapter(&mut out, &adapter);
@@ -3981,6 +3979,7 @@ mod tests {
                 owner_module_path: Some(vec!["pyre_object".to_string(), "lltype".to_string()]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::lltype::TypeIdCell::get".to_string()),
             identity,
@@ -4060,6 +4059,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_interpreter::pyframe::FrameBox::new".to_string()),
             ..Default::default()
@@ -4152,6 +4152,7 @@ mod tests {
                 owner_module_path: Some(vec!["pyre_object".to_string(), "bytesobject".to_string()]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::bytesobject::bytes_like_data".to_string()),
             ..Default::default()
@@ -4165,6 +4166,20 @@ mod tests {
         layouts: &[Arc<BhSizeSpec>],
     ) -> String {
         emit_adapter_source(target, rust_path, crate_head, layouts)
+    }
+
+    /// The adapter's own bracket sits under whatever the callee pins on its
+    /// caller's bracket, so closing it would drop those slots as well.
+    #[test]
+    fn callee_leaving_roots_for_its_caller_gets_no_adapter_bracket() {
+        let mut target = slice_return_target();
+        let bracket = "let _roots = pyre_object::gc_roots::push_roots();";
+        let src = emit_plan(&target, "super::bytes_like_data", "pyre_object", &[]);
+        assert!(src.contains(bracket), "{src}");
+        target.decl.as_mut().expect("decl").leaves_caller_roots = true;
+        let src = emit_plan(&target, "super::bytes_like_data", "pyre_object", &[]);
+        assert!(!src.contains(bracket), "{src}");
+        assert!(src.contains("super::bytes_like_data("), "{src}");
     }
 
     #[test]
@@ -4197,6 +4212,7 @@ mod tests {
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "error".to_string()]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_interpreter::error::PyError::get_w_value".to_string()),
             cell_args: vec![true, false],
@@ -4289,6 +4305,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some(path.to_string()),
             ..Default::default()
@@ -4380,6 +4397,7 @@ mod tests {
                 owner_module_path: None,
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some(
                 "pyre_interpreter::interp_generators::generatorentry_portal".to_string(),
@@ -4449,6 +4467,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::dictmultiobject::w_dict_next_slot".to_string()),
             ..Default::default()
@@ -4611,6 +4630,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::setitem_lookup_done".to_string()),
             ..Default::default()
@@ -4662,6 +4682,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_interpreter::objspace::descroperation::compare".to_string()),
             ..Default::default()
@@ -4698,6 +4719,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::insert_with_hash".to_string()),
             ..Default::default()
@@ -4818,6 +4840,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_object::rordereddict::RDict::take_ptr".to_string()),
             ..Default::default()
@@ -4909,6 +4932,7 @@ mod tests {
                 ]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some(format!("pyre_interpreter::{path}")),
             ..Default::default()
@@ -5045,6 +5069,7 @@ mod tests {
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "call".to_string()]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some(path.to_string()),
             ..Default::default()
@@ -5695,6 +5720,7 @@ mod tests {
                 owner_module_path: None,
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some(path.to_string()),
             cell_args: Vec::new(),
@@ -5737,6 +5763,7 @@ mod tests {
                 owner_module_path: None,
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: None,
             cell_args: vec![true, true],
@@ -6086,6 +6113,7 @@ mod tests {
                 owner_module_path: Some(vec!["pyre_interpreter".to_string(), "eval".to_string()]),
                 registered_external: false,
                 registered_external_owner: None,
+                leaves_caller_roots: false,
             }),
             decl_path: Some("pyre_interpreter::eval::push_anchored".to_string()),
             ..Default::default()
@@ -6225,6 +6253,7 @@ pub mod cpyext;
             instance_args: empty,
             layouts: &layouts,
             cells: cells_r,
+            leaves_caller_roots: false,
         };
         let plain_selected = SelectedAdapter {
             index: 2,
@@ -6239,6 +6268,7 @@ pub mod cpyext;
             instance_args: empty,
             layouts: &layouts,
             cells: cells_p,
+            leaves_caller_roots: false,
         };
         let mut out = String::new();
         emit_adapter(&mut out, &rtyped_selected);

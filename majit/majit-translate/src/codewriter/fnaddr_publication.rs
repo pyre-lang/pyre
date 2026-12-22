@@ -3385,6 +3385,7 @@ mod tests {
             owner_module_path: None,
             registered_external: false,
             registered_external_owner: None,
+            leaves_caller_roots: false,
         }
     }
 
@@ -5637,6 +5638,7 @@ mod tests {
             owner_module_path: None,
             registered_external: false,
             registered_external_owner: None,
+            leaves_caller_roots: false,
         }
     }
 
