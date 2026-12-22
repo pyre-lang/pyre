@@ -15,7 +15,6 @@ use crate::rlib::rstring::{
     emit_getitem, emit_ord, emit_un, finish_graph, goto, hl, ret, signed_const, v,
 };
 use crate::translator::rtyper::error::TyperError;
-use crate::translator::rtyper::lltypesystem::llmemory::sizeof_wchar_t;
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::rtyper::lltypesystem::rbuilder::{STRINGBUILDERPTR, StringBuilderRepr};
 use crate::translator::rtyper::lltypesystem::rstr::{
@@ -557,23 +556,21 @@ fn build_unicode_encode_utf_8_elidable_helper_graph(
 
     // if ((allow_surrogates or MAXUNICODE < 65536 or is_narrow_host()) and
     //     ch <= 0xDBFF and 0xDC00 <= ch2 <= 0xDFFF):
+    // MAXUNICODE is 0x10ffff whatever the width of UniChar, and
+    // is_narrow_host() is false once translated.
     let high = blk(c_ch2.clone());
     let low_min = blk(c_ch2.clone());
     let low_max = blk(c_ch2.clone());
     let combine = blk(c_ch2.clone());
     let args = with_args(&c_ch, &[&code2]);
-    if sizeof_wchar_t() == 2 {
-        goto(&has_next, args, high.clone());
-    } else {
-        branch(
-            &has_next,
-            allow.clone(),
-            args,
-            high.clone(),
-            hls(&c_ch),
-            isolated.clone(),
-        );
-    }
+    branch(
+        &has_next,
+        allow.clone(),
+        args,
+        high.clone(),
+        hls(&c_ch),
+        isolated.clone(),
+    );
     let is_high = emit_cmp(&high, "int_le", &ch, 0xDBFF);
     branch(
         &high,

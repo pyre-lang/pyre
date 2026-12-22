@@ -5517,9 +5517,7 @@ mod tests {
             )
         };
         assert_eq!(ints(run(&[0x20AC])), [0xE2, 0x82, 0xAC]);
-        if sizeof_wchar_t() == 4 {
-            assert_eq!(run(&[0xD800, 0xDC00]).unwrap_err(), "UnicodeEncodeError");
-        }
+        assert_eq!(run(&[0xD800, 0xDC00]).unwrap_err(), "UnicodeEncodeError");
         assert_eq!(run(&[0xDC00]).unwrap_err(), "UnicodeEncodeError");
     }
 
@@ -5547,6 +5545,20 @@ mod tests {
             checkgraph(&graph);
             let func = graph.func.as_ref().expect("func");
             assert_eq!(func._elidable_function_, elidable, "{method}({encoding:?})");
+            // `mallocstr` / `mallocunicode` clear `hash` after the malloc.
+            if encoding != "utf-8" {
+                let clears_hash = graph.iterblocks().iter().any(|block| {
+                    block.borrow().operations.iter().any(|op| {
+                        op.opname == "setfield"
+                            && matches!(
+                                &op.args[1],
+                                Hlvalue::Constant(c)
+                                    if matches!(&c.value, ConstValue::ByteStr(b) if b == b"hash")
+                            )
+                    })
+                });
+                assert!(clears_hash, "{method}({encoding:?})");
+            }
         }
         let str_decode =
             build_str_decode_utf8_helper_graph(&rtyper, "str_decode_utf8").expect("graph");

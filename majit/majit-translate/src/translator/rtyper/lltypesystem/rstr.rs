@@ -2636,7 +2636,7 @@ pub(crate) fn build_ll_convert_chars_helper_graph(
         start
     };
 
-    // length = len(s.chars); result = malloc(length)
+    // length = len(s.chars); result = mallocstr(length)
     let carry = [s.clone(), length.clone(), result.clone(), i.clone()];
     let loop_ = blk(carry.to_vec());
     let n = emit_len(&src_kind, &body, &s);
@@ -2649,10 +2649,11 @@ pub(crate) fn build_ll_convert_chars_helper_graph(
         ],
         hl(&result),
     ));
-    goto(
+    close_with_mallocstr_hash_clear(
         &body,
-        vec![hl(&s), hl(&n), hl(&result), signed_const(0)],
+        &result,
         loop_.clone(),
+        vec![hl(&s), hl(&n), hl(&result), signed_const(0)],
     );
 
     // for i in range(length): c = s.chars[i]
