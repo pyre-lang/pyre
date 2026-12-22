@@ -281,7 +281,10 @@ unsafe fn kwargs_setitem_correct_indirection(
         }
     }
     if keys_w.len() >= KWARGS_PROMOTE_THRESHOLD {
-        KWARGS_DICT_STRATEGY.switch_to_unicode_strategy(w_dict);
+        let (mut w_dict, mut w_key, mut w_value) = (w_dict, w_key, w_value);
+        crate::with_roots!(w_dict, w_key, w_value => {
+            KWARGS_DICT_STRATEGY.switch_to_unicode_strategy(w_dict)
+        });
         crate::dictmultiobject::w_dict_store(w_dict, w_key, w_value);
         return;
     }
@@ -503,13 +506,13 @@ impl DictStrategy for KwargsDictStrategy {
     /// `kwargsdict.py getitem` — `is_correct_type` →
     /// `getitem_correct` / `_getitem_correct_indirection`, else
     /// `_never_equal_to` short-circuit or promote.
-    unsafe fn getitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> PyObjectRef {
+    unsafe fn getitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> PyObjectRef {
         if Self::is_correct_type(w_key) {
             return kwargs_getitem_correct_indirection(w_dict, w_key).unwrap_or(PY_NULL);
         }
         // `kwargsdict.py _never_equal_to` returns False — no
         // short-circuit; always promote and retry.
-        self.switch_to_object_strategy(w_dict);
+        crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_lookup(w_dict, w_key).unwrap_or(PY_NULL)
     }
 
@@ -567,19 +570,24 @@ impl DictStrategy for KwargsDictStrategy {
 
     /// `kwargsdict.py setitem` — `is_correct_type` → `setitem_correct` /
     /// `_setitem_correct_indirection`, else promote to object strategy.
-    unsafe fn setitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef, w_value: PyObjectRef) {
+    unsafe fn setitem(
+        &self,
+        mut w_dict: PyObjectRef,
+        mut w_key: PyObjectRef,
+        mut w_value: PyObjectRef,
+    ) {
         if Self::is_correct_type(w_key) {
             kwargs_setitem_correct_indirection(w_dict, w_key, w_value);
             return;
         }
-        self.switch_to_object_strategy(w_dict);
+        crate::with_roots!(w_dict, w_key, w_value => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_store(w_dict, w_key, w_value);
     }
 
     /// `kwargsdict.py delitem` — switches to object strategy
     /// first (XXX comment: "could do better but is it worth it?").
-    unsafe fn delitem(&self, w_dict: PyObjectRef, w_key: PyObjectRef) -> bool {
-        self.switch_to_object_strategy(w_dict);
+    unsafe fn delitem(&self, mut w_dict: PyObjectRef, mut w_key: PyObjectRef) -> bool {
+        crate::with_roots!(w_dict, w_key => self.switch_to_object_strategy(w_dict));
         crate::dictmultiobject::w_dict_delitem(w_dict, w_key)
     }
 

@@ -4274,3 +4274,74 @@ assert "k" not in wvd
         "startup, codecs, _string, type_dict, and weakref cleanup must survive allocation-time nursery GC stress",
     );
 }
+
+/// Regression for `KwargsDictStrategy` strategy transitions under
+/// allocation-time nursery stress (`MAJIT_GC_STRESS_TRACE_ALLOC=1`):
+/// - `delitem`: `switch_to_object_strategy` before `w_dict_delitem` (`pop`/`del`).
+/// - `getitem`: `switch_to_object_strategy` before `w_dict_lookup`.
+/// - `setitem`: `switch_to_object_strategy` before `w_dict_store`.
+/// - `kwargs_setitem_correct_indirection`: `switch_to_unicode_strategy` at
+///   `KWARGS_PROMOTE_THRESHOLD` before `w_dict_store`.
+#[test]
+fn gc_stress_kwargs_dict_strategy_switch_rooting() {
+    const CHILD: &str = "PYRE_KWARGS_DICT_SWITCH_GC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gc_stress_kwargs_dict_strategy_switch_rooting",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PYRE_GC_STRESS_CHILD", "1")
+            .env("MAJIT_GC_STRESS_TRACE_ALLOC", "1")
+            .env("PYPY_GC_NURSERY", "64k")
+            .env("PYPY_GC_DEBUG", "1")
+            .env("PYPY_GC_NURSERY_DEBUG", "1")
+            .output()
+            .expect("run isolated KwargsDictStrategy switch GC-root regression");
+        assert!(
+            output.status.success(),
+            "KwargsDictStrategy switch lost receiver/key/value under MAJIT_GC_STRESS_TRACE_ALLOC=1 ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    run_on_worker(
+        r#"
+def make_kw(**kw):
+    return kw
+
+for i in range(60):
+    kw_del = make_kw(alpha=i, beta=[i + 1])
+    key_pop = "al" + "pha"
+    assert kw_del.pop(key_pop) == i
+    key_del = "be" + "ta"
+    del kw_del[key_del]
+    assert kw_del == {}
+
+    kw_get = make_kw(x=i, y=i + 2)
+    miss_k = (i, i + 1)
+    assert kw_get.get(miss_k) is None
+    assert (i, i + 3) not in kw_get
+
+    kw_set = make_kw(x=i)
+    obj_k = (i, i + 1)
+    obj_v = [i]
+    kw_set[obj_k] = obj_v
+    assert kw_set[obj_k] == [i]
+
+    kw_promo = make_kw(init=i)
+    for j in range(20):
+        k = f"dyn_key_{i}_{j}"
+        kw_promo[k] = [j]
+    assert kw_promo["init"] == i
+    assert kw_promo[f"dyn_key_{i}_19"] == [19]
+"#,
+        "kwargs_dict_strategy_switch_gc_stress.py",
+        "KwargsDictStrategy switch GC rooting",
+        "KwargsDictStrategy getitem/setitem/delitem/threshold promotion must keep receiver, key, and value rooted across strategy switches",
+    );
+}
