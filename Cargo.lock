@@ -2844,6 +2844,7 @@ dependencies = [
  "pyre-native",
  "pyre-object",
  "pyre-sandbox",
+ "rustc-hash",
  "rustpython-bigint",
  "rustpython-common",
  "rustpython-compiler",

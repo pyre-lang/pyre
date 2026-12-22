@@ -20,10 +20,33 @@ unsafe extern "C" {
     fn crt_getwche() -> u16;
     #[link_name = "_putwch"]
     fn crt_putwch(ch: u16) -> u16;
-    #[link_name = "_ungetwch"]
-    fn crt_ungetwch(ch: u16) -> u16;
-    #[link_name = "_setmode"]
-    fn crt_setmode(fd: i32, mode: i32) -> i32;
+}
+
+/// The CRT calls whose failure `lib_pypy/msvcrt.py _ioerr` reports from
+/// `_ffi.errno`, the errno saved around the call.
+mod ll {
+    use majit_rlib::rffi::{INT, RFFI_SAVE_ERRNO};
+
+    majit_rlib::rffi::external_compilation_info! {
+        const ECI = {
+            includes: ["io.h", "conio.h", "wchar.h"],
+        };
+    }
+
+    majit_rlib::rffi::llexternal!(
+        pub(super) crt_ungetwch = "_ungetwch",
+        [u16],
+        u16,
+        compilation_info = ECI,
+        save_err = RFFI_SAVE_ERRNO
+    );
+    majit_rlib::rffi::llexternal!(
+        pub(super) crt_setmode = "_setmode",
+        [INT, INT],
+        INT,
+        compilation_info = ECI,
+        save_err = RFFI_SAVE_ERRNO
+    );
 }
 
 /// `lib_pypy/msvcrt.py putwch` / `ungetwch`: one Python character, including
@@ -178,10 +201,10 @@ pyre_interpreter::py_module! {
         }
         fn ungetwch(unicode_char: pyre_object::PyObjectRef) -> Result<(), pyre_interpreter::PyError> {
             let ch = wchar_w(unicode_char, "ungetwch")?;
-            let result = unsafe { rustpython_host_env::suppress_iph!(crt_ungetwch(ch)) };
+            let result = unsafe { rustpython_host_env::suppress_iph!(ll::crt_ungetwch(ch)) };
             if result == u16::MAX {
                 return Err(pyre_interpreter::PyError::os_error_syscall(
-                    unsafe { majit_rlib::rposix::_get_errno() }, pyre_object::PY_NULL,
+                    majit_rlib::rposix::get_saved_errno(), pyre_object::PY_NULL,
                 ));
             }
             Ok(())
@@ -217,10 +240,10 @@ pyre_interpreter::py_module! {
             // `lib_pypy/msvcrt.py setmode` passes both converted arguments
             // directly to the CRT. Prevalidating a Borrowed descriptor here
             // changes the CRT's mode-before-descriptor error order.
-            let previous = unsafe { rustpython_host_env::suppress_iph!(crt_setmode(fd, flags)) };
+            let previous = unsafe { rustpython_host_env::suppress_iph!(ll::crt_setmode(fd, flags)) };
             if previous == -1 {
                 return Err(pyre_interpreter::PyError::os_error_syscall(
-                    unsafe { majit_rlib::rposix::_get_errno() }, pyre_object::PY_NULL,
+                    majit_rlib::rposix::get_saved_errno(), pyre_object::PY_NULL,
                 ));
             }
             Ok(previous)
