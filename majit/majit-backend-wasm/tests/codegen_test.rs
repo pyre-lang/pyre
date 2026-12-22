@@ -5410,6 +5410,75 @@ fn function_type(
     panic!("module has no type section");
 }
 
+/// Unique type-section signatures that nothing references: function
+/// declarations, func imports, `call_indirect` / `return_call_indirect`,
+/// or a `block`/`loop`/`if` `BlockType::FuncType`. wasmtime compiles one
+/// `wasm_to_array` trampoline per unique type, used or not.
+fn unused_unique_type_count(bytes: &[u8]) -> usize {
+    use std::collections::HashSet;
+    let mut sigs: Vec<(Vec<wasmparser::ValType>, Vec<wasmparser::ValType>)> = Vec::new();
+    let mut used = HashSet::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        match payload.unwrap() {
+            wasmparser::Payload::TypeSection(reader) => {
+                for group in reader {
+                    for ty in group.unwrap().into_types() {
+                        let func = ty.unwrap_func();
+                        sigs.push((func.params().to_vec(), func.results().to_vec()));
+                    }
+                }
+            }
+            wasmparser::Payload::FunctionSection(reader) => {
+                for idx in reader {
+                    used.insert(idx.unwrap());
+                }
+            }
+            wasmparser::Payload::ImportSection(reader) => {
+                for import in reader {
+                    if let wasmparser::TypeRef::Func(idx) = import.unwrap().ty {
+                        used.insert(idx);
+                    }
+                }
+            }
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                let mut operators = body.get_operators_reader().unwrap();
+                while !operators.eof() {
+                    match operators.read().unwrap() {
+                        wasmparser::Operator::CallIndirect { type_index, .. }
+                        | wasmparser::Operator::ReturnCallIndirect { type_index, .. } => {
+                            used.insert(type_index);
+                        }
+                        wasmparser::Operator::Block { blockty }
+                        | wasmparser::Operator::Loop { blockty }
+                        | wasmparser::Operator::If { blockty } => {
+                            if let wasmparser::BlockType::FuncType(idx) = blockty {
+                                used.insert(idx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let unique: HashSet<_> = sigs.iter().cloned().collect();
+    let used_unique: HashSet<_> = used
+        .iter()
+        .filter_map(|&idx| sigs.get(idx as usize).cloned())
+        .collect();
+    unique.len().saturating_sub(used_unique.len())
+}
+
+fn assert_every_unique_type_is_referenced(bytes: &[u8]) {
+    validate_wasm(bytes);
+    assert_eq!(
+        unused_unique_type_count(bytes),
+        0,
+        "every unique type-section signature must be referenced"
+    );
+}
+
 fn entry_function_type_index(bytes: &[u8]) -> usize {
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         if let wasmparser::Payload::FunctionSection(functions) = payload.unwrap() {
@@ -5559,13 +5628,19 @@ fn parameter_entry_does_not_arm_guard_param_dispatch() {
     assert_eq!(guards.len(), 2, "GuardTrue and Finish");
     let types = return_call_indirect_type_indices(&bytes);
     assert!(
-        types.contains(&0),
-        "frame-entry epilogue uses type 0, got {types:?}"
+        !types.is_empty(),
+        "frame-entry epilogue tail-calls the attached bridge"
     );
-    assert!(
-        types.iter().all(|&t| t == 0),
-        "no typed guard tail-call when param dispatch is off, got {types:?}"
-    );
+    for &idx in &types {
+        assert_eq!(
+            function_type(&bytes, idx as usize),
+            (
+                vec![wasmparser::ValType::I32],
+                vec![wasmparser::ValType::I32]
+            ),
+            "frame-entry epilogue uses (i32)->(i32), got type {idx}"
+        );
+    }
 }
 
 #[test]
@@ -5581,9 +5656,133 @@ fn parameter_entry_registers_distinct_guard_fail_arities() {
     assert_eq!(guards.len(), 2, "GuardTrue and Finish");
     let types = return_call_indirect_type_indices(&bytes);
     assert!(
-        types.iter().any(|&t| t != 0),
+        types.iter().any(|&t| {
+            function_type(&bytes, t as usize)
+                != (
+                    vec![wasmparser::ValType::I32],
+                    vec![wasmparser::ValType::I32],
+                )
+        }),
         "arity-2 guard tail-call uses a declared parameter type, got {types:?}"
     );
+}
+
+#[test]
+fn type_section_plain_loop_has_no_unused_unique_types() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = vec![
+        Op::new(
+            OpCode::Label,
+            &[rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))],
+        ),
+        Op::new(
+            OpCode::Jump,
+            &[rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))],
+        ),
+    ];
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    assert_every_unique_type_is_referenced(&bytes);
+}
+
+#[test]
+fn type_section_residual_call_has_no_unused_unique_types() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let ops = vec![
+        void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], 8, &arena),
+        Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
+    ];
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    assert_every_unique_type_is_referenced(&bytes);
+}
+
+#[test]
+fn type_section_call_assembler_has_no_unused_unique_types() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let token = test_ca_token();
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let call = make_op(
+        OpCode::CallAssemblerI,
+        &[OpRef::input_arg_int(0)],
+        OpRef::int_op(1),
+        &arena,
+    );
+    call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
+        arg_types: vec![Type::Int],
+        result_type: Type::Int,
+        token: std::sync::Arc::clone(&token),
+    }));
+    let ops = vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs,
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        ops,
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::fixed(),
+        ca: codegen::CaParams {
+            emit_ca: true,
+            targets: HashMap::from([(
+                token.identity_key(),
+                codegen::CaTarget {
+                    dispatch_entry: 1024,
+                },
+            )]),
+            deopt_helper_slot: 1,
+            ca_push_fn_ptr: 2,
+            ca_pop_fn_ptr: 3,
+            ca_reload_fn_ptr: 4,
+            ca_reload_caller_fn_ptr: 5,
+            ..codegen::CaParams::default()
+        },
+        arena: std::rc::Rc::clone(&arena),
+    };
+    let bytes = codegen::build_wasm_module(&inputs)
+        .expect("CALL_ASSEMBLER uniqueness fixture should compile")
+        .0;
+    assert_every_unique_type_is_referenced(&bytes);
+}
+
+#[test]
+fn type_section_wide_label_param_entry_has_no_unused_unique_types() {
+    let arena = CompileArena::new();
+    let (inputargs, ops) = peeled_n_ops(3, &arena);
+    let (bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&bytes);
+    let (_, _, exports) = module_shape(&bytes);
+    assert!(
+        exports.contains_key("trace_wide"),
+        "peeled loop publishes a wide parameter entry"
+    );
+    assert_every_unique_type_is_referenced(&bytes);
 }
 
 #[test]
@@ -5861,9 +6060,9 @@ fn test_true_void_int_ref_call_uses_void_result_type_without_drop() {
     assert!(has_table_import(&bytes));
     assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
     let (indirect_calls, drops) = indirect_call_types_and_drop_count(&bytes);
-    assert_eq!(indirect_calls, vec![(3, 0)]);
+    assert_eq!(indirect_calls.len(), 1);
     assert_eq!(
-        function_type(&bytes, 3),
+        function_type(&bytes, indirect_calls[0].0 as usize),
         (
             vec![wasmparser::ValType::I64, wasmparser::ValType::I64],
             vec![]
@@ -6063,7 +6262,7 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
     assert_eq!(guards.len(), 1);
     let (indirect_calls, drops) = indirect_call_types_and_drop_count(&bytes);
     // No reload between them: `CaParams::default()` publishes no reload helper.
-    assert_eq!(indirect_calls, vec![(3, 0), (3, 0)]);
+    assert_eq!(indirect_calls.len(), 2);
     assert_eq!(
         function_type(&bytes, indirect_calls[0].0 as usize),
         (
@@ -6127,9 +6326,9 @@ fn test_void_word_abi_call_uses_i64_result_type_and_drop() {
     assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
     let (indirect_calls, drops) = indirect_call_types_and_drop_count(&bytes);
     // The call alone: `CaParams::default()` publishes no reload helper.
-    assert_eq!(indirect_calls, vec![(2, 0)]);
+    assert_eq!(indirect_calls.len(), 1);
     assert_eq!(
-        function_type(&bytes, 2),
+        function_type(&bytes, indirect_calls[0].0 as usize),
         (
             vec![wasmparser::ValType::I64],
             vec![wasmparser::ValType::I64]
@@ -6167,10 +6366,18 @@ fn test_frame_reload_is_emitted_only_when_a_reload_helper_is_published() {
 
     let unpublished = build(codegen::CaParams::default());
     validate_wasm(&unpublished);
+    let unpublished_calls = indirect_call_types_and_drop_count(&unpublished).0;
     assert_eq!(
-        indirect_call_types_and_drop_count(&unpublished).0,
-        vec![(2, 0)],
+        unpublished_calls.len(),
+        1,
         "the call alone; a frame the host never pushed has nothing to reload from"
+    );
+    assert_eq!(
+        function_type(&unpublished, unpublished_calls[0].0 as usize),
+        (
+            vec![wasmparser::ValType::I64],
+            vec![wasmparser::ValType::I64]
+        )
     );
 
     let published = build(codegen::CaParams {
@@ -6178,10 +6385,22 @@ fn test_frame_reload_is_emitted_only_when_a_reload_helper_is_published() {
         ..codegen::CaParams::default()
     });
     validate_wasm(&published);
+    let published_calls = indirect_call_types_and_drop_count(&published).0;
     assert_eq!(
-        indirect_call_types_and_drop_count(&published).0,
-        vec![(2, 0), (1, 0)],
+        published_calls.len(),
+        2,
         "the reload follows the call whose collection may have moved the frame"
+    );
+    assert_eq!(
+        function_type(&published, published_calls[0].0 as usize),
+        (
+            vec![wasmparser::ValType::I64],
+            vec![wasmparser::ValType::I64]
+        )
+    );
+    assert_eq!(
+        function_type(&published, published_calls[1].0 as usize),
+        (vec![], vec![wasmparser::ValType::I64])
     );
 }
 
