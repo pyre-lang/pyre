@@ -6764,20 +6764,18 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
                         ("is_file", dir_entry_is_file),
                         ("stat", dir_entry_stat),
                     ] {
-                        unsafe {
-                            pyre_object::dictmultiobject::w_dict_setitem_str_no_proxy(
-                                pyre_object::gc_roots::shadow_stack_get(ns_slot),
-                                name,
-                                with_posix_kwonly_defaults(
-                                    crate::make_builtin_function_with_signature(
-                                        name,
-                                        f,
-                                        posix_posonly_sig(&["self"], &["follow_symlinks"]),
-                                    ),
-                                    &["follow_symlinks"],
+                        crate::__pyre_put_new!(
+                            ns_slot,
+                            name,
+                            with_posix_kwonly_defaults(
+                                crate::make_builtin_function_with_signature(
+                                    name,
+                                    f,
+                                    posix_posonly_sig(&["self"], &["follow_symlinks"]),
                                 ),
+                                &["follow_symlinks"],
                             )
-                        };
+                        );
                     }
                     for (name, f) in [
                         (
