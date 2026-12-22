@@ -926,7 +926,16 @@ pub unsafe fn getslotvalue(obj: PyObjectRef, slotindex: u32) -> Option<PyObjectR
         unsafe { has_mapdict_layout(obj) },
         "W_Root.getslotvalue: receiver has no mapdict slot storage"
     );
-    let obj = ensure_mapdict_initialized(obj);
+    // `PlainAttribute.delete` rebuilds storage (`copy` + `add_attr`) and
+    // `_set_mapdict_storage_and_map` publishes the new block then the new
+    // map. Hold the instance stripe across map load, `find_map_attr`, and
+    // the slot read (`MapdictSlotsSupport.getslotvalue`).
+    // `_PyObject_GenericGetAttrWithDict` / `Py_BEGIN_CRITICAL_SECTION`
+    // holds the object lock across the managed-dict values load.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[obj]);
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(base));
+    let obj = ensure_mapdict_initialized(pyre_object::gc_roots::shadow_stack_get(base));
     let mut inst = mapdict_carrier(obj);
     let map = inst._get_mapdict_map();
     let attrkind = SLOTS_STARTING_FROM + slotindex as u16;
@@ -952,7 +961,17 @@ pub unsafe fn setslotvalue(obj: PyObjectRef, slotindex: u32, w_value: PyObjectRe
         unsafe { has_mapdict_layout(obj) },
         "W_Root.setslotvalue: receiver has no mapdict slot storage"
     );
-    let (obj, w_value) = ensure_initialized_pair(obj, w_value);
+    // Same stripe as `getslotvalue`: `node_write` may grow storage
+    // (`_set_mapdict_increase_storage1`) or `_mapdict_read_storage` an
+    // unboxed bank (`UnboxedPlainAttribute._direct_write`).
+    // `MapdictSlotsSupport.setslotvalue`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[obj, w_value]);
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(base));
+    let (obj, w_value) = ensure_initialized_pair(
+        pyre_object::gc_roots::shadow_stack_get(base),
+        pyre_object::gc_roots::shadow_stack_get(base + 1),
+    );
     let mut inst = mapdict_carrier(obj);
     let map = inst._get_mapdict_map();
     let attrkind = SLOTS_STARTING_FROM + slotindex as u16;
@@ -979,9 +998,13 @@ pub unsafe fn delslotvalue(obj: PyObjectRef, slotindex: u32) -> bool {
         "W_Root.delslotvalue: receiver has no mapdict slot storage"
     );
     // `node_delete` can collect (`PlainAttribute.delete`). Pin the carrier
-    // across it and transplant through the forwarded instance.
+    // across it and transplant through the forwarded instance. The copy walk
+    // `_prim_direct_read`s every remaining slot (`PlainAttribute._copy_attr`);
+    // hold the instance stripe across that walk and the transplant
+    // (`MapdictSlotsSupport.delslotvalue`).
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[obj]);
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(base));
     let obj = ensure_mapdict_initialized(pyre_object::gc_roots::shadow_stack_get(base));
     let mut inst = mapdict_carrier(obj);
     let map = inst._get_mapdict_map();
@@ -5658,6 +5681,11 @@ unsafe fn materialize_dict(obj: PyObjectRef, w_dict: PyObjectRef) {
     // Filling `w_dict` allocates — boxed attribute names, the dict stores, and
     // the rebuilt carrier's own transitions — so both operands are published
     // and the transplant writes through the instance's post-collection address.
+    // Callers hold the instance stripe (`mapdict_switch_to_object_strategy`,
+    // `mapdict_switch_to_text_strategy`, including LIMIT-devolve already
+    // under `instance_node_setdictvalue`'s stripe) across this walk:
+    // `PlainAttribute.materialize_r_dict` `_prim_direct_read`s each DICT
+    // slot against the live map.
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj, w_dict]);
     let dict_slot = obj_slot + 1;
@@ -6065,6 +6093,15 @@ pub unsafe fn delattr_would_force_quasi_immut(
     name: &Wtf8,
     attrkind: u16,
 ) -> Option<MapdictQmutTarget> {
+    // `copy_attr_would_force_quasi_immut` `_prim_direct_read`s each newer
+    // attribute to pick an unbox type. `PlainAttribute.delete` can compact
+    // storage in between map walk and that read; hold the instance stripe
+    // across both (`MapdictSlotsSupport` / `LOAD_ATTR_slowpath` shape).
+    // `instance_lock` may park in `before_external_block`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(&[w_obj]);
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(base));
+    let w_obj = pyre_object::gc_roots::shadow_stack_get(base);
     let mut current = unsafe { mapdict_map_or_null(w_obj) };
     // Newest first; `_copy_attr` re-adds closest-to-deleted first.
     let mut newer: Vec<MapRef> = Vec::new();
@@ -6074,10 +6111,13 @@ pub unsafe fn delattr_would_force_quasi_immut(
             if !p.ever_mutated.get() {
                 return Some(MapdictQmutTarget::PlainEverMutated(p));
             }
-            let carrier = unsafe { mapdict_carrier(w_obj) };
+            let back = p.back;
             for &newer_map in newer.iter().rev() {
+                // `plain_direct_read` may box and collect; reload the carrier.
+                let carrier =
+                    unsafe { mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(base)) };
                 if let Some(target) =
-                    unsafe { copy_attr_would_force_quasi_immut(p.back, newer_map, &carrier) }
+                    unsafe { copy_attr_would_force_quasi_immut(back, newer_map, &carrier) }
                 {
                     return Some(target);
                 }
@@ -6910,7 +6950,13 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
     // w_obj = self.unerase(w_dict.dstorage) — the backing instance.
     let w_obj =
         unsafe { mapdict_strategy_unerase(pyre_object::gc_roots::shadow_stack_get(dict_slot)) };
-    let w_obj = pyre_object::gc_roots::pin_root(w_obj);
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[w_obj]);
+    // `materialize_r_dict` `_prim_direct_read`s every DICT slot then
+    // transplants. Hold the instance stripe across the strategy swap and
+    // that walk so a concurrent `PlainAttribute.delete` cannot shift
+    // indexes mid-materialise. `MapDictStrategy.switch_to_object_strategy`.
+    // `_PyObject_GenericGetAttrWithDict` / `Py_BEGIN_CRITICAL_SECTION`.
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     // dict_w = strategy.unerase(strategy.get_empty_storage()); set_strategy(Object);
     // w_dict.dstorage = strategy.erase(dict_w).
     let dstorage = pyre_object::dictmultiobject::OBJECT_DICT_STRATEGY.get_empty_storage();
@@ -6927,7 +6973,12 @@ pub unsafe fn mapdict_switch_to_object_strategy(w_dict: PyObjectRef) {
         pyre_object::gc_roots::shadow_stack_get(dict_slot) as pyre_object::gc_hook::GCREF
     );
     // materialize_r_dict(space, w_obj, dict_w).
-    unsafe { materialize_dict(w_obj, pyre_object::gc_roots::shadow_stack_get(dict_slot)) };
+    unsafe {
+        materialize_dict(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(dict_slot),
+        )
+    };
 }
 
 /// `MapDictStrategy.switch_to_text_strategy` (mapdict.py) — the
@@ -6944,7 +6995,11 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
     let dict_slot = pyre_object::gc_roots::pin_roots(&[w_dict]);
     let w_obj =
         unsafe { mapdict_strategy_unerase(pyre_object::gc_roots::shadow_stack_get(dict_slot)) };
-    let w_obj = pyre_object::gc_roots::pin_root(w_obj);
+    let obj_slot = pyre_object::gc_roots::pin_roots(&[w_obj]);
+    // Same stripe as `mapdict_switch_to_object_strategy` covering
+    // `materialize_str_dict`. LIMIT-devolve already holds this stripe
+    // (`write_terminator`); the acquire is reentrant.
+    let (_instance_guard, _) = instance_lock(pyre_object::gc_roots::shadow_stack_get(obj_slot));
     let dstorage = pyre_object::dictmultiobject::UNICODE_DICT_STRATEGY.get_empty_storage();
     let storage_slot = pyre_object::gc_roots::pin_roots(&[dstorage as pyre_object::PyObjectRef]);
     let dict = unsafe {
@@ -6959,7 +7014,12 @@ pub unsafe fn mapdict_switch_to_text_strategy(w_dict: PyObjectRef) {
         pyre_object::gc_roots::shadow_stack_get(dict_slot) as pyre_object::gc_hook::GCREF
     );
     // materialize_str_dict(space, w_obj, str_dict).
-    unsafe { materialize_dict(w_obj, pyre_object::gc_roots::shadow_stack_get(dict_slot)) };
+    unsafe {
+        materialize_dict(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            pyre_object::gc_roots::shadow_stack_get(dict_slot),
+        )
+    };
 }
 
 /// mapdict.py `MapDictStrategy` — the dict strategy a user instance's
