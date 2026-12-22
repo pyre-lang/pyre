@@ -26,6 +26,93 @@ use wasm_encoder::{
     Module, RefType, TableType, TypeSection, ValType,
 };
 
+/// Interns wasm function types on first use so the type section contains only
+/// signatures a function declaration, import, `call_indirect` /
+/// `return_call_indirect`, or block type references. wasmtime compiles one
+/// `wasm_to_array` trampoline per unique type, used or not; unused unique
+/// entries are the cost this builder removes. Duplicate used signatures share
+/// one index.
+struct TypeInterner {
+    entries: std::cell::RefCell<indexmap::IndexMap<(Vec<ValType>, Vec<ValType>), u32>>,
+}
+
+impl TypeInterner {
+    fn new() -> Self {
+        Self {
+            entries: std::cell::RefCell::new(indexmap::IndexMap::new()),
+        }
+    }
+
+    fn intern(&self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        let key = (params, results);
+        let mut entries = self.entries.borrow_mut();
+        if let Some(&idx) = entries.get(&key) {
+            return idx;
+        }
+        let idx = entries.len() as u32;
+        entries.insert(key, idx);
+        idx
+    }
+
+    /// `(i64×n) -> i64` residual / CA / realloc / write-barrier family.
+    fn i64_arity(&self, n: usize) -> u32 {
+        self.intern(vec![ValType::I64; n], vec![ValType::I64])
+    }
+
+    /// `(i64×n) -> ()` true-void residual family.
+    fn true_void_arity(&self, n: usize) -> u32 {
+        self.intern(vec![ValType::I64; n], vec![])
+    }
+
+    /// `(i32) -> i32` loop / host / frame-entry dispatch.
+    fn loop_entry(&self) -> u32 {
+        self.frame_params(0)
+    }
+
+    /// `(i32, i64×arity) -> i32` parameter entry, JUMP-wide, or param-dispatch.
+    fn frame_params(&self, arity: usize) -> u32 {
+        self.intern(
+            std::iter::once(ValType::I32)
+                .chain(std::iter::repeat_n(ValType::I64, arity))
+                .collect(),
+            vec![ValType::I32],
+        )
+    }
+
+    fn jit_call(&self) -> u32 {
+        self.intern(vec![ValType::I32, ValType::I32], vec![])
+    }
+
+    fn spill_helper(&self, arity: usize) -> u32 {
+        self.intern(
+            std::iter::once(ValType::I32)
+                .chain(std::iter::repeat_n(ValType::I64, arity))
+                .collect(),
+            vec![],
+        )
+    }
+
+    fn frame_wb(&self) -> u32 {
+        self.intern(vec![ValType::I32], vec![])
+    }
+
+    fn guard_exit(&self) -> u32 {
+        self.intern(vec![ValType::I32, ValType::I32, ValType::I64], vec![])
+    }
+
+    fn typed(&self, params: Vec<ValType>, result: Option<ValType>) -> u32 {
+        self.intern(params, result.into_iter().collect())
+    }
+
+    fn section(&self) -> TypeSection {
+        let mut types = TypeSection::new();
+        for (params, results) in self.entries.borrow().keys() {
+            types.ty().function(params.clone(), results.clone());
+        }
+        types
+    }
+}
+
 /// Insert GETARRAYITEM loads for LABEL args that have no producer.
 ///
 /// `patch_new_loop_to_load_virtualizable_fields` rewrites root inputarg
@@ -1437,10 +1524,15 @@ fn emit_call_area_addr(sink: &mut PeepSink<'_, '_>) {
 /// host side adds a baked `CALL_RESULT_OFS` — can no longer be used.
 /// Call a `(i64 save_err)->i64` errno helper (`write_real_errno` /
 /// `read_real_errno`) through the residual type family at `base`.
-fn emit_errno_helper_call(sink: &mut PeepSink<'_, '_>, base: u32, save_err: i64, fn_ptr: i64) {
+fn emit_errno_helper_call(
+    sink: &mut PeepSink<'_, '_>,
+    residual_types: &TypeInterner,
+    save_err: i64,
+    fn_ptr: i64,
+) {
     sink.i64_const(save_err);
     sink.i32_const(fn_ptr as i32);
-    sink.call_indirect(0, base + 1);
+    sink.call_indirect(0, residual_types.i64_arity(1));
     sink.drop();
 }
 
@@ -3102,7 +3194,7 @@ fn emit_inline_card_mark(
 fn emit_wb_helper_call(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    residual_type_base: u32,
+    residual_types: &TypeInterner,
     fn_ptr: i64,
     base_ref: OpRef,
     gcmap_ptr: i64,
@@ -3114,18 +3206,13 @@ fn emit_wb_helper_call(
     emit_push_gcmap(sink, gcmap_ptr);
     emit_resolve(sink, value_types, base_ref);
     sink.i32_const(fn_ptr as i32);
-    sink.call_indirect(0, residual_type_base + 1);
+    sink.call_indirect(0, residual_types.i64_arity(1));
     sink.drop();
     if gcmap_ptr != 0 {
         // The helper may move the frame. `pop_gcmap` has to clear the
         // forwarded jitframe, the same order as `_reload_frame_if_necessary`
         // before `pop_gcmap`.
-        emit_reload_frame_if_necessary(
-            sink,
-            Some(residual_type_base),
-            ca_reload_fn_ptr,
-            jf_top_addr,
-        );
+        emit_reload_frame_if_necessary(sink, Some(residual_types), ca_reload_fn_ptr, jf_top_addr);
         emit_pop_gcmap(sink);
     }
 }
@@ -3146,7 +3233,7 @@ fn emit_wb_helper_call(
 fn emit_write_barrier(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     wb: &WriteBarrierHelpers,
     base_ref: OpRef,
     card_index: Option<OpRef>,
@@ -3154,7 +3241,7 @@ fn emit_write_barrier(
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
 ) -> Result<(), BackendError> {
-    let Some(base) = residual_type_base else {
+    let Some(base) = residual_types else {
         return Err(BackendError::Unsupported(
             "wasm codegen: write barrier has no residual call type".into(),
         ));
@@ -3503,7 +3590,7 @@ fn emit_check_frame_depth(
     sink: &mut PeepSink<'_, '_>,
     depth_items: usize,
     realloc_fn_ptr: i64,
-    residual_type_base: u32,
+    residual_types: &TypeInterner,
     gcmap_ptr: i64,
     result_local: u32,
     ca_reload_fn_ptr: i64,
@@ -3532,7 +3619,7 @@ fn emit_check_frame_depth(
     sink.i64_extend_i32_u();
     sink.i64_const(depth_items as i64);
     sink.i32_const(realloc_fn_ptr as i32);
-    sink.call_indirect(0, residual_type_base + 2);
+    sink.call_indirect(0, residual_types.i64_arity(2));
     sink.i32_wrap_i64();
     // A 0 return is MemoryError (`emit_memory_error_on_truthy`). Local 0
     // stays the old frame; only a live items base is installed.
@@ -3541,7 +3628,7 @@ fn emit_check_frame_depth(
     sink.i32_eqz();
     emit_memory_error_on_truthy(
         sink,
-        Some(residual_type_base),
+        Some(residual_types),
         ca_reload_fn_ptr,
         jf_top_addr,
         propagate_exception_descr,
@@ -3636,7 +3723,7 @@ fn emit_reload_refs_from_homes(
 /// JitFrame, while wasm local 0 still holds its old ITEMS base.
 fn emit_reload_frame_if_necessary(
     sink: &mut PeepSink<'_, '_>,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
 ) {
@@ -3647,9 +3734,9 @@ fn emit_reload_frame_if_necessary(
         emit_ca_reload_top(sink, top_addr);
         sink.local_set(0);
         emit_frame_write_barrier(sink);
-    } else if let Some(base) = residual_type_base.filter(|_| ca_reload_fn_ptr != 0) {
+    } else if let Some(base) = residual_types.filter(|_| ca_reload_fn_ptr != 0) {
         sink.i32_const(ca_reload_fn_ptr as i32);
-        sink.call_indirect(0, base);
+        sink.call_indirect(0, base.i64_arity(0));
         sink.i32_wrap_i64();
         sink.local_set(0);
         sink.sync_gcmap_frame();
@@ -3666,17 +3753,17 @@ fn emit_reload_frame_if_necessary(
 /// retain their pre-existing helper reload.
 fn emit_reload_ca_frame_if_necessary(
     sink: &mut PeepSink<'_, '_>,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     ca_inline: Option<CaInlineParams>,
 ) {
     if let Some(inline) = ca_inline {
-        debug_assert!(residual_type_base.is_some());
+        debug_assert!(residual_types.is_some());
         emit_ca_reload_top(sink, inline.jf_top_addr);
         sink.local_set(0);
         emit_frame_write_barrier(sink);
     } else {
-        emit_reload_frame_if_necessary(sink, residual_type_base, ca_reload_fn_ptr, None);
+        emit_reload_frame_if_necessary(sink, residual_types, ca_reload_fn_ptr, None);
     }
 }
 
@@ -3790,7 +3877,7 @@ fn emit_ca_reload_caller(sink: &mut PeepSink<'_, '_>, top_addr: u32) {
 fn emit_ca_push_frame(
     sink: &mut PeepSink<'_, '_>,
     inline: Option<&CaInlineParams>,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_push_fn_ptr: i64,
     jit_call_idx: Option<u32>,
     ca_cfp_local: u32,
@@ -3807,7 +3894,7 @@ fn emit_ca_push_frame(
         sink.i32_load(mem32(0));
         sink.i32_gt_u();
         sink.if_(BlockType::Empty);
-        let Some(base) = residual_type_base else {
+        let Some(base) = residual_types else {
             return Err(BackendError::Unsupported(
                 "wasm codegen: CALL_ASSEMBLER shadow-stack overflow needs a push helper type"
                     .into(),
@@ -3816,7 +3903,7 @@ fn emit_ca_push_frame(
         sink.local_get(ca_cfp_local);
         sink.i64_extend_i32_u();
         sink.i32_const(ca_push_fn_ptr as i32);
-        sink.call_indirect(0, base + 1);
+        sink.call_indirect(0, base.i64_arity(1));
         sink.drop();
         sink.else_();
         sink.local_get(alloc_scratch_local);
@@ -3834,11 +3921,11 @@ fn emit_ca_push_frame(
         sink.end();
         return Ok(());
     }
-    if let Some(base) = residual_type_base {
+    if let Some(base) = residual_types {
         sink.local_get(ca_cfp_local);
         sink.i64_extend_i32_u();
         sink.i32_const(ca_push_fn_ptr as i32);
-        sink.call_indirect(0, base + 1);
+        sink.call_indirect(0, base.i64_arity(1));
         sink.drop();
         return Ok(());
     }
@@ -5065,7 +5152,7 @@ fn emit_alloc_array_helper(
     length: OpRef,
     len_offset: i64,
     new_array_fn_ptr: i64,
-    residual_type_base: u32,
+    residual_types: &TypeInterner,
     site_gcmap: &[i64],
     site_homes: &[Vec<(u32, u32)>],
     op_idx: usize,
@@ -5086,7 +5173,7 @@ fn emit_alloc_array_helper(
         frame,
     );
     emit_push_site(sink, site_gcmap, op_idx);
-    sink.call_indirect(0, residual_type_base + 5);
+    sink.call_indirect(0, residual_types.i64_arity(5));
 }
 
 pub(crate) const BUILTIN_STRING_HASH_OFFSET: usize = majit_backend::BUILTIN_STRING_HASH_OFFSET;
@@ -6189,8 +6276,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     // eligible `(i64×n)->i64` arity in this trace — residual CALLs (word
     // result or word-ABI void) plus the `CallMallocNursery*` / write-barrier
     // helper targets, which share the same uniform-i64 ABI — or `None` if there
-    // are none. Each distinct arity `0..=max` gets its own function type
-    // (declared below) so those arms can `call_indirect` with a static type.
+    // are none. Used arities intern on first `call_indirect`; unused arities
+    // in `0..=max` are not declared.
     let residual_max_arity = {
         let scanned = analysis_ops
             .iter()
@@ -6219,8 +6306,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             // The CA arm's frame helpers (`wasm_jit_ca_reload_frame()`,
             // `wasm_jit_ca_pop_frame(frame_base)`, and
             // `wasm_jit_ca_push_frame(frame_ptr)`) lower through
-            // this same `(i64×n)->i64` family; make sure arity 2 is declared,
-            // which declares the full 0..=2 range including reload's arity 0.
+            // this same `(i64×n)->i64` family; force the family present so
+            // arity 2 can intern at the realloc / CA helper sites.
             Some(scanned.map_or(2, |m| m.max(2)))
         } else if ca.ca_reload_fn_ptr != 0 {
             // Every trace body can reload its own frame after a collecting
@@ -6258,8 +6345,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         }
     }
     // True-void residual calls use `(i64×n) -> ()`, a separate family from the
-    // i64- and f64-result types. As with the uniform i64 family, declaring
-    // `0..=max` makes each type index a base plus the call arity.
+    // i64- and f64-result types. Used arities intern on first `call_indirect`.
     let true_void_residual_max_arity = analysis_ops
         .iter()
         .filter_map(|op| {
@@ -6277,190 +6363,58 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         || inline_trip.is_some()
         || *external_jump_slot != 0
         || emitted_bridges.iter().any(|b| b.external_jump.is_some());
-    // `ca.emit_ca` forces the direct helper family to include arities 0..=2,
-    // so all CA frame-helper trampoline `else` arms below are baseline-only.
+    // `ca.emit_ca` still requires the residual family so CA frame-helper
+    // trampoline `else` arms can intern `(i64×n)->i64` on first use.
     debug_assert!(!ca.emit_ca || residual_max_arity.is_some());
 
-    let mut module = Module::new();
-
-    // Type section
-    let mut types = TypeSection::new();
-    // Type 0 remains the loop/host entry signature. A bridge parameter entry
-    // receives a separate type so its terminal JUMP can still call a loop.
-    types.ty().function(vec![ValType::I32], vec![ValType::I32]);
-    let mut next_type_idx = 1u32;
-    let bridge_entry_type_idx = bridge_entry_arity.map(|arity| {
-        let idx = next_type_idx;
-        next_type_idx += 1;
-        types.ty().function(
-            std::iter::once(ValType::I32)
-                .chain(std::iter::repeat_n(ValType::I64, arity))
-                .collect::<Vec<_>>(),
-            vec![ValType::I32],
-        );
-        idx
-    });
-    // Declared by the module that *defines* a parameter entry and by one that
-    // only *calls* another module's: a loop-closing JUMP naming a published
-    // wide slot needs the callee's type to `return_call_indirect` it. The
-    // owner freezes its own width; the caller declares that same width (wasm
-    // types compare structurally). Two owners may differ. A merged region's
-    // foreign JUMP uses the same rule against `ExternalJump::wide_arity`.
+    let types = TypeInterner::new();
+    // Intern only types a function, import, or later call site references.
+    // The entry signature is interned first so type 0 is the first function's
+    // type: `(i32)->i32` for the narrow shim / loop entry, or
+    // `(i32, i64×arity)->i32` for a parameter entry. Remaining families intern
+    // at the import, function declaration, or call site that references them.
     let jump_wide_arity = if *external_jump_wide_slot != 0 {
         *external_jump_wide_arity
     } else {
         0
     };
-    let owner_wide_type_idx = if label_param_arity > 0 {
-        let idx = next_type_idx;
-        next_type_idx += 1;
-        types.ty().function(
-            std::iter::once(ValType::I32)
-                .chain(std::iter::repeat_n(ValType::I64, label_param_arity))
-                .collect::<Vec<_>>(),
-            vec![ValType::I32],
-        );
-        Some(idx)
+    let (entry_type_idx, owner_wide_type_idx) = if label_param_entry {
+        (
+            types.loop_entry(),
+            Some(types.frame_params(label_param_arity)),
+        )
+    } else {
+        (types.frame_params(bridge_entry_arity.unwrap_or(0)), None)
+    };
+    // Intern the JUMP-wide type at the `return_call_indirect` that uses it.
+    // A JUMP whose arg count exceeds `wide_arity` falls back to `loop_entry`
+    // and must not leave an unused unique signature in the type section.
+    let jump_wide = if *external_jump_wide_slot != 0 {
+        Some((*external_jump_wide_slot, jump_wide_arity))
     } else {
         None
     };
-    let mut jump_wide_arities = Vec::new();
-    if jump_wide_arity > 0 {
-        jump_wide_arities.push(jump_wide_arity);
-    }
-    for bridge in emitted_bridges {
-        if let Some(ext) = &bridge.external_jump
-            && ext.wide_slot != 0
-            && ext.wide_arity > 0
-            && !jump_wide_arities.contains(&ext.wide_arity)
-        {
-            jump_wide_arities.push(ext.wide_arity);
-        }
-    }
-    let mut jump_wide_type_by_arity = indexmap::IndexMap::new();
-    for arity in jump_wide_arities {
-        let type_idx = if arity == label_param_arity {
-            owner_wide_type_idx
-                .expect("a JUMP width matching the owner reuses the owner label-param type")
-        } else {
-            let idx = next_type_idx;
-            next_type_idx += 1;
-            types.ty().function(
-                std::iter::once(ValType::I32)
-                    .chain(std::iter::repeat_n(ValType::I64, arity))
-                    .collect::<Vec<_>>(),
-                vec![ValType::I32],
-            );
-            idx
-        };
-        jump_wide_type_by_arity.insert(arity, type_idx);
-    }
-    let jump_wide_type_idx = jump_wide_type_by_arity.get(&jump_wide_arity).copied();
     // Assembler386.assemble_bridge then write_pending_failure_recoveries:
     // each guard of the bridge gets generate_quick_failure, independent of
     // rebuild_faillocs_from_descr (how THIS module was entered).
     // `bridge_entry_arity` is that entry convention; `bridge_param_arities`
-    // is the recovery-stub family. Seeding this map with the entry arity
-    // made emit_guard_exit treat every guard as a typed tail-call, and a
-    // guard whose live fail-arg count was not the entry arity had no type.
-    let mut bridge_param_type_indices = indexmap::IndexMap::new();
+    // is the recovery-stub family. Types for those arities are interned at
+    // the `return_call_indirect` site so an unused recovery arity is omitted.
+    let param_dispatch = !bridge_param_arities.is_empty();
     let jit_call_type_idx = if needs_call {
-        let idx = next_type_idx;
-        next_type_idx += 1;
-        types
-            .ty()
-            .function(vec![ValType::I32, ValType::I32], vec![]);
-        Some(idx)
+        Some(types.jit_call())
     } else {
         None
     };
-    // Residual-call types follow: `(i64×n) -> i64` for arity `n`, indexed by
-    // `residual_type_base + n`. `residual_type_base` = the count of types above.
-    let residual_type_base = next_type_idx;
-    if let Some(max) = residual_max_arity {
-        for n in 0..=max {
-            types
-                .ty()
-                .function(vec![ValType::I64; n], vec![ValType::I64]);
-        }
-        next_type_idx += max as u32 + 1;
-    }
-    // CA deopt-helper type `(i64 frame_ptr, i64 compiled_ptr) -> i64`. The CA arm
-    // `call_indirect`s `wasm_ca_resume_deopt` through it when a self-recursive
-    // callee leaves its trace through a guard (a deopt). Declared after the
-    // residual-call type family so its index is independent of which residual
-    // arities the bridge happens to use.
-    let ca_helper_type_idx = next_type_idx;
-    if ca.emit_ca {
-        types
-            .ty()
-            .function(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
-        next_type_idx += 1;
-    }
-    // Typed residual types follow all pre-existing direct helper types. Both
-    // the parameter sequence and the result come from the call descr (`i64`
-    // for Int/Ref, `f64` for Float); the emitter uses this map to select the
-    // exact `call_indirect` type for each callee.
-    let typed_residual_type_base = next_type_idx;
-    let typed_residual_type_indices = typed_residual_sigs
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(offset, sig)| (sig, typed_residual_type_base + offset as u32))
-        .collect::<indexmap::IndexMap<TypedResidualSig, u32>>();
-    for (params, result) in typed_residual_type_indices.keys() {
-        types
-            .ty()
-            .function(params.clone(), result.iter().copied().collect::<Vec<_>>());
-    }
-    next_type_idx += typed_residual_type_indices.len() as u32;
-    let true_void_residual_type_base = next_type_idx;
-    if let Some(max) = true_void_residual_max_arity {
-        for n in 0..=max {
-            types.ty().function(vec![ValType::I64; n], vec![]);
-        }
-        next_type_idx += max as u32 + 1;
-    }
-    // Deferred-merge trip callback `(i64 pending_slot) -> i64`, declared before
-    // the bridge-parameter arities so an armed probe cannot shift their
-    // indices.
-    let inline_trip_type_idx = next_type_idx;
-    if inline_trip.is_some() {
-        types.ty().function(vec![ValType::I64], vec![ValType::I64]);
-        next_type_idx += 1;
-    }
-    for arity in bridge_param_arities {
-        if let (Some(entry_arity), Some(idx)) = (*bridge_entry_arity, bridge_entry_type_idx)
-            && arity == entry_arity
-        {
-            bridge_param_type_indices.insert(arity, idx);
-            continue;
-        }
-        bridge_param_type_indices.insert(arity, next_type_idx);
-        next_type_idx += 1;
-        types.ty().function(
-            std::iter::once(ValType::I32)
-                .chain(std::iter::repeat_n(ValType::I64, arity))
-                .collect::<Vec<_>>(),
-            vec![ValType::I32],
-        );
-    }
-    // Shared guard-exit spill functions, declared after every other family so
-    // an added arity cannot shift an index a call site already baked.
+    // Residual, CA-helper, typed residual, true-void, inline-trip, and
+    // remaining JUMP-wide / param-dispatch types intern at the call site.
+    let residual_types: Option<&TypeInterner> = residual_max_arity.map(|_| &types);
+    let true_void_types: Option<&TypeInterner> = true_void_residual_max_arity.map(|_| &types);
     let spill_arities = spill_helper_arities(&guards, *frame);
-    let mut spill_helper_type_indices: Vec<u32> = Vec::with_capacity(spill_arities.len());
-    for &arity in &spill_arities {
-        spill_helper_type_indices.push(next_type_idx);
-        next_type_idx += 1;
-        types.ty().function(
-            std::iter::once(ValType::I32)
-                .chain(std::iter::repeat_n(ValType::I64, arity))
-                .collect::<Vec<_>>(),
-            Vec::new(),
-        );
-    }
-    // After the spill types so neither a residual `call_indirect` nor a spill
-    // function's type index moves. The body is `(param i32)`: the items base.
+    let spill_helper_type_indices: Vec<u32> = spill_arities
+        .iter()
+        .map(|&arity| types.spill_helper(arity))
+        .collect();
     let frame_wb_sites = if wb.fn_ptr != 0
         && residual_max_arity.is_some()
         && (ca.jf_top_addr.is_some() || ca.ca_reload_fn_ptr != 0 || ca.emit_ca)
@@ -6470,10 +6424,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         0
     };
     let frame_wb_type_idx = if outline_frame_write_barrier(frame_wb_sites) {
-        let idx = next_type_idx;
-        next_type_idx += 1;
-        types.ty().function(vec![ValType::I32], vec![]);
-        Some(idx)
+        Some(types.frame_wb())
     } else {
         None
     };
@@ -6489,7 +6440,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     // helper must not write `jf_descr` / `jf_gcmap` (`patch_jump_for_descr`
     // never does). Param-entry and no-dispatch call the helper only on the
     // recovery path (`_build_failure_recovery`).
-    let helper_stores_header = !(bridge_dispatch && bridge_param_type_indices.is_empty());
+    let helper_stores_header = !(bridge_dispatch && !param_dispatch);
     let planned_guard_exits = plan_guard_exit_outline(
         analysis_ops,
         inputargs,
@@ -6534,19 +6485,10 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         None
     };
     let guard_exit_type_idx = if guard_exit_addrs.is_some() {
-        let idx = next_type_idx;
-        next_type_idx += 1;
-        types
-            .ty()
-            .function(vec![ValType::I32, ValType::I32, ValType::I64], vec![]);
-        Some(idx)
+        Some(types.guard_exit())
     } else {
         None
     };
-    // These types are last in the section. Keep the cursor consumed so a later
-    // family cannot reuse an index.
-    let _ = next_type_idx;
-    module.section(&types);
 
     // Import section
     let mut imports = ImportSection::new();
@@ -6588,17 +6530,15 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             }),
         );
     }
-    module.section(&imports);
-
     // Function section
     let mut functions = FunctionSection::new();
     if label_param_entry {
-        // The narrow shim keeps type 0 so the host and every type-0 indirect
-        // call still enter here; the wide entry follows it.
-        functions.function(0);
+        // The narrow shim is `(i32)->i32` so the host and every loop-entry
+        // indirect call still enter here; the wide entry follows it.
+        functions.function(entry_type_idx);
         functions.function(owner_wide_type_idx.expect("a parameter entry declares its own type"));
     } else {
-        functions.function(bridge_entry_type_idx.unwrap_or(0));
+        functions.function(entry_type_idx);
     }
     for &type_idx in &spill_helper_type_indices {
         functions.function(type_idx);
@@ -6609,12 +6549,10 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     if let Some(type_idx) = guard_exit_type_idx {
         functions.function(type_idx);
     }
-    module.section(&functions);
-
     // Only armed modules carry this global. The runner reads it after
     // instantiation to give `PYRE_WASM_DUMP_ALL_TRACES` the same trace id the
     // census reports; it is omitted entirely from ordinary trace modules.
-    if let Some(census) = trace_entry_census {
+    let globals = trace_entry_census.map(|census| {
         let mut globals = GlobalSection::new();
         globals.global(
             GlobalType {
@@ -6624,8 +6562,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
             },
             &ConstExpr::i64_const(census.trace_id as i64),
         );
-        module.section(&globals);
-    }
+        globals
+    });
 
     // Export section: trace function index depends on whether we imported jit_call
     let trace_func_idx = if needs_call { 1 } else { 0 };
@@ -6637,8 +6575,6 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     if trace_entry_census.is_some() {
         exports.export("trace_entry_census_id", ExportKind::Global, 0);
     }
-    module.section(&exports);
-
     // Code section
     let mut codes = CodeSection::new();
     let jit_call_idx = if needs_call { Some(0u32) } else { None };
@@ -6671,7 +6607,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         &cell_addrs,
         bridge_dispatch,
         *bridge_entry_arity,
-        &bridge_param_type_indices,
+        param_dispatch,
         *invalidated_flag_addr,
         *gc_table_base,
         gc_const_keys,
@@ -6679,18 +6615,16 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         *fail_index_base,
         *external_jump_slot,
         *external_jump_key,
-        jump_wide_type_idx.map(|type_idx| (*external_jump_wide_slot, type_idx, jump_wide_arity)),
-        &jump_wide_type_by_arity,
+        jump_wide,
         *frame,
-        residual_max_arity.map(|_| residual_type_base),
-        &typed_residual_type_indices,
-        true_void_residual_max_arity.map(|_| true_void_residual_type_base),
+        &types,
+        residual_types,
+        true_void_types,
         ca.clone(),
-        ca_helper_type_idx,
         *trace_entry_census,
         label_param_entry,
         label_param_arity,
-        inline_trip.map(|probe| (probe, inline_trip_type_idx)),
+        *inline_trip,
         &spill_helper_indices,
         frame_wb_type_idx.map(|_| first_spill_func_idx + spill_arities.len() as u32),
         guard_exit_addrs.as_deref().map(|addrs| GuardExitOutline {
@@ -6709,7 +6643,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
                     let gcmap_ptr = realloc_entry_gcmap(*frame, inputargs, ca.gcmap_sink);
                     LabelParamDepthCheck {
                         realloc_fn_ptr: ca.realloc_fn_ptr,
-                        residual_type_base,
+                        residual_types: &types,
                         gcmap_ptr,
                         ca_reload_fn_ptr: ca.ca_reload_fn_ptr,
                         jf_top_addr: ca.jf_top_addr,
@@ -6731,7 +6665,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     if frame_wb_type_idx.is_some() {
         codes.function(&build_frame_wb_helper(FrameWriteBarrier {
             fn_ptr: wb.fn_ptr,
-            type_idx: residual_type_base + 1,
+            type_idx: types.i64_arity(1),
             flag_byteofs: wb.flag_byteofs,
             if_flag: wb.if_flag,
             helper: None,
@@ -6740,6 +6674,17 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     if guard_exit_type_idx.is_some() {
         codes.function(&build_guard_exit_helper(helper_stores_header));
     }
+
+    // Type indices are assigned during declaration and body emission. Write
+    // the type section first, then the sections that name those indices.
+    let mut module = Module::new();
+    module.section(&types.section());
+    module.section(&imports);
+    module.section(&functions);
+    if let Some(globals) = &globals {
+        module.section(globals);
+    }
+    module.section(&exports);
     module.section(&codes);
 
     let used_labels = label_resume.ref_slots.max(ca.home_gcmap_min_labels);
@@ -6793,9 +6738,9 @@ fn entry_frame_depth_items(ca: &CaParams, frame: &FrameGeometry) -> usize {
     }
 }
 
-struct LabelParamDepthCheck {
+struct LabelParamDepthCheck<'a> {
     realloc_fn_ptr: i64,
-    residual_type_base: u32,
+    residual_types: &'a TypeInterner,
     gcmap_ptr: i64,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
@@ -6807,7 +6752,7 @@ fn build_label_param_shim(
     frame: FrameGeometry,
     wide_func_idx: u32,
     wide_arity: usize,
-    depth_check: Option<LabelParamDepthCheck>,
+    depth_check: Option<LabelParamDepthCheck<'_>>,
 ) -> Function {
     // Local 1 is `_check_frame_depth`'s realloc result when the shim, not
     // the wide body, owns the check (`execute` / CALL_ASSEMBLER / host).
@@ -6825,7 +6770,7 @@ fn build_label_param_shim(
             &mut sink,
             check.depth_items,
             check.realloc_fn_ptr,
-            check.residual_type_base,
+            check.residual_types,
             check.gcmap_ptr,
             1,
             check.ca_reload_fn_ptr,
@@ -7297,7 +7242,7 @@ fn build_function(
     cell_addrs: &[u32],
     bridge_dispatch: bool,
     bridge_entry_arity: Option<usize>,
-    bridge_param_type_indices: &indexmap::IndexMap<usize, u32>,
+    param_dispatch: bool,
     invalidated_flag_addr: u32,
     gc_table_base: u32,
     gc_const_keys: &[usize],
@@ -7309,41 +7254,27 @@ fn build_function(
     // target's entry `br_table` lands on that label's resume loader. `0` when
     // the target is not peeled (no dispatch reads the slot).
     external_jump_key: u32,
-    // `(wide table slot, wasm type index, frozen arity)` of the target's
-    // parameter entry, when it published one. The terminal external JUMP then
-    // passes its args as parameters instead of through the frame slots the
-    // target's narrow shim reads back.
-    external_jump_wide: Option<(u32, u32, usize)>,
-    // Width → wasm type index for every wide JUMP this module declares: the
-    // standalone `external_jump_wide` target and each merged-region
-    // `ExternalJump::wide_arity`. Equal widths share an index; an arity that
-    // matches the owner's label-param type reuses that index.
-    jump_wide_type_by_arity: &indexmap::IndexMap<usize, u32>,
+    // `(wide table slot, frozen arity)` of the target's parameter entry, when
+    // it published one. The terminal external JUMP interns the matching
+    // `(i32, i64×arity)->i32` type and passes its args as parameters instead of
+    // through the frame slots the target's narrow shim reads back.
+    external_jump_wide: Option<(u32, usize)>,
     frame: FrameGeometry,
-    // Base wasm type index of the `(i64×n)->i64` residual-call types (type
-    // `residual_type_base + n` for arity `n`), or `None` when the trace has no
+    types: &TypeInterner,
+    // Residual `(i64×n)->i64` family, or `None` when the trace has no
     // eligible residual call / `CallMallocNursery*` / write barrier, so those
-    // arms always use the `jit_call` path.
-    residual_type_base: Option<u32>,
-    // Exact wasm type indices for direct typed residual calls, keyed by their
-    // descr-derived parameter sequence and result. Float SSA values are
-    // converted to/from their i64 bit carrier around the call.
-    typed_residual_type_indices: &indexmap::IndexMap<TypedResidualSig, u32>,
-    // Base wasm type index of the `(i64×n) -> ()` true-void residual-call
-    // types (type `true_void_residual_type_base + n` for arity `n`), or
+    // arms always use the `jit_call` path. Interned on first use.
+    residual_types: Option<&TypeInterner>,
+    // True-void `(i64×n)->()` residual family, interned on first use, or
     // `None` when the trace has no eligible true-void residual call.
-    true_void_residual_type_base: Option<u32>,
+    true_void_types: Option<&TypeInterner>,
     // Self-recursive CALL_ASSEMBLER arm (`PYRE_WASM_CA`). `ca.emit_ca` off keeps
     // the body byte-identical.
     ca: CaParams,
-    // wasm type index of the CA deopt helper `(i64, i64) -> i64`, declared in the
-    // module type section when `ca.emit_ca`. The CA arm uses it to `call_indirect`
-    // `ca.deopt_helper_slot` for a deopted callee.
-    ca_helper_type_idx: u32,
     trace_entry_census: Option<crate::TraceEntryCensusStorage>,
     label_param_entry: bool,
     label_param_arity: usize,
-    inline_trip: Option<(InlineTripProbe, u32)>,
+    inline_trip: Option<InlineTripProbe>,
     spill_helper_indices: &indexmap::IndexMap<usize, u32>,
     frame_wb_func_idx: Option<u32>,
     guard_exit_outline: Option<GuardExitOutline<'_>>,
@@ -7351,7 +7282,7 @@ fn build_function(
     // The CA arm requires residual types (the setup above forces arity >= 2
     // whenever it is emitted). Its `jit_call` fallback branches are retained
     // solely for a trace that declared no residual type family at all.
-    debug_assert!(!ca.emit_ca || residual_type_base.is_some());
+    debug_assert!(!ca.emit_ca || residual_types.is_some());
     let value_locals_end = value_types.end_local();
     // Resume-at-LABEL shape, needed here because `resume_dispatch` costs a
     // local. A peeled loop wraps its preamble in a dispatch so a loop-closing
@@ -7527,9 +7458,8 @@ fn build_function(
     // pair (`exit_table_base`) is a different word from the dispatch cell
     // (`cells_base` / `bridge_slot_local`), so the pair address — and the
     // `must_save_exception` bit — rides here until that test.
-    let exit_ident_local =
-        (bridge_dispatch && bridge_param_type_indices.is_empty() && ca.exit_table_base != 0)
-            .then_some(realloc_result_local + 1);
+    let exit_ident_local = (bridge_dispatch && !param_dispatch && ca.exit_table_base != 0)
+        .then_some(realloc_result_local + 1);
     debug_assert_eq!(bridge_slot_local, ovf_flag_local + 1);
     debug_assert_eq!(ca_cfp_local, bridge_slot_local + 1);
     debug_assert_eq!(ca_fi_local, ca_cfp_local + 1);
@@ -7573,7 +7503,8 @@ fn build_function(
         fail_index_base,
         bridge_slot_local,
         enabled: bridge_dispatch,
-        param_type_indices: bridge_param_type_indices,
+        types,
+        param_dispatch,
         inline_guards: &inline_guards,
         outside_region_base: 0,
         closed_body_regions: 0,
@@ -7625,11 +7556,11 @@ fn build_function(
     }
     if wb.fn_ptr != 0
         && ops.iter().any(collecting_site)
-        && let Some(base) = residual_type_base
+        && let Some(base) = residual_types
     {
         sink.frame_wb = Some(FrameWriteBarrier {
             fn_ptr: wb.fn_ptr,
-            type_idx: base + 1,
+            type_idx: base.i64_arity(1),
             flag_byteofs: wb.flag_byteofs,
             if_flag: wb.if_flag,
             helper: frame_wb_func_idx,
@@ -7639,7 +7570,7 @@ fn build_function(
     // Wide-body `_check_frame_depth` iff `!wide_body_skips_frame_depth_check`.
     if !wide_body_skips_frame_depth_check(label_param_entry, &ca)
         && ca.realloc_fn_ptr != 0
-        && let Some(base) = residual_type_base
+        && let Some(base) = residual_types
     {
         let gcmap_ptr = realloc_entry_gcmap(frame, entry_inputargs, ca.gcmap_sink);
         emit_check_frame_depth(
@@ -7857,8 +7788,8 @@ fn build_function(
     }
     // Past the entry loader, so the count is one per entry on the same path
     // the inputs are loaded on.
-    if let Some((probe, type_idx)) = inline_trip {
-        emit_inline_trip_probe(&mut sink, probe, type_idx);
+    if let Some(probe) = inline_trip {
+        emit_inline_trip_probe(&mut sink, probe, types.i64_arity(1));
     }
 
     // Seed with the fail-index base so each guard/finish exit writes
@@ -8130,15 +8061,12 @@ fn build_function(
         // The whole-function target is the one a label-less bridge module
         // carries; a region brings its own (`ExternalJump`), including the
         // target's wide slot/arity.
-        let jump_external: Option<(u32, u32, Option<(u32, u32, usize)>, FrameGeometry)> =
+        let jump_external: Option<(u32, u32, Option<(u32, usize)>, FrameGeometry)> =
             if op.opcode == OpCode::Jump {
                 match external_jump_by_op.get(op_idx).copied().flatten() {
                     Some(ext) => {
                         let wide = if ext.wide_slot != 0 {
-                            jump_wide_type_by_arity
-                                .get(&ext.wide_arity)
-                                .copied()
-                                .map(|type_idx| (ext.wide_slot, type_idx, ext.wide_arity))
+                            Some((ext.wide_slot, ext.wide_arity))
                         } else {
                             None
                         };
@@ -8217,8 +8145,8 @@ fn build_function(
                     // Target's `br_table` loads its own `dispatch_key_ofs`.
                     sink.i64_store(mem64(jump_frame.dispatch_key_ofs));
                 };
-                if let Some((wide_slot, wide_type_idx, wide_arity)) =
-                    external_jump_wide.filter(|&(_, _, wide_arity)| jump_args.len() <= wide_arity)
+                if let Some((wide_slot, wide_arity)) =
+                    external_jump_wide.filter(|&(_, wide_arity)| jump_args.len() <= wide_arity)
                 {
                     // The target's narrow entry is a shim that loads the
                     // in-bounds label parameters and tail-calls the wide one,
@@ -8245,7 +8173,7 @@ fn build_function(
                     }
                     sink.i32_const(wide_slot as i32); // wide table slot
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.return_call_indirect(0, wide_type_idx);
+                    sink.return_call_indirect(0, types.frame_params(wide_arity));
                 } else {
                     // Narrow entry (shim or non-wide body) already checks.
                     for (i, jump_arg) in jump_args.iter().enumerate() {
@@ -8258,7 +8186,7 @@ fn build_function(
                     sink.local_get(0); // frame_ptr argument to the loop
                     sink.i32_const(external_jump_slot as i32); // table slot
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.return_call_indirect(0, 0); // table 0, type 0: (i32) -> i32
+                    sink.return_call_indirect(0, types.loop_entry()); // (i32) -> i32
                 }
             }
 
@@ -8300,7 +8228,7 @@ fn build_function(
                     sink.i32_const((ca.resume_entry_addr + 4) as i32);
                     sink.i32_load(mem32(0));
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.return_call_indirect(0, 0);
+                    sink.return_call_indirect(0, types.loop_entry());
                     sink.end();
                 }
                 // The jump rebinds the loop's label args to the jump args — a
@@ -8875,17 +8803,13 @@ fn build_function(
             OpCode::FloatMod => {
                 let vi = op.pos().get().raw();
                 if !OpRef::raw_is_constant(vi) {
-                    let sig = (vec![ValType::F64, ValType::F64], Some(ValType::F64));
-                    let type_idx = typed_residual_type_indices.get(&sig).ok_or_else(|| {
-                        BackendError::Unsupported(
-                            "wasm codegen: FloatMod helper signature was not declared".into(),
-                        )
-                    })?;
+                    let type_idx =
+                        types.typed(vec![ValType::F64, ValType::F64], Some(ValType::F64));
                     emit_resolve_f64(&mut sink, value_types, op.arg(0).to_opref());
                     emit_resolve_f64(&mut sink, value_types, op.arg(1).to_opref());
                     sink.i32_const(alloc.fmod_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, *type_idx);
+                    sink.call_indirect(0, type_idx);
                     sink.local_set(value_types.local(vi));
                 }
             }
@@ -9404,7 +9328,7 @@ fn build_function(
                 emit_write_barrier(
                     &mut sink,
                     value_types,
-                    residual_type_base,
+                    residual_types,
                     wb,
                     op.arg(0).to_opref(),
                     None,
@@ -9421,7 +9345,7 @@ fn build_function(
                 emit_write_barrier(
                     &mut sink,
                     value_types,
-                    residual_type_base,
+                    residual_types,
                     wb,
                     op.arg(0).to_opref(),
                     card,
@@ -9459,8 +9383,7 @@ fn build_function(
                     sink.if_(BlockType::Empty);
                     sink.else_();
                 }
-                if let (Some(base), Some(nargs)) =
-                    (residual_type_base, conditional_call_i64_arity(op))
+                if let (Some(base), Some(nargs)) = (residual_types, conditional_call_i64_arity(op))
                 {
                     for arg in call_args {
                         emit_resolve(&mut sink, value_types, arg.to_opref());
@@ -9478,13 +9401,12 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
+                    sink.call_indirect(0, base.i64_arity(nargs));
                     // COND_CALL_N ignores the historical dummy word.
                     sink.drop();
-                } else if let (Some(base), Some(nargs)) = (
-                    true_void_residual_type_base,
-                    conditional_call_true_void_arity(op),
-                ) {
+                } else if let (Some(tv), Some(nargs)) =
+                    (true_void_types, conditional_call_true_void_arity(op))
+                {
                     for arg in call_args {
                         emit_resolve(&mut sink, value_types, arg.to_opref());
                     }
@@ -9501,14 +9423,9 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
-                } else if let Some((sig, &type_idx)) =
-                    conditional_call_typed_sig(op).and_then(|sig| {
-                        typed_residual_type_indices
-                            .get(&sig)
-                            .map(|type_idx| (sig, type_idx))
-                    })
-                {
+                    sink.call_indirect(0, tv.true_void_arity(nargs));
+                } else if let Some(sig) = conditional_call_typed_sig(op) {
+                    let type_idx = types.typed(sig.0.clone(), sig.1);
                     let (params, result_ty) = &sig;
                     emit_typed_residual_call(
                         &mut sink,
@@ -9561,7 +9478,7 @@ fn build_function(
                 if call_can_collect(op) {
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -9623,8 +9540,7 @@ fn build_function(
                     sink.i64_eqz();
                 }
                 sink.if_(BlockType::Empty);
-                if let (Some(base), Some(nargs)) =
-                    (residual_type_base, conditional_call_i64_arity(op))
+                if let (Some(base), Some(nargs)) = (residual_types, conditional_call_i64_arity(op))
                 {
                     for arg in call_args {
                         emit_resolve(&mut sink, value_types, arg.to_opref());
@@ -9642,19 +9558,16 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
+                    sink.call_indirect(0, base.i64_arity(nargs));
                     if has_result {
                         sink.local_set(value_types.local(vi));
                     } else {
                         sink.drop();
                     }
-                } else if let Some((sig, &type_idx)) =
-                    conditional_call_typed_sig(op).and_then(|sig| {
-                        typed_residual_type_indices
-                            .get(&sig)
-                            .map(|type_idx| (sig, type_idx))
-                    })
-                {
+                } else if let Some((sig, type_idx)) = conditional_call_typed_sig(op).map(|sig| {
+                    let type_idx = types.typed(sig.0.clone(), sig.1);
+                    (sig, type_idx)
+                }) {
                     let (params, result_ty) = &sig;
                     emit_typed_residual_call(
                         &mut sink,
@@ -9703,7 +9616,7 @@ fn build_function(
                 if call_can_collect(op) {
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -9982,7 +9895,7 @@ fn build_function(
 
             OpCode::Newstr | OpCode::Newunicode => {
                 let vi = op.pos().get().raw();
-                let Some(base) = residual_type_base else {
+                let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: Newstr/Newunicode needs a residual alloc helper".into(),
                     ));
@@ -10015,7 +9928,7 @@ fn build_function(
                     frame,
                 );
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
-                sink.call_indirect(0, base + 5);
+                sink.call_indirect(0, base.i64_arity(5));
                 if !OpRef::raw_is_constant(vi) {
                     sink.local_set(value_types.local(vi));
                 } else {
@@ -10025,7 +9938,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.pos().get(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10046,7 +9959,7 @@ fn build_function(
                 let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
                 emit_reload_frame_if_necessary(
                     &mut sink,
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                 );
@@ -10083,7 +9996,7 @@ fn build_function(
                 let bump_size = size_const.and_then(|size| u32::try_from(size).ok());
                 let payload =
                     bump_size.map(|size| i64::from(size.saturating_sub(GcHeader::SIZE as u32)));
-                let Some(base) = residual_type_base else {
+                let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: CallMallocNursery needs a residual alloc helper".into(),
                     ));
@@ -10132,10 +10045,10 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10206,7 +10119,7 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                 }
                 if !OpRef::raw_is_constant(vi) {
                     sink.local_set(value_types.local(vi));
@@ -10217,7 +10130,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.pos().get(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10226,7 +10139,7 @@ fn build_function(
                     let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10247,7 +10160,7 @@ fn build_function(
                 let vi = op.pos().get().raw();
                 let size_const = const_operand_value(op.arg(0).to_opref());
                 let bump_size = size_const.and_then(aligned_varsize_frame_bump);
-                let Some(base) = residual_type_base else {
+                let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: CallMallocNurseryHeaderless needs a residual alloc helper"
                             .into(),
@@ -10291,10 +10204,10 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 1);
+                    sink.call_indirect(0, base.i64_arity(1));
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10332,7 +10245,7 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 1);
+                    sink.call_indirect(0, base.i64_arity(1));
                 }
                 if !OpRef::raw_is_constant(vi) {
                     sink.local_set(value_types.local(vi));
@@ -10343,7 +10256,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.pos().get(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10352,7 +10265,7 @@ fn build_function(
                     let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10381,7 +10294,7 @@ fn build_function(
                 // Oversize / a full nursery falls through to the arity-5
                 // array helper (which may return old-gen).
                 let vi = op.pos().get().raw();
-                let Some(base) = residual_type_base else {
+                let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: CallMallocNurseryVarsize needs a residual alloc helper"
                             .into(),
@@ -10429,7 +10342,7 @@ fn build_function(
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10486,7 +10399,7 @@ fn build_function(
                     );
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10549,7 +10462,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.pos().get(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10558,7 +10471,7 @@ fn build_function(
                     let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10579,7 +10492,7 @@ fn build_function(
                 let bump_size = size_const.and_then(aligned_varsize_frame_bump);
                 let payload =
                     bump_size.map(|size| i64::from(size.saturating_sub(GcHeader::SIZE as u32)));
-                let Some(base) = residual_type_base else {
+                let Some(base) = residual_types else {
                     return Err(BackendError::Unsupported(
                         "wasm codegen: CallMallocNurseryVarsizeFrame needs a residual alloc helper"
                             .into(),
@@ -10619,10 +10532,10 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10690,10 +10603,10 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10748,10 +10661,10 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10808,7 +10721,7 @@ fn build_function(
                         frame,
                     );
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 2);
+                    sink.call_indirect(0, base.i64_arity(2));
                 }
                 if !OpRef::raw_is_constant(vi) {
                     sink.local_set(value_types.local(vi));
@@ -10819,7 +10732,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.pos().get(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10828,7 +10741,7 @@ fn build_function(
                     let skip = (!OpRef::raw_is_constant(vi)).then_some(vi);
                     emit_reload_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.jf_top_addr,
                     );
@@ -10853,7 +10766,7 @@ fn build_function(
                     &mut sink,
                     value_types,
                     op.arg(0).to_opref(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -10931,7 +10844,7 @@ fn build_function(
             OpCode::ThreadlocalrefGet => {
                 let vi = op.pos().get().raw();
                 if !OpRef::raw_is_constant(vi) {
-                    let Some(base) = residual_type_base.filter(|_| alloc.threadlocal_fn_ptr != 0)
+                    let Some(base) = residual_types.filter(|_| alloc.threadlocal_fn_ptr != 0)
                     else {
                         return Err(BackendError::Unsupported(
                             "wasm backend: ThreadlocalrefGet needs a residual TLS helper".into(),
@@ -10940,7 +10853,7 @@ fn build_function(
                     emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
                     sink.i32_const(alloc.threadlocal_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 1);
+                    sink.call_indirect(0, base.i64_arity(1));
                     sink.local_set(value_types.local(vi));
                 }
             }
@@ -11047,7 +10960,7 @@ fn build_function(
                 sink.local_tee(ca_cfp_local);
                 emit_memory_error_if_i32_zero(
                     &mut sink,
-                    residual_type_base,
+                    residual_types,
                     ca.ca_reload_fn_ptr,
                     ca.jf_top_addr,
                     ca.attached.propagate_exception_descr,
@@ -11072,7 +10985,7 @@ fn build_function(
                 emit_ca_push_frame(
                     &mut sink,
                     ca.inline.as_ref(),
-                    residual_type_base,
+                    residual_types,
                     ca.ca_push_fn_ptr,
                     jit_call_idx,
                     ca_cfp_local,
@@ -11105,19 +11018,19 @@ fn build_function(
                 sink.end();
                 sink.local_get(ca_fi_local);
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
-                sink.call_indirect(0, 0);
+                sink.call_indirect(0, types.loop_entry());
                 sink.drop();
                 // The recursive call may minor-collect and move this nursery
                 // callee frame. Deeper levels have already popped, so the
                 // jitframe shadow-stack top is this level's frame; reload its
                 // ITEMS base before reading F'[0] or F'[1].
-                if let (Some(_base), Some(inline)) = (residual_type_base, ca.inline) {
+                if let (Some(_base), Some(inline)) = (residual_types, ca.inline) {
                     emit_ca_reload_top(&mut sink, inline.jf_top_addr);
                     sink.i64_extend_i32_u();
-                } else if let Some(base) = residual_type_base {
+                } else if let Some(base) = residual_types {
                     sink.i32_const(ca.ca_reload_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base);
+                    sink.call_indirect(0, base.i64_arity(0));
                 } else {
                     let jit_call =
                         jit_call_idx.expect("CA arm needs jit_call for the frame trampolines");
@@ -11169,7 +11082,7 @@ fn build_function(
                 sink.i32_const(ca.deopt_helper_slot as i32);
                 // call_indirect(table_index, type_index): the shared table is 0.
                 emit_push_site(&mut sink, &site_gcmap, op_idx);
-                sink.call_indirect(0, ca_helper_type_idx);
+                sink.call_indirect(0, types.i64_arity(2));
                 sink.end();
                 // The recursive call or deopt helper may have collected and
                 // moved this invocation's own frame. Reload it before the pop
@@ -11177,14 +11090,14 @@ fn build_function(
                 // the trampoline-only configuration retains its earlier stale-
                 // local-0 limitation because its scratch writes cannot reload it
                 // safely.
-                if let (Some(_base), Some(inline)) = (residual_type_base, ca.inline) {
+                if let (Some(_base), Some(inline)) = (residual_types, ca.inline) {
                     emit_ca_reload_caller(&mut sink, inline.jf_top_addr);
                     sink.local_set(0);
                     emit_frame_write_barrier(&mut sink);
-                } else if let Some(base) = residual_type_base {
+                } else if let Some(base) = residual_types {
                     sink.i32_const(ca.ca_reload_caller_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base);
+                    sink.call_indirect(0, base.i64_arity(0));
                     sink.i32_wrap_i64();
                     sink.local_set(0);
                     sink.sync_gcmap_frame();
@@ -11212,12 +11125,12 @@ fn build_function(
                 // the inline shadow-stack cells are not published.
                 if let Some(inline) = ca.inline {
                     emit_ca_pop_footer(&mut sink, inline, alloc_scratch_local, dispatch_entry);
-                } else if let Some(base) = residual_type_base {
+                } else if let Some(base) = residual_types {
                     sink.local_get(ca_cfp_local);
                     sink.i64_extend_i32_u();
                     sink.i32_const(ca.ca_pop_fn_ptr as i32);
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + 1);
+                    sink.call_indirect(0, base.i64_arity(1));
                     sink.drop(); // returns 0; ignored
                 } else {
                     let jit_call =
@@ -11250,7 +11163,7 @@ fn build_function(
                 if ca.inline.is_none() {
                     emit_reload_ca_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.inline,
                     );
@@ -11260,7 +11173,7 @@ fn build_function(
                     sink.if_(BlockType::Empty);
                     emit_reload_ca_frame_if_necessary(
                         &mut sink,
-                        residual_type_base,
+                        residual_types,
                         ca.ca_reload_fn_ptr,
                         ca.inline,
                     );
@@ -11331,7 +11244,7 @@ fn build_function(
                 let errno_helpers = if save_err == 0 {
                     None
                 } else {
-                    let Some(base) = residual_type_base.filter(|_| {
+                    let Some(base) = residual_types.filter(|_| {
                         alloc.write_real_errno_fn_ptr != 0 && alloc.read_real_errno_fn_ptr != 0
                     }) else {
                         return Err(BackendError::Unsupported(
@@ -11409,8 +11322,7 @@ fn build_function(
                 // no marshalling and no call-area traffic. A direct target may
                 // collect or force, so reload local 0 and its live Ref homes on
                 // return. Falls back below when ineligible.
-                if let (Some(base), Some(nargs)) = (residual_type_base, residual_call_i64_arity(op))
-                {
+                if let (Some(base), Some(nargs)) = (residual_types, residual_call_i64_arity(op)) {
                     let call_args = &op.getarglist()[func_ofs + 1..];
                     for arg in call_args {
                         emit_resolve(&mut sink, value_types, arg.to_opref());
@@ -11432,7 +11344,7 @@ fn build_function(
                         );
                     }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
+                    sink.call_indirect(0, base.i64_arity(nargs));
                     if !OpRef::raw_is_constant(vi) {
                         sink.local_set(value_types.local(vi));
                     } else {
@@ -11442,7 +11354,7 @@ fn build_function(
                     if can_collect {
                         emit_reload_frame_if_necessary(
                             &mut sink,
-                            residual_type_base,
+                            residual_types,
                             ca.ca_reload_fn_ptr,
                             ca.jf_top_addr,
                         );
@@ -11459,7 +11371,7 @@ fn build_function(
                     // A Ref result is first homed at the next collecting site
                     // (`emit_store_site_homes`), not here.
                 } else if let (Some(base), Some(nargs)) =
-                    (residual_type_base, residual_call_void_word_arity(op))
+                    (residual_types, residual_call_void_word_arity(op))
                 {
                     // Direct in-module word-ABI void residual call: the callee
                     // really is `(i64×n)->i64` (descr result_size == 8), so use
@@ -11483,13 +11395,13 @@ fn build_function(
                         );
                     }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
+                    sink.call_indirect(0, base.i64_arity(nargs));
                     sink.drop();
                     read_real_errno(&mut sink);
                     if can_collect {
                         emit_reload_frame_if_necessary(
                             &mut sink,
-                            residual_type_base,
+                            residual_types,
                             ca.ca_reload_fn_ptr,
                             ca.jf_top_addr,
                         );
@@ -11503,11 +11415,8 @@ fn build_function(
                             op_idx,
                         );
                     }
-                } else if let Some((sig, &type_idx)) = residual_call_typed_sig(op).and_then(|sig| {
-                    typed_residual_type_indices
-                        .get(&sig)
-                        .map(|type_idx| (sig, type_idx))
-                }) {
+                } else if let Some(sig) = residual_call_typed_sig(op) {
+                    let type_idx = types.typed(sig.0.clone(), sig.1);
                     // Direct in-module typed residual call. The `call_indirect`
                     // type is the descr FUNC (`'i'`/`'r'` → i64, `'f'` → f64,
                     // `'S'` → f32).
@@ -11556,7 +11465,7 @@ fn build_function(
                     if can_collect {
                         emit_reload_frame_if_necessary(
                             &mut sink,
-                            residual_type_base,
+                            residual_types,
                             ca.ca_reload_fn_ptr,
                             ca.jf_top_addr,
                         );
@@ -11570,10 +11479,9 @@ fn build_function(
                             op_idx,
                         );
                     }
-                } else if let (Some(base), Some(nargs)) = (
-                    true_void_residual_type_base,
-                    residual_call_void_true_arity(op),
-                ) {
+                } else if let (Some(tv), Some(nargs)) =
+                    (true_void_types, residual_call_void_true_arity(op))
+                {
                     // Direct in-module true-void residual call: the callee is
                     // `(i64×n)->()` (descr result_size == 0), so the call has no
                     // result to drop.
@@ -11596,12 +11504,12 @@ fn build_function(
                         );
                     }
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
-                    sink.call_indirect(0, base + nargs as u32);
+                    sink.call_indirect(0, tv.true_void_arity(nargs));
                     read_real_errno(&mut sink);
                     if can_collect {
                         emit_reload_frame_if_necessary(
                             &mut sink,
-                            residual_type_base,
+                            residual_types,
                             ca.ca_reload_fn_ptr,
                             ca.jf_top_addr,
                         );
@@ -11648,7 +11556,7 @@ fn build_function(
                     if can_collect {
                         emit_reload_frame_if_necessary(
                             &mut sink,
-                            residual_type_base,
+                            residual_types,
                             ca.ca_reload_fn_ptr,
                             ca.jf_top_addr,
                         );
@@ -11801,7 +11709,7 @@ fn build_function(
     // block. Parameter-entry bridges tail-call from their own guard arm: that
     // arm knows the fixed failure arity and therefore the fixed wasm type.
     // The shared epilogue remains only for the established frame-entry form.
-    if bridge_dispatch && bridge_param_type_indices.is_empty() {
+    if bridge_dispatch && !param_dispatch {
         // slot = *(bridge_slot_local), where the local holds a cell address.
         // Address 0 is a guard with no cell; do not load guest address 0.
         sink.local_get(bridge_slot_local);
@@ -11818,7 +11726,7 @@ fn build_function(
         // `jf_descr` / `jf_gcmap` / `jf_guard_exc`.
         sink.local_get(0); // frame_ptr argument to the bridge
         sink.local_get(bridge_slot_local); // table slot
-        sink.return_call_indirect(0, 0); // tail call, table 0, type 0: (i32) -> i32
+        sink.return_call_indirect(0, types.loop_entry()); // tail call (i32) -> i32
         sink.end();
         // `_build_failure_recovery`: write descr, gcmap, and (when the
         // identity low bit is set) `must_save_exception`, then return to
@@ -12761,12 +12669,13 @@ struct BridgeDispatch<'a> {
     fail_index_base: u32,
     bridge_slot_local: u32,
     enabled: bool,
-    /// `arity -> indirect-call type` for THIS module's guard-to-bridge
-    /// parameter tail-calls (`bridge_param_dispatch`). Empty means the guards
-    /// use frame-entry dispatch, including when THIS module itself is a
-    /// parameter-entered bridge (`bridge_entry_arity`). Every signature
-    /// carries values as i64, including Float bit patterns.
-    param_type_indices: &'a indexmap::IndexMap<usize, u32>,
+    /// Interner used to intern a guard's fail-arg arity as
+    /// `(i32, i64×arity)->i32` at the parameter tail-call site.
+    types: &'a TypeInterner,
+    /// Armed when THIS module's recovery stubs use parameter dispatch
+    /// (`bridge_param_arities` was non-empty). Off means frame-entry dispatch,
+    /// including when THIS module itself is a parameter-entered bridge.
+    param_dispatch: bool,
     inline_guards: &'a [InlineGuard<'a>],
     /// Depth of the innermost still-open preamble-region block, at the
     /// statement level of the operation being emitted.
@@ -13082,10 +12991,10 @@ fn emit_guard_exit(
         return;
     }
     // A parameter-entered module (`bridge_entry_arity`) is not itself
-    // parameter-dispatch for its guards: that family is `param_type_indices`,
-    // filled only from `bridge_param_arities`. Empty, or no cell array, is
+    // parameter-dispatch for its guards: that family is interned from
+    // `bridge_param_arities` at the tail-call site. Off, or no cell array, is
     // the frame-entry recovery path (Assembler386.generate_quick_failure).
-    if !dispatch.enabled || dispatch.param_type_indices.is_empty() {
+    if !dispatch.enabled || !dispatch.param_dispatch {
         emit_guard_spill(
             sink,
             value_types,
@@ -13154,10 +13063,7 @@ fn emit_guard_param_tail_call(
     // `getarglist()`.
     let fail_args: Vec<OpRef> = live_exit_fail_args(op);
     let arity = fail_args.len();
-    let type_idx = *dispatch
-        .param_type_indices
-        .get(&arity)
-        .expect("parameter dispatch type missing for guard fail arity");
+    let type_idx = dispatch.types.frame_params(arity);
     debug_assert!(dispatch.enabled);
     debug_assert!(guard_idx >= dispatch.fail_index_base);
     let cell_addr = dispatch_cell_addr(dispatch, guard_idx);
@@ -13710,7 +13616,7 @@ fn emit_memory_error_check(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     value: OpRef,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
     propagate_exception_descr: usize,
@@ -13719,7 +13625,7 @@ fn emit_memory_error_check(
     sink.i64_eqz();
     emit_memory_error_on_truthy(
         sink,
-        residual_type_base,
+        residual_types,
         ca_reload_fn_ptr,
         jf_top_addr,
         propagate_exception_descr,
@@ -13728,7 +13634,7 @@ fn emit_memory_error_check(
 
 fn emit_memory_error_if_i32_zero(
     sink: &mut PeepSink<'_, '_>,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
     propagate_exception_descr: usize,
@@ -13736,7 +13642,7 @@ fn emit_memory_error_if_i32_zero(
     sink.i32_eqz();
     emit_memory_error_on_truthy(
         sink,
-        residual_type_base,
+        residual_types,
         ca_reload_fn_ptr,
         jf_top_addr,
         propagate_exception_descr,
@@ -13745,14 +13651,14 @@ fn emit_memory_error_if_i32_zero(
 
 fn emit_memory_error_on_truthy(
     sink: &mut PeepSink<'_, '_>,
-    residual_type_base: Option<u32>,
+    residual_types: Option<&TypeInterner>,
     ca_reload_fn_ptr: i64,
     jf_top_addr: Option<u32>,
     propagate_exception_descr: usize,
 ) {
     sink.if_(BlockType::Empty);
     if propagate_exception_descr != 0 {
-        emit_reload_frame_if_necessary(sink, residual_type_base, ca_reload_fn_ptr, jf_top_addr);
+        emit_reload_frame_if_necessary(sink, residual_types, ca_reload_fn_ptr, jf_top_addr);
         // `_store_and_reset_exception`: JIT_EXC_VALUE → jf_guard_exc, then
         // clear both globals. `grab_exc_value` reads jf_guard_exc.
         sink.local_get(0);
@@ -15677,7 +15583,7 @@ mod tests {
             by_id: Vec::new(),
             len: 0,
         };
-        let param_type_indices = indexmap::IndexMap::new();
+        let types = TypeInterner::new();
         let spill_helpers = indexmap::IndexMap::new();
         let const_tables = ConstPtrTables {
             entries: Vec::new(),
@@ -15694,7 +15600,8 @@ mod tests {
             fail_index_base: 0,
             bridge_slot_local: 0,
             enabled: false,
-            param_type_indices: &param_type_indices,
+            types: &types,
+            param_dispatch: false,
             inline_guards: std::slice::from_ref(&inline),
             outside_region_base: 4,
             closed_body_regions: 0,
