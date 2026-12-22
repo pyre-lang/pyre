@@ -6407,6 +6407,42 @@ fn rows_are_enum_base_tag(rows: &[(String, String)]) -> bool {
     saw_tag
 }
 
+/// True when `owner` is an enum-variant class in `struct_fields`.
+///
+/// Same rule as `tag_carrying_enum_base_of_variant`: the parent path is
+/// a discriminant-only enum base (`is_enum_base`, through
+/// `lookup_fields`), or the owner is an explicit Result/Option shell.
+/// `heaptracker.all_fielddescrs` recurses only into a nested
+/// `lltype.Struct`; a variant payload seat is the pointer the writer
+/// stores.
+pub(crate) fn pair_fields_owner_is_enum_variant(
+    struct_fields: &crate::front::semantic::StructFieldRegistry,
+    owner: &str,
+) -> bool {
+    let Some((base, _)) = owner.rsplit_once("::") else {
+        return false;
+    };
+    crate::codewriter::assembler::is_tag_carrying_enum_variant(
+        struct_fields.is_enum_base(base),
+        owner,
+    )
+}
+
+/// Tagged word-int `Option` stored as an enum-variant payload: one GCREF
+/// word (`descr.py get_type_flag` FLAG_POINTER). A struct field of the
+/// same spelling stays two-word FLAG_STRUCT.
+pub(crate) fn enum_variant_word_int_option_seat(
+    type_str: &str,
+) -> Option<(majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize)> {
+    crate::front::result_exc::option_of_word_integer_spelling(type_str).then(|| {
+        (
+            majit_ir::descr::ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            crate::layout::target_word_size(),
+        )
+    })
+}
+
 /// Type arguments of a nested spelling (`Option<T>`, `Result<T, E>`,
 /// `Tuple<A,B>`, `[T; N]`). The nested field list is not always in hand
 /// at [`StructLayout::from_type_strings`]; the argument strings are on
@@ -6771,6 +6807,32 @@ impl StructLayout {
         raw_alloc_flavor_structs: &HashSet<String>,
         nested_fields: &std::collections::HashMap<String, Vec<(String, String)>>,
     ) -> Self {
+        Self::from_type_strings_for_owner(
+            fields,
+            known_structs,
+            known_struct_sizes,
+            known_struct_aligns,
+            immutable_field_ranks,
+            raw_alloc_flavor_structs,
+            nested_fields,
+            false,
+        )
+    }
+
+    /// [`Self::from_type_strings`] with a variant-owner seat: a tagged
+    /// word-int `Option` field is one FLAG_POINTER Ref word, so later
+    /// offsets, alignment, size and `gckind` pack from that seat
+    /// (`rclass.py` `InstanceRepr._setup_repr`).
+    pub(crate) fn from_type_strings_for_owner(
+        fields: &[(String, String)],
+        known_structs: &std::collections::HashSet<String>,
+        known_struct_sizes: &std::collections::HashMap<String, usize>,
+        known_struct_aligns: &std::collections::HashMap<String, usize>,
+        immutable_field_ranks: &std::collections::HashMap<String, crate::model::ImmutableRank>,
+        raw_alloc_flavor_structs: &HashSet<String>,
+        nested_fields: &std::collections::HashMap<String, Vec<(String, String)>>,
+        enum_variant_owner: bool,
+    ) -> Self {
         // `symbolic.get_array_token` / `get_field_token` size the STRUCT
         // including nested members. `heaptracker.all_interiorfielddescrs`
         // raises `UnsupportedFieldExc` only for `array(struct(struct))`,
@@ -6845,6 +6907,8 @@ impl StructLayout {
             );
             // `rclass.py InstanceRepr._setup_repr` types the hidden word
             // `OBJECTPTR`; `get_type_flag` of the host `AtomicPtr` does not.
+            // A tagged word-int Option on a variant owner is one GCREF
+            // word (`descr.py get_type_flag` FLAG_POINTER).
             let (flag, field_type, field_size) =
                 if is_mutate_word(|q| immutable_field_ranks.get(q).copied(), name) {
                     (
@@ -6852,6 +6916,9 @@ impl StructLayout {
                         majit_ir::value::Type::Ref,
                         crate::layout::target_word_size(),
                     )
+                } else if enum_variant_owner {
+                    enum_variant_word_int_option_seat(type_str)
+                        .unwrap_or((flag, field_type, field_size))
                 } else {
                     (flag, field_type, field_size)
                 };
@@ -6901,7 +6968,9 @@ impl StructLayout {
         let max_align = fields
             .iter()
             .map(|(_, ty)| {
-                if is_known_by_value_struct(known_structs, ty) {
+                if enum_variant_owner && enum_variant_word_int_option_seat(ty).is_some() {
+                    crate::layout::target_word_size()
+                } else if is_known_by_value_struct(known_structs, ty) {
                     if let Some(&align) = known_struct_aligns.get(ty.as_str()) {
                         align
                     } else {
@@ -9305,8 +9374,15 @@ impl CallControl {
                     .struct_layout_for(fty)
                     .map(|layout| layout.size)
                     .filter(|&s| s > 0);
+                let variant_word_int_option_seat =
+                    crate::codewriter::assembler::tag_carrying_enum_base_of_variant(
+                        self, owner_root,
+                    )
+                    .and_then(|_| enum_variant_word_int_option_seat(fty));
                 let (flag, ir_type, field_size) =
-                    get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+                    variant_word_int_option_seat.unwrap_or_else(|| {
+                        get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size)
+                    });
                 // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
                 // open with `if FIELD is lltype.Void: continue`, so a zero-sized
                 // field is in neither the descr list nor the positional census.
@@ -9331,7 +9407,11 @@ impl CallControl {
                 // ordering.  A pointer-to-struct field has a `*`/`&`/`Box<…>`
                 // type string, so `is_known_struct` is false and it stays a
                 // single pointer leaf.
-                if self.is_known_struct(fty) {
+                // A variant-owner word-int Option seat is FLAG_POINTER
+                // (`descr.py get_type_flag`), not a nested `lltype.Struct`
+                // (`heaptracker.all_fielddescrs` Ptr arm). A known nominal
+                // `core::option::Option<usize>` must still match `fname`.
+                if self.is_known_struct(fty) && variant_word_int_option_seat.is_none() {
                     // Dotted `outer.inner` on the GC owner names a leaf of a
                     // by-value nested struct. Geometry is the flattened
                     // offset (`heaptracker.py all_fielddescrs`). The mint

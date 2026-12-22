@@ -259,6 +259,9 @@ pub struct HeuristicLayoutProvider {
     known_struct_sizes: HashMap<String, usize>,
     known_struct_aligns: HashMap<String, usize>,
     fields_by_struct: HashMap<String, Vec<(String, String)>>,
+    /// Same keys as `fields_by_struct`, for `lookup_fields` /
+    /// `is_enum_base` (`tag_carrying_enum_base_of_variant`).
+    struct_fields: crate::front::semantic::StructFieldRegistry,
     /// RPython: per-class `_immutable_fields_` declarations paired with
     /// `ImmutableRank` (see `rpython/rtyper/rclass.py _parse_field_list`).  Empty
     /// when the source did not declare any immutable fields for that
@@ -318,11 +321,14 @@ impl HeuristicLayoutProvider {
                 break;
             }
         }
+        let mut struct_fields = crate::front::semantic::StructFieldRegistry::default();
+        struct_fields.fields = fields_by_struct.clone().into();
         Self {
             known_struct_names: known_struct_names.clone(),
             known_struct_sizes: known_sizes,
             known_struct_aligns: known_aligns,
             fields_by_struct: fields_by_struct.clone(),
+            struct_fields,
             immutable_fields_by_struct: immutable,
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
         }
@@ -355,7 +361,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
             .get(struct_name)
             .cloned()
             .unwrap_or_default();
-        Some(StructLayout::from_type_strings(
+        Some(StructLayout::from_type_strings_for_owner(
             fields,
             &self.known_struct_names,
             &self.known_struct_sizes,
@@ -363,6 +369,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
             &imm_ranks,
             &self.raw_alloc_flavor_structs,
             &self.fields_by_struct,
+            crate::call::pair_fields_owner_is_enum_variant(&self.struct_fields, struct_name),
         ))
     }
 
@@ -378,7 +385,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
             .get(struct_name)
             .cloned()
             .unwrap_or_default();
-        Some(struct_layout_from_rows_and_exact(
+        Some(struct_layout_from_rows_and_exact_with(
             rows,
             exact_offsets,
             exact_size,
@@ -388,6 +395,7 @@ impl LayoutProvider for HeuristicLayoutProvider {
             &imm_ranks,
             &self.raw_alloc_flavor_structs,
             &self.fields_by_struct,
+            crate::call::pair_fields_owner_is_enum_variant(&self.struct_fields, struct_name),
         ))
     }
 }
@@ -405,7 +413,33 @@ pub(crate) fn struct_layout_from_rows_and_exact(
     raw_alloc_flavor_structs: &HashSet<String>,
     nested_fields: &HashMap<String, Vec<(String, String)>>,
 ) -> StructLayout {
-    let mut layout = StructLayout::from_type_strings(
+    struct_layout_from_rows_and_exact_with(
+        rows,
+        exact_offsets,
+        exact_size,
+        known_struct_names,
+        known_struct_sizes,
+        known_struct_aligns,
+        immutable_field_ranks,
+        raw_alloc_flavor_structs,
+        nested_fields,
+        false,
+    )
+}
+
+pub(crate) fn struct_layout_from_rows_and_exact_with(
+    rows: &[(String, String)],
+    exact_offsets: &crate::front::semantic::ExactFieldMap,
+    exact_size: Option<u64>,
+    known_struct_names: &HashSet<String>,
+    known_struct_sizes: &HashMap<String, usize>,
+    known_struct_aligns: &HashMap<String, usize>,
+    immutable_field_ranks: &HashMap<String, ImmutableRank>,
+    raw_alloc_flavor_structs: &HashSet<String>,
+    nested_fields: &HashMap<String, Vec<(String, String)>>,
+    enum_variant_owner: bool,
+) -> StructLayout {
+    let mut layout = StructLayout::from_type_strings_for_owner(
         rows,
         known_struct_names,
         known_struct_sizes,
@@ -413,6 +447,7 @@ pub(crate) fn struct_layout_from_rows_and_exact(
         immutable_field_ranks,
         raw_alloc_flavor_structs,
         nested_fields,
+        enum_variant_owner,
     );
     layout.apply_exact_layout(
         rows,
@@ -719,6 +754,60 @@ mod tests {
         // rank) for fields outside `_immutable_fields_`.
         assert_eq!(layout.fields[1].rank, None);
         assert!(!layout.fields[1].is_immutable());
+    }
+
+    /// A variant owner packs a tagged word-int Option payload as one Ref
+    /// word, so the next field sits at the following word and `gckind` is
+    /// Gc (`rclass.py` `InstanceRepr._setup_repr`, `descr.py get_type_flag`
+    /// FLAG_POINTER).
+    #[test]
+    fn heuristic_variant_option_usize_then_usize_packs_one_word_ref() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let mut fields = HashMap::new();
+        fields.insert(
+            "E".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let owner = "E::Var";
+        fields.insert(
+            owner.to_string(),
+            vec![
+                (
+                    "__pos_0".to_string(),
+                    "core::option::Option<usize>".to_string(),
+                ),
+                ("__pos_1".to_string(), "usize".to_string()),
+            ],
+        );
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &fields,
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let layout = provider.get_struct_layout(owner).unwrap();
+        let word = target_word_size();
+        let pos0 = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "__pos_0")
+            .expect("__pos_0");
+        assert_eq!(pos0.offset, 0);
+        assert_eq!(pos0.size, word);
+        assert_eq!(pos0.flag, ArrayFlag::Pointer);
+        assert_eq!(pos0.field_type, Type::Ref);
+        let pos1 = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "__pos_1")
+            .expect("__pos_1");
+        assert_eq!(pos1.offset, word);
+        assert_eq!(pos1.size, word);
+        assert_eq!(layout.size, 2 * word);
+        assert_eq!(layout.gckind, GcKind::Gc);
     }
 
     /// finding 3a: the enum base's `__discriminant` field resolves at the

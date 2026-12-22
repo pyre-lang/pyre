@@ -5645,11 +5645,12 @@ fn forwarded_shell_base(
     let slot = seen.len();
     seen.push((block, var.clone(), None));
     let base = (|| {
-        if let Some(op) = graph.blocks[block]
+        if let Some((at, op)) = graph.blocks[block]
             .operations
             .iter()
+            .enumerate()
             .rev()
-            .find(|op| op.result.as_ref() == Some(var))
+            .find(|(_, op)| op.result.as_ref() == Some(var))
         {
             return match &op.kind {
                 OpKind::FieldRead {
@@ -5659,9 +5660,12 @@ fn forwarded_shell_base(
                         return Some(found);
                     }
                     let mut field_seen = Vec::new();
+                    // The read returns what the field holds at `at`; a
+                    // write after it in the same block is not that value.
                     stored_field_shell_base(
                         graph,
                         block,
+                        at,
                         base,
                         field,
                         spec,
@@ -5808,107 +5812,150 @@ fn carrier_result_head(ty: &str, spec: crate::ErrorCarrierSpec<'_>) -> Option<St
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
 )]
+/// `upto` is the number of leading operations of `block` that run
+/// before the read: the read's own index in its block, the whole block
+/// in a predecessor.
 fn stored_field_shell_base(
     graph: &FunctionGraph,
     block: usize,
+    upto: usize,
     base: &Variable,
     field: &crate::model::FieldDescriptor,
     spec: crate::ErrorCarrierSpec<'_>,
     ok_payloads: &std::collections::HashSet<Variable>,
     seen: &mut Vec<(usize, Variable, Option<String>)>,
-    field_seen: &mut Vec<(usize, Variable, String)>,
+    field_seen: &mut Vec<FieldVisit>,
 ) -> Option<String> {
     let field_name = field.name.as_str();
-    if field_seen
-        .iter()
-        .any(|(bi, var, name)| *bi == block && var == base && name == field_name)
-    {
-        return None;
+    // Both arms of a diamond may reach the same block with the same
+    // value. As in `forwarded_shell_base`, only a visit still in progress
+    // is a cycle; a completed visit returns its proof.
+    if let Some(visit) = field_seen.iter().find(|visit| {
+        visit.block == block
+            && visit.upto == upto
+            && &visit.base == base
+            && visit.field == field_name
+    }) {
+        return visit.found.clone();
     }
-    field_seen.push((block, base.clone(), field_name.to_string()));
-    if let Some(found) =
-        field_write_result_in_block(graph, block, base, field_name, spec, ok_payloads, seen)
-    {
-        return Some(found);
-    }
-    if let Some(op) = graph.blocks[block]
-        .operations
-        .iter()
-        .rev()
-        .find(|op| op.result.as_ref() == Some(base))
-    {
-        return match &op.kind {
-            OpKind::UnaryOp {
-                op: name, operand, ..
-            } if name == "same_as" => stored_field_shell_base(
-                graph,
-                block,
-                operand,
-                field,
-                spec,
-                ok_payloads,
-                seen,
-                field_seen,
-            ),
-            _ => None,
-        };
-    }
-    let aliases = aliases_in_block(graph, block, base);
-    let slot = graph.blocks[block]
-        .inputargs
-        .iter()
-        .position(|arg| aliases.iter().any(|alias| alias == arg))?;
-    let preds = graph.predecessors(BlockId(block));
-    if preds.is_empty() {
-        return None;
-    }
-    let mut found_base: Option<String> = None;
-    for pred in preds {
-        let mut found_link = false;
-        for link in graph.blocks[pred.0]
-            .exits
-            .iter()
-            .filter(|link| link.target == BlockId(block))
-        {
-            let LinkArg::Value(incoming) = link.args.get(slot)? else {
-                return None;
-            };
-            let incoming_base = stored_field_shell_base(
-                graph,
-                pred.0,
-                incoming,
-                field,
-                spec,
-                ok_payloads,
-                seen,
-                field_seen,
-            )?;
-            if let Some(prev) = &found_base
-                && prev != &incoming_base
-            {
-                return None;
-            }
-            found_base = Some(incoming_base);
-            found_link = true;
+    let visit = field_seen.len();
+    field_seen.push(FieldVisit {
+        block,
+        upto,
+        base: base.clone(),
+        field: field_name.to_string(),
+        found: None,
+    });
+    let found = (|| {
+        if let Some(found) = field_write_result_in_block(
+            graph,
+            block,
+            upto,
+            base,
+            field_name,
+            spec,
+            ok_payloads,
+            seen,
+        ) {
+            return found;
         }
-        if !found_link {
+        if let Some(op) = graph.blocks[block].operations[..upto]
+            .iter()
+            .rev()
+            .find(|op| op.result.as_ref() == Some(base))
+        {
+            return match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => stored_field_shell_base(
+                    graph,
+                    block,
+                    upto,
+                    operand,
+                    field,
+                    spec,
+                    ok_payloads,
+                    seen,
+                    field_seen,
+                ),
+                _ => None,
+            };
+        }
+        let aliases = aliases_in_block(graph, block, base);
+        let slot = graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|arg| aliases.iter().any(|alias| alias == arg))?;
+        let preds = graph.predecessors(BlockId(block));
+        if preds.is_empty() {
             return None;
         }
-    }
-    found_base
+        let mut found_base: Option<String> = None;
+        for pred in preds {
+            let mut found_link = false;
+            for link in graph.blocks[pred.0]
+                .exits
+                .iter()
+                .filter(|link| link.target == BlockId(block))
+            {
+                let LinkArg::Value(incoming) = link.args.get(slot)? else {
+                    return None;
+                };
+                let incoming_base = stored_field_shell_base(
+                    graph,
+                    pred.0,
+                    graph.blocks[pred.0].operations.len(),
+                    incoming,
+                    field,
+                    spec,
+                    ok_payloads,
+                    seen,
+                    field_seen,
+                )?;
+                if let Some(prev) = &found_base
+                    && prev != &incoming_base
+                {
+                    return None;
+                }
+                found_base = Some(incoming_base);
+                found_link = true;
+            }
+            if !found_link {
+                return None;
+            }
+        }
+        found_base
+    })();
+    field_seen[visit].found = found.clone();
+    found
 }
 
+/// One `stored_field_shell_base` visit: the field of `base` read after
+/// the first `upto` operations of `block`. `found` is `None` while the
+/// visit is in progress and holds its proof once it completes.
+struct FieldVisit {
+    block: usize,
+    upto: usize,
+    base: Variable,
+    field: String,
+    found: Option<String>,
+}
+
+/// `None` when the first `upto` operations of the block have no write
+/// of `field_name` on `base`; otherwise the proof of the last such write
+/// (`Some(None)` when it stores no carrier Result).
 fn field_write_result_in_block(
     graph: &FunctionGraph,
     block: usize,
+    upto: usize,
     base: &Variable,
     field_name: &str,
     spec: crate::ErrorCarrierSpec<'_>,
     ok_payloads: &std::collections::HashSet<Variable>,
     seen: &mut Vec<(usize, Variable, Option<String>)>,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let aliases = aliases_in_block(graph, block, base);
-    for op in graph.blocks[block].operations.iter().rev() {
+    for op in graph.blocks[block].operations[..upto].iter().rev() {
         let OpKind::FieldWrite {
             base: write_base,
             field: write_field,
@@ -5922,9 +5969,11 @@ fn field_write_result_in_block(
             continue;
         }
         // The last write is the value the field holds; an earlier
-        // Result write it overwrote is not what the read returns.
-        let stored = value.as_variable()?;
-        return forwarded_shell_base(graph, block, stored, spec, ok_payloads, seen);
+        // Result write it overwrote, here or in a predecessor block, is
+        // not what the read returns.
+        return Some(value.as_variable().and_then(|stored| {
+            forwarded_shell_base(graph, block, stored, spec, ok_payloads, seen)
+        }));
     }
     None
 }
@@ -23282,6 +23331,53 @@ mod static_result_shell_tests {
         assert_result_shell_erased_at_return(&graph, &extracted);
     }
 
+    /// Both arms of a branch reach one join with the same struct: the
+    /// second arm's revisit of the stored field reuses the first proof.
+    #[test]
+    fn struct_field_result_through_a_diamond_splits_at_return() {
+        let mut graph = FunctionGraph::new("struct_field_result_diamond");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let note = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("HostNote"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("HostNote".to_string())),
+                },
+                true,
+            )
+            .expect("note");
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: note.clone(),
+                field: crate::model::FieldDescriptor::new("__pos_2", Some("HostNote".to_string())),
+                value: LinkArg::Value(ctor),
+                ty: ValueType::Ref(None),
+            },
+        });
+        let cond = graph.alloc_value_var();
+        let (join, join_inputs) = graph.create_block_with_arg_vars(1);
+        graph.set_branch(entry, cond, join, vec![note.clone()], join, vec![note]);
+        let extracted = push_field_read(
+            &mut graph,
+            join,
+            join_inputs[0].clone(),
+            "__pos_2",
+            "HostNote",
+            ValueType::Ref(None),
+        );
+        graph.set_goto(join, graph.returnblock, vec![extracted]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("the field read at the join splits"),
+            1
+        );
+    }
+
     /// A field overwritten after its Result write holds the later value:
     /// the read is not a Result shell.
     #[test]
@@ -23328,6 +23424,117 @@ mod static_result_shell_tests {
         let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
             .expect_err("the returned field holds no Result shell");
         assert!(err.contains("no rewritable returns"), "{err}");
+    }
+
+    /// A field overwritten in a later block holds the later value: the
+    /// Result written in the predecessor is not what the read returns.
+    #[test]
+    fn struct_field_result_overwritten_in_a_later_block_is_not_split() {
+        let mut graph = FunctionGraph::new("struct_field_overwritten_later_block");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let note = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("HostNote"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("HostNote".to_string())),
+                },
+                true,
+            )
+            .expect("note");
+        let field = || crate::model::FieldDescriptor::new("__pos_2", Some("HostNote".to_string()));
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: note.clone(),
+                field: field(),
+                value: LinkArg::Value(ctor),
+                ty: ValueType::Ref(None),
+            },
+        });
+        let (later, later_inputs) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(entry, later, vec![note]);
+        let other = graph.alloc_value_var();
+        graph.block_mut(later).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: later_inputs[0].clone(),
+                field: field(),
+                value: LinkArg::Value(other),
+                ty: ValueType::Ref(None),
+            },
+        });
+        let extracted = push_field_read(
+            &mut graph,
+            later,
+            later_inputs[0].clone(),
+            "__pos_2",
+            "HostNote",
+            ValueType::Ref(None),
+        );
+        graph.set_goto(later, graph.returnblock, vec![extracted]);
+        let err = lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+            .expect_err("the returned field holds no Result shell");
+        assert!(err.contains("no rewritable returns"), "{err}");
+    }
+
+    /// A write after the read in the same block is not the value the
+    /// read returns: the Result stored before the read still splits.
+    #[test]
+    fn struct_field_result_read_before_a_later_write_splits() {
+        let mut graph = FunctionGraph::new("struct_field_read_before_overwrite");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let ctor = push_ok_ctor(&mut graph, entry, payload);
+        let note = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor("HostNote"),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("HostNote".to_string())),
+                },
+                true,
+            )
+            .expect("note");
+        let field = || crate::model::FieldDescriptor::new("__pos_2", Some("HostNote".to_string()));
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: note.clone(),
+                field: field(),
+                value: LinkArg::Value(ctor),
+                ty: ValueType::Ref(None),
+            },
+        });
+        let extracted = push_field_read(
+            &mut graph,
+            entry,
+            note.clone(),
+            "__pos_2",
+            "HostNote",
+            ValueType::Ref(None),
+        );
+        let other = graph.alloc_value_var();
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: note,
+                field: field(),
+                value: LinkArg::Value(other),
+                ty: ValueType::Ref(None),
+            },
+        });
+        graph.set_goto(entry, graph.returnblock, vec![extracted.clone()]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("the Result stored before the read splits"),
+            1
+        );
+        assert!(!return_link_values(&graph).contains(&extracted));
     }
 
     /// Declared FieldRead type is the Result itself, even when the owner

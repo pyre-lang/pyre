@@ -6918,13 +6918,19 @@ pub(crate) fn bh_size_spec_for(
     })
 }
 
+/// Variant owner whose parent is a tag-only enum base, or an explicit
+/// Result/Option shell (`is_explicit_shell_variant_owner`).
+pub(crate) fn is_tag_carrying_enum_variant(base_is_tag_enum: bool, variant_owner: &str) -> bool {
+    base_is_tag_enum || is_explicit_shell_variant_owner(variant_owner)
+}
+
 /// The discriminant-only enum base `variant_owner` inherits.
 ///
 /// `rclass.InstanceRepr._setup_repr` embeds that base as `super`. Evidence is
 /// the `__discriminant`-only base registration `front/mir.rs` writes, or the
 /// explicit Result/Option shell (`is_explicit_shell_variant_owner`) whose tag
 /// is the same inherited row.
-fn tag_carrying_enum_base_of_variant<'a>(
+pub(crate) fn tag_carrying_enum_base_of_variant<'a>(
     cc: &CallControl,
     variant_owner: &'a str,
 ) -> Option<&'a str> {
@@ -6933,11 +6939,7 @@ fn tag_carrying_enum_base_of_variant<'a>(
         || cc
             .struct_field_entries(base_owner)
             .is_some_and(|entries| entries.len() == 1 && entries[0].name == "__discriminant");
-    if base_is_tag_enum || is_explicit_shell_variant_owner(variant_owner) {
-        Some(base_owner)
-    } else {
-        None
-    }
+    is_tag_carrying_enum_variant(base_is_tag_enum, variant_owner).then_some(base_owner)
 }
 
 /// Display owner of an inherited `__discriminant` row: the enum leaf plus its
@@ -7119,6 +7121,16 @@ fn bh_skip_flattened_field(
         || local_name.starts_with("c__pad")
 }
 
+/// Tagged word-int `Option` on the STRUCT currently being walked: the
+/// payload seat is one GCREF word. `heaptracker.all_fielddescrs`
+/// classifies each field on that STRUCT (`get_field_descr(gccache,
+/// STRUCT, name)`); a nested struct container still flattens. A tagged
+/// `Option<*mut T>` still flattens.
+fn bh_word_int_option_on_enum_variant(cc: &CallControl, owner: &str, type_str: &str) -> bool {
+    crate::front::result_exc::option_of_word_integer_spelling(type_str)
+        && tag_carrying_enum_base_of_variant(cc, owner).is_some()
+}
+
 fn bh_tagged_option_payload_kind(
     type_str: &str,
 ) -> Option<(majit_ir::value::Type, majit_ir::descr::ArrayFlag)> {
@@ -7216,7 +7228,9 @@ fn bh_result_variant_field_specs(
             continue;
         }
         let (field_flag, field_type, field_size) =
-            type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs);
+            super::call::enum_variant_word_int_option_seat(field_type_str).unwrap_or_else(|| {
+                type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs)
+            });
         if field_type == majit_ir::value::Type::Void || field_size == 0 {
             continue;
         }
@@ -7352,8 +7366,9 @@ fn bh_all_field_specs_for_struct_into(
                 .map(|row| row.ty.as_str());
             if fl.flag == majit_ir::descr::ArrayFlag::Struct
                 && fl.size > crate::layout::target_word_size()
-                && let Some((payload_type, payload_flag)) =
-                    inner_ty.and_then(bh_tagged_option_payload_kind)
+                && let Some(inner) = inner_ty
+                && !bh_word_int_option_on_enum_variant(cc, owner, inner)
+                && let Some((payload_type, payload_flag)) = bh_tagged_option_payload_kind(inner)
             {
                 let is_atomic = entries
                     .iter()
@@ -7378,14 +7393,23 @@ fn bh_all_field_specs_for_struct_into(
             // layout of T; `heaptracker.py all_fielddescrs` lists the
             // seat the writer stores (`setfield_gc_r`), not T's leaves.
             // A `Vec` / fat-pointer seat stays FLAG_STRUCT and is still
-            // the getsubstruct shape.
-            let shell_seat = if fl.flag == majit_ir::descr::ArrayFlag::Struct
-                && is_explicit_shell_variant_owner(root_owner)
-                && explicit_shell_leaves_tag_slot(cc, root_owner)
-                && let Some(inner_ty) = inner_ty
-            {
-                let (flag, ty, size) = type_flag_from_str(inner_ty, &cc.raw_alloc_flavor_structs);
-                (flag != majit_ir::descr::ArrayFlag::Struct).then_some((flag, ty, size))
+            // the getsubstruct shape. A tagged word-int Option on a
+            // variant owner is that same one-word GCREF seat.
+            let shell_seat = if let Some(inner_ty) = inner_ty {
+                if let Some(seat) = super::call::enum_variant_word_int_option_seat(inner_ty)
+                    .filter(|_| bh_word_int_option_on_enum_variant(cc, owner, inner_ty))
+                {
+                    Some(seat)
+                } else if fl.flag == majit_ir::descr::ArrayFlag::Struct
+                    && is_explicit_shell_variant_owner(root_owner)
+                    && explicit_shell_leaves_tag_slot(cc, root_owner)
+                {
+                    let (flag, ty, size) =
+                        type_flag_from_str(inner_ty, &cc.raw_alloc_flavor_structs);
+                    (flag != majit_ir::descr::ArrayFlag::Struct).then_some((flag, ty, size))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -7460,6 +7484,10 @@ fn bh_all_field_specs_for_struct_into(
                     .map(|layout| layout.size)
                     .unwrap_or(std::mem::size_of::<usize>()),
             )
+        } else if let Some(seat) = super::call::enum_variant_word_int_option_seat(field_type_str)
+            .filter(|_| bh_word_int_option_on_enum_variant(cc, owner, field_type_str))
+        {
+            seat
         } else {
             let layout_size = cc
                 .struct_layout_for(field_type_str)
@@ -9153,6 +9181,168 @@ mod tests {
         assert_eq!(payload.field_type, majit_ir::value::Type::Int);
         assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Unsigned);
         assert_eq!(payload.offset, disc.offset + word);
+    }
+
+    /// An enum-variant payload seat of tagged `Option<usize>` is one GCREF
+    /// word (`heaptracker.all_fielddescrs` does not recurse: the seat is
+    /// not a nested `lltype.Struct`). The same intern spelling on a struct
+    /// owner still splits (`flatten_splits_tagged_int_option_field_into_word_leaves`).
+    #[test]
+    fn enum_variant_option_usize_payload_is_one_word_ref() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "core::result::Result".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let owner = "core::result::Result<core::option::Option<usize>, PyError>::Ok";
+        fields.fields.insert(
+            owner.to_string(),
+            vec![(
+                "__pos_0".to_string(),
+                "core::option::Option<usize>".to_string(),
+            )],
+        );
+        cc.set_struct_fields(fields);
+
+        let specs = bh_all_field_specs_for_struct(&cc, owner);
+        let word = crate::layout::target_word_size();
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter().all(|k| k != "__pos_0.__discriminant"),
+            "variant payload must not flatten into int leaves: {keys:?}"
+        );
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "__pos_0")
+            .unwrap_or_else(|| panic!("one __pos_0 spec, keys={keys:?}"));
+        assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Pointer);
+        assert_eq!(payload.field_size, word);
+        assert_eq!(
+            specs.iter().filter(|s| s.field_key() == "__pos_0").count(),
+            1
+        );
+    }
+
+    /// A by-value struct nested in a variant keeps the two-int-leaf
+    /// flattening of its tagged word-int Option field
+    /// (`heaptracker.all_fielddescrs` classifies each field on the nested
+    /// STRUCT). The variant owner's one-word seat does not apply to `Host.x`.
+    #[test]
+    fn nested_struct_option_usize_inside_variant_flattens_to_int_leaves() {
+        let mut cc = crate::call::CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "core::result::Result".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "Host".to_string(),
+            vec![("x".to_string(), "core::option::Option<usize>".to_string())],
+        );
+        let owner = "core::result::Result<Host, PyError>::Ok";
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("__discriminant".to_string(), "i64".to_string()),
+                ("__pos_0".to_string(), "Host".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["Host".to_string()].into_iter().collect());
+
+        let specs = bh_all_field_specs_for_struct(&cc, owner);
+        let word = crate::layout::target_word_size();
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter().any(|k| k == "__pos_0.x.__discriminant"),
+            "nested Option disc leaf: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "__pos_0.x"),
+            "nested Option payload leaf: {keys:?}"
+        );
+        let disc = specs
+            .iter()
+            .find(|s| s.field_key() == "__pos_0.x.__discriminant")
+            .expect("disc");
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "__pos_0.x")
+            .expect("payload");
+        assert_eq!(disc.field_type, majit_ir::value::Type::Int);
+        assert_eq!(disc.field_flag, majit_ir::descr::ArrayFlag::Signed);
+        assert_eq!(disc.field_size, word);
+        assert_eq!(payload.field_type, majit_ir::value::Type::Int);
+        assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Unsigned);
+        assert_eq!(payload.field_size, word);
+        assert!(
+            specs.iter().all(|s| {
+                s.field_key() != "__pos_0.x" || s.field_type != majit_ir::value::Type::Ref
+            }),
+            "Host.x must not be a Ref seat: {keys:?}"
+        );
+    }
+
+    /// A non-shell `Continue` owner whose parent intern is the
+    /// generic-stripped `ControlFlow` base still takes the one-word Ref
+    /// seat (`lookup_fields` / `is_enum_base`). Both blackhole specs and
+    /// `HeuristicLayoutProvider` agree.
+    #[test]
+    fn control_flow_continue_option_usize_is_one_word_ref() {
+        use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
+        use std::collections::{HashMap, HashSet};
+
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "core::ops::control_flow::ControlFlow".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let owner =
+            "core::ops::control_flow::ControlFlow<(), core::option::Option<usize>>::Continue";
+        fields.fields.insert(
+            owner.to_string(),
+            vec![(
+                "__pos_0".to_string(),
+                "core::option::Option<usize>".to_string(),
+            )],
+        );
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_fields(fields.clone());
+
+        let specs = bh_all_field_specs_for_struct(&cc, owner);
+        let word = crate::layout::target_word_size();
+        let keys: Vec<_> = specs.iter().map(|s| s.field_key().to_string()).collect();
+        assert!(
+            keys.iter().all(|k| k != "__pos_0.__discriminant"),
+            "variant payload must not flatten into int leaves: {keys:?}"
+        );
+        let payload = specs
+            .iter()
+            .find(|s| s.field_key() == "__pos_0")
+            .unwrap_or_else(|| panic!("one __pos_0 spec, keys={keys:?}"));
+        assert_eq!(payload.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(payload.field_flag, majit_ir::descr::ArrayFlag::Pointer);
+        assert_eq!(payload.field_size, word);
+
+        let pair_fields: HashMap<String, Vec<(String, String)>> = fields.fields.clone().into();
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &pair_fields,
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let layout = provider.get_struct_layout(owner).expect("Continue layout");
+        let pos0 = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "__pos_0")
+            .expect("__pos_0");
+        assert_eq!(pos0.offset, 0);
+        assert_eq!(pos0.size, word);
+        assert_eq!(pos0.flag, majit_ir::descr::ArrayFlag::Pointer);
+        assert_eq!(pos0.field_type, majit_ir::value::Type::Ref);
     }
 
     /// Payload leaf of a tagged word-int Option follows the storage TYPE

@@ -2684,7 +2684,9 @@ fn enum_variant_instance_field_offsets(
             // of that STRUCT field). A TypeVar has no recorded size, so
             // occupying stays the interned InstanceRepr word
             // (`rclass.py` `_setup_repr`).
-            if explicit_sum_shell && tyref_is_charon_tagged_option_of_raw_ptr(&field_ty, llbc) {
+            if tyref_is_tagged_option_of_word_int(&field_ty, llbc)
+                || (explicit_sum_shell && tyref_is_charon_tagged_option_of_raw_ptr(&field_ty, llbc))
+            {
                 field_offsets.set_type_size(&fname, word);
             } else {
                 record_declared_field_size(&mut field_offsets, &fname, &field.ty, llbc);
@@ -2943,7 +2945,7 @@ fn ensure_enum_variant_instance_layout(
         .iter()
         .map(|row| (row.name.clone(), row.ty.clone()))
         .collect();
-    let mut layout = crate::layout::struct_layout_from_rows_and_exact(
+    let mut layout = crate::layout::struct_layout_from_rows_and_exact_with(
         &pairs,
         &field_offsets,
         size,
@@ -2953,6 +2955,7 @@ fn ensure_enum_variant_instance_layout(
         &std::collections::HashMap::new(),
         raw_alloc_flavor_structs,
         &std::collections::HashMap::new(),
+        true,
     );
     if let Some(host) = enum_layout
         .as_ref()
@@ -9919,6 +9922,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
                                 if explicit_sum_shell
                                     && positional_nullable_pointer_type(&row_ty).is_some()
                                 {
+                                    voffsets.set_type_size(&fname, word);
+                                } else if tyref_is_tagged_option_of_word_int(&f.ty, llbc) {
                                     voffsets.set_type_size(&fname, word);
                                 } else {
                                     record_declared_field_size(&mut voffsets, &fname, &f.ty, llbc);
