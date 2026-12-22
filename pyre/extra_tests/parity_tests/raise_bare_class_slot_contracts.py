@@ -8,6 +8,9 @@
 
 """Bare-class raise initializes every flattened exception slot."""
 
+import sys
+
+
 def stop_iteration():
     raise StopIteration
 
@@ -262,7 +265,9 @@ check_raising_ctor(raise_init_raises, InitRaises, "__init__", "init-boom")
 check_raising_ctor(raise_new_raises, NewRaises, "__new__", "new-boom")
 
 UNBOUND_LOCAL_MSG = (
-    "cannot access local variable 'x' where it is not associated with a value"
+    "local variable 'x' referenced before assignment"
+    if sys.implementation.name == "pypy"
+    else "cannot access local variable 'x' where it is not associated with a value"
 )
 
 
