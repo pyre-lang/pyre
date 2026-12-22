@@ -15779,7 +15779,13 @@ mod tests {
                 let _zbh_pin = majit_metainterp::GreenRefPin::pin_one((0xC0DE) as usize);
                 let resolved =
                     meta.resolve_jit_cell_on_driver(0, portal_hash, &portal.values, &portal.types);
-                meta.maybe_compile_and_run_step(resolved, _zbh_pin.save(), 7, &[])
+                meta.maybe_compile_and_run_step(
+                    resolved,
+                    _zbh_pin.save(),
+                    7,
+                    (&portal.values, &portal.types),
+                    &[],
+                )
             };
             assert!(
                 !matches!(step, majit_metainterp::warmstate::HotResult::NotHot),
@@ -15914,7 +15920,13 @@ mod tests {
                 let _zbh_pin = majit_metainterp::GreenRefPin::pin_one((0xC0DE) as usize);
                 let resolved =
                     meta.resolve_jit_cell_on_driver(0, portal_hash, &portal.values, &portal.types);
-                meta.maybe_compile_and_run_step(resolved, _zbh_pin.save(), 7, &[])
+                meta.maybe_compile_and_run_step(
+                    resolved,
+                    _zbh_pin.save(),
+                    7,
+                    (&portal.values, &portal.types),
+                    &[],
+                )
             };
             assert!(
                 !matches!(step, majit_metainterp::warmstate::HotResult::NotHot),

@@ -10714,7 +10714,7 @@ impl<S: JitState> JitDriver<S> {
         match self
             .attempt_mut()
             .meta
-            .maybe_compile_and_run_step_on_driver_with_greenargs(
+            .maybe_compile_and_run_step_on_driver(
                 jd_no,
                 resolved,
                 decision_slot,
@@ -12620,7 +12620,9 @@ impl<S: JitState> JitDriver<S> {
     /// The back-edge door's whole answer, from one walk of the cell chain.
     ///
     /// `resolved` is the one `JitCell.get_jitcell` / `lookup_chain` walk
-    /// [`Self::resolve_jit_cell`] already did.
+    /// [`Self::resolve_jit_cell`] already did. `greenargs` is this
+    /// invocation's greens (`warmstate.py maybe_compile_and_run` →
+    /// `confirm_enter_jit(*args)`).
     ///
     /// `warmstate.py maybe_compile_and_run` with `increment_threshold` is
     /// bound on this driver's WarmEnterState (`JitDriver::index`).
@@ -12630,6 +12632,7 @@ impl<S: JitState> JitDriver<S> {
         resolved: ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        greenargs: (&[i64], &[majit_ir::GreenType]),
         reds: &[Value],
     ) -> (
         crate::warmstate::HotResult,
@@ -12641,6 +12644,7 @@ impl<S: JitState> JitDriver<S> {
             resolved,
             code_slot,
             pc,
+            Some(greenargs),
             reds,
         )
     }
@@ -12654,6 +12658,7 @@ impl<S: JitState> JitDriver<S> {
         resolved: ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        greenargs: Option<(&[i64], &[majit_ir::GreenType])>,
         reds: &[Value],
     ) -> (
         crate::warmstate::HotResult,
@@ -12661,7 +12666,7 @@ impl<S: JitState> JitDriver<S> {
         Option<std::sync::Arc<majit_backend::JitCellToken>>,
     ) {
         self.meta_shared
-            .maybe_compile_and_run_step_on_driver(jd_no, resolved, code_slot, pc, reds)
+            .maybe_compile_and_run_step_on_driver(jd_no, resolved, code_slot, pc, greenargs, reds)
     }
 
     /// The function-entry door's whole answer, from one walk of the cell chain.

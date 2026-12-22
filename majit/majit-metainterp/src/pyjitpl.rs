@@ -7151,7 +7151,7 @@ impl<M: Clone> MetaInterp<M> {
             None
         };
         match self
-            .maybe_compile_and_run_step_on_driver_with_greenargs(
+            .maybe_compile_and_run_step_on_driver(
                 jd_no,
                 resolved,
                 code_slot,
@@ -13844,36 +13844,36 @@ impl<M: Clone> MetaInterp<M> {
 
     /// The back-edge door's whole answer, from one walk of the cell chain
     /// — see [`crate::warmstate::WarmEnterState::back_edge_step`].
+    ///
+    /// `greenargs` is this invocation's greens (`warmstate.py
+    /// maybe_compile_and_run` → `confirm_enter_jit(*args)`).
     pub fn maybe_compile_and_run_step(
         &mut self,
         resolved: crate::warmstate::ResolvedJitCell,
         code_slot: usize,
         pc: usize,
+        greenargs: (&[i64], &[majit_ir::GreenType]),
         reds: &[Value],
     ) -> (
         crate::warmstate::HotResult,
         u64,
         Option<std::sync::Arc<majit_backend::JitCellToken>>,
     ) {
-        self.maybe_compile_and_run_step_on_driver(0, resolved, code_slot, pc, reds)
+        self.maybe_compile_and_run_step_on_driver(0, resolved, code_slot, pc, Some(greenargs), reds)
     }
 
     /// `warmstate.py maybe_compile_and_run` `confirm_enter_jit(*args)` for
     /// this invocation. Preference: this invocation's greens (explicit
     /// `greenargs` / live pin / typed decision key); an empty
-    /// `_green_args_spec` packs just the reds; otherwise, when
-    /// `cell_fallback` is set, that cell's stored greens when their count
-    /// matches the spec (`JitCell.__init__` `setattr`, the on-driver door);
-    /// else refuse (`mc_diag` 95). Function entry leaves `cell_fallback`
-    /// unset: stored greens are `equal_whatever`'s comparison key, not hook
-    /// input.
+    /// `_green_args_spec` packs just the reds; otherwise refuse
+    /// (`mc_diag` 95). Stored greens are `equal_whatever`'s comparison
+    /// key, not hook input.
     fn confirm_enter_jit_for_invocation(
         &self,
         hook: crate::warmstate::ConfirmEnterJitFn,
         greenargs: Option<(&[i64], &[majit_ir::GreenType])>,
         jd_no: usize,
         resolved: &crate::warmstate::ResolvedJitCell,
-        cell_fallback: Option<&crate::warmstate::ResolvedJitCell>,
         code_slot: usize,
         pc: usize,
         reds: &[Value],
@@ -13898,24 +13898,6 @@ impl<M: Clone> MetaInterp<M> {
             .staticdata
             .with_jitdriver_sd(jd_no, |d| d.green_args_spec())
             .unwrap_or_default();
-        if !types.is_empty() {
-            if let Some(cell) = cell_fallback.and_then(|fallback| fallback.cell.as_ref()) {
-                // On-driver door: `confirm_enter_jit(*args)` still needs the
-                // greens `JitCell` stored (`warmstate.py maybe_compile_and_run`).
-                let greens = cell.current_greens();
-                if greens.len() == types.len() {
-                    let pin = crate::warmstate::GreenRefPin::pin_slices(&greens, &types);
-                    let mut live = majit_ir::GreenKey::with_types(greens.to_vec(), types);
-                    pin.reload(&mut live);
-                    return crate::warmstate::call_confirm_enter_jit(
-                        hook,
-                        &live.values,
-                        &live.types,
-                        reds,
-                    );
-                }
-            }
-        }
         crate::warmstate::call_confirm_enter_jit_with(hook, None, &types, reds)
     }
 
@@ -13929,26 +13911,9 @@ impl<M: Clone> MetaInterp<M> {
     /// compiled procedure (`compile_done_with_this_frame` →
     /// `ResumeFromInterpDescr`). Nested `compile_and_run_once` parks the
     /// outer attempt first; only this cell's `JC_TRACING` returns.
+    ///
+    /// `greenargs` is this invocation's greens (`confirm_enter_jit(*args)`).
     pub fn maybe_compile_and_run_step_on_driver(
-        &mut self,
-        jd_no: usize,
-        resolved: crate::warmstate::ResolvedJitCell,
-        code_slot: usize,
-        pc: usize,
-        reds: &[Value],
-    ) -> (
-        crate::warmstate::HotResult,
-        u64,
-        Option<std::sync::Arc<majit_backend::JitCellToken>>,
-    ) {
-        self.maybe_compile_and_run_step_on_driver_with_greenargs(
-            jd_no, resolved, code_slot, pc, None, reds,
-        )
-    }
-
-    /// [`Self::maybe_compile_and_run_step_on_driver`] with this invocation's
-    /// greens when the door holds them (`confirm_enter_jit(*args)`).
-    pub fn maybe_compile_and_run_step_on_driver_with_greenargs(
         &mut self,
         jd_no: usize,
         resolved: crate::warmstate::ResolvedJitCell,
@@ -13985,14 +13950,7 @@ impl<M: Clone> MetaInterp<M> {
             return step;
         }
         let confirmed = self.confirm_enter_jit_for_invocation(
-            hook,
-            greenargs,
-            jd_no,
-            &resolved,
-            Some(&resolved),
-            code_slot,
-            pc,
-            reds,
+            hook, greenargs, jd_no, &resolved, code_slot, pc, reds,
         );
         if confirmed {
             step
@@ -14048,7 +14006,7 @@ impl<M: Clone> MetaInterp<M> {
             return step;
         }
         let confirmed = self.confirm_enter_jit_for_invocation(
-            hook, greenargs, jd_no, &resolved, None, code_slot, pc, reds,
+            hook, greenargs, jd_no, &resolved, code_slot, pc, reds,
         );
         if confirmed {
             step
@@ -25973,7 +25931,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx1, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_entry, crate::warmstate::HotResult::RunCompiled),
@@ -25983,7 +25941,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -26037,7 +25995,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -26105,8 +26063,15 @@ mod metainterp_static_data_tests {
         let decided = {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(code);
             let resolved = meta.resolve_jit_cell_on_driver(idx0, hash, &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), pc, &[])
-                .0
+            meta.maybe_compile_and_run_step_on_driver(
+                idx0,
+                resolved,
+                _zbh_pin.save(),
+                pc,
+                Some((&key.values, &key.types)),
+                &[],
+            )
+            .0
         };
         assert!(
             matches!(decided, crate::warmstate::HotResult::RunCompiled),
@@ -26181,8 +26146,15 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &[])
-                .0
+            meta.maybe_compile_and_run_step_on_driver(
+                idx0,
+                resolved,
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                &[],
+            )
+            .0
         };
         assert!(matches!(decided, crate::warmstate::HotResult::RunCompiled));
         assert!(meta.bound_reached_prelude(idx0, &key.values, &key.types, &[]));
@@ -26198,10 +26170,10 @@ mod metainterp_static_data_tests {
 
     /// `warmstate.py maybe_compile_and_run`: a non-portal driver still
     /// runs `confirm_enter_jit(*args)` when `with_typed_decision_key`
-    /// cannot rebuild the portal 3-tuple. The matched cell's stored
-    /// greens pack the green prefix (`JitCell` `setattr`).
+    /// cannot rebuild the portal 3-tuple. This invocation's greens pack
+    /// the green prefix.
     #[test]
-    fn maybe_compile_and_run_step_on_non_portal_driver_confirms_matched_cell_greens() {
+    fn maybe_compile_and_run_step_on_non_portal_driver_confirms_invocation_greens() {
         let _test_gil = crate::test_gil();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn allow(_args: &[majit_ir::Value]) -> bool {
@@ -26242,8 +26214,15 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &[])
-                .0
+            meta.maybe_compile_and_run_step_on_driver(
+                idx0,
+                resolved,
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                &[],
+            )
+            .0
         };
         assert!(
             matches!(decided, crate::warmstate::HotResult::RunCompiled),
@@ -26385,11 +26364,12 @@ mod metainterp_static_data_tests {
     }
 
     /// A driver with greens and no invocation tuple must not pack only the
-    /// reds. No cell refuses (`mc_diag` 95). The on-driver door
-    /// (`maybe_compile_and_run_step_on_driver`) packs a matching cell's
-    /// stored greens then the reds (`warmstate.py maybe_compile_and_run`).
+    /// reds. No cell refuses (`mc_diag` 95). With this invocation's
+    /// greens the hook sees those words then the reds
+    /// (`warmstate.py maybe_compile_and_run`). A matching cell's stored
+    /// greens are `equal_whatever`'s comparison key, not hook input.
     #[test]
-    fn confirm_enter_jit_on_a_one_green_driver_without_a_tuple_uses_the_cell_or_refuses() {
+    fn confirm_enter_jit_on_a_one_green_driver_sees_the_invocation_tuple_or_refuses() {
         let _test_gil = crate::test_gil();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static SEEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -26437,7 +26417,6 @@ mod metainterp_static_data_tests {
                 None,
                 idx0,
                 &crate::warmstate::ResolvedJitCell::miss(0),
-                None,
                 _zbh_pin.save(),
                 0,
                 &reds,
@@ -26474,8 +26453,15 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &reds)
-                .0
+            meta.maybe_compile_and_run_step_on_driver(
+                idx0,
+                resolved,
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                &reds,
+            )
+            .0
         };
         assert!(
             matches!(decided, crate::warmstate::HotResult::RunCompiled),
@@ -26485,6 +26471,111 @@ mod metainterp_static_data_tests {
         assert_eq!(SEEN_LEN.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(SEEN_GREEN.load(std::sync::atomic::Ordering::Relaxed), 42);
         assert_eq!(SEEN_RED.load(std::sync::atomic::Ordering::Relaxed), 9);
+
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let missing_before = crate::mc_diag(missing_slot);
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
+            meta.maybe_compile_and_run_step_on_driver(
+                idx0,
+                resolved,
+                _zbh_pin.save(),
+                0,
+                None,
+                &reds,
+            )
+            .0
+        };
+        assert!(
+            matches!(decided, crate::warmstate::HotResult::NotHot),
+            "the back-edge door without a green tuple refuses compiled entry"
+        );
+        assert_eq!(
+            CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the hook is not called when the green tuple is unavailable"
+        );
+        assert!(
+            crate::mc_diag(missing_slot) > missing_before,
+            "diag 95 bumps when the back-edge door has a cell but no invocation greens"
+        );
+    }
+
+    /// `equal_whatever(Float)` is `f64 ==`, so a cell installed with +0.0
+    /// matches an invocation with -0.0. `maybe_compile_and_run_step`
+    /// still passes this invocation's bits to `confirm_enter_jit(*args)`.
+    /// `GreenType::Ref` is pointer identity, so two different words cannot
+    /// be `equal` and still match one cell; this is the typed-key analogue
+    /// other tests use.
+    #[test]
+    fn confirm_enter_jit_on_back_edge_sees_this_invocations_minus_zero_not_the_cells_plus_zero() {
+        let _test_gil = crate::test_gil();
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn record(args: &[majit_ir::Value]) -> bool {
+            SEEN.store(
+                args[0].as_float().to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            true
+        }
+
+        let pos_bits = 0.0f64.to_bits();
+        let neg_bits = (-0.0f64).to_bits();
+        assert_ne!(pos_bits, neg_bits);
+
+        let mut meta = MetaInterp::<()>::new(1);
+        extern "C" fn portal_runner_helper() -> i64 {
+            0
+        }
+        let mut first =
+            crate::jitdriver::JitDriverStaticData::new(vec![("g0", majit_ir::Type::Float)], vec![]);
+        first.portal_runner_adr = portal_runner_helper as *const () as i64;
+        first.index = Some(0);
+        let idx0 = meta.register_jitdriver_sd(first);
+        meta.finish_setup_descrs_for_jitdrivers();
+
+        let pos =
+            majit_ir::GreenKey::with_types(vec![pos_bits as i64], vec![majit_ir::GreenType::Float]);
+        let neg =
+            majit_ir::GreenKey::with_types(vec![neg_bits as i64], vec![majit_ir::GreenType::Float]);
+        let mut token = majit_backend::JitCellToken::new(83);
+        token.outermost_jitdriver_index = Some(99);
+        let token = std::sync::Arc::new(token);
+        meta.warm_state_for_driver(idx0)
+            .memory_manager
+            .keep_loop_alive(&token);
+        crate::warmstate::GreenRefPin::with(&pos, |__p, __l| {
+            meta.warm_state_for_driver(idx0)
+                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
+        });
+        meta.warm_state_for_driver(idx0)
+            .set_confirm_enter_jit(Some(record));
+
+        SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let decided = {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(0);
+            let resolved =
+                meta.resolve_jit_cell_on_driver(idx0, neg.get_uhash(), &neg.values, &neg.types);
+            meta.maybe_compile_and_run_step(
+                resolved,
+                _zbh_pin.save(),
+                0,
+                (&neg.values, &neg.types),
+                &[],
+            )
+            .0
+        };
+        assert!(
+            matches!(decided, crate::warmstate::HotResult::RunCompiled),
+            "the +0.0 cell is entered for a -0.0 invocation"
+        );
+        assert_eq!(
+            SEEN.load(std::sync::atomic::Ordering::Relaxed),
+            neg_bits,
+            "confirm_enter_jit sees this invocation's -0.0, not the cell's +0.0"
+        );
     }
 
     /// Function entry does not pack a cell's stored greens into
@@ -29322,7 +29413,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx1, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_entry, crate::warmstate::HotResult::RunCompiled),
@@ -29332,7 +29423,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -29386,7 +29477,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -29443,7 +29534,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx1, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_entry, crate::warmstate::HotResult::RunCompiled),
@@ -29453,7 +29544,7 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(idx0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -29635,6 +29726,7 @@ mod metainterp_static_data_tests {
                         resolved,
                         _zbh_pin.save(),
                         0,
+                        None,
                         &[],
                     )
                     .0
@@ -29654,8 +29746,15 @@ mod metainterp_static_data_tests {
                         &key.values,
                         &key.types,
                     );
-                    meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, &[])
-                        .0
+                    meta.maybe_compile_and_run_step_on_driver(
+                        0,
+                        resolved,
+                        _zbh_pin.save(),
+                        0,
+                        None,
+                        &[],
+                    )
+                    .0
                 },
                 crate::warmstate::HotResult::RunCompiled
             ),
@@ -32207,6 +32306,7 @@ mod metainterp_static_data_tests {
             resolved,
             _zbh_pin.save(),
             portal_pc,
+            None,
             &[],
         );
         assert!(
@@ -32305,7 +32405,13 @@ mod metainterp_static_data_tests {
             let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((portal_code) as usize);
             let resolved =
                 meta.resolve_jit_cell_on_driver(0, portal_hash, &portal.values, &portal.types);
-            meta.maybe_compile_and_run_step(resolved, _zbh_pin.save(), portal_pc, &[])
+            meta.maybe_compile_and_run_step(
+                resolved,
+                _zbh_pin.save(),
+                portal_pc,
+                (&portal.values, &portal.types),
+                &[],
+            )
         };
         assert!(
             matches!(step, crate::warmstate::HotResult::RunCompiled),
@@ -37156,7 +37262,7 @@ mod tests {
                 &green_key.values,
                 &green_key.types,
             );
-            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             matches!(on_entry, crate::warmstate::HotResult::RunCompiled),
@@ -37170,7 +37276,7 @@ mod tests {
                 &green_key.values,
                 &green_key.types,
             );
-            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, &[])
+            meta.maybe_compile_and_run_step_on_driver(idx0, resolved, _zbh_pin.save(), 0, None, &[])
         };
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
@@ -37805,6 +37911,7 @@ mod tests {
                 resolved,
                 _zbh_pin.save(),
                 inner_pc,
+                None,
                 &[Value::Int(1)],
             )
             .0
@@ -39624,7 +39731,13 @@ mod loop_side_table_tests {
             {
                 let _zbh_pin = crate::warmstate::GreenRefPin::pin_one(raw.0);
                 let resolved = meta.resolve_jit_cell_on_driver(0, hash, &key.values, &key.types);
-                meta.maybe_compile_and_run_step(resolved, _zbh_pin.save(), raw.1, &[])
+                meta.maybe_compile_and_run_step(
+                    resolved,
+                    _zbh_pin.save(),
+                    raw.1,
+                    (&key.values, &key.types),
+                    &[],
+                )
             },
             (crate::warmstate::HotResult::NotHot, _, _),
         ));
