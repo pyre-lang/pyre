@@ -653,10 +653,9 @@ jobs:
     env:
       PYRE_PREPASS_PEAK_RSS_BUDGET_MIB: "7000"
       # Use `mold` on Linux `cargo test --all` (~100+ test ELF binaries) to
-      # cut single-threaded GNU `ld` link wall time and peak link RSS so
-      # Phase 2 can use all 4 vCPUs safely without OOM. Scoped to
-      # `cargo-test-linux` (`X64-cargo-test` cache) so release product links
-      # and the shared `X64-check` cache stay untouched.
+      # cut single-threaded GNU `ld` link wall time and peak link RSS.
+      # Scoped to `cargo-test-linux` (`X64-cargo-test` cache) so release product
+      # links and the shared `X64-check` cache stay untouched.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     # `actions: write` for the last step of `cargo-test-steps`, which cancels
     # the run when this job fails.
@@ -831,9 +830,11 @@ jobs:
           # `prepass-module` fallback runs alone on the 16 GiB runner without
           # duplicating target compiles of `pyre-object`, `pyre-interpreter`,
           # `pyre-module`, and `pyre-jit-trace` under a non-workspace dev-dep
-          # feature hash). Phase 1 has no competing test-harness links and
-          # Phase 2 runs after the 6.7 GiB prepass process has exited using
-          # `mold` instead of GNU `ld`, so both phases can use all 4 vCPUs.
+          # feature hash). Phase 1 runs uncapped at all 4 vCPUs, whereas Phase 2
+          # caps `-j 2` because 4-way concurrent LLVM codegen of `majit-translate`
+          # (`opt-level = 2`, 16 CGUs), `pyre-interpreter` (with `cpyext`),
+          # `pyre-module`, and `majit` can exceed the 16 GiB runner memory budget
+          # (`exit code 143` / runner shutdown in runs 50953361778 and 50962097125).
           # Once Phase 1 succeeds, `target/pyre-jit-trace-cache` holds the exact
           # `pyre-module` entry for this host/target, so Phase 2 always builds
           # the full workspace once in `cache-restore` mode.
@@ -856,7 +857,7 @@ jobs:
               --features "dynasm,cpyext,pyre-module,prepass-module"
           fi
           prepass_feature="cache-restore"
-          cargo test --all --no-run --no-default-features \
+          cargo test --all --no-run -j 2 --no-default-features \
             --features "dynasm,cpyext,pyre-module,${prepass_feature}" \
             --exclude majit-backend-wasm "${extra_excludes[@]}"
         else
