@@ -1065,6 +1065,8 @@ fn build_module_with_ca(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -1324,6 +1326,8 @@ fn unbound_read_without_a_producer_declines() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -1449,6 +1453,8 @@ fn build_module_with_write_barrier_target(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         // The allocated trace keeps both Ref inputs live across New; reserve
         // their homes in the shared helper geometry.  The value count is the
@@ -1494,6 +1500,8 @@ fn build_module_with_gc_table(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(inputargs, ops)),
         ca: codegen::CaParams::default(),
@@ -1562,6 +1570,8 @@ fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, force_slots),
         ca,
@@ -1745,6 +1755,8 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 4, 0, 0),
         ca,
@@ -2582,6 +2594,8 @@ fn test_cold_guard_recovery_preserves_nonzero_base_and_typed_bits() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -2850,6 +2864,8 @@ fn inline_region_inputs(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -3048,6 +3064,8 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca,
@@ -3190,6 +3208,8 @@ fn call_assembler_accepts_float_and_void_result_locals() {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams {
@@ -3290,6 +3310,8 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(4, 1, 0, 0),
         ca: codegen::CaParams {
@@ -3397,6 +3419,8 @@ fn call_assembler_does_not_clear_reserved_homes() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams {
@@ -3686,6 +3710,8 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca: codegen::CaParams {
@@ -3777,6 +3803,8 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams {
@@ -4004,6 +4032,8 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams::default(),
@@ -4188,6 +4218,8 @@ fn label_ref_phi_without_a_producer_declines() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -4271,6 +4303,8 @@ fn compute_home_gcmap_simple_loop_is_valid() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -4350,6 +4384,8 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -4434,6 +4470,8 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -4512,6 +4550,8 @@ fn reemit_nulls_grown_label_homes_and_builds() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -4579,6 +4619,8 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -4624,6 +4666,8 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(16, 8, 0, 0),
         ca: codegen::CaParams::default(),
@@ -4789,6 +4833,8 @@ fn test_external_jump_leftover_inputarg_declines() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -4861,6 +4907,8 @@ fn test_stray_failarg_ref_declines() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -5138,6 +5186,8 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -5404,6 +5454,8 @@ fn zero_arity_parameter_entry_is_structurally_type_zero() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -5449,6 +5501,8 @@ fn parameter_entry_bridge_inputs(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -5585,6 +5639,8 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca,
@@ -5743,6 +5799,8 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -6262,6 +6320,8 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -6879,6 +6939,8 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -7002,6 +7064,8 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 3, 1, 0),
         ca: codegen::CaParams::default(),
@@ -7248,22 +7312,22 @@ fn peeled_loop_exports_a_narrow_shim_beside_its_wide_entry() {
     );
     assert_eq!(
         types[functions[(wide - imported) as usize] as usize],
-        (1 + majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY, 1),
-        "trace_wide takes frame_ptr plus one word per fixed label parameter"
+        (1 + 1, 1),
+        "trace_wide takes frame_ptr plus one word per this owner's frozen label parameters"
     );
 
-    // The wide type is process-wide. A compact frame smaller than
-    // `FROZEN_LABEL_PARAM_ARITY` still publishes it: the shim zero-pads
+    // 24 is a cap, not the type width. A compact frame smaller than
+    // `MAX_LABEL_PARAM_ARITY` still publishes: the shim zero-pads
     // parameters whose spill slots would reach the dispatch key.
     let compact =
         codegen::FrameGeometry::compact(codegen::frame_value_slots(&inputargs, &ops), 0, 0, 0);
     assert!(
-        compact.value_slots < majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY,
+        compact.value_slots < majit_backend_wasm::MAX_LABEL_PARAM_ARITY,
         "this peeled loop is the size that used to miss the wide type"
     );
     assert!(
         codegen::has_label_param_entry(&inputargs, &ops, None),
-        "a compact frame smaller than FROZEN_LABEL_PARAM_ARITY still publishes \
+        "a compact frame smaller than MAX_LABEL_PARAM_ARITY still publishes \
          the wide type"
     );
 }
@@ -7303,7 +7367,7 @@ fn compile_loop_publishes_trace_sized_jitframe_for_a_small_recursive_loop() {
     let expected =
         codegen::FrameGeometry::compact(value_slots, homes + labels, labels, force_slots);
     assert!(
-        expected.value_slots < majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY,
+        expected.value_slots < majit_backend_wasm::MAX_LABEL_PARAM_ARITY,
         "this shape must not pay the label-parameter TYPE width as JITFRAME bytes"
     );
     assert_eq!(compiled.frame, expected);
@@ -7364,8 +7428,8 @@ fn a_loop_closing_jump_passes_its_args_to_a_published_wide_entry() {
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(1))]),
     ];
 
-    let (narrow_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 0);
-    let (wide_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 8);
+    let (narrow_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 0, 0);
+    let (wide_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 8, 1);
     validate_wasm(&narrow_bytes);
     validate_wasm(&wide_bytes);
 
@@ -7391,21 +7455,21 @@ fn a_loop_closing_jump_passes_its_args_to_a_published_wide_entry() {
     assert_eq!(wide_slot, 8, "the JUMP names the published wide slot");
     assert_eq!(
         types[wide_type as usize],
-        (1 + majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY, 1),
+        (1 + 1, 1),
         "the call type is the target's parameter entry: frame_ptr plus the \
-         fixed label parameters"
+         owner's frozen label parameters"
     );
 }
 
-/// A JUMP whose arity sits between the old 16-word ceiling and the frozen
-/// granule still takes the wide parameter entry. Storing those args into
+/// A JUMP whose arity sits between the old 16-word ceiling and the arity cap
+/// still takes the wide parameter entry. Storing those args into
 /// frame slots only to have the shim load them back is the round trip
 /// `closing_jump` avoids by handing them in registers.
 #[test]
 fn a_jump_wider_than_sixteen_args_uses_the_wide_entry() {
     let n = 17usize;
     assert!(
-        n <= majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY,
+        n <= majit_backend_wasm::MAX_LABEL_PARAM_ARITY,
         "17 must fit the published wide type"
     );
     let arena = CompileArena::new();
@@ -7416,7 +7480,7 @@ fn a_jump_wider_than_sixteen_args_uses_the_wide_entry() {
     let jump_args: Vec<_> = (0..n).map(|i| rb(OpRef::input_arg_int(i as u32))).collect();
     let ops = vec![Op::new(OpCode::Jump, &jump_args)];
 
-    let (wide_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 8);
+    let (wide_bytes, _) = build_external_jump_module(&inputargs, &ops, 7, 3, 8, n);
     validate_wasm(&wide_bytes);
     let (wide_stores, wide_call) = external_jump_tail(&wide_bytes);
     assert_eq!(
@@ -7428,10 +7492,664 @@ fn a_jump_wider_than_sixteen_args_uses_the_wide_entry() {
     assert_eq!(wide_slot, 8, "the JUMP names the published wide slot");
     assert_eq!(
         types[wide_type as usize],
-        (1 + majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY, 1),
+        (1 + n, 1),
         "the call type is the target's parameter entry: frame_ptr plus the \
-         fixed label parameters"
+         owner's frozen label parameters"
     );
+}
+
+fn peeled_n_ops(n: usize, arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
+    let inputargs: Vec<_> = (0..n)
+        .map(|i| InputArg::from_type_rc(Type::Int, i as u32))
+        .collect();
+    let add = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+        OpRef::int_op(n as u32),
+        arena,
+    );
+    let mut label_args = vec![rb(OpRef::int_op(n as u32))];
+    label_args.extend((1..n).map(|i| rb(OpRef::input_arg_int(i as u32))));
+    let label = Op::new(OpCode::Label, &label_args);
+    let add2 = make_op(
+        OpCode::IntAdd,
+        &[OpRef::int_op(n as u32), OpRef::const_int(1)],
+        OpRef::int_op(n as u32 + 1),
+        arena,
+    );
+    let lt = make_op(
+        OpCode::IntLt,
+        &[OpRef::int_op(n as u32 + 1), OpRef::const_int(100)],
+        OpRef::int_op(n as u32 + 2),
+        arena,
+    );
+    let mut fail = vec![OpRef::int_op(n as u32 + 1)];
+    fail.extend((1..n).map(|i| OpRef::input_arg_int(i as u32)));
+    let guard = make_guard(
+        OpCode::GuardTrue,
+        &[OpRef::int_op(n as u32 + 2)],
+        &fail,
+        arena,
+    );
+    let mut jump_args = vec![rb(OpRef::int_op(n as u32 + 1))];
+    jump_args.extend((1..n).map(|i| rb(OpRef::input_arg_int(i as u32))));
+    let jump = Op::new(OpCode::Jump, &jump_args);
+    (inputargs, vec![add, label, add2, lt, guard, jump])
+}
+
+fn code_entry_has_i32_lt_u(bytes: &[u8], entry: usize) -> bool {
+    count_i32_lt_u_in_entry(bytes, entry) > 0
+}
+
+fn count_i32_lt_u_in_entry(bytes: &[u8], entry: usize) -> usize {
+    let mut idx = 0usize;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            if idx == entry {
+                let mut n = 0usize;
+                let mut operators = body.get_operators_reader().unwrap();
+                while let Ok(op) = operators.read() {
+                    if matches!(op, wasmparser::Operator::I32LtU) {
+                        n += 1;
+                    }
+                }
+                return n;
+            }
+            idx += 1;
+        }
+    }
+    0
+}
+
+fn count_i32_lt_u(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut operators = body.get_operators_reader().unwrap();
+            while let Ok(op) = operators.read() {
+                if matches!(op, wasmparser::Operator::I32LtU) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn jump_padding_i64_zeros(bytes: &[u8]) -> usize {
+    let mut zeros = 0usize;
+    let mut after_store = false;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut operators = body.get_operators_reader().unwrap();
+            while let Ok(op) = operators.read() {
+                match op {
+                    wasmparser::Operator::I64Store { .. } => {
+                        after_store = true;
+                        zeros = 0;
+                    }
+                    wasmparser::Operator::I64Const { value: 0 } if after_store => zeros += 1,
+                    wasmparser::Operator::ReturnCallIndirect { .. } => return zeros,
+                    _ => {}
+                }
+            }
+        }
+    }
+    zeros
+}
+
+/// An owner whose labels are 7-wide publishes a 7-wide `trace_wide`. A JUMP
+/// to that slot declares and calls the same type and does not pad.
+#[test]
+fn owner_with_label_arity_seven_publishes_a_seven_wide_entry() {
+    let arena = CompileArena::new();
+    let (inputargs, ops) = peeled_n_ops(7, &arena);
+    assert_eq!(codegen::label_param_arity_of(&inputargs, &ops), 7);
+    assert!(codegen::has_label_param_entry(&inputargs, &ops, None));
+
+    let (owner_bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&owner_bytes);
+    let (types, functions, exports) = module_shape(&owner_bytes);
+    let wide = exports.get("trace_wide").copied().expect("wide entry");
+    let imported = exports.get("trace").copied().expect("narrow entry");
+    assert_eq!(
+        types[functions[(wide - imported) as usize] as usize],
+        (1 + 7, 1),
+        "owner trace_wide is 7-wide"
+    );
+
+    let jump_args: Vec<_> = (0..7)
+        .map(|i| bound_operand_from_opref(OpRef::input_arg_int(i as u32), &arena))
+        .collect();
+    let jump_ops = vec![Op::new(OpCode::Jump, &jump_args)];
+    let (jump_bytes, _) = build_external_jump_module(&inputargs, &jump_ops, 7, 1, 8, 7);
+    validate_wasm(&jump_bytes);
+    let (jtypes, ..) = module_shape(&jump_bytes);
+    let (_, wide_call) = external_jump_tail(&jump_bytes);
+    let (wide_slot, wide_type) = wide_call.expect("JUMP tail-calls the wide slot");
+    assert_eq!(wide_slot, 8);
+    assert_eq!(
+        jtypes[wide_type as usize],
+        (1 + 7, 1),
+        "JUMP declares the target's 7-wide type"
+    );
+    assert_eq!(
+        jump_padding_i64_zeros(&jump_bytes),
+        0,
+        "JUMP of arity 7 into a 7-wide owner does not pad"
+    );
+}
+
+/// A re-emit keeps the frozen width even when a later LABEL would need more.
+#[test]
+fn reemit_keeps_the_frozen_label_param_width() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let (inputargs7, ops7) = peeled_n_ops(7, &arena);
+    let (first, _) = build_module_default(&inputargs7, &ops7);
+    let (types1, functions1, exports1) = module_shape(&first);
+    let wide1 = exports1.get("trace_wide").copied().unwrap();
+    let imported1 = exports1.get("trace").copied().unwrap();
+    assert_eq!(
+        types1[functions1[(wide1 - imported1) as usize] as usize],
+        (1 + 7, 1)
+    );
+
+    // Same 7 inputargs, but the loop header LABEL is 10-wide. First-compile
+    // width would be 10; the frozen 7 must win, and that 10-arg LABEL uses
+    // the frame path.
+    let extra0 = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+        OpRef::int_op(7),
+        &arena,
+    );
+    let extra1 = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(1), OpRef::const_int(1)],
+        OpRef::int_op(8),
+        &arena,
+    );
+    let extra2 = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(2), OpRef::const_int(1)],
+        OpRef::int_op(9),
+        &arena,
+    );
+    let label7 = Op::new(
+        OpCode::Label,
+        &[
+            rb(OpRef::int_op(7)),
+            rb(OpRef::input_arg_int(1)),
+            rb(OpRef::input_arg_int(2)),
+            rb(OpRef::input_arg_int(3)),
+            rb(OpRef::input_arg_int(4)),
+            rb(OpRef::input_arg_int(5)),
+            rb(OpRef::input_arg_int(6)),
+        ],
+    );
+    let label10_args: Vec<_> = (0..7)
+        .map(|i| rb(OpRef::input_arg_int(i as u32)))
+        .chain([
+            rb(OpRef::int_op(7)),
+            rb(OpRef::int_op(8)),
+            rb(OpRef::int_op(9)),
+        ])
+        .collect();
+    let label10 = Op::new(OpCode::Label, &label10_args);
+    let jump = Op::new(OpCode::Jump, &label10_args);
+    let ops10 = vec![extra0, extra1, extra2, label7, label10, jump];
+    assert_eq!(codegen::label_param_arity_of(&inputargs7, &ops10), 10);
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: inputargs7.clone(),
+        ops: ops10.clone(),
+        arg_producers: codegen::arg_producers(&ops10),
+        arg_inputargs: codegen::arg_inputargs(&ops10),
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: Some(7),
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::fixed(),
+        ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
+    };
+    let (second, _, _, _) = codegen::build_wasm_module(&inputs).expect("frozen re-emit builds");
+    validate_wasm(&second);
+    let (types2, functions2, exports2) = module_shape(&second);
+    let wide2 = exports2.get("trace_wide").copied().unwrap();
+    let imported2 = exports2.get("trace").copied().unwrap();
+    assert_eq!(
+        types2[functions2[(wide2 - imported2) as usize] as usize],
+        (1 + 7, 1),
+        "re-emit keeps the frozen 7-wide type"
+    );
+}
+
+/// The wide body has no `_check_frame_depth`; the type-0 shim does.
+#[test]
+fn wide_entry_skips_frame_depth_check_that_the_shim_emits() {
+    let arena = CompileArena::new();
+    let (inputargs, ops) = peeled_n_ops(3, &arena);
+    let mut ca = codegen::CaParams::default();
+    ca.realloc_fn_ptr = 9;
+    let (bytes, _) = build_module_with_ca(
+        &inputargs,
+        &ops,
+        Some(0),
+        &codegen::GuardGcTypeInfo::default(),
+        codegen::FrameGeometry::fixed(),
+        ca,
+    );
+    validate_wasm(&bytes);
+    let (_, _, exports) = module_shape(&bytes);
+    assert!(exports.contains_key("trace_wide"));
+    assert!(
+        code_entry_has_i32_lt_u(&bytes, 0),
+        "shim (code[0]) emits _check_frame_depth"
+    );
+    assert!(
+        !code_entry_has_i32_lt_u(&bytes, 1),
+        "wide body (code[1]) has no frame-depth check"
+    );
+}
+
+/// A re-emitted owner (`CaParams::is_reemit`) keeps the wide-body
+/// `_check_frame_depth` and omits it from the type-0 shim, so a keyed
+/// re-entry through the shim checks once. Outer live jitframes of this
+/// owner cannot be grown from the host, so the replacement body must check.
+#[test]
+fn reemit_wide_entry_keeps_frame_depth_check() {
+    let arena = CompileArena::new();
+    let (inputargs, ops) = peeled_n_ops(3, &arena);
+    let mut ca = codegen::CaParams::default();
+    ca.realloc_fn_ptr = 9;
+    ca.is_reemit = true;
+    let (bytes, _) = build_module_with_ca(
+        &inputargs,
+        &ops,
+        Some(0),
+        &codegen::GuardGcTypeInfo::default(),
+        codegen::FrameGeometry::fixed(),
+        ca,
+    );
+    validate_wasm(&bytes);
+    let (_, _, exports) = module_shape(&bytes);
+    assert!(exports.contains_key("trace_wide"));
+    assert!(
+        !code_entry_has_i32_lt_u(&bytes, 0),
+        "re-emit shim (code[0]) skips _check_frame_depth; the wide body checks"
+    );
+    assert!(
+        code_entry_has_i32_lt_u(&bytes, 1),
+        "re-emitted wide body (code[1]) keeps _check_frame_depth"
+    );
+}
+
+/// A JUMP whose caller's checked depth (`frame_depth_items`) covers a
+/// deeper target geometry emits exactly one `_check_frame_depth` (the
+/// prologue) and compiles.
+#[test]
+fn jump_covered_depth_emits_only_prologue_frame_check() {
+    let ga = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let gb = codegen::FrameGeometry::compact(40, 12, 2, 0);
+    assert!(gb.signed_item_count() > ga.signed_item_count());
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let ops = vec![Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))])];
+
+    let depth = ga.signed_item_count().max(gb.signed_item_count());
+    let ca = codegen::CaParams {
+        realloc_fn_ptr: 9,
+        external_jump_frame: Some(gb),
+        frame_depth_items: depth,
+        ..codegen::CaParams::default()
+    };
+    let (bytes, _) = build_framed_module(&inputargs, &ops, ga, ca, 7, 1, 8, 1);
+    validate_wasm(&bytes);
+    assert_eq!(
+        count_i32_lt_u(&bytes),
+        1,
+        "covering checked depth emits only the prologue frame-depth check"
+    );
+}
+
+/// A JUMP whose checked depth does not cover the target declines.
+#[test]
+fn jump_uncovered_depth_declines() {
+    let ga = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let gb = codegen::FrameGeometry::compact(40, 12, 2, 0);
+    assert!(gb.signed_item_count() > ga.signed_item_count());
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let ops = vec![Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))])];
+
+    let ca = codegen::CaParams {
+        realloc_fn_ptr: 9,
+        external_jump_frame: Some(gb),
+        ..codegen::CaParams::default()
+    };
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: inputargs.clone(),
+        ops: ops.clone(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 1,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 7,
+        external_jump_wide_slot: 8,
+        external_jump_wide_arity: 1,
+        frozen_label_param_arity: None,
+        external_jump_key: 1,
+        frame: ga,
+        ca,
+        arena: CompileArena::new(),
+    };
+    let error = match codegen::build_wasm_module(&inputs) {
+        Ok(_) => panic!("uncovered JUMP target depth must decline"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("JUMP target frame is deeper than the depth this module's entry checked"),
+        "unexpected decline: {error}"
+    );
+}
+
+/// Owner loop with one inlined region whose closing JUMP is foreign.
+fn try_owner_with_region_external_jump(
+    jump_args: usize,
+    ext: codegen::ExternalJump,
+    frame: codegen::FrameGeometry,
+    ca: codegen::CaParams,
+    arena: &std::rc::Rc<CompileArena>,
+) -> Result<Vec<u8>, String> {
+    let (inputargs, ops) = peeled_n_ops(1, arena);
+    let rb = |r| bound_operand_from_opref(r, arena);
+    let add = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(10), OpRef::const_int(1)],
+        OpRef::int_op(11),
+        arena,
+    );
+    let mut region_jump_args = vec![rb(OpRef::int_op(11)), rb(OpRef::input_arg_int(10))];
+    for i in 2..jump_args {
+        region_jump_args.push(rb(OpRef::const_int(i as i64)));
+    }
+    let region_jump = Op::new(OpCode::Jump, &region_jump_args);
+    let region_ops = vec![add, region_jump];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        ops,
+        vec![codegen::InlinedBridge {
+            external_jump: Some(ext),
+            source_fail_index: 0,
+            outside_loop: false,
+            trace_id: 1,
+            inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(arena),
+        }],
+        std::rc::Rc::clone(arena),
+    );
+    inputs.frame = frame;
+    inputs.ca = ca;
+    match codegen::build_wasm_module(&inputs) {
+        Ok((bytes, _, _, _)) => Ok(bytes),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn owner_with_region_external_jump(
+    jump_args: usize,
+    ext: codegen::ExternalJump,
+    frame: codegen::FrameGeometry,
+    ca: codegen::CaParams,
+    arena: &std::rc::Rc<CompileArena>,
+) -> Vec<u8> {
+    try_owner_with_region_external_jump(jump_args, ext, frame, ca, arena).expect("wasm codegen")
+}
+
+fn region_wide_target(
+    wide_slot: u32,
+    wide_arity: usize,
+    frame: codegen::FrameGeometry,
+) -> codegen::ExternalJump {
+    codegen::ExternalJump {
+        slot: 7,
+        key: 1,
+        frame,
+        wide_slot,
+        wide_arity,
+    }
+}
+
+/// A merged-region foreign JUMP to a published wide target tail-calls that
+/// width, pads only up to it, and declares the type once.
+#[test]
+fn region_external_jump_uses_the_target_wide_entry() {
+    let arena = CompileArena::new();
+    let target_arity = 3usize;
+    let ext = region_wide_target(8, target_arity, codegen::FrameGeometry::fixed());
+    let bytes = owner_with_region_external_jump(
+        2,
+        ext,
+        codegen::FrameGeometry::fixed(),
+        codegen::CaParams::default(),
+        &arena,
+    );
+    validate_wasm(&bytes);
+    let (types, ..) = module_shape(&bytes);
+    let (_, call) = external_jump_tail(&bytes);
+    let (wide_slot, wide_type) = call.expect("region JUMP tail-calls the wide slot");
+    assert_eq!(wide_slot, 8);
+    assert_eq!(
+        types[wide_type as usize],
+        (1 + target_arity, 1),
+        "region JUMP declares the target's 3-wide type"
+    );
+    assert_eq!(
+        types
+            .iter()
+            .filter(|&&t| t == (1 + target_arity, 1))
+            .count(),
+        1,
+        "the target-width type is declared once"
+    );
+    assert_eq!(
+        jump_padding_i64_zeros(&bytes),
+        target_arity - 2,
+        "pads only up to the target width"
+    );
+}
+
+/// A region JUMP whose owner's checked depth (`frame_depth_items`) covers
+/// a deeper target geometry emits exactly one `_check_frame_depth` (the
+/// re-emitted owner's entry) and compiles.
+#[test]
+fn region_jump_covered_depth_emits_only_prologue_frame_check() {
+    let owner = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let target = codegen::FrameGeometry::compact(40, 12, 2, 0);
+    assert!(target.signed_item_count() > owner.signed_item_count());
+    let arena = CompileArena::new();
+    let depth = owner.signed_item_count().max(target.signed_item_count());
+    let ca = codegen::CaParams {
+        realloc_fn_ptr: 9,
+        is_reemit: true,
+        frame_depth_items: depth,
+        ..codegen::CaParams::default()
+    };
+    let bytes =
+        owner_with_region_external_jump(2, region_wide_target(8, 3, target), owner, ca, &arena);
+    validate_wasm(&bytes);
+    assert_eq!(
+        count_i32_lt_u(&bytes),
+        1,
+        "covering checked depth emits only the owner's entry frame-depth check"
+    );
+}
+
+/// A region JUMP whose checked depth does not cover the target declines.
+#[test]
+fn region_jump_uncovered_depth_declines() {
+    let owner = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let target = codegen::FrameGeometry::compact(40, 12, 2, 0);
+    assert!(target.signed_item_count() > owner.signed_item_count());
+    let arena = CompileArena::new();
+    let ca = codegen::CaParams {
+        realloc_fn_ptr: 9,
+        is_reemit: true,
+        ..codegen::CaParams::default()
+    };
+    let error = match try_owner_with_region_external_jump(
+        2,
+        region_wide_target(8, 3, target),
+        owner,
+        ca,
+        &arena,
+    ) {
+        Ok(_) => panic!("uncovered region JUMP target depth must decline"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("JUMP target frame is deeper than the depth this module's entry checked"),
+        "unexpected decline: {error}"
+    );
+}
+
+/// A region JUMP with more args than the target's frozen width spills and
+/// tail-calls the type-0 shim.
+#[test]
+fn region_jump_wider_than_target_falls_back_to_type_zero() {
+    let arena = CompileArena::new();
+    let ext = region_wide_target(8, 2, codegen::FrameGeometry::fixed());
+    let bytes = owner_with_region_external_jump(
+        4,
+        ext,
+        codegen::FrameGeometry::fixed(),
+        codegen::CaParams::default(),
+        &arena,
+    );
+    validate_wasm(&bytes);
+    let (_, call) = external_jump_tail(&bytes);
+    assert_eq!(
+        call,
+        Some((7, 0)),
+        "jump_args > wide_arity tail-calls the narrow slot as type 0"
+    );
+}
+
+/// A JUMP into a 7-wide owner (narrower than the old process-wide 24) runs.
+/// Finish sits between the LABEL and the JUMP so the resume path returns
+/// instead of iterating the body.
+#[test]
+fn jump_into_a_seven_wide_owner_executes() {
+    const FRAME_PTR: i32 = 4096;
+    const WIDE_SLOT: u32 = 5;
+
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let n = 7usize;
+    let inputargs: Vec<_> = (0..n)
+        .map(|i| InputArg::from_type_rc(Type::Int, i as u32))
+        .collect();
+    let add = make_op(
+        OpCode::IntAdd,
+        &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+        OpRef::int_op(n as u32),
+        &arena,
+    );
+    let mut label_args = vec![rb(OpRef::int_op(n as u32))];
+    label_args.extend((1..n).map(|i| rb(OpRef::input_arg_int(i as u32))));
+    let label = Op::new(OpCode::Label, &label_args);
+    let finish = Op::new(OpCode::Finish, &label_args);
+    let jump = Op::new(OpCode::Jump, &label_args);
+    let ops = vec![add, label, finish, jump];
+    assert!(codegen::has_label_param_entry(&inputargs, &ops, None));
+    assert_eq!(codegen::label_param_arity_of(&inputargs, &ops), 7);
+    let (owner_bytes, _) = build_module_default(&inputargs, &ops);
+    validate_wasm(&owner_bytes);
+
+    let jump_args: Vec<_> = (0..n)
+        .map(|i| bound_operand_from_opref(OpRef::const_int(i as i64 + 90), &arena))
+        .collect();
+    let jump_ops = vec![Op::new(OpCode::Jump, &jump_args)];
+    let (jump_bytes, _) = build_external_jump_module(&inputargs, &jump_ops, 7, 1, WIDE_SLOT, 7);
+    validate_wasm(&jump_bytes);
+
+    let engine = Engine::default();
+    let owner_module = Module::new(&engine, &owner_bytes).unwrap();
+    let jump_module = Module::new(&engine, &jump_bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    let memory = Memory::new(&mut store, MemoryType::new(2, None)).unwrap();
+    let table = Table::new(
+        &mut store,
+        TableType::new(ValType::FuncRef, 16, None),
+        Val::default(ValType::FuncRef),
+    )
+    .unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.define("env", "memory", memory).unwrap();
+    linker
+        .define("env", "__indirect_function_table", table)
+        .unwrap();
+    let owner_inst = linker
+        .instantiate_and_start(&mut store, &owner_module)
+        .expect("owner instantiates");
+    let wide = owner_inst
+        .get_func(&store, "trace_wide")
+        .expect("trace_wide");
+    table
+        .set(&mut store, WIDE_SLOT as u64, wide.into())
+        .unwrap();
+    let jump_inst = linker
+        .instantiate_and_start(&mut store, &jump_module)
+        .expect("jump instantiates");
+    jump_inst
+        .get_typed_func::<i32, i32>(&store, "trace")
+        .unwrap()
+        .call(&mut store, FRAME_PTR)
+        .expect("JUMP into a 7-wide owner runs");
 }
 
 /// A bridge on geometry GA tail-calls a LABEL of a loop on geometry GB.
@@ -7471,6 +8189,7 @@ fn cross_geometry_jump_delivers_label_args() {
     let depth = ga.signed_item_count().max(gb.signed_item_count());
     let jump_ca = codegen::CaParams {
         external_jump_frame: Some(gb),
+        frame_depth_items: depth,
         ..codegen::CaParams::default()
     };
     let (bridge_bytes, _) = build_framed_module(
@@ -7484,6 +8203,7 @@ fn cross_geometry_jump_delivers_label_args() {
         },
         4,
         1,
+        0,
         0,
     );
     validate_wasm(&bridge_bytes);
@@ -7513,10 +8233,11 @@ fn cross_geometry_jump_delivers_label_args() {
         0,
         0,
         0,
+        0,
     );
     validate_wasm(&target_bytes);
 
-    let (run_bytes, _) = build_framed_module(&inputargs, &bridge_ops, ga, jump_ca, 4, 1, 0);
+    let (run_bytes, _) = build_framed_module(&inputargs, &bridge_ops, ga, jump_ca, 4, 1, 0, 0);
     validate_wasm(&run_bytes);
     let engine = Engine::default();
     let bridge_module = Module::new(&engine, &run_bytes).unwrap();
@@ -7660,6 +8381,8 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -7677,6 +8400,7 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
         frame,
         codegen::CaParams::default(),
         LOOP_SLOT,
+        0,
         0,
         0,
     );
@@ -7816,6 +8540,8 @@ fn attached_bridge_does_not_write_jf_descr() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -7833,6 +8559,7 @@ fn attached_bridge_does_not_write_jf_descr() {
         frame,
         codegen::CaParams::default(),
         DUMMY_SLOT,
+        0,
         0,
         0,
     );
@@ -7927,6 +8654,7 @@ fn build_framed_module(
     external_jump_slot: u32,
     external_jump_key: u32,
     external_jump_wide_slot: u32,
+    external_jump_wide_arity: usize,
 ) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
@@ -7952,6 +8680,8 @@ fn build_framed_module(
         inline_trip: None,
         external_jump_slot,
         external_jump_wide_slot,
+        external_jump_wide_arity,
+        frozen_label_param_arity: None,
         external_jump_key,
         frame,
         ca,
@@ -8017,6 +8747,7 @@ fn build_external_jump_module(
     external_jump_slot: u32,
     external_jump_key: u32,
     external_jump_wide_slot: u32,
+    external_jump_wide_arity: usize,
 ) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
@@ -8042,6 +8773,8 @@ fn build_external_jump_module(
         inline_trip: None,
         external_jump_slot,
         external_jump_wide_slot,
+        external_jump_wide_arity,
+        frozen_label_param_arity: None,
         external_jump_key,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -10171,6 +10904,8 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -10388,6 +11123,8 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -10869,6 +11606,8 @@ fn build_module_with_barrier_helpers(
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(6, 3, 0, 0),
         ca: codegen::CaParams::default(),
@@ -12630,6 +13369,8 @@ fn cond_call_without_call_descr_is_unsupported() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -13315,6 +14056,8 @@ fn ref_defined_after_last_collect_is_not_stored_to_its_home() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca: codegen::CaParams::default(),
@@ -13664,6 +14407,8 @@ fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInput
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
@@ -14686,6 +15431,8 @@ fn call_malloc_nursery_site_home_store_is_overflow_arm_only() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
         ca: codegen::CaParams::default(),
@@ -15012,6 +15759,8 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
         ca: codegen::CaParams::default(),
@@ -16442,6 +17191,8 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -16666,6 +17417,8 @@ fn tail_fail_args_decode_through_the_deadframe() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -16829,6 +17582,8 @@ fn realloc_zero_takes_the_memory_error_exit() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame,
         ca,
@@ -16956,6 +17711,8 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
         inline_trip: None,
         external_jump_slot: 0,
         external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 2, 0, 0),
         ca: codegen::CaParams {

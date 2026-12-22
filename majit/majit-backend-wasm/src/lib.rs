@@ -668,19 +668,23 @@ fn diag_bump(i: usize) {
 // (`emit_check_frame_depth`, `wasm_realloc_frame`; upstream
 // `assembler.py` `_check_frame_depth`, `llmodel.py` `realloc_frame`).
 
-/// Words a label-parameter entry accepts after `frame_ptr`. One value for
-/// every such entry in the process: a loop-closing JUMP reaches its target
-/// with `return_call_indirect` on the shared table, and that type-checks the
-/// callee against the *calling* module's type index, so two modules cannot
-/// each pick their own width.
+/// Cap on words a label-parameter entry accepts after `frame_ptr`. Each owner
+/// freezes its own width on first compile (`max(inputargs, resumable LABEL
+/// arities)`, still ≤ this cap) and keeps that width for its lifetime: earlier
+/// bridges baked `(i32, i64×width) -> i32` into their type section.
+///
+/// A caller and its callee cannot disagree — `return_call_indirect` type-checks
+/// against the *calling* module's type index — but different owners may: wasm
+/// function types compare structurally, so a JUMP that declares its **target's**
+/// width type-checks against that owner.
 ///
 /// A peeled preamble's LABEL is the header live set plus the prefix's extra
 /// values, so the JUMP that resumes there is that wide. 16 left a 17-arg JUMP
-/// on the frame-slot path; 24 covers it. This is the wasm function TYPE
-/// arity, not a JITFRAME byte-size floor: `compile_loop` publishes
-/// `frame_value_slots` / `count_ref_homes`, and `build_label_param_shim`
-/// zero-pads parameters the compact frame does not hold.
-pub const FROZEN_LABEL_PARAM_ARITY: usize = 24;
+/// on the frame-slot path; 24 covers it. This is a TYPE-arity cap, not a
+/// JITFRAME byte-size floor: `compile_loop` publishes `frame_value_slots` /
+/// `count_ref_homes`, and `build_label_param_shim` zero-pads parameters the
+/// compact frame does not hold.
+pub const MAX_LABEL_PARAM_ARITY: usize = 24;
 
 /// An op whose result advances loop-carried state. A value produced inside the
 /// re-running region by arithmetic or by a heap load is fresh on each pass, so
@@ -849,6 +853,7 @@ fn stamp_and_publish_label_targets(
     ops: &[Op],
     bridge_entry_arity: Option<usize>,
     owner_token: usize,
+    frozen_wide_arity: Option<usize>,
 ) -> (Vec<usize>, Vec<majit_ir::DescrRef>) {
     // Stamp each LABEL's loop-target descr with its ordinal (0, 1, 2, …) so a
     // loop-closing bridge can recover which label its terminal JUMP targets:
@@ -897,12 +902,17 @@ fn stamp_and_publish_label_targets(
     // `func_handle` is 0 — a native build, which has no host at all —
     // `func_handle + 1` would name slot 1, another trace's entry rather than
     // an absent one, so both fields share the 0-means-absent encoding.
-    let wide_slot =
-        if func_handle != 0 && codegen::has_label_param_entry(inputargs, ops, bridge_entry_arity) {
-            func_handle + 1
-        } else {
-            0
-        };
+    //
+    // Width is frozen on first compile (`ModuleBuildInputs.frozen_label_param_arity`)
+    // so a re-emit cannot change the type earlier bridges baked. `0` = no wide
+    // entry, even if the current ops would now fit.
+    let wide_arity =
+        codegen::resolved_label_param_arity(inputargs, ops, bridge_entry_arity, frozen_wide_arity);
+    let wide_slot = if func_handle != 0 && wide_arity > 0 {
+        func_handle + 1
+    } else {
+        0
+    };
     let mut published_descrs: Vec<majit_ir::DescrRef> = Vec::new();
     // A parameter entry with no fail values remains structurally `(i32) ->
     // i32`, so type-0 indirect calls may enter it. Only a nonzero parameter
@@ -940,6 +950,7 @@ fn stamp_and_publish_label_targets(
                     LabelTarget {
                         func_handle,
                         wide_slot,
+                        wide_arity,
                         key: j as u32 + 1,
                         num_args: label_num_args[j],
                         resume_safe: label_resume_info[j].0,
@@ -985,6 +996,7 @@ fn stamp_and_publish_label_targets(
                 LabelTarget {
                     func_handle,
                     wide_slot,
+                    wide_arity,
                     key: 0,
                     num_args: inputargs.len(),
                     resume_safe: true,
@@ -4459,6 +4471,7 @@ impl WasmBackend {
         let _fresh_cells = fresh_cells;
         inputs.ca.compute_home_gcmap = true;
         inputs.ca.home_gcmap_has_prior = true;
+        inputs.ca.is_reemit = true;
         // Do not null grown LABEL homes on every keyed entry. A later
         // loop-closing bridge writes those captures and tail-calls back;
         // zeroing them here would restore nulls. Pre-growth owner
@@ -4498,7 +4511,8 @@ impl WasmBackend {
         // owner, so the owner takes the region's depth: extend the layout by
         // the shortage (the prefix, and so every published offset, is kept)
         // and grow the frame at entry. The replacement is tail-called with
-        // the live jitframe, so the prologue always checks.
+        // the live jitframe, so the wide-body prologue always checks
+        // (`CaParams::is_reemit`).
         inputs.ca.realloc_fn_ptr = wasm_realloc_frame as *const () as usize as i64;
         let (wasm_bytes, guard_exits, merged_ref_homes, merged_labels) = loop {
             let mut shortage = None;
@@ -4728,6 +4742,9 @@ impl WasmBackend {
 
         // LABEL targets bake only the stable table slot, so restamp them for
         // this build. CA dispatch additionally carries the new finish index.
+        // Geometry stays the first-compile prefix (`compiled.frame`):
+        // `FrameGeometry::extend` keeps those offsets, JUMP stores use them.
+        // The replacement wide body checks the grown depth (`is_reemit`).
         let (_, _published_labels) = stamp_and_publish_label_targets(
             &mut asm_resources,
             install_handle,
@@ -4736,6 +4753,7 @@ impl WasmBackend {
             &inputs.ops,
             inputs.bridge_entry_arity,
             token.identity_key(),
+            inputs.frozen_label_param_arity,
         );
         release::push_resources(token, asm_resources);
         if let Some(mut target) = target_from_token(token) {
@@ -5575,8 +5593,8 @@ impl majit_backend::Backend for WasmBackend {
         //
         // A fresh loop publishes the slots this trace uses
         // (`assembler.py` `assemble_loop` `update_frame_depth(frame_depth)`).
-        // The label-parameter TYPE stays `FROZEN_LABEL_PARAM_ARITY` wide;
-        // `jfi_frame_size` does not follow that arity.
+        // The label-parameter TYPE is this owner's frozen width (capped at
+        // `MAX_LABEL_PARAM_ARITY`); `jfi_frame_size` does not follow that arity.
         let frame = match entry_bridge_target {
             Some(target) => {
                 target
@@ -5673,6 +5691,10 @@ impl majit_backend::Backend for WasmBackend {
             external_jump_slot: entry_bridge_target.map_or(0, |t| t.func_handle),
             external_jump_key: entry_bridge_target.map_or(0, |t| t.key),
             external_jump_wide_slot: entry_bridge_target.map_or(0, |t| t.wide_slot),
+            external_jump_wide_arity: entry_bridge_target.map_or(0, |t| t.wide_arity),
+            frozen_label_param_arity: Some(codegen::resolved_label_param_arity(
+                inputargs, ops, None, None,
+            )),
             frame,
             ca: ca_targets.as_ref().map_or_else(
                 || codegen::CaParams {
@@ -5852,6 +5874,9 @@ impl majit_backend::Backend for WasmBackend {
             ops,
             None,
             token.identity_key(),
+            Some(codegen::resolved_label_param_arity(
+                inputargs, ops, None, None,
+            )),
         );
         if func_handle != 0 {
             asm_resources.table_slots.push(func_handle);
@@ -6271,6 +6296,7 @@ impl majit_backend::Backend for WasmBackend {
         let mut external_jump_key: u32 = 0;
         let mut external_jump_slot: u32 = source_func_handle;
         let mut external_jump_wide_slot: u32 = 0;
+        let mut external_jump_wide_arity: usize = 0;
         let mut resumes_at_loop_header = false;
         let mut jump_target_frame: Option<codegen::FrameGeometry> = None;
         if bridge_is_loop_closing {
@@ -6280,6 +6306,7 @@ impl majit_backend::Backend for WasmBackend {
                 external_jump_key = t.key;
                 external_jump_slot = t.func_handle;
                 external_jump_wide_slot = t.wide_slot;
+                external_jump_wide_arity = t.wide_arity;
                 resumes_at_loop_header = t.is_last_label;
                 jump_target_frame = Some(t.frame);
             }
@@ -6435,6 +6462,8 @@ impl majit_backend::Backend for WasmBackend {
                 slot: external_jump_slot,
                 key: external_jump_key,
                 frame: jump_target_frame.unwrap_or(source_frame),
+                wide_slot: external_jump_wide_slot,
+                wide_arity: external_jump_wide_arity,
             });
         // Set by the inline block below to the owner of a merge candidate whose
         // merge waits on `INLINE_TRIP_THRESHOLD` entries into this bridge.
@@ -6800,6 +6829,8 @@ impl majit_backend::Backend for WasmBackend {
             external_jump_slot,
             external_jump_key,
             external_jump_wide_slot,
+            external_jump_wide_arity,
+            frozen_label_param_arity: None,
             frame: source_frame,
             ca: ca_params,
             arena,
@@ -6934,6 +6965,7 @@ impl majit_backend::Backend for WasmBackend {
             ops,
             bridge_entry_arity,
             original_token.identity_key(),
+            None,
         );
         if bridge_slot != 0 {
             asm_resources.table_slots.push(bridge_slot);
@@ -9109,6 +9141,8 @@ mod tests {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
             ca: codegen::CaParams::default(),
