@@ -23298,6 +23298,24 @@ pub fn rehydrate_effect_info(ei: &mut majit_ir::EffectInfo) {
     ei._write_descrs_arrays = Some(write_arrays);
     ei._readonly_descrs_interiorfields = Some(readonly_interiorfields);
     ei._write_descrs_interiorfields = Some(write_interiorfields);
+    ei.extradescrs = match keys.extradescrs.as_ref() {
+        Some(members) => {
+            let mut out = Vec::with_capacity(members.len());
+            let mut complete = true;
+            for m in members {
+                let looked_up = descr_from_set_member(m);
+                record_set_member_lookup(m, &looked_up);
+                match looked_up {
+                    SetMemberLookup::Resolved(d) => out.push(d),
+                    SetMemberLookup::AbsentContainer | SetMemberLookup::Ambiguous => {
+                        complete = false
+                    }
+                }
+            }
+            complete.then_some(out)
+        }
+        None => None,
+    };
 }
 
 /// Restore `single_write_descr_array` from build-time slot indices into
@@ -23347,6 +23365,20 @@ pub fn prepare_frozen_effect_info_from_slots(
     ei.single_write_descr_array = match slots.write_arrays.as_slice() {
         [only] => resolved.get(*only as usize).and_then(Clone::clone),
         _ => None,
+    };
+    ei.extradescrs = match slots.extradescrs.as_ref() {
+        Some(indices) => {
+            let mut out = Vec::with_capacity(indices.len());
+            let mut complete = true;
+            for &index in indices {
+                match resolved.get(index as usize).and_then(Option::as_ref) {
+                    Some(descr) => out.push(descr.clone()),
+                    None => complete = false,
+                }
+            }
+            complete.then_some(out)
+        }
+        None => None,
     };
 }
 

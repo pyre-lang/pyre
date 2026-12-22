@@ -9433,6 +9433,21 @@ impl CallControl {
         )
     }
 
+    /// [`Self::arraydescrof_array`] that also returns the `_cache_array`
+    /// member the raw-set analyzer records for the same descr.
+    pub fn arraydescrof_array_keyed(
+        &self,
+        array: &crate::translator::rtyper::lltypesystem::lltype::Array,
+    ) -> (
+        majit_ir::descr::DescrRef,
+        Option<majit_ir::effectinfo::DescrSetMember>,
+    ) {
+        let item_ty = offset_array_item_value_type(&array.OF);
+        let ir_type = effect_array_ir_type(&item_ty);
+        let idx = self.descr_indices.array_index(self.intern_array(array));
+        self.arraydescrof_keyed(idx, array, ir_type, array_len_offset_from_hints(array))
+    }
+
     /// RPython: `cpu.arraydescrof(ARRAY)` — descr.py get_array_descr.
     ///
     /// `array_type_id`: full ARRAY type string (e.g. `"Vec<Point>"`), matching
@@ -20124,7 +20139,7 @@ impl CallControl {
         oopspecindex: OopSpecIndex,
         extraeffect: Option<ExtraEffect>,
         cache: &mut AnalysisCache,
-        extradescrs: Option<Vec<DescrRef>>,
+        extradescrs: Option<Vec<(DescrRef, Option<majit_ir::effectinfo::DescrSetMember>)>>,
         calling_graph: Option<&str>,
     ) -> CallDescriptor {
         // Extract the direct-call target (if any) and indirect-call family
@@ -21932,6 +21947,31 @@ fn canonicalize_keyed_descrs(
     Some((descrs, keys))
 }
 
+/// Split oopspec extra descrs into the live `EffectInfo.extradescrs` list
+/// and the ordered `DescrSetKeys.extradescrs` members. A missing member
+/// leaves the keys field `None` so the runtime keeps `extradescrs` unset.
+fn split_extra_descr_members(
+    pairs: Option<Vec<(DescrRef, Option<majit_ir::effectinfo::DescrSetMember>)>>,
+) -> (
+    Option<Vec<DescrRef>>,
+    Option<Vec<majit_ir::effectinfo::DescrSetMember>>,
+) {
+    let Some(pairs) = pairs else {
+        return (None, None);
+    };
+    let mut descrs = Vec::with_capacity(pairs.len());
+    let mut members = Vec::with_capacity(pairs.len());
+    let mut complete = true;
+    for (descr, member) in pairs {
+        descrs.push(descr);
+        match member {
+            Some(member) => members.push(member),
+            None => complete = false,
+        }
+    }
+    (Some(descrs), complete.then_some(members))
+}
+
 /// `add_struct` (`effectinfo.py`): `cpu.fielddescrof(T, fieldname)`.
 fn add_struct(
     indices: &mut Vec<u32>,
@@ -22045,11 +22085,12 @@ pub fn effectinfo_from_writeanalyze(
     oopspecindex: OopSpecIndex,
     can_invalidate: bool,
     can_collect: bool,
-    extradescrs: Option<Vec<DescrRef>>,
+    extradescrs: Option<Vec<(DescrRef, Option<majit_ir::effectinfo::DescrSetMember>)>>,
     callee_path: &str,
     cc: &CallControl,
     call_release_gil_target: (u64, i32),
 ) -> EffectInfo {
+    let (extradescrs, extra_members) = split_extra_descr_members(extradescrs);
     let effects = match effects {
         ReadWriteEffects::Set(effects) if extraeffect != ExtraEffect::RandomEffects => effects,
         // `effectinfo_from_writeanalyze`: top_set or EF_RANDOM_EFFECTS ⇒
@@ -22491,6 +22532,7 @@ pub fn effectinfo_from_writeanalyze(
                 write_arrays,
                 readonly_interiorfields,
                 write_interiorfields,
+                extradescrs: extra_members,
             },
         )),
         readonly_descrs_fields: Some(majit_ir::bitstring::make_bitstring(&readonly_descrs_fields)),
@@ -24591,7 +24633,12 @@ pub(crate) fn array_from_list_items(
 pub(crate) fn array_from_dict_entries(
     dict_var: &crate::flowspace::model::Variable,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::Array> {
-    array_from_struct_field(dict_var.concretetype().as_ref(), "entries")
+    // `rclass.py` `InstanceRepr._setup_repr` mangles an instance attribute as
+    // `'inst_' + name`. The dict is an instance here, so `DICT.entries` is
+    // the `inst_entries` field of its GcStruct.
+    let ty = dict_var.concretetype();
+    array_from_struct_field(ty.as_ref(), "entries")
+        .or_else(|| array_from_struct_field(ty.as_ref(), "inst_entries"))
 }
 
 /// `descr.py get_array_descr` cache key: one spelling per ARRAY lltype.
@@ -41484,7 +41531,7 @@ mod tests {
     fn get_oopspec_argnames_falls_back_to_hint_token() {
         let mut cc = CallControl::new();
         let mut graph = FunctionGraph::new("ll_dict_lookup_trampoline");
-        graph.func.oopspec = Some("ordereddict.lookup(d, key, hash, 0)".to_string());
+        graph.func.oopspec = Some("ordereddict.lookup(d, key, hash, flag)".to_string());
         graph
             .hints
             .push("oopspec_argnames:d,key,hash,flag".to_string());
@@ -41610,7 +41657,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.mark_oopspec(
             CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
-            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+            "ordereddict.lookup(d, key, hash, flag)".to_string(),
         );
         cc.mark_oopspec_argnames(
             CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
@@ -41633,7 +41680,7 @@ mod tests {
             );
             assert_eq!(
                 cc.get_oopspec(&target).as_deref(),
-                Some("ordereddict.lookup(d, key, hash, 0)"),
+                Some("ordereddict.lookup(d, key, hash, flag)"),
             );
             assert_eq!(
                 cc.get_oopspec_argnames(&target),
@@ -41652,7 +41699,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.mark_oopspec(
             CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
-            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+            "ordereddict.lookup(d, key, hash, flag)".to_string(),
         );
         cc.mark_oopspec_argnames(
             CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
@@ -41675,7 +41722,7 @@ mod tests {
             );
             assert_eq!(
                 cc.get_oopspec(&target).as_deref(),
-                Some("ordereddict.lookup(d, key, hash, 0)"),
+                Some("ordereddict.lookup(d, key, hash, flag)"),
             );
         });
     }
@@ -41690,7 +41737,7 @@ mod tests {
         let mut cc = CallControl::new();
         cc.mark_oopspec(
             CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]),
-            "ordereddict.lookup(d, key, hash, 0)".to_string(),
+            "ordereddict.lookup(d, key, hash, flag)".to_string(),
         );
         let target = CallTarget::function_path([
             "pyre_object",
@@ -47085,7 +47132,7 @@ mod tests {
 
         let extra0: DescrRef = Arc::new(StubDescr(80));
         let extra1: DescrRef = Arc::new(StubDescr(81));
-        let extras = Some(vec![extra0.clone(), extra1.clone()]);
+        let extras = Some(vec![(extra0.clone(), None), (extra1.clone(), None)]);
 
         let target = CallTarget::function_path(["pure_add"]);
         let mut cache = AnalysisCache::default();
@@ -47126,7 +47173,7 @@ mod tests {
         cc.find_all_graphs_for_tests();
 
         let extra0: DescrRef = Arc::new(StubDescr(90));
-        let extras = Some(vec![extra0.clone()]);
+        let extras = Some(vec![(extra0.clone(), None)]);
 
         let target = CallTarget::function_path(["chaotic"]);
         let mut cache = AnalysisCache::default();
@@ -52081,7 +52128,7 @@ mod tests {
             OopSpecIndex::Arraycopy,
             false,
             true,
-            Some(vec![dest.clone()]),
+            Some(vec![(dest.clone(), None)]),
             "jit_ll_arraycopy",
             &cc,
             EffectInfo::_NO_CALL_RELEASE_GIL_TARGET,

@@ -151,6 +151,12 @@ pub struct DescrSetKeys {
     pub write_arrays: Vec<DescrSetMember>,
     pub readonly_interiorfields: Vec<DescrSetMember>,
     pub write_interiorfields: Vec<DescrSetMember>,
+    /// `effectinfo.py` `EffectInfo.extradescrs` — ordered extra descrs an
+    /// oopspec helper stamps (`jtransform.py` `_handle_dict_lookup_call`).
+    /// `heap.py` `_optimize_CALL_DICT_LOOKUP` reads `descrs[0]` and
+    /// `descrs[1]` positionally, so this vector is not a frozenset:
+    /// [`Self::canonicalize`] leaves it unsorted and undeduped.
+    pub extradescrs: Option<Vec<DescrSetMember>>,
 }
 
 impl DescrSetKeys {
@@ -176,6 +182,7 @@ impl DescrSetKeys {
             write_arrays: Vec::new(),
             readonly_interiorfields: Vec::new(),
             write_interiorfields: Vec::new(),
+            extradescrs: None,
         }
     }
 
@@ -190,9 +197,13 @@ impl DescrSetKeys {
         sort_dedup(&mut self.write_arrays);
         sort_dedup(&mut self.readonly_interiorfields);
         sort_dedup(&mut self.write_interiorfields);
+        // `heap.py` `_optimize_CALL_DICT_LOOKUP` indexes `extradescrs`
+        // positionally; do not sort or dedup that vector.
     }
 
-    /// Every member of the six raw sets, in category order.
+    /// Every member of the six raw sets, in category order, then the
+    /// ordered `extradescrs` chain so leftover slot assignment covers
+    /// oopspec extras that no stamp or mint row named.
     pub fn iter_members(&self) -> impl Iterator<Item = &DescrSetMember> {
         self.readonly_fields
             .iter()
@@ -201,6 +212,7 @@ impl DescrSetKeys {
             .chain(&self.write_arrays)
             .chain(&self.readonly_interiorfields)
             .chain(&self.write_interiorfields)
+            .chain(self.extradescrs.iter().flatten())
     }
 
     /// Map each raw-set member onto the dense translated descriptor table.
@@ -238,6 +250,10 @@ impl DescrSetKeys {
             write_arrays: map_members(&self.write_arrays, member_index),
             readonly_interiorfields: map_members(&self.readonly_interiorfields, member_index),
             write_interiorfields: map_members(&self.write_interiorfields, member_index),
+            extradescrs: self
+                .extradescrs
+                .as_ref()
+                .map(|members| map_members(members, member_index)),
         }
     }
 }
@@ -254,6 +270,8 @@ pub struct DescrSetSlots {
     pub write_arrays: Vec<u32>,
     pub readonly_interiorfields: Vec<u32>,
     pub write_interiorfields: Vec<u32>,
+    /// Slot indices of [`DescrSetKeys::extradescrs`], in the same order.
+    pub extradescrs: Option<Vec<u32>>,
 }
 
 /// Compact owner for the translation-only raw-set projection.
@@ -263,8 +281,9 @@ pub struct DescrSetSlots {
 /// object. Pyre must carry their structural image across the build/runtime
 /// boundary, so a populated image is boxed and dropped by
 /// `prepare_frozen_effect_info_from_slots`; the overwhelmingly common
-/// six-empty-sets case is a zero-allocation enum value usable by
-/// `EffectInfo::const_new`.
+/// six-empty-sets case with no `extradescrs` is a zero-allocation enum
+/// value usable by `EffectInfo::const_new`. Six empty raw sets plus
+/// `extradescrs: Some(_)` is still [`Self::Populated`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum DescrSetKeysImage {
     Empty,
@@ -712,7 +731,9 @@ pub struct EffectInfo {
     #[serde(skip)]
     pub single_write_descr_array: Option<DescrRef>,
     /// effectinfo.py:196: extradescrs — extra descriptors carried by oopspec helpers
-    /// (LIBFFI, ARRAYCOPY/ARRAYMOVE etc.).
+    /// (LIBFFI, ARRAYCOPY/ARRAYMOVE, `OS_DICT_LOOKUP` etc.).
+    /// Live `DescrRef`s; the image-boundary copy is
+    /// [`DescrSetKeys::extradescrs`] / [`DescrSetSlots::extradescrs`].
     #[serde(skip)]
     pub extradescrs: Option<Vec<DescrRef>>,
     /// effectinfo.py:114, 197: call_release_gil_target = (target_fn_addr, save_err)
@@ -1893,11 +1914,16 @@ struct FrozenEiCanonKey {
 
 impl FrozenEiCanonKey {
     fn from_effect_info(ei: &EffectInfo, position: usize) -> Self {
+        // `EffectInfo.__new__` leaves `extradescrs` out of its cache key.
+        let mut descr_set_keys = ei.descr_set_keys.as_deref().cloned();
+        if let Some(keys) = descr_set_keys.as_mut() {
+            keys.extradescrs = None;
+        }
         Self {
             extraeffect: ei.extraeffect,
             oopspecindex: ei.oopspecindex as u16,
             runtime_helper: ei.runtime_helper as u8,
-            descr_set_keys: ei.descr_set_keys.as_deref().cloned(),
+            descr_set_keys,
             can_invalidate: ei.can_invalidate,
             can_collect: ei.can_collect,
             // effectinfo.py:144-146 inserts a fresh object into every
@@ -2809,6 +2835,25 @@ mod compute_bitstrings_tests {
         assert_eq!(ordered.write_descrs_fields, shuffled.write_descrs_fields);
     }
 
+    /// `EffectInfo.__new__` leaves `extradescrs` out of its cache key, so two
+    /// infos that differ only there are one translated object.
+    #[test]
+    fn frozen_identity_ignores_extradescrs() {
+        let ka = field_member(1, "a");
+        let make = |extradescrs| EffectInfo {
+            descr_set_keys: Some(DescrSetKeysImage::from(DescrSetKeys {
+                readonly_fields: vec![ka.clone()],
+                extradescrs,
+                ..DescrSetKeys::default()
+            })),
+            ..EffectInfo::default()
+        };
+        let mut plain = make(None);
+        let mut extra = make(Some(vec![ka.clone()]));
+        let layout = compute_frozen_bitstrings(&mut [&mut plain, &mut extra]);
+        assert_eq!(layout.effect_info_ids[0], layout.effect_info_ids[1]);
+    }
+
     #[test]
     fn frozen_partition_keeps_random_effects_wildcard() {
         let mut random = EffectInfo {
@@ -2855,5 +2900,30 @@ mod compute_bitstrings_tests {
         assert_eq!(slots.readonly_fields, vec![1, 0]);
         assert_eq!(slots.write_arrays, vec![2]);
         assert!(slots.write_fields.is_empty());
+        assert!(slots.extradescrs.is_none());
+    }
+
+    #[test]
+    fn to_slots_preserves_extradescrs_order() {
+        let ka = field_member(1, "a");
+        let kb = field_member(1, "b");
+        let mut member_index = std::collections::BTreeMap::new();
+        member_index.insert(ka.clone(), 0);
+        member_index.insert(kb.clone(), 1);
+        let mut keys = DescrSetKeys {
+            extradescrs: Some(vec![kb.clone(), ka.clone()]),
+            ..DescrSetKeys::default()
+        };
+        assert!(matches!(
+            DescrSetKeysImage::from(keys.clone()),
+            DescrSetKeysImage::Populated(_)
+        ));
+        keys.canonicalize();
+        assert_eq!(
+            keys.extradescrs.as_ref().unwrap(),
+            &vec![kb.clone(), ka.clone()],
+        );
+        let slots = keys.to_slots(&member_index);
+        assert_eq!(slots.extradescrs.as_ref().unwrap(), &vec![1, 0]);
     }
 }

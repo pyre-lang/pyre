@@ -17317,16 +17317,19 @@ impl<'a> Transformer<'a> {
                         } => {
                             let (item_ty, array_type_id) =
                                 arraydescr_of_fixed_array(item_ty, array_type_id);
-                            Some(vec![cc.arraydescrof_for_op(
-                                &item_ty,
-                                &array_type_id,
-                                &array,
-                                value_type_to_ir_type(&item_ty),
-                                Some(0),
-                                crate::call::array_gckind_or_spelling(
+                            Some(vec![(
+                                cc.arraydescrof_for_op(
+                                    &item_ty,
+                                    &array_type_id,
                                     &array,
-                                    array_type_id.as_deref(),
+                                    value_type_to_ir_type(&item_ty),
+                                    Some(0),
+                                    crate::call::array_gckind_or_spelling(
+                                        &array,
+                                        array_type_id.as_deref(),
+                                    ),
                                 ),
+                                None,
                             )])
                         }
                         NewlistClearShape::Fallback | NewlistClearShape::Resized { .. } => None,
@@ -18997,29 +19000,40 @@ impl<'a> Transformer<'a> {
     /// `jtransform.py` `_handle_dict_lookup_call` reads
     /// `op.args[1].concretetype.TO.entries.TO` when the dict Variable is
     /// rtyped; otherwise the harvest dump key (`arraydescrof_for_type`).
+    ///
+    /// The dump key is not the ARRAY the entry reads and writes name, so its
+    /// descr carries no member: `heap.py` `corresponding_array_descrs` finds
+    /// the lookup cache to drop on an entries write through this identity,
+    /// and a lookup published under another one would survive that write.
     fn dict_lookup_extra_descrs(
         cc: &crate::call::CallControl,
         args: &[crate::flowspace::model::Variable],
-    ) -> Option<Vec<majit_ir::DescrRef>> {
+    ) -> Option<
+        Vec<(
+            majit_ir::DescrRef,
+            Option<majit_ir::effectinfo::DescrSetMember>,
+        )>,
+    > {
         let owner = dict_lookup_rdict_owner(cc, args.first())?;
         let field_idx = cc
             .descr_indices
             .field_index(&Some(owner.clone()), "entries");
-        let field = cc.fielddescrof(field_idx, &owner, None, "entries")?;
+        let (field, field_member) = cc.fielddescrof_keyed(field_idx, &owner, None, "entries")?;
         let array = args
             .first()
             .and_then(dict_lookup_entry_array)
-            .map(|arr| cc.arraydescrof_array(&arr))
+            .map(|arr| cc.arraydescrof_array_keyed(&arr))
             .or_else(|| {
                 let entry_array = dict_lookup_entry_array_id(cc, &owner)?;
-                Some(cc.arraydescrof_for_type(
+                let descr = cc.arraydescrof_for_type(
                     &ValueType::Ref(None),
                     &Some(entry_array),
                     majit_ir::value::Type::Ref,
                     Some(0),
-                ))
+                );
+                Some((descr, None))
             })?;
-        Some(vec![field, array])
+        Some(vec![(field, Some(field_member)), array])
     }
 
     /// Path of the graph a regular call inlines (`jtransform.py`
@@ -19685,7 +19699,12 @@ impl<'a> Transformer<'a> {
         graph_name: &str,
         oopspecindex: OopSpecIndex,
         extraeffect: Option<majit_ir::descr::ExtraEffect>,
-        extradescrs: Option<Vec<majit_ir::DescrRef>>,
+        extradescrs: Option<
+            Vec<(
+                majit_ir::DescrRef,
+                Option<majit_ir::effectinfo::DescrSetMember>,
+            )>,
+        >,
     ) -> RewriteResult {
         // jtransform.py:1990-1993
         let non_void_args = resolve_non_void_arg_types_from_vars(args);
@@ -65119,6 +65138,17 @@ mod tests {
             super::dict_lookup_rdict_owner(&cc, None).as_deref(),
             Some(owner)
         );
+
+        // Without an rtyped dict the ARRAY is a dump spelling that no entry
+        // read or write names, so it must not become a lookup-cache key.
+        let extras = Transformer::dict_lookup_extra_descrs(&cc, &[]).expect("named extras");
+        assert_eq!(extras.len(), 2);
+        assert!(matches!(
+            &extras[0].1,
+            Some(majit_ir::effectinfo::DescrSetMember::Field { field_name, .. })
+                if field_name == "entries"
+        ));
+        assert_eq!(extras[1].1, None);
     }
 
     #[test]
@@ -65126,7 +65156,7 @@ mod tests {
         use crate::call::CallControl;
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::{
-            LowLevelType, Ptr, PtrTarget, Struct,
+            Array, LowLevelType, Ptr, PtrTarget, Struct,
         };
 
         let entry = "pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>";
@@ -65168,6 +65198,72 @@ mod tests {
             super::dict_lookup_entry_array_id(&cc, owner).as_deref(),
             Some("GcArray<pyre_object::rordereddict_entries::Entry<ObjectKey,*mut PyObject>>")
         );
+
+        // `DICT.entries.TO` of an instance dict is read through `rclass.py`'s
+        // `inst_` mangling, and its member is the ARRAY that the interior
+        // reads and writes of the entries intern.
+        let entries_array = Array::gc(LowLevelType::Struct(Box::new(Struct::new(
+            entry,
+            vec![("key".into(), LowLevelType::Signed)],
+        ))));
+        let dict = crate::flowspace::model::Variable::new();
+        dict.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new(
+                owner,
+                vec![(
+                    "inst_entries".into(),
+                    LowLevelType::Ptr(Box::new(Ptr {
+                        TO: PtrTarget::Array(entries_array.clone()),
+                    })),
+                )],
+            )),
+        }))));
+        let extras = Transformer::dict_lookup_extra_descrs(&cc, &[dict]).expect("named extras");
+        let expected: Vec<_> = extras
+            .iter()
+            .map(|(_, member)| member.clone().expect("member"))
+            .collect();
+        assert!(matches!(
+            &expected[0],
+            majit_ir::effectinfo::DescrSetMember::Field { field_name, .. }
+                if field_name == "entries"
+        ));
+        assert_eq!(
+            expected[1],
+            majit_ir::effectinfo::DescrSetMember::Array {
+                array_id: cc.interned_gccache_array_key(cc.intern_array(&entries_array)),
+            }
+        );
+
+        let path = crate::parse::CallPath::from_segments(["ll_dict_lookup"]);
+        let mut graph = FunctionGraph::new("ll_dict_lookup");
+        graph.set_return(graph.startblock, None);
+        cc.register_function_graph(path, graph.with_return_type("i64"));
+        cc.find_all_graphs_for_tests();
+        let mut cache = crate::codewriter::call::AnalysisCache::default();
+        let descriptor = cc.getcalldescr(
+            &SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::function_path(["ll_dict_lookup"]),
+                    args: vec![],
+                    result_ty: ValueType::Int,
+                },
+            },
+            Vec::new(),
+            majit_ir::value::Type::Int,
+            OopSpecIndex::DictLookup,
+            None,
+            &mut cache,
+            Some(extras),
+            None,
+        );
+        match descriptor.extra_info.descr_set_keys.as_ref() {
+            Some(majit_ir::effectinfo::DescrSetKeysImage::Populated(keys)) => {
+                assert_eq!(keys.extradescrs.as_ref(), Some(&expected));
+            }
+            other => panic!("empty raw sets plus extradescrs must be Populated, got {other:?}"),
+        }
     }
 
     /// FLAG_STORE `ll_dict_lookup_store_trampoline` carries
