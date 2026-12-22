@@ -7562,6 +7562,21 @@ fn count_i32_lt_u_in_entry(bytes: &[u8], entry: usize) -> usize {
     0
 }
 
+fn count_i32_lt_u(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+            let mut operators = body.get_operators_reader().unwrap();
+            while let Ok(op) = operators.read() {
+                if matches!(op, wasmparser::Operator::I32LtU) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 fn jump_padding_i64_zeros(bytes: &[u8]) -> usize {
     let mut zeros = 0usize;
     let mut after_store = false;
@@ -7789,10 +7804,11 @@ fn reemit_wide_entry_keeps_frame_depth_check() {
     );
 }
 
-/// A JUMP whose caller geometry is shallower than the target's emits
-/// `_check_frame_depth` at the JUMP site.
+/// A JUMP whose caller's checked depth (`frame_depth_items`) covers a
+/// deeper target geometry emits exactly one `_check_frame_depth` (the
+/// prologue) and compiles.
 #[test]
-fn jump_emits_frame_depth_check_when_caller_geometry_is_shallower() {
+fn jump_covered_depth_emits_only_prologue_frame_check() {
     let ga = codegen::FrameGeometry::compact(8, 2, 0, 0);
     let gb = codegen::FrameGeometry::compact(40, 12, 2, 0);
     assert!(gb.signed_item_count() > ga.signed_item_count());
@@ -7801,68 +7817,25 @@ fn jump_emits_frame_depth_check_when_caller_geometry_is_shallower() {
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))])];
 
-    let shallow = codegen::CaParams {
+    let depth = ga.signed_item_count().max(gb.signed_item_count());
+    let ca = codegen::CaParams {
         realloc_fn_ptr: 9,
         external_jump_frame: Some(gb),
+        frame_depth_items: depth,
         ..codegen::CaParams::default()
     };
-    let (shallow_bytes, _) = build_framed_module(&inputargs, &ops, ga, shallow, 7, 1, 8, 1);
-    validate_wasm(&shallow_bytes);
-    assert!(
-        code_entry_has_i32_lt_u(&shallow_bytes, 0),
-        "shallower caller emits a frame-depth check"
-    );
-    let shallow_lt = {
-        let mut n = 0usize;
-        for payload in wasmparser::Parser::new(0).parse_all(&shallow_bytes) {
-            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
-                let mut operators = body.get_operators_reader().unwrap();
-                while let Ok(op) = operators.read() {
-                    if matches!(op, wasmparser::Operator::I32LtU) {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        n
-    };
-    assert!(
-        shallow_lt >= 2,
-        "prologue plus JUMP-site check, got {shallow_lt}"
-    );
-
-    let covered = codegen::CaParams {
-        realloc_fn_ptr: 9,
-        external_jump_frame: Some(ga),
-        ..codegen::CaParams::default()
-    };
-    let (covered_bytes, _) = build_framed_module(&inputargs, &ops, gb, covered, 7, 1, 8, 1);
-    validate_wasm(&covered_bytes);
-    let covered_lt = {
-        let mut n = 0usize;
-        for payload in wasmparser::Parser::new(0).parse_all(&covered_bytes) {
-            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
-                let mut operators = body.get_operators_reader().unwrap();
-                while let Ok(op) = operators.read() {
-                    if matches!(op, wasmparser::Operator::I32LtU) {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        n
-    };
+    let (bytes, _) = build_framed_module(&inputargs, &ops, ga, ca, 7, 1, 8, 1);
+    validate_wasm(&bytes);
     assert_eq!(
-        covered_lt, 1,
-        "caller geometry that already covers the target only checks in the prologue"
+        count_i32_lt_u(&bytes),
+        1,
+        "covering checked depth emits only the prologue frame-depth check"
     );
 }
 
-/// A JUMP to a re-emitted owner (`wide_entry_checks_depth`) does not emit a
-/// second `_check_frame_depth` even when the caller geometry is shallower.
-/// The target's wide body already checks.
+/// A JUMP whose checked depth does not cover the target declines.
 #[test]
-fn jump_omits_site_check_when_target_wide_entry_checks_depth() {
+fn jump_uncovered_depth_declines() {
     let ga = codegen::FrameGeometry::compact(8, 2, 0, 0);
     let gb = codegen::FrameGeometry::compact(40, 12, 2, 0);
     assert!(gb.signed_item_count() > ga.signed_item_count());
@@ -7874,43 +7847,59 @@ fn jump_omits_site_check_when_target_wide_entry_checks_depth() {
     let ca = codegen::CaParams {
         realloc_fn_ptr: 9,
         external_jump_frame: Some(gb),
-        external_jump_wide_entry_checks_depth: true,
         ..codegen::CaParams::default()
     };
-    let (bytes, _) = build_framed_module(&inputargs, &ops, ga, ca, 7, 1, 8, 1);
-    validate_wasm(&bytes);
-    assert!(
-        code_entry_has_i32_lt_u(&bytes, 0),
-        "prologue still emits _check_frame_depth"
-    );
-    let lt = {
-        let mut n = 0usize;
-        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
-            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
-                let mut operators = body.get_operators_reader().unwrap();
-                while let Ok(op) = operators.read() {
-                    if matches!(op, wasmparser::Operator::I32LtU) {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        n
+    let inputs = codegen::ModuleBuildInputs {
+        inputargs: inputargs.clone(),
+        ops: ops.clone(),
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: HashMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 1,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 7,
+        external_jump_wide_slot: 8,
+        external_jump_wide_arity: 1,
+        frozen_label_param_arity: None,
+        external_jump_key: 1,
+        frame: ga,
+        ca,
+        arena: CompileArena::new(),
     };
-    assert_eq!(
-        lt, 1,
-        "JUMP to a checking wide body emits no JUMP-site check, got {lt}"
+    let error = match codegen::build_wasm_module(&inputs) {
+        Ok(_) => panic!("uncovered JUMP target depth must decline"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("JUMP target frame is deeper than the depth this module's entry checked"),
+        "unexpected decline: {error}"
     );
 }
 
 /// Owner loop with one inlined region whose closing JUMP is foreign.
-fn owner_with_region_external_jump(
+fn try_owner_with_region_external_jump(
     jump_args: usize,
     ext: codegen::ExternalJump,
     frame: codegen::FrameGeometry,
     ca: codegen::CaParams,
     arena: &std::rc::Rc<CompileArena>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let (inputargs, ops) = peeled_n_ops(1, arena);
     let rb = |r| bound_operand_from_opref(r, arena);
     let add = make_op(
@@ -7945,14 +7934,25 @@ fn owner_with_region_external_jump(
     );
     inputs.frame = frame;
     inputs.ca = ca;
-    let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("wasm codegen");
-    bytes
+    match codegen::build_wasm_module(&inputs) {
+        Ok((bytes, _, _, _)) => Ok(bytes),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn owner_with_region_external_jump(
+    jump_args: usize,
+    ext: codegen::ExternalJump,
+    frame: codegen::FrameGeometry,
+    ca: codegen::CaParams,
+    arena: &std::rc::Rc<CompileArena>,
+) -> Vec<u8> {
+    try_owner_with_region_external_jump(jump_args, ext, frame, ca, arena).expect("wasm codegen")
 }
 
 fn region_wide_target(
     wide_slot: u32,
     wide_arity: usize,
-    wide_entry_checks_depth: bool,
     frame: codegen::FrameGeometry,
 ) -> codegen::ExternalJump {
     codegen::ExternalJump {
@@ -7961,7 +7961,6 @@ fn region_wide_target(
         frame,
         wide_slot,
         wide_arity,
-        wide_entry_checks_depth,
     }
 }
 
@@ -7971,7 +7970,7 @@ fn region_wide_target(
 fn region_external_jump_uses_the_target_wide_entry() {
     let arena = CompileArena::new();
     let target_arity = 3usize;
-    let ext = region_wide_target(8, target_arity, false, codegen::FrameGeometry::fixed());
+    let ext = region_wide_target(8, target_arity, codegen::FrameGeometry::fixed());
     let bytes = owner_with_region_external_jump(
         2,
         ext,
@@ -8004,11 +8003,35 @@ fn region_external_jump_uses_the_target_wide_entry() {
     );
 }
 
-/// A region JUMP whose target wide body does not check emits a JUMP-site
-/// `_check_frame_depth` when the owner geometry is shallower; a target
-/// that already checks does not.
+/// A region JUMP whose owner's checked depth (`frame_depth_items`) covers
+/// a deeper target geometry emits exactly one `_check_frame_depth` (the
+/// re-emitted owner's entry) and compiles.
 #[test]
-fn region_jump_site_check_follows_target_wide_entry_checks_depth() {
+fn region_jump_covered_depth_emits_only_prologue_frame_check() {
+    let owner = codegen::FrameGeometry::compact(8, 2, 0, 0);
+    let target = codegen::FrameGeometry::compact(40, 12, 2, 0);
+    assert!(target.signed_item_count() > owner.signed_item_count());
+    let arena = CompileArena::new();
+    let depth = owner.signed_item_count().max(target.signed_item_count());
+    let ca = codegen::CaParams {
+        realloc_fn_ptr: 9,
+        is_reemit: true,
+        frame_depth_items: depth,
+        ..codegen::CaParams::default()
+    };
+    let bytes =
+        owner_with_region_external_jump(2, region_wide_target(8, 3, target), owner, ca, &arena);
+    validate_wasm(&bytes);
+    assert_eq!(
+        count_i32_lt_u(&bytes),
+        1,
+        "covering checked depth emits only the owner's entry frame-depth check"
+    );
+}
+
+/// A region JUMP whose checked depth does not cover the target declines.
+#[test]
+fn region_jump_uncovered_depth_declines() {
     let owner = codegen::FrameGeometry::compact(8, 2, 0, 0);
     let target = codegen::FrameGeometry::compact(40, 12, 2, 0);
     assert!(target.signed_item_count() > owner.signed_item_count());
@@ -8018,33 +8041,19 @@ fn region_jump_site_check_follows_target_wide_entry_checks_depth() {
         is_reemit: true,
         ..codegen::CaParams::default()
     };
-
-    let unchecked = owner_with_region_external_jump(
+    let error = match try_owner_with_region_external_jump(
         2,
-        region_wide_target(8, 3, false, target),
-        owner,
-        ca.clone(),
-        &arena,
-    );
-    validate_wasm(&unchecked);
-    let unchecked_lt = count_i32_lt_u_in_entry(&unchecked, 1);
-    assert!(
-        unchecked_lt >= 2,
-        "shallower owner + first-compile target: body check plus JUMP-site, got {unchecked_lt}"
-    );
-
-    let checked = owner_with_region_external_jump(
-        2,
-        region_wide_target(8, 3, true, target),
+        region_wide_target(8, 3, target),
         owner,
         ca,
         &arena,
-    );
-    validate_wasm(&checked);
-    let checked_lt = count_i32_lt_u_in_entry(&checked, 1);
-    assert_eq!(
-        checked_lt, 1,
-        "target wide body already checks: no JUMP-site check, got {checked_lt}"
+    ) {
+        Ok(_) => panic!("uncovered region JUMP target depth must decline"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("JUMP target frame is deeper than the depth this module's entry checked"),
+        "unexpected decline: {error}"
     );
 }
 
@@ -8053,7 +8062,7 @@ fn region_jump_site_check_follows_target_wide_entry_checks_depth() {
 #[test]
 fn region_jump_wider_than_target_falls_back_to_type_zero() {
     let arena = CompileArena::new();
-    let ext = region_wide_target(8, 2, false, codegen::FrameGeometry::fixed());
+    let ext = region_wide_target(8, 2, codegen::FrameGeometry::fixed());
     let bytes = owner_with_region_external_jump(
         4,
         ext,
@@ -8180,6 +8189,7 @@ fn cross_geometry_jump_delivers_label_args() {
     let depth = ga.signed_item_count().max(gb.signed_item_count());
     let jump_ca = codegen::CaParams {
         external_jump_frame: Some(gb),
+        frame_depth_items: depth,
         ..codegen::CaParams::default()
     };
     let (bridge_bytes, _) = build_framed_module(

@@ -4962,10 +4962,6 @@ pub struct CaParams {
     /// `home_gcmap_has_prior` is also set on `compile_bridge` and is not
     /// this signal.
     pub is_reemit: bool,
-    /// `LabelTarget::wide_entry_checks_depth` of this module's JUMP target.
-    /// A JUMP-site `_check_frame_depth` is omitted when the target's wide
-    /// body already checks.
-    pub external_jump_wide_entry_checks_depth: bool,
 }
 
 /// Per-CALL_ASSEMBLER target dispatch baked into the corresponding wasm arm.
@@ -5370,10 +5366,6 @@ pub struct ExternalJump {
     pub wide_slot: u32,
     /// `LabelTarget::wide_arity` of `wide_slot`. Unused when the slot is 0.
     pub wide_arity: usize,
-    /// `LabelTarget::wide_entry_checks_depth` of this JUMP's target. A
-    /// JUMP-site `_check_frame_depth` is emitted only when this is false
-    /// and the owner's geometry is shallower than `frame`.
-    pub wide_entry_checks_depth: bool,
 }
 
 pub struct InlinedBridge {
@@ -6763,23 +6755,26 @@ pub(crate) fn build_wasm_module_reporting_shortage(
 /// `assemble_loop` / `assemble_bridge` (`update_frame_depth`).
 ///
 /// First-compile wide body is reached only (a) from the type-0 shim,
-/// which checks; (b) from a JUMP site that either checks or whose
-/// caller geometry covers the target's first-compile geometry
-/// (`FrameGeometry::extend`); (c) after a re-emit, the slot holds a
-/// body that checks again (`CaParams::is_reemit`), so JUMPs baked
-/// against the earlier geometry stay safe. `reemit_loop` sets
-/// `is_reemit`; `home_gcmap_has_prior` is also set on compile_bridge
-/// and is not this signal.
+/// which checks; (b) from a JUMP whose caller's entry already checked
+/// a depth covering the target (`assembler.py` `_assemble`
+/// `max(frame_depth, target jfi_frame_depth)`; merge gate
+/// `owner_live_items`); (c) after a re-emit, the slot holds a body
+/// that checks again (`CaParams::is_reemit`), so JUMPs baked against
+/// the earlier geometry stay safe. `reemit_loop` sets `is_reemit`;
+/// `home_gcmap_has_prior` is also set on compile_bridge and is not
+/// this signal.
 ///
-/// One `_check_frame_depth` on every entry path (rv111 FIX):
+/// One `_check_frame_depth` on every entry path:
 ///
 /// ```text
 /// path                         first compile                 after re-emit
 /// execute() / type-0 shim      shim checks, body skips       shim skips, body checks
-/// wide JUMP, covering          no site, body skips           no site, body checks
-/// wide JUMP, shallower caller  JUMP-site (`!checks_depth`)   n/a (target still first-compile)
-/// wide JUMP after target re-emit  —                          no site (`checks_depth`), body checks
+/// wide JUMP                    no site, body skips           no site, body checks
 /// ```
+///
+/// A JUMP whose caller's checked depth does not cover the target
+/// declines rather than reallocating at the JUMP. `collecting_site`
+/// excludes JUMP, so a site gcmap is 0.
 ///
 /// The type-0 shim emits the check iff this returns true (the shim site
 /// passes `label_param_entry = true`). The wide body emits iff this
@@ -8134,8 +8129,8 @@ fn build_function(
         }
         // The whole-function target is the one a label-less bridge module
         // carries; a region brings its own (`ExternalJump`), including the
-        // target's wide slot/arity/`wide_entry_checks_depth`.
-        let jump_external: Option<(u32, u32, Option<(u32, u32, usize)>, FrameGeometry, bool)> =
+        // target's wide slot/arity.
+        let jump_external: Option<(u32, u32, Option<(u32, u32, usize)>, FrameGeometry)> =
             if op.opcode == OpCode::Jump {
                 match external_jump_by_op.get(op_idx).copied().flatten() {
                     Some(ext) => {
@@ -8147,20 +8142,13 @@ fn build_function(
                         } else {
                             None
                         };
-                        Some((
-                            ext.slot,
-                            ext.key,
-                            wide,
-                            ext.frame,
-                            ext.wide_entry_checks_depth,
-                        ))
+                        Some((ext.slot, ext.key, wide, ext.frame))
                     }
                     None if !has_loop => Some((
                         external_jump_slot,
                         external_jump_key,
                         external_jump_wide,
                         ca.external_jump_frame.unwrap_or(frame),
-                        ca.external_jump_wide_entry_checks_depth,
                     )),
                     None => None,
                 }
@@ -8171,14 +8159,10 @@ fn build_function(
             OpCode::Label => {}
 
             OpCode::Jump if jump_external.is_some() => {
-                let (
-                    external_jump_slot,
-                    external_jump_key,
-                    external_jump_wide,
-                    jump_frame,
-                    target_wide_entry_checks_depth,
-                ) = jump_external
-                    .expect("the arm guard just established this JUMP has a cross-module target");
+                let (external_jump_slot, external_jump_key, external_jump_wide, jump_frame) =
+                    jump_external.expect(
+                        "the arm guard just established this JUMP has a cross-module target",
+                    );
                 // A JUMP in a trace with no local LABEL closes back into a
                 // *separate* loop module (a loop-closing bridge). There is no
                 // enclosing `loop` to `br` to, so hand the jump args — the
@@ -8195,6 +8179,25 @@ fn build_function(
                 // load, so storing each pair in turn cannot feed a clobbered
                 // read (unlike the local back-edge's parallel move into shared
                 // loop locals).
+                //
+                // assembler.py `_assemble` takes
+                // `max(frame_depth, target jfi_frame_depth)` so the caller's
+                // prologue `_check_frame_depth` already covers the JUMP
+                // target. A merged region stays out of line when
+                // `ext.frame.signed_item_count()` exceeds `owner_live_items`
+                // (`candidate.frame.ca_frame_depth()`); the re-emitted owner
+                // then checks that same owner entry depth. Decline rather
+                // than reallocating at the JUMP: `collecting_site` excludes
+                // JUMP, so a site gcmap is 0 and live Ref locals would not
+                // be saved (`build_frame_realloc_slowpath`).
+                let checked_depth = entry_frame_depth_items(&ca, &frame);
+                if checked_depth < jump_frame.signed_item_count() {
+                    return Err(BackendError::CompilationFailed(
+                        "wasm backend: JUMP target frame is deeper than the depth \
+                         this module's entry checked"
+                            .into(),
+                    ));
+                }
                 let jump_args = op.getarglist();
                 // Set the resume-at-LABEL dispatch key so a peeled target
                 // re-enters at the JUMP's target LABEL — skipping the code
@@ -8214,36 +8217,6 @@ fn build_function(
                     // Target's `br_table` loads its own `dispatch_key_ofs`.
                     sink.i64_store(mem64(jump_frame.dispatch_key_ofs));
                 };
-                // x86 `closing_jump` / `assemble_bridge` `_check_frame_depth`:
-                // the JUMP is not a new prologue. Emit the check here only
-                // when the target's wide body does not check (a first-compile
-                // owner; `LabelTarget::wide_entry_checks_depth` is false) AND
-                // this module's geometry is shallower than the target's
-                // (`FrameGeometry::extend` keeps offsets and only appends).
-                // A bridge compiled after a re-emit sees
-                // `wide_entry_checks_depth` and does not emit a second check.
-                // A merged-region JUMP uses `ExternalJump::wide_entry_checks_depth`
-                // of that region's target, not the owner's module-level flag.
-                let emit_jump_frame_check = |sink: &mut PeepSink<'_, '_>| {
-                    if ca.realloc_fn_ptr != 0
-                        && let Some(base) = residual_type_base
-                        && !target_wide_entry_checks_depth
-                        && frame.signed_item_count() < jump_frame.signed_item_count()
-                    {
-                        let gcmap_ptr = site_gcmap.get(op_idx).copied().unwrap_or(0);
-                        emit_check_frame_depth(
-                            sink,
-                            jump_frame.signed_item_count(),
-                            ca.realloc_fn_ptr,
-                            base,
-                            gcmap_ptr,
-                            realloc_result_local,
-                            ca.ca_reload_fn_ptr,
-                            ca.jf_top_addr,
-                            ca.attached.propagate_exception_descr,
-                        );
-                    }
-                };
                 if let Some((wide_slot, wide_type_idx, wide_arity)) =
                     external_jump_wide.filter(|&(_, _, wide_arity)| jump_args.len() <= wide_arity)
                 {
@@ -8253,7 +8226,6 @@ fn build_function(
                     // back is a round trip through memory. Both its entry
                     // input loader and every LABEL resume loader read the
                     // parameters, so hand the values over directly.
-                    emit_jump_frame_check(&mut sink);
                     store_dispatch_key(&mut sink);
                     sink.local_get(0); // frame_ptr argument to the loop
                     for k in 0..wide_arity {

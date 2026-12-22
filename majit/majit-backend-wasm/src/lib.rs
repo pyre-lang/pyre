@@ -854,7 +854,6 @@ fn stamp_and_publish_label_targets(
     bridge_entry_arity: Option<usize>,
     owner_token: usize,
     frozen_wide_arity: Option<usize>,
-    wide_entry_checks_depth: bool,
 ) -> (Vec<usize>, Vec<majit_ir::DescrRef>) {
     // Stamp each LABEL's loop-target descr with its ordinal (0, 1, 2, …) so a
     // loop-closing bridge can recover which label its terminal JUMP targets:
@@ -952,7 +951,6 @@ fn stamp_and_publish_label_targets(
                         func_handle,
                         wide_slot,
                         wide_arity,
-                        wide_entry_checks_depth,
                         key: j as u32 + 1,
                         num_args: label_num_args[j],
                         resume_safe: label_resume_info[j].0,
@@ -999,7 +997,6 @@ fn stamp_and_publish_label_targets(
                     func_handle,
                     wide_slot,
                     wide_arity,
-                    wide_entry_checks_depth,
                     key: 0,
                     num_args: inputargs.len(),
                     resume_safe: true,
@@ -4746,9 +4743,8 @@ impl WasmBackend {
         // LABEL targets bake only the stable table slot, so restamp them for
         // this build. CA dispatch additionally carries the new finish index.
         // Geometry stays the first-compile prefix (`compiled.frame`):
-        // `FrameGeometry::extend` keeps those offsets, JUMP stores use them,
-        // and JUMP-site covering is unused once `wide_entry_checks_depth`
-        // is true — the replacement wide body checks the grown depth.
+        // `FrameGeometry::extend` keeps those offsets, JUMP stores use them.
+        // The replacement wide body checks the grown depth (`is_reemit`).
         let (_, _published_labels) = stamp_and_publish_label_targets(
             &mut asm_resources,
             install_handle,
@@ -4758,7 +4754,6 @@ impl WasmBackend {
             inputs.bridge_entry_arity,
             token.identity_key(),
             inputs.frozen_label_param_arity,
-            true,
         );
         release::push_resources(token, asm_resources);
         if let Some(mut target) = target_from_token(token) {
@@ -5731,9 +5726,6 @@ impl majit_backend::Backend for WasmBackend {
         // no-op when `jf_frame.length` already matches `signed_item_count`.
         // `fn as usize` is the table index on wasm32.
         module_inputs.ca.realloc_fn_ptr = wasm_realloc_frame as *const () as usize as i64;
-        if let Some(target) = entry_bridge_target {
-            module_inputs.ca.external_jump_wide_entry_checks_depth = target.wide_entry_checks_depth;
-        }
         let mut asm_resources = release::LoopAsmResources::default();
         asm_resources.exit_cells = Some(std::sync::Arc::clone(&self.exit_cells));
         module_inputs.ca.exit_table_base = asm_resources.alloc_exit_table(guard_exit_count) as u32;
@@ -5885,7 +5877,6 @@ impl majit_backend::Backend for WasmBackend {
             Some(codegen::resolved_label_param_arity(
                 inputargs, ops, None, None,
             )),
-            false,
         );
         if func_handle != 0 {
             asm_resources.table_slots.push(func_handle);
@@ -6308,7 +6299,6 @@ impl majit_backend::Backend for WasmBackend {
         let mut external_jump_wide_arity: usize = 0;
         let mut resumes_at_loop_header = false;
         let mut jump_target_frame: Option<codegen::FrameGeometry> = None;
-        let mut jump_target_wide_entry_checks_depth = false;
         if bridge_is_loop_closing {
             let target =
                 resolve_cross_loop_jump_target(ops, Some((source_func_handle, frozen_frame)));
@@ -6319,7 +6309,6 @@ impl majit_backend::Backend for WasmBackend {
                 external_jump_wide_arity = t.wide_arity;
                 resumes_at_loop_header = t.is_last_label;
                 jump_target_frame = Some(t.frame);
-                jump_target_wide_entry_checks_depth = t.wide_entry_checks_depth;
             }
             if target.is_none() {
                 diag_bump(2); // declined: JUMP target not chainable
@@ -6475,7 +6464,6 @@ impl majit_backend::Backend for WasmBackend {
                 frame: jump_target_frame.unwrap_or(source_frame),
                 wide_slot: external_jump_wide_slot,
                 wide_arity: external_jump_wide_arity,
-                wide_entry_checks_depth: jump_target_wide_entry_checks_depth,
             });
         // Set by the inline block below to the owner of a merge candidate whose
         // merge waits on `INLINE_TRIP_THRESHOLD` entries into this bridge.
@@ -6856,8 +6844,6 @@ impl majit_backend::Backend for WasmBackend {
         let mut required_items = source_frame.signed_item_count();
         if let Some(target_frame) = jump_target_frame {
             module_inputs.ca.external_jump_frame = Some(target_frame);
-            module_inputs.ca.external_jump_wide_entry_checks_depth =
-                jump_target_wide_entry_checks_depth;
             required_items = required_items.max(target_frame.signed_item_count());
         }
         module_inputs.ca.realloc_fn_ptr = wasm_realloc_frame as *const () as usize as i64;
@@ -6980,7 +6966,6 @@ impl majit_backend::Backend for WasmBackend {
             bridge_entry_arity,
             original_token.identity_key(),
             None,
-            false,
         );
         if bridge_slot != 0 {
             asm_resources.table_slots.push(bridge_slot);
