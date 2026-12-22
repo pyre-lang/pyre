@@ -4538,6 +4538,28 @@ impl JittedGuard {
         let _reenter = Reenter(self.flag);
         f()
     }
+
+    /// Run a residual helper with `we_are_jitted()` false.
+    ///
+    /// `rlib/jit.py` `_we_are_jitted` is `CDefinedIntSymbolic('0 /* we are not
+    /// jitted here */')` in translated residual code. Tracing and blackhole
+    /// jitcode dispatch hold [`JittedGuard`] so looked-inside ops see true;
+    /// `cpu.bh_call_*` / `descr.py` `create_call_stub` invoke that residual
+    /// object file and must not inherit the flag.
+    #[inline]
+    pub fn with_residual_helper<R>(f: impl FnOnce() -> R) -> R {
+        struct Restore(*const Cell<bool>, bool);
+        impl Drop for Restore {
+            #[inline]
+            fn drop(&mut self) {
+                unsafe { (*self.0).set(self.1) };
+            }
+        }
+        let flag = JIT_MODE_FLAG.with(|cell| cell as *const Cell<bool>);
+        let prev = unsafe { (*flag).replace(false) };
+        let _restore = Restore(flag, prev);
+        f()
+    }
 }
 
 impl Drop for JittedGuard {
@@ -4550,6 +4572,15 @@ impl Drop for JittedGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_helper_sees_we_are_jitted_false_and_restores() {
+        let _jitted = JittedGuard::enter();
+        assert!(we_are_jitted());
+        let seen = JittedGuard::with_residual_helper(|| we_are_jitted());
+        assert!(!seen);
+        assert!(we_are_jitted());
+    }
 
     #[test]
     fn blackhole_string_writes_reject_out_of_range_character_codes() {
