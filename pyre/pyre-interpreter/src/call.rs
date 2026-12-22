@@ -2088,11 +2088,13 @@ pub fn builtin_code_call_positional(
         let arity = unsafe { crate::builtin_code_get_fast_natural_arity(current_code) };
         let needs_bind = arity == crate::HOPELESS || current_args.len() != arity as usize;
         if needs_bind {
-            // `descr_check` before the binder: binding reports a surplus
-            // positional or an unknown keyword, and upstream reaches neither
-            // until the receiver has answered for itself.  Pin the Function
-            // first so `funcrun_obj`'s `func.defs_w` / `func.w_kw_defs` stay
-            // live across that check and `_parse`.
+            // Presence / `new_self` before the binder: binding reports a surplus
+            // positional or an unknown keyword, and a `*args` signature would
+            // bind an absent receiver. The owner layout test lives in the
+            // generated `__fastfunc_*` body; a failed bind still reports a
+            // foreign receiver first (`builtin_code_binding_error`). Pin the
+            // Function first so `funcrun_obj`'s `func.defs_w` / `func.w_kw_defs`
+            // stay live across that check and `_parse`.
             let n_args = current_args.len();
             let roots = pyre_object::gc_roots::push_roots();
             let fn_slot = roots.publish(&[current_callable]);
@@ -2103,7 +2105,7 @@ pub fn builtin_code_call_positional(
             let args_for_check: Vec<PyObjectRef> =
                 (0..n_args).map(|i| roots.get(args_base + i)).collect();
             unsafe {
-                crate::gateway::builtin_code_check_receiver(
+                crate::gateway::builtin_code_check_receiver_present(
                     code_now as *const crate::gateway::BuiltinCode,
                     &args_for_check,
                 )
