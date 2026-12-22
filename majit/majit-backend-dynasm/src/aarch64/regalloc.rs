@@ -1363,10 +1363,14 @@ impl<'a> RegAlloc<'a> {
         let base_loc = self.make_sure_var_in_reg(base, self.tp(base), &args, None, false);
         let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
         let scale_value = self.const_value(scale);
-        assert_eq!(
-            scale_value, 1,
-            "aarch64 GcLoadIndexed requires factor == 1 (got {scale_value})"
-        );
+        // Upstream `aarch64/regalloc.py` `_prepare_op_gc_load_indexed`
+        // asserts factor == 1. This backend accepts the x86 factor set
+        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
+        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
+        // folds it into `ADD_rr_shifted`.
+        if !matches!(scale_value, 1 | 2 | 4 | 8) {
+            panic!("aarch64 GcLoadIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
+        }
         let ofs = self.const_value(offset);
         let nsize = self.const_value(size);
         let tp = op.opcode.result_type();
@@ -1379,6 +1383,7 @@ impl<'a> RegAlloc<'a> {
                 index_loc,
                 Loc::immed(nsize),
                 Loc::immed(ofs),
+                Loc::immed(scale_value),
             ],
             Some(res_loc),
             asm,
@@ -1474,10 +1479,14 @@ impl<'a> RegAlloc<'a> {
         let value_loc = self.make_sure_var_in_reg(value, tp_val, &args, None, false);
         let index_loc = self.make_sure_var_in_reg(index, Type::Int, &args, None, false);
         let scale_value = self.const_value(scale);
-        assert_eq!(
-            scale_value, 1,
-            "aarch64 GcStoreIndexed requires factor == 1 (got {scale_value})"
-        );
+        // Upstream `aarch64/regalloc.py` `prepare_op_gc_store_indexed`
+        // asserts factor == 1. This backend accepts the x86 factor set
+        // (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
+        // `emit_gc_load_or_indexed` can pass 2/4/8 through; the emitter
+        // folds it into `ADD_rr_shifted`.
+        if !matches!(scale_value, 1 | 2 | 4 | 8) {
+            panic!("aarch64 GcStoreIndexed factor must be 1, 2, 4, or 8 (got {scale_value})");
+        }
         let ofs = self.const_value(offset);
         let size = self.const_value(size);
         self.perform_discard(
@@ -1488,6 +1497,7 @@ impl<'a> RegAlloc<'a> {
                 index_loc,
                 Loc::immed(size),
                 Loc::immed(ofs),
+                Loc::immed(scale_value),
             ],
             asm,
         );

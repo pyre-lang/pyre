@@ -103,6 +103,97 @@ impl<'a> AssemblerARM64<'a> {
             0xF280_0000 | (3 << 21) | imm16(48) | rd, // movk Xrd, #imm, lsl 48
         ]
     }
+
+    /// `codebuilder.py ADD_rr_shifted` — `add Xd, Xn, Xm, LSL #imm` (64-bit).
+    ///
+    /// Upstream aarch64 keeps factor 1 (`aarch64/regalloc.py`
+    /// `_prepare_op_gc_load_indexed`); this backend accepts the x86 factor
+    /// set (`x86/runner.py` `load_supported_factors`) so `rewrite.py`
+    /// `emit_gc_load_or_indexed` can pass 2/4/8 through as a shifted ADD.
+    pub(crate) fn emit_add_rr_shifted(&mut self, rd: u8, rn: u8, rm: u8, lsl: u32) {
+        let word = encode_add_rr_shifted(rd, rn, rm, lsl);
+        dynasm!(self.mc ; .arch aarch64 ; .u32 word);
+    }
+
+    /// Scaled register-offset LDR/STR: `<t>, [Xn, Xm, LSL #log2(size)]`
+    /// (option=LSL/UXTX, S=1). Used when `factor == abs(size)` so the shift
+    /// sits in the addressing mode instead of an `ADD_rr_shifted` on the
+    /// index chain.
+    pub(crate) fn emit_ldst_rr_scaled(
+        &mut self,
+        rt: u8,
+        rn: u8,
+        rm: u8,
+        size: usize,
+        signed: bool,
+        is_float: bool,
+        store: bool,
+    ) {
+        let word = encode_ldst_rr_scaled(rt, rn, rm, size, signed, is_float, store);
+        dynasm!(self.mc ; .arch aarch64 ; .u32 word);
+    }
+}
+
+/// `codebuilder.py ADD_rr_shifted`: sf=1, op=0, S=0, shift=LSL.
+fn encode_add_rr_shifted(rd: u8, rn: u8, rm: u8, lsl: u32) -> u32 {
+    assert!(
+        lsl < 64,
+        "ADD_rr_shifted LSL amount must be in 0..63 (got {lsl})"
+    );
+    let base = 0b10001011000u32;
+    (base << 21) | ((rm as u32) << 16) | (lsl << 10) | ((rn as u32) << 5) | (rd as u32)
+}
+
+/// Load/store register (register offset), option=LSL/UXTX, S=1.
+fn encode_ldst_rr_scaled_word(size: u32, vector: bool, opc: u32, rt: u8, rn: u8, rm: u8) -> u32 {
+    debug_assert!(size <= 3 && opc <= 3);
+    (size << 30)
+        | (0b111 << 27)
+        | ((vector as u32) << 26)
+        | (opc << 22)
+        | (1 << 21)
+        | ((rm as u32) << 16)
+        | (0b011 << 13)
+        | (1 << 12)
+        | (0b10 << 10)
+        | ((rn as u32) << 5)
+        | (rt as u32)
+}
+
+/// Map the `emit_load_sized` / `emit_store_sized` size/sign/float branches
+/// onto scaled register-offset LDR/STR (S=1).
+fn encode_ldst_rr_scaled(
+    rt: u8,
+    rn: u8,
+    rm: u8,
+    size: usize,
+    signed: bool,
+    is_float: bool,
+    store: bool,
+) -> u32 {
+    let (sz, vector, opc) = if is_float {
+        debug_assert_eq!(size, 8, "float-kind access is 8 bytes");
+        (0b11u32, true, if store { 0b00 } else { 0b01 })
+    } else if store {
+        let sz = match size {
+            1 => 0b00,
+            2 => 0b01,
+            4 => 0b10,
+            _ => 0b11,
+        };
+        (sz, false, 0b00)
+    } else {
+        match (size, signed) {
+            (1, false) => (0b00, false, 0b01),
+            (1, true) => (0b00, false, 0b10),
+            (2, false) => (0b01, false, 0b01),
+            (2, true) => (0b01, false, 0b10),
+            (4, false) => (0b10, false, 0b01),
+            (4, true) => (0b10, false, 0b10),
+            _ => (0b11, false, 0b01),
+        }
+    };
+    encode_ldst_rr_scaled_word(sz, vector, opc, rt, rn, rm)
 }
 
 #[cfg(test)]
@@ -150,6 +241,64 @@ mod tests {
             }
             let got = AssemblerARM64::encode_mov_imm64_words(rd, val);
             assert_eq!(got, expected, "rd={rd} val={val:#x}");
+        }
+    }
+
+    /// `add x16, x1, x2, lsl #3` = 0x8B020C30 (`codebuilder.py ADD_rr_shifted`).
+    #[test]
+    fn add_rr_shifted_encoding_add_x16_x1_x2_lsl3() {
+        let mut mc = Assembler::new(0);
+        let word = encode_add_rr_shifted(16, 1, 2, 3);
+        dynasm!(mc ; .arch aarch64 ; .u32 word);
+        let buf = mc.finalize().unwrap();
+        let got = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        assert_eq!(got, 0x8B02_0C30);
+    }
+
+    fn emit_word(word: u32) -> u32 {
+        let mut mc = Assembler::new(0);
+        dynasm!(mc ; .arch aarch64 ; .u32 word);
+        let buf = mc.finalize().unwrap();
+        u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+    }
+
+    /// `ldr x0, [x1, x2, lsl #3]` = 0xF8627820.
+    #[test]
+    fn ldst_rr_scaled_ldr_x0_x1_x2_lsl3() {
+        let word = encode_ldst_rr_scaled(0, 1, 2, 8, false, false, false);
+        assert_eq!(emit_word(word), 0xF862_7820);
+    }
+
+    /// `str x0, [x1, x2, lsl #3]` = 0xF8227820.
+    #[test]
+    fn ldst_rr_scaled_str_x0_x1_x2_lsl3() {
+        let word = encode_ldst_rr_scaled(0, 1, 2, 8, false, false, true);
+        assert_eq!(emit_word(word), 0xF822_7820);
+    }
+
+    #[test]
+    fn ldst_rr_scaled_known_encodings() {
+        let cases: &[(u8, u8, u8, usize, bool, bool, bool, u32)] = &[
+            (0, 1, 2, 8, false, false, false, 0xF862_7820), // ldr x0, [x1, x2, lsl #3]
+            (0, 1, 2, 8, false, false, true, 0xF822_7820),  // str x0, [x1, x2, lsl #3]
+            (0, 1, 2, 4, false, false, false, 0xB862_7820), // ldr w0, [x1, x2, lsl #2]
+            (0, 1, 2, 4, false, false, true, 0xB822_7820),  // str w0, [x1, x2, lsl #2]
+            (0, 1, 2, 2, false, false, false, 0x7862_7820), // ldrh w0, [x1, x2, lsl #1]
+            (0, 1, 2, 2, false, false, true, 0x7822_7820),  // strh w0, [x1, x2, lsl #1]
+            (0, 1, 2, 4, true, false, false, 0xB8A2_7820),  // ldrsw x0, [x1, x2, lsl #2]
+            (0, 1, 2, 2, true, false, false, 0x78A2_7820),  // ldrsh x0, [x1, x2, lsl #1]
+            (0, 1, 2, 1, false, false, false, 0x3862_7820), // ldrb w0, [x1, x2]
+            (0, 1, 2, 1, true, false, false, 0x38A2_7820),  // ldrsb x0, [x1, x2]
+            (0, 1, 2, 1, false, false, true, 0x3822_7820),  // strb w0, [x1, x2]
+            (0, 1, 2, 8, false, true, false, 0xFC62_7820),  // ldr d0, [x1, x2, lsl #3]
+            (0, 1, 2, 8, false, true, true, 0xFC22_7820),   // str d0, [x1, x2, lsl #3]
+        ];
+        for &(rt, rn, rm, size, signed, is_float, store, expected) in cases {
+            assert_eq!(
+                encode_ldst_rr_scaled(rt, rn, rm, size, signed, is_float, store),
+                expected,
+                "size={size} signed={signed} float={is_float} store={store}"
+            );
         }
     }
 }

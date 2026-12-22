@@ -79,6 +79,18 @@ const CALL_FRAME_SIZE: u32 = 64;
 /// `aarch64/callbuilder.py` `write_real_errno` adds `self.current_sp`.
 const SAVED_THREADLOCAL_OFS: u32 = 48;
 
+/// Unsigned 12-bit LDR/STR offset, scaled by access size (dynasm `RefOffset`).
+fn aarch64_unsigned_ldst_imm_fits(ofs: i64, size: usize) -> bool {
+    let scale = match size {
+        1 => 0u32,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => return false,
+    };
+    ofs >= 0 && (ofs & ((1i64 << scale) - 1)) == 0 && (ofs >> scale) < 4096
+}
+
 /// `gen_shadowstack_header` / `_reload_frame_if_necessary` use the current
 /// invocation's container (design §3.3). Slowpaths add their live stack slots.
 fn emit_root_stack_addr(mc: &mut Assembler, reg: u8, extra_sp: u32) {
@@ -1620,6 +1632,87 @@ impl<'a> AssemblerARM64<'a> {
         }
         let word: u32 = (base << 22) | (imm << 10) | ((rn as u32) << 5) | (rd as u32);
         dynasm!(self.mc ; .arch aarch64 ; .u32 word);
+    }
+
+    /// `ip0 = base + (index << log2(factor))` via `ADD_rr_shifted`.
+    /// Used when `factor != abs(size)` so the addressing mode cannot scale.
+    fn emit_gc_indexed_scaled_addr(
+        &mut self,
+        base: &RegLoc,
+        index: &RegLoc,
+        factor: i64,
+    ) -> RegLoc {
+        if !matches!(factor, 2 | 4 | 8) {
+            panic!(
+                "aarch64 GcLoadIndexed/GcStoreIndexed scaled factor must be 2, 4, or 8 (got {factor})"
+            );
+        }
+        let shift = factor.trailing_zeros();
+        self.emit_add_rr_shifted(16, base.value, index.value, shift);
+        RegLoc::new(16, false)
+    }
+
+    /// `ip0 = base + ofs`, independent of `index`. ADD_ri when ofs fits
+    /// 0..4095; otherwise materialize ofs in ip0 and ADD_rr.
+    fn emit_gc_indexed_add_base_ofs(&mut self, base: &RegLoc, ofs: i64) {
+        if (0..4096).contains(&ofs) {
+            self.emit_add_ri(16, base.value, ofs as u32);
+        } else {
+            self.emit_mov_imm64(16, ofs);
+            dynasm!(self.mc ; .arch aarch64
+                ; add x16, X(base.value), x16);
+        }
+    }
+
+    /// Native scaled register-offset LDR/STR when `factor == abs(size)`.
+    /// ofs == 0: `[base, index, LSL #k]`. ofs != 0: ADD ip0, base, #ofs
+    /// then `[ip0, index, LSL #k]`.
+    fn emit_gc_indexed_native_scale(
+        &mut self,
+        base: &RegLoc,
+        index: &RegLoc,
+        data: &RegLoc,
+        ofs: i64,
+        size: usize,
+        signed: bool,
+        store: bool,
+    ) {
+        let rn = if ofs == 0 {
+            base.value
+        } else {
+            self.emit_gc_indexed_add_base_ofs(base, ofs);
+            16
+        };
+        self.emit_ldst_rr_scaled(
+            data.value,
+            rn,
+            index.value,
+            size,
+            signed,
+            data.is_xmm,
+            store,
+        );
+    }
+
+    /// Immediate `[ip0, #ofs]` when it fits the existing LDR/STR form;
+    /// otherwise materialize `ofs` in a scratch that is not live.
+    fn emit_gc_indexed_ofs_loc(&mut self, ofs: i64, size: usize, store: bool, live: &[u8]) -> Loc {
+        let fits_unsigned = aarch64_unsigned_ldst_imm_fits(ofs, size);
+        let fits_store_stur = store && (-256..0).contains(&ofs);
+        if fits_unsigned || fits_store_stur {
+            Loc::immed(ofs)
+        } else {
+            let scratch = [17u8, 15]
+                .into_iter()
+                .find(|r| !live.contains(r))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "aarch64 indexed gc access: no scratch for ofs (x16 holds the scaled address; live={live:?})"
+                    )
+                });
+            self.emit_mov_imm64(scratch as u32, ofs);
+            Loc::Reg(RegLoc::new(scratch, false))
+        }
     }
 
     fn emit_cmp_loc_loc(&mut self, loc0: &Loc, loc1: &Loc) {
@@ -3510,7 +3603,8 @@ impl<'a> AssemblerARM64<'a> {
                 self.emit_op_gcstore_regalloc(base, ofs_loc, &val_reg, size);
             }
             // ── aarch64/opassembler.py _emit_op_gc_load_indexed ──
-            // arglocs = [res_loc, base_loc, index_loc, imm(nsize), imm(ofs)]
+            // arglocs = [res_loc, base_loc, index_loc, imm(nsize), imm(ofs), imm(factor)]
+            // Factor is appended so arglocs[0..5] stay the upstream layout.
             // per `consider_gc_load_indexed` in regalloc.rs.
             OpCode::GcLoadIndexedI | OpCode::GcLoadIndexedR | OpCode::GcLoadIndexedF => {
                 if let (Some(Loc::Reg(res)), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
@@ -3536,11 +3630,47 @@ impl<'a> AssemblerARM64<'a> {
                         Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
                         _ => 0,
                     };
-                    self.emit_op_gcload_indexed_regalloc(base, index, res, ofs, nsize);
+                    let factor = match arglocs.get(5) {
+                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                        _ => 1,
+                    };
+                    if factor == 1 {
+                        self.emit_op_gcload_indexed_regalloc(base, index, res, ofs, nsize);
+                    } else {
+                        // Upstream aarch64 keeps factor 1; this backend
+                        // accepts `x86/runner.py` `load_supported_factors`.
+                        let abs_size = nsize.unsigned_abs() as usize;
+                        let signed = nsize < 0;
+                        if factor == abs_size as i64 {
+                            // Shift in the LDR addressing mode so ADD of
+                            // ofs does not sit on the index chain.
+                            self.emit_gc_indexed_native_scale(
+                                base, index, res, ofs, abs_size, signed, false,
+                            );
+                        } else {
+                            let addr = self.emit_gc_indexed_scaled_addr(base, index, factor);
+                            let ofs_loc = if res.is_xmm {
+                                self.emit_gc_indexed_ofs_loc(
+                                    ofs,
+                                    abs_size,
+                                    false,
+                                    &[16, base.value, index.value],
+                                )
+                            } else {
+                                self.emit_gc_indexed_ofs_loc(
+                                    ofs,
+                                    abs_size,
+                                    false,
+                                    &[16, base.value, index.value, res.value],
+                                )
+                            };
+                            self.emit_op_gcload_regalloc(&addr, &ofs_loc, res, nsize);
+                        }
+                    }
                 }
             }
             // ── aarch64/opassembler.py emit_op_gc_store_indexed ──
-            // arglocs = [value_loc, base_loc, index_loc, imm(size), imm(ofs)]
+            // arglocs = [value_loc, base_loc, index_loc, imm(size), imm(ofs), imm(factor)]
             OpCode::GcStoreIndexed => {
                 if let (Some(value_loc), Some(Loc::Reg(base)), Some(Loc::Reg(index))) =
                     (arglocs.first(), arglocs.get(1), arglocs.get(2))
@@ -3555,6 +3685,10 @@ impl<'a> AssemblerARM64<'a> {
                     let ofs = match arglocs.get(4) {
                         Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
                         _ => 0,
+                    };
+                    let factor = match arglocs.get(5) {
+                        Some(Loc::Immed(i) | Loc::ImmedFloat(i)) => i.value,
+                        _ => 1,
                     };
                     // `emit_op_gc_store_indexed` then `_write_to_mem`: upstream
                     // already has `value_loc` in a VFP / core register before it
@@ -3574,30 +3708,65 @@ impl<'a> AssemblerARM64<'a> {
                         }
                         _ => crate::regloc::RegLoc::new(17, false),
                     };
-                    // aarch64/opassembler.py:385-392: combine ofs into ip0 = index + ofs.
-                    // check_imm_arg() in regalloc.py:161 allows 0..4095; for any
-                    // value outside that (including negatives) RPython falls back
-                    // to load(ip0, ofs_loc) + ADD_rr. ip0 = x16 (reserved scratch).
-                    let combined_index = if ofs != 0 {
-                        if (0..4096).contains(&ofs) {
-                            // `opassembler.py:403 ADD_ri(ip0, index, ofs)` is a single
-                            // instruction; dynasm's `add Xd|SP, Xn|SP, #uimm` form rejects a
-                            // dynamic register operand, so encode the word directly
-                            // (`codebuilder.py ADD_ri`).
-                            self.emit_add_ri(16, index.value, ofs as u32);
+                    if factor == 1 {
+                        // aarch64/opassembler.py:385-392: combine ofs into ip0 = index + ofs.
+                        // check_imm_arg() in regalloc.py:161 allows 0..4095; for any
+                        // value outside that (including negatives) RPython falls back
+                        // to load(ip0, ofs_loc) + ADD_rr. ip0 = x16 (reserved scratch).
+                        let combined_index = if ofs != 0 {
+                            if (0..4096).contains(&ofs) {
+                                // `opassembler.py:403 ADD_ri(ip0, index, ofs)` is a single
+                                // instruction; dynasm's `add Xd|SP, Xn|SP, #uimm` form rejects a
+                                // dynamic register operand, so encode the word directly
+                                // (`codebuilder.py ADD_ri`).
+                                self.emit_add_ri(16, index.value, ofs as u32);
+                            } else {
+                                self.emit_mov_imm64(16, ofs);
+                                dynasm!(self.mc ; .arch aarch64
+                                    ; add x16, x16, X(index.value));
+                            }
+                            crate::regloc::RegLoc::new(16, false)
                         } else {
-                            self.emit_mov_imm64(16, ofs);
-                            dynasm!(self.mc ; .arch aarch64
-                                ; add x16, x16, X(index.value));
-                        }
-                        crate::regloc::RegLoc::new(16, false)
+                            *index
+                        };
+                        // aarch64/opassembler.py:393-394:
+                        //   scale = get_scale(size_loc.value)
+                        //   self._write_to_mem(value_loc, base_loc, index_loc, scale)
+                        self.emit_op_gcstore_regalloc(
+                            base,
+                            &Loc::Reg(combined_index),
+                            &val_reg,
+                            size,
+                        );
+                    } else if factor == size as i64 {
+                        // Shift in the STR addressing mode so ADD of ofs
+                        // does not sit on the index chain.
+                        self.emit_gc_indexed_native_scale(
+                            base, index, &val_reg, ofs, size, false, true,
+                        );
                     } else {
-                        *index
-                    };
-                    // aarch64/opassembler.py:393-394:
-                    //   scale = get_scale(size_loc.value)
-                    //   self._write_to_mem(value_loc, base_loc, index_loc, scale)
-                    self.emit_op_gcstore_regalloc(base, &Loc::Reg(combined_index), &val_reg, size);
+                        // `ip0 = base + (index << log2(factor))`, then
+                        // `[ip0, #ofs]`. Upstream aarch64 keeps factor 1;
+                        // this backend accepts `x86/runner.py`
+                        // `load_supported_factors`.
+                        let addr = self.emit_gc_indexed_scaled_addr(base, index, factor);
+                        let ofs_loc = if val_reg.is_xmm {
+                            self.emit_gc_indexed_ofs_loc(
+                                ofs,
+                                size,
+                                true,
+                                &[16, base.value, index.value],
+                            )
+                        } else {
+                            self.emit_gc_indexed_ofs_loc(
+                                ofs,
+                                size,
+                                true,
+                                &[16, val_reg.value, base.value, index.value],
+                            )
+                        };
+                        self.emit_op_gcstore_regalloc(&addr, &ofs_loc, &val_reg, size);
+                    }
                 }
             }
             // ── Control flow ──
