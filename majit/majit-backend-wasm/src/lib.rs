@@ -7269,15 +7269,7 @@ impl majit_backend::Backend for WasmBackend {
             // Own the off-GC block so a later `force` does not dereference
             // a freed frame. Fail args stay in the frame.
             let owner = unsafe {
-                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning(
-                    jf,
-                    tip,
-                    tip_depth,
-                    majit_backend::deadframe::ExitDescr::owned(
-                        fail_descr.clone() as majit_ir::DescrRef
-                    ),
-                    None,
-                )
+                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning(jf, tip, tip_depth)
             };
             DeadFrame::Boxed(WasmFrameData::from_live_frame(
                 tip,

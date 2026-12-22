@@ -13,10 +13,8 @@
 use parking_lot::RwLock;
 use std::sync::OnceLock;
 
-use majit_ir::DescrRef;
-use majit_ir::GcRef;
+use majit_ir::{DescrRef, GcRef};
 
-use crate::deadframe::ExitDescr;
 use crate::jitframe::JitFrame;
 
 /// Concrete data stored in DeadFrame by a backend whose frames live off the
@@ -30,10 +28,10 @@ use crate::jitframe::JitFrame;
 /// and no second structure to describe it: this type is the cast, and the
 /// accessors below are the reads.
 ///
-/// `fail_descr` carries the metainterp class-distinct Arc identity
-/// (ResumeGuardDescr family for guards, DoneWithThisFrame*/
-/// ExitFrameWithExceptionDescrRef for FINISH exits).  FailDescr-trait
-/// operations on the descr go through `DescrRef::as_fail_descr`.
+/// `llmodel.py get_latest_descr` / `_decode_pos` load `deadframe.jf_descr`
+/// on every call (ResumeGuardDescr family for guards, DoneWithThisFrame*/
+/// ExitFrameWithExceptionDescrRef for FINISH exits). This wrapper holds
+/// the frame only — not a copy of that descr.
 pub struct LibcJitFrameDeadFrame {
     /// The frame compiled code returned — the tip of `head`'s `jf_forward`
     /// chain whenever `_check_frame_depth` reallocated on the way.
@@ -48,12 +46,6 @@ pub struct LibcJitFrameDeadFrame {
     /// Number of slots the frame carries. Bounds the index space the
     /// accessors answer for; an index past it reads 0.
     num_slots: usize,
-    /// `jf_descr` cast back through [`ExitDescr::from_cell`] /
-    /// [`ExitDescr::owned`].
-    pub fail_descr: ExitDescr,
-    /// Original `jf_descr` object identity when the exit used an attached
-    /// metainterp descr (`DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef`).
-    pub latest_descr: Option<DescrRef>,
 }
 
 impl std::fmt::Debug for LibcJitFrameDeadFrame {
@@ -61,11 +53,7 @@ impl std::fmt::Debug for LibcJitFrameDeadFrame {
         f.debug_struct("LibcJitFrameDeadFrame")
             .field("num_values", &self.num_slots)
             .field("owns_frame", &self.owned_head.is_some())
-            .field("fail_descr", &self.fail_descr.get().repr())
-            .field(
-                "latest_descr",
-                &self.latest_descr.as_ref().map(|descr| descr.repr()),
-            )
+            .field("fail_descr", &self.latest_fail_descr().repr())
             .finish()
     }
 }
@@ -80,13 +68,7 @@ impl LibcJitFrameDeadFrame {
     /// them; GC links stay for the collector. `tip` is a node of that
     /// chain, and the compiled epilogue has already popped every host
     /// node off the JF shadow stack.
-    pub unsafe fn owning(
-        head: *mut JitFrame,
-        tip: *mut JitFrame,
-        num_slots: usize,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-    ) -> Self {
+    pub unsafe fn owning(head: *mut JitFrame, tip: *mut JitFrame, num_slots: usize) -> Self {
         // Interior refs are only roots while a collector can run. With none
         // installed, publishing the address is a set nothing walks.
         if majit_gc::collector_installed() {
@@ -96,8 +78,6 @@ impl LibcJitFrameDeadFrame {
             tip,
             owned_head: Some(head),
             num_slots,
-            fail_descr,
-            latest_descr,
         }
     }
 
@@ -105,19 +85,34 @@ impl LibcJitFrameDeadFrame {
     ///
     /// # Safety
     /// `frame` must outlive the returned value.
-    pub unsafe fn borrowing(
-        frame: *mut JitFrame,
-        num_slots: usize,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-    ) -> Self {
+    pub unsafe fn borrowing(frame: *mut JitFrame, num_slots: usize) -> Self {
         LibcJitFrameDeadFrame {
             tip: frame,
             owned_head: None,
             num_slots,
-            fail_descr,
-            latest_descr,
         }
+    }
+
+    /// `llmodel.py get_latest_descr` — `jf_descr` of this frame.
+    #[inline]
+    fn latest_descr_word(&self) -> usize {
+        unsafe { crate::llmodel::get_latest_descr(self.tip) }
+    }
+
+    /// Borrowed FailDescr from the immortal `FailDescrCell` `jf_descr` names.
+    ///
+    /// `llmodel.py get_latest_descr` / `FailDescrCell::from_thin_ptr`.
+    #[inline]
+    pub fn latest_fail_descr(&self) -> &dyn crate::FailDescr {
+        crate::deadframe::fail_descr_from_jf_descr_word(self.latest_descr_word())
+    }
+
+    /// The `DescrRef` sitting in that cell (`recover_fail_descr_cell`).
+    ///
+    /// `llmodel.py get_latest_descr`.
+    #[inline]
+    pub fn latest_fail_descr_arc(&self) -> DescrRef {
+        crate::deadframe::fail_descr_arc_from_jf_descr_word(self.latest_descr_word())
     }
 
     /// The frame this deadframe reads through — the tip of the chain the run
@@ -136,15 +131,15 @@ impl LibcJitFrameDeadFrame {
     /// `llmodel.py _decode_pos` — the jitframe slot logical failarg
     /// `index` lives in, or `None` when the descr maps it nowhere.
     ///
-    /// Indices past `rd_locs` fall through to identity slot indexing: FINISH /
-    /// JUMP / execute_token, and the synthetic descrs the runner mints. Guards
-    /// always stamp the real slot. The logical index is decoded before the
-    /// physical frame bound is checked: sparse resume data can have more
-    /// failarg positions than this fallback bound, while a late failarg still
-    /// maps to a valid live frame slot.
+    /// `get_latest_descr` / `_decode_pos` re-read `deadframe.jf_descr` on
+    /// every call. Indices past `rd_locs` fall through to identity slot
+    /// indexing: FINISH / JUMP / execute_token, and the synthetic descrs the
+    /// runner mints. Guards always stamp the real slot. The logical index is
+    /// decoded before the physical frame bound is checked: sparse resume data
+    /// can have more failarg positions than this fallback bound, while a late
+    /// failarg still maps to a valid live frame slot.
     fn slot_of(&self, index: usize) -> Option<usize> {
-        let descr = self.fail_descr.as_fail_descr();
-        let locs = descr.rd_locs();
+        let locs = self.latest_fail_descr().rd_locs();
         if let Some(&pos) = locs.get(index) {
             (pos != 0xFFFF).then_some(pos as usize)
         } else if index < self.num_slots {
@@ -309,17 +304,16 @@ mod tests {
         rd_locs[44] = 28;
         fail_descr.set_rd_locs(rd_locs.into());
 
-        // No frame access is performed: this test isolates `_decode_pos`'s
-        // logical-to-physical ordering. The borrowed null owner is therefore
-        // safe for the lifetime of the deadframe.
-        let frame = unsafe {
-            LibcJitFrameDeadFrame::borrowing(
-                std::ptr::null_mut(),
-                36,
-                ExitDescr::owned(descr),
-                None,
-            )
-        };
+        // `llmodel.py get_latest_descr` / `_decode_pos` load `jf_descr` off
+        // the live frame. Isolate `_decode_pos`'s logical-to-physical
+        // ordering on a real off-GC jitframe whose descr word names `descr`.
+        let frame_ptr = crate::jitframe::alloc_off_gc_jitframe(JitFrame::alloc_size(36));
+        assert!(!frame_ptr.is_null());
+        unsafe {
+            JitFrame::init(frame_ptr, std::ptr::null(), 36);
+            crate::llmodel::set_latest_descr(frame_ptr, majit_ir::descr_instance_ptr(&descr));
+        }
+        let frame = unsafe { LibcJitFrameDeadFrame::borrowing(frame_ptr, 36) };
 
         assert_eq!(frame.slot_of(40), Some(15));
         assert_eq!(frame.slot_of(41), Some(13));
@@ -327,6 +321,9 @@ mod tests {
         assert_eq!(frame.slot_of(43), None);
         assert_eq!(frame.slot_of(44), Some(28));
         assert_eq!(frame.slot_of(45), None);
+
+        drop(frame);
+        unsafe { crate::jitframe::free_off_gc_jitframe(frame_ptr) };
     }
 
     /// A host head forwarded (`jf_forward`) to a type-id-0 non-host

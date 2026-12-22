@@ -3,7 +3,7 @@
 use majit_backend::{Backend, JitCellToken};
 use majit_backend_cranelift::CraneliftBackend;
 use majit_ir::test_support::{RecordedTrace, Trace};
-use majit_ir::{DescrRef, InputArgRc, OpCode, OpRef, Type, Value};
+use majit_ir::{InputArgRc, OpCode, OpRef, Type, Value};
 
 fn signext(value: i64, numbytes: i64) -> i64 {
     let shift = 64 - numbytes * 8;
@@ -14,15 +14,14 @@ fn inputargs_view(trace: &RecordedTrace) -> Vec<InputArgRc> {
     trace.inputargs.clone()
 }
 
-fn make_descr(_index: u32) -> DescrRef {
-    majit_backend::make_resume_guard_descr_typed(Vec::new())
-}
-
 fn compiled_signext(backend: &CraneliftBackend, token_id: u64, numbytes: i64, value: i64) -> i64 {
     let mut rec = Trace::new();
     let i0 = rec.record_input_arg(Type::Int);
     let result = rec.record_op(OpCode::IntSignext, &[i0, OpRef::const_int(numbytes)]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(
+        &[result],
+        majit_ir::descr::make_finish_descr(0, vec![Type::Int]),
+    );
     let trace = rec.get_trace();
     let token = JitCellToken::new(token_id as i64);
     backend

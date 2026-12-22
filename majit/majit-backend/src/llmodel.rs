@@ -76,7 +76,7 @@ fn decode_rd_loc_slot_from_locs(locs: &[u16], index: usize, locs_empty: bool) ->
 ///
 /// Upstream `_decode_pos` is a method on `AbstractLLCPU` and fetches the
 /// descr itself through `get_latest_descr(deadframe)`; here the descr is
-/// passed in, because the deadframe types that hold one are the callers.
+/// passed in after that load.
 #[inline]
 pub fn decode_rd_loc_slot(descr: &dyn FailDescr, index: usize) -> Option<usize> {
     let locs = descr.rd_locs();
@@ -97,9 +97,9 @@ pub fn decode_rd_loc_slot(descr: &dyn FailDescr, index: usize) -> Option<usize> 
 /// which first calls `_decode_pos(deadframe, index)` to translate
 /// `index` through `rd_locs[]` — is a method on the deadframe
 /// types instead ([`crate::deadframe`], [`crate::libc_deadframe`]),
-/// because it needs the descr that `_decode_pos` reaches through
-/// `get_latest_descr(deadframe)` and a free function keyed on a
-/// bare frame pointer has no way to get one.
+/// because those types re-read `jf_descr` through `get_latest_descr`
+/// (`llmodel.py get_latest_descr` / `_decode_pos`) and a free function
+/// keyed on a bare frame pointer does not.
 ///
 /// # Safety
 /// `ptr` must point to a valid JitFrame with at least `slot + 1`
@@ -358,15 +358,12 @@ pub fn fail_arg_source_from_frame_with_locs<'a>(
     n: usize,
 ) -> Option<FailArgSource<'a>> {
     if let Some(jf) = frame.as_jitframe() {
-        if let Some(root) = jf.shadow_root() {
-            Some(FailArgSource::from_held_root_locs(root, descr, rd_locs, n))
-        } else {
-            Some(FailArgSource::from_libc_jitframe_locs(
-                jf.jf_gcref().0 as *const JitFrame,
-                rd_locs,
-                n,
-            ))
-        }
+        Some(FailArgSource::from_held_root_locs(
+            jf.shadow_root(),
+            descr,
+            rd_locs,
+            n,
+        ))
     } else {
         frame.as_libc_jitframe().map(|libc| {
             FailArgSource::from_libc_jitframe_locs(libc.frame_addr() as *const JitFrame, rd_locs, n)

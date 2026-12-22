@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// rpython/jit/backend/x86/runner.py AbstractX86CPU.
 use std::sync::atomic::Ordering;
 
-use majit_backend::deadframe::{ExitDescr, JitFrameDeadFrame};
+use majit_backend::deadframe::JitFrameDeadFrame;
 use majit_backend::jitframe::{
     HostHeapGc, JitframeDescrFacts, check_jitframe_descr, jitframe_facts_at_cpu_init,
     jitframe_is_gc_object, jitframe_write_barrier, malloc_entry_jitframe,
@@ -2496,6 +2496,13 @@ impl DynasmBackend {
         self.assembler_debug.loop_run_counters_len()
     }
 
+    /// The attached `DoneWithThisFrame*` Arc for `tp`, if present.
+    /// CALL_ASSEMBLER tests stamp this onto the callee FINISH so
+    /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`.
+    pub fn attached_done_with_this_frame_descr(&self, tp: Type) -> Option<majit_ir::DescrRef> {
+        self.descr_attachments.read().done_with_this_frame_descr(tp)
+    }
+
     /// Test helper: attach synthetic per-cpu `DoneWithThisFrame*` +
     /// `ExitFrameWithExceptionDescrRef` descrs, mirroring the state
     /// `MetaInterpStaticData.attach_descrs_to_cpu(cpu)` leaves the
@@ -2970,7 +2977,10 @@ impl DynasmBackend {
 
     /// `llmodel.py get_latest_descr`: cast `jf_descr` through
     /// `AbstractDescr.show`. The word is a [`majit_ir::FailDescrCell`]
-    /// address for both guard cells and the cpu-attached singletons,
+    /// address (`get_gcref_from_faildescr` / `AbstractDescr.hide`):
+    /// per-emission guard cells, and `descr_instance_ptr` of the FINISH
+    /// op's own descr. Production FINISH descrs are the cpu-attached
+    /// singletons; a non-attached final descr recovers the same way.
     /// `propagate_exception_descr` included: its `handle_fail` reads
     /// `grab_exc_value` off the deadframe (`compile.py`
     /// `PropagateExceptionDescr`).
@@ -3197,20 +3207,6 @@ impl DynasmBackend {
     /// host frame is owned, and its chain freed, by the deadframe.
     fn deadframe_from_run(&self, _token: &JitCellToken, ran: RanFrame) -> DeadFrame {
         let tip = ran.live_tip();
-        let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
-        let descr = self.find_descr_by_ptr(jf_descr_raw);
-        let descr_fd = descr.as_fail_descr();
-
-        if crate::majit_log_enabled() {
-            eprintln!(
-                "[dynasm] descr: descr=0x{:x} finish={} types={} rd_locs={:?}",
-                descr_fd as *const dyn FailDescr as *const () as usize,
-                descr_fd.is_finish(),
-                descr_fd.fail_arg_types().len(),
-                descr_fd.rd_locs()
-            );
-        }
-
         let RanFrame {
             head,
             tip: _,
@@ -3218,20 +3214,42 @@ impl DynasmBackend {
             _ll_frame,
         } = ran;
         if gc_object {
+            if crate::majit_log_enabled() {
+                let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
+                let descr = self.find_descr_by_ptr(jf_descr_raw);
+                let descr_fd = descr.as_fail_descr();
+                eprintln!(
+                    "[dynasm] descr: descr=0x{:x} finish={} types={} rd_locs={:?}",
+                    descr_fd as *const dyn FailDescr as *const () as usize,
+                    descr_fd.is_finish(),
+                    descr_fd.fail_arg_types().len(),
+                    descr_fd.rd_locs()
+                );
+            }
             let root = _ll_frame
                 .expect("a collector jitframe return must carry its live root")
                 .into_shadow_root();
             debug_assert_eq!(root.get().0, tip as usize);
-            DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root, descr, None))
+            DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root))
         } else {
             debug_assert!(_ll_frame.is_none());
+            if crate::majit_log_enabled() {
+                let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
+                let descr = self.find_descr_by_ptr(jf_descr_raw);
+                let descr_fd = descr.as_fail_descr();
+                eprintln!(
+                    "[dynasm] descr: descr=0x{:x} finish={} types={} rd_locs={:?}",
+                    descr_fd as *const dyn FailDescr as *const () as usize,
+                    descr_fd.is_finish(),
+                    descr_fd.fail_arg_types().len(),
+                    descr_fd.rd_locs()
+                );
+            }
             // The bound is the returned frame's own `jf_frame` length:
             // `_check_frame_depth` may have reallocated a deeper tip than the
             // `num_slots` the entry frame was built with.
             let num_slots = unsafe { JitFrame::frame_length(tip) } as usize;
-            DeadFrame::LibcJitFrame(unsafe {
-                LibcJitFrameDeadFrame::owning(head, tip, num_slots, descr, None)
-            })
+            DeadFrame::LibcJitFrame(unsafe { LibcJitFrameDeadFrame::owning(head, tip, num_slots) })
         }
     }
 
@@ -3330,13 +3348,8 @@ impl DynasmBackend {
     /// `handle_fail`. One [`ShadowRoot`] covers the jitframe until the
     /// [`DeadFrame`] drops.
     #[inline]
-    fn raw_entry_deadframe_from_root_with_descr(
-        &self,
-        root: ShadowRoot,
-        jf_descr_raw: usize,
-    ) -> DeadFrame {
-        let descr = self.find_descr_by_ptr(jf_descr_raw);
-        DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root, descr, None))
+    fn raw_entry_deadframe_from_root(&self, root: ShadowRoot) -> DeadFrame {
+        DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root))
     }
 
     /// `jf_descr` equals the `DoneWithThisFrameDescrInt` cell
@@ -4165,7 +4178,7 @@ impl Backend for DynasmBackend {
         if raw.gc_object {
             let root = ShadowRoot::new(GcRef(raw.returned as usize));
             debug_assert_eq!(root.get().0, raw.returned as usize);
-            Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
+            Err(self.raw_entry_deadframe_from_root(root))
         } else {
             let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
             Err(self.raw_entry_deadframe(token, ran))
@@ -4211,7 +4224,7 @@ impl Backend for DynasmBackend {
         if raw.gc_object {
             let root = ShadowRoot::new(GcRef(raw.returned as usize));
             debug_assert_eq!(root.get().0, raw.returned as usize);
-            Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
+            Err(self.raw_entry_deadframe_from_root(root))
         } else {
             let ran = ran_frame_from_func_return(raw.head, raw.returned, self.facts());
             Err(self.raw_entry_deadframe(token, ran))
@@ -4339,8 +4352,8 @@ impl Backend for DynasmBackend {
 
     fn get_latest_descr<'a>(&self, frame: &'a DeadFrame) -> &'a dyn FailDescr {
         match frame {
-            DeadFrame::JitFrame(data) => data.fail_descr.as_fail_descr(),
-            DeadFrame::LibcJitFrame(data) => data.fail_descr.as_fail_descr(),
+            DeadFrame::JitFrame(data) => data.latest_fail_descr(),
+            DeadFrame::LibcJitFrame(data) => data.latest_fail_descr(),
             DeadFrame::Boxed(_) => panic!("dynasm deadframe is a jitframe"),
         }
     }
@@ -4354,30 +4367,21 @@ impl Backend for DynasmBackend {
         assert_ne!(force_descr, 0, "force: jf_force_descr is null");
         unsafe { (*frame).jf_descr = force_descr };
 
-        let descr = self.fail_descr_arc_from_addr(force_descr);
-        let num_slots = descr
-            .as_fail_descr()
-            .expect("force descriptor must implement FailDescr")
-            .fail_arg_types()
-            .len();
         // `llmodel.py force` casts the resolved frame to a GCREF and
         // returns it — the forced frame IS the deadframe, and it belongs to
         // the compiled run that is still executing, so this deadframe borrows
-        // it rather than taking the chain over.
+        // it rather than taking the chain over. `jf_descr` already holds
+        // `jf_force_descr`; GC readers load it at `get_latest_descr` time.
         if jitframe_is_gc_managed() {
-            Some(DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(
-                GcRef(frame as usize),
-                ExitDescr::owned(descr),
-                None,
-            )))
+            Some(DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(GcRef(
+                frame as usize,
+            ))))
         } else {
+            // `jf_descr = jf_force_descr` is already written above;
+            // `llmodel.py get_latest_descr` loads it at read time.
+            let num_slots = unsafe { JitFrame::frame_length(frame) } as usize;
             Some(DeadFrame::LibcJitFrame(unsafe {
-                LibcJitFrameDeadFrame::borrowing(
-                    frame,
-                    num_slots,
-                    majit_backend::deadframe::ExitDescr::owned(descr),
-                    None,
-                )
+                LibcJitFrameDeadFrame::borrowing(frame, num_slots)
             }))
         }
     }
@@ -4392,8 +4396,8 @@ impl Backend for DynasmBackend {
 
     fn get_latest_descr_arc(&self, frame: &DeadFrame) -> Arc<dyn majit_ir::Descr> {
         match frame {
-            DeadFrame::JitFrame(data) => data.fail_descr.to_arc(),
-            DeadFrame::LibcJitFrame(data) => data.fail_descr.to_arc(),
+            DeadFrame::JitFrame(data) => data.latest_fail_descr_arc(),
+            DeadFrame::LibcJitFrame(data) => data.latest_fail_descr_arc(),
             DeadFrame::Boxed(_) => panic!("dynasm deadframe is a jitframe"),
         }
     }
@@ -5293,6 +5297,15 @@ mod tests {
             .collect();
         let op = Op::new(opcode, &bx);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
+        if opcode == OpCode::Finish {
+            let types: Vec<Type> = args
+                .iter()
+                .filter_map(|a| a.ty())
+                .filter(|t| *t != Type::Void)
+                .collect();
+            op.set_fail_arg_types(types.clone());
+            op.setdescr(majit_ir::descr::make_finish_descr(0, types));
+        }
         OpRc::new(op)
     }
 
@@ -5501,11 +5514,6 @@ mod tests {
     fn compile_loop_records_token_inputarg_types() {
         let arena = CompileArena::new();
         let backend = DynasmBackend::new();
-        // `compile.py make_and_attach_done_descrs` parity:
-        // FINISH emission stamps the cpu-attached singleton Arc into
-        // `compiled.fail_descrs`; without attachment the backend has
-        // nothing to push.  Production reaches this state through
-        // `MetaInterp::new`; backend-only tests must invoke this helper.
         backend.attach_default_test_descrs();
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         // Match the typed `InputArg{Ref,Int}` boxes registered by the
@@ -5686,13 +5694,15 @@ mod tests {
                 }
             });
             assert_eq!(jf.jf_gcref(), forwarded);
-            assert!(!backend.get_latest_descr(&frame).is_finish());
 
             majit_gc::shadow_stack::walk_roots(|root| {
                 if *root == forwarded {
                     *root = original;
                 }
             });
+            // `llmodel.py get_latest_descr` loads `jf_descr` through the
+            // current root. The forwarded address above is not a jitframe.
+            assert!(!backend.get_latest_descr(&frame).is_finish());
         }
         drop(frame);
         assert_eq!(walked_root_count(), baseline);
@@ -7031,6 +7041,11 @@ mod tests {
                 &arena,
             ),
         ];
+        ops.last().unwrap().setdescr(
+            backend
+                .attached_done_with_this_frame_descr(Type::Ref)
+                .expect("raw done-ref uses attached DoneWithThisFrameDescrRef"),
+        );
         let token = JitCellToken::new(1618);
         rebind_trace_arg_boxes(&inputargs, &ops);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();

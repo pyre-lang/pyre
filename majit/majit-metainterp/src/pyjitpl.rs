@@ -35373,6 +35373,27 @@ mod tests {
         meta.backend
             .set_next_frame_value_count_fn(meta.active_frame_value_count_fn());
         let ops_rc: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
+        for op in &ops_rc {
+            if op.opcode != OpCode::Finish || op.getdescr().is_some() {
+                continue;
+            }
+            let mut types = op.get_fail_arg_types_copy();
+            if types.is_empty() {
+                types = op
+                    .args_slice()
+                    .iter()
+                    .map(|a| a.type_())
+                    .filter(|t| *t != Type::Void)
+                    .collect();
+            }
+            // `pyjitpl.py compile_done_with_this_frame`: FINISH carries the
+            // attached `DoneWithThisFrameDescr*` singleton.
+            let descr = meta
+                .staticdata
+                .done_with_this_frame_descr_from_types(&types)
+                .expect("test FINISH uses MetaInterp attached DoneWithThisFrameDescr*");
+            op.setdescr(descr);
+        }
         rebind_trace_arg_boxes(inputargs, &ops_rc);
         meta.backend
             .compile_loop(inputargs, &ops_rc, &token)

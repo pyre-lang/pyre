@@ -1698,6 +1698,23 @@ impl DeadFrame {
             DeadFrame::JitFrame(_) | DeadFrame::LibcJitFrame(_) => None,
         }
     }
+
+    /// Consume this deadframe. The `JitFrame` arm is the owner-root pop
+    /// (`shadowstack.py pop_stack`) and is meant to inline at
+    /// `warmstate.py execute_assembler`; `LibcJitFrame` and `Boxed` are cold.
+    #[inline(always)]
+    pub fn drop_inlined(self) {
+        match self {
+            DeadFrame::JitFrame(_jf) => {}
+            other => drop_deadframe_cold(other),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_deadframe_cold(frame: DeadFrame) {
+    drop(frame);
 }
 
 /// `compile.py` `make_and_attach_done_descrs` + `pyjitpl.py`
@@ -1802,6 +1819,20 @@ impl CpuDescrAttachments {
     #[inline]
     pub fn descr_ptrs(&self) -> AttachedDescrPtrs {
         self.cached_ptrs
+    }
+
+    /// The attached `DoneWithThisFrame*` Arc for `tp`, if
+    /// `compile.py make_and_attach_done_descrs` has published it.
+    /// CALL_ASSEMBLER callees stamp this onto FINISH so
+    /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`
+    /// (`AbstractDescr.hide` / `get_gcref_from_faildescr`).
+    pub fn done_with_this_frame_descr(&self, tp: Type) -> Option<majit_ir::DescrRef> {
+        match tp {
+            Type::Void => self.done_with_this_frame_descr_void.clone(),
+            Type::Int => self.done_with_this_frame_descr_int.clone(),
+            Type::Ref => self.done_with_this_frame_descr_ref.clone(),
+            Type::Float => self.done_with_this_frame_descr_float.clone(),
+        }
     }
 
     /// Rebuild [`Self::cached_ptrs`] after a slot assignment.
@@ -3035,7 +3066,8 @@ pub trait Backend: Send {
     /// the deadframe.
     ///
     /// This default goes through [`Backend::execute_token`], so a nursery
-    /// frame has already taken the owner-root slot in `JitFrameDeadFrame::new`.
+    /// frame has already taken the owner-root slot in
+    /// [`deadframe::JitFrameDeadFrame::from_shadow_root`].
     /// Dropping that slot runs `release_owner_root`, which can allocate, so
     /// the result stays rooted across `drop(frame)`. A backend that can read
     /// `jf_descr` and the result word before building that deadframe overrides

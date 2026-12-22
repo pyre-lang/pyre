@@ -9378,9 +9378,8 @@ mod pendingfields_tests {
 mod deadframe_owner_tests {
     use super::*;
     use majit_backend::FailArgSource;
-    use majit_backend::deadframe::{ExitDescr, JitFrameDeadFrame};
+    use majit_backend::deadframe::JitFrameDeadFrame;
     use majit_backend::jitframe::{JitFrame, alloc_off_gc_jitframe, free_off_gc_jitframe};
-    use majit_ir::descr::SimpleSizeDescr;
     use majit_ir::{SimpleFailDescr, Type};
 
     struct NoAlloc;
@@ -9414,11 +9413,8 @@ mod deadframe_owner_tests {
         let depth0 = majit_gc::shadow_stack::depth();
         let baseline_resume = majit_gc::shadow_stack::resume_ref_roots_depth();
         let descr = SimpleFailDescr::new(0, vec![Type::Int]);
-        let size: majit_ir::DescrRef = Arc::new(SimpleSizeDescr::new(0, 8, 0));
         let deadframe = majit_backend::DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(
             ShadowRoot::new(GcRef(from as usize)),
-            ExitDescr::owned(size),
-            None,
         ));
         assert_eq!(walked_owner_count(), baseline_owners + 1);
         assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
@@ -9427,8 +9423,7 @@ mod deadframe_owner_tests {
             let root = deadframe
                 .as_jitframe()
                 .expect("JitFrame deadframe")
-                .shadow_root()
-                .expect("owner slot");
+                .shadow_root();
             let source = FailArgSource::from_held_root(root, &descr, 1);
             let alloc = NoAlloc;
             let mut reader = ResumeDataDirectReader::new(&[0, 0], &[], &[], source, None, &alloc);

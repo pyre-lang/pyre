@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 ///   guard_true(i2)  [fail_args: i1]
 ///   jump(i1)        → label
 ///   finish(i1)      [on guard failure]
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use majit_backend::{Backend, JitCellToken, STATUS_TYPE_MASK, make_resume_guard_descr_typed};
 use majit_ir::{
@@ -1573,4 +1573,40 @@ fn gc_store_indexed_const_float_survives_ip0_index_combine() {
     assert_eq!(stored, 1.0, "ConstFloat 1.0 must land at base + index + 8");
     assert_eq!(storage[23], 0xA5);
     assert_eq!(storage[32], 0xA5);
+}
+
+/// `runner_test.py` compiles FINISH with a plain `BasicFinalDescr` and no
+/// cpu-attached singletons. `x86/assembler.py genop_finish` stores
+/// `get_gcref_from_faildescr(op.getdescr())` (`AbstractDescr.hide`).
+#[test]
+fn finish_plain_final_descr_without_attached_singletons() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let backend = DynasmBackend::new();
+    // finish_setup installs propagate_exception_descr before setup_once; the done-with-this-frame singletons stay unattached on purpose.
+    let propagate: majit_ir::DescrRef = Arc::new(majit_backend::PropagateExceptionDescr::new());
+    <DynasmBackend as Backend>::set_propagate_exception_descr(&backend, propagate);
+    let descr = majit_ir::descr::make_finish_descr(0, vec![Type::Int]);
+    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+    let i0 = inputargs[0].opref();
+    let add = Op::new(OpCode::IntAdd, &[rb(i0), rb(OpRef::const_int(1))]);
+    add.pos().set(OpRef::int_op(1));
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
+    finish.pos().set(OpRef::void_op(2));
+    finish.set_fail_arg_types(vec![Type::Int]);
+    finish.setfailargs(vec![rb(OpRef::int_op(1))].into());
+    finish.setdescr(Arc::clone(&descr));
+    let ops = vec![OpRc::new(add), OpRc::new(finish)];
+    common::rebind_trace_arg_boxes(&inputargs, &ops);
+    let token = JitCellToken::new(1_600_001);
+    backend
+        .compile_loop(&inputargs, &ops, &token)
+        .expect("compilation should succeed");
+    let frame = backend.execute_token(&token, &[Value::Int(41)]);
+    assert!(
+        Arc::ptr_eq(&backend.get_latest_descr_arc(&frame), &descr),
+        "get_latest_descr must be the FINISH op's own descr"
+    );
+    assert_eq!(backend.get_int_value(&frame, 0), 42);
 }

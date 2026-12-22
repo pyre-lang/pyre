@@ -601,6 +601,11 @@ fn raw_done_success_leaves_root_counts_unchanged() {
     let cpu = CollectorBackend::new();
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::const_int(42))]);
     finish.pos().set(OpRef::void_op(0));
+    finish.setdescr(
+        cpu.backend
+            .attached_done_with_this_frame_descr(Type::Int)
+            .expect("raw done int uses attached DoneWithThisFrameDescrInt"),
+    );
     let ops: Vec<OpRc> = vec![finish].into_iter().map(OpRc::new).collect();
     let token = JitCellToken::new(5101);
     common::rebind_trace_arg_boxes(&[], &ops);

@@ -1365,42 +1365,14 @@ impl<'a> AssemblerARM64<'a> {
         Arc::as_ptr(&self.cpu_handle) as *const () as i64
     }
 
-    /// `compile.py:665-674` parity: attach the six metainterp descrs on
-    /// the emission side.  Mirrors `self.cpu.done_with_this_frame_descr_*`
-    /// reads in `rpython/jit/backend/aarch64/assembler.py`.  Reads from
-    /// the live `cpu_handle` snapshot so the raw pointer baked into
-    /// `JF_DESCR_OFS` and the Arc returned by
-    /// `done_with_this_frame_descr_arc_for_type` resolve to the same
-    /// metainterp singleton.
+    /// `compile.py make_and_attach_done_descrs` parity: the attached
+    /// `done_with_this_frame_descr_*` cell used by CALL_ASSEMBLER
+    /// `_call_assembler_check_descr`.
     fn done_with_this_frame_descr_ptr_for_type(&self, tp: Type) -> i64 {
         self.cpu_handle
             .read()
             .descr_ptrs()
             .done_with_this_frame_descr_ptr_for_type(tp) as i64
-    }
-
-    /// `compile.py:665-674` `make_and_attach_done_descrs` Arc lookup —
-    /// returns the metainterp `DoneWithThisFrameDescr*` Arc the
-    /// optimizer attached for the given result type.  Used to stamp
-    /// `meta_descr` on backend FINISH descrs so trait forwarding routes
-    /// `is_finish` / `fail_arg_types` through the metainterp class
-    /// hierarchy (`compile.py:624 final_descr=True`).
-    fn done_with_this_frame_descr_arc_for_type(&self, tp: Type) -> Option<majit_ir::DescrRef> {
-        let attachments = self.cpu_handle.read();
-        match tp {
-            Type::Void => attachments.done_with_this_frame_descr_void.clone(),
-            Type::Int => attachments.done_with_this_frame_descr_int.clone(),
-            Type::Ref => attachments.done_with_this_frame_descr_ref.clone(),
-            Type::Float => attachments.done_with_this_frame_descr_float.clone(),
-        }
-    }
-
-    /// `compile.py:658` parity: `self.cpu.exit_frame_with_exception_descr_ref`.
-    fn exit_frame_with_exception_descr_ref_ptr(&self) -> i64 {
-        self.cpu_handle
-            .read()
-            .descr_ptrs()
-            .exit_frame_with_exception_descr_ref as i64
     }
 
     /// `pyjitpl.py` parity: `self.cpu.propagate_exception_descr`.
@@ -3736,47 +3708,21 @@ impl<'a> AssemblerARM64<'a> {
                 }
             }
             OpCode::Finish => {
-                // RPython: genop_finish stores result at jf_frame[0] (base_ofs),
-                // writes descr ptr to jf_descr, then calls _call_footer.
-                // arglocs[0] = result location (if any)
+                // x86/assembler.py `genop_finish`: store the result at
+                // `jf_frame[0]` (`base_ofs`), write
+                // `get_gcref_from_faildescr(op.getdescr())` into `jf_descr`
+                // (`AbstractDescr.hide` of this FINISH op's own descr), then
+                // `_call_footer`. arglocs[0] is the result location when present.
                 let fail_arg_types = self.infer_fail_arg_types(op, Some(op_index));
                 let result_type = if fail_arg_types.is_empty() {
                     Type::Void
                 } else {
                     fail_arg_types[0]
                 };
-                // `compile.py` ExitFrameWithExceptionDescrRef identity:
-                // route to the metainterp `exit_frame_with_exception_descr_ref`
-                // when the FINISH was emitted for
-                // `pyjitpl.py compile_exit_frame_with_exception`.
-                // SAFETY: op's descr is not set or cleared while this view lives.
-                let is_exit_exc =
-                    unsafe { op.with_fail_descr(|fd| fd.is_exit_frame_with_exception()) }
-                        .unwrap_or(false);
-                let global_descr_ptr = if is_exit_exc {
-                    self.exit_frame_with_exception_descr_ref_ptr()
-                } else {
-                    self.done_with_this_frame_descr_ptr_for_type(result_type)
-                };
-                // FINISH op exit (DoneWithThisFrame* / ExitFrameWithExceptionDescr).
-                // `compile.py` skips these — not a `ResumeDescr`.
-                // Singleton-direct push: machine code bakes the singleton
-                // ptr into jf_descr, and runner.rs::find_descr_by_ptr
-                // short-circuits FINISH/Exit/Propagate to the cpu-attached
-                // singleton before consulting the registry (see x86
-                // counterpart for full rationale).
-                let descr: majit_ir::DescrRef = if is_exit_exc {
-                    self.cpu_handle
-                        .read()
-                        .exit_frame_with_exception_descr_ref
-                        .clone()
-                } else {
-                    self.done_with_this_frame_descr_arc_for_type(result_type)
-                }
-                .expect(
-                    "FINISH emission requires cpu-attached singleton — \
-                     call `attach_default_test_descrs` or use `MetaInterp::new`",
-                );
+                let descr = op
+                    .getdescr()
+                    .expect("genop_finish: FINISH always carries a descr (`op.getdescr`)");
+                let descr_ptr = majit_ir::descr_instance_ptr(&descr);
 
                 // Store result to jf_frame[0]
                 if let Some(result) = arglocs.first() {
@@ -3788,8 +3734,9 @@ impl<'a> AssemblerARM64<'a> {
                     self.regalloc_mov(result, &slot0);
                 }
 
-                // Store descr ptr to jf_descr.
-                self.emit_mov_imm64(0, global_descr_ptr);
+                // `get_gcref_from_faildescr` / `AbstractDescr.hide`: the word
+                // baked into `jf_descr` is this op's descr cell.
+                self.emit_mov_imm64(0, descr_ptr as i64);
                 dynasm!(self.mc ; .arch aarch64 ; str x0, [x29, JF_DESCR_OFS as u32]);
 
                 if result_type == Type::Ref {
@@ -3806,12 +3753,7 @@ impl<'a> AssemblerARM64<'a> {
                 }
 
                 self._call_footer();
-                // Singleton: jf_descr bakes the cpu-attached `global_descr_ptr`,
-                // not the cell pointer.  `handle_fail_done_with_this_frame`
-                // and `handle_fail_exit_frame_with_exception` match by
-                // ptr-equality on the singleton, so the cell only carries
-                // the keep-alive identity for `clt.asmmemmgr_gcreftracers`.
-                self.fail_descrs.push(descr.clone());
+                self.fail_descrs.push(descr);
             }
             OpCode::Label => {
                 let label = self.mc.new_dynamic_label();
@@ -7900,6 +7842,22 @@ mod tests {
     use crate::runner::DynasmBackend;
     use dynasmrt::{DynasmApi, dynasm};
 
+    fn stamp_finish_descr(op: &Op) {
+        if op.opcode != OpCode::Finish || op.getdescr().is_some() {
+            return;
+        }
+        let mut types = op.get_fail_arg_types_copy();
+        if types.is_empty() {
+            types = op
+                .args_slice()
+                .iter()
+                .map(|a| a.type_())
+                .filter(|t| *t != Type::Void)
+                .collect();
+        }
+        op.setdescr(majit_ir::descr::make_finish_descr(0, types));
+    }
+
     #[test]
     fn failure_recovery_stubs_skip_vfp_when_withfloats_is_false() {
         let arena = majit_backend::AsmMemoryManager::new(Arc::new(
@@ -7972,6 +7930,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(0));
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
         let token = JitCellToken::new(530);
         let rebind_ops_1 = [OpRc::new(finish)];
         rebind_trace_arg_boxes(&[], &rebind_ops_1);
@@ -8051,6 +8010,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(1));
         finish.set_fail_arg_types(vec![Type::Ref]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
 
         let token = JitCellToken::new(517);
         let rebind_ops_2 = [malloc, OpRc::new(finish)];
@@ -8094,6 +8054,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(2));
         finish.set_fail_arg_types(vec![Type::Float]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
 
         let token = JitCellToken::new(522);
         let rebind_ops_3 = [add, OpRc::new(finish)];
@@ -8174,6 +8135,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(3));
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
 
         let ops = vec![word, armed, guard, OpRc::new(finish)];
         rebind_trace_arg_boxes(&[], &ops);
@@ -8241,6 +8203,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(4));
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
 
         let target_token = JitCellToken::new(520);
         let rebind_ops_4 = [OpRc::new(label), word, armed, guard, OpRc::new(finish)];
@@ -8437,6 +8400,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(3));
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
+        stamp_finish_descr(&finish);
 
         let token = JitCellToken::new(trace_id as i64);
         let rebind_ops_7 = [OpRc::new(barrier), OpRc::new(finish)];

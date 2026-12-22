@@ -2027,6 +2027,8 @@ fn finish_of(result: OpRef, ty: Type, pos: u32, arena: &CompileArena) -> Op {
     op.pos().set(OpRef::void_op(pos));
     op.set_fail_arg_types(vec![ty]);
     op.setfailargs(vec![rb(result)].into());
+    // `x86/assembler.py genop_finish`: FINISH always carries `op.getdescr`.
+    op.setdescr(majit_ir::descr::make_finish_descr(0, vec![ty]));
     op
 }
 
@@ -2478,6 +2480,11 @@ fn compile_identity_loop(
     let inputargs = vec![InputArg::from_type_rc(ty, 0)];
     let i0 = inputargs[0].opref();
     let ops = vec![OpRc::new(finish_of(i0, ty, 1, arena))];
+    if let Some(descr) = backend.attached_done_with_this_frame_descr(ty) {
+        // `_call_assembler_check_descr` CMP against the attached
+        // `DoneWithThisFrame*` cell (`get_gcref_from_faildescr`).
+        ops[0].setdescr(descr);
+    }
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
@@ -2620,6 +2627,11 @@ fn compile_call_assembler_force_callee(
         OpRc::new(call),
         OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, arena)),
     ];
+    if let Some(descr) = backend.attached_done_with_this_frame_descr(Type::Int) {
+        // `_call_assembler_check_descr` CMP against the attached
+        // `DoneWithThisFrame*` cell (`get_gcref_from_faildescr`).
+        ops[1].setdescr(descr);
+    }
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)

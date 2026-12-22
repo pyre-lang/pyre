@@ -9037,7 +9037,7 @@ impl<S: JitState> JitDriver<S> {
         // `ExitDescr::to_arc` is the non-plain path that still needs a
         // shared hold.
         let fd = self.meta_shared.backend().get_latest_descr(&frame);
-        if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
+        let control = if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
             // `compile.py ResumeGuardDescr.handle_fail` has one body for
             // every driver, with or without a virtualizable or `vable_token`.
             // Forced / Exc / Copied / Finish / Propagate are the only descrs
@@ -9063,7 +9063,7 @@ impl<S: JitState> JitDriver<S> {
                 };
                 Self::restore_trace_vable_ptr_at(self.recording_attempt_ptr(), saved);
             }
-            return self.handle_fail(
+            self.handle_fail(
                 &frame,
                 green_key,
                 target_pc,
@@ -9072,20 +9072,23 @@ impl<S: JitState> JitDriver<S> {
                 compiled_meta,
                 jitdriver_sd,
                 rgd,
+            )
+        } else {
+            return self.dispatch_handle_fail_control_fallback(
+                green_key,
+                target_pc,
+                state,
+                env,
+                frame,
+                compiled_meta,
+                vable,
+                selected_dispatch_key,
+                portal_rca,
+                saved_vable_ptr,
             );
-        }
-        self.dispatch_handle_fail_control_fallback(
-            green_key,
-            target_pc,
-            state,
-            env,
-            frame,
-            compiled_meta,
-            vable,
-            selected_dispatch_key,
-            portal_rca,
-            saved_vable_ptr,
-        )
+        };
+        frame.drop_inlined();
+        control
     }
 
     #[cold]
