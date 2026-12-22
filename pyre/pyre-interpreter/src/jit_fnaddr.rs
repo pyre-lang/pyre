@@ -2574,15 +2574,15 @@ pub fn is_pyframe_operand_stack_accessor(addr: usize) -> bool {
     use std::sync::OnceLock;
     static ACCESSOR_ADDRS: OnceLock<Vec<i64>> = OnceLock::new();
     let addrs = ACCESSOR_ADDRS.get_or_init(|| {
-        jit_trace_fnaddrs()
-            .into_iter()
+        jit_trace_fnaddr_rows()
+            .iter()
             .filter(|(path, _)| {
                 path.ends_with("::PyFrame::pop")
                     || path.ends_with("::PyFrame::push")
                     || path.ends_with("::PyFrame::peek")
                     || path.ends_with("::PyFrame::peek_at")
             })
-            .map(|(_, fnaddr)| fnaddr)
+            .map(|(_, fnaddr)| *fnaddr)
             .collect()
     });
     addrs.contains(&(addr as i64))
@@ -2622,8 +2622,8 @@ pub fn is_list_write_barrier(addr: usize) -> bool {
     use std::sync::OnceLock;
     static BARRIER_ADDRS: OnceLock<Vec<i64>> = OnceLock::new();
     let addrs = BARRIER_ADDRS.get_or_init(|| {
-        jit_trace_fnaddrs()
-            .into_iter()
+        jit_trace_fnaddr_rows()
+            .iter()
             .filter(|(path, _)| {
                 path.ends_with("::listobject::list_write_barrier")
                     || *path == "pyre_object::list_write_barrier"
@@ -2632,7 +2632,7 @@ pub fn is_list_write_barrier(addr: usize) -> bool {
                     || path.ends_with("::listobject::current_gc_ref")
                     || *path == "pyre_object::current_gc_ref"
             })
-            .map(|(_, fnaddr)| fnaddr)
+            .map(|(_, fnaddr)| *fnaddr)
             .collect()
     });
     addrs.contains(&(addr as i64))
@@ -2667,10 +2667,10 @@ pub fn is_rerunnable_bookkeeping_residual(addr: usize) -> bool {
     use std::sync::OnceLock;
     static RERUNNABLE_ADDRS: OnceLock<Vec<i64>> = OnceLock::new();
     let addrs = RERUNNABLE_ADDRS.get_or_init(|| {
-        jit_trace_fnaddrs()
-            .into_iter()
+        jit_trace_fnaddr_rows()
+            .iter()
             .filter(|(path, _)| path.ends_with("::stack_check::stack_check"))
-            .map(|(_, fnaddr)| fnaddr)
+            .map(|(_, fnaddr)| *fnaddr)
             .collect()
     });
     addrs.contains(&(addr as i64))
@@ -2691,8 +2691,8 @@ pub fn is_rewindable_root_bracket_residual(addr: usize) -> bool {
     use std::sync::OnceLock;
     static ADDRS: OnceLock<Vec<i64>> = OnceLock::new();
     let addrs = ADDRS.get_or_init(|| {
-        jit_trace_fnaddrs()
-            .into_iter()
+        jit_trace_fnaddr_rows()
+            .iter()
             .filter(|(path, _)| {
                 path.ends_with("::RootScope::base")
                     || path.ends_with("::gc_roots::shadow_stack_cell")
@@ -2716,7 +2716,7 @@ pub fn is_rewindable_root_bracket_residual(addr: usize) -> bool {
                     || path.ends_with("::gc_roots::push_roots")
                     || *path == "pyre_object::push_roots"
             })
-            .map(|(_, fnaddr)| fnaddr)
+            .map(|(_, fnaddr)| *fnaddr)
             .collect()
     });
     addrs.contains(&(addr as i64))
@@ -2800,7 +2800,18 @@ extern "C" fn copy_object_slice_word(array: i64) -> i64 {
 /// source analyzer (`runtime_ops::foo`) and the crate-root re-export path
 /// (`foo`) that pyre's runtime helper code often calls directly.
 pub fn jit_trace_fnaddrs() -> Vec<(&'static str, i64)> {
-    jit_trace_fnaddr_tables().0.clone()
+    jit_trace_fnaddr_rows().to_vec()
+}
+
+/// Borrowed view of [`jit_trace_fnaddrs`]: the same rows, no clone.
+pub fn jit_trace_fnaddr_rows() -> &'static [(&'static str, i64)] {
+    jit_trace_fnaddr_tables().rows.as_slice()
+}
+
+/// Address published for `path`, last row when the table repeats a path
+/// (`HashMap` collect last-wins).
+pub fn jit_trace_fnaddr_by_path(path: &str) -> Option<i64> {
+    jit_trace_fnaddr_tables().by_path.get(path).copied()
 }
 
 /// True for an address published through [`push_abi_unsound_argument_fnaddr`]:
@@ -2813,7 +2824,9 @@ pub fn jit_trace_fnaddrs() -> Vec<(&'static str, i64)> {
 /// the model never wrote; declining the descent leaves the call to the
 /// interpreter, which passes the argument whole.
 pub fn is_abi_unsound_argument_residual(addr: usize) -> bool {
-    jit_trace_fnaddr_tables().1.contains(&(addr as i64))
+    jit_trace_fnaddr_tables()
+        .abi_unsound_arguments
+        .contains(&(addr as i64))
 }
 
 /// Rows a later crate generates from the translator's symbolic targets
@@ -2833,7 +2846,9 @@ static GENERATED_FNADDR_ROWS: std::sync::OnceLock<fn() -> Vec<(&'static str, i64
 /// discriminant (`1` for `Some(p)`) rather than `p`; declining the descent
 /// leaves the call to the interpreter, which receives the result whole.
 pub fn is_abi_unsound_result_residual(addr: usize) -> bool {
-    jit_trace_fnaddr_tables().2.contains(&(addr as i64))
+    jit_trace_fnaddr_tables()
+        .abi_unsound_results
+        .contains(&(addr as i64))
 }
 
 /// [`build_jit_trace_fnaddrs`], built once per process.  Every input is fixed
@@ -2841,11 +2856,16 @@ pub fn is_abi_unsound_result_residual(addr: usize) -> bool {
 /// filled from constructors on wasm32), the optional-module hooks, which
 /// `pyre-module` installs from its own constructor, and the generated
 /// fnaddr rows, which `pyre-jit-trace` installs from its own constructor.
-static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<(
-    Vec<(&'static str, i64)>,
-    Vec<i64>,
-    Vec<i64>,
-)> = std::sync::OnceLock::new();
+struct JitTraceFnaddrTables {
+    rows: Vec<(&'static str, i64)>,
+    abi_unsound_arguments: Vec<i64>,
+    abi_unsound_results: Vec<i64>,
+    /// Path → address, last row wins (`HashMap` collect last-wins).
+    by_path: std::collections::HashMap<&'static str, i64>,
+}
+
+static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<JitTraceFnaddrTables> =
+    std::sync::OnceLock::new();
 
 pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64)>) {
     assert!(
@@ -2855,14 +2875,22 @@ pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64)>) {
     let _ = GENERATED_FNADDR_ROWS.set(rows);
 }
 
-fn jit_trace_fnaddr_tables() -> &'static (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
+fn jit_trace_fnaddr_tables() -> &'static JitTraceFnaddrTables {
     JIT_TRACE_FNADDR_TABLES.get_or_init(build_jit_trace_fnaddrs)
+}
+
+fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> std::collections::HashMap<&'static str, i64> {
+    let mut by_path = std::collections::HashMap::with_capacity(rows.len());
+    for &(path, addr) in rows {
+        by_path.insert(path, addr);
+    }
+    by_path
 }
 
 /// [`jit_trace_fnaddrs`] and the [`is_abi_unsound_argument_residual`] /
 /// [`is_abi_unsound_result_residual`] sets, which the publication sites fill
 /// in one pass.
-fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
+fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     let mut entries = Vec::new();
     let mut abi_unsound_arguments = Vec::new();
     let mut abi_unsound_results = Vec::new();
@@ -8087,7 +8115,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
 
     merge_macro_helper_fnaddrs(&mut entries, &abi_unsound_arguments);
 
-    (entries, abi_unsound_arguments, abi_unsound_results)
+    let by_path = fnaddr_path_index(&entries);
+    JitTraceFnaddrTables {
+        rows: entries,
+        abi_unsound_arguments,
+        abi_unsound_results,
+        by_path,
+    }
 }
 
 fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
@@ -8297,6 +8331,11 @@ fn merge_macro_helper_fnaddrs(
     use std::collections::{HashMap, HashSet};
 
     let mut occupied: HashSet<&str> = entries.iter().map(|(path, _)| *path).collect();
+    let mut entry_pos: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    for (i, (path, _)) in entries.iter().enumerate() {
+        entry_pos.entry(*path).or_insert(i);
+    }
+    let abi_unsound: HashSet<i64> = abi_unsound_arguments.iter().copied().collect();
     let mut arities: HashMap<&str, u8> = HashMap::new();
 
     let mut rows: Vec<(&str, i64, u8)> = Vec::new();
@@ -8374,15 +8413,15 @@ fn merge_macro_helper_fnaddrs(
                 }
             }
             if occupied.contains(path) {
-                if let Some(slot) = entries
-                    .iter_mut()
-                    .find(|(entry_path, _)| *entry_path == path)
-                    && !abi_unsound_arguments.contains(&slot.1)
-                {
-                    slot.1 = addr;
+                if let Some(&idx) = entry_pos.get(path) {
+                    let slot = &mut entries[idx];
+                    if !abi_unsound.contains(&slot.1) {
+                        slot.1 = addr;
+                    }
                 }
                 continue;
             }
+            entry_pos.insert(path, entries.len());
             entries.push((path, addr));
             occupied.insert(path);
         }
@@ -8412,15 +8451,15 @@ fn merge_macro_helper_fnaddrs(
                 }
             }
             if occupied.contains(path) {
-                if let Some(slot) = entries
-                    .iter_mut()
-                    .find(|(entry_path, _)| *entry_path == path)
-                    && !abi_unsound_arguments.contains(&slot.1)
-                {
-                    slot.1 = addr;
+                if let Some(&idx) = entry_pos.get(path) {
+                    let slot = &mut entries[idx];
+                    if !abi_unsound.contains(&slot.1) {
+                        slot.1 = addr;
+                    }
                 }
                 continue;
             }
+            entry_pos.insert(path, entries.len());
             entries.push((path, addr));
             occupied.insert(path);
         }
@@ -9645,6 +9684,18 @@ mod tests {
 
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn jit_trace_fnaddr_by_path_matches_table_last_wins() {
+        let rows = jit_trace_fnaddr_rows();
+        let owned = jit_trace_fnaddrs();
+        assert_eq!(rows, owned.as_slice());
+        let map: HashMap<&str, i64> = owned.into_iter().collect();
+        for (path, addr) in &map {
+            assert_eq!(jit_trace_fnaddr_by_path(path), Some(*addr));
+        }
+        assert_eq!(jit_trace_fnaddr_by_path("no::such::fnaddr::path"), None);
+    }
 
     fn assert_occupied_binding(bindings: &HashMap<&'static str, i64>, path: &str, fallback: i64) {
         assert_eq!(

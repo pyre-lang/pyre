@@ -22,14 +22,12 @@ use pyre_interpreter::{locals_w, locals_w_mut};
 
 /// The published fnaddrs whose registered path matches `pred`, collected once.
 ///
-/// `jit_trace_fnaddrs()` builds a fresh `Vec` of every published residual on
-/// each call, so asking it a name question per residual call rebuilds and
-/// rescans the whole table.  The addresses are fixed for the process, so the
-/// answer is a set taken once.
+/// The addresses are fixed for the process, so the answer is a set taken once
+/// from [`pyre_interpreter::jit_trace_fnaddr_rows`].
 fn fnaddr_set(pred: impl Fn(&str) -> bool) -> std::collections::HashSet<i64> {
-    pyre_interpreter::jit_trace_fnaddrs()
-        .into_iter()
-        .filter_map(|(name, addr)| pred(name).then_some(addr))
+    pyre_interpreter::jit_trace_fnaddr_rows()
+        .iter()
+        .filter_map(|(name, addr)| pred(name).then_some(*addr))
         .collect()
 }
 
@@ -5405,7 +5403,7 @@ fn records_inside_transparent_helper(addr: i64) -> bool {
     if addr <= 0 {
         return false;
     }
-    pyre_interpreter::jit_trace_fnaddrs()
+    pyre_interpreter::jit_trace_fnaddr_rows()
         .iter()
         .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
 }
@@ -6076,10 +6074,10 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         // unnameable.
         if fbw_debug_abort_enabled() {
             let path = majit_metainterp::resolve_symbolic_fnaddr_path(addr);
-            let live = pyre_interpreter::jit_trace_fnaddrs()
-                .into_iter()
+            let live = pyre_interpreter::jit_trace_fnaddr_rows()
+                .iter()
                 .find(|(_, registered)| *registered == addr)
-                .map(|(p, _)| p);
+                .map(|(p, _)| *p);
             eprintln!(
                 "[subwalk-unsupported] pc={op_pc} {reason}={addr:#x} path={path:?} live={live:?}"
             );
@@ -7667,8 +7665,8 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                     Some(majit_ir::Value::Int(a)) => a,
                     _ => 0,
                 };
-                match pyre_interpreter::jit_trace_fnaddrs()
-                    .into_iter()
+                match pyre_interpreter::jit_trace_fnaddr_rows()
+                    .iter()
                     .find(|(_, a)| *a == addr)
                 {
                     Some((name, _)) => eprintln!(
@@ -7807,7 +7805,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
         // irreversible.  Name the bumping call the way the escape diagnostic
         // names a forcing one.
         if fbw_debug_abort_enabled() {
-            let name = pyre_interpreter::jit_trace_fnaddrs()
+            let name = pyre_interpreter::jit_trace_fnaddr_rows()
                 .iter()
                 .find(|(_, a)| *a == func_ptr as i64)
                 .map(|(n, _)| *n);

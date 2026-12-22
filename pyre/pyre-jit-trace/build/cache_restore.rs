@@ -30,7 +30,7 @@ use walkdir::WalkDir;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v31";
+pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v34";
 /// Retained cache entries, per version. Without the opt-in `jit_metadata.json`
 /// debug dump (~57 MB), an entry measures ~14 MB, so eight covers the
 /// configurations one checkout switches between (native/wasm × with/without
@@ -70,6 +70,7 @@ pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "minted_exception_classes.rs",
     "jitcodes.bin",
     "jitcodes_index.bin",
+    "pathed_jitcode_index.rs",
     "indirectcalltargets.bin",
     "jit_drivers.bin",
     "insns.bin",
@@ -88,6 +89,7 @@ pub(super) const CODEGEN_OUTPUTS: &[&str] = &[
     "liveness.bin",
     "callinfo_rows.bin",
     "fnaddr_bindings.bin",
+    "fnaddr_bindings.rs",
     "symbolic_fnaddr_paths.bin",
     "static_pytype_bindings.bin",
     "static_ref_bindings.bin",
@@ -181,8 +183,8 @@ pub(super) fn forward_engine_env_aliases() {
 /// Entry for `cache-restore` builds (when `prepass` is disabled).
 ///
 /// Validates LLBC freshness, registers every `cargo::rerun-if-*` directive,
-/// computes the exact same `codegen_cache_key` as `prepass`, and restores the
-/// 26 generated outputs into `OUT_DIR`. Fails loudly if a diagnostic bypass
+/// computes the exact same `codegen_cache_key` as `prepass`, and restores every
+/// `CODEGEN_OUTPUTS` file into `OUT_DIR`. Fails loudly if a diagnostic bypass
 /// switch is set or if the cache entry is missing.
 #[cfg(not(feature = "prepass"))]
 pub fn restore_only_main() {

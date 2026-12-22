@@ -99,6 +99,21 @@ fn emit_llbc_extraction_placeholders() {
     )
     .unwrap();
     std::fs::write(
+        format!("{out_dir}/pathed_jitcode_index.rs"),
+        "static PATHED_JITCODE_REGULAR: &[(&str, u32)] = &[];\n\
+         static PATHED_JITCODE_ACCESS_DIRECT: &[(&str, u32)] = &[];\n\
+         static JITCODE_NAME_INDEX: &[(&str, u32)] = &[];\n\
+         static JITCODE_ARCHIVE_OFFSETS: &[u32] = &[0];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_RESIDUALS: &[i64] = &[];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_OFFSETS: &[u32] = &[0];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_VISITED: &[u32] = &[];\n\
+         static JITCODE_PATH_DISPLAY_NAMES: &[&str] = &[];\n\
+         static JITCODE_INHERITED_TRAIT_DEFAULTS: &[(&str, &str, &str)] = &[];\n\
+         static JITCODE_ALIAS_DISPLAY_NAMES: &[&str] = &[];\n\
+         static JITCODE_ALIAS_OFFSETS: &[u32] = &[0];\n",
+    )
+    .unwrap();
+    std::fs::write(
         format!("{out_dir}/indirectcalltargets.bin"),
         bincode::serialize(&Vec::<(usize, i64)>::new()).unwrap(),
     )
@@ -180,6 +195,11 @@ fn emit_llbc_extraction_placeholders() {
         )
         .unwrap();
     }
+    std::fs::write(
+        format!("{out_dir}/fnaddr_bindings.rs"),
+        "static BUILD_TIME_FNADDR_BINDINGS: &[(&str, i64)] = &[];\n",
+    )
+    .unwrap();
     std::fs::write(
         format!("{out_dir}/symbolic_fnaddr_paths.bin"),
         bincode::serialize(&Vec::<(i64, String)>::new()).unwrap(),

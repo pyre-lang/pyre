@@ -4667,7 +4667,7 @@ fn summarize_body_blockers_from(
             // A bare address names nothing on its own, and the registry that
             // resolves it is the same one the funcbox constant came from.
             let helper = funcbox.and_then(|addr| {
-                pyre_interpreter::jit_trace_fnaddrs()
+                pyre_interpreter::jit_trace_fnaddr_rows()
                     .iter()
                     .find(|(_, registered)| *registered == addr)
                     .map(|(path, _)| (*path).to_string())

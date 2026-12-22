@@ -76,21 +76,16 @@ pub fn symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
         .map(|index| table[index].1.as_str())
 }
 
-/// Build-time `(path, build_fnaddr)` snapshot — bincoded by
+include!(concat!(env!("OUT_DIR"), "/fnaddr_bindings.rs"));
+
+/// Build-time `(path, build_fnaddr)` snapshot emitted by
 /// `pyre-jit-trace/build.rs` from
 /// `pyre_interpreter::jit_trace_fnaddrs()` immediately before the
 /// codewriter consumes it.  Each entry shares its `path` with the
-/// runtime call to `jit_trace_fnaddrs()` below; only the `i64` address
+/// runtime call to `jit_trace_fnaddr_by_path` below; only the `i64` address
 /// differs across processes.
-fn build_time_fnaddr_bindings() -> Vec<(String, i64)> {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fnaddr_bindings.bin"));
-    bincode::deserialize(BYTES).unwrap_or_else(|e| {
-        panic!(
-            "pyre-jit-trace: failed to deserialize fnaddr_bindings.bin \
-             ({} bytes): {e}",
-            BYTES.len(),
-        )
-    })
+fn build_time_fnaddr_bindings() -> &'static [(&'static str, i64)] {
+    BUILD_TIME_FNADDR_BINDINGS
 }
 
 /// Apply the build → runtime fnaddr correspondence to every JitCode the
@@ -300,15 +295,11 @@ where
 /// `dyn_impl_vtables` by exact pair equality (`rclass.py` `getvtable` /
 /// `OBJECT.typeptr`).
 pub fn runtime_fnaddr_by_path(path: &str) -> Option<i64> {
-    static RUNTIME_FNADDRS: LazyLock<HashMap<&'static str, i64>> =
-        LazyLock::new(|| pyre_interpreter::jit_trace_fnaddrs().into_iter().collect());
-    RUNTIME_FNADDRS.get(path).copied()
+    pyre_interpreter::jit_trace_fnaddr_by_path(path)
 }
 
 static FNADDR_CORRESPONDENCE: LazyLock<HashMap<i64, i64>> = LazyLock::new(|| {
     let build_bindings = build_time_fnaddr_bindings();
-    let runtime_bindings = pyre_interpreter::jit_trace_fnaddrs();
-    let runtime_map: HashMap<&'static str, i64> = runtime_bindings.into_iter().collect();
 
     // `correspondence[build_fnaddr] = runtime_fnaddr` — only entries
     // whose runtime lookup actually disagrees with the build value get
@@ -346,12 +337,12 @@ static FNADDR_CORRESPONDENCE: LazyLock<HashMap<i64, i64>> = LazyLock::new(|| {
     // build-script fold.  There is therefore no collision this map must
     // reject; picking any of the folded twins' runtime addresses is correct.
     let mut correspondence: HashMap<i64, i64> = HashMap::new();
-    for (path, build_fnaddr) in &build_bindings {
-        let Some(&runtime_fnaddr) = runtime_map.get(path.as_str()) else {
+    for &(path, build_fnaddr) in build_bindings {
+        let Some(runtime_fnaddr) = pyre_interpreter::jit_trace_fnaddr_by_path(path) else {
             continue;
         };
-        if *build_fnaddr != runtime_fnaddr {
-            correspondence.insert(*build_fnaddr, runtime_fnaddr);
+        if build_fnaddr != runtime_fnaddr {
+            correspondence.insert(build_fnaddr, runtime_fnaddr);
         }
     }
 
@@ -394,11 +385,11 @@ fn release_gil_runtime_addr(addr: u64) -> u64 {
     let Some(path) = bindings
         .iter()
         .find(|(_, build)| *build == addr_i)
-        .map(|(path, _)| path.clone())
+        .map(|(path, _)| *path)
     else {
         panic!("call_release_gil_target address {addr:#x} has no jit_trace_fnaddrs path");
     };
-    runtime_addr_for_path(&path).map_or_else(not_linked_addr, |addr| addr as u64)
+    runtime_addr_for_path(path).map_or_else(not_linked_addr, |addr| addr as u64)
 }
 
 fn not_linked_addr() -> u64 {
@@ -419,14 +410,14 @@ fn runtime_addr_for_path(path: &str) -> Option<i64> {
     // The recorded path is crate-stripped; the runtime table spells the
     // crate.  Accept the suffix match only when it names one function.
     let suffix = format!("::{path}");
-    let mut matches = pyre_interpreter::jit_trace_fnaddrs()
-        .into_iter()
+    let mut matches = pyre_interpreter::jit_trace_fnaddr_rows()
+        .iter()
         .filter(|(registered, _)| registered.ends_with(suffix.as_str()));
     let (first, addr) = matches.next()?;
     if let Some((second, _)) = matches.next() {
         panic!("call_release_gil_target path {path} is ambiguous: {first}, {second}");
     }
-    Some(addr)
+    Some(*addr)
 }
 
 /// Build-time `(name, build_addr)` snapshot for the host `PyType` singleton
@@ -555,8 +546,8 @@ static STATIC_ADDR_CORRESPONDENCE: LazyLock<HashMap<i64, i64>> = LazyLock::new(|
 /// one address, and the constant then belongs to the name that re-pairs.
 #[cfg(test)]
 static UNPAIRED_BUILD_ADDRS: LazyLock<HashMap<i64, String>> = LazyLock::new(|| {
-    let runtime_names = pyre_interpreter::jit_trace_fnaddrs()
-        .into_iter()
+    let runtime_names = pyre_interpreter::jit_trace_fnaddr_rows()
+        .iter()
         .map(|(name, _)| name.to_string())
         .chain(
             pyre_interpreter::jit_static_pytype_addrs()
@@ -576,7 +567,8 @@ static UNPAIRED_BUILD_ADDRS: LazyLock<HashMap<i64, String>> = LazyLock::new(|| {
     unpaired_build_addrs(
         runtime_names,
         build_time_fnaddr_bindings()
-            .into_iter()
+            .iter()
+            .map(|(name, addr)| ((*name).to_string(), *addr))
             .chain(build_time_pytype_bindings())
             .chain(build_time_ref_bindings()),
     )
@@ -778,9 +770,9 @@ pub(crate) fn path_for_build_fnaddr(fnaddr: i64) -> Option<String> {
         return symbolic_fnaddr_path(fnaddr).map(str::to_string);
     }
     build_time_fnaddr_bindings()
-        .into_iter()
+        .iter()
         .find(|(_, build)| *build == fnaddr)
-        .map(|(path, _)| path)
+        .map(|(path, _)| (*path).to_string())
 }
 
 /// High 16 bits of a deferred prebuilt-string sentinel (see
@@ -2429,7 +2421,8 @@ mod tests {
         use majit_jitcode::jitcode::{ConstIRelocDescriptor, ConstIRelocKind};
 
         let (path, build_fnaddr) = build_time_fnaddr_bindings()
-            .into_iter()
+            .iter()
+            .copied()
             .find(|(p, build)| runtime_fnaddr_by_path(p).is_some_and(|runtime| runtime != *build))
             .expect(
                 "need a registered fnaddr whose runtime address differs from the build snapshot",
@@ -2452,7 +2445,7 @@ mod tests {
             reloc_consts_i: vec![ConstIRelocDescriptor {
                 constants_i_index: 2,
                 kind: ConstIRelocKind::FnAddr {
-                    path: path.clone(),
+                    path: path.to_string(),
                     symbolic: false,
                 },
             }],
@@ -2655,8 +2648,8 @@ mod tests {
         use std::collections::HashSet;
 
         let build_fnaddrs: HashSet<i64> = build_time_fnaddr_bindings()
-            .into_iter()
-            .map(|(_, addr)| addr)
+            .iter()
+            .map(|(_, addr)| *addr)
             .filter(|addr| *addr != 0)
             .collect();
         let build_statics: HashSet<i64> = build_time_pytype_bindings()
@@ -2979,7 +2972,8 @@ mod tests {
     fn production_colliding_build_words() -> std::collections::HashSet<i64> {
         colliding_build_words_from(
             build_time_fnaddr_bindings()
-                .into_iter()
+                .iter()
+                .map(|(name, addr)| ((*name).to_string(), *addr))
                 .chain(build_time_pytype_bindings())
                 .chain(build_time_ref_bindings()),
         )
