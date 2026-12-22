@@ -14710,25 +14710,7 @@ fn bhimpl_cast_int_to_ptr(i: i64) -> i64 {
     i
 }
 
-fn handler_cast_ptr_to_int(
-    bh: &mut BlackholeInterpreter,
-    code: &[u8],
-    position: usize,
-) -> Result<usize, DispatchError> {
-    let a = bh.registers_r[code[position] as usize];
-    if a & 1 == 0 {
-        eprintln!(
-            "[bh] cast_ptr_to_int even jitcode={:?} pos={} a={:#x} r0={:#x} r1={:#x}",
-            bh.jitcode.name,
-            bh.last_opcode_position,
-            a as u64,
-            bh.registers_r.first().copied().unwrap_or(-1) as u64,
-            bh.registers_r.get(1).copied().unwrap_or(-1) as u64,
-        );
-    }
-    bh.registers_i[code[position + 1] as usize] = bhimpl_cast_ptr_to_int(a);
-    Ok(position + 2)
-}
+bhhandler_r_i!(handler_cast_ptr_to_int, bhimpl_cast_ptr_to_int);
 bhhandler_i_r!(handler_cast_int_to_ptr, bhimpl_cast_int_to_ptr);
 /// blackhole.py:
 /// ```python
