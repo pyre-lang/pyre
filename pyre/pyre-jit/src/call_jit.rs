@@ -855,8 +855,15 @@ pub(crate) fn publish_residual_call_exception(obj: PyObjectRef) {
 fn memoise_error_carrier(error: &mut pyre_interpreter::PyError) -> PyObjectRef {
     let roots = pyre_object::gc_roots::push_roots();
     let slot = error.pin(&roots);
-    let _ = error.to_exc_object();
+    let w_value = error.to_exc_object();
     error.reload(&roots, slot);
+    // The materialisation raised MemoryError and published it. The caller
+    // propagates the returned carrier, so the published cell is consumed.
+    if w_value.is_null() {
+        let carrier = pyre_interpreter::runtime_ops::rpyexc_fetch_exception();
+        *error = pyre_interpreter::PyError::from_raw(carrier);
+        return carrier;
+    }
     debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
     error.as_raw() as PyObjectRef
 }

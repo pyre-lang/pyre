@@ -14780,57 +14780,13 @@ pub(crate) fn _string_to_int_or_long_unicode(
     parse_int_from_str(w_value(), &normalized, 10)
 }
 
-/// `decompose_valuefmt` of the [`invalid_int_literal`] format: the one
-/// conversion and the literal on each side of it. `XSTRING0` is indexed by
-/// `base` for 0..=36; `wrap_parsestringerror` names the base in `e.msg`.
-pub(crate) const INVALID_INT_LITERAL_FORMAT: u8 = b'R';
-pub(crate) const INVALID_INT_LITERAL_XSTRING0: [&str; 37] = [
-    "invalid literal for int() with base 0: ",
-    "invalid literal for int() with base 1: ",
-    "invalid literal for int() with base 2: ",
-    "invalid literal for int() with base 3: ",
-    "invalid literal for int() with base 4: ",
-    "invalid literal for int() with base 5: ",
-    "invalid literal for int() with base 6: ",
-    "invalid literal for int() with base 7: ",
-    "invalid literal for int() with base 8: ",
-    "invalid literal for int() with base 9: ",
-    "invalid literal for int() with base 10: ",
-    "invalid literal for int() with base 11: ",
-    "invalid literal for int() with base 12: ",
-    "invalid literal for int() with base 13: ",
-    "invalid literal for int() with base 14: ",
-    "invalid literal for int() with base 15: ",
-    "invalid literal for int() with base 16: ",
-    "invalid literal for int() with base 17: ",
-    "invalid literal for int() with base 18: ",
-    "invalid literal for int() with base 19: ",
-    "invalid literal for int() with base 20: ",
-    "invalid literal for int() with base 21: ",
-    "invalid literal for int() with base 22: ",
-    "invalid literal for int() with base 23: ",
-    "invalid literal for int() with base 24: ",
-    "invalid literal for int() with base 25: ",
-    "invalid literal for int() with base 26: ",
-    "invalid literal for int() with base 27: ",
-    "invalid literal for int() with base 28: ",
-    "invalid literal for int() with base 29: ",
-    "invalid literal for int() with base 30: ",
-    "invalid literal for int() with base 31: ",
-    "invalid literal for int() with base 32: ",
-    "invalid literal for int() with base 33: ",
-    "invalid literal for int() with base 34: ",
-    "invalid literal for int() with base 35: ",
-    "invalid literal for int() with base 36: ",
-];
-pub(crate) const INVALID_INT_LITERAL_XSTRING1: &str = "";
-
 /// `wrap_parsestringerror(space, e, w_source)` — report the original Python
 /// source object, not the whitespace-trimmed or Unicode-normalized buffer the
 /// number parser consumes internally.
 ///
 /// `intobject.py wrap_parsestringerror` is `oefmt(..., '%s: %R', e.msg, w_source)`:
-/// `e.msg` names the base, and `%R` runs on first message read.
+/// `e.msg` names the base, and `%R` runs on first message read. The base is
+/// known at the raise only, so each base is its own format literal.
 fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
     // `%.200R` clips the rendering at 200 code points, closing quote included
     // — a long literal is reported unterminated. The clip of a bytes-like
@@ -14856,14 +14812,57 @@ fn invalid_int_literal(w_source: PyObjectRef, base: u32) -> crate::PyError {
     let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
         pyre_object::interp_exceptions::ExcKind::ValueError,
     );
-    crate::error::oefmt_one(
-        crate::PyErrorKind::ValueError,
-        w_type,
-        rendered as pyre_object::gc_hook::GCREF,
-        INVALID_INT_LITERAL_FORMAT,
-        INVALID_INT_LITERAL_XSTRING0[base as usize],
-        INVALID_INT_LITERAL_XSTRING1,
-    )
+    macro_rules! oefmt_for_base {
+        ($($base:literal => $valuefmt:literal,)*) => {
+            match base {
+                $($base => majit_macros::split_valuefmt!(
+                    crate::error::oefmt_one(crate::PyErrorKind::ValueError, w_type),
+                    $valuefmt,
+                    rendered as pyre_object::gc_hook::GCREF,
+                ),)*
+                _ => unreachable!("int() accepts bases 0 to 36"),
+            }
+        };
+    }
+    oefmt_for_base! {
+        0 => "invalid literal for int() with base 0: %R",
+        1 => "invalid literal for int() with base 1: %R",
+        2 => "invalid literal for int() with base 2: %R",
+        3 => "invalid literal for int() with base 3: %R",
+        4 => "invalid literal for int() with base 4: %R",
+        5 => "invalid literal for int() with base 5: %R",
+        6 => "invalid literal for int() with base 6: %R",
+        7 => "invalid literal for int() with base 7: %R",
+        8 => "invalid literal for int() with base 8: %R",
+        9 => "invalid literal for int() with base 9: %R",
+        10 => "invalid literal for int() with base 10: %R",
+        11 => "invalid literal for int() with base 11: %R",
+        12 => "invalid literal for int() with base 12: %R",
+        13 => "invalid literal for int() with base 13: %R",
+        14 => "invalid literal for int() with base 14: %R",
+        15 => "invalid literal for int() with base 15: %R",
+        16 => "invalid literal for int() with base 16: %R",
+        17 => "invalid literal for int() with base 17: %R",
+        18 => "invalid literal for int() with base 18: %R",
+        19 => "invalid literal for int() with base 19: %R",
+        20 => "invalid literal for int() with base 20: %R",
+        21 => "invalid literal for int() with base 21: %R",
+        22 => "invalid literal for int() with base 22: %R",
+        23 => "invalid literal for int() with base 23: %R",
+        24 => "invalid literal for int() with base 24: %R",
+        25 => "invalid literal for int() with base 25: %R",
+        26 => "invalid literal for int() with base 26: %R",
+        27 => "invalid literal for int() with base 27: %R",
+        28 => "invalid literal for int() with base 28: %R",
+        29 => "invalid literal for int() with base 29: %R",
+        30 => "invalid literal for int() with base 30: %R",
+        31 => "invalid literal for int() with base 31: %R",
+        32 => "invalid literal for int() with base 32: %R",
+        33 => "invalid literal for int() with base 33: %R",
+        34 => "invalid literal for int() with base 34: %R",
+        35 => "invalid literal for int() with base 35: %R",
+        36 => "invalid literal for int() with base 36: %R",
+    }
 }
 
 /// `rpython.rlib.rstring` failures of `rarithmetic.string_to_int`.
@@ -31882,6 +31881,20 @@ mod tests {
                     err.message_text()
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn invalid_int_literal_names_every_base() {
+        let _ = new_builtin_module_dict();
+        crate::test_hooks::install_hash_hook();
+        for base in 0..=36 {
+            let err = invalid_int_literal(pyre_object::w_str_new_managed("?"), base);
+            assert_eq!(err.kind, crate::PyErrorKind::ValueError);
+            assert_eq!(
+                err.message_text(),
+                format!("invalid literal for int() with base {base}: '?'")
+            );
         }
     }
 

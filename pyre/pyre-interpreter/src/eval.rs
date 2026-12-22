@@ -576,8 +576,8 @@ pub unsafe fn walk_enrolled_code_roots(
                 as *mut majit_ir::GcRef),
         );
         // `pycode.py _immutable_fields_ co_varnames[*]`. Same array family
-        // as `co_names_w`; missing this visit is a use-after-move of the
-        // interned locals `getlocalvarname` reads.
+        // as `co_names_w`; its items are `STR` payloads. Missing this visit
+        // is a use-after-move of the names `getlocalvarname` reads.
         visitor(
             &mut *(&mut code.co_varnames as *mut *mut pyre_object::FixedObjectArray
                 as *mut majit_ir::GcRef),
@@ -2200,7 +2200,14 @@ pub fn handle_bytecode_record_context(err: &mut PyError, context_source: Context
     if err.kind == crate::PyErrorKind::BytecodeCorruption {
         return false;
     }
-    let exc_obj = err.to_exc_object();
+    let mut exc_obj = err.to_exc_object();
+    if exc_obj.is_null() {
+        // `get_w_value` raised MemoryError inside the handler:
+        // `pyopcode.py PyFrame.handle_bytecode` hands it to
+        // `handle_asynchronous_error`, so it replaces `operr`.
+        *err = crate::runtime_ops::fetch_memory_error();
+        exc_obj = err.to_exc_object();
+    }
     if err.exc_object.is_null() {
         err.set_exc_object(exc_obj);
     }

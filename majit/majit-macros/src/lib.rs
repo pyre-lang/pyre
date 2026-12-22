@@ -22,6 +22,7 @@
 /// - #[getfunctionptr]: publish a residual trampoline (`lltype.getfunctionptr`); no policy
 /// - #[icf_distinct_methods]: one ICF token per impl method (`bytecode_for_address`)
 /// - virtualizable!: Standalone virtualizable field declaration
+/// - split_valuefmt!: `error.py get_operr_class` of a format literal
 use proc_macro::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::{
@@ -33,6 +34,7 @@ mod jit_interp;
 mod jit_struct;
 mod rffi_expand;
 mod sandbox_replace;
+mod valuefmt;
 mod virtualizable;
 
 /// `llexternal` (`rffi.py`): funcptr, `ccall_<name>`, and the forwarding wrapper.
@@ -51,6 +53,21 @@ pub fn llexternal(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn register_external(input: TokenStream) -> TokenStream {
     match rffi_expand::expand_register_external(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// `error.py` `get_operr_class(valuefmt)` for a one-operand format literal.
+///
+/// `split_valuefmt!(callee(leading, ...), "format", operand)` expands to
+/// `callee(leading, ..., operand, b'T', "xstring0", "xstring1")`: the split of
+/// `decompose_valuefmt` runs at expansion and its result is written into the
+/// call as literal tokens. An invalid format or a wrong operand count is a
+/// compile error.
+#[proc_macro]
+pub fn split_valuefmt(input: TokenStream) -> TokenStream {
+    match valuefmt::expand_split_valuefmt(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

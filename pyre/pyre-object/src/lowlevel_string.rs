@@ -408,13 +408,21 @@ pub extern "C" fn jit_ll_strconcat(
     out as *mut crate::unicodeobject::Utf8Str
 }
 
+/// `@jit.look_inside_iff(lambda length, items, TYP:
+/// jit.loop_unrolling_heuristic(items, length))`. The cutoff is the default
+/// of `rpython/rlib/jit.py loop_unrolling_heuristic`.
+fn ll_join_strs_iff(items: &[*mut crate::unicodeobject::Utf8Str]) -> bool {
+    majit_rlib::jit::loop_unrolling_heuristic(items, items.len(), 2)
+}
+
 /// `rstr.py LLHelpers.ll_join_strs` — join rstr `STR` payloads into one fresh
 /// `STR` (`''.join(lst)`) with a single allocation. A null item is the empty
 /// payload.
 ///
-/// The block comes from [`bh_alloc_str_nofill`], which does not collect, so
-/// `items` need no roots across it. Length overflow and a refused allocation
-/// answer null.
+/// [`mallocstr`] can collect. The items are rooted here across it; the caller
+/// reloads every GC pointer it still holds after this call. Length overflow
+/// and a refused allocation raise MemoryError and return null.
+#[majit_macros::look_inside_iff(ll_join_strs_iff)]
 pub fn ll_join_strs(
     items: &[*mut crate::unicodeobject::Utf8Str],
 ) -> *mut crate::unicodeobject::Utf8Str {
@@ -426,16 +434,25 @@ pub fn ll_join_strs(
     for &item in items {
         let item_len = unsafe { crate::unicodeobject::utf8_payload_bytes(item) }.len();
         let Some(total) = itemslen.checked_add(item_len) else {
-            return std::ptr::null_mut();
+            return raise_ll_memory_error();
         };
         itemslen = total;
     }
-    let result = bh_alloc_str_nofill(itemslen);
+    // `mallocstr` can collect, so the items go on the shadow stack as one
+    // livevar set and are read back from it after the allocation.
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    for &item in items {
+        roots.publish(&[item as crate::PyObjectRef]);
+    }
+    roots.normalize(base, items.len());
+    let result = mallocstr(itemslen);
     if result == 0 {
-        return std::ptr::null_mut();
+        return raise_ll_memory_error();
     }
     let mut res_index = 0;
-    for &item in items {
+    for index in 0..items.len() {
+        let item = roots.get(base + index) as *mut crate::unicodeobject::Utf8Str;
         let item_chars = unsafe { crate::unicodeobject::utf8_payload_bytes(item) };
         unsafe {
             copy_raw_to_string(
@@ -1227,6 +1244,30 @@ pub fn bh_write_lowlevel_char(string: i64, index: usize, char: i64, item_size: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ll_join_strs_joins_the_payloads() {
+        let text = |bytes: &[u8]| crate::unicodeobject::alloc_utf8_payload(bytes, false);
+        let empty = std::ptr::null_mut();
+        let (head, tail) = (text(b"head "), text("t\u{e9}l".as_bytes()));
+        let cases: [(&[*mut crate::unicodeobject::Utf8Str], &str); 5] = [
+            (&[head, tail], "head t\u{e9}l"),
+            (&[head, empty, tail], "head t\u{e9}l"),
+            (&[empty, tail, head], "t\u{e9}lhead "),
+            (&[empty, empty], ""),
+            (&[head, head, head], "head head head "),
+        ];
+        for (items, want) in cases {
+            let joined = ll_join_strs(items);
+            assert!(!joined.is_null());
+            assert_eq!(
+                unsafe { crate::unicodeobject::utf8_payload_bytes(joined) },
+                want.as_bytes()
+            );
+        }
+        // Length 1 answers the item itself.
+        assert_eq!(ll_join_strs(&[head]), head);
+    }
 
     #[test]
     fn mallocstr_nofill_sets_hash_len_and_trailing_nul() {

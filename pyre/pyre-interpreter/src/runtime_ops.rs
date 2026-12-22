@@ -563,8 +563,13 @@ pub fn jit_publish_residual_error(mut error: PyError) -> i64 {
     {
         let roots = pyre_object::gc_roots::push_roots();
         let slot = error.pin(&roots);
-        let _ = error.to_exc_object();
+        let w_value = error.to_exc_object();
         error.reload(&roots, slot);
+        // The materialisation raised MemoryError and published it; that is
+        // the pending exception now, not this error.
+        if w_value.is_null() {
+            return 0;
+        }
     }
     debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
     let carrier = error.as_raw() as PyObjectRef;

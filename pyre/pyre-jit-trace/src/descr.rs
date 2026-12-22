@@ -9183,7 +9183,7 @@ static PYCODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     use pyre_interpreter::pycode::PyCode;
     // `is_immutable` follows `pycode.py PyCode._immutable_fields_` per field
     // plus `code_ptr` (`jit_immutable_fields`). `co_names_w[*]` is the interned
-    // name table and `co_varnames[*]` the interned locals table; the field
+    // name table and `co_varnames[*]` the unwrapped locals names; the field
     // descrs are immutable and the `[*]` item-pure flag lives on
     // `jit_immutable_fields`. `co_name` / `co_qualname` are listed
     // upstream but these slots are realized lazily, so they stay mutable.

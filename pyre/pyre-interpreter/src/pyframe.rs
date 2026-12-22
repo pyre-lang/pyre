@@ -51,12 +51,6 @@ macro_rules! locals_w_mut {
     };
 }
 
-/// `decompose_valuefmt` of the [`PyFrame::_load_fast_failed`] format: the one
-/// conversion and the literal on each side of it.
-pub(crate) const LOAD_FAST_FAILED_FORMAT: u8 = b's';
-pub(crate) const LOAD_FAST_FAILED_XSTRING0: &str = "cannot access local variable '";
-pub(crate) const LOAD_FAST_FAILED_XSTRING1: &str = "' where it is not associated with a value";
-
 /// `types.FrameType` — the PyType every `PyFrame`'s `ob_header` points at.
 /// pyframe.py `class PyFrame(W_Root)` with `typedef.py:736 PyFrame.typedef
 /// = TypeDef("frame", ...)`. The descriptors (`f_back`, `f_locals`, …) are
@@ -4516,31 +4510,27 @@ impl PyFrame {
     /// `pyopcode.py PyFrame.getlocalvarname`: `self.getcode().co_varnames[index]`.
     ///
     /// [`Self::getcode_w`] promotes `self.pycode`, so the item of the
-    /// immutable `co_varnames[*]` is a constant.
+    /// immutable `co_varnames[*]` is a constant. The item is the name's rstr
+    /// `STR` payload, not a wrapped object.
     #[inline(always)]
-    pub fn getlocalvarname(&self, index: usize) -> PyObjectRef {
+    pub fn getlocalvarname(&self, index: usize) -> pyre_object::gc_hook::GCREF {
         unsafe { crate::pycode::w_code_getlocalvarname(self.getcode_w(), index) }
     }
 
     /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`, which is
     /// `#[inline(never)]`; the JIT looks inside it and records `oefmt` as
     /// malloc + setfield. The caller raises the returned error. `%s` takes
-    /// the UTF-8 payload of the interned name (`error.py`).
+    /// the string `getlocalvarname` returns (`error.py`).
     #[inline(never)]
     pub fn _load_fast_failed(&self, varindex: usize) -> crate::PyError {
         let varname = self.getlocalvarname(varindex);
-        let payload = unsafe { pyre_object::unicodeobject::w_str_storage(varname) }
-            as pyre_object::gc_hook::GCREF;
         let w_type = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
             pyre_object::interp_exceptions::ExcKind::UnboundLocalError,
         );
-        crate::error::oefmt_one(
-            crate::error::PyErrorKind::UnboundLocalError,
-            w_type,
-            payload,
-            LOAD_FAST_FAILED_FORMAT,
-            LOAD_FAST_FAILED_XSTRING0,
-            LOAD_FAST_FAILED_XSTRING1,
+        majit_macros::split_valuefmt!(
+            crate::error::oefmt_one(crate::error::PyErrorKind::UnboundLocalError, w_type),
+            "cannot access local variable '%s' where it is not associated with a value",
+            varname,
         )
     }
 
