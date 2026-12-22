@@ -304,33 +304,39 @@ mod tests {
         data
     }
 
-    fn min_feed_time(data: &[u8]) -> (Duration, usize) {
-        (0..3)
-            .map(|_| {
-                let start = Instant::now();
-                let mut emitted = 0usize;
-                feed_semantic_ullbc(data, &mut |chunk| emitted += chunk.len());
-                (start.elapsed(), emitted)
-            })
-            .min_by_key(|(elapsed, _)| *elapsed)
-            .expect("timed three feeds")
+    fn feed_time(data: &[u8], feeds: usize) -> (Duration, usize) {
+        let start = Instant::now();
+        let mut emitted = 0usize;
+        for _ in 0..feeds {
+            feed_semantic_ullbc(data, &mut |chunk| emitted += chunk.len());
+        }
+        (start.elapsed(), emitted)
     }
 
     #[test]
     fn semantic_feed_scales_linearly_with_span_count() {
         let _test_gil = crate::TestGilGuard::acquire();
         // The rejected extract digest called find() from each span. This
-        // guards that quadratic regression: 8x input is ~8x for a single
-        // pass and ~64x for that walk.
+        // guards that quadratic regression. Both sides feed the same number
+        // of bytes in alternating rounds, so a busy machine slows them alike:
+        // a single pass takes ~1x the time on the large input, that walk ~64x.
         let span = br#"{"span":{"data":{"file_id":0,"beg":{"line":10,"col":1},"end":{"line":11,"col":2}}}}"#;
-        let small = repeat_span(span, 10_000);
+        let small = repeat_span(span, 1_250);
         let large = repeat_span(span, 80_000);
-        let (t_small, emitted_small) = min_feed_time(&small);
-        let (t_large, emitted_large) = min_feed_time(&large);
-        assert_eq!(emitted_large, 8 * emitted_small);
+        let mut t_small = Duration::MAX;
+        let mut t_large = Duration::MAX;
+        let mut emitted_large = 0;
+        for _ in 0..3 {
+            let (elapsed, emitted_small) = feed_time(&small, 64);
+            t_small = t_small.min(elapsed);
+            let (elapsed, emitted) = feed_time(&large, 1);
+            t_large = t_large.min(elapsed);
+            assert_eq!(emitted, emitted_small);
+            emitted_large = emitted;
+        }
         assert!(
-            t_large < t_small * 24,
-            "semantic feed did not scale linearly: t_small={t_small:?} over {} bytes, t_large={t_large:?} over {} bytes, ratio={}",
+            t_large < t_small * 8,
+            "semantic feed did not scale linearly: t_small={t_small:?} over 64 x {} bytes, t_large={t_large:?} over {} bytes, ratio={}",
             small.len(),
             large.len(),
             t_large.as_secs_f64() / t_small.as_secs_f64(),
