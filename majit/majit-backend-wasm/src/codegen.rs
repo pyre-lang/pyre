@@ -4956,6 +4956,16 @@ pub struct CaParams {
     /// on [`ExternalJump`] instead, because the owner's params describe the
     /// owner loop.
     pub external_jump_frame: Option<FrameGeometry>,
+    /// True when `reemit_loop` is building this module. The wide (label-param)
+    /// body then keeps `_check_frame_depth`. `compile_loop` leaves this false
+    /// and omits the check from a first-compile wide body.
+    /// `home_gcmap_has_prior` is also set on `compile_bridge` and is not
+    /// this signal.
+    pub is_reemit: bool,
+    /// `LabelTarget::wide_entry_checks_depth` of this module's JUMP target.
+    /// A JUMP-site `_check_frame_depth` is omitted when the target's wide
+    /// body already checks.
+    pub external_jump_wide_entry_checks_depth: bool,
 }
 
 /// Per-CALL_ASSEMBLER target dispatch baked into the corresponding wasm arm.
@@ -5318,11 +5328,19 @@ pub struct ModuleBuildInputs {
     pub external_jump_slot: u32,
     pub external_jump_key: u32,
     /// The target loop's `trace_wide` table slot, when it published one. The
-    /// slot the host appends beside `external_jump_slot` holds a fixed-arity
-    /// parameter entry, so a loop-closing JUMP can hand its args over as wasm
-    /// parameters instead of writing them to frame slots the target's narrow
-    /// shim would immediately read back. `0` = the target has no wide entry.
+    /// slot the host appends beside `external_jump_slot` holds that owner's
+    /// frozen-arity parameter entry, so a loop-closing JUMP can hand its args
+    /// over as wasm parameters instead of writing them to frame slots the
+    /// target's narrow shim would immediately read back. `0` = the target has
+    /// no wide entry.
     pub external_jump_wide_slot: u32,
+    /// `LabelTarget::wide_arity` of `external_jump_wide_slot`. Unused when
+    /// the slot is 0. The JUMP declares `(i32, i64×this) -> i32`.
+    pub external_jump_wide_arity: usize,
+    /// Frozen owner `trace_wide` width. `None` computes from the current ops
+    /// (direct codegen tests). `Some(0)` is a frozen absence; `Some(n)` is the
+    /// width first compile published and every re-emit must keep.
+    pub frozen_label_param_arity: Option<usize>,
     pub frame: FrameGeometry,
     pub ca: CaParams,
     pub arena: Rc<CompileArena>,
@@ -5331,15 +5349,15 @@ pub struct ModuleBuildInputs {
 /// The cross-module target of a region's closing JUMP, as `compile_bridge`
 /// resolved it for the bridge the region stands in for.
 ///
-/// The target's fixed-arity parameter entry is deliberately absent. Calling it
-/// needs its wasm type declared in the calling module, and a module declares
-/// that type from its OWN `external_jump_wide_slot` — which the owner of a
-/// merged region does not have. The narrow entry a region tail-calls instead
-/// reads the same values back out of the frame slots stored here, so the merge
-/// costs that round trip and nothing else.
+/// The region's owner declares the target's wide type `(i32, i64×wide_arity)
+/// -> i32` (deduped with the owner's own label-param type when the widths
+/// match) and `return_call_indirect`s `wide_slot`, the same lowering a
+/// standalone loop-closing bridge uses. `wide_slot == 0`, or a JUMP whose
+/// arg count exceeds `wide_arity`, still spills into `frame` and tail-calls
+/// the type-0 shim at `slot`.
 #[derive(Clone, Debug)]
 pub struct ExternalJump {
-    /// `__indirect_function_table` slot of the target loop's entry.
+    /// `__indirect_function_table` slot of the target loop's narrow entry.
     pub slot: u32,
     /// Resume-at-LABEL dispatch key: `target label ordinal + 1`, or `0` when
     /// the target is not peeled.
@@ -5347,6 +5365,15 @@ pub struct ExternalJump {
     /// Target loop's frame. Spill and dispatch-key stores use these offsets
     /// (`remap_frame_layout`); the narrow shim reloads the same words.
     pub frame: FrameGeometry,
+    /// `LabelTarget::wide_slot` of this JUMP's target. `0` = no wide entry;
+    /// the JUMP takes the type-0 shim path.
+    pub wide_slot: u32,
+    /// `LabelTarget::wide_arity` of `wide_slot`. Unused when the slot is 0.
+    pub wide_arity: usize,
+    /// `LabelTarget::wide_entry_checks_depth` of this JUMP's target. A
+    /// JUMP-site `_check_frame_depth` is emitted only when this is false
+    /// and the owner's geometry is shallower than `frame`.
+    pub wide_entry_checks_depth: bool,
 }
 
 pub struct InlinedBridge {
@@ -5568,6 +5595,8 @@ impl Clone for ModuleBuildInputs {
             external_jump_slot: self.external_jump_slot,
             external_jump_key: self.external_jump_key,
             external_jump_wide_slot: self.external_jump_wide_slot,
+            external_jump_wide_arity: self.external_jump_wide_arity,
+            frozen_label_param_arity: self.frozen_label_param_arity,
             frame: self.frame,
             ca: self.ca.clone(),
             arena: Rc::clone(&self.arena),
@@ -5769,6 +5798,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         external_jump_slot,
         external_jump_key,
         external_jump_wide_slot,
+        external_jump_wide_arity,
+        frozen_label_param_arity,
         frame,
         ca,
         arena: _,
@@ -6019,9 +6050,15 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         )));
     }
 
-    let label_param_entry = has_label_param_entry(inputargs, ops, *bridge_entry_arity);
+    let label_param_arity = resolved_label_param_arity(
+        inputargs,
+        ops,
+        *bridge_entry_arity,
+        *frozen_label_param_arity,
+    );
+    let label_param_entry = label_param_arity > 0;
     let entry_param_count = 1 + if label_param_entry {
-        crate::FROZEN_LABEL_PARAM_ARITY
+        label_param_arity
     } else {
         bridge_entry_arity.unwrap_or(0)
     } as u32;
@@ -6245,7 +6282,9 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         || !typed_residual_sigs.is_empty()
         || true_void_residual_max_arity.is_some()
         || ca.emit_ca
-        || inline_trip.is_some();
+        || inline_trip.is_some()
+        || *external_jump_slot != 0
+        || emitted_bridges.iter().any(|b| b.external_jump.is_some());
     // `ca.emit_ca` forces the direct helper family to include arities 0..=2,
     // so all CA frame-helper trampoline `else` arms below are baseline-only.
     debug_assert!(!ca.emit_ca || residual_max_arity.is_some());
@@ -6271,21 +6310,60 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     });
     // Declared by the module that *defines* a parameter entry and by one that
     // only *calls* another module's: a loop-closing JUMP naming a published
-    // wide slot needs the callee's type to `return_call_indirect` it.
-    let label_param_type_idx = (label_param_entry || *external_jump_wide_slot != 0).then(|| {
+    // wide slot needs the callee's type to `return_call_indirect` it. The
+    // owner freezes its own width; the caller declares that same width (wasm
+    // types compare structurally). Two owners may differ. A merged region's
+    // foreign JUMP uses the same rule against `ExternalJump::wide_arity`.
+    let jump_wide_arity = if *external_jump_wide_slot != 0 {
+        *external_jump_wide_arity
+    } else {
+        0
+    };
+    let owner_wide_type_idx = if label_param_arity > 0 {
         let idx = next_type_idx;
         next_type_idx += 1;
         types.ty().function(
             std::iter::once(ValType::I32)
-                .chain(std::iter::repeat_n(
-                    ValType::I64,
-                    crate::FROZEN_LABEL_PARAM_ARITY,
-                ))
+                .chain(std::iter::repeat_n(ValType::I64, label_param_arity))
                 .collect::<Vec<_>>(),
             vec![ValType::I32],
         );
-        idx
-    });
+        Some(idx)
+    } else {
+        None
+    };
+    let mut jump_wide_arities = Vec::new();
+    if jump_wide_arity > 0 {
+        jump_wide_arities.push(jump_wide_arity);
+    }
+    for bridge in emitted_bridges {
+        if let Some(ext) = &bridge.external_jump
+            && ext.wide_slot != 0
+            && ext.wide_arity > 0
+            && !jump_wide_arities.contains(&ext.wide_arity)
+        {
+            jump_wide_arities.push(ext.wide_arity);
+        }
+    }
+    let mut jump_wide_type_by_arity = indexmap::IndexMap::new();
+    for arity in jump_wide_arities {
+        let type_idx = if arity == label_param_arity {
+            owner_wide_type_idx
+                .expect("a JUMP width matching the owner reuses the owner label-param type")
+        } else {
+            let idx = next_type_idx;
+            next_type_idx += 1;
+            types.ty().function(
+                std::iter::once(ValType::I32)
+                    .chain(std::iter::repeat_n(ValType::I64, arity))
+                    .collect::<Vec<_>>(),
+                vec![ValType::I32],
+            );
+            idx
+        };
+        jump_wide_type_by_arity.insert(arity, type_idx);
+    }
+    let jump_wide_type_idx = jump_wide_type_by_arity.get(&jump_wide_arity).copied();
     // Assembler386.assemble_bridge then write_pending_failure_recoveries:
     // each guard of the bridge gets generate_quick_failure, independent of
     // rebuild_faillocs_from_descr (how THIS module was entered).
@@ -6526,7 +6604,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         // The narrow shim keeps type 0 so the host and every type-0 indirect
         // call still enter here; the wide entry follows it.
         functions.function(0);
-        functions.function(label_param_type_idx.expect("a parameter entry declares its own type"));
+        functions.function(owner_wide_type_idx.expect("a parameter entry declares its own type"));
     } else {
         functions.function(bridge_entry_type_idx.unwrap_or(0));
     }
@@ -6609,9 +6687,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         *fail_index_base,
         *external_jump_slot,
         *external_jump_key,
-        label_param_type_idx
-            .filter(|_| *external_jump_wide_slot != 0)
-            .map(|type_idx| (*external_jump_wide_slot, type_idx)),
+        jump_wide_type_idx.map(|type_idx| (*external_jump_wide_slot, type_idx, jump_wide_arity)),
+        &jump_wide_type_by_arity,
         *frame,
         residual_max_arity.map(|_| residual_type_base),
         &typed_residual_type_indices,
@@ -6620,6 +6697,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         ca_helper_type_idx,
         *trace_entry_census,
         label_param_entry,
+        label_param_arity,
         inline_trip.map(|probe| (probe, inline_trip_type_idx)),
         &spill_helper_indices,
         frame_wb_type_idx.map(|_| first_spill_func_idx + spill_arities.len() as u32),
@@ -6631,7 +6709,28 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         }),
     )?;
     if label_param_entry {
-        codes.function(&build_label_param_shim(*frame, trace_func_idx + 1));
+        // Shim `_check_frame_depth` iff `wide_body_skips_frame_depth_check`.
+        let skip_wide_entry_depth_check = wide_body_skips_frame_depth_check(true, ca);
+        let depth_check =
+            (skip_wide_entry_depth_check && ca.realloc_fn_ptr != 0 && residual_max_arity.is_some())
+                .then(|| {
+                    let gcmap_ptr = realloc_entry_gcmap(*frame, inputargs, ca.gcmap_sink);
+                    LabelParamDepthCheck {
+                        realloc_fn_ptr: ca.realloc_fn_ptr,
+                        residual_type_base,
+                        gcmap_ptr,
+                        ca_reload_fn_ptr: ca.ca_reload_fn_ptr,
+                        jf_top_addr: ca.jf_top_addr,
+                        propagate_exception_descr: ca.attached.propagate_exception_descr,
+                        depth_items: entry_frame_depth_items(ca, frame),
+                    }
+                });
+        codes.function(&build_label_param_shim(
+            *frame,
+            trace_func_idx + 1,
+            label_param_arity,
+            depth_check,
+        ));
     }
     codes.function(&func);
     for &arity in &spill_arities {
@@ -6655,19 +6754,99 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     Ok((module.finish(), guards, num_ref_homes, used_labels))
 }
 
-fn build_label_param_shim(frame: FrameGeometry, wide_func_idx: u32) -> Function {
-    let mut func = Function::new(Vec::new());
+/// Whether a label-param owner's wide body omits `_check_frame_depth`.
+///
+/// assembler.py `_check_frame_depth` at bridge / entry-bridge / loop
+/// entry. A label-param owner's FIRST compile omits it from the wide
+/// body: x86 `closing_jump` is a `JMP` to `target_token._ll_loop_code`
+/// (no prologue), and `_check_frame_depth` already ran in
+/// `assemble_loop` / `assemble_bridge` (`update_frame_depth`).
+///
+/// First-compile wide body is reached only (a) from the type-0 shim,
+/// which checks; (b) from a JUMP site that either checks or whose
+/// caller geometry covers the target's first-compile geometry
+/// (`FrameGeometry::extend`); (c) after a re-emit, the slot holds a
+/// body that checks again (`CaParams::is_reemit`), so JUMPs baked
+/// against the earlier geometry stay safe. `reemit_loop` sets
+/// `is_reemit`; `home_gcmap_has_prior` is also set on compile_bridge
+/// and is not this signal.
+///
+/// One `_check_frame_depth` on every entry path (rv111 FIX):
+///
+/// ```text
+/// path                         first compile                 after re-emit
+/// execute() / type-0 shim      shim checks, body skips       shim skips, body checks
+/// wide JUMP, covering          no site, body skips           no site, body checks
+/// wide JUMP, shallower caller  JUMP-site (`!checks_depth`)   n/a (target still first-compile)
+/// wide JUMP after target re-emit  —                          no site (`checks_depth`), body checks
+/// ```
+///
+/// The type-0 shim emits the check iff this returns true (the shim site
+/// passes `label_param_entry = true`). The wide body emits iff this
+/// returns false.
+fn wide_body_skips_frame_depth_check(label_param_entry: bool, ca: &CaParams) -> bool {
+    label_param_entry && !ca.is_reemit
+}
+
+/// Signed item count `_check_frame_depth` compares against at function
+/// entry. Zero `CaParams::frame_depth_items` uses this module's geometry.
+fn entry_frame_depth_items(ca: &CaParams, frame: &FrameGeometry) -> usize {
+    if ca.frame_depth_items != 0 {
+        ca.frame_depth_items
+    } else {
+        frame.signed_item_count()
+    }
+}
+
+struct LabelParamDepthCheck {
+    realloc_fn_ptr: i64,
+    residual_type_base: u32,
+    gcmap_ptr: i64,
+    ca_reload_fn_ptr: i64,
+    jf_top_addr: Option<u32>,
+    propagate_exception_descr: usize,
+    depth_items: usize,
+}
+
+fn build_label_param_shim(
+    frame: FrameGeometry,
+    wide_func_idx: u32,
+    wide_arity: usize,
+    depth_check: Option<LabelParamDepthCheck>,
+) -> Function {
+    // Local 1 is `_check_frame_depth`'s realloc result when the shim, not
+    // the wide body, owns the check (`execute` / CALL_ASSEMBLER / host).
+    let locals = if depth_check.is_some() {
+        vec![(1, ValType::I32)]
+    } else {
+        Vec::new()
+    };
+    let mut func = Function::new(locals);
     let mut raw_sink = func.instructions();
     let mut sink = PeepSink::new(&mut raw_sink);
 
+    if let Some(check) = depth_check {
+        emit_check_frame_depth(
+            &mut sink,
+            check.depth_items,
+            check.realloc_fn_ptr,
+            check.residual_type_base,
+            check.gcmap_ptr,
+            1,
+            check.ca_reload_fn_ptr,
+            check.jf_top_addr,
+            check.propagate_exception_descr,
+        );
+    }
+
     sink.local_get(0);
     let key = frame.dispatch_key_ofs;
-    for k in 0..crate::FROZEN_LABEL_PARAM_ARITY {
+    for k in 0..wide_arity {
         let ofs = frame.spill_slot_ofs(k as u64);
-        // The wide type is process-wide (`FROZEN_LABEL_PARAM_ARITY`); this
-        // frame may be narrower. Load only slots that end at or before the
-        // dispatch key (`debug_assert_dispatch_entry_slots`) and zero-pad
-        // the rest so `jfi_frame_size` need not follow the type arity.
+        // This owner's frozen width. The frame may be narrower: load only
+        // slots that end at or before the dispatch key
+        // (`debug_assert_dispatch_entry_slots`) and zero-pad the rest so
+        // `jfi_frame_size` need not follow the type arity.
         if ofs + SLOT_SIZE <= key {
             sink.local_get(0);
             sink.i64_load(mem64(ofs));
@@ -7135,11 +7314,16 @@ fn build_function(
     // target's entry `br_table` lands on that label's resume loader. `0` when
     // the target is not peeled (no dispatch reads the slot).
     external_jump_key: u32,
-    // `(wide table slot, wasm type index)` of the target's fixed-arity
+    // `(wide table slot, wasm type index, frozen arity)` of the target's
     // parameter entry, when it published one. The terminal external JUMP then
     // passes its args as parameters instead of through the frame slots the
     // target's narrow shim reads back.
-    external_jump_wide: Option<(u32, u32)>,
+    external_jump_wide: Option<(u32, u32, usize)>,
+    // Width → wasm type index for every wide JUMP this module declares: the
+    // standalone `external_jump_wide` target and each merged-region
+    // `ExternalJump::wide_arity`. Equal widths share an index; an arity that
+    // matches the owner's label-param type reuses that index.
+    jump_wide_type_by_arity: &indexmap::IndexMap<usize, u32>,
     frame: FrameGeometry,
     // Base wasm type index of the `(i64×n)->i64` residual-call types (type
     // `residual_type_base + n` for arity `n`), or `None` when the trace has no
@@ -7163,6 +7347,7 @@ fn build_function(
     ca_helper_type_idx: u32,
     trace_entry_census: Option<crate::TraceEntryCensusStorage>,
     label_param_entry: bool,
+    label_param_arity: usize,
     inline_trip: Option<(InlineTripProbe, u32)>,
     spill_helper_indices: &indexmap::IndexMap<usize, u32>,
     frame_wb_func_idx: Option<u32>,
@@ -7456,21 +7641,15 @@ fn build_function(
         });
     }
 
-    // assembler.py `_check_frame_depth` at bridge / entry-bridge entry.
-    // The depth is a constant of this module; the running length is the
-    // JitFrame `jf_frame` length word immediately before local 0.
-    if ca.realloc_fn_ptr != 0
+    // Wide-body `_check_frame_depth` iff `!wide_body_skips_frame_depth_check`.
+    if !wide_body_skips_frame_depth_check(label_param_entry, &ca)
+        && ca.realloc_fn_ptr != 0
         && let Some(base) = residual_type_base
     {
         let gcmap_ptr = realloc_entry_gcmap(frame, entry_inputargs, ca.gcmap_sink);
-        let depth_items = if ca.frame_depth_items != 0 {
-            ca.frame_depth_items
-        } else {
-            frame.signed_item_count()
-        };
         emit_check_frame_depth(
             &mut sink,
-            depth_items,
+            entry_frame_depth_items(&ca, &frame),
             ca.realloc_fn_ptr,
             base,
             gcmap_ptr,
@@ -7708,9 +7887,9 @@ fn build_function(
 
     // A merged region whose closing JUMP names a LABEL published by another
     // module leaves this function the way its out-of-line bridge did — by
-    // tail-calling that module — because `br` cannot cross one. Its ops are in
-    // this stream, so the transfer has to be selected per operation rather
-    // than per function.
+    // tail-calling that module's wide entry when the target published one —
+    // because `br` cannot cross one. Its ops are in this stream, so the
+    // transfer has to be selected per operation rather than per function.
     let external_jump_by_op: Vec<Option<&ExternalJump>> =
         if inlined_bridges.iter().any(|b| b.external_jump.is_some()) {
             let mut by_op = vec![None; ops.len()];
@@ -7770,7 +7949,7 @@ fn build_function(
             // (`HomeStoreAt` dates a LABEL arg at the first collecting site
             // after that LABEL: `before_call` / `_sync_var_to_stack`).
             for (i, la) in all_label_args[labels_passed].iter().enumerate() {
-                if label_param_entry {
+                if label_param_entry && all_label_args[labels_passed].len() <= label_param_arity {
                     sink.local_get(i as u32 + 1);
                     if la.ty() == Some(Type::Ref) {
                         // Same wrap as the param-entry loader / frame-entry
@@ -7954,16 +8133,34 @@ fn build_function(
             continue;
         }
         // The whole-function target is the one a label-less bridge module
-        // carries; a region brings its own.
-        let jump_external: Option<(u32, u32, Option<(u32, u32)>, FrameGeometry)> =
+        // carries; a region brings its own (`ExternalJump`), including the
+        // target's wide slot/arity/`wide_entry_checks_depth`.
+        let jump_external: Option<(u32, u32, Option<(u32, u32, usize)>, FrameGeometry, bool)> =
             if op.opcode == OpCode::Jump {
                 match external_jump_by_op.get(op_idx).copied().flatten() {
-                    Some(ext) => Some((ext.slot, ext.key, None, ext.frame)),
+                    Some(ext) => {
+                        let wide = if ext.wide_slot != 0 {
+                            jump_wide_type_by_arity
+                                .get(&ext.wide_arity)
+                                .copied()
+                                .map(|type_idx| (ext.wide_slot, type_idx, ext.wide_arity))
+                        } else {
+                            None
+                        };
+                        Some((
+                            ext.slot,
+                            ext.key,
+                            wide,
+                            ext.frame,
+                            ext.wide_entry_checks_depth,
+                        ))
+                    }
                     None if !has_loop => Some((
                         external_jump_slot,
                         external_jump_key,
                         external_jump_wide,
                         ca.external_jump_frame.unwrap_or(frame),
+                        ca.external_jump_wide_entry_checks_depth,
                     )),
                     None => None,
                 }
@@ -7974,10 +8171,14 @@ fn build_function(
             OpCode::Label => {}
 
             OpCode::Jump if jump_external.is_some() => {
-                let (external_jump_slot, external_jump_key, external_jump_wide, jump_frame) =
-                    jump_external.expect(
-                        "the arm guard just established this JUMP has a cross-module target",
-                    );
+                let (
+                    external_jump_slot,
+                    external_jump_key,
+                    external_jump_wide,
+                    jump_frame,
+                    target_wide_entry_checks_depth,
+                ) = jump_external
+                    .expect("the arm guard just established this JUMP has a cross-module target");
                 // A JUMP in a trace with no local LABEL closes back into a
                 // *separate* loop module (a loop-closing bridge). There is no
                 // enclosing `loop` to `br` to, so hand the jump args — the
@@ -8013,8 +8214,38 @@ fn build_function(
                     // Target's `br_table` loads its own `dispatch_key_ofs`.
                     sink.i64_store(mem64(jump_frame.dispatch_key_ofs));
                 };
-                if let Some((wide_slot, wide_type_idx)) = external_jump_wide
-                    .filter(|_| jump_args.len() <= crate::FROZEN_LABEL_PARAM_ARITY)
+                // x86 `closing_jump` / `assemble_bridge` `_check_frame_depth`:
+                // the JUMP is not a new prologue. Emit the check here only
+                // when the target's wide body does not check (a first-compile
+                // owner; `LabelTarget::wide_entry_checks_depth` is false) AND
+                // this module's geometry is shallower than the target's
+                // (`FrameGeometry::extend` keeps offsets and only appends).
+                // A bridge compiled after a re-emit sees
+                // `wide_entry_checks_depth` and does not emit a second check.
+                // A merged-region JUMP uses `ExternalJump::wide_entry_checks_depth`
+                // of that region's target, not the owner's module-level flag.
+                let emit_jump_frame_check = |sink: &mut PeepSink<'_, '_>| {
+                    if ca.realloc_fn_ptr != 0
+                        && let Some(base) = residual_type_base
+                        && !target_wide_entry_checks_depth
+                        && frame.signed_item_count() < jump_frame.signed_item_count()
+                    {
+                        let gcmap_ptr = site_gcmap.get(op_idx).copied().unwrap_or(0);
+                        emit_check_frame_depth(
+                            sink,
+                            jump_frame.signed_item_count(),
+                            ca.realloc_fn_ptr,
+                            base,
+                            gcmap_ptr,
+                            realloc_result_local,
+                            ca.ca_reload_fn_ptr,
+                            ca.jf_top_addr,
+                            ca.attached.propagate_exception_descr,
+                        );
+                    }
+                };
+                if let Some((wide_slot, wide_type_idx, wide_arity)) =
+                    external_jump_wide.filter(|&(_, _, wide_arity)| jump_args.len() <= wide_arity)
                 {
                     // The target's narrow entry is a shim that loads the
                     // in-bounds label parameters and tail-calls the wide one,
@@ -8022,9 +8253,10 @@ fn build_function(
                     // back is a round trip through memory. Both its entry
                     // input loader and every LABEL resume loader read the
                     // parameters, so hand the values over directly.
+                    emit_jump_frame_check(&mut sink);
                     store_dispatch_key(&mut sink);
                     sink.local_get(0); // frame_ptr argument to the loop
-                    for k in 0..crate::FROZEN_LABEL_PARAM_ARITY {
+                    for k in 0..wide_arity {
                         match jump_args.get(k) {
                             Some(jump_arg) => {
                                 emit_resolve(&mut sink, value_types, jump_arg.to_opref())
@@ -8033,7 +8265,7 @@ fn build_function(
                             // arity equals the target label's argument count,
                             // and the loader reads exactly that many, so the
                             // parameters past it are never read. They exist to
-                            // make one function type serve every arity.
+                            // pad this owner to its frozen width.
                             None => {
                                 sink.i64_const(0);
                             }
@@ -8043,6 +8275,7 @@ fn build_function(
                     emit_push_site(&mut sink, &site_gcmap, op_idx);
                     sink.return_call_indirect(0, wide_type_idx);
                 } else {
+                    // Narrow entry (shim or non-wide body) already checks.
                     for (i, jump_arg) in jump_args.iter().enumerate() {
                         sink.local_get(0); // frame_ptr
                         emit_resolve(&mut sink, value_types, jump_arg.to_opref());
@@ -11790,13 +12023,45 @@ pub fn has_label_param_entry(
     let labels_fit = label_arg_counts(ops)
         .into_iter()
         .take(resumable)
-        .all(|arity| arity <= crate::FROZEN_LABEL_PARAM_ARITY);
-    // The wide type is process-wide (`FROZEN_LABEL_PARAM_ARITY`).
+        .all(|arity| arity <= crate::MAX_LABEL_PARAM_ARITY);
+    // 24 is a cap, not the type width. An owner freezes
+    // `max(inputargs, resumable LABEL arities)` on first compile.
     // `build_label_param_shim` zero-pads parameters whose spill slots would
     // reach this frame's dispatch key, so a compact frame smaller than that
-    // arity still publishes the same type (`jfi_frame_size` does not follow
-    // the type width).
-    labels_fit && inputargs.len() <= crate::FROZEN_LABEL_PARAM_ARITY
+    // arity still publishes (`jfi_frame_size` does not follow the type width).
+    labels_fit && inputargs.len() <= crate::MAX_LABEL_PARAM_ARITY
+}
+
+/// Width this owner would publish on a first compile: `max(inputargs.len(),
+/// every resumable LABEL's arg count)`. `0` when [`has_label_param_entry`]
+/// is false.
+pub fn label_param_arity_of(inputargs: &[InputArgRc], ops: &[Op]) -> usize {
+    let resumable = resumable_label_count(ops);
+    label_arg_counts(ops)
+        .into_iter()
+        .take(resumable)
+        .max()
+        .unwrap_or(0)
+        .max(inputargs.len())
+}
+
+/// Frozen width when `frozen` is `Some`; otherwise the first-compile width
+/// (or `0` when the shape is ineligible). A re-emit must pass the stored
+/// value so the `trace_wide` type cannot change.
+pub fn resolved_label_param_arity(
+    inputargs: &[InputArgRc],
+    ops: &[Op],
+    bridge_entry_arity: Option<usize>,
+    frozen: Option<usize>,
+) -> usize {
+    if let Some(frozen) = frozen {
+        return frozen;
+    }
+    if has_label_param_entry(inputargs, ops, bridge_entry_arity) {
+        label_param_arity_of(inputargs, ops)
+    } else {
+        0
+    }
 }
 
 /// Per-label `(resume_safe, requires_own_frame)` metadata in ordinal order.
@@ -14893,6 +15158,8 @@ mod tests {
             inline_trip: None,
             external_jump_slot: 0,
             external_jump_wide_slot: 0,
+            external_jump_wide_arity: 0,
+            frozen_label_param_arity: None,
             external_jump_key: 0,
             frame: FrameGeometry::fixed(),
             ca: CaParams::default(),

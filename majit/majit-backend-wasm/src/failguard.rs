@@ -516,6 +516,8 @@ mod tests {
         super::LabelTarget {
             func_handle,
             wide_slot: 0,
+            wide_arity: 0,
+            wide_entry_checks_depth: false,
             key: 0,
             num_args: 0,
             resume_safe: true,
@@ -552,8 +554,16 @@ mod tests {
 pub struct LabelTarget {
     /// Table slot of the owning loop's compiled function.
     pub func_handle: u32,
-    /// Table slot of the fixed-arity label-parameter entry, or 0 when absent.
+    /// Table slot of the label-parameter entry, or 0 when absent. The entry's
+    /// wasm type is `(i32, i64×wide_arity) -> i32`, frozen on first compile.
     pub wide_slot: u32,
+    /// Frozen parameter count after `frame_ptr`. A JUMP pads only up to this
+    /// width; `jump_args.len() > wide_arity` takes the narrow frame path.
+    pub wide_arity: usize,
+    /// True when this owner's wide body emits `_check_frame_depth` (a
+    /// `reemit_loop` restamp). False on first compile, so a shallower JUMP
+    /// site emits the check itself.
+    pub wide_entry_checks_depth: bool,
     /// Resume dispatch key (`label ordinal + 1`) the bridge's JUMP writes.
     pub key: u32,
     /// The label's arg count — the resume loader reads exactly this many
