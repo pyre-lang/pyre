@@ -9677,8 +9677,7 @@ where
         };
         // arraydescr: geometry for the live items-block allocation
         // (`base_size + length*itemsize` bytes, cleared, length word
-        // at `len_offset`), matching `bh_new_array`
-        // (runner.rs `dynasm_alloc_oldgen_varsize_typed_and_set_len`).
+        // at `len_offset`), the same geometry `bh_new_array` allocates.
         let (array_base_size, array_itemsize, array_len_offset, array_type_id) = {
             let frame = self.frames.current_mut();
             let bh = frame.runtime_bh_descr(array_descr_idx).unwrap_or_else(|| {

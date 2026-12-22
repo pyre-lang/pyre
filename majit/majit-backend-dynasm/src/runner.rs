@@ -4595,14 +4595,17 @@ impl Backend for DynasmBackend {
             majit_ir::descr::is_collector_array_tid(type_id),
             "bh_new_array requires ArrayDescr.tid (descr.py get_type_id) — got {type_id}"
         );
-        // Old-gen for the same reason as `bh_new_with_vtable`: a resume
-        // materializes the inlined frame's `locals_cells_stack` array and the
-        // blackhole holds it (via the frame) across the minor collections the
-        // deep forward recursion triggers.  A non-moving array keeps the frame's
-        // field valid without a cross-generation write barrier, and keeps the
-        // whole materialized graph in one generation.
-        dynasm_alloc_oldgen_varsize_typed_and_set_len(
-            type_id, base_size, itemsize, len_offset, length,
+        // `llmodel.py` `AbstractLLCPU.bh_new_array` → `gc_ll_descr.gc_malloc_array`
+        // (nursery unless the block is oversized). The array pointer is a
+        // blackhole `registers_r` livevar / residual adapter formal; a minor
+        // then traces every item (`GCBase.trace` variable part), so a young
+        // GCREF stored only as an item stays alive with the array.
+        // `bh_setfield_gc_r` barriers a frame field that names the array, so a
+        // nursery `locals_cells_stack` is remembered and the field is rewritten
+        // when the array moves. Zero-fill matches `gct_zero_gc_pointers_inside`
+        // / `bh_new_array_clear = bh_new_array`.
+        dynasm_alloc_varsize_typed_and_set_len_maybe_clear(
+            type_id, base_size, itemsize, len_offset, length, true,
         ) as i64
     }
 
