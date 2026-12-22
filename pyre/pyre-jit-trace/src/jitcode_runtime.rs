@@ -132,6 +132,7 @@ fn load_jitcode(index: usize) -> Arc<JitCode> {
     // still 1 here, no consumer has cloned yet — using
     // `pyre_interpreter::jit_trace_fnaddrs()`'s runtime values.
     crate::runtime_fnaddr_patch::patch_constants_i_fnaddrs(std::slice::from_mut(&mut jitcode));
+    crate::runtime_fnaddr_patch::clear_abi_unsound_fnaddrs(std::slice::from_mut(&mut jitcode));
     // Host-static *data* addresses the assembler tagged on `reloc_consts_i`
     // (`ConstIRelocKind::StaticAddr`; exception-class llexitcase) and
     // `reloc_consts_r` (prebuilt `HostStaticAddrs.refs`). Re-pair those

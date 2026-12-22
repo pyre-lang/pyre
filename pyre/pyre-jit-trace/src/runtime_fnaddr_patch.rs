@@ -158,6 +158,39 @@ pub fn patch_constants_i_fnaddrs(jitcodes: &mut [Arc<JitCode>]) {
     }
 }
 
+/// Clear `JitCode.fnaddr` where the address cannot be called with one word
+/// per argument and one result register
+/// ([`pyre_interpreter::is_abi_unsound_argument_residual`] /
+/// [`pyre_interpreter::is_abi_unsound_result_residual`]).
+///
+/// `bhimpl_inline_call_*` calls `jitcode.fnaddr`. A helper that returns
+/// `Option<i64>` answers its discriminant there, where the jitcode's own
+/// result is the boxed `Option`. With `fnaddr` 0 (`JitCode.__init__`
+/// `fnaddr=None`) the blackhole runs the jitcode body instead, and the
+/// walker's resume scan reads the same field. A jitcode without a body keeps
+/// its address: there is nothing else to run.
+///
+/// Runs after [`patch_constants_i_fnaddrs`]. The `constants_i` funcptr of a
+/// `residual_call_*` keeps the address; it names the callee the walker
+/// declines.
+pub fn clear_abi_unsound_fnaddrs(jitcodes: &mut [Arc<JitCode>]) {
+    for arc in jitcodes.iter_mut() {
+        let addr = arc.fnaddr as usize;
+        if arc.try_body().is_none()
+            || !(pyre_interpreter::is_abi_unsound_argument_residual(addr)
+                || pyre_interpreter::is_abi_unsound_result_residual(addr))
+        {
+            continue;
+        }
+        Arc::get_mut(arc)
+            .expect(
+                "clear_abi_unsound_fnaddrs: Arc<JitCode> already shared before patch — \
+                 every caller must run this before publishing the table to consumers",
+            )
+            .fnaddr = 0;
+    }
+}
+
 /// Resolve a reloc-descriptor path to this process's function address.
 ///
 /// The descriptor stores the `jit_trace_fnaddrs` key the codewriter
@@ -2574,6 +2607,39 @@ mod tests {
             live_unresolved.is_empty(),
             "non-symbolic fnaddr_reloc did not resolve and was not disarmed: {live_unresolved:?}"
         );
+    }
+
+    /// `try_hash_w` returns `Option<i64>`, two words. The blackhole must run
+    /// its body, not its address.
+    #[test]
+    fn abi_unsound_inline_callee_has_no_callable_fnaddr() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let mut jcs = unpatched_production_jitcodes();
+        patch_constants_i_fnaddrs(&mut jcs);
+        let bound = |jcs: &[Arc<JitCode>], leaf: &str| {
+            jcs.iter()
+                .find(|jc| jc.name == leaf)
+                .unwrap_or_else(|| panic!("{leaf} has a jitcode"))
+                .fnaddr
+        };
+        assert!(pyre_interpreter::is_abi_unsound_result_residual(
+            bound(&jcs, "try_hash_w") as usize
+        ));
+        let sound = bound(&jcs, "object_key_for_checked");
+
+        clear_abi_unsound_fnaddrs(&mut jcs);
+
+        assert_eq!(bound(&jcs, "try_hash_w"), 0);
+        assert_eq!(bound(&jcs, "object_key_for_checked"), sound);
+        for jc in jcs.iter().filter(|jc| jc.try_body().is_some()) {
+            let addr = jc.fnaddr as usize;
+            assert!(
+                !pyre_interpreter::is_abi_unsound_argument_residual(addr)
+                    && !pyre_interpreter::is_abi_unsound_result_residual(addr),
+                "{} keeps an address the residual ABI cannot call",
+                jc.name
+            );
+        }
     }
 
     #[test]
