@@ -1796,7 +1796,12 @@ jobs:
       #
       # The dynasm leg of the backend matrix is the one holding both halves:
       # it is where check.py builds wasm alongside the native backend.
-      if: runner.os == 'Linux' && matrix.backend == 'dynasm'
+      #
+      # Gated on the build, not on check.py, for the reason the parity step
+      # gives: a ratio row red on check.py otherwise skips these tests on every
+      # run. This test file's recursive call-assembler test went red on main
+      # and nobody saw it until a run happened to get past check.py.
+      if: ${{ !cancelled() && runner.os == 'Linux' && matrix.backend == 'dynasm' && steps.build-pyre.outcome == 'success' }}
       run: cargo test -p majit-backend-wasm --test codegen_test -- --ignored
     - name: Run pyre/extra_tests/pip (hermetic pip end-to-end, Linux only)
       # Drives the release `pyre-dynasm` through venv, ensurepip, a wheel

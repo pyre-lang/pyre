@@ -13,6 +13,18 @@ use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 
+/// Exact `array.array` or a subclass of the wrapped type, once that type
+/// exists.  `ensure_array_typeobjects` is a no-op without pyre-module hooks,
+/// so `gettypeobject(ARRAY_TYPE)` stays null on a core build — skip the
+/// `isinstance_w` then, as `memoryview_is_native_buffer_descr` already does.
+unsafe fn is_array_or_subclass(obj: PyObjectRef) -> bool {
+    if pyre_object::interp_array::is_array(obj) {
+        return true;
+    }
+    let array_ty = crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE);
+    !array_ty.is_null() && crate::baseobjspace::isinstance_w(obj, array_ty)
+}
+
 /// `buffer_w` — select the byte-storage `Buffer` variant for a memoryview
 /// backing by concrete kind, so a bytes / bytearray / array *subclass* backing
 /// is tagged for its own fields (`bytes_like_data` exact-branches on the type
@@ -29,10 +41,7 @@ unsafe fn memoryview_backing_buffer(backing: PyObjectRef) -> pyre_object::buffer
             Buffer::Byte { w_obj: backing }
         } else if pyre_object::bytesobject::is_bytes(backing) {
             Buffer::String { w_obj: backing }
-        } else if crate::baseobjspace::isinstance_w(
-            backing,
-            crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE),
-        ) {
+        } else if is_array_or_subclass(backing) {
             Buffer::Array { w_obj: backing }
         } else if crate::baseobjspace::isinstance_w(
             backing,
@@ -325,10 +334,8 @@ unsafe fn w_memoryview_new_plain(
         let sp = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(w_obj);
         crate::typedef::ensure_array_typeobjects();
-        let array_ty = crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE);
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
-        let is_array = pyre_object::interp_array::is_array(r_obj)
-            || crate::baseobjspace::isinstance_w(r_obj, array_ty);
+        let is_array = is_array_or_subclass(r_obj);
         // A Raw view keeps its explicit format object; a Simple view derives 'B'.
         if is_array {
             let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(fmt));
@@ -531,10 +538,7 @@ unsafe fn memoryview_buffer_params(obj: PyObjectRef) -> Option<(String, i64, boo
     let mut obj = obj;
     unsafe {
         pyre_object::with_roots!(obj => crate::typedef::ensure_array_typeobjects());
-        let array_ty = crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE);
-        if pyre_object::interp_array::is_array(obj)
-            || crate::baseobjspace::isinstance_w(obj, array_ty)
-        {
+        if is_array_or_subclass(obj) {
             let tc = pyre_object::interp_array::w_array_typecode(obj);
             let isz = pyre_object::interp_array::w_array_itemsize(obj);
             let fmt = pyre_object::interp_array::typecode_str(tc).to_owned();
@@ -2273,6 +2277,9 @@ unsafe fn memoryview_is_native_release_descr(descr: PyObjectRef) -> bool {
             crate::typedef::gettypeobject(&pyre_object::memoryview::MEMORYVIEW_TYPE),
             crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE),
         ] {
+            if base.is_null() {
+                continue;
+            }
             if crate::baseobjspace::lookup_in_type(base, "__release_buffer__")
                 .is_some_and(|native| std::ptr::eq(native, descr))
             {
@@ -30660,6 +30667,19 @@ mod tests {
     }
 
     impl Eq for StringToIntError<'_> {}
+
+    /// Without pyre-module the `array.array` type object is never built, so
+    /// `gettypeobject(ARRAY_TYPE)` is null. Under `JittedGuard` (a blackhole
+    /// resume) `W_TypeObject.issubtype` takes its version-tag arm, which reads
+    /// the type object, so the array test must not hand it that null.
+    #[test]
+    fn memoryview_buffer_params_bytes_without_array_type_under_jitted_guard() {
+        crate::typedef::init_typeobjects();
+        let obj = pyre_object::bytesobject::w_bytes_from_bytes(b"abc");
+        let _guard = majit_metainterp::JittedGuard::enter();
+        let params = unsafe { memoryview_buffer_params(obj) };
+        assert_eq!(params, Some(("B".to_owned(), 1, true, 3)));
+    }
 
     /// The identity helpers must match the function objects installed in the
     /// builtins namespace. A helper that names an inner body instead of the
