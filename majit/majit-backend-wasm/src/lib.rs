@@ -526,11 +526,10 @@ pub fn pending_inline_count(owner: &JitCellToken) -> usize {
 /// is taken, for an owner whose last emission was `owner_module_bytes` long.
 ///
 /// A merge re-emits the whole owner, so its cost scales with the owner's size
-/// rather than the region's: cranelift charges about 0.65 ms per KB of module,
-/// while a cross-module crossing the merge removes is about 2.5 ns. Those two
-/// rates are what [`DEFAULT_INLINE_TRIP_BYTES_FACTOR`] converts between; a
-/// bridge's entry count is a floor on the crossings removed, so the price is
-/// a floor too.
+/// rather than the region's, while the crossings it removes answer only to the
+/// bridge. [`DEFAULT_INLINE_TRIP_BYTES_FACTOR`] converts owner bytes into
+/// bridge entries; a bridge's entry count is a floor on the crossings removed,
+/// so the price is a floor too.
 ///
 /// [`INLINE_TRIP_THRESHOLD`] stays as the lower bound, because a fixture whose
 /// entire crossing budget is under a millisecond cannot pay back any rebuild.
@@ -3169,14 +3168,14 @@ const INLINE_TRIP_THRESHOLD: u64 = 100_000;
 /// merge re-emits — see [`inline_trip_threshold_for`], which takes the larger
 /// of the two.
 ///
-/// A merge charges cranelift for the whole owner while the crossings it removes
-/// answer only to the bridge, so a fixture whose owner is large enough loses on
-/// a merge the entry count alone would have taken. At this value `fannkuch`
-/// keeps 8 of its 10 merges and `nbody` 3 of its 4, dropping 30KB and 18KB of
-/// emitted module, while the merges of the four fixtures that never lose one
-/// are postponed by an amount too small to charge them anything. Twice this is
-/// already inside the band where postponement dominates.
-const DEFAULT_INLINE_TRIP_BYTES_FACTOR: u64 = 40;
+/// Set by measurement rather than a cost model: retired instructions over the
+/// wasm benchmark set for `INLINE_TRIP_THRESHOLD` in {30_000, 100_000,
+/// 300_000} and this factor in {10, 20, 40, 80}. At 10 `fannkuch` merges two
+/// more bridges than at 40 (12 against 10) for 1.3% fewer instructions, and
+/// every other program stays within 0.3%. A lower threshold merges
+/// `spectral_norm`'s bridges (+2.2%); a higher one postpones
+/// `builtin_len_descent`'s (+8.6%).
+const DEFAULT_INLINE_TRIP_BYTES_FACTOR: u64 = 10;
 
 /// Bytes of owner module above which a header merge waits for entry evidence
 /// through [`inline_trip_threshold_for`], rather than re-emitting immediately.
