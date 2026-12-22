@@ -18,6 +18,7 @@ SKIP_RECURSE_DIRS = frozenset(
     {"build", "deps", ".fingerprint", "incremental", "llbc", "pyre-jit-trace-cache"}
 )
 TOP_LEVEL_CARGO_EXTRAS = ("llbc", "pyre-jit-trace-cache")
+HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 @dataclass
@@ -105,6 +106,11 @@ def remove_entry(path: Path, stats: PruneStats, dry_run: bool) -> None:
     stats.bytes_removed += size
 
 
+def is_cargo_hash(suffix: str) -> bool:
+    """Return True if `suffix` looks like Cargo's lowercase hex hash."""
+    return len(suffix) >= 8 and all(ch in HEX_DIGITS for ch in suffix)
+
+
 def matches_stem_or_v1_hash(name: str, stems: set[str]) -> bool:
     """Match Cargo V2 bare name or V1 `<stem>-<hash>` (including `<stem>-<hash>.<ext>`)."""
     if name in stems:
@@ -113,7 +119,7 @@ def matches_stem_or_v1_hash(name: str, stems: set[str]) -> bool:
     if base in stems:
         return True
     dash = base.rfind("-")
-    return dash != -1 and base[:dash] in stems
+    return dash != -1 and is_cargo_hash(base[dash + 1 :]) and base[:dash] in stems
 
 
 def find_profile_dirs(target_dir: Path) -> list[Path]:

@@ -188,6 +188,27 @@ class PruneCiTargetCacheTests(unittest.TestCase):
             self.assertEqual(stats.bytes_removed, 2048)
             self.assertTrue(ws_file.exists())
 
+    def test_v1_fallback_requires_cargo_hash_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "target"
+            prof = root / "release"
+            ws_v2 = make_file(prof / "build" / "regex" / "h1" / "out" / "lib.rlib", 128)
+            ws_v1 = make_file(prof / "build" / "regex-0123abcd" / "output", 128)
+            dep_automata = make_file(
+                prof / "build" / "regex-automata" / "h1" / "out" / "lib.rlib", 256
+            )
+            dep_syntax = make_file(
+                prof / "build" / "regex-syntax" / "h1" / "out" / "lib.rlib", 256
+            )
+
+            stats = pruner.prune_target_cache(root, workspace_packages=["regex"])
+            self.assertEqual(stats.entries_removed, 2)
+            self.assertEqual(stats.bytes_removed, 256)
+            self.assertFalse(ws_v2.parent.parent.exists())
+            self.assertFalse(ws_v1.parent.exists())
+            self.assertTrue(dep_automata.exists())
+            self.assertTrue(dep_syntax.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

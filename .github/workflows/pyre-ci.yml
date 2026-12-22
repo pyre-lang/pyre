@@ -540,7 +540,7 @@ jobs:
          steps.llbc-extract.outputs.pyre_interpreter_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_module_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_jit_rewrote == '1' ||
-         steps.charon-target-cache.outputs.matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
+         steps.charon-target-cache.outputs.cache-matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
       shell: bash
       run: scripts/prune-ci-target-cache.py --max-stale-hash-days 7 "${CHARON_TARGET_DIR:-.pyre-build/charon-target}"
     - name: Save Charon cargo target
@@ -561,7 +561,7 @@ jobs:
          steps.llbc-extract.outputs.pyre_interpreter_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_module_rewrote == '1' ||
          steps.llbc-extract.outputs.pyre_jit_rewrote == '1' ||
-         steps.charon-target-cache.outputs.matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
+         steps.charon-target-cache.outputs.cache-matched-key == format('charon-target-{0}-{1}-{2}-{3}', runner.os, runner.arch, env.CHARON_VERSION, hashFiles('Cargo.lock')))
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CHARON_TARGET_DIR || '.pyre-build/charon-target' }}
