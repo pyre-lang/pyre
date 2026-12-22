@@ -1610,3 +1610,120 @@ fn finish_plain_final_descr_without_attached_singletons() {
     );
     assert_eq!(backend.get_int_value(&frame, 0), 42);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn test_aarch64_varsize_nursery_alloc_single_tls_load_and_alignment() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let mut gc = majit_gc::collector::MiniMarkGC::with_config(majit_gc::collector::GcConfig {
+        nursery_size: 1 << 20,
+        large_object_threshold: 1 << 20,
+        ..majit_gc::collector::GcConfig::default()
+    });
+    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+
+    let cases = [
+        (1usize, 13i64, 32usize), // 8 + 8 + 13 = 29 -> 32
+        (8, 5, 56),               // 8 + 8 + 40 = 56
+        (24, 2, 64),              // 8 + 8 + 48 = 64 (_mul_const_scaled add+lsl3)
+        (32, 2, 80),              // 8 + 8 + 64 = 80 (_mul_const_scaled lsl2+lsl3)
+        (3, 5, 32),               // 8 + 8 + 15 = 31 -> 32 (_mul_const_scaled add)
+        (7, 3, 40),               // 8 + 8 + 21 = 37 -> 40 (_mul_const_scaled mul)
+    ];
+    let tids: Vec<u32> = cases
+        .iter()
+        .map(|&(item_size, _, _)| {
+            gc.register_type(majit_gc::TypeInfo::varsize(
+                8,
+                item_size,
+                0,
+                false,
+                Vec::new(),
+            ))
+        })
+        .collect();
+
+    let backend = DynasmBackend::new();
+    backend.attach_default_test_descrs();
+    backend.set_gc_allocator(Box::new(gc));
+
+    for (idx, (&(item_size, length, expected_extent), &tid)) in
+        cases.iter().zip(tids.iter()).enumerate()
+    {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+        let len_arg = inputargs[0].opref();
+
+        let array_descr = majit_ir::descr::make_array_descr_full(0, 8, item_size, tid, Type::Int);
+        let alloc1 = Op::new(
+            OpCode::CallMallocNurseryVarsize,
+            &[
+                rb(OpRef::const_int(0)),
+                rb(OpRef::const_int(item_size as i64)),
+                rb(len_arg),
+            ],
+        );
+        alloc1.pos().set(OpRef::ref_op(1));
+        alloc1.setdescr(array_descr.clone());
+
+        let alloc2 = Op::new(
+            OpCode::CallMallocNurseryVarsize,
+            &[
+                rb(OpRef::const_int(0)),
+                rb(OpRef::const_int(item_size as i64)),
+                rb(len_arg),
+            ],
+        );
+        alloc2.pos().set(OpRef::ref_op(2));
+        alloc2.setdescr(array_descr);
+
+        let guard_descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Ref, Type::Ref]);
+        let guard = Op::new(OpCode::GuardAlwaysFails, &[]);
+        guard.pos().set(OpRef::void_op(3));
+        guard.set_fail_arg_types(vec![Type::Ref, Type::Ref]);
+        guard.setfailargs(vec![rb(OpRef::ref_op(1)), rb(OpRef::ref_op(2))].into());
+        guard.setdescr(guard_descr.clone());
+
+        let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(2))]);
+        finish.pos().set(OpRef::void_op(4));
+        finish.set_fail_arg_types(vec![Type::Ref]);
+        finish.setfailargs(vec![rb(OpRef::ref_op(2))].into());
+        finish.setdescr(majit_ir::descr::make_finish_descr(0, vec![Type::Ref]));
+
+        let ops_rc = [
+            OpRc::new(alloc1),
+            OpRc::new(alloc2),
+            OpRc::new(guard),
+            OpRc::new(finish),
+        ];
+        common::rebind_trace_arg_boxes(&inputargs, &ops_rc);
+        let token = JitCellToken::new(9300 + idx as i64);
+        backend
+            .compile_loop(&inputargs, &ops_rc, &token)
+            .expect("compile CallMallocNurseryVarsize");
+
+        let frame = backend.execute_token(&token, &[Value::Int(length)]);
+        assert!(std::ptr::addr_eq(
+            backend.get_latest_descr(&frame),
+            guard_descr.as_fail_descr().unwrap()
+        ));
+        let ptr1 = backend.get_ref_value(&frame, 0);
+        let ptr2 = backend.get_ref_value(&frame, 1);
+        assert_ne!(ptr1.0, 0);
+        assert_ne!(ptr2.0, 0);
+        assert_eq!(ptr1.0 % 8, 0, "ptr1 must be 8-byte aligned");
+        assert_eq!(ptr2.0 % 8, 0, "ptr2 must be 8-byte aligned");
+        let got_tid1 = unsafe { (*majit_gc::header::header_of(ptr1.0)).type_id() };
+        let got_tid2 = unsafe { (*majit_gc::header::header_of(ptr2.0)).type_id() };
+        assert_eq!(got_tid1, tid);
+        assert_eq!(got_tid2, tid);
+        assert_eq!(
+            ptr2.0 - ptr1.0,
+            expected_extent,
+            "item_size={item_size} length={length}: expected bump extent {expected_extent}, got {}",
+            ptr2.0 - ptr1.0
+        );
+    }
+}

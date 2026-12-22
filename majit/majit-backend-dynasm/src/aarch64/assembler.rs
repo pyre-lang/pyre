@@ -4223,38 +4223,64 @@ impl<'a> AssemblerARM64<'a> {
                 if !nursery_bound || max_length == 0 {
                     dynasm!(self.mc ; .arch aarch64 ; b =>slow_path);
                 } else {
-                    match arglocs.first() {
+                    let mut varsizeloc = match arglocs.first() {
                         Some(Loc::Reg(len_r)) => {
                             debug_assert_ne!(len_r.value, 0);
                             debug_assert_ne!(len_r.value, 1);
-                            dynasm!(self.mc ; .arch aarch64 ; mov x1, X(len_r.value));
+                            len_r.value
                         }
                         Some(Loc::Immed(len_i) | Loc::ImmedFloat(len_i)) => {
-                            self.emit_mov_imm64(1, len_i.value)
+                            self.emit_mov_imm64(1, len_i.value);
+                            1
                         }
-                        Some(Loc::Frame(len_f)) => self.emit_ldr_fp(1, len_f.ebp_loc.value),
-                        Some(Loc::Ebp(len_e)) => self.emit_ldr_fp(1, len_e.value),
+                        Some(Loc::Frame(len_f)) => {
+                            self.emit_ldr_fp(1, len_f.ebp_loc.value);
+                            1
+                        }
+                        Some(Loc::Ebp(len_e)) => {
+                            self.emit_ldr_fp(1, len_e.value);
+                            1
+                        }
                         other => {
                             panic!("CallMallocNurseryVarsize length is not a value: {other:?}")
                         }
+                    };
+                    if max_length < 4096 {
+                        dynasm!(self.mc ; .arch aarch64 ; cmp XSP(varsizeloc), max_length as u32);
+                    } else {
+                        self.emit_mov_imm64(16, max_length as i64);
+                        dynasm!(self.mc ; .arch aarch64 ; cmp X(varsizeloc), x16);
                     }
-                    self.emit_mov_imm64(16, max_length as i64);
+                    dynasm!(self.mc ; .arch aarch64 ; b.hi =>slow_path);
+                    let shiftsize = if crate::regalloc::valid_addressing_size(itemsize as usize) {
+                        crate::regalloc::get_scale(itemsize as usize)
+                    } else {
+                        let shift = self.mul_const_scaled(1, varsizeloc, itemsize);
+                        varsizeloc = 1;
+                        shift
+                    };
+                    let force_realignment = !(itemsize as usize).is_multiple_of(word);
+                    debug_assert!(
+                        force_realignment
+                            || ((base_size + header_size) as usize).is_multiple_of(word),
+                        "malloc_cond_varsize expects word-aligned base_size+header_size when itemsize is word-aligned"
+                    );
+                    let mut const_size = base_size + header_size;
+                    if force_realignment {
+                        const_size += word as i64 - 1;
+                    }
+                    self.emit_mov_imm64(17, const_size);
                     dynasm!(self.mc ; .arch aarch64
-                        ; cmp x1, x16
-                        ; b.hi =>slow_path
+                        ; add x1, x17, X(varsizeloc), lsl shiftsize as u32
                     );
                     self.load_threadlocal_base_to_x16();
-                    dynasm!(self.mc ; .arch aarch64 ; ldr x0, [x16, NURSERY_FREE_OFS]);
-                    self.emit_mov_imm64(16, itemsize);
-                    dynasm!(self.mc ; .arch aarch64 ; mul x1, x1, x16);
-                    self.emit_mov_imm64(16, base_size + header_size + 7);
-                    dynasm!(self.mc ; .arch aarch64 ; add x1, x1, x16);
-                    self.emit_mov_imm64(16, -8);
                     dynasm!(self.mc ; .arch aarch64
-                        ; and x1, x1, x16
+                        ; ldr x0, [x16, NURSERY_FREE_OFS]
                         ; add x1, x1, x0
                     );
-                    self.load_threadlocal_base_to_x16();
+                    if force_realignment {
+                        dynasm!(self.mc ; .arch aarch64 ; and x1, x1, !7u64);
+                    }
                     dynasm!(self.mc ; .arch aarch64
                         ; ldr x17, [x16, NURSERY_TOP_OFS]
                         ; cmp x1, x17
@@ -4781,12 +4807,12 @@ impl<'a> AssemblerARM64<'a> {
     }
 
     fn emit_load_gc_typeid_into_x16(&mut self, obj_reg: u8) {
-        let tid_ofs = -(majit_gc::header::GcHeader::SIZE as i64);
-        self.emit_mov_imm64(16, tid_ofs);
-        dynasm!(self.mc ; .arch aarch64
-            ; add x16, X(obj_reg), x16
-            ; ldr w16, [x16]
-        );
+        const TID_OFS: i32 = -(majit_gc::header::GcHeader::SIZE as i32);
+        const { assert!(TID_OFS >= -256 && TID_OFS <= 255) };
+        // aarch64/opassembler.py `_cmp_guard_gc_type`: single-instruction
+        // 32-bit typeid load (`LDR_uint32_ri`), using `LDUR` for pyre's
+        // negative `GcHeader` offset.
+        dynasm!(self.mc ; .arch aarch64 ; ldur w16, [X(obj_reg), TID_OFS]);
     }
 
     /// aarch64 analogue of x86/assembler.py:1893-1901
@@ -5894,6 +5920,34 @@ impl<'a> AssemblerARM64<'a> {
     /// `cpu.gc_ll_descr.get_typeid_from_classptr_if_gcremovetypeptr`.
     fn lookup_typeid_from_classptr(&self, classptr: usize) -> Option<u32> {
         self.classptr_to_typeid.get(&(classptr as i64)).copied()
+    }
+
+    /// `aarch64/assembler.py` `_mul_const_scaled`: factor trailing powers of 2
+    /// from `itemsize` so `add`/`lsl` handle odd/even multiples without `mul`
+    /// where possible, returning the residual `shiftsize` (`0..=3`) for the
+    /// outer scaled add. Uses `x17` as scratch when `mul` is required.
+    fn mul_const_scaled(&mut self, targetreg: u8, sourcereg: u8, itemsize: i64) -> u8 {
+        let shiftsize = if (itemsize & 7) == 0 {
+            3
+        } else if (itemsize & 3) == 0 {
+            2
+        } else if (itemsize & 1) == 0 {
+            1
+        } else {
+            0
+        };
+        let reduced = (itemsize as usize) >> shiftsize;
+        if crate::regalloc::valid_addressing_size(reduced.wrapping_sub(1)) {
+            let s = crate::regalloc::get_scale(reduced - 1) as u32;
+            dynasm!(self.mc ; .arch aarch64 ; add X(targetreg), X(sourcereg), X(sourcereg), lsl s);
+        } else if crate::regalloc::valid_addressing_size(reduced) {
+            let s = crate::regalloc::get_scale(reduced) as u32;
+            dynasm!(self.mc ; .arch aarch64 ; lsl X(targetreg), X(sourcereg), s);
+        } else {
+            self.emit_mov_imm64(17, reduced as i64);
+            dynasm!(self.mc ; .arch aarch64 ; mul X(targetreg), X(sourcereg), x17);
+        }
+        shiftsize
     }
 
     fn emit_guard_jcc(&mut self, fail_cc: u8) -> DynamicLabel {
@@ -8676,6 +8730,210 @@ mod tests {
             immed_cards, expected,
             "each index must dirty exactly its own card, and nothing else"
         );
+    }
+
+    #[test]
+    fn guard_gc_type_uses_ldur_for_typeid_load() {
+        let backend = DynasmBackend::new();
+        backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+
+        let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
+        let obj = inputargs[0].opref();
+        let guard_descr = majit_backend::make_resume_guard_descr_typed(vec![Type::Ref]);
+        let guard = Op::new(OpCode::GuardGcType, &[rb(obj), rb(OpRef::const_int(17))]);
+        guard.pos().set(OpRef::void_op(1));
+        guard.set_fail_arg_types(vec![Type::Ref]);
+        guard.setfailargs(vec![rb(obj)].into());
+        guard.setdescr(guard_descr.clone());
+
+        let finish = Op::new(OpCode::Finish, &[rb(obj)]);
+        finish.pos().set(OpRef::void_op(2));
+        finish.set_fail_arg_types(vec![Type::Ref]);
+        finish.setfailargs(vec![rb(obj)].into());
+        stamp_finish_descr(&finish);
+
+        let ops_rc = [OpRc::new(guard), OpRc::new(finish)];
+        rebind_trace_arg_boxes(&inputargs, &ops_rc);
+        let token = JitCellToken::new(9200);
+        backend
+            .compile_loop(&inputargs, &ops_rc, &token)
+            .expect("compile GuardGcType");
+
+        let compiled = token
+            .compiled
+            .get()
+            .expect("compiled code")
+            .downcast_ref::<super::CompiledCode>()
+            .expect("dynasm compiled code");
+        let code = unsafe {
+            std::slice::from_raw_parts(
+                compiled.buffer.ptr(dynasmrt::AssemblyOffset(0)),
+                compiled.buffer.len(),
+            )
+        };
+        let tid_ofs = -(majit_gc::header::GcHeader::SIZE as i32);
+        let ldur_any_reg = (0..29u8).any(|r| {
+            let ldur_insn = aarch64_insn_bytes(|mc| {
+                dynasm!(mc ; .arch aarch64 ; ldur w16, [X(r), tid_ofs]);
+            });
+            code.windows(4).any(|w| w == ldur_insn)
+        });
+        assert!(
+            ldur_any_reg,
+            "GuardGcType must emit single `ldur w16, [Xr, #-8]`"
+        );
+
+        let mut matching_buf = [17u64, 0u64];
+        let matching_ptr = unsafe { matching_buf.as_mut_ptr().add(1) as usize };
+        let frame_ok = backend.execute_token(&token, &[Value::Ref(GcRef(matching_ptr))]);
+        assert!(backend.get_latest_descr(&frame_ok).is_finish());
+
+        let mut wrong_buf = [18u64, 0u64];
+        let wrong_ptr = unsafe { wrong_buf.as_mut_ptr().add(1) as usize };
+        let frame_fail = backend.execute_token(&token, &[Value::Ref(GcRef(wrong_ptr))]);
+        assert!(std::ptr::addr_eq(
+            backend.get_latest_descr(&frame_fail),
+            guard_descr.as_fail_descr().unwrap()
+        ));
+    }
+
+    #[test]
+    fn varsize_nursery_alloc_uses_single_tls_load_and_mul_const_scaled() {
+        let mut gc = majit_gc::collector::MiniMarkGC::new();
+        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        let backend = DynasmBackend::new();
+        backend.attach_default_test_descrs();
+
+        let tls_load_insn = aarch64_insn_bytes(|mc| {
+            dynasm!(mc ; .arch aarch64 ; ldr x16, [sp, super::SAVED_THREADLOCAL_OFS]);
+        });
+        let free_load_insn = aarch64_insn_bytes(|mc| {
+            dynasm!(mc ; .arch aarch64 ; ldr x0, [x16, super::NURSERY_FREE_OFS]);
+        });
+        let top_load_insn = aarch64_insn_bytes(|mc| {
+            dynasm!(mc ; .arch aarch64 ; ldr x17, [x16, super::NURSERY_TOP_OFS]);
+        });
+        let mut tls_then_free = [0u8; 8];
+        tls_then_free[..4].copy_from_slice(&tls_load_insn);
+        tls_then_free[4..].copy_from_slice(&free_load_insn);
+        let mut tls_then_top = [0u8; 8];
+        tls_then_top[..4].copy_from_slice(&tls_load_insn);
+        tls_then_top[4..].copy_from_slice(&top_load_insn);
+
+        for (idx, &(item_size, expect_mul)) in [
+            (1usize, false),
+            (8usize, false),
+            (24usize, false),
+            (32usize, false),
+            (7usize, true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tid = gc.register_type(majit_gc::TypeInfo::varsize(
+                8,
+                item_size,
+                0,
+                false,
+                Vec::new(),
+            ));
+            let arena = CompileArena::new();
+            let rb = |r| bound_operand_from_opref(r, &arena);
+            let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+            let len = inputargs[0].opref();
+
+            let descr = majit_ir::descr::make_array_descr_full(0, 8, item_size, tid, Type::Int);
+            let alloc = Op::new(
+                OpCode::CallMallocNurseryVarsize,
+                &[
+                    rb(OpRef::const_int(0)),
+                    rb(OpRef::const_int(item_size as i64)),
+                    rb(len),
+                ],
+            );
+            alloc.pos().set(OpRef::ref_op(1));
+            alloc.setdescr(descr);
+
+            let finish = Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))]);
+            finish.pos().set(OpRef::void_op(2));
+            finish.set_fail_arg_types(vec![Type::Ref]);
+            finish.setfailargs(vec![rb(OpRef::ref_op(1))].into());
+            stamp_finish_descr(&finish);
+
+            let ops_rc = [OpRc::new(alloc), OpRc::new(finish)];
+            rebind_trace_arg_boxes(&inputargs, &ops_rc);
+
+            backend.set_gc_allocator(Box::new(std::mem::replace(
+                &mut gc,
+                majit_gc::collector::MiniMarkGC::new(),
+            )));
+            let token = JitCellToken::new(9240 + idx as i64);
+            backend
+                .compile_loop(&inputargs, &ops_rc, &token)
+                .expect("compile CallMallocNurseryVarsize");
+            // Keep gc alive across remaining iterations without resetting jitframe_tid.
+            gc = majit_gc::collector::MiniMarkGC::new();
+            let jtid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+            majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jtid);
+
+            let compiled = token
+                .compiled
+                .get()
+                .expect("compiled code")
+                .downcast_ref::<super::CompiledCode>()
+                .expect("dynasm compiled code");
+            let code = &compiled.buffer[compiled.entry_offset.0..];
+            let free_tls_loads = code.windows(8).filter(|w| *w == tls_then_free).count();
+            assert_eq!(
+                free_tls_loads, 1,
+                "item_size={item_size}: expected single threadlocal_base -> NURSERY_FREE_OFS load"
+            );
+            assert!(
+                !code.windows(8).any(|w| w == tls_then_top),
+                "item_size={item_size}: must not reload threadlocal_base before NURSERY_TOP_OFS"
+            );
+            let tls_loads = code.chunks_exact(4).filter(|w| *w == tls_load_insn).count();
+            assert_eq!(
+                tls_loads, 4,
+                "item_size={item_size}: expected 4 total threadlocal_base loads (header + single fast-path bump + slow-path reload + footer)"
+            );
+            let has_mul = (0..29u8).any(|r| {
+                let insn = aarch64_insn_bytes(|mc| {
+                    dynasm!(mc ; .arch aarch64 ; mul x1, X(r), x17);
+                });
+                code.windows(4).any(|w| w == insn)
+            });
+            assert_eq!(
+                has_mul, expect_mul,
+                "item_size={item_size}: unexpected mul instruction presence"
+            );
+            if item_size == 24 {
+                let has_scaled_add = (0..29u8).any(|r| {
+                    let insn = aarch64_insn_bytes(|mc| {
+                        dynasm!(mc ; .arch aarch64 ; add x1, X(r), X(r), lsl 1);
+                    });
+                    code.windows(4).any(|w| w == insn)
+                });
+                assert!(
+                    has_scaled_add,
+                    "item_size=24 must use _mul_const_scaled `add x1, Xr, Xr, lsl #1`"
+                );
+            } else if item_size == 32 {
+                let has_lsl = (0..29u8).any(|r| {
+                    let insn = aarch64_insn_bytes(|mc| {
+                        dynasm!(mc ; .arch aarch64 ; lsl x1, X(r), 2);
+                    });
+                    code.windows(4).any(|w| w == insn)
+                });
+                assert!(
+                    has_lsl,
+                    "item_size=32 must use _mul_const_scaled `lsl x1, Xr, #2`"
+                );
+            }
+        }
     }
 }
 
