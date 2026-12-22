@@ -1,12 +1,18 @@
 # pyre-check: requires-modules=gc
 # pyre-check: max-pypy-ratio=10
 # macOS reads 3.1x on dynasm and 4.8x on cranelift.
-# Regression oracle: `type(name, bases, ns)` re-enters Python from inside
+# Regression oracle: `type(name, bases, ns, **kw)` re-enters Python from inside
 # `type.__call__` / `type.__new__` -- a metaclass `__new__` and `__init__`, the
 # base's `__init_subclass__`, a descriptor's `__set_name__`.  Each of those runs
 # exactly once per `type(...)` call, whatever the JIT does with the call that
 # carries it: when the guard after that call fails, the frame goes on from
 # behind the callback, never from in front of it.
+#
+# who/mode (and Root's trip) travel as class keyword arguments, not namespace
+# entries, so the loops never read an attribute of -- or walk the MRO of -- the
+# class each iteration creates.  A ref GUARD_VALUE keys its counter by the
+# failing pointer (`must_compile`), so a per-iteration class read in the trace
+# made guard_failures follow memory layout.
 #
 # Every callback counts itself.  For the first SWITCH iterations they do
 # nothing else, so the loop compiles on the plain path; after that each
@@ -69,23 +75,24 @@ def act(who, selected, mode):
 
 
 class Meta(type):
-    def __new__(mcs, name, bases, ns):
-        cls = super().__new__(mcs, name, bases, ns)
-        act(W_NEW, ns['who'], ns['mode'])
+    def __new__(mcs, name, bases, ns, who=-1, mode=PLAIN):
+        # `class Base` has empty bases; object.__init_subclass__ rejects kwargs.
+        # The loops pass (Base,), so who/mode reach Base.__init_subclass__.
+        if bases:
+            cls = super().__new__(mcs, name, bases, ns, who=who, mode=mode)
+        else:
+            cls = super().__new__(mcs, name, bases, ns)
+        act(W_NEW, who, mode)
         return cls
 
-    def __init__(cls, name, bases, ns):
+    def __init__(cls, name, bases, ns, who=-1, mode=PLAIN):
         super().__init__(name, bases, ns)
-        act(W_INIT, ns['who'], ns['mode'])
+        act(W_INIT, who, mode)
 
 
 class Base(metaclass=Meta):
-    who = -1
-    mode = PLAIN
-
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        act(W_SUBCLASS, cls.who, cls.mode)
+    def __init_subclass__(cls, who=-1, mode=PLAIN):
+        act(W_SUBCLASS, who, mode)
 
 
 class Named:
@@ -125,13 +132,14 @@ def tb_shape(e):
 
 def build(i, who, mode):
     try:
-        cls = type('C', (Base,), {'who': who, 'mode': mode, 'slot': Named(who, mode)})
+        slot = Named(who, mode)
+        type('C', (Base,), {'slot': slot}, who=who, mode=mode)
     except Boom as e:
         r = e.args[0] * 1000 + e.args[1]
         if mode == TB:
             r += tb_shape(e)
         return r
-    return len(cls.slot.name) + (cls.who == who)
+    return len(slot.name) + (who >= -1)
 
 
 def through_callee(n):
@@ -149,8 +157,9 @@ def same_frame(n):
         if mode == FRAME:
             mode = TB if who != W_SETNAME else PLAIN
         try:
-            cls = type('C', (Base,), {'who': who, 'mode': mode, 'slot': Named(who, mode)})
-            acc += len(cls.slot.name) + (cls.who == who)
+            slot = Named(who, mode)
+            type('C', (Base,), {'slot': slot}, who=who, mode=mode)
+            acc += len(slot.name) + (who >= -1)
         except Boom as e:
             acc += e.args[0] * 1000 + e.args[1]
             if mode == TB:
@@ -162,17 +171,18 @@ class Root:
     # No metaclass in play: `type` itself runs the hook.
     hits = [0, 0]
 
-    def __init_subclass__(cls, **kwargs):
+    def __init_subclass__(cls, trip=PLAIN):
         Root.hits[0] += 1
-        if cls.trip == RAISE:
+        if trip == RAISE:
             raise Boom(Root.hits[0])
-        if cls.trip == FRAME:
+        if trip == FRAME:
             Root.hits[1] += sys._getframe(1).f_locals['i']
 
 
 def build_plain(i, trip):
     try:
-        return type('D', (Root,), {'trip': trip}).trip
+        type('D', (Root,), {}, trip=trip)
+        return trip
     except Boom as e:
         return e.args[0]
 
@@ -192,9 +202,7 @@ def report(label, fn):
 
 def main():
     # Promote Meta/Base/Named/Root and their maps out of the nursery before
-    # the loops compile. must_compile keys a failing ref GUARD_VALUE by
-    # address; a moving minor mid-warm-up restarts those counters and can
-    # compile one extra bridge (class_reassign_hot / mapdict_polymorphic_map_attr).
+    # the loops compile.
     gc.collect()
     report('callee', through_callee)
     report('same', same_frame)

@@ -97,7 +97,7 @@ use std::ffi::c_int;
 use std::hash::BuildHasherDefault;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyobject::CPyObject;
 
@@ -178,42 +178,6 @@ impl ForkExtensionLoadLock {
 }
 
 static EXTENSION_LOAD_LOCK: ForkExtensionLoadLock = ForkExtensionLoadLock::new();
-static DLOPEN_FLAGS: AtomicIsize =
-    AtomicIsize::new(majit_rlib::rdynload::_dlopen_default_mode() as isize);
-
-pub fn register_sys_dlopenflags(ns: PyObjectRef) {
-    let _root_scope = pyre_object::gc_roots::push_roots();
-    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(ns);
-    crate::__pyre_put_new!(
-        ns_slot,
-        "getdlopenflags",
-        crate::make_builtin_function_with_arity(
-            "getdlopenflags",
-            |_| {
-                Ok(pyre_object::w_int_new(
-                    DLOPEN_FLAGS.load(Ordering::Relaxed) as i64
-                ))
-            },
-            0,
-        )
-    );
-    crate::__pyre_put_new!(
-        ns_slot,
-        "setdlopenflags",
-        crate::make_builtin_function_with_arity(
-            "setdlopenflags",
-            |args| {
-                DLOPEN_FLAGS.store(
-                    crate::baseobjspace::gateway_int_w(args[0])? as isize,
-                    Ordering::Relaxed,
-                );
-                Ok(pyre_object::w_none())
-            },
-            1,
-        )
-    );
-}
 
 type ExtensionLoadGuard = parking_lot::lock_api::ReentrantMutexGuard<
     'static,
@@ -549,7 +513,7 @@ pub fn load_extension_module(
             return Ok(pyre_object::gc_roots::shadow_stack_get(module_slot));
         }
     }
-    let mode = DLOPEN_FLAGS.load(Ordering::Relaxed) as c_int;
+    let mode = crate::module::sys::state::dlopenflags() as c_int;
     let handle = majit_rlib::rdynload::dlopen(Some(path.as_os_str().as_bytes()), mode)
         .map_err(|e| crate::error::get_converted_unexpected_exception(pyre_object::PY_NULL, &e))?
         .map_err(|error| {

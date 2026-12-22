@@ -1882,12 +1882,40 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     let _ = pyre_object::gc_roots::pin_root(ns);
     crate::__pyre_put_new!(ns_slot, "maxsize", w_int_new(i64::MAX));
     crate::__pyre_put_new!(ns_slot, "maxunicode", w_int_new(0x10FFFF));
-    #[cfg(all(
-        feature = "cpyext",
-        not(feature = "sandbox"),
-        any(target_os = "macos", target_os = "linux")
-    ))]
-    crate::cpyext::register_sys_dlopenflags(pyre_object::gc_roots::shadow_stack_get(ns_slot));
+    // `system.py getdlopenflags` / `setdlopenflags` read and write
+    // `space.sys.dlopenflags`. `cfg(unix)` only. [3.15-spec] PyPy registers
+    // the pair on every non-win32 platform (`pypy/module/sys/moduledef.py`
+    // `Module.interpleveldefs`); v3.15.1 `Python/sysmodule.c` defines
+    // `sys_getdlopenflags` / `sys_setdlopenflags` under `#ifdef HAVE_DLOPEN`,
+    // and `configure.ac` (`--enable-wasm-dynamic-linking`,
+    // `ac_cv_func_dlopen`) leaves HAVE_DLOPEN undefined for a wasm build
+    // with no dlopen. wasm32-unknown-unknown reports `sys.platform ==
+    // 'wasi'` and has no dlopen, so `sys` has neither function there.
+    #[cfg(unix)]
+    crate::__pyre_put_new!(
+        ns_slot,
+        "getdlopenflags",
+        make_builtin_function_with_arity(
+            "getdlopenflags",
+            |_| Ok(w_int_new(crate::module::sys::state::dlopenflags())),
+            0,
+        ),
+    );
+    #[cfg(unix)]
+    crate::__pyre_put_new!(
+        ns_slot,
+        "setdlopenflags",
+        make_builtin_function_with_arity(
+            "setdlopenflags",
+            |args| {
+                crate::module::sys::state::set_dlopenflags(crate::baseobjspace::gateway_int_w(
+                    args[0],
+                )?);
+                Ok(w_none())
+            },
+            1,
+        ),
+    );
     // Each decoded argv string is pinned before the next decode, then the
     // list is built from those slots (`RootedItems`). `w_list_new` of a
     // `Vec` built first would leave every element unpublished. `ns` lives in

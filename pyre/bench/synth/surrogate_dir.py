@@ -5,16 +5,23 @@
 # execution floor, so the gate compared startup. At 1600 the loop compiles
 # and pypy's own execution is a measurement.
 #
-# wasm keeps its own `surrogate_dir.wasm.jitstats`. The guest's posix
-# module has a different surface (it builds `stat_result` first, and
-# `dir(posix)` has 72 names, not 256), so `sorted()` in
-# `structseqtype.__new__` during startup feeds the list_extend jitdriver
-# (`_do_extend_from_iterable`) a different sequence. Its trace starts on
-# the last item and reaches the portal return, which compiles a FINISH
-# trace (`compile_done_with_this_frame`): one more loop, and 200 more
-# guard failures before that green is retraced.
+# `dir()` lists its names through the list_extend jitdriver
+# (`_do_extend_from_iterable`).  Its greens are the strategy and the iterator
+# type, so every list built from an iterator before this point -- interpreter
+# startup included, which differs per platform -- advances the same counter,
+# and the trace starts wherever the threshold-th item falls.  With the
+# fixture's short `dir()` lists that position cycled through the list, and
+# the loop and bridge counts cycled with it (3/1, 3/2 or 4/3 by how many
+# items startup had already counted).  `W` below is long enough to reach the
+# threshold in one call, so the trace is compiled from the middle of a plain
+# ASCII-name list before the measured walks start.
 
 import sys
+
+W = type(sys)('w')
+for _i in range(1500):
+    setattr(W, 'w%d' % _i, 0)
+dir(W)
 
 S1 = '\udc81'            # lone surrogate name
 S2 = '\udc84'            # another lone surrogate name

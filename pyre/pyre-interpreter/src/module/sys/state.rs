@@ -8,6 +8,8 @@
 //! the `sys` module (not to the stack-check subsystem) so the data
 //! structure lives in the same namespace as its upstream owner.
 
+#[cfg(unix)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use pyre_object::PyObjectRef;
@@ -118,6 +120,29 @@ pub fn recursion_limit_addr() -> usize {
 #[inline]
 pub fn set_recursion_limit(new_limit: i32) {
     RECURSION_LIMIT.store(new_limit.max(0) as usize, Ordering::Relaxed);
+}
+
+/// `space.sys.dlopenflags`. `Module.__init__` sets
+/// `self.dlopenflags = rdynload._dlopen_default_mode()`
+/// (`pypy/module/sys/moduledef.py`). `system.py getdlopenflags` /
+/// `setdlopenflags` read and write it.
+#[cfg(unix)]
+static DLOPEN_FLAGS: AtomicIsize =
+    AtomicIsize::new(majit_rlib::rdynload::_dlopen_default_mode() as isize);
+
+/// `space.sys.dlopenflags` getter. Matches
+/// `pypy/module/sys/system.py getdlopenflags return space.newint(space.sys.dlopenflags)`.
+#[cfg(unix)]
+pub fn dlopenflags() -> i64 {
+    DLOPEN_FLAGS.load(Ordering::Relaxed) as i64
+}
+
+/// `space.sys.dlopenflags = space.int_w(w_flags)`
+/// (`pypy/module/sys/system.py setdlopenflags`).
+#[cfg(unix)]
+#[inline]
+pub fn set_dlopenflags(flags: i64) {
+    DLOPEN_FLAGS.store(flags as isize, Ordering::Relaxed);
 }
 
 #[inline]
