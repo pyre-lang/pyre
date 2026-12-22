@@ -1109,9 +1109,10 @@ fn root_producers(
 
 /// `charpsize2str` residual-calls `rstr.py` `copy_raw_to_string`
 /// (`rffi.py` `charpsize2str`). `str2charp` residual-calls
-/// `rstr.py` `copy_string_to_raw`. `raw_malloc` is `libc::malloc`,
-/// `cast_ptr_to_int`, then `cast_int_to_ptr(CCHARP)` (`rbuiltin.py`
-/// `gen_cast` / `lltype.py` `ann_cast_int_to_ptr`).
+/// `rstr.py` `copy_string_to_raw`. `raw_malloc` is `libc::malloc`
+/// (`rffi.py` `VOIDP`) then `p.cast()`; VOIDP → CCHARP is Ptr → Ptr
+/// (`rbuiltin.py` `gen_cast`), emitted as `rffi.cast` (`ll2ctypes.py`
+/// `ForceCastEntry`).
 #[test]
 fn charpsize2str_and_str2charp_copy_through_rstr_raw() {
     use majit_translate::translator::rtyper::lltypesystem::rffi::CCHARP;
@@ -1143,7 +1144,7 @@ fn charpsize2str_and_str2charp_copy_through_rstr_raw() {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             ..
-        } if segments.last().map(String::as_str) == Some("cast_int_to_ptr") && args.len() == 2 => {
+        } if segments.last().map(String::as_str) == Some("cast") && args.len() == 2 => {
             assert!(
                 matches!(&args[0], LinkArg::Const(c)
                     if matches!(&c.value, majit_translate::flowspace::model::ConstValue::LowLevelType(ty)
@@ -1156,28 +1157,15 @@ fn charpsize2str_and_str2charp_copy_through_rstr_raw() {
         _ => None,
     });
     let wrap = wrap.expect(&format!(
-        "raw_malloc return is 2-arg cast_int_to_ptr; ret_roots={ret_roots:?} leaves={:?}",
+        "raw_malloc return is 2-arg rffi.cast to CCHARP; ret_roots={ret_roots:?} leaves={:?}",
         call_leaves(&raw_malloc)
     ));
-    // `libc::malloc` returns `VOIDP`; `gen_cast` takes its address first.
-    let word_roots = root_producers(&raw_malloc, &wrap);
-    let voidp = word_roots
-        .iter()
-        .find_map(|(kind, _)| match kind {
-            OpKind::Call { args, .. } if call_path_leaf(kind) == Some("cast_ptr_to_int") => {
-                args.first().and_then(LinkArg::as_variable).cloned()
-            }
-            _ => None,
-        })
-        .expect(&format!(
-            "cast_int_to_ptr takes the cast_ptr_to_int word; word_roots={word_roots:?}"
-        ));
-    let malloc_roots = root_producers(&raw_malloc, &voidp);
+    let malloc_roots = root_producers(&raw_malloc, &wrap);
     assert!(
         malloc_roots
             .iter()
             .any(|(kind, _)| call_path_leaf(kind) == Some("malloc")),
-        "cast_ptr_to_int operand roots at libc::malloc; malloc_roots={malloc_roots:?}"
+        "CCHARP wrap addr roots at libc::malloc; malloc_roots={malloc_roots:?}"
     );
 
     for graph in [&charpsize, &str2charp, &raw_malloc] {

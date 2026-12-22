@@ -189,20 +189,20 @@ use majit_charon_reader::{
 };
 
 use crate::front::mir::tests::{
-    adt_node, adt_ty, as_usize_cast_fixture, assert_cast_ptr_to_int_then_r_uint, c_layout,
-    call_leafs, code_struct, empty_generics, empty_llbc, fixture_item_meta, fixture_llbc,
-    fixture_span, fixture_ty, gctype_impl_row, gctype_trait_decl, graph_ops, i64_field, i64_ty,
-    ident_path, interior_c_struct, interior_i64, interior_meta, item_meta_json,
-    kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys, llbc_with_trait_impls, llbc_with_types,
-    llbc_with_types_impls, llbc_with_types_traits, mut_ref_value_field, mut_u8_ty_json, named_adt,
-    opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
-    option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
-    struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
-    tyref_to_attr_value_type, unit_fn_ptr, usize_ty, vec_decl_json, vec_of, vec_type_decls,
-    vec_usize_ty_json, window_const_slice_ptr, window_empty_generics, window_llbc, window_local,
-    window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
-    window_slice, window_span, window_unwind_and_return_blocks, window_usize,
+    adt_node, adt_ty, as_usize_cast_fixture, c_layout, call_leafs, code_struct, empty_generics,
+    empty_llbc, fixture_item_meta, fixture_llbc, fixture_span, fixture_ty, gctype_impl_row,
+    gctype_trait_decl, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct, interior_i64,
+    interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
+    llbc_with_trait_impls, llbc_with_types, llbc_with_types_impls, llbc_with_types_traits,
+    mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node,
+    option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
+    trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout, type_decl_alias,
+    type_decl_c_struct, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
+    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
+    window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
+    window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
+    window_unwind_and_return_blocks, window_usize,
 };
 
 #[test]
@@ -25060,6 +25060,36 @@ fn mut_u8_as_usize_casts_the_pointer_before_r_uint() {
         &TyRef::Other(mut_u8_ty_json().into()),
         &llbc
     ));
+}
+
+/// `usize as *const usize as usize`: the second `as usize` has a raw-pointer
+/// TyRef and a Primitive concretetype. `rbuiltin.py` `gen_cast` ORIG is
+/// `v_value.concretetype`, so Primitive → Primitive is not `cast_ptr_to_int`.
+#[test]
+fn primitive_int_with_raw_ptr_tyref_as_usize_is_not_cast_ptr_to_int() {
+    let src = usize_ty();
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "Const"]
+    });
+    let span_place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let llbc = as_usize_cast_fixture(
+        "usize_as_ptr_as_usize",
+        src.clone(),
+        vec![],
+        Some((
+            ptr_ty.clone(),
+            serde_json::json!({"Cast": {"Scalar": [src.clone(), ptr_ty.clone()]}}),
+            serde_json::json!({"Read": span_place(1, &src)}),
+        )),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "usize_as_ptr_as_usize")
+        .expect("lower usize as *const usize as usize");
+    let leaves = call_leafs(&graph_ops(&graph));
+    assert!(
+        !leaves.iter().any(|leaf| leaf == "cast_ptr_to_int"),
+        "rbuiltin.py gen_cast Primitive → Primitive is not cast_ptr_to_int; leaves={leaves:?} graph={}",
+        graph.dump()
+    );
 }
 
 /// The pointer-to-int origin is a function pointer or a pointer /
