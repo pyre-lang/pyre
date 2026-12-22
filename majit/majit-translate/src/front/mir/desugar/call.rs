@@ -5856,10 +5856,10 @@ impl<'a> Lowering<'a> {
                     } else {
                         self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     }
-                    // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). An int-kind
-                    // source is already that word. A Ref receiver
-                    // (`p.cast::<u8>()` of `*mut i8`) `rffi.cast`s except
-                    // inside an items-base accessor (`cast_ptr_to_adr`).
+                    // Dest `*u8` is CCHARP (`rffi.py` `CCHARP`).
+                    // `rbuiltin.py` `gen_cast`: same lltype aliases;
+                    // a different Ptr / a Signed word is a new dest-typed
+                    // CCHARP. An items-base accessor keeps `cast_ptr_to_adr`.
                     self.bind_raw_u8_dest(mir_bb, dest_local, &call.dest.ty);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;

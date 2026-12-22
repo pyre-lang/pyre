@@ -6925,35 +6925,50 @@ impl<'a> Lowering<'a> {
                         let (kind, res) = signedness_retype_op(&mut self.graph, arg, true);
                         return Ok((Some(kind), res));
                     }
-                    // An Int-banked pointer — `history.getkind` of
-                    // `Ptr(FuncType)`, or of `Ptr(Struct(raw) "RustVec")` —
-                    // would otherwise take the signedness-flip `r_uint` arm
-                    // below as a bare integer retype.  The source is still a
-                    // pointer: `rbuiltin.py` `gen_cast` of a Ptr origin to
-                    // an unsigned primitive is `cast_ptr_to_int` then
-                    // `gen_cast(..., TGT=Unsigned)`, and a signed dest is
-                    // just `cast_ptr_to_int` (`rtype_cast_ptr_to_int`
-                    // resulttype=Signed).  Dest matching goes through
-                    // `int_cast_size_and_sign` so an `as fn` dest
+                    // `rbuiltin.py` `gen_cast` of a Ptr origin to a Primitive
+                    // is `cast_ptr_to_int` (Signed) then `gen_cast(..., TGT)`.
+                    // The source is a pointer when the declared TyRef is a
+                    // raw pointer / fn-ptr / Vec header, or the live
+                    // concretetype is a raw `Ptr` (`rffi.CCHARP` / `VOIDP`).
+                    // `history.getkind` of that raw `Ptr` is `'int'`; the
+                    // register bank does not change ORIG. Dest matching goes
+                    // through `int_cast_size_and_sign` so an `as fn` dest
                     // (Int-banked, not a Scalar Integer) is not claimed.
-                    // `cast_ptr_to_int_src` is left out: that table folds
-                    // `p as usize as *mut T` back to a GC pointer
-                    // (`jtransform.py rewrite_op_cast_opaque_ptr`), and
-                    // neither a function pointer nor a RustVec header is a
-                    // GCREF — recording one would put an Int-banked value
-                    // into a Ref dest.
-                    let src_is_ptr_to_int_origin = operand_tyref(&operand)
-                        .is_some_and(|ty| tyref_is_ptr_to_int_cast_origin(ty, self.llbc));
+                    // A GC `'ref'` source still records `cast_ptr_to_int_src`
+                    // so `p as usize as *mut T` folds
+                    // (`jtransform.py rewrite_op_cast_opaque_ptr`). An
+                    // int-banked fn-ptr / RustVec / byte pointer is not a
+                    // GCREF — recording one would put that word into a Ref dest.
+                    let src_is_ptr_to_int_origin =
+                        operand_tyref(&operand).is_some_and(|ty| {
+                            tyref_is_ptr_to_int_cast_origin(ty, self.llbc)
+                                || tyref_is_raw_pointer(ty, self.llbc)
+                        }) || arg.concretetype().as_ref().is_some_and(|ct| {
+                            matches!(
+                                ct,
+                                crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(
+                                    _
+                                )
+                            ) && crate::model::getkind(ct) == crate::model::ConcreteType::Signed
+                        });
                     if src_is_ptr_to_int_origin {
                         let dest_int = int_cast_size_and_sign(dest_ty, self.llbc);
                         let bb_id = self.emit_bb(mir_bb);
                         if dest_int.is_some_and(|(_, unsigned)| unsigned) {
+                            let orig = arg.clone();
                             let (retype, result) =
                                 push_ptr_to_unsigned_cast(&mut self.graph, bb_id, arg);
+                            if src_kind.as_ref().is_some_and(value_type_is_gc_ptr) {
+                                self.cast_ptr_to_int_src.insert(result.clone(), orig);
+                            }
                             return Ok((Some(retype), result));
                         }
                         if dest_int.is_some() {
+                            let orig = arg.clone();
                             let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, arg);
+                            if src_kind.as_ref().is_some_and(value_type_is_gc_ptr) {
+                                self.cast_ptr_to_int_src.insert(signed.clone(), orig);
+                            }
                             return Ok((None, signed));
                         }
                     }
@@ -6999,11 +7014,12 @@ impl<'a> Lowering<'a> {
                             ValueType::Unsigned
                         )
                     {
-                        // `history.getkind` already banks `Ptr` of a Raw struct
-                        // as `int`, so `p as usize` is this `r_uint` and not
-                        // `cast_ptr_to_int`. `GcRef(p as usize)` still retypes
-                        // that address to `Ptr(GCREF)`; record the source the
-                        // same way the Ref arm does.
+                        // Pointer sources already returned (`gen_cast`
+                        // Ptr → Primitive). A remaining Int source is a
+                        // genuine integer; `r_uint` is `IntegerRepr.convert_from_to`.
+                        // `GcRef(p as usize)` of a raw-address word still
+                        // retypes that address to `Ptr(GCREF)`; record the
+                        // source the same way the Ref arm does.
                         let source_is_raw_address = match &operand {
                             Operand::Copy(place) | Operand::Move(place) => ty_is_raw_address(
                                 &place.ty,
@@ -10947,9 +10963,10 @@ impl<'a> Lowering<'a> {
         ccharp
     }
 
-    /// Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). An int-kind source is
-    /// already that word. Anything else (GC start or raw `*c_char`)
-    /// `rffi.cast`s except inside an items-base accessor (`cast_ptr_to_adr`).
+    /// Dest `*u8` is CCHARP (`rffi.py` `CCHARP`). `rbuiltin.py` `gen_cast`:
+    /// ORIG == TGT is identity; Ptr → different Ptr is a new dest-typed
+    /// result (`rffi.cast` / `cast_pointer`); Primitive → Ptr is
+    /// `cast_int_to_ptr`. The source variable keeps its own concretetype.
     pub(in crate::front::mir) fn bind_raw_u8_dest(
         &mut self,
         mir_bb: usize,
@@ -10966,21 +10983,31 @@ impl<'a> Lowering<'a> {
         if let Some(var) = dest_var {
             // An items-base accessor keeps `llmemory.cast_ptr_to_adr`
             // (Address). Stamping CCHARP would recast the collapsed header.
-            if graph_is_items_block_base_accessor(&self.graph.name)
-                || var.concretetype().as_ref().is_some_and(lltype_is_ccharp)
+            if graph_is_items_block_base_accessor(&self.graph.name) {
+                return;
+            }
+            use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+            use crate::translator::rtyper::lltypesystem::rffi::CCHARP;
+            // Exact `CCHARP` (`rffi.py` `CCHARP`). VOIDP is the same Char
+            // array shape with `render_as_void`; ORIG != TGT, so recast.
+            if var.concretetype().as_ref().is_some_and(|t| t == &*CCHARP)
+                && !self.var_is_gc_ref_value(&var)
             {
                 return;
             }
-            if self.var_is_int_kind(&var) {
-                // `rbuiltin.py rtype_cast_int_to_ptr` creates a result with
-                // the destination repr; do not change the source Variable's type.
-                let bb_id = self.emit_bb(mir_bb);
-                let ccharp = emit_cast_int_to_ccharp(&mut self.graph, bb_id, var);
-                self.local_var[dest_local] = Some(LocalValue::One(ccharp));
+            let ccharp = if self.var_is_gc_ref_value(&var) {
+                self.emit_gc_ref_as_ccharp(mir_bb, var)
             } else {
-                let ccharp = self.emit_gc_ref_as_ccharp(mir_bb, var);
-                self.local_var[dest_local] = Some(LocalValue::One(ccharp));
-            }
+                let bb_id = self.emit_bb(mir_bb);
+                let ptr_src = matches!(var.concretetype(), Some(LowLevelType::Ptr(_)))
+                    || self.input_ccharp_kind(&var) == Some(InputCcharpKind::ForceCast);
+                if ptr_src {
+                    emit_rffi_cast(&mut self.graph, bb_id, var, (*CCHARP).clone())
+                } else {
+                    emit_cast_int_to_ccharp(&mut self.graph, bb_id, var)
+                }
+            };
+            self.local_var[dest_local] = Some(LocalValue::One(ccharp));
         }
     }
 

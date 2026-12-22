@@ -70791,9 +70791,8 @@ fn raw_u8_call_result_is_ccharp() {
 }
 
 /// `f() -> *mut i8`, `.cast::<u8>()`, then `h(p: *mut u8) -> Vec<u8>`:
-/// `f`'s result is the int-kinded address (`history.py` `getkind` of a
-/// raw `Ptr`). The `h` actual is a separate CCHARP result of
-/// `cast_int_to_ptr`, not a stamp on `f`'s result.
+/// the `h` actual is CCHARP produced by `rffi.cast` (`rbuiltin.py`
+/// `gen_cast` Ptr → Ptr), not a stamp on `f`'s result.
 #[test]
 fn raw_i8_cast_to_u8_emits_rffi_cast() {
     let i8_ty = mut_i8_ty_json();
@@ -70857,10 +70856,9 @@ fn raw_i8_cast_to_u8_emits_rffi_cast() {
     assert_h_actual_from_rffi_cast_not_f_result(&graph);
 }
 
-/// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: both are the
-/// int-kinded address (`history.py` `getkind` of a raw `Ptr`). The return
-/// is a separate CCHARP result of `cast_int_to_ptr`, so `p` keeps its own
-/// lltype (`rbuiltin.py` `gen_cast`).
+/// `fn f(p: *mut i8) -> *mut u8 { p.cast::<u8>() }`: the return is
+/// CCHARP produced by `rffi.cast` (`rbuiltin.py` `gen_cast` Ptr → Ptr),
+/// not an alias of `p`.
 #[test]
 fn raw_i8_method_cast_to_u8_returns_ccharp() {
     use crate::model::{CallTarget, ConcreteType, LinkArg, OpKind, getkind};
@@ -70916,7 +70914,7 @@ fn raw_i8_method_cast_to_u8_returns_ccharp() {
     assert_ne!(
         returned,
         input,
-        "return is not a ref alias of p; graph={}",
+        "return is not an alias of p; graph={}",
         graph.dump()
     );
     let ct = returned.concretetype();
