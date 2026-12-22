@@ -1642,6 +1642,23 @@ pub(crate) fn fun_decl_has_harvested_hint(
         || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
+/// Whether `fd` is named by a `register_external` key in `registered`.
+/// A registration key is the crate-qualified path of a non-local
+/// declaration (`funcptr_marker_call_path_key`), so a non-local
+/// declaration matches only its crate-qualified path; a local one goes
+/// through [`fun_decl_has_harvested_hint`].
+pub(crate) fn fun_decl_has_registered_external(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    registered: &HashSet<String>,
+) -> bool {
+    if fd.item_meta.is_local {
+        fun_decl_has_harvested_hint(llbc, fd, registered)
+    } else {
+        registered.contains(fd.item_meta.name_path_str())
+    }
+}
+
 fn harvest_marker_fn_keys(
     llbc: &Llbc,
     gd: &GlobalDecl,

@@ -36252,12 +36252,37 @@ fn foreign_is_decimal_fun() -> serde_json::Value {
 }
 
 fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> Llbc {
+    foreign_is_decimal_llbc_with_extra(funcptr_marker, Vec::new())
+}
+
+fn unmarked_other_is_decimal_fun(def_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": interior_meta(
+            &["other", "rustpython_unicode", "classify", "is_decimal"],
+            false,
+        ),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [{"Scalar": "Char"}],
+            "output": {"Scalar": "Bool"}
+        },
+        "body": "Opaque"
+    })
+}
+
+fn foreign_is_decimal_llbc_with_extra(
+    funcptr_marker: Option<&str>,
+    extra_funs: Vec<serde_json::Value>,
+) -> Llbc {
     let fun = foreign_is_decimal_fun();
     let Some(funcptr_marker) = funcptr_marker else {
+        let mut funs = vec![fun];
+        funs.extend(extra_funs);
         return crate::front::mir::tests::llbc_with_types_funs_globals(
             "fixture",
             vec![],
-            vec![fun],
+            funs,
             vec![],
         );
     };
@@ -36305,12 +36330,9 @@ fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> Llbc {
             []
         ]}, unit_ptr]]}
     });
-    crate::front::mir::tests::llbc_with_types_funs_globals(
-        "fixture",
-        vec![],
-        vec![fun, init],
-        vec![global],
-    )
+    let mut funs = vec![fun, init];
+    funs.extend(extra_funs);
+    crate::front::mir::tests::llbc_with_types_funs_globals("fixture", vec![], funs, vec![global])
 }
 
 fn foreign_is_decimal_duplicate_register_llbc() -> Llbc {
@@ -36440,6 +36462,54 @@ fn policy_stub_skips_unmarked_foreign_bodyless_fn() {
         !stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
         "unmarked foreign bodyless FunDecl must not be a policy stub, got {specs:?}"
     );
+}
+
+#[test]
+fn policy_stub_skips_unmarked_foreign_stripped_path_collision() {
+    let llbc = foreign_is_decimal_llbc_with_extra(
+        Some("_register_external_function_x"),
+        vec![unmarked_other_is_decimal_fun(2)],
+    );
+    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
+        &llbc,
+        &std::collections::HashSet::new(),
+        crate::ErrorCarrierSpec::default(),
+        &std::collections::HashSet::new(),
+        None,
+    );
+    assert!(
+        stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
+        "register_external foreign bodyless FunDecl must be a policy stub, got {specs:?}"
+    );
+    assert!(
+        !stub_keys_contain(&specs, "other::rustpython_unicode::classify::is_decimal"),
+        "unmarked foreign FunDecl must not match a harvested key via name_path_stripped, got {specs:?}"
+    );
+}
+
+#[test]
+fn harvested_hint_matches_foreign_decl_on_stripped_key() {
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": interior_meta(&["dep", "m", "opaque_fn"], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [],
+            "output": {"Scalar": "Bool"}
+        },
+        "body": "Opaque"
+    });
+    let llbc = llbc_with_types("dep", vec![], vec![fun]);
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| fd.item_meta.name_path_str() == "dep::m::opaque_fn")
+        .expect("foreign FunDecl");
+    assert!(!fd.item_meta.is_local);
+    assert!(crate::front::llbc_hints::fun_decl_has_harvested_hint(
+        &llbc,
+        fd,
+        &std::collections::HashSet::from(["m::opaque_fn".to_string()]),
+    ));
 }
 
 fn field_row_visited() -> std::collections::HashSet<String> {

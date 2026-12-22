@@ -251,8 +251,9 @@ pub struct SymbolicTargetDecl {
     /// `extfunc.py` `register_external`; `lltype.functionptr`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registered_external: bool,
-    /// Artefact crate that holds the harvested funcptr marker
-    /// (`Llbc::crate_name`) when [`Self::registered_external`].
+    /// Artefact crate holding the harvested `register_external` marker
+    /// for this declaration (local or foreign); used to reject duplicate
+    /// registrations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_external_owner: Option<String>,
 }
