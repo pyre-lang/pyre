@@ -2169,6 +2169,8 @@ struct LabelResumeData {
 /// which value ids carry that region's own live-ins.
 struct InlinedRegionSpan {
     ops_start: usize,
+    /// See [`InlinedBridge::param_dispatch`].
+    param_dispatch: bool,
     inputarg_ids: Vec<u32>,
 }
 
@@ -2185,12 +2187,23 @@ impl InlinedRegionSpan {
             .map(|bridge| {
                 let span = Self {
                     ops_start: start,
+                    param_dispatch: bridge.param_dispatch,
                     inputarg_ids: bridge.inputargs.iter().map(|ia| ia.index).collect(),
                 };
                 start += bridge.ops.len();
                 span
             })
             .collect()
+    }
+
+    /// Bridge-entry convention of the exit at `op_idx` of the merged stream:
+    /// that of the region holding it, or `owner` ahead of the first region.
+    fn param_dispatch_at(spans: &[Self], owner: bool, op_idx: usize) -> bool {
+        spans
+            .iter()
+            .rev()
+            .find(|span| span.ops_start <= op_idx)
+            .map_or(owner, |span| span.param_dispatch)
     }
 }
 
@@ -5400,7 +5413,9 @@ pub struct ModuleBuildInputs {
     /// parameters after the frame pointer. Float bits use the same i64 carrier,
     /// so a single function type per arity covers every failure signature.
     pub bridge_entry_arity: Option<usize>,
-    /// Emit fixed-arity guard-to-bridge parameter tail-call arms for this module.
+    /// Emit fixed-arity guard-to-bridge parameter tail-call arms for the
+    /// guards of `ops`. A merged region's guards follow its own
+    /// [`InlinedBridge::param_dispatch`].
     pub bridge_param_dispatch: bool,
     /// Guest-memory counters baked into an armed trace-entry census module.
     /// `None` keeps the generated module byte-identical to the normal path.
@@ -5473,6 +5488,10 @@ pub struct InlinedBridge {
     /// stream, and splicing anything ahead of them would renumber the exits its
     /// own sub-bridges' dispatch cells are keyed by.
     pub outside_loop: bool,
+    /// The `bridge_param_dispatch` this region's own bridge module was born
+    /// with. Bridges already attached to its guards were compiled with the
+    /// matching entry type, so the merged module keeps it for these guards.
+    pub param_dispatch: bool,
     pub trace_id: u64,
     pub inputargs: Vec<InputArgRc>,
     pub ops: Vec<Op>,
@@ -5636,6 +5655,7 @@ impl Clone for InlinedBridge {
             source_fail_index: self.source_fail_index,
             external_jump: self.external_jump.clone(),
             outside_loop: self.outside_loop,
+            param_dispatch: self.param_dispatch,
             trace_id: self.trace_id,
             inputargs: self.inputargs.iter().cloned().collect(),
             ops: self.ops.clone(),
@@ -5813,6 +5833,7 @@ fn rebase_region_value_ids(
             source_fail_index: bridge.source_fail_index,
             external_jump: bridge.external_jump.clone(),
             outside_loop: bridge.outside_loop,
+            param_dispatch: bridge.param_dispatch,
             trace_id: bridge.trace_id,
             inputargs,
             arg_producers: producers,
@@ -6070,19 +6091,22 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     // same way (a hot guard inside a chained bridge would otherwise round-trip
     // to the host forever). So any guarded trace wants dispatch cells.
     let bridge_dispatch = *bridge_cells_base != 0 || cell_addrs.iter().any(|&addr| addr != 0);
-    // All boundary values use an i64 carrier, including raw Float bits. That
-    // makes the call type depend only on arity while preserving f64 payloads.
-    let bridge_param_arities: Vec<usize> = if *bridge_param_dispatch && bridge_dispatch {
-        let mut arities: Vec<usize> = guards
+    // Whether any exit still emitted as one enters its bridge through the
+    // frame. Those exits share one epilogue that tests the cell before the
+    // recovery header is written, so the recovery mode is the module's, while
+    // the entry convention is each region's.
+    let has_frame_guards = bridge_dispatch
+        && analysis_ops
             .iter()
-            .map(|guard| live_fail_arg_count(guard.meta_descr.as_ref(), guard.fail_arg_refs.len()))
-            .collect();
-        arities.sort_unstable();
-        arities.dedup();
-        arities
-    } else {
-        Vec::new()
-    };
+            .enumerate()
+            .filter(|(_, op)| op.opcode.is_guard() || op.opcode == OpCode::Finish)
+            .enumerate()
+            .any(|(exit, (op_idx, _))| {
+                !InlinedRegionSpan::param_dispatch_at(&region_spans, *bridge_param_dispatch, op_idx)
+                    && !inlined_bridges
+                        .iter()
+                        .any(|bridge| bridge.source_fail_index as usize == exit)
+            });
 
     // Frame value slots (inputs at entry, fail-arg spills at guard exit) occupy
     // `[1, 1 + max(num inputs, max fail args))`. They precede the dispatch key,
@@ -6398,10 +6422,9 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     // Assembler386.assemble_bridge then write_pending_failure_recoveries:
     // each guard of the bridge gets generate_quick_failure, independent of
     // rebuild_faillocs_from_descr (how THIS module was entered).
-    // `bridge_entry_arity` is that entry convention; `bridge_param_arities`
-    // is the recovery-stub family. Types for those arities are interned at
-    // the `return_call_indirect` site so an unused recovery arity is omitted.
-    let param_dispatch = !bridge_param_arities.is_empty();
+    // `bridge_entry_arity` is that entry convention; the recovery-stub types
+    // are interned at the `return_call_indirect` site so an unused recovery
+    // arity is omitted.
     let jit_call_type_idx = if needs_call {
         Some(types.jit_call())
     } else {
@@ -6439,9 +6462,9 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     inline_fail.sort_unstable();
     // Frame-entry dispatch tests the cell in the shared epilogue, so the
     // helper must not write `jf_descr` / `jf_gcmap` (`patch_jump_for_descr`
-    // never does). Param-entry and no-dispatch call the helper only on the
-    // recovery path (`_build_failure_recovery`).
-    let helper_stores_header = !(bridge_dispatch && !param_dispatch);
+    // never does). A module without frame-entry exits calls the helper only on
+    // the recovery path (`_build_failure_recovery`).
+    let helper_stores_header = !has_frame_guards;
     let planned_guard_exits = plan_guard_exit_outline(
         analysis_ops,
         inputargs,
@@ -6608,7 +6631,8 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         &cell_addrs,
         bridge_dispatch,
         *bridge_entry_arity,
-        param_dispatch,
+        *bridge_param_dispatch,
+        has_frame_guards,
         *invalidated_flag_addr,
         *gc_table_base,
         gc_const_keys,
@@ -7242,7 +7266,8 @@ fn build_function(
     cell_addrs: &[u32],
     bridge_dispatch: bool,
     bridge_entry_arity: Option<usize>,
-    param_dispatch: bool,
+    bridge_param_dispatch: bool,
+    has_frame_guards: bool,
     invalidated_flag_addr: u32,
     gc_table_base: u32,
     gc_const_keys: &[usize],
@@ -7458,8 +7483,8 @@ fn build_function(
     // pair (`exit_table_base`) is a different word from the dispatch cell
     // (`cells_base` / `bridge_slot_local`), so the pair address — and the
     // `must_save_exception` bit — rides here until that test.
-    let exit_ident_local = (bridge_dispatch && !param_dispatch && ca.exit_table_base != 0)
-        .then_some(realloc_result_local + 1);
+    let exit_ident_local =
+        (has_frame_guards && ca.exit_table_base != 0).then_some(realloc_result_local + 1);
     debug_assert_eq!(bridge_slot_local, ovf_flag_local + 1);
     debug_assert_eq!(ca_cfp_local, bridge_slot_local + 1);
     debug_assert_eq!(ca_fi_local, ca_cfp_local + 1);
@@ -7504,7 +7529,8 @@ fn build_function(
         bridge_slot_local,
         enabled: bridge_dispatch,
         types,
-        param_dispatch,
+        param_dispatch: bridge_param_dispatch,
+        has_frame_guards,
         inline_guards: &inline_guards,
         outside_region_base: 0,
         closed_body_regions: 0,
@@ -8008,6 +8034,11 @@ fn build_function(
             outside_region_base,
             closed_body_regions: started_body_regions as u32,
             closed_outside_regions: started_outside_regions as u32,
+            param_dispatch: InlinedRegionSpan::param_dispatch_at(
+                &region_spans,
+                bridge_param_dispatch,
+                op_idx,
+            ),
             const_table_base: table_base_by_op[op_idx],
             ..guard_dispatch
         };
@@ -11709,9 +11740,10 @@ fn build_function(
     // block. Parameter-entry bridges tail-call from their own guard arm: that
     // arm knows the fixed failure arity and therefore the fixed wasm type.
     // The shared epilogue remains only for the established frame-entry form.
-    if bridge_dispatch && !param_dispatch {
+    if has_frame_guards {
         // slot = *(bridge_slot_local), where the local holds a cell address.
-        // Address 0 is a guard with no cell; do not load guest address 0.
+        // Address 0 is a guard with no cell or a parameter-entry guard; do not
+        // load guest address 0.
         sink.local_get(bridge_slot_local);
         sink.i32_eqz();
         sink.if_(BlockType::Result(ValType::I32));
@@ -12672,10 +12704,14 @@ struct BridgeDispatch<'a> {
     /// Interner used to intern a guard's fail-arg arity as
     /// `(i32, i64×arity)->i32` at the parameter tail-call site.
     types: &'a TypeInterner,
-    /// Armed when THIS module's recovery stubs use parameter dispatch
-    /// (`bridge_param_arities` was non-empty). Off means frame-entry dispatch,
-    /// including when THIS module itself is a parameter-entered bridge.
+    /// Whether the guard being emitted enters its bridge with parameters
+    /// (`InlinedRegionSpan::param_dispatch_at`). Off means frame-entry
+    /// dispatch, including when THIS module itself is a parameter-entered
+    /// bridge.
     param_dispatch: bool,
+    /// Whether this module carries the shared frame-entry epilogue, which
+    /// every recovering exit then reaches with a cell address or 0.
+    has_frame_guards: bool,
     inline_guards: &'a [InlineGuard<'a>],
     /// Depth of the innermost still-open preamble-region block, at the
     /// statement level of the operation being emitted.
@@ -12991,45 +13027,39 @@ fn emit_guard_exit(
         return;
     }
     // A parameter-entered module (`bridge_entry_arity`) is not itself
-    // parameter-dispatch for its guards: that family is interned from
-    // `bridge_param_arities` at the tail-call site. Off, or no cell array, is
-    // the frame-entry recovery path (Assembler386.generate_quick_failure).
-    if !dispatch.enabled || !dispatch.param_dispatch {
-        emit_guard_spill(
-            sink,
-            value_types,
-            guard_idx,
-            op,
-            dispatch.counter_slot,
-            dispatch.spill_helpers,
-            dispatch.gc_table_slots,
-            dispatch.ref_homes,
-            dispatch.frame,
-            dispatch.const_tables,
-            dispatch.const_table_base,
-            dispatch,
-        );
-        if dispatch.enabled {
-            emit_guard_bridge_dispatch(sink, guard_idx, dispatch);
-        }
-    } else {
+    // parameter-dispatch for its guards: that family is interned at the
+    // tail-call site. Off, or no cell array, is the frame-entry recovery path
+    // (Assembler386.generate_quick_failure).
+    let param_guard = dispatch.enabled && dispatch.param_dispatch;
+    if param_guard {
+        // The recovery spill below is deliberately after the cell test, so a
+        // bridge crossing performs no frame spill.
         emit_guard_param_tail_call(sink, value_types, guard_idx, op, dispatch);
-        // A missing cell keeps the historical recovery path. It is deliberately
-        // after the cell test so a bridge crossing performs no frame spill.
-        emit_guard_spill(
-            sink,
-            value_types,
-            guard_idx,
-            op,
-            dispatch.counter_slot,
-            dispatch.spill_helpers,
-            dispatch.gc_table_slots,
-            dispatch.ref_homes,
-            dispatch.frame,
-            dispatch.const_tables,
-            dispatch.const_table_base,
-            dispatch,
-        );
+    }
+    emit_guard_spill(
+        sink,
+        value_types,
+        guard_idx,
+        op,
+        dispatch.counter_slot,
+        dispatch.spill_helpers,
+        dispatch.gc_table_slots,
+        dispatch.ref_homes,
+        dispatch.frame,
+        dispatch.const_tables,
+        dispatch.const_table_base,
+        dispatch,
+    );
+    if dispatch.has_frame_guards {
+        // The epilogue calls the cell's function with the frame-entry type, so
+        // a parameter-entry guard hands it no cell.
+        let cell_addr = if param_guard {
+            0
+        } else {
+            dispatch_cell_addr(dispatch, guard_idx)
+        };
+        sink.i32_const(cell_addr as i32);
+        sink.local_set(dispatch.bridge_slot_local);
     }
     sink.br(block_exit_depth);
 }
@@ -13057,8 +13087,8 @@ fn emit_guard_param_tail_call(
     op: &Op,
     dispatch: BridgeDispatch<'_>,
 ) {
-    // Same live list `bridge_param_arities` counted from GuardExit
-    // (`exit_fail_args` + `live_fail_arg_count`). FINISH is not a
+    // Same live list `GuardExit` records (`exit_fail_args` +
+    // `live_fail_arg_count`). FINISH is not a
     // GuardResOp, so `getfailargs()` is None while the exit writes
     // `getarglist()`.
     let fail_args: Vec<OpRef> = live_exit_fail_args(op);
@@ -13142,22 +13172,6 @@ fn emit_guard_inline_bridge_move(
     for input in inputargs.iter().rev() {
         sink.local_set(value_types.local(input.index));
     }
-}
-
-fn emit_guard_bridge_dispatch(
-    sink: &mut PeepSink<'_, '_>,
-    guard_idx: u32,
-    dispatch: BridgeDispatch<'_>,
-) {
-    debug_assert!(guard_idx >= dispatch.fail_index_base);
-    let cell_addr = dispatch_cell_addr(dispatch, guard_idx);
-    if cell_addr == 0 {
-        sink.i32_const(0);
-        sink.local_set(dispatch.bridge_slot_local);
-        return;
-    }
-    sink.i32_const(cell_addr as i32);
-    sink.local_set(dispatch.bridge_slot_local);
 }
 
 /// Opcodes whose assembler publishes `jf_force_descr` before the call.
@@ -14951,6 +14965,7 @@ mod tests {
             "without a region the second site skips the clean home"
         );
         let regions = [InlinedRegionSpan {
+            param_dispatch: false,
             ops_start: 1,
             inputarg_ids: vec![0],
         }];
@@ -15602,6 +15617,7 @@ mod tests {
             enabled: false,
             types: &types,
             param_dispatch: false,
+            has_frame_guards: false,
             inline_guards: std::slice::from_ref(&inline),
             outside_region_base: 4,
             closed_body_regions: 0,

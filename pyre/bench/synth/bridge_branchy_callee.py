@@ -45,4 +45,38 @@ def drive_branch(n):
     return s
 
 
+def drive_nested_guard(n, half):
+    # A bridge merged into its loop, whose own guard then gets a bridge. The
+    # additions give the loop 113 guards and the first bridge 58, which puts
+    # the two on opposite sides of the wasm backend's
+    # `MAX_PARAM_DISPATCH_BIRTH_GUARDS`, 96. The nested guard starts failing at
+    # `half`, after the merge.
+    a = b = c = d = x = i = 0
+    while i < n:
+        a = a + i - i + i
+        b = b - i + i - i
+        c = c + i - i + i
+        d = d - i + i - i
+        a = a + i - i + i
+        b = b - i + i - i
+        c = c + i - i + i
+        d = d - i + i - i
+        a = a + i - i + i
+        b = b - i + i - i
+        c = c + i - i + i
+        d = d - i + i - i
+        a = a + i - i + i
+        b = b - i + i - i
+        c = c + i - i + i
+        d = d - i + i - i
+        if i & 1:
+            if i < half:
+                x = x + 1
+            else:
+                x = x - 3
+        i = i + 1
+    return x, a, b, c, d
+
+
 print(drive_branch(N))
+print(drive_nested_guard(700000, 350000))

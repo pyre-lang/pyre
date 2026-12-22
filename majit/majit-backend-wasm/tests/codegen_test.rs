@@ -2893,6 +2893,7 @@ fn inlined_bridge_without_owner_loop_label_declines() {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 1)],
             ops: vec![Op::new(OpCode::Finish, &[])],
@@ -3035,6 +3036,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                 external_jump: None,
                 source_fail_index: 0,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 7,
                 inputargs: vec![
                     InputArg::from_type_rc(Type::Int, 40),
@@ -4003,6 +4005,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 external_jump: None,
                 source_fail_index: 1,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 7,
                 inputargs: vec![
                     InputArg::from_type_rc(Type::Int, base),
@@ -5666,6 +5669,232 @@ fn parameter_entry_registers_distinct_guard_fail_arities() {
         }),
         "arity-2 guard tail-call uses a declared parameter type, got {types:?}"
     );
+}
+
+/// How one guard of an emitted module enters its attached bridge.
+#[derive(Debug, PartialEq, Eq)]
+enum GuardBridgeEntry {
+    /// The guard's own arm tail-calls a function of this type.
+    Param(Vec<wasmparser::ValType>),
+    /// The guard hands its cell to the shared epilogue.
+    Frame,
+}
+
+/// Cells of the owner's source guard, the owner's own guard and the region's
+/// guard in [`merged_convention_module`], in exit order.
+const MERGED_CONVENTION_CELLS: [u32; 3] = [4096, 4100, 4104];
+
+/// An owner loop with one merged region. The owner's second guard has fail
+/// arity 3 and the region's guard has fail arity 1.
+fn merged_convention_module(owner_param: bool, region_param: bool, exit_table: u32) -> Vec<u8> {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let inputargs = vec![
+        InputArg::from_type_rc(Type::Int, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let owner_ops = vec![
+        Op::new(
+            OpCode::Label,
+            &[rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))],
+        ),
+        make_op(
+            OpCode::IntAdd,
+            &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+            OpRef::int_op(2),
+            &arena,
+        ),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(2)],
+            &[OpRef::int_op(2), OpRef::input_arg_int(1)],
+            &arena,
+        ),
+        make_guard(
+            OpCode::GuardFalse,
+            &[OpRef::input_arg_int(1)],
+            &[
+                OpRef::int_op(2),
+                OpRef::input_arg_int(1),
+                OpRef::input_arg_int(0),
+            ],
+            &arena,
+        ),
+        Op::new(
+            OpCode::Jump,
+            &[rb(OpRef::int_op(2)), rb(OpRef::input_arg_int(1))],
+        ),
+    ];
+    let region_ops = vec![
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::input_arg_int(40)],
+            &[OpRef::input_arg_int(41)],
+            &arena,
+        ),
+        Op::new(
+            OpCode::Jump,
+            &[rb(OpRef::input_arg_int(40)), rb(OpRef::input_arg_int(41))],
+        ),
+    ];
+    let mut inputs = inline_region_inputs(
+        &inputargs,
+        owner_ops,
+        vec![codegen::InlinedBridge {
+            external_jump: None,
+            source_fail_index: 0,
+            outside_loop: false,
+            param_dispatch: region_param,
+            trace_id: 7,
+            inputargs: vec![
+                InputArg::from_type_rc(Type::Int, 40),
+                InputArg::from_type_rc(Type::Int, 41),
+            ],
+            arg_producers: codegen::arg_producers(&region_ops),
+            arg_inputargs: codegen::arg_inputargs(&region_ops),
+            ops: region_ops,
+            gc_table_base: 0,
+            gc_const_keys: Vec::new(),
+            arena: std::rc::Rc::clone(&arena),
+        }],
+        std::rc::Rc::clone(&arena),
+    );
+    inputs.guard_cell_addrs = MERGED_CONVENTION_CELLS.to_vec();
+    inputs.bridge_param_dispatch = owner_param;
+    inputs.ca.exit_table_base = exit_table;
+    let (bytes, guards, _, _) =
+        codegen::build_wasm_module(&inputs).expect("the region merges into its owner");
+    assert_eq!(guards.len(), MERGED_CONVENTION_CELLS.len());
+    validate_wasm(&bytes);
+    bytes
+}
+
+/// Reads the entry convention of the guard owning `cell` off the operators,
+/// or `None` when no instruction names that cell.
+fn guard_bridge_entry(bytes: &[u8], cell: u32) -> Option<GuardBridgeEntry> {
+    use wasmparser::Operator::{I32Const, I32Load, LocalSet, ReturnCallIndirect};
+    let body = code_bodies(bytes).remove(0);
+    let pos = body
+        .iter()
+        .position(|op| matches!(op, I32Const { value } if *value == cell as i32))?;
+    match body[pos + 1] {
+        I32Load { .. } => body[pos..].iter().find_map(|op| match op {
+            ReturnCallIndirect { type_index, .. } => Some(GuardBridgeEntry::Param(
+                function_type(bytes, *type_index as usize).0,
+            )),
+            _ => None,
+        }),
+        LocalSet { .. } => Some(GuardBridgeEntry::Frame),
+        ref other => panic!("unexpected use of cell {cell}: {other:?}"),
+    }
+}
+
+/// Parameter types of every bridge tail call, in emission order.
+fn bridge_tail_call_params(bytes: &[u8]) -> Vec<Vec<wasmparser::ValType>> {
+    return_call_indirect_type_indices(bytes)
+        .into_iter()
+        .map(|idx| function_type(bytes, idx as usize).0)
+        .collect()
+}
+
+fn param_entry_type(arity: usize) -> Vec<wasmparser::ValType> {
+    let mut params = vec![wasmparser::ValType::I32];
+    params.resize(1 + arity, wasmparser::ValType::I64);
+    params
+}
+
+/// A bridge attached to a region's guard was compiled with the entry type of
+/// the region's own module, so a merge keeps that type whichever convention
+/// the owner's guards use.
+#[test]
+fn merged_region_guards_keep_the_entry_convention_of_their_own_module() {
+    use wasmparser::Operator::{Br, I32Const, LocalSet};
+    let [source_cell, owner_cell, region_cell] = MERGED_CONVENTION_CELLS;
+    for exit_table in [0, 8192] {
+        let frame_owner = merged_convention_module(false, true, exit_table);
+        assert_eq!(guard_bridge_entry(&frame_owner, source_cell), None);
+        assert_eq!(
+            guard_bridge_entry(&frame_owner, owner_cell),
+            Some(GuardBridgeEntry::Frame)
+        );
+        assert_eq!(
+            guard_bridge_entry(&frame_owner, region_cell),
+            Some(GuardBridgeEntry::Param(param_entry_type(1)))
+        );
+        assert_eq!(
+            bridge_tail_call_params(&frame_owner),
+            [param_entry_type(1), param_entry_type(0)],
+            "the region's arm, then the epilogue"
+        );
+
+        let param_owner = merged_convention_module(true, false, exit_table);
+        assert_eq!(guard_bridge_entry(&param_owner, source_cell), None);
+        assert_eq!(
+            guard_bridge_entry(&param_owner, owner_cell),
+            Some(GuardBridgeEntry::Param(param_entry_type(3)))
+        );
+        assert_eq!(
+            guard_bridge_entry(&param_owner, region_cell),
+            Some(GuardBridgeEntry::Frame)
+        );
+        assert_eq!(
+            bridge_tail_call_params(&param_owner),
+            [param_entry_type(3), param_entry_type(0)],
+            "the owner's arm, then the epilogue"
+        );
+
+        // The epilogue must see no cell for the parameter guard: its exit
+        // branches right after clearing the slot the frame guard sets.
+        for (bytes, frame_cell) in [(&frame_owner, owner_cell), (&param_owner, region_cell)] {
+            let body = code_bodies(bytes).remove(0);
+            let slot_at_exit = |value: i32| {
+                body.windows(3).find_map(|w| match w {
+                    [I32Const { value: v }, LocalSet { local_index }, Br { .. }] if *v == value => {
+                        Some(*local_index)
+                    }
+                    _ => None,
+                })
+            };
+            let slot = slot_at_exit(frame_cell as i32).expect("the frame guard sets its cell");
+            assert_eq!(slot_at_exit(0), Some(slot));
+        }
+    }
+}
+
+/// With one convention throughout, a merged module carries only that
+/// convention's code: no epilogue and no slot clearing beside parameter arms,
+/// and a single tail call for frame entry.
+#[test]
+fn merged_module_with_one_entry_convention_has_no_trace_of_the_other() {
+    use wasmparser::Operator::{Br, I32Const, LocalSet};
+    let [_, owner_cell, region_cell] = MERGED_CONVENTION_CELLS;
+    for exit_table in [0, 8192] {
+        let param = merged_convention_module(true, true, exit_table);
+        assert_eq!(
+            bridge_tail_call_params(&param),
+            [param_entry_type(3), param_entry_type(1)]
+        );
+        let frame = merged_convention_module(false, false, exit_table);
+        assert_eq!(bridge_tail_call_params(&frame), [param_entry_type(0)]);
+        for cell in [owner_cell, region_cell] {
+            assert_eq!(
+                guard_bridge_entry(&frame, cell),
+                Some(GuardBridgeEntry::Frame)
+            );
+        }
+        // Constants a guard exit leaves in a local right before branching out.
+        let exit_locals = |bytes: &[u8]| {
+            code_bodies(bytes)[0]
+                .windows(3)
+                .filter_map(|w| match w {
+                    [I32Const { value }, LocalSet { .. }, Br { .. }] => Some(*value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(exit_locals(&param).is_empty());
+        assert_eq!(exit_locals(&frame), [owner_cell as i32, region_cell as i32]);
+    }
 }
 
 #[test]
@@ -8141,6 +8370,7 @@ fn try_owner_with_region_external_jump(
             external_jump: Some(ext),
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -9240,6 +9470,7 @@ fn build_owner_with_region_closing_at(
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -9437,6 +9668,7 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: if with_ref {
                 vec![
@@ -10219,6 +10451,7 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -10362,6 +10595,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 external_jump: None,
                 source_fail_index: 0,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 1,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
                 arg_producers: codegen::arg_producers(&region_a),
@@ -10375,6 +10609,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 external_jump: None,
                 source_fail_index: 1,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 2,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 20)],
                 arg_producers: codegen::arg_producers(&region_b),
@@ -10546,6 +10781,7 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: true,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -10768,6 +11004,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 external_jump: None,
                 source_fail_index: 1,
                 outside_loop: false,
+                param_dispatch: false,
                 trace_id: 2,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 20)],
                 arg_producers: codegen::arg_producers(&region_b),
@@ -10781,6 +11018,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 external_jump: None,
                 source_fail_index: 0,
                 outside_loop: true,
+                param_dispatch: false,
                 trace_id: 1,
                 inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
                 arg_producers: codegen::arg_producers(&region_a),
@@ -10896,6 +11134,7 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: true,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Int, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -11093,6 +11332,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![
                 InputArg::from_type_rc(Type::Int, 10),
@@ -11313,6 +11553,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![
                 InputArg::from_type_rc(Type::Int, 10),
@@ -12680,6 +12921,7 @@ fn guard_nonnull_class_source_of_inlined_bridge() {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![InputArg::from_type_rc(Type::Ref, 10)],
             arg_producers: codegen::arg_producers(&region_ops),
@@ -14492,6 +14734,7 @@ fn inlined_bridge_region_input_is_stored_at_the_first_in_region_collecting_site(
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![
                 InputArg::from_type_rc(Type::Int, 10),
@@ -15362,6 +15605,7 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
         external_jump: None,
         source_fail_index: 0,
         outside_loop: false,
+        param_dispatch: false,
         trace_id: 1,
         inputargs: region_ia,
         arg_producers: codegen::arg_producers(&region_ops),
@@ -16523,6 +16767,7 @@ fn inlined_region_live_in_is_stored_after_owner_collecting_site() {
             external_jump: None,
             source_fail_index: 0,
             outside_loop: false,
+            param_dispatch: false,
             trace_id: 1,
             inputargs: vec![
                 InputArg::from_type_rc(Type::Int, 10),
