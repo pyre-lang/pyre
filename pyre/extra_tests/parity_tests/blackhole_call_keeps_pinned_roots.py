@@ -1,10 +1,10 @@
-# CPython-suite gap: the abort has to land inside one interpreter helper's root
-# bracket and a minor collection has to follow before the blackhole reads the
-# bracket back, which only a short trace limit and a tiny nursery arrange.
-# parity-tests reason: pins the root brackets an aborted walk hands to the
-# blackhole: `funccall_result` reads its arguments back through root-stack
-# indices its int registers hold, and the walk has rewound that stack by the
-# time the blackhole resumes.
+# CPython-suite gap: the abort has to land inside one interpreter helper and a
+# minor collection has to follow before the blackhole reads the helper's roots
+# back, which only a short trace limit and a tiny nursery arrange.
+# parity-tests reason: pins the roots a callee leaves for its caller when the
+# blackhole runs both. `funccall_result` pins its arguments through
+# `RootScope::pin_roots` and reads them back through the returned index, so the
+# residual call must leave those slots on the root stack.
 # parity-env: PYPY_GC_NURSERY=64k
 # parity-env: MAJIT_GC_NURSERY_POISON=1
 """A builtin call's arguments survive a trace abort inside the call."""
