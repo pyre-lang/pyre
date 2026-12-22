@@ -1776,8 +1776,11 @@ fn emit_reload_pinned_obj(out: &mut String) {
     );
 }
 
-fn emit_pin_result_obj(out: &mut String) {
+fn emit_push_result_roots(out: &mut String) {
     out.push_str("            let _result_roots = pyre_object::gc_roots::push_roots();\n");
+}
+
+fn emit_pin_result_obj(out: &mut String) {
     out.push_str(
         "            let __pin = pyre_object::gc_roots::pin_roots(&[__obj as usize as pyre_object::PyObjectRef]);\n",
     );
@@ -1790,6 +1793,173 @@ fn emit_size_of_raw_ptr(out: &mut String, ptr_expr: &str) {
     let _ = write!(
         out,
         "{{ fn __sz<T>(_: *const T) -> usize {{ core::mem::size_of::<T>() }} __sz({ptr_expr}) }}"
+    );
+}
+
+/// Top-level comma split of a generic argument list (`A,B<C,D>,[E;2]`).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn tuple_shell_type_args(owner: &str) -> Vec<&str> {
+    owner
+        .strip_prefix("Tuple<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(split_top_level_commas)
+        .unwrap_or_default()
+}
+
+/// Target width `field_metadata` / `get_type_flag` assign `type_str`.
+///
+/// GCREF and every pointer/unknown-name arm is `size_of::<usize>()` (WORD).
+/// `isize`/`usize` follow WORD; `i64`/`u64` stay 8 (`get_type_flag`).
+fn shell_field_size_expr(type_str: &str) -> String {
+    match type_str.trim() {
+        "u8" | "i8" | "bool" => "core::mem::size_of::<u8>()".to_string(),
+        "u16" | "i16" => "core::mem::size_of::<u16>()".to_string(),
+        "u32" | "i32" => "core::mem::size_of::<u32>()".to_string(),
+        "f32" => "core::mem::size_of::<f32>()".to_string(),
+        "char" => "core::mem::size_of::<char>()".to_string(),
+        "u64" | "i64" => "core::mem::size_of::<i64>()".to_string(),
+        "f64" => "core::mem::size_of::<f64>()".to_string(),
+        "usize" | "isize" | "GCREF" => "core::mem::size_of::<usize>()".to_string(),
+        _ => "core::mem::size_of::<usize>()".to_string(),
+    }
+}
+
+/// `StructLayout::from_type_strings`: `off_0 = 0`,
+/// `off_i = round_up(off_{i-1} + sz_{i-1}, min(sz_i, WORD))`.
+fn emit_decl_order_shell_lets(out: &mut String, type_args: &[&str]) {
+    if type_args.len() > 1 {
+        out.push_str("            let __word = core::mem::size_of::<usize>();\n");
+    }
+    for (i, ty) in type_args.iter().enumerate() {
+        let sz = shell_field_size_expr(ty);
+        let _ = write!(out, "            let __sz{i} = {sz};\n");
+        if i == 0 {
+            out.push_str("            let __off0 = 0usize;\n");
+        } else {
+            let prev = i - 1;
+            let _ = write!(out, "            let __off{i} = {{\n");
+            let _ = write!(
+                out,
+                "                let __al = if __sz{i} < __word {{ __sz{i} }} else {{ __word }};\n"
+            );
+            let _ = write!(out, "                let __o = __off{prev} + __sz{prev};\n");
+            out.push_str("                (__o + __al - 1) & !(__al - 1)\n");
+            out.push_str("            };\n");
+        }
+    }
+}
+
+fn conv_is_native_gcref(conv: &ResultConversion) -> bool {
+    matches!(
+        result_inner(conv),
+        ResultConversion::GcRef | ResultConversion::OptionNiche
+    )
+}
+
+fn record_gcref_places(
+    spec: &BhSizeSpec,
+    layouts: &[Arc<BhSizeSpec>],
+    native: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in &spec.all_fielddescrs {
+        let access = format!(
+            "{native}.{}",
+            native_field_suffix(local_field_name(&field.name))
+        );
+        match field.field_flag {
+            ArrayFlag::Struct => {
+                if let Some(nested) = nested_spec_for(layouts, field) {
+                    out.extend(record_gcref_places(nested, layouts, &access));
+                }
+            }
+            ArrayFlag::Pointer => out.push(access),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn native_gc_places(
+    conv: &ResultConversion,
+    root: &str,
+    layouts: &[Arc<BhSizeSpec>],
+) -> Vec<String> {
+    match result_inner(conv) {
+        ResultConversion::GcRef | ResultConversion::OptionNiche => vec![root.to_string()],
+        ResultConversion::RtypedInstance {
+            intern_owner,
+            shape,
+        } => match shape {
+            RtypedShape::Tuple { elems } => {
+                let mut out = Vec::new();
+                for (i, elem) in elems.iter().enumerate() {
+                    out.extend(native_gc_places(elem, &format!("{root}.{i}"), layouts));
+                }
+                out
+            }
+            RtypedShape::Record => size_spec_for(layouts, intern_owner)
+                .map(|spec| record_gcref_places(spec, layouts, root))
+                .unwrap_or_default(),
+            RtypedShape::Option { .. } | RtypedShape::Result { .. } => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn emit_pin_places(out: &mut String, places: &[String], base_name: &str) {
+    let _ = write!(
+        out,
+        "            let {base_name} = pyre_object::gc_roots::pin_roots(&[\n"
+    );
+    for place in places {
+        let _ = write!(
+            out,
+            "                unsafe {{ core::ptr::read(core::ptr::addr_of!({place}) as *const pyre_object::PyObjectRef) }},\n"
+        );
+    }
+    out.push_str("            ]);\n");
+}
+
+fn emit_reload_places(out: &mut String, places: &[String], base_name: &str) {
+    for (k, place) in places.iter().enumerate() {
+        let idx = if k == 0 {
+            base_name.to_string()
+        } else {
+            format!("{base_name} + {k}")
+        };
+        let _ = write!(
+            out,
+            "            unsafe {{ (core::ptr::addr_of_mut!({place}) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get({idx})); }}\n"
+        );
+    }
+}
+
+fn emit_store_shell_bits(out: &mut String, obj: &str, offset: &str, access: &str, size: &str) {
+    let _ = write!(
+        out,
+        "            unsafe {{ pyre_object::rtyped_store_bits({obj} as *mut u8, {offset}, core::ptr::addr_of!({access}) as *const u8, {size}, {size}); }}\n"
     );
 }
 
@@ -2161,13 +2331,11 @@ fn emit_store_i(out: &mut String, obj: &str, offset: &str, field: &RtypedFieldLa
 }
 
 fn emit_store_named_bits(out: &mut String, obj: &str, native_root: &str, access: &str) {
-    // Named native field → rtyped GC shell. Offset and width come from the
-    // native field in `native_root` (`addr_of` / `size_of_val`), which is
-    // the target layout `GetfieldGcR` / `GetfieldGcI` also use: wasm32
-    // pointer stores are `size_of::<usize>()` (`setfield_store_size_from_descr`)
-    // and an 8-byte extract-host FieldDescr store would clobber the next
-    // field. `rtyped_store_bits` requires native_size == descr_size, so both
-    // size arguments are `size_of_val` of this field.
+    // Named Record field → rtyped GC shell. Offsets come from rustc
+    // `ExactLayout` (`addr_of` of the native field in `native_root`).
+    // Width is `size_of_val` of that field so a wasm32 pointer store is
+    // `size_of::<usize>()` (`setfield_store_size_from_descr`).
+    // `rtyped_store_bits` requires native_size == descr_size.
     let _ = write!(
         out,
         "            unsafe {{ let __off = core::ptr::addr_of!({access}) as usize - core::ptr::addr_of!({native_root}) as usize; pyre_object::rtyped_store_bits({obj} as *mut u8, __off, core::ptr::addr_of!({access}) as *const u8, core::mem::size_of_val(&{access}), core::mem::size_of_val(&{access})); }}\n"
@@ -2186,7 +2354,6 @@ fn emit_store_f(out: &mut String, obj: &str, offset: &str, expr: &str) {
 /// Width is `size_of_val` of the native local (`setfield_store_size_from_descr`
 /// pointer stores are `size_of::<usize>()`). Option/Result payload offsets
 /// are [`tagged_payload_offset_expr`] (`isize`, 4 on wasm32 / 8 on native).
-/// Tuple fields after a pointer-sized slot go through [`emit_store_named_bits`].
 fn emit_store_value_at_offset(out: &mut String, obj: &str, offset: &str, access: &str) {
     let _ = write!(
         out,
@@ -2260,11 +2427,25 @@ fn emit_alloc_shell(
 ) {
     let key = shell.cache_key;
     let pinned = pin && crate_can_pin(crate_head);
+    let native_places = payload
+        .map(|(conv, _)| native_gc_places(conv, "value", layouts))
+        .unwrap_or_default();
+    let native_pin = !native_places.is_empty() && crate_can_pin(crate_head);
     out.push_str("{\n");
+    if native_pin || pinned {
+        emit_push_result_roots(out);
+    }
+    if native_pin {
+        out.push_str("            let mut value = value;\n");
+        emit_pin_places(out, &native_places, "__live");
+    }
     let _ = write!(
         out,
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
+    if native_pin {
+        emit_reload_places(out, &native_places, "__live");
+    }
     // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
     // `malloc_fixedsize_clear`). Pin after that so a collection during
     // `pin_roots` traces a null payload (`FrameBox::new_placed`).
@@ -2349,55 +2530,39 @@ fn emit_record_fields(
     }
 }
 
-fn emit_tuple_offset_probe(out: &mut String, elems: &[ResultConversion]) {
-    out.push_str("            let __pack = (");
-    for (i, conv) in elems.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        if tuple_elem_keeps_native(conv) {
-            let _ = write!(out, "value.{i}");
-        } else {
-            out.push_str("core::ptr::null_mut::<()>() as pyre_object::PyObjectRef");
-        }
-    }
-    if elems.len() == 1 {
-        out.push(',');
-    }
-    out.push_str(");\n");
-}
-
 fn emit_tuple_fields(
     out: &mut String,
     obj: &str,
+    intern_owner: &str,
     elems: &[ResultConversion],
-    spec: &BhSizeSpec,
     prefix: &str,
     crate_head: &str,
     out_slot: Option<usize>,
     layouts: &[Arc<BhSizeSpec>],
     pinned: bool,
 ) {
-    if elems.iter().all(tuple_elem_keeps_native) {
-        // Native tuple layout is the GC tuple layout for Word/F64/GCREF
-        // leaves: wasm32 `(usize, PyObjectRef, …)` is 0/4/8, host 0/8/16.
-        emit_record_fields(out, obj, "value", "value", spec, layouts);
-        return;
+    let type_args = tuple_shell_type_args(intern_owner);
+    if type_args.len() != elems.len() {
+        panic!(
+            "rtyped tuple intern_owner {intern_owner} arity {} != {}",
+            type_args.len(),
+            elems.len()
+        );
     }
-    // Offset probe only: native leaves copied, converted slots null so a
-    // later conversion cannot collect a converted ref that still lives only
-    // in a local. Shell is already pinned (`gct_direct_call` shadow stack).
-    emit_tuple_offset_probe(out, elems);
+    // `CallControl::layout_of` → `StructLayout::from_type_strings`:
+    // declaration-order offsets, align = min(field_size, WORD). Native
+    // `addr_of!(value.N)` is rustc layout and can disagree (wasm32 i64
+    // align 8 vs shell align 4).
+    emit_decl_order_shell_lets(out, &type_args);
     for (i, conv) in elems.iter().enumerate() {
         if !tuple_elem_keeps_native(conv) {
             continue;
         }
-        let access = format!("__pack.{i}");
-        emit_store_named_bits(out, obj, "__pack", &access);
-        if matches!(
-            result_inner(conv),
-            ResultConversion::GcRef | ResultConversion::OptionNiche
-        ) {
+        let access = format!("value.{i}");
+        let offset = format!("__off{i}");
+        let size = format!("__sz{i}");
+        emit_store_shell_bits(out, obj, &offset, &access, &size);
+        if conv_is_native_gcref(conv) {
             let _ = write!(
                 out,
                 "            let _ = pyre_object::gc_hook::try_gc_write_barrier({obj} as pyre_object::GCREF);\n"
@@ -2417,10 +2582,15 @@ fn emit_tuple_fields(
         if pinned {
             emit_reload_pinned_obj(out);
         }
-        let offset = format!(
-            "core::ptr::addr_of!(__pack.{i}) as usize - core::ptr::addr_of!(__pack) as usize"
+        let _ = write!(
+            out,
+            "            let __r = __e{i} as pyre_object::PyObjectRef;\n"
         );
-        emit_store_r(out, obj, &offset, &format!("__e{i}"));
+        emit_store_shell_bits(out, obj, &format!("__off{i}"), "__r", &format!("__sz{i}"));
+        let _ = write!(
+            out,
+            "            let _ = pyre_object::gc_hook::try_gc_write_barrier({obj} as pyre_object::GCREF);\n"
+        );
         out.push_str("            }\n");
     }
 }
@@ -2452,8 +2622,8 @@ fn emit_rtyped_arg_record(
     slot: usize,
     crate_head: &str,
     layouts: &[Arc<BhSizeSpec>],
+    shape: &RtypedShape,
 ) {
-    let spec = size_spec_for(layouts, intern_owner).expect("rtyped Record arg layout");
     let spelled = spell_rtyped_copy_ty(rust_path, crate_head, None)
         .unwrap_or_else(|_| panic!("rtyped Record arg spelling {rust_path}"));
     let _ = write!(
@@ -2464,8 +2634,33 @@ fn emit_rtyped_arg_record(
         out,
         "            let __shell = a{slot} as usize as *const u8;\n"
     );
-    emit_record_arg_fields(out, "__shell", spec, layouts, "(*__p)");
+    match shape {
+        RtypedShape::Tuple { elems } => {
+            emit_tuple_arg_fields(out, intern_owner, elems.len());
+        }
+        _ => {
+            let spec = size_spec_for(layouts, intern_owner).expect("rtyped Record arg layout");
+            emit_record_arg_fields(out, "__shell", spec, layouts, "(*__p)");
+        }
+    }
     out.push_str("        }) }");
+}
+
+fn emit_tuple_arg_fields(out: &mut String, intern_owner: &str, n: usize) {
+    let type_args = tuple_shell_type_args(intern_owner);
+    if type_args.len() != n {
+        panic!(
+            "rtyped tuple intern_owner {intern_owner} arity {} != {n}",
+            type_args.len()
+        );
+    }
+    emit_decl_order_shell_lets(out, &type_args);
+    for i in 0..n {
+        let _ = write!(
+            out,
+            "            unsafe {{ pyre_object::rtyped_load_bits(__shell, __off{i}, core::ptr::addr_of_mut!((*__p).{i}) as *mut u8, __sz{i}, __sz{i}); }}\n"
+        );
+    }
 }
 
 fn emit_record_arg_fields(
@@ -2610,7 +2805,15 @@ fn emit_rtyped_arg(
             );
         }
         RtypedShape::Tuple { .. } | RtypedShape::Record => {
-            emit_rtyped_arg_record(out, intern_owner, rust_path, slot, crate_head, layouts);
+            emit_rtyped_arg_record(
+                out,
+                intern_owner,
+                rust_path,
+                slot,
+                crate_head,
+                layouts,
+                shape,
+            );
         }
     }
 }
@@ -2656,15 +2859,37 @@ fn spell_rtyped_arg_conversion(
     }
 }
 
-fn emit_rtyped_record(out: &mut String, intern_owner: &str, layouts: &[Arc<BhSizeSpec>]) {
+fn emit_rtyped_record(
+    out: &mut String,
+    intern_owner: &str,
+    crate_head: &str,
+    layouts: &[Arc<BhSizeSpec>],
+) {
     let spec = size_spec_for(layouts, intern_owner).expect("rtyped Record layout");
     let key = spec.type_id;
+    let places = record_gcref_places(spec, layouts, "value");
+    let native_pin = !places.is_empty() && crate_can_pin(crate_head);
     out.push_str("{\n");
-    out.push_str("            let value = core::mem::ManuallyDrop::new(value);\n");
+    let binding = if native_pin {
+        "let mut value"
+    } else {
+        "let value"
+    };
+    let _ = write!(
+        out,
+        "            {binding} = core::mem::ManuallyDrop::new(value);\n"
+    );
+    if native_pin {
+        emit_push_result_roots(out);
+        emit_pin_places(out, &places, "__live");
+    }
     let _ = write!(
         out,
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
+    if native_pin {
+        emit_reload_places(out, &places, "__live");
+    }
     // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
     // `malloc_fixedsize_clear`). Field stores run on a null payload.
     emit_record_fields(out, "__obj", "value", "value", spec, layouts);
@@ -2764,12 +2989,28 @@ fn emit_rtyped_instance(
         RtypedShape::Tuple { elems } => {
             let spec = size_spec_for(layouts, intern_owner).expect("rtyped Tuple layout");
             let pinned = elems.iter().any(result_needs_gc_ctor) && crate_can_pin(crate_head);
+            let native_places: Vec<String> = elems
+                .iter()
+                .enumerate()
+                .flat_map(|(i, elem)| native_gc_places(elem, &format!("value.{i}"), layouts))
+                .collect();
+            let native_pin = !native_places.is_empty() && crate_can_pin(crate_head);
             let key = spec.type_id;
             out.push_str("{\n");
+            if native_pin || pinned {
+                emit_push_result_roots(out);
+            }
+            if native_pin {
+                out.push_str("            let mut value = value;\n");
+                emit_pin_places(out, &native_places, "__live");
+            }
             let _ = write!(
                 out,
                 "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
             );
+            if native_pin {
+                emit_reload_places(out, &native_places, "__live");
+            }
             // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
             // `malloc_fixedsize_clear`). Pin after that so a collection during
             // `pin_roots` traces a null payload (`FrameBox::new_placed`).
@@ -2777,7 +3018,15 @@ fn emit_rtyped_instance(
                 emit_pin_result_obj(out);
             }
             emit_tuple_fields(
-                out, "__obj", elems, spec, prefix, crate_head, out_slot, layouts, pinned,
+                out,
+                "__obj",
+                intern_owner,
+                elems,
+                prefix,
+                crate_head,
+                out_slot,
+                layouts,
+                pinned,
             );
             if pinned {
                 emit_reload_pinned_obj(out);
@@ -2785,7 +3034,7 @@ fn emit_rtyped_instance(
             out.push_str("            __obj as usize as i64\n");
             out.push_str("        }");
         }
-        RtypedShape::Record => emit_rtyped_record(out, intern_owner, layouts),
+        RtypedShape::Record => emit_rtyped_record(out, intern_owner, crate_head, layouts),
     }
 }
 
@@ -3938,6 +4187,7 @@ pub fn emit_adapter_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use majit_translate::fnaddr_publication::intern_owner_of;
     use majit_translate::pipeline::{
         LoweredSignature, SourceParamSlot, SymbolicTargetDecl, TyShape,
     };
@@ -5167,7 +5417,7 @@ mod tests {
     }
 
     #[test]
-    fn rtyped_tuple_adapter_stores_native_field_offsets() {
+    fn rtyped_tuple_adapter_stores_decl_order_offsets() {
         let target = record_target(
             "pyre_interpreter::baseobjspace::filter_owner_fields",
             two_ptr_tuple_ty(),
@@ -5182,10 +5432,22 @@ mod tests {
             &layouts,
         );
         assert!(src.contains("rtyped_alloc(0xa23fd72d642ba8e1)"), "{src}");
-        assert!(src.contains("core::ptr::addr_of!(value.0)"), "{src}");
-        assert!(src.contains("core::ptr::addr_of!(value.1)"), "{src}");
-        assert!(src.contains("core::mem::size_of_val(&value.0)"), "{src}");
+        let pin = src.find("pin_roots(&[").expect(&src);
+        let alloc = src.find("rtyped_alloc(0xa23fd72d642ba8e1)").expect(&src);
+        assert!(pin < alloc, "{src}");
+        assert!(src.contains("shadow_stack_get(__live)"), "{src}");
+        assert!(
+            src.contains("let __sz0 = core::mem::size_of::<usize>();"),
+            "{src}"
+        );
+        assert!(src.contains("let __off0 = 0usize;"), "{src}");
+        assert!(src.contains("let __off1 = {"), "{src}");
+        assert!(src.contains("(__o + __al - 1) & !(__al - 1)"), "{src}");
         assert!(src.contains("rtyped_store_bits"), "{src}");
+        assert!(
+            !src.contains("addr_of!(value.0) as usize - core::ptr::addr_of!(value)"),
+            "{src}"
+        );
         assert!(!src.contains("let (e0, e1) = value"), "{src}");
         assert!(
             !src.contains(".add(8).cast::<pyre_object::PyObjectRef>()"),
@@ -5207,7 +5469,7 @@ mod tests {
     }
 
     #[test]
-    fn rtyped_tuple_usize_then_ptrs_uses_native_offsets() {
+    fn rtyped_tuple_usize_then_ptrs_uses_decl_order_offsets() {
         let target = record_target(
             "pyre_object::dictmultiobject::w_dict_next_item",
             usize_ptr_ptr_tuple_ty(),
@@ -5242,9 +5504,18 @@ mod tests {
         let plan = plan_adapter(&target).expect("plan");
         assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
         let src = emit_plan(&target, "super::w_dict_next_item", "pyre_object", &layouts);
-        assert!(src.contains("addr_of!(value.0)"), "{src}");
-        assert!(src.contains("addr_of!(value.1)"), "{src}");
-        assert!(src.contains("addr_of!(value.2)"), "{src}");
+        assert!(
+            src.contains("let __sz0 = core::mem::size_of::<usize>();"),
+            "{src}"
+        );
+        assert!(src.contains("let __off0 = 0usize;"), "{src}");
+        assert!(src.contains("let __off1 = {"), "{src}");
+        assert!(src.contains("let __off2 = {"), "{src}");
+        assert!(src.contains("(__o + __al - 1) & !(__al - 1)"), "{src}");
+        assert!(
+            !src.contains("addr_of!(value.0) as usize - core::ptr::addr_of!(value)"),
+            "{src}"
+        );
         assert!(!src.contains("as *mut u64"), "{src}");
         assert!(!src.contains(".add(16)"), "{src}");
     }
@@ -5292,35 +5563,36 @@ mod tests {
         let plan = plan_adapter(&target).expect("plan");
         assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
         let src = emit_plan(&target, "super::two_strings", "pyre_interpreter", &layouts);
-        let pack = src.find("let __pack = (").expect(&src);
         let first_conv = src.find("let value = value.0;").expect(&src);
         let first_store = src[first_conv..].find("try_gc_write_barrier").expect(&src) + first_conv;
         let second_conv = src.find("let value = value.1;").expect(&src);
-        assert!(pack < first_conv, "{src}");
         assert!(first_store < second_conv, "{src}");
-        assert!(
-            src.contains("core::ptr::null_mut::<()>() as pyre_object::PyObjectRef"),
-            "{src}"
-        );
         assert!(src.contains("pin_roots(&["), "{src}");
         assert!(src.contains("shadow_stack_get(__pin)"), "{src}");
         assert!(src.contains("alloc_utf8_payload"), "{src}");
+        assert!(src.contains("let __off0 = 0usize;"), "{src}");
         assert!(
-            src.contains(
-                "core::ptr::addr_of!(__pack.0) as usize - core::ptr::addr_of!(__pack) as usize"
-            ),
+            src.contains("rtyped_store_bits(__obj as *mut u8, __off0,"),
             "{src}"
         );
-        assert!(pack < src.find("alloc_utf8_payload").expect(&src), "{src}");
-        let after_pack = &src[pack..];
         assert!(
-            after_pack.matches("shadow_stack_get(__pin)").count() >= 2,
+            src.contains("rtyped_store_bits(__obj as *mut u8, __off1,"),
+            "{src}"
+        );
+        assert!(!src.contains("let __pack"), "{src}");
+        assert!(
+            !src.contains("addr_of!(__pack.0) as usize - core::ptr::addr_of!(__pack)"),
+            "{src}"
+        );
+        let after_first = &src[first_conv..];
+        assert!(
+            after_first.matches("shadow_stack_get(__pin)").count() >= 2,
             "{src}"
         );
     }
 
     #[test]
-    fn rtyped_tuple_arity_one_converted_emits_trailing_comma() {
+    fn rtyped_tuple_arity_one_converted_uses_decl_order_offset() {
         let target = record_target(
             "pyre_interpreter::baseobjspace::one_string",
             TyShape::Tuple {
@@ -5341,26 +5613,95 @@ mod tests {
         let plan = plan_adapter(&target).expect("plan");
         assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
         let src = emit_plan(&target, "super::one_string", "pyre_interpreter", &layouts);
-        assert!(
-            src.contains(
-                "let __pack = (core::ptr::null_mut::<()>() as pyre_object::PyObjectRef,);"
-            ),
-            "{src}"
-        );
-        assert!(
-            !src.contains(
-                "let __pack = (core::ptr::null_mut::<()>() as pyre_object::PyObjectRef);"
-            ),
-            "{src}"
-        );
+        assert!(!src.contains("let __pack"), "{src}");
         assert!(src.contains("let value = value.0;"), "{src}");
         assert!(src.contains("alloc_utf8_payload"), "{src}");
+        assert!(src.contains("let __off0 = 0usize;"), "{src}");
         assert!(
-            src.contains(
-                "core::ptr::addr_of!(__pack.0) as usize - core::ptr::addr_of!(__pack) as usize"
-            ),
+            src.contains("rtyped_store_bits(__obj as *mut u8, __off0,"),
             "{src}"
         );
+        assert!(
+            !src.contains("addr_of!(__pack.0) as usize - core::ptr::addr_of!(__pack)"),
+            "{src}"
+        );
+    }
+
+    #[test]
+    fn rtyped_tuple_mixed_width_uses_decl_order_not_addr_of() {
+        let target = record_target(
+            "pyre_interpreter::baseobjspace::mixed_width_tuple",
+            TyShape::Tuple {
+                elems: vec![
+                    TyShape::Int {
+                        signed: false,
+                        bits: 64,
+                    },
+                    TyShape::Int {
+                        signed: true,
+                        bits: 64,
+                    },
+                ],
+            },
+        );
+        let layouts = vec![size_spec(
+            0x2222333344445555,
+            16,
+            vec![
+                field_spec("Tuple<usize,i64>.__pos_0", 0, 8, ArrayFlag::Unsigned, false),
+                field_spec("Tuple<usize,i64>.__pos_1", 8, 8, ArrayFlag::Signed, true),
+            ],
+        )];
+        let plan = plan_adapter(&target).expect("plan");
+        assert_eq!(attach_rtyped_layouts(&plan.result, &layouts), Ok(()));
+        let src = emit_plan(
+            &target,
+            "super::mixed_width_tuple",
+            "pyre_interpreter",
+            &layouts,
+        );
+        assert!(
+            intern_owner_of(&target.decl.as_ref().unwrap().output).as_deref()
+                == Some("Tuple<usize,i64>"),
+            "{:?}",
+            intern_owner_of(&target.decl.as_ref().unwrap().output)
+        );
+        assert!(
+            src.contains("let __sz0 = core::mem::size_of::<usize>();"),
+            "{src}"
+        );
+        assert!(
+            src.contains("let __sz1 = core::mem::size_of::<i64>();"),
+            "{src}"
+        );
+        assert!(src.contains("let __off0 = 0usize;"), "{src}");
+        assert!(
+            src.contains("let __word = core::mem::size_of::<usize>();"),
+            "{src}"
+        );
+        assert!(
+            src.contains("let __al = if __sz1 < __word { __sz1 } else { __word };"),
+            "{src}"
+        );
+        assert!(src.contains("let __o = __off0 + __sz0;"), "{src}");
+        assert!(src.contains("(__o + __al - 1) & !(__al - 1)"), "{src}");
+        assert!(
+            src.contains("rtyped_store_bits(__obj as *mut u8, __off0,"),
+            "{src}"
+        );
+        assert!(
+            src.contains("rtyped_store_bits(__obj as *mut u8, __off1,"),
+            "{src}"
+        );
+        assert!(
+            !src.contains("addr_of!(value.0) as usize - core::ptr::addr_of!(value)"),
+            "{src}"
+        );
+        assert!(
+            !src.contains("addr_of!(value.1) as usize - core::ptr::addr_of!(value)"),
+            "{src}"
+        );
+        assert!(!src.contains("addr_of!(value.N)"), "{src}");
     }
 
     #[test]

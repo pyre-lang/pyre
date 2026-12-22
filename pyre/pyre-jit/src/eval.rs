@@ -10785,6 +10785,7 @@ fn run_compiled_generatorentry(
         true,
         savedata,
         deadframe.as_ref(),
+        false,
     );
     match bh {
         crate::call_jit::BlackholeResult::ContinueRunningNormally {
@@ -11767,6 +11768,7 @@ fn run_compiled_tuple_hash_from_frame(
         true,
         savedata,
         deadframe.as_ref(),
+        false,
     );
     match bh {
         crate::call_jit::BlackholeResult::ContinueRunningNormally {
@@ -11943,6 +11945,7 @@ fn run_compiled_unpack_iterable(
             true,
             savedata,
             deadframe.as_ref(),
+            false,
         );
         match bh {
             // Merge point reached: re-enter the compiled drain.
@@ -12731,6 +12734,7 @@ fn drive_list_extend_trace(
                 true,
                 savedata,
                 deadframe.as_ref(),
+                false,
             );
             match bh {
                 crate::call_jit::BlackholeResult::ContinueRunningNormally {
@@ -13529,6 +13533,7 @@ fn run_compiled_filter(
             true,
             savedata,
             deadframe.as_ref(),
+            false,
         );
         match bh {
             crate::call_jit::BlackholeResult::ContinueRunningNormally { red_int, .. } => {
@@ -13759,6 +13764,7 @@ fn drive_unpack_into_trace(
                 true,
                 savedata,
                 deadframe.as_ref(),
+                false,
             );
             match bh {
                 crate::call_jit::BlackholeResult::ContinueRunningNormally {
@@ -14615,6 +14621,7 @@ fn run_compiled_sortkey(
             true,
             None,
             None,
+            false,
         );
         match bh {
             crate::call_jit::BlackholeResult::ContinueRunningNormally {
@@ -18396,6 +18403,7 @@ fn dispatch_handle_fail(
                 false,
                 savedata,
                 deadframe,
+                false,
             );
             match &bh_result {
                 crate::call_jit::BlackholeResult::ContinueRunningNormally { green_int, .. } => {
@@ -18515,6 +18523,10 @@ pub(crate) fn resume_in_blackhole(
     // `cpu.get_ref_value(self.deadframe, num)` through `rd_locs`.
     // Native raw-exit doors that only kept a dense copy pass `None`.
     deadframe: Option<&majit_backend::DeadFrame>,
+    // `blackhole_resume_via_rd_numb`: `true` only for a frame CALL_ASSEMBLER
+    // entered. An interpreter-bracketed portal runs `execute_frame`'s exit
+    // hooks in `portal_activation_bracketed`.
+    terminal_owns_execute_frame_hooks: bool,
 ) -> crate::call_jit::BlackholeResult {
     // Nothing between entry and `take_forced_virtuals_for_frame` allocates on
     // the GC heap (`AllVirtuals::show` only copies slices into `Vec`), so
@@ -18580,7 +18592,7 @@ pub(crate) fn resume_in_blackhole(
                 all_virtuals,
                 None,
                 None,
-                false,
+                terminal_owns_execute_frame_hooks,
             )
         } else {
             // Same `compute_gcmap` rule as `handle_fail`: root the dense
@@ -18601,7 +18613,7 @@ pub(crate) fn resume_in_blackhole(
                 all_virtuals,
                 Some(deadframe_roots),
                 None,
-                false,
+                terminal_owns_execute_frame_hooks,
             )
         };
         if majit_metainterp::majit_log_enabled() {

@@ -1885,7 +1885,7 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     // `system.py getdlopenflags` / `setdlopenflags` read and write
     // `space.sys.dlopenflags`. `cfg(unix)` only. [3.15-spec] PyPy registers
     // the pair on every non-win32 platform (`pypy/module/sys/moduledef.py`
-    // `Module.interpleveldefs`); v3.15.1 `Python/sysmodule.c` defines
+    // `Module.interpleveldefs`); v3.15.0 `Python/sysmodule.c` defines
     // `sys_getdlopenflags` / `sys_setdlopenflags` under `#ifdef HAVE_DLOPEN`,
     // and `configure.ac` (`--enable-wasm-dynamic-linking`,
     // `ac_cv_func_dlopen`) leaves HAVE_DLOPEN undefined for a wasm build

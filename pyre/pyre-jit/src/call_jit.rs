@@ -7624,18 +7624,10 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
             {
                 return result;
             }
-            // compile.py ResumeGuardForcedDescr.handle_fail reads
-            // `cpu.get_savedata_ref(deadframe)` after the bridge attempt.
-            // `dead_frame_from_ran_frame` already copied `jf_savedata`;
-            // root that copy across the same window.
-            let mut savedata_slot = [savedata.map_or(0, majit_ir::GcRef::as_usize) as i64];
-            let _savedata_root = unsafe {
-                majit_metainterp::resume::DeadFrameRefRoots::enter(&mut savedata_slot, |_| {
-                    savedata.is_some()
-                })
-            };
             let savedata = savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize));
             guard_exc = _parked_guard_exc.get();
+            // The CALL_ASSEMBLER door owns `execute_frame`'s exit hooks, as in
+            // `jit_blackhole_resume_from_guard`.
             let bh = crate::eval::resume_in_blackhole(
                 &mut raw_values,
                 &descr_arc,
@@ -7643,6 +7635,7 @@ pub extern "C" fn wasm_ca_resume_deopt(frame_ptr: i64, compiled_ptr: i64) -> i64
                 guard_driver_has_no_vable(&descr_arc),
                 savedata,
                 None,
+                true,
             );
             handle_blackhole_result(bh).unwrap_or(0)
         }
