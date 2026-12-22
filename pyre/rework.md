@@ -260,10 +260,8 @@ charter §3.9 instead).
 - **F28 — Residual `majit-metainterp` / `majit-backend` side tables, `HashMap`s & TLS. [v]**
   `OptHeapData::{unescaped, heapc_deps}` (`optimizeopt/heap.rs`) sit off-box
   instead of on `RefFrontendOp`; production `HashMap`s remain in
-  `majit-backend-wasm/src/{codegen,lib}.rs` (30 non-test tokens),
-  `optimizeopt/intbounds.rs` (`last_printed_repr_memo`, diagnostic-only), and
-  `majit-ir/src/descr.rs`; about 41 production `thread_local!` blocks remain
-  across `majit-*` (including
+  `majit-ir/src/descr.rs` (`STRUCT_ID_BY_NAME`, `STRUCT_ORIGIN_REGISTRY`);
+  about 41 production `thread_local!` blocks remain across `majit-*` (including
   `TEST_RESIDUAL_TARGET_SIGS` in `majit-backend-wasm/src/lib.rs` outside
   `#[cfg(test)]`).
 - **F29 — Object-space & `cpyext` parity gaps. [v]**

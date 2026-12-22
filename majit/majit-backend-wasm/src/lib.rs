@@ -53,9 +53,9 @@ mod serial_cpu_tests {
 #[cfg(target_arch = "wasm32")]
 mod glue;
 
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -3416,8 +3416,8 @@ pub fn ca_deopt_helper_slot() -> u32 {
 
 #[cfg(any(test, not(target_arch = "wasm32")))]
 thread_local! {
-    static TEST_RESIDUAL_TARGET_SIGS: std::cell::RefCell<HashMap<i64, i64>> =
-        std::cell::RefCell::new(HashMap::new());
+    static TEST_RESIDUAL_TARGET_SIGS: std::cell::RefCell<IndexMap<i64, i64>> =
+        std::cell::RefCell::new(IndexMap::new());
 }
 
 /// Install a `jit_func_sig` encoding for host-side tests. Production reads
@@ -3749,12 +3749,13 @@ impl WasmBackend {
 
     /// Pre-compute classptr → expected_typeid pairs for every GuardClass /
     /// GuardNonnullClass operand seen in `ops`. wasm codegen runs without a
-    /// borrow of `self`, so we materialize the resolver as a HashMap.
+    /// borrow of `self`, so we materialize the resolver as an IndexMap
+    /// (matching `majit-backend-dynasm` `collect_classptr_typeid_table`).
     /// Only GuardClass / GuardNonnullClass need this table — GuardGcType
-    /// already carries an immediate typeid (assembler.py:1919-1922) and
-    /// GUARD_IS_OBJECT / GUARD_SUBCLASS use a different lookup path.
-    fn collect_classptr_typeid_table(&self, ops: &[Op]) -> HashMap<i64, u32> {
-        let mut table = HashMap::new();
+    /// already carries an immediate typeid (assembler.py `genop_guard_gc_type`)
+    /// and GUARD_IS_OBJECT / GUARD_SUBCLASS use a different lookup path.
+    fn collect_classptr_typeid_table(&self, ops: &[Op]) -> IndexMap<i64, u32> {
+        let mut table = IndexMap::new();
         if self.vtable_offset().is_some() {
             return table;
         }
@@ -4032,7 +4033,7 @@ impl WasmBackend {
             .iter()
             .filter_map(|(addr, _, remap)| remap.as_ref().map(|key| (key.clone(), *addr)))
             .collect();
-        let fail_pending_ids: HashMap<u32, usize> = work
+        let fail_pending_ids: IndexMap<u32, usize> = work
             .iter()
             .filter(|(_, _, remap)| remap.is_none())
             .map(|(addr, region, _)| (region.source_fail_index, *addr))
@@ -5035,7 +5036,7 @@ fn bridge_call_assembler_target(ops: &[Op]) -> Option<Vec<(usize, CallAssemblerT
 
 fn ca_codegen_targets(
     targets: &[(usize, CallAssemblerTarget)],
-) -> std::collections::HashMap<usize, codegen::CaTarget> {
+) -> IndexMap<usize, codegen::CaTarget> {
     targets
         .iter()
         .map(|(token, target)| {
@@ -6352,7 +6353,7 @@ impl majit_backend::Backend for WasmBackend {
             // advancing op within the failing iteration
             // (`guard_fail_arg_advanced`), so consult that alongside the
             // in-bridge producers.
-            let input_pos: std::collections::HashMap<u32, usize> = inputargs
+            let input_pos: IndexMap<u32, usize> = inputargs
                 .iter()
                 .enumerate()
                 .map(|(k, ia)| (ia.index, k))
@@ -9123,7 +9124,7 @@ mod tests {
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),
-            classptr_to_typeid: HashMap::new(),
+            classptr_to_typeid: IndexMap::new(),
             guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
             alloc: alloc_helpers(),
             wb: wasm_write_barrier_helpers(),

@@ -11,8 +11,9 @@
 ///
 /// The residual-call trampoline scratch is stored separately at the static
 /// base returned by `jit_call_area_addr`.
+use indexmap::IndexMap;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -4090,7 +4091,7 @@ pub struct GuardGcTypeInfo {
     /// `(vtable_ptr.subclassrange_min, vtable_ptr.subclassrange_max)`
     /// looked up by constant classptr. Empty when
     /// `supports_guard_gc_type == false`.
-    pub subclass_ranges: HashMap<i64, (i64, i64)>,
+    pub subclass_ranges: IndexMap<i64, (i64, i64)>,
 }
 
 /// Descr-derived wasm type the direct arm would use for this op.
@@ -4946,7 +4947,7 @@ pub struct CaParams {
     pub emit_ca: bool,
     /// Geometry and entry metadata, keyed by the CALL_ASSEMBLER callee token.
     /// Every entry describes exactly the JitFrame allocated for that target.
-    pub targets: HashMap<usize, CaTarget>,
+    pub targets: IndexMap<usize, CaTarget>,
     /// `__indirect_function_table` slot of `wasm_ca_resume_deopt`
     /// (`lib.rs::ca_deopt_helper_slot`). When a callee `call_indirect` returns a
     /// non-finish `fail_index` (a guard deopt), the CA arm `call_indirect`s this
@@ -5380,7 +5381,7 @@ pub struct ModuleBuildInputs {
     /// and every region number their values independently from zero.
     pub inlined_bridges: Vec<InlinedBridge>,
     pub vtable_offset: Option<usize>,
-    pub classptr_to_typeid: HashMap<i64, u32>,
+    pub classptr_to_typeid: IndexMap<i64, u32>,
     pub guard_gc_type_info: GuardGcTypeInfo,
     pub alloc: AllocHelpers,
     pub wb: WriteBarrierHelpers,
@@ -5902,7 +5903,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
     // collection boundary before any bridge is attached.
     let mut merged_inputargs = Vec::new();
     let mut merged_ops = Vec::new();
-    let mut gc_table_bases = HashMap::new();
+    let mut gc_table_bases = IndexMap::new();
     let mut rebased_bridges: Vec<InlinedBridge> = Vec::new();
     let (analysis_inputargs, analysis_ops): (&[InputArgRc], &[Op]) = if inlined_bridges.is_empty() {
         (inputargs, ops)
@@ -6849,7 +6850,7 @@ fn outline_frame_write_barrier(sites: usize) -> bool {
 /// a guard whose region was merged branches instead of spilling — costs its
 /// unused body and nothing else, so the estimate may over-admit safely.
 fn spill_helper_arities(guards: &[GuardExit], frame: FrameGeometry) -> Vec<usize> {
-    let mut uses: HashMap<usize, usize> = HashMap::new();
+    let mut uses: IndexMap<usize, usize> = IndexMap::new();
     for guard in guards {
         *uses
             .entry(live_fail_arg_count(
@@ -6867,9 +6868,8 @@ fn spill_helper_arities(guards: &[GuardExit], frame: FrameGeometry) -> Vec<usize
         })
         .map(|(arity, _)| arity)
         .collect();
-    // `HashMap` iteration order is not stable across runs, and two compilations
-    // of the same trace must emit byte-identical modules (`compile_module_cached`
-    // keys its host handle on the bytes).
+    // Sort by arity so the emitted helper table order is canonical regardless
+    // of which guard first introduces each arity.
     arities.sort_unstable();
     // A tail slot is not at `FRAME_SLOT_BASE + i*8`. The shared helper only
     // writes that prefix, so an arity that reaches the tail stays inline.
@@ -7041,7 +7041,7 @@ fn emit_dynamic_exit_header(sink: &mut PeepSink<'_, '_>, field: u64, word_byte: 
 /// [`emit_resolve_failarg`] (the wasm local).
 fn home_load_offset(
     opref: OpRef,
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     ref_homes: &RefHomes,
     frame: FrameGeometry,
 ) -> Option<u64> {
@@ -7102,7 +7102,7 @@ fn plan_guard_exit_outline(
     ref_homes: &RefHomes,
     frame: FrameGeometry,
     gc_table_base: u32,
-    gc_table_bases: &HashMap<u32, u32>,
+    gc_table_bases: &IndexMap<u32, u32>,
     exit_table_base: u32,
     fail_index_base: u32,
     invalidated_flag_addr: u32,
@@ -7158,7 +7158,7 @@ fn outline_guard_record(
     guard_idx: u32,
     fail_index_base: u32,
     exit_table_base: u32,
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     ref_homes: &RefHomes,
     frame: FrameGeometry,
     counter_slot: Option<usize>,
@@ -7230,7 +7230,7 @@ fn build_function(
     value_types: &ValueLocals,
     jit_call_idx: Option<u32>,
     vtable_offset: Option<usize>,
-    classptr_to_typeid: &HashMap<i64, u32>,
+    classptr_to_typeid: &IndexMap<i64, u32>,
     guard_gc_type_info: &GuardGcTypeInfo,
     alloc: AllocHelpers,
     wb: &WriteBarrierHelpers,
@@ -7246,7 +7246,7 @@ fn build_function(
     invalidated_flag_addr: u32,
     gc_table_base: u32,
     gc_const_keys: &[usize],
-    gc_table_bases: &HashMap<u32, u32>,
+    gc_table_bases: &IndexMap<u32, u32>,
     fail_index_base: u32,
     external_jump_slot: u32,
     // Resume-at-LABEL dispatch key the terminal external JUMP writes before
@@ -12237,7 +12237,7 @@ fn emit_resolve_failarg(
     sink: &mut PeepSink<'_, '_>,
     value_types: &ValueLocals,
     opref: OpRef,
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     _ref_homes: &RefHomes,
     _frame: FrameGeometry,
     const_tables: &ConstPtrTables,
@@ -12266,9 +12266,9 @@ fn emit_resolve_failarg(
 fn gc_table_failarg_slots(
     ops: &[Op],
     gc_table_base: u32,
-    gc_table_bases: &HashMap<u32, u32>,
-) -> HashMap<u32, (u32, i64)> {
-    let mut slots = HashMap::new();
+    gc_table_bases: &IndexMap<u32, u32>,
+) -> IndexMap<u32, (u32, i64)> {
+    let mut slots = IndexMap::new();
     for op in ops {
         match op.opcode {
             OpCode::LoadFromGcTable => {
@@ -12700,7 +12700,7 @@ struct BridgeDispatch<'a> {
     /// Preamble `LoadFromGcTable` results (and SameAs of them) that a
     /// later guard may spill. Keyed by value id; the pair is the baked
     /// table base and slot index.
-    gc_table_slots: &'a HashMap<u32, (u32, i64)>,
+    gc_table_slots: &'a IndexMap<u32, (u32, i64)>,
     /// ConstPtr compile keys of every GC table this function emits, and the
     /// base of the table that owns the operation currently being emitted.
     const_tables: &'a ConstPtrTables,
@@ -13113,7 +13113,7 @@ fn emit_guard_inline_bridge_move(
     frame: FrameGeometry,
     op: &Op,
     inputargs: &[InputArgRc],
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     const_tables: &ConstPtrTables,
     const_table_base: u32,
 ) {
@@ -13378,7 +13378,7 @@ fn emit_guard_spill(
     op: &Op,
     counter_slot: Option<u64>,
     spill_helpers: &indexmap::IndexMap<usize, u32>,
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     ref_homes: &RefHomes,
     frame: FrameGeometry,
     const_tables: &ConstPtrTables,
@@ -13469,7 +13469,7 @@ fn emit_guard_fail_args_spill(
     op: &Op,
     counter_slot: Option<u64>,
     spill_helpers: &indexmap::IndexMap<usize, u32>,
-    gc_table_slots: &HashMap<u32, (u32, i64)>,
+    gc_table_slots: &IndexMap<u32, (u32, i64)>,
     ref_homes: &RefHomes,
     frame: FrameGeometry,
     const_tables: &ConstPtrTables,
@@ -15019,7 +15019,7 @@ mod tests {
             ops,
             inlined_bridges: Vec::new(),
             vtable_offset: Some(0),
-            classptr_to_typeid: HashMap::new(),
+            classptr_to_typeid: IndexMap::new(),
             guard_gc_type_info: GuardGcTypeInfo::default(),
             alloc: AllocHelpers::default(),
             wb: WriteBarrierHelpers::for_current_gc(0, 0),
@@ -15611,7 +15611,7 @@ mod tests {
             counter_slot: None,
             spill_helpers: &spill_helpers,
             exit_table_base: 0,
-            gc_table_slots: &HashMap::new(),
+            gc_table_slots: &IndexMap::new(),
             const_tables: &const_tables,
             const_table_base: 0,
             attached: majit_backend::AttachedDescrPtrs::default(),
