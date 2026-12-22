@@ -29361,9 +29361,17 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
     /// (`popframe`). A frame owns a portal either through `portal_jd_no` or
     /// as the child of a parent suspended with `PortalCall`, whose canonical
     /// portal `note_inline_subwalk_start` pushed.
+    ///
+    /// Without a latched image the driver's caller may cut the trace and
+    /// residualize its own opcode. `History.cut` (`history.py`) does not touch
+    /// `MetaInterp.virtualref_boxes`, so the pair each entered frame pushed
+    /// goes with the frame.
     fn unwind_all_frames(&mut self, close_open_portals: bool, trace_ctx: &mut TraceCtx) {
         self.exchange.completed.clear();
         let close_portal = close_open_portals && !abort_blackhole_latched();
+        if close_portal {
+            self.abandon_parked_entered_frames(trace_ctx);
+        }
         while !self.frames.is_empty() {
             let frame = self.pop_frame();
             if !close_portal {
@@ -29395,6 +29403,103 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         self.unwind_all_frames(true, trace_ctx);
     }
 
+    /// Unwind from the top frame, whose step ended in `error`. `Ok(())`
+    /// means the frame now on top runs next.
+    ///
+    /// A clean decline ([`DispatchError::is_clean_decline`]) belongs to the
+    /// parked route that opened the speculative region, whatever frames were
+    /// pushed since. This is the `while self.framestack` loop of
+    /// `MetaInterp.finishframe_exception` (`pyjitpl.py`): each frame is
+    /// `popframe`d until one below has a route that takes the outcome. When
+    /// the frames run out, the region belongs to the caller of this driver.
+    ///
+    /// Any other error drops the whole stack.
+    fn unwind_failed_step(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        mut error: DispatchError,
+    ) -> Result<(), DispatchError> {
+        while error.is_clean_decline() && !self.frames.is_empty() {
+            match self.pop_declined_frame(trace_ctx, error) {
+                Ok(()) => return Ok(()),
+                Err(next) => error = next,
+            }
+        }
+        self.unwind_all_frames(true, trace_ctx);
+        Err(error)
+    }
+
+    /// `popframe` one frame that ended in a clean decline and offer the
+    /// decline to the route its caller parked at the CALL.
+    fn pop_declined_frame(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        error: DispatchError,
+    ) -> Result<(), DispatchError> {
+        self.exchange.completed.clear();
+        if self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.fbw_mode.generator_resume.is_some())
+        {
+            // The operator's residual sends to the generator again, from the
+            // yield this walk moved it past.
+            fbw_durable_frame_rollback_one(residual_call::current_inline_concrete_frame());
+        }
+        let frame = self.pop_frame();
+        let dest_kind = if let Some(parent) = self.frames.last_mut() {
+            // The value these wait for never comes.
+            if let Some(consume) = parent.pending_helper_consume.take() {
+                fbw_helper_consume_apply_unsupported_cut(consume);
+            }
+            if let Some(consume) = parent.pending_foriter_consume.take() {
+                fbw_foriter_apply_pending_unsupported_cut(trace_ctx, consume);
+            }
+            std::mem::take(&mut parent.resume_residual_by_dest_write)
+        } else {
+            ResidualDestWrite::No
+        };
+        if frame.resolved_tail.is_some() {
+            return self.finish_popped_resolved_user_call(trace_ctx, frame, Err(error), None);
+        }
+        let caller_pc = frame.caller_pc;
+        if frame.portal_jd_no.is_some() {
+            crate::state::note_inline_subwalk_end(trace_ctx, self.metainterp);
+        } else if dest_kind == ResidualDestWrite::PortalCall {
+            super::close_nested_recursive_portal(true, trace_ctx, self.metainterp);
+        }
+        drop(frame);
+        self.decline_to_parked_route(trace_ctx, error, caller_pc)
+    }
+
+    /// Hand `error` to the route parked on the top frame at `caller_pc`.
+    fn decline_to_parked_route(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        error: DispatchError,
+        caller_pc: usize,
+    ) -> Result<(), DispatchError> {
+        let Some(parent) = self.frames.last_mut() else {
+            return Err(error);
+        };
+        let code = parent.body.code;
+        let Some(op) = crate::jitcode_runtime::decode_op_at(code, caller_pc) else {
+            return Err(error);
+        };
+        let Some(cont) = parent
+            .protocol_cont
+            .take_if(|cont| cont.park_pc() == caller_pc)
+        else {
+            return Err(error);
+        };
+        let mut walk_ctx = subwalk_frame_walk_ctx(parent, trace_ctx);
+        let after =
+            finish_resolved_call_route_cont(&mut walk_ctx, &op, code, *cont, Err(error), None);
+        let delta = take_walk_ctx_parent_delta(walk_ctx);
+        write_walk_ctx_parent_delta(parent, delta);
+        self.settle_parked_route(after, None, caller_pc)
+    }
+
     /// `SwitchToBlackhole` never reaches `ExecutionContext.leave`. Restore
     /// the concrete chain the inliner's `TraceTooLong` arm restores through
     /// [`abandon_entered_frame`].
@@ -29415,6 +29520,32 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 as *mut pyre_interpreter::PyFrame;
             abandon_entered_frame(trace_ctx, frame_ptr, concrete_ec);
         }
+    }
+
+    /// Move the live guards of a popped Python-portal user call into its tail
+    /// state, drop the frame, and finish the call in the frame below.
+    fn finish_popped_resolved_user_call(
+        &mut self,
+        trace_ctx: &mut TraceCtx,
+        mut frame: Box<SubWalkFrame<'a, Sym>>,
+        walk_result: Result<(DispatchOutcome, usize), DispatchError>,
+        return_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    ) -> Result<(), DispatchError> {
+        let mut state = *frame
+            .resolved_tail
+            .take()
+            .expect("a resolved user call lost its tail state");
+        state._inline_frame = frame._inline_frame.take();
+        state._inline_concrete = frame._inline_concrete.take();
+        state.class_of_last_exc_is_const = frame.fbw_mode.class_of_last_exc_is_const;
+        state.callee_frame_state = frame.frame_state.clone();
+        state.return_pin = return_pin;
+        let callee_owner = InflightForiterOwner::current(frame.session);
+        state.callee_inflight_owner =
+            Some(callee_owner).filter(|owner| *owner != state.caller_inflight_owner);
+        let caller_pc = frame.caller_pc;
+        drop(frame);
+        self.finish_parked_resolved_user_call(trace_ctx, state, walk_result, caller_pc)
     }
 
     /// `finishframe` / `make_result_of_lastop` for a parked Python-portal
@@ -29525,6 +29656,18 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 .expect("resolved user call lost its caller"),
             delta,
         );
+        self.settle_parked_route(after, resume_cont, caller_pc)
+    }
+
+    /// Resume the top frame with what its parked route returned for the CALL
+    /// at `caller_pc`. `resume_cont` is the route a suspending tail parks
+    /// again.
+    fn settle_parked_route(
+        &mut self,
+        after: Result<Option<(DispatchOutcome, usize)>, DispatchError>,
+        resume_cont: Option<Box<ParkedProtocolCont<'a>>>,
+        caller_pc: usize,
+    ) -> Result<(), DispatchError> {
         match after {
             Ok(Some((DispatchOutcome::Continue, next_pc))) => {
                 let parent = self
@@ -30100,6 +30243,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     self.unwind_all_frames(false, trace_ctx);
                     return Err(error);
                 }
+                // `BinopRewindCommitRefused` is `do_residual_call` of the
+                // speculative operator, not
+                // `run_blackhole_interp_to_cancel_tracing`.
+                Err(error) if error.is_clean_decline() => {
+                    self.unwind_failed_step(trace_ctx, error)?;
+                }
                 result => {
                     self.exchange.completed.clear();
                     let has_resolved_tail = self
@@ -30150,58 +30299,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         .map(|frame| frame.session.borrow().last_exc_value_concrete)
                         .unwrap_or(ConcreteValue::Null);
                     let return_pin = pin_dispatch_result_gc(trace_ctx, &result, last_exc_concrete);
-                    let mut frame = self.pop_frame();
+                    let frame = self.pop_frame();
                     if frame.resolved_tail.is_some() {
-                        // Nested `BinopRewindCommitRefused` is
-                        // `do_residual_call` of the speculative dunder, not
-                        // `run_blackhole_interp_to_cancel_tracing`. Pop each
-                        // parked Python frame with that decline until the
-                        // parent route cont residualizes (`finish_compareop_ni`
-                        // / `finish_user_binop_dunder_after_descent`).
-                        let mut walk_result = result;
-                        let mut return_pin = return_pin;
-                        loop {
-                            let mut state =
-                                *frame.resolved_tail.take().expect("resolved_tail loop");
-                            state._inline_frame = frame._inline_frame.take();
-                            state._inline_concrete = frame._inline_concrete.take();
-                            state.class_of_last_exc_is_const =
-                                frame.fbw_mode.class_of_last_exc_is_const;
-                            state.callee_frame_state = frame.frame_state.clone();
-                            state.return_pin = return_pin;
-                            let callee_owner = InflightForiterOwner::current(frame.session);
-                            state.callee_inflight_owner = Some(callee_owner)
-                                .filter(|owner| *owner != state.caller_inflight_owner);
-                            let caller_pc = frame.caller_pc;
-                            drop(frame);
-                            walk_result = match self.finish_parked_resolved_user_call(
-                                trace_ctx,
-                                state,
-                                walk_result,
-                                caller_pc,
-                            ) {
-                                Ok(()) => break,
-                                Err(error)
-                                    if error.is_clean_decline()
-                                        && self.frames.last().is_some_and(|parent| {
-                                            parent.resolved_tail.is_some()
-                                        }) =>
-                                {
-                                    Err(error)
-                                }
-                                Err(error) => {
-                                    self.unwind_all_frames(true, trace_ctx);
-                                    return Err(error);
-                                }
-                            };
-                            let last_exc_concrete = self
-                                .frames
-                                .last()
-                                .map(|frame| frame.session.borrow().last_exc_value_concrete)
-                                .unwrap_or(ConcreteValue::Null);
-                            return_pin =
-                                pin_dispatch_result_gc(trace_ctx, &walk_result, last_exc_concrete);
-                            frame = self.pop_frame();
+                        if let Err(error) = self
+                            .finish_popped_resolved_user_call(trace_ctx, frame, result, return_pin)
+                        {
+                            self.unwind_failed_step(trace_ctx, error)?;
                         }
                         continue;
                     }
@@ -30253,8 +30356,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         match self.reenter_pending_generator_bind(trace_ctx, result, class_state) {
                             Ok(()) => continue,
                             Err(error) => {
-                                self.unwind_all_frames(true, trace_ctx);
-                                return Err(error);
+                                self.unwind_failed_step(trace_ctx, error)?;
+                                continue;
                             }
                         }
                     }
@@ -30291,8 +30394,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 ) {
                                     Ok(()) => continue,
                                     Err(error) => {
-                                        self.unwind_all_frames(true, trace_ctx);
-                                        return Err(error);
+                                        self.unwind_failed_step(trace_ctx, error)?;
+                                        continue;
                                     }
                                 }
                             }
@@ -30313,8 +30416,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     Ok(true) => continue,
                                     Ok(false) => {}
                                     Err(error) => {
-                                        self.unwind_all_frames(true, trace_ctx);
-                                        return Err(error);
+                                        self.unwind_failed_step(trace_ctx, error)?;
+                                        continue;
                                     }
                                 }
                             }
@@ -33131,6 +33234,282 @@ mod subwalk_checkpoint_tests {
                 ..
             })
         ));
+    }
+
+    type TestSym = crate::state::PyreSym;
+
+    /// A paused MIFrame over `code`; with `resolved_tail` it is an inlined
+    /// Python callee, without one a helper.
+    fn paused_frame<'a>(
+        session: &'a std::cell::RefCell<WalkSession>,
+        lookup: &'a SubJitCodeLookup,
+        code: &'static [u8],
+        resolved_tail: Option<ResolvedCallTailState<'a>>,
+    ) -> Box<SubWalkFrame<'a, TestSym>> {
+        let registers_r = RegisterBank::new([OpRef::input_arg_ref(0)]);
+        let frame_state = WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: vec![ConcreteValue::Null],
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        });
+        super::super::vable_ops::push_helper_live(
+            session,
+            &registers_r,
+            &RegisterBank::default(),
+            &RegisterBank::default(),
+            &frame_state,
+        );
+        Box::new(SubWalkFrame {
+            _state_guard: None,
+            _bank_guard: None,
+            _helper_live: HelperLiveGuard { session },
+            _inline_frame: None,
+            _inline_concrete: None,
+            _open_activation: None,
+            portal_leave: None,
+            id: 0,
+            caller_pc: 0,
+            caller_exc_before: None,
+            pc: 0,
+            body: paused_body(code),
+            metainterp: None,
+            registers_r,
+            registers_i: RegisterBank::default(),
+            registers_f: RegisterBank::default(),
+            concrete_registers_i: Vec::new(),
+            frame_state,
+            inline_callee_consts: None,
+            fbw_mode: FbwWalkMode::default(),
+            session,
+            descr_refs: &[],
+            portal_descr_refs: None,
+            raw_descrs: RawDescrPool::Global,
+            is_authoritative_executor: false,
+            sub_jitcode_lookup: lookup,
+            entry_py_pc: EntryPyPc::Py(0),
+            outer_resume_marker_jit_pc: None,
+            outer_jitcode_index: 0,
+            pending_guard_snapshot_error: None,
+            live_before_jit_pc: usize::MAX,
+            live_after_jit_pc: usize::MAX,
+            pending_subreturn: None,
+            pending_foriter_consume: None,
+            pending_helper_consume: None,
+            replay_log: Vec::new(),
+            suspend_trace_position: None,
+            effects_at_call: None,
+            heap_writing_at_call: None,
+            send_ex_caller: None,
+            pending_generator_bind: None,
+            portal_jd_no: None,
+            setup_call_refs: Vec::new(),
+            pending_raise: None,
+            protocol_cont: None,
+            resolved_tail: resolved_tail.map(Box::new),
+            resume_residual_by_dest_write: ResidualDestWrite::No,
+            declined_residual_pc: None,
+        })
+    }
+
+    fn paused_body(code: &'static [u8]) -> SubJitCodeBody {
+        SubJitCodeBody {
+            code,
+            num_regs_r: 1,
+            num_regs_i: 0,
+            num_regs_f: 0,
+            constants_i: &[],
+            constants_r: &[],
+            constants_f: &[],
+            jitcode_index: None,
+        }
+    }
+
+    fn resolved_tail<'a>(
+        session: &'a std::cell::RefCell<WalkSession>,
+        code: &'static [u8],
+    ) -> ResolvedCallTailState<'a> {
+        ResolvedCallTailState {
+            dst_bank: 'r',
+            dst: 0,
+            constructor_result: None,
+            constructor_pin: None,
+            operator_tail: None,
+            format_receiver: None,
+            require_str_result: false,
+            require_exact_int_result: false,
+            attribute_error_context: None,
+            attr_obj_pin: None,
+            attr_name_pin: None,
+            entry_is_call_boundary: false,
+            executed_effects_before: 0,
+            exc_before: None,
+            open_activation: None,
+            ca_callee_frame: OpRef::NONE,
+            ca_callee_ec: OpRef::NONE,
+            ca_nlocals: 0,
+            ca_concrete_frame: std::ptr::null_mut(),
+            inline_code_slot: 0,
+            w_code: std::ptr::null(),
+            w_code_pin: None,
+            is_being_profiled: false,
+            callee_frame_seeded: false,
+            unjournaled_before_subwalk: false,
+            is_top_inline: false,
+            abort_flush_call_jitcode_coord: None,
+            callee_portal_frame_reg: 0,
+            callee_perfn_descrs: &[],
+            body: paused_body(code),
+            callee_arg_concretes: Vec::new(),
+            arg_pins: residual_call::PinnedConcretes::new(&[]),
+            call_stack_len: 0,
+            caller_inflight_owner: InflightForiterOwner::current(session),
+            callee_inflight_owner: None,
+            callable: std::ptr::null_mut(),
+            callable_pin: None,
+            return_pin: None,
+            subwalk_jd_no: None,
+            class_of_last_exc_is_const: false,
+            callee_frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+            _inline_frame: None,
+            _inline_concrete: None,
+        }
+    }
+
+    fn parked_binop<'a>(
+        trace_ctx: &TraceCtx,
+        rewind: BinopRewindInlineGuard<'a>,
+    ) -> ParkedProtocolCont<'a> {
+        ParkedProtocolCont::Binop {
+            park_pc: 0,
+            dst: 0,
+            dunder: "__add__",
+            w_class: std::ptr::null_mut(),
+            class_pin: None,
+            speculative_rewind: true,
+            rewind: Some(rewind),
+            journal_mark: fbw_effect_journal_mark(),
+            pre_fold_pos: trace_ctx.get_trace_position(),
+            pre_fold_virtualrefs: trace_ctx.snapshot_virtualref_boxes(),
+            pre_fold_dst: OpRef::input_arg_ref(0),
+            effects_before: 0,
+            unjournaled_before: false,
+            last_arm: false,
+            receiver_is_lhs: true,
+            op_tag: 0,
+            op_kind: pyre_interpreter::bytecode::BinaryOperator::Add,
+            receiver: OpRef::NONE,
+            other: OpRef::NONE,
+            concrete_other: std::ptr::null_mut(),
+            w_typ_other: std::ptr::null_mut(),
+            other_pin: None,
+            typ_other_pin: None,
+        }
+    }
+
+    /// A refused commit reaches the operator that opened the rewind region
+    /// through a helper frame and a nested operator. The trace and
+    /// `virtualref_boxes` are back at the region's start, and that operator is
+    /// the opcode that residualizes.
+    #[test]
+    fn a_refused_commit_pops_helper_frames_down_to_the_outermost_operator() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        fbw_store_journal_reset();
+        reset_single_frame_blackhole();
+        let inline_byte = *crate::jitcode_runtime::insns_opname_to_byte()
+            .get("inline_call_ir_v/dIR")
+            .expect("`inline_call_ir_v/dIR` must be in insns table");
+        let code: &'static [u8] = Box::leak(Box::new([inline_byte, 0, 0, 0, 0]));
+        let lookup = |_index: usize| None;
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut trace_ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        let frame_box = OpRef::input_arg_ref(0);
+        let null = OpRef::const_ptr(majit_ir::GcRef::NULL);
+        trace_ctx.track_recorded_virtual_ref(frame_box, null);
+        let refs_before = trace_ctx.snapshot_virtualref_boxes();
+        let position_before = trace_ctx.get_trace_position();
+
+        // operator -> `__add__` -> nested operator -> `__add__` -> helper ->
+        // the Python frame that refuses.
+        let mut operator = paused_frame(&session, &lookup, code, None);
+        operator.protocol_cont = Some(Box::new(parked_binop(
+            &trace_ctx,
+            BinopRewindInlineGuard::enter(&session, 0),
+        )));
+        let mut driver = SubWalkDriver::new(operator);
+        let enter = |trace_ctx: &mut TraceCtx| {
+            let one = trace_ctx.const_int(1);
+            trace_ctx.record_op(OpCode::IntAdd, &[one, one]);
+            trace_ctx.track_recorded_virtual_ref(frame_box, null);
+        };
+        enter(&mut trace_ctx);
+        let mut dunder = paused_frame(&session, &lookup, code, Some(resolved_tail(&session, code)));
+        dunder.protocol_cont = Some(Box::new(parked_binop(
+            &trace_ctx,
+            BinopRewindInlineGuard::enter(&session, 1),
+        )));
+        driver.push_frame(dunder);
+        enter(&mut trace_ctx);
+        driver.push_frame(paused_frame(
+            &session,
+            &lookup,
+            code,
+            Some(resolved_tail(&session, code)),
+        ));
+        driver.push_frame(paused_frame(&session, &lookup, code, None));
+        enter(&mut trace_ctx);
+        driver.push_frame(paused_frame(
+            &session,
+            &lookup,
+            code,
+            Some(resolved_tail(&session, code)),
+        ));
+        assert_eq!(session.borrow().binop_rewind_depth, 2);
+
+        driver
+            .unwind_failed_step(
+                &mut trace_ctx,
+                DispatchError::BinopRewindCommitRefused { pc: 7 },
+            )
+            .expect("the outermost operator takes the refusal");
+
+        assert_eq!(driver.frames.len(), 1);
+        assert!(driver.frames[0].protocol_cont.is_none());
+        assert_eq!(driver.frames[0].pc, 0);
+        assert_eq!(driver.exchange.operator_residual_pc, Some(0));
+        assert_eq!(session.borrow().binop_rewind_depth, 0);
+        assert_eq!(trace_ctx.snapshot_virtualref_boxes(), refs_before);
+        let position = trace_ctx.get_trace_position();
+        assert_eq!(
+            (position._pos, position._count, position._index),
+            (
+                position_before._pos,
+                position_before._count,
+                position_before._index
+            )
+        );
+    }
+
+    /// Without a parked region every frame goes and the refusal is the
+    /// driver's result.
+    #[test]
+    fn a_refused_commit_leaves_the_driver_when_no_frame_opened_the_region() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let inline_byte = *crate::jitcode_runtime::insns_opname_to_byte()
+            .get("inline_call_ir_v/dIR")
+            .expect("`inline_call_ir_v/dIR` must be in insns table");
+        let code: &'static [u8] = Box::leak(Box::new([inline_byte, 0, 0, 0, 0]));
+        let lookup = |_index: usize| None;
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut trace_ctx = TraceCtx::for_test_types(&[Type::Ref]);
+        let mut driver = SubWalkDriver::new(paused_frame(&session, &lookup, code, None));
+        driver.push_frame(paused_frame(&session, &lookup, code, None));
+        let refused = DispatchError::BinopRewindCommitRefused { pc: 7 };
+        assert_eq!(
+            driver.unwind_failed_step(&mut trace_ctx, refused.clone()),
+            Err(refused)
+        );
+        assert!(driver.frames.is_empty());
     }
 
     #[test]

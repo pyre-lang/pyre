@@ -16,6 +16,12 @@
 # no suite test inlines a Python caller around an effectful operator dunder. a post-return
 # operator-tail guard or abort under an already-inlined caller must keep the whole frame
 # chain, and a collection inside the dunder must not leave the caller image stale.
+#
+# operator_dunder_calls_effectful_getitem:
+# no suite test stores to an object from a `__getitem__` that an operator dunder
+# calls while a generator is resumed by the hot loop. The store ends the inlining
+# of the operator below the `__getitem__` helper frame; the operator must then run
+# once, from its start, with every frame of the abandoned attempt left.
 
 """An abort below an effectful operator dunder does not re-run the effect."""
 
@@ -357,4 +363,61 @@ def operator_tail_nested_inline_caller():
     print(len_fmt_calls, len_calls, len_truth_calls, len_raised, len_last)
     print(truth_fmt_calls, truth_len_calls, truth_calls, truth_raised, truth_last)
 operator_tail_nested_inline_caller()
+
+def operator_dunder_calls_effectful_getitem():
+    """An operator dunder subscripts an object whose `__getitem__` stores.
+
+    ``Left.__add__`` returns either an int or ``NotImplemented``; the second
+    falls back to ``Right.__radd__``. ``generated`` evaluates the operator in a
+    generator the loop resumes, ``direct`` in the loop itself. The store runs
+    once per operator in every combination.
+    """
+
+    N = 3000
+
+    class Counter:
+        def __init__(self):
+            self.n = 0
+
+        def __getitem__(self, key):
+            self.n += 1
+            return key
+
+    class Left:
+        def __init__(self, counter, answer):
+            self.counter = counter
+            self.answer = answer
+
+        def __add__(self, other):
+            self.counter[3]
+            return self.answer
+
+    class Right:
+        def __radd__(self, other):
+            return 100
+
+    def generate(left, right, count):
+        for _ in range(count):
+            yield left + right
+
+    def generated(left, right):
+        total = 0
+        for value in generate(left, right, N):
+            total += value
+        return total
+
+    def direct(left, right):
+        total = 0
+        for _ in range(N):
+            total += left + right
+        return total
+
+    for run in (generated, direct):
+        for answer, expected in ((7, 7), (NotImplemented, 100)):
+            counter = Counter()
+            total = run(Left(counter, answer), Right())
+            assert total == N * expected, (run.__name__, answer, total)
+            assert counter.n == N, (run.__name__, answer, counter.n)
+            print(run.__name__, total, counter.n)
+operator_dunder_calls_effectful_getitem()
 print("OK")
