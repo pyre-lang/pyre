@@ -611,6 +611,12 @@ fn discover_fnptr_field_families_uncached(llbc: &Llbc) -> Vec<(String, String, S
 pub(crate) struct FnPtrFamilyInputs {
     call_args: std::collections::HashMap<String, Vec<Vec<PathArg>>>,
     stores: Vec<FieldStore>,
+    /// Struct FnPtr layouts keyed by [`fnptr_field_family_struct_key`].
+    /// An Opaque TypeDecl in another artefact is the same type
+    /// (`harvest_published_structs` / `apply_published_structs`); merge
+    /// unions these so `resolve_fnptr_field_families` can name an
+    /// [`FieldStore::OpaqueSlot`].
+    layouts: std::collections::HashMap<String, Vec<Option<String>>>,
     /// A `CallFunc::Dynamic` through a fn pointer whose callee is not a
     /// closed FunDecl set. `Bookkeeper.consider_call_site` then sees a
     /// `SomePBC` of every FunDecl used as a value.
@@ -625,6 +631,9 @@ impl FnPtrFamilyInputs {
             self.call_args.entry(callee).or_default().append(&mut sites);
         }
         self.stores.extend(other.stores);
+        for (path, slots) in other.layouts {
+            self.layouts.entry(path).or_insert(slots);
+        }
         self.unresolved_fnptr_dynamic |= other.unresolved_fnptr_dynamic;
         self.fn_defs_as_values.extend(other.fn_defs_as_values);
     }
@@ -684,6 +693,31 @@ enum FieldStore {
         struct_path: String,
         field: String,
     },
+    /// Store into a field of a `TypeDeclKind::Opaque` foreign type.
+    /// The defining artefact's Struct layout names the slot
+    /// (`apply_published_structs`); `fun_decl_has_body_in_loaded_crate`
+    /// is the FunDecl analog (an Opaque import of another local crate).
+    OpaqueSlot {
+        struct_path: String,
+        field_idx: usize,
+        kind: OpaqueSlotKind,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OpaqueSlotKind {
+    Fun {
+        fun_path: String,
+    },
+    Param {
+        fn_path: String,
+        arg_pos: usize,
+    },
+    Alias {
+        src_struct_path: String,
+        src_field: String,
+    },
+    Unknown,
 }
 
 /// Walk one artefact: call arguments (resolved inside that artefact)
@@ -694,8 +728,11 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
         std::collections::HashMap::new();
     collect_path_call_args(llbc, &mut inputs, &mut callpaths);
     let structs = fnptr_struct_tables(llbc);
-    if structs.is_empty() {
-        return inputs;
+    for (_, (path, slots)) in &structs {
+        inputs
+            .layouts
+            .entry(path.clone())
+            .or_insert_with(|| slots.clone());
     }
     for fd in llbc.iter_fun_decls() {
         if !fd.has_unstructured_body() {
@@ -716,6 +753,59 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
     inputs
 }
 
+/// Name [`FieldStore::OpaqueSlot`] rows from the program-wide Struct
+/// layout. Same identity lookup as [`crate::front::mir::apply_published_structs`]:
+/// crate-stripped path of the defining TypeDecl. A slot that is not a
+/// FnPtr field in that layout is dropped.
+fn named_stores_from_inputs(inputs: &FnPtrFamilyInputs) -> Vec<FieldStore> {
+    let mut named = Vec::with_capacity(inputs.stores.len());
+    for store in &inputs.stores {
+        match store {
+            FieldStore::OpaqueSlot {
+                struct_path,
+                field_idx,
+                kind,
+            } => {
+                let Some(slots) = inputs.layouts.get(struct_path) else {
+                    continue;
+                };
+                let Some(Some(field)) = slots.get(*field_idx) else {
+                    continue;
+                };
+                let field = field.clone();
+                named.push(match kind {
+                    OpaqueSlotKind::Unknown => FieldStore::Unknown {
+                        struct_path: struct_path.clone(),
+                        field,
+                    },
+                    OpaqueSlotKind::Fun { fun_path } => FieldStore::Fun {
+                        struct_path: struct_path.clone(),
+                        field,
+                        fun_path: fun_path.clone(),
+                    },
+                    OpaqueSlotKind::Param { fn_path, arg_pos } => FieldStore::Param {
+                        struct_path: struct_path.clone(),
+                        field,
+                        fn_path: fn_path.clone(),
+                        arg_pos: *arg_pos,
+                    },
+                    OpaqueSlotKind::Alias {
+                        src_struct_path,
+                        src_field,
+                    } => FieldStore::Alias {
+                        struct_path: struct_path.clone(),
+                        field,
+                        src_struct_path: src_struct_path.clone(),
+                        src_field: src_field.clone(),
+                    },
+                });
+            }
+            other => named.push(other.clone()),
+        }
+    }
+    named
+}
+
 /// `FunctionDesc.pycall` unions over every call site of a path
 /// (`Bookkeeper.consider_call_site`, including a `SomePBC` of the
 /// storing function). A parameter store whose sites do not close is
@@ -723,11 +813,14 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
 pub(crate) fn resolve_fnptr_field_families(
     inputs: &FnPtrFamilyInputs,
 ) -> Vec<(String, String, String)> {
-    let values = resolve_path_arg_fixpoint(inputs);
+    // Name the opaque slots first: a parameter store seeds the fixpoint
+    // whichever artefact holds the struct layout.
+    let stores = named_stores_from_inputs(inputs);
+    let values = resolve_path_arg_fixpoint(inputs, &stores);
     let mut out = Vec::new();
     let mut unknown: Vec<(String, String)> = Vec::new();
     let mut aliases: Vec<(String, String, String, String)> = Vec::new();
-    for store in &inputs.stores {
+    for store in &stores {
         match store {
             FieldStore::Unknown { struct_path, field } => {
                 push_unknown(&mut unknown, struct_path, field)
@@ -781,6 +874,7 @@ pub(crate) fn resolve_fnptr_field_families(
                     }
                 }
             },
+            FieldStore::OpaqueSlot { .. } => {}
         }
     }
     resolve_field_aliases(&mut out, &mut unknown, &aliases);
@@ -1121,8 +1215,9 @@ fn params_to_paths(
 /// contributes only what enters it from outside.
 fn resolve_path_arg_fixpoint(
     inputs: &FnPtrFamilyInputs,
+    stores: &[FieldStore],
 ) -> std::collections::HashMap<(String, usize), PathArg> {
-    let nodes = path_arg_nodes(inputs);
+    let nodes = path_arg_nodes(inputs, stores);
     let dependents = path_arg_dependents(inputs, &nodes);
     let mut values = std::collections::HashMap::new();
     let mut work: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
@@ -1153,10 +1248,10 @@ fn resolve_path_arg_fixpoint(
     values
 }
 
-fn path_arg_nodes(inputs: &FnPtrFamilyInputs) -> Vec<(String, usize)> {
+fn path_arg_nodes(inputs: &FnPtrFamilyInputs, stores: &[FieldStore]) -> Vec<(String, usize)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut work = std::collections::VecDeque::new();
-    for store in &inputs.stores {
+    for store in stores {
         if let FieldStore::Param {
             fn_path, arg_pos, ..
         } = store
@@ -1380,16 +1475,39 @@ fn enroll_fnptr_field_stores(
             };
             if let Rvalue::Aggregate(kind, operands) = rvalue
                 && let Some(struct_id) = aggregate_struct_decl_id(llbc, kind)
-                && let Some((struct_path, field_slots)) = structs.get(&struct_id)
             {
-                for (slot, operand) in field_slots.iter().zip(operands.iter()) {
-                    let Some(field) = slot.as_deref() else {
-                        continue;
-                    };
-                    let source = FnPtrStoreCx::new(llbc, struct_id, field)
-                        .with_body(Arc::clone(&body))
-                        .of_operand(fun_id, arg_count, &assigns, operand);
-                    record_fnptr_store(llbc, struct_path, field, source, stores, callpaths);
+                if let Some((struct_path, field_slots)) = structs.get(&struct_id) {
+                    for (slot, operand) in field_slots.iter().zip(operands.iter()) {
+                        let Some(field) = slot.as_deref() else {
+                            continue;
+                        };
+                        let source = FnPtrStoreCx::new(llbc, struct_id, field)
+                            .with_body(Arc::clone(&body))
+                            .of_operand(fun_id, arg_count, &assigns, operand);
+                        record_fnptr_store(llbc, struct_path, field, source, stores, callpaths);
+                    }
+                } else if let Some(td) = llbc.type_by_id(struct_id)
+                    && matches!(td.kind, TypeDeclKind::Opaque)
+                {
+                    // Foreign Struct: layout lives on the defining artefact
+                    // (`apply_published_structs`). Enroll by field index;
+                    // `named_stores_from_inputs` fills the name.
+                    let struct_path = fnptr_field_family_struct_key(td);
+                    for (field_idx, operand) in operands.iter().enumerate() {
+                        let placeholder =
+                            majit_charon_reader::ullbc::positional_field_name(field_idx);
+                        let source = FnPtrStoreCx::new(llbc, struct_id, &placeholder)
+                            .with_body(Arc::clone(&body))
+                            .of_operand(fun_id, arg_count, &assigns, operand);
+                        record_indexed_store(
+                            llbc,
+                            &struct_path,
+                            field_idx,
+                            source,
+                            stores,
+                            callpaths,
+                        );
+                    }
                 }
             }
             if let Some((struct_id, struct_path, field)) = fnptr_field_slot(llbc, place)
@@ -1402,6 +1520,59 @@ fn enroll_fnptr_field_stores(
                     .with_body(Arc::clone(&body))
                     .of_rvalue(fun_id, arg_count, &assigns, rvalue);
                 record_fnptr_store(llbc, &struct_path, &field, source, stores, callpaths);
+            } else if let Some((struct_id, struct_path, field_idx)) =
+                opaque_fnptr_field_index(llbc, place)
+            {
+                let placeholder = majit_charon_reader::ullbc::positional_field_name(field_idx);
+                let source = FnPtrStoreCx::new(llbc, struct_id, &placeholder)
+                    .with_body(Arc::clone(&body))
+                    .of_rvalue(fun_id, arg_count, &assigns, rvalue);
+                record_indexed_store(llbc, &struct_path, field_idx, source, stores, callpaths);
+            }
+        }
+    }
+}
+
+fn record_indexed_store(
+    llbc: &Llbc,
+    struct_path: &str,
+    field_idx: usize,
+    source: StoreSource,
+    stores: &mut Vec<FieldStore>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+) {
+    let mut push = |kind: OpaqueSlotKind| {
+        stores.push(FieldStore::OpaqueSlot {
+            struct_path: struct_path.to_string(),
+            field_idx,
+            kind,
+        })
+    };
+    match source {
+        StoreSource::ClosedCopy => {}
+        StoreSource::Unknown => push(OpaqueSlotKind::Unknown),
+        StoreSource::Sources(sources) => {
+            match funs_to_paths(llbc, sources.funs, callpaths) {
+                None => push(OpaqueSlotKind::Unknown),
+                Some(paths) => {
+                    for fun_path in paths {
+                        push(OpaqueSlotKind::Fun { fun_path });
+                    }
+                }
+            }
+            match params_to_paths(llbc, sources.params, callpaths) {
+                None => push(OpaqueSlotKind::Unknown),
+                Some(paths) => {
+                    for (fn_path, arg_pos) in paths {
+                        push(OpaqueSlotKind::Param { fn_path, arg_pos });
+                    }
+                }
+            }
+            for (src_struct_path, src_field) in sources.fields {
+                push(OpaqueSlotKind::Alias {
+                    src_struct_path,
+                    src_field,
+                });
             }
         }
     }
@@ -1876,10 +2047,14 @@ fn aggregate_struct_decl_id(llbc: &Llbc, kind: &serde_json::Value) -> Option<u64
     };
     let td = llbc.type_by_id(type_id)?;
     match &td.kind {
-        TypeDeclKind::Struct(_) => Some(td.def_id),
+        TypeDeclKind::Struct(_) | TypeDeclKind::Opaque => Some(td.def_id),
         TypeDeclKind::Alias(inner) => {
             let inner_td = peel_ty_node_to_adt(llbc, inner)?;
-            matches!(inner_td.kind, TypeDeclKind::Struct(_)).then_some(inner_td.def_id)
+            matches!(
+                inner_td.kind,
+                TypeDeclKind::Struct(_) | TypeDeclKind::Opaque
+            )
+            .then_some(inner_td.def_id)
         }
         _ => None,
     }
@@ -2045,6 +2220,29 @@ fn fnptr_field_slot(llbc: &Llbc, place: &Place) -> Option<(u64, String, String)>
         return None;
     }
     Some((td.def_id, fnptr_field_family_struct_key(td), field_name))
+}
+
+/// Field projection onto a `TypeDeclKind::Opaque` foreign struct.
+/// Field names come from the defining artefact
+/// (`apply_published_structs`); this only yields the local def_id,
+/// crate-stripped path, and index.
+fn opaque_fnptr_field_index(llbc: &Llbc, place: &Place) -> Option<(u64, String, usize)> {
+    let place = peel_option_payload_projections(llbc, place);
+    let PlaceKind::Projection(base, elem) = &place.kind else {
+        return None;
+    };
+    let field_payload = elem.field_payload()?;
+    let struct_ty = peel_place_struct_ty(llbc, &base.ty).unwrap_or_else(|| base.ty.clone());
+    let type_id = type_decl_ref_adt_id(fnptr_field_base_adt(llbc, &struct_ty)?)?;
+    let td = llbc.type_by_id(type_id)?;
+    if !matches!(td.kind, TypeDeclKind::Opaque) {
+        return None;
+    }
+    let (variant_idx, field_idx) = indexed_field_parts(field_payload)?;
+    if variant_idx.is_some() {
+        return None;
+    }
+    Some((td.def_id, fnptr_field_family_struct_key(td), field_idx))
 }
 
 fn fnptr_field_base_adt<'a>(

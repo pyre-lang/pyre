@@ -2953,9 +2953,8 @@ pub fn dyn_impl_vtables() -> &'static [DynImplVtable] {
 /// differ by a crate or module prefix. Vtable constants match by exact
 /// `(impl_key, trait_leaf)` equality instead.
 pub fn dyn_impl_key_matches(impl_path: &str, impl_key: &str) -> bool {
-    impl_path == impl_key
-        || impl_path.ends_with(&format!("::{impl_key}"))
-        || impl_key.ends_with(&format!("::{impl_path}"))
+    let ends_with = |path: &str, leaf| path.strip_suffix(leaf).is_some_and(|p| p.ends_with("::"));
+    impl_path == impl_key || ends_with(impl_path, impl_key) || ends_with(impl_key, impl_path)
 }
 
 /// Registered rustc vtable for `(impl_key, trait_leaf)`, if present.
@@ -3042,8 +3041,10 @@ struct JitTraceFnaddrTables {
     abi_unsound_arguments: Vec<i64>,
     abi_unsound_results: Vec<i64>,
     /// Path → address, last row wins (`HashMap` collect last-wins).
-    by_path: std::collections::HashMap<&'static str, i64>,
+    by_path: FnaddrPathIndex,
 }
+
+type FnaddrPathIndex = std::collections::HashMap<&'static str, i64, rustc_hash::FxBuildHasher>;
 
 static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<JitTraceFnaddrTables> =
     std::sync::OnceLock::new();
@@ -3148,8 +3149,8 @@ fn jit_stringbuilder_append(
     pyre_object::rbuilder::rbuilder_runtime::jit_ll_append_res0(builder, piece);
 }
 
-fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> std::collections::HashMap<&'static str, i64> {
-    let mut by_path = std::collections::HashMap::with_capacity(rows.len());
+fn fnaddr_path_index(rows: &[(&'static str, i64)]) -> FnaddrPathIndex {
+    let mut by_path = FnaddrPathIndex::with_capacity_and_hasher(rows.len(), Default::default());
     for &(path, addr) in rows {
         by_path.insert(path, addr);
     }

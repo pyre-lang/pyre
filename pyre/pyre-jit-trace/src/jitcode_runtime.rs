@@ -445,6 +445,10 @@ static INDIRECTCALLTARGET_BY_FNADDR: LazyLock<indexmap::IndexMap<usize, usize>> 
             let Some((impl_path, method)) = path.rsplit_once("::") else {
                 continue;
             };
+            // Most targets are no trait method; they have no slot in any vtable.
+            if !slot_offsets.iter().any(|(_, slot, _)| slot == method) {
+                continue;
+            }
             let (owner_path, identity_trait) = ict_split_impl_identity(impl_path);
             for impl_entry in impls {
                 if !pyre_interpreter::dyn_impl_key_matches(owner_path, impl_entry.impl_key) {
@@ -8254,6 +8258,72 @@ mod tests {
             assert_eq!(types, driver.red_args_types, "`{key}` operand kinds");
             let seeded: Vec<Value> = operands.map(|pos| marker[pos]).collect();
             assert_eq!(live, seeded, "`{key}` runtime seeder order");
+        }
+    }
+
+    /// A codewritten `__run_*` graph is keyed by the live
+    /// `BuiltinActivation.run` word (`pyjitpl.py`
+    /// `MetaInterpStaticData.bytecode_for_address`; the heap function
+    /// pointer is `jitcode.fnaddr`).
+    #[test]
+    fn builtin_activation_run_words_are_jitcode_addresses() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let index = jitcode_index();
+        let mut harvest_keys = std::collections::BTreeSet::new();
+        for path in &index.paths {
+            if let Some(p) = path {
+                harvest_keys.insert(p.canonical_key());
+                harvest_keys.insert(p.display_name());
+            }
+        }
+        for group in &index.alias_groups {
+            for p in group {
+                harvest_keys.insert(p.canonical_key());
+                harvest_keys.insert(p.display_name());
+            }
+        }
+
+        let mut misses = Vec::new();
+        let mut encode_hit = false;
+        let mut put_seen = false;
+        let mut put_hit = false;
+        pyre_interpreter::gateway::for_each_builtin_activation_descriptor(|activation| {
+            let addr = activation.run as *const () as usize;
+            let stripped = activation
+                .path
+                .split_once("::")
+                .map(|(_, rest)| rest)
+                .unwrap_or(activation.path);
+            let jitcode_present =
+                harvest_keys.contains(activation.path) || harvest_keys.contains(stripped);
+            let ict = crate::state::bytecode_for_address(addr);
+            if activation.path.contains("_codecs::__run_readbuffer_encode") {
+                encode_hit = ict.is_some();
+            }
+            if activation
+                .path
+                .contains("_queue::simplequeue_methods::__run_put")
+            {
+                put_seen = true;
+                put_hit = ict.is_some();
+            }
+            if jitcode_present && ict.is_none() {
+                misses.push(activation.path);
+            }
+        });
+        assert!(
+            misses.is_empty(),
+            "codewritten __run_* must be keyed by the live run word: {misses:?}"
+        );
+        assert!(
+            encode_hit,
+            "_codecs::__run_readbuffer_encode must be bytecode_for_address HIT"
+        );
+        if put_seen {
+            assert!(
+                put_hit,
+                "_queue::simplequeue_methods::__run_put must be bytecode_for_address HIT"
+            );
         }
     }
 }

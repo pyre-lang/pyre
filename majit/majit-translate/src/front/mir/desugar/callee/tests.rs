@@ -138,6 +138,14 @@ fn unit_fun(def_id: u64, path: &[&str]) -> serde_json::Value {
     })
 }
 
+fn opaque_table_type(def_id: u64, path: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "kind": "Opaque"
+    })
+}
+
 fn table_type(def_id: u64, path: &[&str], fields: &[&str]) -> serde_json::Value {
     let field_decls: Vec<serde_json::Value> = fields
         .iter()
@@ -1692,6 +1700,73 @@ fn fnptr_field_family_unions_constructor_parameter_across_artefacts() {
         ),
         ["c::mod::f", "c::mod::g"],
         "seeded artefact sees the program-wide family"
+    );
+}
+
+/// An Opaque TypeDecl in the importing artefact is the defining
+/// artefact's Struct (`apply_published_structs`). A store of `f` into
+/// `BuiltinActivation.run` there joins the program-wide family
+/// (`CallControl.graphs_from` / `FunctionDesc` `s_PBC`).
+#[test]
+fn fnptr_field_family_unions_opaque_foreign_struct_store_across_artefacts() {
+    let definer = fnptr_family_llbc(
+        vec![table_type(
+            0,
+            &["c", "gateway", "BuiltinActivation"],
+            &["run"],
+        )],
+        vec![],
+        vec![],
+    );
+    let importer = fnptr_family_llbc(
+        vec![opaque_table_type(0, &["c", "gateway", "BuiltinActivation"])],
+        vec![
+            unit_fun(1, &["c", "mod", "__run_put"]),
+            table_initializer(
+                20,
+                &["c", "mod", "__pyre_activation_put"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(1))],
+            ),
+        ],
+        vec![table_static(
+            10,
+            &["c", "mod", "__pyre_activation_put"],
+            0,
+            20,
+        )],
+    );
+    let importer_only = resolve_fnptr_field_families(&collect_fnptr_family_inputs(&importer));
+    assert!(
+        family_members(&importer_only, "gateway::BuiltinActivation", "run").is_empty(),
+        "importing artefact has no Struct layout: {importer_only:?}"
+    );
+    let definer_only = resolve_fnptr_field_families(&collect_fnptr_family_inputs(&definer));
+    assert!(
+        family_members(&definer_only, "gateway::BuiltinActivation", "run").is_empty(),
+        "defining artefact has no store: {definer_only:?}"
+    );
+    let published = publish_fnptr_field_families_across(&[&importer, &definer]);
+    assert_eq!(
+        family_members(&published, "gateway::BuiltinActivation", "run"),
+        ["c::mod::__run_put"],
+        "Opaque store plus defining layout unions __run_put: {published:?}"
+    );
+    let published_rev = publish_fnptr_field_families_across(&[&definer, &importer]);
+    assert_eq!(
+        family_members(&published_rev, "gateway::BuiltinActivation", "run"),
+        ["c::mod::__run_put"],
+        "family is order-independent: {published_rev:?}"
+    );
+    assert_eq!(
+        family_members(
+            &discover_fnptr_field_families(&importer),
+            "gateway::BuiltinActivation",
+            "run"
+        ),
+        ["c::mod::__run_put"],
+        "seeded importer sees the program-wide family"
     );
 }
 
@@ -6383,5 +6458,42 @@ fn fnptrcell_hook_read_requires_the_read_to_be_the_only_definition() {
             json!({"Use": [copy_local(3, &fn_ty), "No"]})
         )]),
         "a parameter may also reach the call"
+    );
+}
+
+/// A parameter store into a struct this artefact sees as Opaque seeds the
+/// call-argument fixpoint once the owning artefact's layout names its slot.
+#[test]
+fn resolve_fnptr_field_families_seeds_opaque_slot_params() {
+    let mut inputs = super::FnPtrFamilyInputs::default();
+    inputs
+        .layouts
+        .insert("mod::Table".into(), vec![None, Some("slot".into())]);
+    inputs.stores.push(super::FieldStore::OpaqueSlot {
+        struct_path: "mod::Table".into(),
+        field_idx: 1,
+        kind: super::OpaqueSlotKind::Param {
+            fn_path: "c::mod::outer".into(),
+            arg_pos: 0,
+        },
+    });
+    inputs.call_args.insert(
+        "c::mod::outer".into(),
+        vec![vec![super::PathArg::Sources(super::PathSources {
+            params: [("c::mod::outermost".into(), 0)].into(),
+            ..Default::default()
+        })]],
+    );
+    inputs.call_args.insert(
+        "c::mod::outermost".into(),
+        vec![vec![super::PathArg::Sources(super::PathSources {
+            funs: ["c::mod::target".into()].into(),
+            ..Default::default()
+        })]],
+    );
+    let rows = super::resolve_fnptr_field_families(&inputs);
+    assert_eq!(
+        rows,
+        vec![("mod::Table".into(), "slot".into(), "c::mod::target".into())]
     );
 }
