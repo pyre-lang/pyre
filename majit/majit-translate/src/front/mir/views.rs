@@ -2861,6 +2861,8 @@ impl<'a> Lowering<'a> {
             }
             _ => return value,
         };
+        let bb_id = self.emit_bb(mir_bb);
+        let value = address_word(&mut self.graph, bb_id, value);
         self.emit_path_call(mir_bb, path, vec![value], to.clone())
     }
 

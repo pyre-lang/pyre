@@ -34,6 +34,7 @@ mod textio_pending_bytes_is_none;
 mod trace_operr_as_mut;
 mod trait_assoc_type_bank;
 mod trait_const_mir;
+mod typed_byte_pointer_cast;
 mod unicode_error_codewriter;
 mod unroll_safe_inventory;
 mod vable_array_len;
