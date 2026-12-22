@@ -4014,25 +4014,6 @@ unsafe fn issubtype_cached(w_type: PyObjectRef, cls: PyObjectRef) -> bool {
     crate::baseobjspace::type_issubtype(w_type, cls)
 }
 
-/// Comparison special-method dispatch.
-///
-/// `dont_look_inside`: `policy.py look_inside_graph` rejects a graph
-/// that contains a loop. This arm walks the MRO (`lookup_in_type_where`);
-/// keeping that walk residual lets [`compare`] stay loop-free so a
-/// traced `int < int` can look inside `comparison_impl` and reach
-/// [`compare_slot`]. Exact builtin pairs never call this
-/// (`pair_can_override` is false on a promoted decision).
-///
-/// PyPy: `descroperation.py:_make_comparison_impl`.  Generic instances use
-/// the complete MRO lookup, including inherited `object.__eq__` /
-/// `object.__ne__`; the latter deliberately calls the receiver's live
-/// `__eq__`.  Builtin layouts retain the override-only lookup because their
-/// inherited slots delegate straight back into [`compare`] and would recurse
-/// forever.  The reflected method of a proper subclass has priority.  PyPy
-/// 3.11 suppresses the second call for equal user-defined types, but CPython
-/// 3.14 `Objects/object.c:do_richcompare` tries `tp_richcompare` in both
-/// operand directions when the first call returns `NotImplemented`; pyre's
-/// Python 3.14 compatibility rule takes precedence here.
 /// Plain-function `__lt__` (and the other five) on `a`, or null when the
 /// pair needs the full MRO walk (no method, a descriptor, or reflected
 /// subclass priority). The caller traces the call.
@@ -4100,6 +4081,23 @@ unsafe fn plain_compare_function(obj: PyObjectRef, name: &str) -> PyObjectRef {
     if direct { method } else { pyre_object::PY_NULL }
 }
 
+/// Comparison special-method dispatch.
+///
+/// `dont_look_inside`: `policy.py look_inside_graph` rejects a graph
+/// that contains a loop. This arm walks the MRO (`lookup_in_type_where`);
+/// keeping that walk residual lets [`compare`] stay loop-free so a
+/// traced `int < int` can look inside `comparison_impl` and reach
+/// [`compare_slot`]. Exact builtin pairs never call this
+/// (`pair_can_override` is false on a promoted decision).
+///
+/// PyPy: `descroperation.py:_make_comparison_impl`.  Generic instances use
+/// the complete MRO lookup, including inherited `object.__eq__` /
+/// `object.__ne__`; the latter deliberately calls the receiver's live
+/// `__eq__`.  Builtin layouts retain the override-only lookup because their
+/// inherited slots delegate straight back into [`compare`] and would recurse
+/// forever.  The reflected method of a proper subclass has priority; equal
+/// types keep the operand order, and the second side still runs when the
+/// first answers `NotImplemented`.
 #[majit_macros::dont_look_inside]
 pub unsafe fn try_compare_override(
     a: PyObjectRef,
@@ -4189,12 +4187,19 @@ unsafe fn try_compare_override_inner(
     let mut invoked = false;
     for &(recv_i, other_i) in pairs {
         let call_base = if invoked {
-            // [3.15-spec] The second implementation is looked up after the
-            // first call returned NotImplemented (`do_richcompare` reaches
-            // `slot_tp_richcompare` of the other operand only then) <->
-            // `_make_comparison_impl` retrieves both before either call.
-            // Observable when the first method rebinds or deletes the other
-            // type's method.
+            // [3.15-spec] The second implementation is looked up once the
+            // first side answered NotImplemented. `Objects/object.c
+            // do_richcompare` calls `tp_richcompare` of the second operand
+            // only then, and `Objects/typeobject.c slot_tp_richcompare` does
+            // the lookup inside that call. A first side whose binding raised
+            // AttributeError answers NotImplemented too (`slot_tp_richcompare`
+            // `Py_RETURN_NOTIMPLEMENTED`) <-> `descroperation.py
+            // _make_comparison_impl` retrieves both before either call.
+            // Observable when the first side rebinds or deletes the other
+            // type's method; evidence: both C functions, identical at the
+            // pinned v3.15.0 and at v3.15.2, and
+            // compare_reflected_operand_survives_a_collection.py on
+            // python3.15t 3.15.2.
             let name = if recv_i == 0 { dunder } else { rdunder };
             let Some((method, w_type)) = comparison_method(operand(recv_i), name) else {
                 continue;
