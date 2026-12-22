@@ -7075,13 +7075,16 @@ fn register_helper_fn_pointers(
         cpu.make_function_fn as *const (),
         CallFlavor::Plain,
     );
-    // `jit_set_function_attribute` stamps one typed field on the function; it
-    // runs no user code and never raises → `Plain`.  Appended last to preserve
-    // fn_ptr indices.
+    // `jit_set_function_attribute` allocates a FixedObjectArray (MemoryError)
+    // and writes Function.defs_w / closure / w_kw_defs / w_ann / w_annotate
+    // through quasi_immut_store → `CanRaise`.  The recorded calldescr is
+    // minted with that extraeffect plus the concrete write set in
+    // `descr.rs` `set_function_attribute_effect_info`; the bind slot must
+    // name the same `call.py` row.  Appended last to preserve fn_ptr indices.
     let set_function_attribute_fn = bind(
         assembler,
         cpu.set_function_attribute_fn as *const (),
-        CallFlavor::Plain,
+        CallFlavor::CanRaise,
     );
     // DELETE_FAST's unbound arm constructs the exception value without
     // publishing it or running user code. Allocation touches the heap, so use
@@ -15904,8 +15907,9 @@ impl CodeWriter {
                         // `set_function_attribute(func, attr, flag)` HLOp →
                         // `residual_call_ir_r(set_function_attribute_fn,
                         // ListI[flag], ListR[func, attr])` →
-                        // `jit_set_function_attribute(func, attr, flag)` (Plain —
-                        // stamps a typed field, runs no user code, never raises).
+                        // `jit_set_function_attribute(func, attr, flag)` (CanRaise
+                        // plus write_descrs_fields — allocates, stamps a typed
+                        // field, can raise MemoryError).
                         // The result replaces func on the shadow stack so a
                         // following SET_FUNCTION_ATTRIBUTE / STORE_FAST sees it.
                         //

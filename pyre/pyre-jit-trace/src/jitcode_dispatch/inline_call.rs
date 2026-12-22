@@ -42,15 +42,16 @@ struct AttributeErrorInlineContext {
     name_concrete: pyre_object::PyObjectRef,
 }
 
-/// Where an element of a `defs_w` tuple lives, and therefore what the trace
+/// Where an element of a `*args` tuple lives, and therefore what the trace
 /// emits to read one.  `w_tuple_new` routes EVERY arity-2 tuple through
 /// `makespecialisedtuple2` (`specialisedtupleobject.py`), so a callee
-/// with exactly two defaulted parameters — an extremely ordinary signature —
-/// never has an array-backed `defs_w` at all.
+/// with exactly two collected positional extras never has an array-backed
+/// `*args` tuple at all. `Function.defs_w` is a `GcArray(OBJECTPTR)` and
+/// does not use this enum.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DefaultsRepr {
     /// Array-backed `W_TupleObject`: the elements live in the `wrappeditems`
-    /// block, the shape upstream's `defs_w?[*]` lowers to.
+    /// block.
     ItemsBlock,
     /// `Cls_ii`: two inline machine ints.  `wraps[i]` is `wrapint`
     /// (`specialisedtupleobject.py`), which is what
@@ -65,11 +66,11 @@ enum DefaultsRepr {
 
 struct PositionalDefaultsInline {
     tuple: pyre_object::PyObjectRef,
-    /// Shadow slot of `tuple` on the caller's long-lived argument roots.
-    /// Element pins allocate and can move a young defaults tuple; the emit
-    /// reloads this slot instead of the address captured before those pins.
+    /// Shadow slot of the `defs_w?[*]` list on the caller's long-lived
+    /// argument roots. Element pins allocate and can move a young list;
+    /// the emit reloads this slot instead of the address captured before
+    /// those pins.
     tuple_root: usize,
-    repr: DefaultsRepr,
     /// `len(defs_w)` at resolve time.  A live re-read recomputes each
     /// element's index as `len - (nparams - param_index)` rather than
     /// requiring this value to hold (`function.py _flat_pycall_defaults`).
@@ -266,33 +267,32 @@ unsafe fn positional_defaults_for_inline(
     if missing.is_empty() {
         return None;
     }
-    let tuple = unsafe { pyre_interpreter::function_get_defaults(callable) };
-    if tuple.is_null() {
+    let list = unsafe { pyre_interpreter::function_get_defaults(callable) };
+    if list.is_null() {
         return None;
     }
     // The caller's argument roots outlive every later element pin. The local
-    // scope below ends before those pins, so the tuple has to stay on `roots`.
-    let _ = roots.pin_root(tuple);
+    // scope below ends before those pins, so the `defs_w?[*]` list stays on
+    // `roots`.
+    let _ = roots.pin_root(list as pyre_object::PyObjectRef);
     let tuple_root = pyre_object::gc_roots::shadow_stack_len() - 1;
-    let tuple = pyre_object::gc_roots::shadow_stack_get(tuple_root);
-    // The layout is what `ob_type` names.  The type test here only decides
-    // which read to emit; keeping that decision valid for a later tuple is the
-    // emitting half's job, through the shape guards it records.
-    let repr = defaults_repr_of(unsafe { (*tuple).ob_type })?;
-    let ndefaults = unsafe { pyre_object::w_tuple_len(tuple) };
+    let list =
+        pyre_object::gc_roots::shadow_stack_get(tuple_root) as *mut pyre_object::FixedObjectArray;
+    let ndefaults = unsafe { pyre_interpreter::function::function_list_len(list) };
     let first_defaulted = nparams.checked_sub(ndefaults)?;
     let item_roots = pyre_object::gc_roots::push_roots();
-    let tuple_slot = item_roots.base();
-    let _ = item_roots.pin_root(tuple);
-    // The tuple pin occupies `tuple_slot`; boxed elements follow it.
-    let values_base = tuple_slot + 1;
+    let list_slot = item_roots.base();
+    let _ = item_roots.pin_root(list as pyre_object::PyObjectRef);
+    // The list pin occupies `list_slot`; elements follow it.
+    let values_base = list_slot + 1;
     let mut values = Vec::with_capacity(missing.len());
     for &param_index in missing {
         let tuple_index = param_index.checked_sub(first_defaulted)?;
-        // `Cls_ii` / `Cls_ff` box a fresh int or float. Re-read the tuple and
-        // pin each box before the next `w_tuple_getitem`.
-        let tuple = item_roots.get(tuple_slot);
-        let value = unsafe { pyre_object::w_tuple_getitem(tuple, tuple_index as i64) }?;
+        let list = item_roots.get(list_slot) as *mut pyre_object::FixedObjectArray;
+        let value = unsafe { pyre_interpreter::function::function_list_getitem(list, tuple_index) };
+        if value.is_null() {
+            return None;
+        }
         let _ = item_roots.pin_root(value);
         values.push((param_index, tuple_index, value));
     }
@@ -302,7 +302,6 @@ unsafe fn positional_defaults_for_inline(
     Some(PositionalDefaultsInline {
         tuple: pyre_object::gc_roots::shadow_stack_get(tuple_root),
         tuple_root,
-        repr,
         len: ndefaults,
         values,
     })
@@ -8510,13 +8509,11 @@ fn call_kw_guard_defaults_len<Sym: WalkSym>(
 
 /// Recorded boxes for every element of `defs_w`, whose field read is
 /// `defaults_op`. `function.py` `defs_w?[*]`: the items are immutable
-/// once the tuple is the one the quasi-immutable marker pinned. Same
-/// reads the positional inline path uses (`trace_items_block_getitem_value_pure`
-/// / `emit_pair_tuple_item`).
+/// once the list is the one the quasi-immutable marker pinned. Same
+/// reads the positional inline path uses (`trace_items_block_getitem_value_pure`).
 ///
-/// The `OpRef` is the ordinary tuple's `wrappeditems` array when that is
-/// the layout; `_match_signature` indexes `defaults_w` as that slice, so
-/// the matcher takes this box rather than a reconstructed `NewArray`.
+/// `defaults_op` is the `GcArray(OBJECTPTR)` itself (`Function.defs_w`);
+/// `_match_signature` indexes `defaults_w` as that array.
 fn call_kw_recorded_default_items<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -8533,79 +8530,29 @@ fn call_kw_recorded_default_items<Sym: WalkSym>(
     let defs_obj = _roots.get(base);
     // `defaults_op` is a getfield of `defs_w` off the called function
     // (`call_kw_recorded_function_box`). Another Function from the same
-    // `def` passes the code/globals guards. Pin the live value to the
-    // recording-time null / None / tuple so `_match_signature` keeps the
-    // `len(defaults_w)` control flow it recorded (`function.py`
-    // `Function._immutable_fields_` `defs_w?[*]`).
+    // `def` passes the code/globals guards. Pin the live length so
+    // `_match_signature` keeps the `len(defaults_w)` control flow it
+    // recorded (`function.py` `Function._immutable_fields_` `defs_w?[*]`).
     if defs_obj.is_null() {
         walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardIsnull, &[defaults_op])?;
         return Ok(Some((None, Vec::new())));
     }
-    if unsafe { pyre_object::is_none(defs_obj) } {
-        let none_const = ctx.trace_ctx.const_ref(pyre_object::w_none() as i64);
-        ctx.trace_ctx
-            .record_guard(OpCode::GuardValue, &[defaults_op, none_const]);
-        walker_capture_snapshot_for_last_guard(ctx, op_pc)?;
-        return Ok(Some((None, Vec::new())));
-    }
-    let Some(repr) = defaults_repr_of(unsafe { (*defs_obj).ob_type }) else {
-        return Ok(None);
-    };
-    // `GuardNonnull` then `GuardClass` is the pair
-    // `guards_the_callee_function` emits before the same reads
-    // (`defaults_repr_class_addr`).
     walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardNonnull, &[defaults_op])?;
-    walker_guard_class(ctx, op_pc, defaults_op, defaults_repr_class_addr(repr))?;
+    call_kw_guard_defaults_len(ctx, op_pc, defaults_op, ndef)?;
     if ndef == 0 {
-        // `_match_signature` still takes `len(defaults_w) == 0`; the pair
-        // classes are arity 2, so they cannot witness that count.
-        match repr {
-            DefaultsRepr::ItemsBlock => {
-                let block = crate::state::opimpl_getfield_gc_r(
-                    ctx.trace_ctx,
-                    defaults_op,
-                    crate::descr::tuple_wrappeditems_descr(),
-                );
-                call_kw_guard_defaults_len(ctx, op_pc, block, 0)?;
-                return Ok(Some((None, Vec::new())));
-            }
-            DefaultsRepr::PairObject | DefaultsRepr::PairInt => return Ok(None),
-        }
+        return Ok(Some((Some(defaults_op), Vec::new())));
     }
     let mut items = Vec::with_capacity(ndef);
-    let mut items_block = None;
-    match repr {
-        DefaultsRepr::ItemsBlock => {
-            let block = crate::state::opimpl_getfield_gc_r(
-                ctx.trace_ctx,
-                defaults_op,
-                crate::descr::tuple_wrappeditems_descr(),
-            );
-            call_kw_guard_defaults_len(ctx, op_pc, block, ndef)?;
-            for i in 0..ndef {
-                let index = ctx.trace_ctx.const_int(i as i64);
-                let item =
-                    crate::state::trace_items_block_getitem_value_pure(ctx.trace_ctx, block, index);
-                let value = _roots.get(base + 1 + i);
-                ctx.trace_ctx.try_set_opref_concrete(
-                    item,
-                    majit_ir::Value::Ref(majit_ir::GcRef(value as usize)),
-                );
-                items.push((item, ConcreteValue::Ref(value)));
-            }
-            items_block = Some(block);
-        }
-        DefaultsRepr::PairObject | DefaultsRepr::PairInt => {
-            for i in 0..ndef {
-                let value = _roots.get(base + 1 + i);
-                let (elem, rehomed) =
-                    emit_pair_tuple_item(ctx, op_pc, defaults_op, repr, i, value)?;
-                let concrete = rehomed.unwrap_or(ConcreteValue::Ref(value));
-                items.push((elem, concrete));
-            }
-        }
+    for i in 0..ndef {
+        let index = ctx.trace_ctx.const_int(i as i64);
+        let item =
+            crate::state::trace_items_block_getitem_value_pure(ctx.trace_ctx, defaults_op, index);
+        let value = _roots.get(base + 1 + i);
+        ctx.trace_ctx
+            .try_set_opref_concrete(item, majit_ir::Value::Ref(majit_ir::GcRef(value as usize)));
+        items.push((item, ConcreteValue::Ref(value)));
     }
-    Ok(Some((items_block, items)))
+    Ok(Some((Some(defaults_op), items)))
 }
 
 /// Seed heapcache GETFIELD of the `const_ref` `Arguments` box so the
@@ -9033,14 +8980,12 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     ]);
 
     let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
-    let defs_obj = unsafe { pyre_interpreter::function_get_defaults(resolved_callable) };
-    let ndef = if defs_obj.is_null()
-        || unsafe { pyre_object::is_none(defs_obj) }
-        || unsafe { !pyre_object::is_tuple(defs_obj) }
-    {
-        0
-    } else {
-        unsafe { pyre_object::w_tuple_len(defs_obj) }
+    let defs_obj = unsafe { pyre_interpreter::function_get_defaults(resolved_callable) }
+        as pyre_object::PyObjectRef;
+    let ndef = unsafe {
+        pyre_interpreter::function::function_list_len(
+            defs_obj as *mut pyre_object::FixedObjectArray,
+        )
     };
     let (defs_slot, defaults_base) = if ndef > 0 {
         let defs_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -9050,12 +8995,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     } else {
         (0, 0)
     };
-    // Boxing a specialised tuple item can collect; the tuple is re-read
-    // and each item pinned (`framework.py push_roots` / `pop_roots`).
     for i in 0..ndef {
-        let defs_obj = pyre_object::gc_roots::shadow_stack_get(defs_slot);
-        let value = unsafe { pyre_object::w_tuple_getitem(defs_obj, i as i64) }
-            .unwrap_or(pyre_object::PY_NULL);
+        let defs_obj = pyre_object::gc_roots::shadow_stack_get(defs_slot)
+            as *mut pyre_object::FixedObjectArray;
+        let value = unsafe { pyre_interpreter::function::function_list_getitem(defs_obj, i) };
         let _ = _bind_roots.pin_root(value);
     }
     let defs_obj = if ndef > 0 {
@@ -9112,12 +9055,6 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     } else {
         kw_defs
     };
-    // `Cls_ff` has no item read to pair with `wrapfloat`; the positional
-    // inline leaves that layout residual (`defaults_repr_of`).
-    if ndef > 0 && defaults_repr_of(unsafe { (*defs_obj).ob_type }).is_none() {
-        return Ok(None);
-    }
-
     // Pin every live word that later collecting allocs and trace-op emits can
     // move, then allocate the scope ItemsBlock and re-read from these shadow
     // slots before every subsequent read or stamp (`shadowstack.py`
@@ -9354,7 +9291,8 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     );
     walker_flush_guard_not_invalidated(ctx, op.pc)?;
     let func = pyre_object::gc_roots::shadow_stack_get(pin_code_globals + 2);
-    let defs_now = unsafe { pyre_interpreter::function_get_defaults(func) };
+    let defs_now =
+        unsafe { pyre_interpreter::function_get_defaults(func) } as pyre_object::PyObjectRef;
     let kw_now = unsafe { pyre_interpreter::function_get_kwdefaults(func) };
     let kw_now = if kw_now.is_null() || unsafe { pyre_object::is_none(kw_now) } {
         pyre_object::PY_NULL
@@ -9428,21 +9366,11 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         .map(|(_, concrete)| *concrete)
         .collect();
     let (defaults_op, defaults_concrete) = if let Some(block_op) = items_block_op {
-        let Some(block) = (ndef > 0)
-            .then(|| unsafe { pyre_object::w_tuple_wrappeditems(defs_now) })
-            .flatten()
-        else {
-            cut_declined_subwalk(ctx, saved_pos);
-            return Ok(None);
-        };
         ctx.trace_ctx.try_set_opref_concrete(
             block_op,
-            majit_ir::Value::Ref(majit_ir::GcRef(block as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(defs_now as usize)),
         );
-        (
-            block_op,
-            ConcreteValue::Ref(block as pyre_object::PyObjectRef),
-        )
+        (block_op, ConcreteValue::Ref(defs_now))
     } else {
         let (args_op, slot) = emit_wrapper_args_array(ctx, op.pc, &item_ops, &item_concretes)?;
         let concrete = slot.map_or(ConcreteValue::Null, |s| {
@@ -14806,18 +14734,19 @@ fn resolved_user_call_inline_eligible<Sym: WalkSym>(
     let concrete_closure = if has_closure {
         let closure = unsafe { pyre_interpreter::function_get_closure(live_callable()) };
         if closure.is_null()
-            || !unsafe { pyre_object::is_tuple(closure) }
-            || unsafe { pyre_object::w_tuple_len(closure) } != callee_code.freevars.len()
+            || unsafe { pyre_interpreter::function::function_list_len(closure) }
+                != callee_code.freevars.len()
         {
             return resolved_inline_decline(op.pc, line!());
         }
         for i in 0..callee_code.freevars.len() {
-            let Some(cell) = (unsafe { pyre_object::w_tuple_getitem(closure, i as i64) }) else {
+            let cell = unsafe { pyre_interpreter::function::function_list_getitem(closure, i) };
+            if cell.is_null() {
                 return resolved_inline_decline(op.pc, line!());
-            };
+            }
             concrete_freevar_cells.push(cell);
         }
-        closure
+        closure as pyre_object::PyObjectRef
     } else {
         if !callee_code.freevars.is_empty() {
             return resolved_inline_decline(op.pc, line!());
@@ -16353,31 +16282,11 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         }
 
         if !concrete_freevar_cells.is_empty() {
-            // `closure?[*]`: the tuple itself is rebuilt by every
+            // `closure?[*]`: the list itself is rebuilt by every
             // `MAKE_FUNCTION`, so read its cells live and thread those red
             // operands into the new callee frame. The element count needs no
             // guard of its own: `code` above pins `co_freevars`, and a closure
             // always has exactly that many cells.
-            //
-            // `specialisedtupleobject.py` stores an object pair inline as
-            // `W_SpecialisedTupleObject_oo.value0/value1`; only the ordinary
-            // `W_TupleObject` has `wrappeditems`.  The two structs deliberately
-            // put those fields at the same offset.  Treating an `_oo` closure
-            // as array-backed therefore reads `value0` as the array pointer,
-            // then reads the first cell's `w_class` and value as the two
-            // closure entries.  Select and guard the concrete storage class
-            // before emitting either upstream layout's reads, exactly as the
-            // positional-default path below does.
-            let closure_ob_type = unsafe { (*live_closure()).ob_type };
-            let closure_is_pair_object = std::ptr::eq(
-                closure_ob_type,
-                &pyre_object::specialisedtupleobject::SPECIALISED_TUPLE_OO_TYPE,
-            );
-            if !closure_is_pair_object
-                && !std::ptr::eq(closure_ob_type, &pyre_object::pyobject::TUPLE_TYPE)
-            {
-                return resolved_inline_decline(op.pc, line!());
-            }
             let closure_descr = crate::descr::function_closure_descr();
             let mutate = crate::descr::mutate_descr_for_quasi_field(&closure_descr)
                 .expect("Function.closure has mutate_closure");
@@ -16394,45 +16303,25 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 closure_op,
                 majit_ir::Value::Ref(majit_ir::GcRef(live_closure() as usize)),
             );
-            walker_guard_class(ctx, op.pc, closure_op, closure_ob_type as i64)?;
+            // `defs_w` below emits GuardNonnull before GETARRAYITEM of the
+            // list.  The tuple-class guard that used to deopt a NULL
+            // `closure` is gone; without this, a folded NULL list would
+            // compile GETARRAYITEM of address 0.
+            walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardNonnull, &[closure_op])?;
             freevar_cell_ops.clear();
-            if closure_is_pair_object {
-                debug_assert_eq!(concrete_freevar_cells.len(), 2);
-                for (i, &cell) in concrete_freevar_cells.iter().enumerate() {
-                    let cell = pinned_obj(&freevar_cell_pins[i], cell);
-                    let descr = if i == 0 {
-                        crate::descr::specialised_tuple_oo_value0_descr()
-                    } else {
-                        crate::descr::specialised_tuple_oo_value1_descr()
-                    };
-                    let cell_op =
-                        crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, closure_op, descr);
-                    ctx.trace_ctx.try_set_opref_concrete(
-                        cell_op,
-                        majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
-                    );
-                    freevar_cell_ops.push(cell_op);
-                }
-            } else {
-                let items_op = crate::state::opimpl_getfield_gc_r(
+            for (i, &cell) in concrete_freevar_cells.iter().enumerate() {
+                let cell = pinned_obj(&freevar_cell_pins[i], cell);
+                let index_op = ctx.trace_ctx.const_int(i as i64);
+                let cell_op = crate::state::trace_items_block_getitem_value_pure(
                     ctx.trace_ctx,
                     closure_op,
-                    crate::descr::tuple_wrappeditems_descr(),
+                    index_op,
                 );
-                for (i, &cell) in concrete_freevar_cells.iter().enumerate() {
-                    let cell = pinned_obj(&freevar_cell_pins[i], cell);
-                    let index_op = ctx.trace_ctx.const_int(i as i64);
-                    let cell_op = crate::state::trace_items_block_getitem_value_pure(
-                        ctx.trace_ctx,
-                        items_op,
-                        index_op,
-                    );
-                    ctx.trace_ctx.try_set_opref_concrete(
-                        cell_op,
-                        majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
-                    );
-                    freevar_cell_ops.push(cell_op);
-                }
+                ctx.trace_ctx.try_set_opref_concrete(
+                    cell_op,
+                    majit_ir::Value::Ref(majit_ir::GcRef(cell as usize)),
+                );
+                freevar_cell_ops.push(cell_op);
             }
         }
     } else {
@@ -16499,149 +16388,74 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             )),
         );
 
-        // `defs_w?[*]`: the elements are read live below.  Trace time
-        // picks the SHAPE (`ob_type` → which field/array read) and the
-        // missing-parameter set; `_flat_pycall_defaults` then recomputes
-        // each index from the live `len(self.defs_w)`.
-        //
-        // For a callee whose identity is not a baked `ConstPtr`, re-check
-        // the shape directly.  Upstream never pins the list:
-        // `funccall_valuestack` tests
-        // `natural_arity > nargs >= natural_arity - len(self.defs_w)` live,
-        // and `_flat_pycall_defaults` reads `ndefs = len(self.defs_w)` and
-        // `self.defs_w[j]` live too (`function.py`).  Pinning the exact
-        // length was a guard a mid-loop `f.__defaults__ = (…)` — or a
-        // `MAKE_FUNCTION` whose default expression rebuilds the tuple
-        // every iteration (`def add(value=i)`) — can never satisfy twice.
-        // `synth/foriter_make_function_body` paid 980 guard failures in
-        // 3000 iterations for that pin, with no bridge.
-        //
-        // `GuardClass` dereferences its operand and a callee with no
-        // defaults at all carries `PY_NULL` here, so the nullity check
-        // comes first.  The `ItemsBlock` arm below guards only
-        // "enough defaults"; the two specialised reprs are arity-2
-        // classes, so the class guard already fixes their length.
+        // `defs_w?[*]`: the elements are read live below.
+        // `_flat_pycall_defaults` recomputes each index from the live
+        // `len(self.defs_w)` (`function.py`).
         //
         // A constant callable keeps the identity `GuardValue`. The marker
         // above already watches `defs_w`; this guard is the identity check
         // the element reads below assume.
         if guards_the_callee_function {
             walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardNonnull, &[defaults_op])?;
-            walker_guard_class(
-                ctx,
-                op.pc,
-                defaults_op,
-                defaults_repr_class_addr(defaults.repr),
-            )?;
         } else {
-            let tuple_expected = ctx
+            let list_expected = ctx
                 .trace_ctx
                 .const_ref(pinned_obj(&defaults_tuple_pin, defaults.tuple) as i64);
             ctx.trace_ctx
-                .record_guard(OpCode::GuardValue, &[defaults_op, tuple_expected]);
+                .record_guard(OpCode::GuardValue, &[defaults_op, list_expected]);
             walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
         }
 
-        // Preserve the actual Ref boxes instead of baking one anchor's
-        // concrete value.  Which read that is depends on where the element
-        // lives; the guards above already proved the layout, so no arm needs a
-        // class guard of its own.
-        match defaults.repr {
-            DefaultsRepr::ItemsBlock => {
-                let items = crate::state::opimpl_getfield_gc_r(
-                    ctx.trace_ctx,
-                    defaults_op,
-                    crate::descr::tuple_wrappeditems_descr(),
-                );
-                if guards_the_callee_function {
-                    // `funccall_valuestack` / `_flat_pycall_defaults`:
-                    // parameter `p` reads `defs_w[len - (nparams - p)]`.
-                    // A star-mapping call can leave an early parameter
-                    // unbound and fill a later one, so the live tuple has
-                    // to reach the earliest hole, not merely contain as
-                    // many elements as there are holes.  `arraylen_gc` is
-                    // `len(self.defs_w)`.  Pinning the exact length would
-                    // deopt every later iteration of a mid-loop
-                    // `__defaults__` swap whose new tuple is still long
-                    // enough.
-                    let len_op = crate::state::opimpl_arraylen_gc(
+        // `Function.defs_w` is the `GcArray(OBJECTPTR)` itself.
+        if guards_the_callee_function {
+            // `funccall_valuestack` / `_flat_pycall_defaults`:
+            // parameter `p` reads `defs_w[len - (nparams - p)]`.
+            let len_op = crate::state::opimpl_arraylen_gc(
+                ctx.trace_ctx,
+                defaults_op,
+                crate::state::pyobject_gcarray_descr(),
+            );
+            let required_len = defaults
+                .values
+                .iter()
+                .map(|&(_, tuple_index, _)| (defaults.len - tuple_index) as i64)
+                .max()
+                .unwrap_or(0);
+            let min_len = ctx.trace_ctx.const_int(required_len);
+            let enough = ctx.trace_ctx.record_op(OpCode::IntGe, &[len_op, min_len]);
+            ctx.trace_ctx.set_opref_concrete(
+                enough,
+                majit_ir::Value::Int(i64::from((defaults.len as i64) >= required_len)),
+            );
+            walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardTrue, &[enough])?;
+            for (param_index, tuple_index, _) in defaults.values {
+                let from_end = (defaults.len - tuple_index) as i64;
+                let from_end_op = ctx.trace_ctx.const_int(from_end);
+                let index = ctx
+                    .trace_ctx
+                    .record_op(OpCode::IntSub, &[len_op, from_end_op]);
+                ctx.trace_ctx
+                    .set_opref_concrete(index, majit_ir::Value::Int(tuple_index as i64));
+                callee_args.set(
+                    param_index,
+                    crate::state::trace_items_block_getitem_value_pure(
                         ctx.trace_ctx,
-                        items,
-                        crate::state::pyobject_gcarray_descr(),
-                    );
-                    let required_len = defaults
-                        .values
-                        .iter()
-                        .map(|&(_, tuple_index, _)| (defaults.len - tuple_index) as i64)
-                        .max()
-                        .unwrap_or(0);
-                    let min_len = ctx.trace_ctx.const_int(required_len);
-                    let enough = ctx.trace_ctx.record_op(OpCode::IntGe, &[len_op, min_len]);
-                    ctx.trace_ctx.set_opref_concrete(
-                        enough,
-                        majit_ir::Value::Int(i64::from((defaults.len as i64) >= required_len)),
-                    );
-                    walker_emit_guard_with_snapshot(ctx, op.pc, OpCode::GuardTrue, &[enough])?;
-                    for (param_index, tuple_index, _) in defaults.values {
-                        let from_end = (defaults.len - tuple_index) as i64;
-                        let from_end_op = ctx.trace_ctx.const_int(from_end);
-                        let index = ctx
-                            .trace_ctx
-                            .record_op(OpCode::IntSub, &[len_op, from_end_op]);
-                        ctx.trace_ctx
-                            .set_opref_concrete(index, majit_ir::Value::Int(tuple_index as i64));
-                        callee_args.set(
-                            param_index,
-                            crate::state::trace_items_block_getitem_value_pure(
-                                ctx.trace_ctx,
-                                items,
-                                index,
-                            ),
-                        );
-                    }
-                } else {
-                    for (param_index, tuple_index, _) in defaults.values {
-                        let index = ctx.trace_ctx.const_int(tuple_index as i64);
-                        callee_args.set(
-                            param_index,
-                            crate::state::trace_items_block_getitem_value_pure(
-                                ctx.trace_ctx,
-                                items,
-                                index,
-                            ),
-                        );
-                    }
-                }
+                        defaults_op,
+                        index,
+                    ),
+                );
             }
-            DefaultsRepr::PairObject | DefaultsRepr::PairInt => {
-                for (param_index, tuple_index, _) in defaults.values {
-                    let (elem, concrete) =
-                        with_arg_refs_pinned(&mut callee_arg_concretes, |concretes| {
-                            let ConcreteValue::Ref(value) = concretes[param_index] else {
-                                unreachable!("defaulted parameter is a ref");
-                            };
-                            emit_pair_tuple_item(
-                                ctx,
-                                op.pc,
-                                defaults_op,
-                                defaults.repr,
-                                tuple_index,
-                                value,
-                            )
-                        })?;
-                    callee_args.set(param_index, elem);
-                    if let Some(ConcreteValue::Ref(obj)) = concrete {
-                        adopt_rooted_ref(
-                            &_arg_roots,
-                            &mut callee_arg_concretes,
-                            &mut arg_root_slots,
-                            &mut varkw_extra,
-                            &varkw_root_slots,
-                            param_index,
-                            obj,
-                        );
-                    }
-                }
+        } else {
+            for (param_index, tuple_index, _) in defaults.values {
+                let index = ctx.trace_ctx.const_int(tuple_index as i64);
+                callee_args.set(
+                    param_index,
+                    crate::state::trace_items_block_getitem_value_pure(
+                        ctx.trace_ctx,
+                        defaults_op,
+                        index,
+                    ),
+                );
             }
         }
     }

@@ -66,8 +66,10 @@ pub extern "C" fn jit_make_function_from_globals(
 /// `Annotations = 2`, `Closure = 3`, `Annotate = 4`, `TypeParams = 5`.  The
 /// match must stay in sync with `eval.rs`
 /// `set_function_attribute_with_flag` and the codewriter's
-/// `SetFunctionAttribute` arm.  Sets a typed field on the function; runs no
-/// user code and never raises → `Plain`.
+/// `SetFunctionAttribute` arm.  Allocates a `FixedObjectArray` (can collect,
+/// MemoryError) and writes `Function.defs_w` / `closure` / `w_kw_defs` /
+/// `w_ann` / `w_annotate` through `quasi_immut_store` → `CanRaise` plus a
+/// concrete write set (`flatten.rs` `set_function_attribute_effect_info`).
 #[majit_macros::dont_look_inside]
 pub extern "C" fn jit_set_function_attribute(
     func: PyObjectRef,
@@ -76,11 +78,29 @@ pub extern "C" fn jit_set_function_attribute(
 ) -> i64 {
     let _roots = pyre_object::gc_roots::push_roots();
     let pair = pyre_object::gc_roots::pin_roots(&[func, attr]);
-    let func = pyre_object::gc_roots::shadow_stack_get(pair);
-    let attr = pyre_object::gc_roots::shadow_stack_get(pair + 1);
+    // `function_fixedview` / `function_closure_from_tuple` allocate a
+    // young `FixedObjectArray` and can collect. The Function is a
+    // nursery object the JIT just forced; a local copy taken before the
+    // alloc is the abandoned address after the move. Re-read `func` /
+    // `attr` from the shadow stack the way
+    // `eval.rs set_function_attribute_with_flag` does.
     match flag {
-        0 => unsafe { crate::function_set_defaults(func, attr) },
-        1 => unsafe { crate::function::function_set_kwdefaults_from_definition(func, attr) },
+        0 => unsafe {
+            let defs_w = crate::function::function_fixedview(
+                pyre_object::gc_roots::shadow_stack_get(pair + 1),
+            );
+            if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+                jit_publish_residual_error(crate::runtime_ops::fetch_memory_error());
+                return 0;
+            }
+            crate::function_set_defaults(pyre_object::gc_roots::shadow_stack_get(pair), defs_w);
+        },
+        1 => unsafe {
+            crate::function::function_set_kwdefaults_from_definition(
+                pyre_object::gc_roots::shadow_stack_get(pair),
+                pyre_object::gc_roots::shadow_stack_get(pair + 1),
+            )
+        },
         2 => {
             // `function.py fset_func_annotations` — the eager
             // annotations dict is stamped on the typed `Function.w_ann`
@@ -93,7 +113,20 @@ pub extern "C" fn jit_set_function_attribute(
                 )
             };
         }
-        3 => unsafe { crate::function_set_closure(func, attr) },
+        3 => unsafe {
+            let closure = crate::function::function_closure_from_tuple(
+                pyre_object::gc_roots::shadow_stack_get(pair + 1),
+            );
+            if closure.is_null()
+                && !pyre_object::gc_roots::shadow_stack_get(pair + 1).is_null()
+                && !pyre_object::is_none(pyre_object::gc_roots::shadow_stack_get(pair + 1))
+                && pyre_object::gc_hook::gc_alloc_failed_pending()
+            {
+                jit_publish_residual_error(crate::runtime_ops::fetch_memory_error());
+                return 0;
+            }
+            crate::function_set_closure(pyre_object::gc_roots::shadow_stack_get(pair), closure);
+        },
         4 => {
             // PEP 649: `attr` is the `__annotate__` callable the runtime
             // `__annotations__` getter evaluates lazily; stored on the

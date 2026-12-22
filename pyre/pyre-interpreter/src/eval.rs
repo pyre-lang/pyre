@@ -472,8 +472,14 @@ unsafe fn walk_raw_function_roots(
         // field through `FUNCTION_GC_TYPE_ID`'s offsets, which is why the gap
         // showed up on immortal functions alone.
         visit_slot(&mut func.w_name, visitor);
-        visit_slot(&mut func.closure, visitor);
-        visit_slot(&mut func.defs_w, visitor);
+        visitor(
+            &mut *(&mut func.closure as *mut *mut pyre_object::FixedObjectArray
+                as *mut majit_ir::GcRef),
+        );
+        visitor(
+            &mut *(&mut func.defs_w as *mut *mut pyre_object::FixedObjectArray
+                as *mut majit_ir::GcRef),
+        );
         visit_slot(&mut func.w_kw_defs, visitor);
         visit_slot(&mut func.w_module, visitor);
         visit_slot(&mut func.w_func_globals_obj, visitor);
@@ -5967,10 +5973,22 @@ impl OpcodeStepExecutor for PyFrame {
         let _ = roots.pin_root(self as *mut PyFrame as PyObjectRef);
         match flag {
             MakeFunctionFlag::Closure => unsafe {
-                crate::function_set_closure(roots.get(func_slot), roots.get(attr_slot));
+                let closure = crate::function::function_closure_from_tuple(roots.get(attr_slot));
+                if closure.is_null()
+                    && !roots.get(attr_slot).is_null()
+                    && !pyre_object::is_none(roots.get(attr_slot))
+                    && pyre_object::gc_hook::gc_alloc_failed_pending()
+                {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                crate::function_set_closure(roots.get(func_slot), closure);
             },
             MakeFunctionFlag::Defaults => unsafe {
-                crate::function_set_defaults(roots.get(func_slot), roots.get(attr_slot));
+                let defs_w = crate::function::function_fixedview(roots.get(attr_slot));
+                if defs_w.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
+                crate::function_set_defaults(roots.get(func_slot), defs_w);
             },
             MakeFunctionFlag::KwOnlyDefaults => unsafe {
                 crate::function::function_set_kwdefaults_from_definition(

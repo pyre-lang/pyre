@@ -883,6 +883,16 @@ fn make_call_descr_sized(
 
 /// Resolve the serialized half of an Assembler.descrs call entry once.
 /// pyjitpl.py do_residual_call records that same descriptor on every use.
+///
+/// Translated rows carry `translated_effect_info_id` and reuse the cell
+/// `rehydrate_build_descr_raw_sets` published. Runtime-assembled rows
+/// (`translated_effect_info_id` None) intern through
+/// `descr.py get_call_descr` so a descr already in `_cache_call` is the
+/// same Arc — including SET_FUNCTION_ATTRIBUTE, which is registered in
+/// gccache before `compute_bitstrings` the way `getcalldescr` rows are.
+/// Reminting through `make_call_descr_sized` would panic once
+/// bitstrings have run because the cloned `extra_info` still carries
+/// the non-trivial raw set.
 pub fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef {
     let type_of = |class| match class {
         'i' | 'S' => Type::Int,
@@ -908,16 +918,19 @@ pub fn call_descr_from_bh(bh: &majit_jitcode::jitcode::BhCallDescr) -> DescrRef 
             id,
         )
     } else {
-        make_call_descr_sized(
-            &bh.arg_classes,
-            &arg_types,
-            result_type,
-            bh.result_type,
-            bh.result_signed,
-            result_size,
-            bh.result_erased,
-            bh.extra_info.clone(),
-        )
+        let effect = majit_ir::effectinfo::intern_effect_info(bh.extra_info.clone());
+        majit_ir::descr::gc_cache()
+            .lock()
+            .get_call_descr_with_classes(
+                &bh.arg_classes,
+                arg_types,
+                result_type,
+                bh.result_type,
+                bh.result_signed,
+                result_size,
+                bh.result_erased,
+                effect,
+            )
     }
 }
 

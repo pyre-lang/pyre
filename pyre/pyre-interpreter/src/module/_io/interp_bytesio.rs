@@ -802,18 +802,24 @@ mod tests {
             ))
         };
         let defs_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(defs);
-        assert!(unsafe {
-            pyre_object::is_tuple(pyre_object::gc_roots::shadow_stack_get(defs_slot))
-        });
+        let _ = pyre_object::gc_roots::pin_root(defs as PyObjectRef);
         assert_eq!(
-            unsafe { pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(defs_slot)) },
+            unsafe {
+                crate::function::function_list_len(pyre_object::gc_roots::shadow_stack_get(
+                    defs_slot,
+                )
+                    as *mut pyre_object::FixedObjectArray)
+            },
             1
         );
         let whence = unsafe {
-            pyre_object::w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(defs_slot), 0)
-        }
-        .expect("BytesIO.seek whence default");
+            crate::function::function_list_getitem(
+                pyre_object::gc_roots::shadow_stack_get(defs_slot)
+                    as *mut pyre_object::FixedObjectArray,
+                0,
+            )
+        };
+        assert!(!whence.is_null(), "BytesIO.seek whence default");
         let whence_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(whence);
         assert!(unsafe {

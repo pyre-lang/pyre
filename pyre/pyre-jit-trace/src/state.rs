@@ -21015,7 +21015,7 @@ pub(crate) fn setup_reconstructed_callee_frame(
         // Root the code, globals, optional original frame, the locals/cells
         // prefix, and one slot per operand position before any allocation.
         // Operand k lives at the fixed index `slot_root+k` (the Ref value or
-        // PY_NULL). The cell tuple is allocated after those pins and sits at
+        // PY_NULL). The cell list is allocated after those pins and sits at
         // `slot_root+valuestackdepth`, so a freevar callee with a FOR_ITER
         // iterator on the stack does not hand the iterator to the frame as
         // its closure.
@@ -21102,11 +21102,14 @@ pub(crate) fn setup_reconstructed_callee_frame(
         let closure = if stack_base == freevar_base {
             pyre_object::PY_NULL
         } else {
-            let cells = (freevar_base..stack_base)
+            let cells: Vec<_> = (freevar_base..stack_base)
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(slot_root + i))
                 .collect();
-            let closure = pyre_object::w_tuple_new(cells);
-            pyre_object::gc_roots::pin_root(closure)
+            let arr = unsafe { pyre_object::alloc_mro_block_young_gc(&cells) };
+            if arr.is_null() && pyre_object::gc_hook::gc_alloc_failed_pending() {
+                return None;
+            }
+            pyre_object::gc_roots::pin_root(arr as pyre_object::PyObjectRef)
         };
         let closure_root = (stack_base != freevar_base).then_some(slot_root + valuestackdepth);
         let current_code = pyre_object::gc_roots::shadow_stack_get(root_base) as *const ();

@@ -535,7 +535,7 @@ pub struct Cpu {
     ) -> pyre_object::PyObjectRef,
     /// `jit_set_function_attribute(func, attr, flag)` — SET_FUNCTION_ATTRIBUTE
     /// residual: stamp one attribute (`flag` discriminant) on `func`, returning
-    /// `func`; sets a typed field but runs no user code and never raises.
+    /// `func`; allocates and writes Function fields (`CanRaise`).
     pub set_function_attribute_fn:
         extern "C" fn(pyre_object::PyObjectRef, pyre_object::PyObjectRef, i64) -> i64,
     /// `bh_get_iter_fn(obj)` — GET_ITER `iter(obj)` residual

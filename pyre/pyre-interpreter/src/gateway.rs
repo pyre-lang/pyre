@@ -2500,9 +2500,12 @@ pub fn function_set_positional_defaults(
     let values: Vec<PyObjectRef> = (0..defaults.len())
         .map(|i| roots.get(def_base + i))
         .collect();
-    let defs_slot = roots.publish(&[pyre_object::w_tuple_new(values)]);
+    let defs_w = unsafe { crate::function::function_fixedview_from_slice(&values) };
+    if defs_w.is_null() {
+        return roots.get(fn_slot);
+    }
     unsafe {
-        crate::function::function_set_defaults(roots.get(fn_slot), roots.get(defs_slot));
+        crate::function::function_set_defaults(roots.get(fn_slot), defs_w);
     }
     roots.get(fn_slot)
 }
@@ -3883,18 +3886,24 @@ mod tests {
             ))
         };
         let defs_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(defs);
-        assert!(unsafe {
-            pyre_object::is_tuple(pyre_object::gc_roots::shadow_stack_get(defs_slot))
-        });
+        let _ = pyre_object::gc_roots::pin_root(defs as PyObjectRef);
         assert_eq!(
-            unsafe { pyre_object::w_tuple_len(pyre_object::gc_roots::shadow_stack_get(defs_slot)) },
+            unsafe {
+                crate::function::function_list_len(pyre_object::gc_roots::shadow_stack_get(
+                    defs_slot,
+                )
+                    as *mut pyre_object::FixedObjectArray)
+            },
             1
         );
         let errors = unsafe {
-            pyre_object::w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(defs_slot), 0)
-        }
-        .expect("ascii_encode errors default");
+            crate::function::function_list_getitem(
+                pyre_object::gc_roots::shadow_stack_get(defs_slot)
+                    as *mut pyre_object::FixedObjectArray,
+                0,
+            )
+        };
+        assert!(!errors.is_null(), "ascii_encode errors default");
         let errors_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(errors);
         let expected = pyre_object::w_str_new("strict");
@@ -3922,10 +3931,11 @@ mod tests {
                 encode_slot,
             ))
         };
-        assert!(unsafe { pyre_object::is_tuple(encode_defs) });
-        assert_eq!(unsafe { pyre_object::w_tuple_len(encode_defs) }, 2);
-        let encode_errors =
-            unsafe { pyre_object::w_tuple_getitem(encode_defs, 1) }.unwrap_or(pyre_object::PY_NULL);
+        assert_eq!(
+            unsafe { crate::function::function_list_len(encode_defs) },
+            2
+        );
+        let encode_errors = unsafe { crate::function::function_list_getitem(encode_defs, 1) };
         assert!(encode_errors.is_null());
     }
 }

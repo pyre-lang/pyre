@@ -4867,14 +4867,12 @@ impl PyFrame {
         let closure = if !outer_func.is_null() && unsafe { crate::is_function(outer_func) } {
             unsafe { crate::function_get_closure(outer_func) }
         } else {
-            PY_NULL
+            std::ptr::null_mut()
         };
         let closure_slot = frame_slot + 2;
-        let _ = roots.pin_root(closure);
-        let closure_size = if roots.get(closure_slot).is_null() {
-            0
-        } else {
-            unsafe { w_tuple_len(roots.get(closure_slot)) }
+        let _ = roots.pin_root(closure as PyObjectRef);
+        let closure_size = unsafe {
+            crate::function::function_list_len(roots.get(closure_slot) as *mut FixedObjectArray)
         };
         if nfreevars > 0 && roots.get(outer_slot).is_null() {
             return Err(crate::PyError::type_error(
@@ -4908,8 +4906,12 @@ impl PyFrame {
             index += 1;
         }
         for i in 0..nfreevars {
-            let cell =
-                unsafe { w_tuple_getitem(roots.get(closure_slot), i as i64).unwrap_or(PY_NULL) };
+            let cell = unsafe {
+                crate::function::function_list_getitem(
+                    roots.get(closure_slot) as *mut FixedObjectArray,
+                    i,
+                )
+            };
             unsafe { (*(roots.get(frame_slot) as *mut PyFrame)).set_locals_w(index, cell) };
             index += 1;
         }
@@ -7157,11 +7159,11 @@ impl PyFrame {
                 let arr = unsafe { &mut *(_roots.get(locals_idx) as *mut FixedObjectArray) };
                 arr.set_ref(num_locals + i, cell);
             }
-            let closure = _roots.get(root_base + 2);
+            let closure = _roots.get(root_base + 2) as *mut FixedObjectArray;
             if !closure.is_null() {
                 let nfreevars = code_ref.freevars.len();
                 for i in 0..nfreevars {
-                    let cell = unsafe { w_tuple_getitem(closure, i as i64).unwrap() };
+                    let cell = unsafe { crate::function::function_list_getitem(closure, i) };
                     let arr = unsafe { &mut *(_roots.get(locals_idx) as *mut FixedObjectArray) };
                     arr.set_ref(num_locals + npure + i, cell);
                 }
@@ -7708,7 +7710,7 @@ pub fn pyobject_from_constant(constant: &crate::bytecode::ConstantData) -> PyObj
 /// "directly executed code object may not contain free variables" in
 /// `pyframe.py`).  `Some(func)` for function calls AND class-body
 /// execution (`pypy/module/__builtin__/compiling.py:208`), where the
-/// function's closure tuple seeds the freevar slots via
+/// function's `closure?[*]` list seeds the freevar slots via
 /// `function_get_closure`.  Pyre adds `execution_context` and `w_globals`
 /// as explicit parameters because pyre lacks PyPy's `space` implicit
 /// carrier.
