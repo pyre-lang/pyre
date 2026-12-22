@@ -3065,10 +3065,20 @@ impl TyRef {
 
 // Bodies
 
+/// Single forward-reachable producer of a MIR local inside an [`Unstructured`] body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueLocalDef {
+    None,
+    Assign { bb: u32, stmt: u32 },
+    Call { bb: u32 },
+    Multiple,
+}
+
 #[derive(Debug, Default)]
 struct CfgCache {
     forward_reachable: OnceLock<Vec<bool>>,
     lowered_reachable: OnceLock<Vec<bool>>,
+    unique_local_defs: OnceLock<Vec<UniqueLocalDef>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3117,6 +3127,15 @@ impl Unstructured {
     /// Blocks reachable from bb0 along the edges lowering emits.
     pub fn cached_lowered_reachable(&self, compute: impl FnOnce() -> Vec<bool>) -> &[bool] {
         self.cfg.lowered_reachable.get_or_init(compute)
+    }
+
+    /// Per-local unique forward-reachable producer (`Assign` or `Call`),
+    /// computed once per body and cleared by [`Self::body_mut`] / [`Clone`].
+    pub fn cached_unique_local_defs(
+        &self,
+        compute: impl FnOnce() -> Vec<UniqueLocalDef>,
+    ) -> &[UniqueLocalDef] {
+        self.cfg.unique_local_defs.get_or_init(compute)
     }
 }
 
@@ -7557,5 +7576,33 @@ mod tests {
             &serde_json::json!("Return")
         );
         assert_eq!(body.body().len(), 6);
+    }
+
+    #[test]
+    fn cached_unique_local_defs_clears_on_clone_and_body_mut() {
+        let decl = fun_decl_from_blocks(vec![bb(serde_json::json!("Return"), false, 0)]);
+        let mut body = decl.unstructured().expect("Unstructured body");
+        let calls = std::cell::Cell::new(0usize);
+        let init = || {
+            calls.set(calls.get() + 1);
+            vec![UniqueLocalDef::Call { bb: 0 }]
+        };
+        assert_eq!(
+            body.cached_unique_local_defs(init),
+            &[UniqueLocalDef::Call { bb: 0 }]
+        );
+        assert_eq!(
+            body.cached_unique_local_defs(init),
+            &[UniqueLocalDef::Call { bb: 0 }]
+        );
+        assert_eq!(calls.get(), 1);
+
+        let cloned = body.clone();
+        assert_eq!(cloned.cached_unique_local_defs(init).len(), 1);
+        assert_eq!(calls.get(), 2);
+
+        let _ = body.body_mut();
+        assert_eq!(body.cached_unique_local_defs(init).len(), 1);
+        assert_eq!(calls.get(), 3);
     }
 }

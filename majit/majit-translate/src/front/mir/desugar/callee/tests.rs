@@ -5451,3 +5451,96 @@ fn pick_option_fn_does_not_take_first_argument_as_payload() {
     );
     assert_eq!(members, ["c::mod::g"], "pick's return is Some(g): {rows:?}");
 }
+
+#[test]
+fn cached_unique_local_defs_handles_single_multiple_and_empty_locals() {
+    let ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let lit = serde_json::json!({"Const": {"Value": [0, [{"Literal": {"Scalar": {"Signed": ["I64", 1]}}}, ty]]}});
+    let fun = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", "defs"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": ty},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            // Intentionally leave `locals` empty to exercise dynamic sizing beyond declared locals.
+            "locals": {"arg_count": 0, "locals": []},
+            "body": [
+                {
+                    "statements": [
+                        assign_local(1, &ty, serde_json::json!({"Use": [lit, "No"]})),
+                        assign_local(2, &ty, serde_json::json!({"Use": [lit, "No"]})),
+                        assign_local(2, &ty, serde_json::json!({"Use": [lit, "No"]}))
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 99}, "generics": empty_generics()}},
+                            "args": []
+                        },
+                        "dest": typed_local(3, &ty),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [
+                        assign_local(4, &ty, serde_json::json!({"Use": [lit, "No"]}))
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {"kind": {"Fun": 99}, "generics": empty_generics()}},
+                            "args": []
+                        },
+                        "dest": typed_local(4, &ty),
+                        "target": 2,
+                        "on_unwind": 2
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = const_artifact("fixture", serde_json::json!([fun]), serde_json::json!([]));
+    let fd = llbc.iter_local_fns().next().expect("fixture fn");
+    let body = fd.unstructured().expect("fixture body");
+
+    assert!(super::defining_assign(&llbc, &body, 1).is_some());
+    assert!(super::defining_call(&llbc, &body, 1).is_none());
+    assert!(super::defining_assign(&llbc, &body, 2).is_none());
+    assert!(super::defining_call(&llbc, &body, 3).is_some());
+    assert!(super::defining_assign(&llbc, &body, 3).is_none());
+    assert!(super::defining_assign(&llbc, &body, 4).is_none());
+    assert!(super::defining_call(&llbc, &body, 4).is_none());
+    assert!(super::defining_assign(&llbc, &body, 99).is_none());
+}
+
+#[test]
+fn resolve_fnptr_field_families_ignores_unreachable_call_args_chains() {
+    let mut inputs = super::FnPtrFamilyInputs::default();
+    inputs.stores.push(super::FieldStore::Param {
+        struct_path: "mod::Table".into(),
+        field: "slot".into(),
+        fn_path: "c::mod::outer".into(),
+        arg_pos: 0,
+    });
+    inputs.call_args.insert(
+        "c::mod::outer".into(),
+        vec![vec![super::PathArg::Funs(["c::mod::target".into()].into())]],
+    );
+    inputs.call_args.insert(
+        "c::mod::unrelated".into(),
+        vec![vec![super::PathArg::Params(
+            [("c::mod::unrelated".into(), 0)].into(),
+        )]],
+    );
+    let rows = super::resolve_fnptr_field_families(&inputs);
+    assert_eq!(
+        rows,
+        vec![("mod::Table".into(), "slot".into(), "c::mod::target".into())]
+    );
+}

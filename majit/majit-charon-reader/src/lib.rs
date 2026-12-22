@@ -29,7 +29,7 @@ pub use ullbc::{
     BasicBlock, ClosureSrc, FieldDecl, FunDecl, FunGenerics, FunSrc, GlobalDecl, GlobalKind,
     GlobalTy, GlobalValue, LayoutClass, LayoutUseError, Locals, Statement, StmtKind, TagEncoding,
     TagLayout, TermKind, TraitClauseBound, TraitDecl, TraitMethod, TypeDecl, TypeDeclKind,
-    TypeDeclSrc, Unstructured, VariantDecl,
+    TypeDeclSrc, UniqueLocalDef, Unstructured, VariantDecl,
 };
 
 use serde::Deserialize;

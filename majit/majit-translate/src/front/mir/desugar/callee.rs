@@ -646,7 +646,9 @@ enum FieldStore {
 /// and FnPtr-field stores (parameters stay parameters).
 pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
     let mut inputs = FnPtrFamilyInputs::default();
-    collect_path_call_args(llbc, &mut inputs);
+    let mut callpaths: std::collections::HashMap<u64, Option<String>> =
+        std::collections::HashMap::new();
+    collect_path_call_args(llbc, &mut inputs, &mut callpaths);
     let structs = fnptr_struct_tables(llbc);
     if structs.is_empty() {
         return inputs;
@@ -658,7 +660,14 @@ pub(crate) fn collect_fnptr_family_inputs(llbc: &Llbc) -> FnPtrFamilyInputs {
         let Some(body) = fd.unstructured_transient() else {
             continue;
         };
-        enroll_fnptr_field_stores(llbc, fd.def_id, body, &structs, &mut inputs.stores);
+        enroll_fnptr_field_stores(
+            llbc,
+            fd.def_id,
+            body,
+            &structs,
+            &mut inputs.stores,
+            &mut callpaths,
+        );
     }
     inputs
 }
@@ -824,11 +833,28 @@ fn fun_decl_callpath(llbc: &Llbc, id: u64) -> Option<String> {
     if key.is_empty() { None } else { Some(key) }
 }
 
+fn fun_decl_callpath_cached(
+    llbc: &Llbc,
+    id: u64,
+    cache: &mut std::collections::HashMap<u64, Option<String>>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(&id) {
+        return cached.clone();
+    }
+    let val = fun_decl_callpath(llbc, id);
+    cache.insert(id, val.clone());
+    val
+}
+
 /// Record every call of a path: a `CallFunc::Regular` FunDecl, and a
 /// `CallFunc::Dynamic` whose callee operand closes to FunDecls
 /// (`FnPtrStoreCx`). An unresolvable fn-pointer Dynamic call may target
 /// any FunDecl used as a value (`operand_fundef`).
-fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
+fn collect_path_call_args(
+    llbc: &Llbc,
+    inputs: &mut FnPtrFamilyInputs,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+) {
     for fd in llbc.iter_fun_decls() {
         if !fd.has_unstructured_body() {
             continue;
@@ -849,7 +875,7 @@ fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
                     continue;
                 };
                 for fun in rvalue_fundefs(llbc, rvalue) {
-                    record_fn_def_as_value(llbc, inputs, fun);
+                    record_fn_def_as_value(llbc, inputs, fun, callpaths);
                 }
             }
             let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
@@ -858,11 +884,11 @@ fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
             if let CallFunc::Dynamic(op, _) = &call.func
                 && let Some(fun) = operand_fundef(llbc, op)
             {
-                record_fn_def_as_value(llbc, inputs, fun);
+                record_fn_def_as_value(llbc, inputs, fun, callpaths);
             }
             for arg in &call.args {
                 if let Some(fun) = operand_fundef(llbc, arg) {
-                    record_fn_def_as_value(llbc, inputs, fun);
+                    record_fn_def_as_value(llbc, inputs, fun, callpaths);
                 }
             }
             let callee_ids: Vec<u64> = match &call.func {
@@ -900,14 +926,20 @@ fn collect_path_call_args(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs) {
                     arg_count,
                     &assigns,
                     Arc::clone(&body),
+                    callpaths,
                 );
             }
         }
     }
 }
 
-fn record_fn_def_as_value(llbc: &Llbc, inputs: &mut FnPtrFamilyInputs, fun_id: u64) {
-    if let Some(path) = fun_decl_callpath(llbc, fun_id) {
+fn record_fn_def_as_value(
+    llbc: &Llbc,
+    inputs: &mut FnPtrFamilyInputs,
+    fun_id: u64,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+) {
+    if let Some(path) = fun_decl_callpath_cached(llbc, fun_id, callpaths) {
         inputs.fn_defs_as_values.insert(path);
     }
 }
@@ -921,8 +953,9 @@ fn record_path_call_args(
     arg_count: u64,
     assigns: &LocalAssigns<'_>,
     body: Arc<Unstructured>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
-    let Some(callee_path) = fun_decl_callpath(llbc, callee_id) else {
+    let Some(callee_path) = fun_decl_callpath_cached(llbc, callee_id, callpaths) else {
         return;
     };
     let args = args
@@ -938,6 +971,7 @@ fn record_path_call_args(
                     operand,
                     Arc::clone(&body),
                 ),
+                callpaths,
             )
         })
         .collect();
@@ -964,34 +998,40 @@ fn operand_is_fnptr(llbc: &Llbc, operand: &Operand) -> bool {
     ty.is_some_and(|ty| tyref_is_fnptr(&ty, llbc))
 }
 
-fn path_arg_from(llbc: &Llbc, source: StoreSource) -> PathArg {
+fn path_arg_from(
+    llbc: &Llbc,
+    source: StoreSource,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
+) -> PathArg {
     match source {
         StoreSource::Unknown | StoreSource::FieldAlias { .. } => PathArg::Unknown,
         StoreSource::ClosedCopy => PathArg::ClosedCopy,
-        StoreSource::Funs(funs) => match funs_to_paths(llbc, funs) {
+        StoreSource::Funs(funs) => match funs_to_paths(llbc, funs, callpaths) {
             None => PathArg::Unknown,
             Some(paths) => PathArg::Funs(paths),
         },
-        StoreSource::Params(params) => match params_to_paths(llbc, params) {
+        StoreSource::Params(params) => match params_to_paths(llbc, params, callpaths) {
             None => PathArg::Unknown,
             Some(paths) => PathArg::Params(paths),
         },
-        StoreSource::Mixed { funs, params } => {
-            match (funs_to_paths(llbc, funs), params_to_paths(llbc, params)) {
-                (None, _) | (_, None) => PathArg::Unknown,
-                (Some(funs), Some(params)) => PathArg::Mixed { funs, params },
-            }
-        }
+        StoreSource::Mixed { funs, params } => match (
+            funs_to_paths(llbc, funs, callpaths),
+            params_to_paths(llbc, params, callpaths),
+        ) {
+            (None, _) | (_, None) => PathArg::Unknown,
+            (Some(funs), Some(params)) => PathArg::Mixed { funs, params },
+        },
     }
 }
 
 fn funs_to_paths(
     llbc: &Llbc,
     funs: std::collections::BTreeSet<u64>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) -> Option<std::collections::BTreeSet<String>> {
     let mut paths = std::collections::BTreeSet::new();
     for id in funs {
-        paths.insert(fun_decl_callpath(llbc, id)?);
+        paths.insert(fun_decl_callpath_cached(llbc, id, callpaths)?);
     }
     Some(paths)
 }
@@ -999,10 +1039,11 @@ fn funs_to_paths(
 fn params_to_paths(
     llbc: &Llbc,
     params: std::collections::BTreeSet<(u64, usize)>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) -> Option<std::collections::BTreeSet<(String, usize)>> {
     let mut paths = std::collections::BTreeSet::new();
     for (fun_id, arg_local) in params {
-        let path = fun_decl_callpath(llbc, fun_id)?;
+        let path = fun_decl_callpath_cached(llbc, fun_id, callpaths)?;
         paths.insert((path, arg_local - 1));
     }
     Some(paths)
@@ -1049,49 +1090,58 @@ fn resolve_path_arg_fixpoint(
 }
 
 fn path_arg_nodes(inputs: &FnPtrFamilyInputs) -> Vec<(String, usize)> {
-    let mut nodes = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = std::collections::VecDeque::new();
     for store in &inputs.stores {
         if let FieldStore::Param {
             fn_path, arg_pos, ..
         } = store
         {
-            nodes.insert((fn_path.clone(), *arg_pos));
-        }
-    }
-    for args in inputs.call_args.values().flatten() {
-        for arg in args {
-            match arg {
-                PathArg::Params(params) | PathArg::Mixed { params, .. } => {
-                    nodes.extend(params.iter().cloned());
-                }
-                _ => {}
+            let key = (fn_path.clone(), *arg_pos);
+            if seen.insert(key.clone()) {
+                work.push_back(key);
             }
         }
     }
-    nodes.into_iter().collect()
+    while let Some((fn_path, arg_pos)) = work.pop_front() {
+        let Some(sites) = inputs.call_args.get(&fn_path) else {
+            continue;
+        };
+        for args in sites {
+            let params = match args.get(arg_pos) {
+                Some(PathArg::Params(params) | PathArg::Mixed { params, .. }) => params,
+                _ => continue,
+            };
+            for pred in params {
+                if seen.insert(pred.clone()) {
+                    work.push_back(pred.clone());
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
 }
 
 fn path_arg_dependents(
     inputs: &FnPtrFamilyInputs,
     nodes: &[(String, usize)],
 ) -> std::collections::HashMap<(String, usize), Vec<(String, usize)>> {
-    let node_set: std::collections::HashSet<(String, usize)> = nodes.iter().cloned().collect();
+    let node_set: std::collections::HashSet<&(String, usize)> = nodes.iter().collect();
     let mut dependents: std::collections::HashMap<
         (String, usize),
         std::collections::BTreeSet<(String, usize)>,
     > = std::collections::HashMap::new();
-    for (callee, sites) in &inputs.call_args {
+    for node @ (callee, arg_pos) in nodes {
+        let Some(sites) = inputs.call_args.get(callee) else {
+            continue;
+        };
         for args in sites {
-            for (arg_pos, arg) in args.iter().enumerate() {
-                let node = (callee.clone(), arg_pos);
-                if !node_set.contains(&node) {
-                    continue;
-                }
-                let params = match arg {
-                    PathArg::Params(params) | PathArg::Mixed { params, .. } => params,
-                    _ => continue,
-                };
-                for pred in params {
+            let params = match args.get(*arg_pos) {
+                Some(PathArg::Params(params) | PathArg::Mixed { params, .. }) => params,
+                _ => continue,
+            };
+            for pred in params {
+                if node_set.contains(pred) {
                     dependents
                         .entry(pred.clone())
                         .or_default()
@@ -1256,6 +1306,7 @@ fn enroll_fnptr_field_stores(
     body: Arc<Unstructured>,
     structs: &std::collections::HashMap<u64, (String, Vec<Option<String>>)>,
     stores: &mut Vec<FieldStore>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
     let assigns = collect_local_assigns(llbc, &body);
     let arg_count = body.locals.arg_count;
@@ -1279,7 +1330,7 @@ fn enroll_fnptr_field_stores(
                     let source = FnPtrStoreCx::new(llbc, struct_id, field)
                         .with_body(Arc::clone(&body))
                         .of_operand(fun_id, arg_count, &assigns, operand);
-                    record_fnptr_store(llbc, struct_path, field, source, stores);
+                    record_fnptr_store(llbc, struct_path, field, source, stores, callpaths);
                 }
             }
             if let Some((struct_id, struct_path, field)) = fnptr_field_slot(llbc, place)
@@ -1291,7 +1342,7 @@ fn enroll_fnptr_field_stores(
                 let source = FnPtrStoreCx::new(llbc, struct_id, &field)
                     .with_body(Arc::clone(&body))
                     .of_rvalue(fun_id, arg_count, &assigns, rvalue);
-                record_fnptr_store(llbc, &struct_path, &field, source, stores);
+                record_fnptr_store(llbc, &struct_path, &field, source, stores, callpaths);
             }
         }
     }
@@ -1303,6 +1354,7 @@ fn record_fnptr_store(
     field: &str,
     source: StoreSource,
     stores: &mut Vec<FieldStore>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
     match source {
         StoreSource::ClosedCopy => {}
@@ -1319,13 +1371,15 @@ fn record_fnptr_store(
             src_struct_path,
             src_field,
         }),
-        StoreSource::Funs(funs) => record_fun_stores(llbc, struct_path, field, funs, stores),
+        StoreSource::Funs(funs) => {
+            record_fun_stores(llbc, struct_path, field, funs, stores, callpaths)
+        }
         StoreSource::Params(params) => {
-            record_param_stores(llbc, struct_path, field, params, stores)
+            record_param_stores(llbc, struct_path, field, params, stores, callpaths)
         }
         StoreSource::Mixed { funs, params } => {
-            record_fun_stores(llbc, struct_path, field, funs, stores);
-            record_param_stores(llbc, struct_path, field, params, stores);
+            record_fun_stores(llbc, struct_path, field, funs, stores, callpaths);
+            record_param_stores(llbc, struct_path, field, params, stores, callpaths);
         }
     }
 }
@@ -1336,8 +1390,9 @@ fn record_fun_stores(
     field: &str,
     funs: std::collections::BTreeSet<u64>,
     stores: &mut Vec<FieldStore>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
-    match funs_to_paths(llbc, funs) {
+    match funs_to_paths(llbc, funs, callpaths) {
         None => stores.push(FieldStore::Unknown {
             struct_path: struct_path.to_string(),
             field: field.to_string(),
@@ -1360,8 +1415,9 @@ fn record_param_stores(
     field: &str,
     params: std::collections::BTreeSet<(u64, usize)>,
     stores: &mut Vec<FieldStore>,
+    callpaths: &mut std::collections::HashMap<u64, Option<String>>,
 ) {
-    match params_to_paths(llbc, params) {
+    match params_to_paths(llbc, params, callpaths) {
         None => stores.push(FieldStore::Unknown {
             struct_path: struct_path.to_string(),
             field: field.to_string(),
@@ -1598,6 +1654,26 @@ impl<'a> FnPtrStoreCx<'a> {
             return None;
         };
         let ty_val = self.llbc.const_expr_ty(value)?;
+        let mut unwrapped = ty_val;
+        for _ in 0..24 {
+            if let Some(id) = unwrapped
+                .get("Deduplicated")
+                .and_then(serde_json::Value::as_u64)
+            {
+                unwrapped = self.llbc.dedup_body(id)?;
+                continue;
+            }
+            if let Some(pair) = unwrapped.get("Value").and_then(serde_json::Value::as_array)
+                && pair.len() == 2
+            {
+                unwrapped = &pair[1];
+                continue;
+            }
+            break;
+        }
+        if unwrapped.get("Adt").is_none() {
+            return None;
+        }
         let ty: TyRef = serde_json::from_value(ty_val.clone()).ok()?;
         if !crate::front::result_exc::tyref_is_option(&ty, self.llbc) {
             return None;
@@ -1703,8 +1779,8 @@ impl<'a> FnPtrStoreCx<'a> {
         assigns: &LocalAssigns<'_>,
         index: usize,
     ) -> Option<StoreSource> {
-        let body = self.body.as_deref()?;
-        let call = defining_call(self.llbc, body, index)?;
+        let body = Arc::clone(self.body.as_ref()?);
+        let call = defining_call_ref(self.llbc, &body, index)?;
         if !crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc) {
             return None;
         }
@@ -4766,6 +4842,70 @@ pub(in crate::front::mir) fn operand_place(op: &Operand) -> Option<&Place> {
     }
 }
 
+fn unique_local_defs<'a>(
+    llbc: &Llbc,
+    body: &'a Unstructured,
+) -> &'a [majit_charon_reader::UniqueLocalDef] {
+    use majit_charon_reader::UniqueLocalDef;
+    body.cached_unique_local_defs(|| {
+        let forward_blocks = forward_reachable_mask(llbc, body);
+        let mut defs = vec![UniqueLocalDef::None; body.locals.locals.len()];
+        let record = |defs: &mut Vec<UniqueLocalDef>, index: u64, producer: UniqueLocalDef| {
+            let index = index as usize;
+            if index >= defs.len() {
+                defs.resize(index + 1, UniqueLocalDef::None);
+            }
+            defs[index] = match defs[index] {
+                UniqueLocalDef::None => producer,
+                _ => UniqueLocalDef::Multiple,
+            };
+        };
+        for (bb_idx, bb) in body.body().iter().enumerate() {
+            if !forward_blocks[bb_idx] {
+                continue;
+            }
+            for (stmt_idx, stmt) in bb.statements.iter().enumerate() {
+                if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
+                    && let PlaceKind::Local(i) = place.kind
+                {
+                    record(
+                        &mut defs,
+                        i,
+                        UniqueLocalDef::Assign {
+                            bb: bb_idx as u32,
+                            stmt: stmt_idx as u32,
+                        },
+                    );
+                }
+            }
+            if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+                && let PlaceKind::Local(i) = call.dest.kind
+            {
+                record(&mut defs, i, UniqueLocalDef::Call { bb: bb_idx as u32 });
+            }
+        }
+        defs
+    })
+}
+
+/// Borrow the single call whose destination is `local`, if that local has no
+/// other producer.
+pub(in crate::front::mir) fn defining_call_ref<'a>(
+    llbc: &Llbc,
+    body: &'a Unstructured,
+    local: usize,
+) -> Option<&'a CallPayload> {
+    let majit_charon_reader::UniqueLocalDef::Call { bb } =
+        *unique_local_defs(llbc, body).get(local)?
+    else {
+        return None;
+    };
+    let Ok(TermKind::Call { call, .. }) = body.body().get(bb as usize)?.term_ref(llbc) else {
+        return None;
+    };
+    Some(call)
+}
+
 /// The single call whose destination is `local`, if that local has no
 /// other producer.
 pub(in crate::front::mir) fn defining_call(
@@ -4773,28 +4913,7 @@ pub(in crate::front::mir) fn defining_call(
     body: &Unstructured,
     local: usize,
 ) -> Option<CallPayload> {
-    let mut found = None;
-    let mut producers = 0usize;
-    let forward_blocks = forward_reachable_mask(llbc, body);
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        if !forward_blocks[bb_idx] {
-            continue;
-        }
-        for stmt in &bb.statements {
-            if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
-                && matches!(place.kind, PlaceKind::Local(i) if i as usize == local)
-            {
-                producers += 1;
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
-            && matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == local)
-        {
-            producers += 1;
-            found = Some(call.clone());
-        }
-    }
-    (producers == 1).then_some(found).flatten()
+    defining_call_ref(llbc, body, local).cloned()
 }
 
 /// The vtable slot a monomorphized `dyn` call reads: `operand` is a
@@ -4989,28 +5108,21 @@ pub(in crate::front::mir) fn defining_assign<'a>(
     body: &'a Unstructured,
     local: usize,
 ) -> Option<&'a Rvalue> {
-    let mut found = None;
-    let mut producers = 0usize;
-    let forward_blocks = forward_reachable_mask(llbc, body);
-    for (bb_idx, bb) in body.body().iter().enumerate() {
-        if !forward_blocks[bb_idx] {
-            continue;
-        }
-        for stmt in &bb.statements {
-            if let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref()
-                && matches!(place.kind, PlaceKind::Local(i) if i as usize == local)
-            {
-                producers += 1;
-                found = Some(rvalue);
-            }
-        }
-        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
-            && matches!(call.dest.kind, PlaceKind::Local(i) if i as usize == local)
-        {
-            producers += 1;
-        }
-    }
-    (producers == 1).then_some(found).flatten()
+    let majit_charon_reader::UniqueLocalDef::Assign { bb, stmt } =
+        *unique_local_defs(llbc, body).get(local)?
+    else {
+        return None;
+    };
+    let Ok(StmtKind::Assign(_, rvalue)) = body
+        .body()
+        .get(bb as usize)?
+        .statements
+        .get(stmt as usize)?
+        .stmt_kind_ref()
+    else {
+        return None;
+    };
+    Some(rvalue)
 }
 
 /// Follow a single chain of `Use` copies. A second producer, or any
