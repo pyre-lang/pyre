@@ -911,6 +911,36 @@ fn register_builtins() -> HashMap<String, BuiltinAnalyzer> {
     );
     analyzer_for(
         &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ,
+        crate::rlib::rawrefcount::from_obj_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ,
+        crate::rlib::rawrefcount::to_obj_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
+        crate::rlib::rawrefcount::link_entry_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
+        crate::rlib::rawrefcount::link_entry_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
+        crate::rlib::rawrefcount::link_entry_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
+        crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
+        crate::rlib::rawrefcount::next_dead_compute_result_annotation,
+    );
+    analyzer_for(
+        &mut reg,
         "objectmodel.free_non_gc_object",
         robjmodel_free_non_gc_object,
     );

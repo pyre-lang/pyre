@@ -1294,7 +1294,7 @@ pub fn dispatch_rtyper_makerepr(
 // decorated `rtype_builtin_*` body. Registration is driven by
 // [`install_default_typers`] via the [`BUILTIN_TYPER`] OnceLock init.
 
-fn arg_repr(hop: &HighLevelOp, index: usize) -> Result<Arc<dyn Repr>, TyperError> {
+pub(crate) fn arg_repr(hop: &HighLevelOp, index: usize) -> Result<Arc<dyn Repr>, TyperError> {
     hop.args_r
         .borrow()
         .get(index)
@@ -4098,7 +4098,9 @@ pub fn gen_cast(
 /// either Variable or Constant lacks a concretetype, matching
 /// upstream's `v_value.concretetype` direct access semantics
 /// (`rbuiltin.py`).
-fn hlvalue_concretetype_for_gen_cast(value: &Hlvalue) -> Result<LowLevelType, TyperError> {
+pub(crate) fn hlvalue_concretetype_for_gen_cast(
+    value: &Hlvalue,
+) -> Result<LowLevelType, TyperError> {
     match value {
         Hlvalue::Variable(v) => v.concretetype().ok_or_else(|| {
             TyperError::message("gen_cast: source Variable missing concretetype".to_string())
@@ -6264,7 +6266,7 @@ fn rtype_cast_instance_dest_repr(hop: &HighLevelOp) -> Result<Arc<dyn Repr>, Typ
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::annotator::model::{SomeBuiltin, SomeBuiltinMethod};
     use crate::flowspace::model::HostObject;
@@ -6408,7 +6410,7 @@ mod tests {
         assert!(lookup_typer_by_qualname("error.pin").is_some());
     }
 
-    fn dummy_hop() -> HighLevelOp {
+    pub(crate) fn dummy_hop() -> HighLevelOp {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{SpaceOperation, Variable};
         use crate::flowspace::operation::OpKind;
@@ -8612,7 +8614,7 @@ mod tests {
         );
     }
 
-    fn assert_findbltintyper(host: HostObject, expected: BuiltinTyperFn, label: &str) {
+    pub(crate) fn assert_findbltintyper(host: HostObject, expected: BuiltinTyperFn, label: &str) {
         let f = BuiltinFunctionRepr::new(host)
             .findbltintyper()
             .unwrap_or_else(|e| panic!("{label}: findbltintyper: {e}"));

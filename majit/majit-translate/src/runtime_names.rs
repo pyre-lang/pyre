@@ -172,6 +172,27 @@ pub(crate) mod modules {
     /// `majit_gc::add_memory_pressure` — `rgc.add_memory_pressure`
     /// (`rgc.py` `AddMemoryPressureEntry`).
     pub(crate) const ADD_MEMORY_PRESSURE: &str = "majit_gc.add_memory_pressure";
+    /// `majit_gc::gc_rawrefcount_from_obj` — `rawrefcount.from_obj`
+    /// (`rawrefcount.py` `Entry(from_obj)`).
+    pub(crate) const GC_RAWREFCOUNT_FROM_OBJ: &str = "majit_gc.gc_rawrefcount_from_obj";
+    /// `majit_gc::gc_rawrefcount_to_obj` — `rawrefcount.to_obj`
+    /// (`rawrefcount.py` `Entry(to_obj)`).
+    pub(crate) const GC_RAWREFCOUNT_TO_OBJ: &str = "majit_gc.gc_rawrefcount_to_obj";
+    /// `majit_gc::gc_rawrefcount_create_link_pypy` — `rawrefcount.create_link_pypy`
+    /// (`rawrefcount.py` `Entry(create_link_pypy)`).
+    pub(crate) const GC_RAWREFCOUNT_CREATE_LINK_PYPY: &str =
+        "majit_gc.gc_rawrefcount_create_link_pypy";
+    /// `majit_gc::gc_rawrefcount_create_link_pyobj` — `rawrefcount.create_link_pyobj`
+    /// (`rawrefcount.py` `Entry(create_link_pyobj)`).
+    pub(crate) const GC_RAWREFCOUNT_CREATE_LINK_PYOBJ: &str =
+        "majit_gc.gc_rawrefcount_create_link_pyobj";
+    /// `majit_gc::gc_rawrefcount_mark_deallocating` — `rawrefcount.mark_deallocating`
+    /// (`rawrefcount.py` `Entry(mark_deallocating)`).
+    pub(crate) const GC_RAWREFCOUNT_MARK_DEALLOCATING: &str =
+        "majit_gc.gc_rawrefcount_mark_deallocating";
+    /// `majit_gc::gc_rawrefcount_next_dead` — `rawrefcount.next_dead`
+    /// (`rawrefcount.py` `Entry(next_dead)`).
+    pub(crate) const GC_RAWREFCOUNT_NEXT_DEAD: &str = "majit_gc.gc_rawrefcount_next_dead";
     /// `majit_gc::header` varsize helpers (`init_gc_object_immortal` /
     /// `malloc_varsize` analogue). Concrete, so they need the same HOST_ENV
     /// residual as `malloc_typed` rather than a look-inside graph.

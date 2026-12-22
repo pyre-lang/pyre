@@ -2934,6 +2934,45 @@ impl HostEnv {
             "add_memory_pressure",
             HostObject::new_builtin_callable(crate::runtime_names::modules::ADD_MEMORY_PRESSURE),
         );
+        // `rawrefcount.py Entry.specialize_call` for the six upstream
+        // wrappers. `canonical_dedup_key` keeps the `majit_gc` crate
+        // root (this `gc_module` overwrites the earlier
+        // `HostObject::new_module("majit_gc")` insert), so Layer-3b
+        // resolves prefix `majit_gc` + these leaves.
+        gc_module.module_set(
+            "gc_rawrefcount_from_obj",
+            HostObject::new_builtin_callable(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_FROM_OBJ,
+            ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_to_obj",
+            HostObject::new_builtin_callable(crate::runtime_names::modules::GC_RAWREFCOUNT_TO_OBJ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_create_link_pypy",
+            HostObject::new_builtin_callable(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYPY,
+            ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_create_link_pyobj",
+            HostObject::new_builtin_callable(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_CREATE_LINK_PYOBJ,
+            ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_mark_deallocating",
+            HostObject::new_builtin_callable(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_MARK_DEALLOCATING,
+            ),
+        );
+        gc_module.module_set(
+            "gc_rawrefcount_next_dead",
+            HostObject::new_builtin_callable(
+                crate::runtime_names::modules::GC_RAWREFCOUNT_NEXT_DEAD,
+            ),
+        );
 
         // `majit_gc::header::alloc_varsize_with_gc_header[_immortal][_zeroed]`
         // / `dealloc_varsize_with_gc_header` — concrete `malloc_varsize`
