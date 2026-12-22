@@ -47,6 +47,119 @@ use rustc_hash::{FxHashMap, FxHashSet};
 type HashMap<K, V> = FxHashMap<K, V>;
 type HashSet<T> = FxHashSet<T>;
 
+/// Per-block live set for `make_dependencies_among`. `VariableId` is a dense
+/// `u32`, so a sparse-set (`regalloc.py` `livevars = set(...)`) is membership
+/// plus iteration without hashing each insert/remove.
+struct SparseIdSet {
+    dense: Vec<super::flow::VariableId>,
+    sparse: Vec<u32>,
+}
+
+impl SparseIdSet {
+    fn new() -> Self {
+        Self {
+            dense: Vec::new(),
+            sparse: Vec::new(),
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.dense.reserve(additional);
+    }
+
+    fn clear(&mut self) {
+        for &v in &self.dense {
+            let i = v.0 as usize;
+            if i < self.sparse.len() {
+                self.sparse[i] = u32::MAX;
+            }
+        }
+        self.dense.clear();
+    }
+
+    fn contains(&self, v: super::flow::VariableId) -> bool {
+        let i = v.0 as usize;
+        if i >= self.sparse.len() {
+            return false;
+        }
+        let d = self.sparse[i];
+        d != u32::MAX && self.dense.get(d as usize) == Some(&v)
+    }
+
+    fn insert(&mut self, v: super::flow::VariableId) {
+        if self.contains(v) {
+            return;
+        }
+        let i = v.0 as usize;
+        if i >= self.sparse.len() {
+            self.sparse.resize(i + 1, u32::MAX);
+        }
+        self.sparse[i] = self.dense.len() as u32;
+        self.dense.push(v);
+    }
+
+    fn remove(&mut self, v: &super::flow::VariableId) {
+        if !self.contains(*v) {
+            return;
+        }
+        let i = v.0 as usize;
+        let d = self.sparse[i] as usize;
+        self.sparse[i] = u32::MAX;
+        let last = self.dense.pop().expect("contains implies a dense entry");
+        if d != self.dense.len() {
+            self.dense[d] = last;
+            self.sparse[last.0 as usize] = d as u32;
+        }
+    }
+
+    fn extend(&mut self, vs: impl IntoIterator<Item = super::flow::VariableId>) {
+        for v in vs {
+            self.insert(v);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = super::flow::VariableId> + '_ {
+        self.dense.iter().copied()
+    }
+}
+
+/// `regalloc.py` `die_at = {Variable: index}`. `VariableId` is dense, so
+/// the map is a time vector plus a sparse member set — same last-write
+/// wins as the dict, without hashing each operand.
+struct DieAt {
+    times: Vec<usize>,
+    members: SparseIdSet,
+}
+
+impl DieAt {
+    fn new() -> Self {
+        Self {
+            times: Vec::new(),
+            members: SparseIdSet::new(),
+        }
+    }
+
+    fn insert(&mut self, v: super::flow::VariableId, time: usize) {
+        let i = v.0 as usize;
+        if i >= self.times.len() {
+            self.times.resize(i + 1, 0);
+        }
+        self.times[i] = time;
+        self.members.insert(v);
+    }
+
+    fn remove(&mut self, v: &super::flow::VariableId) {
+        self.members.remove(v);
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<(usize, super::flow::VariableId)>) {
+        for v in self.members.iter() {
+            out.push((self.times[v.0 as usize], v));
+        }
+        self.members.clear();
+    }
+}
+
 /// The coloring a [`GraphAllocationResult`] carries, nameable by the
 /// codewriter passes that build one directly or take one by reference.
 pub type Coloring = FxHashMap<super::flow::VariableId, u16>;
@@ -145,10 +258,10 @@ impl<'a> RegAllocator<'a> {
         let is_tracked = |v: &super::flow::VariableId| tracked.is_none_or(|set| set.contains(v));
         // Per-block tables, emptied at the end of each block rather than
         // reallocated for the next one.
-        let mut die_at: HashMap<super::flow::VariableId, usize> = HashMap::default();
+        let mut die_at = DieAt::new();
         let mut die_list: Vec<(usize, super::flow::VariableId)> = Vec::new();
         let mut livevar_reps: Vec<super::flow::VariableId> = Vec::new();
-        let mut livevars: HashSet<super::flow::VariableId> = HashSet::default();
+        let mut livevars = SparseIdSet::new();
         for block in self.graph.iterblocks() {
             let block_borrow = block.borrow();
             for arg in &block_borrow.inputargs {
@@ -216,7 +329,7 @@ impl<'a> RegAllocator<'a> {
                 }
             }
             die_list.clear();
-            die_list.extend(die_at.drain().map(|(var, time)| (time, var)));
+            die_at.drain_into(&mut die_list);
             die_list.sort_by_key(|(time, _)| *time);
             die_list.push((usize::MAX, super::flow::VariableId(u32::MAX)));
 
@@ -229,20 +342,24 @@ impl<'a> RegAllocator<'a> {
                     .filter(|v| v.kind == Some(kind))
                     .map(|v| self.merged_rep(v.id)),
             );
+            let block_cap = livevar_reps.len() + block_borrow.operations.len();
+            livevars.reserve(block_cap);
             for (i, &v) in livevar_reps.iter().enumerate() {
                 if !is_tracked(&v) {
                     continue;
                 }
                 self._depgraph.add_node(v);
-                for j in 0..i {
-                    // Pre-merged inputargs can collapse to the same
-                    // representative.  RPython's DependencyGraph asserts
-                    // against self-edges, so skip the edge here instead
-                    // of weakening the shared color.py port.
-                    if livevar_reps[j] != v && is_tracked(&livevar_reps[j]) {
-                        self._depgraph.add_edge(livevar_reps[j], v);
-                    }
-                }
+                // Pre-merged inputargs can collapse to the same
+                // representative.  RPython's DependencyGraph asserts
+                // against self-edges, so skip the edge here instead
+                // of weakening the shared color.py port.
+                self._depgraph.add_star_edges(
+                    v,
+                    livevar_reps[..i]
+                        .iter()
+                        .copied()
+                        .filter(|&u| u != v && is_tracked(&u)),
+                );
             }
             // upstream: `livevars = set(livevars)`.  An untracked variable
             // takes part in no recorded edge, so it is left out.
@@ -265,11 +382,8 @@ impl<'a> RegAllocator<'a> {
                         // so keep the RPython add_edge invariant locally.
                         if is_tracked(&rep) {
                             self._depgraph.add_node(rep);
-                            for &v in &livevars {
-                                if v != rep {
-                                    self._depgraph.add_edge(v, rep);
-                                }
-                            }
+                            // `regalloc.py` `for v in livevars: dg.add_edge(v, op.result)`.
+                            self._depgraph.add_star_edges(rep, livevars.iter());
                             livevars.insert(rep);
                         }
                     }

@@ -922,42 +922,105 @@ fn switch_opcode_insn_index(ssarepr: &SSARepr, block: &super::flow::BlockRef) ->
     None
 }
 
-/// `[label, next label)` insn index ranges of every label that names one of
-/// `blocks`. `None` as the end means the range runs to the end of `ssarepr`.
-fn labeled_block_insn_ranges(
-    ssarepr: &SSARepr,
-    blocks: &[super::flow::BlockRef],
-) -> Vec<(usize, Option<usize>)> {
-    let mut block_ptrs: Vec<usize> = blocks.iter().map(|block| block.as_ptr_addr()).collect();
-    block_ptrs.sort_unstable();
-    let mut label_names: Vec<&str> = ssarepr
-        .label_blocks
-        .iter()
-        .filter(|(_, block)| block_ptrs.binary_search(&block.as_ptr_addr()).is_ok())
-        .map(|(name, _)| name.as_str())
-        .collect();
-    label_names.sort_unstable();
-    label_names.dedup();
-    let mut all_label_insn_idx: Vec<usize> = Vec::new();
-    let mut block_label_insn_idx: Vec<usize> = Vec::new();
-    for (i, insn) in ssarepr.insns.iter().enumerate() {
-        if let super::flatten::Insn::Label(label) = insn {
-            all_label_insn_idx.push(i);
-            if label_names.binary_search(&label.name.as_str()).is_ok() {
-                block_label_insn_idx.push(i);
+/// One-pass index of `SSARepr` labels: insn index of every `Label`, the
+/// insn indices of each name, and the names attached to each block.
+///
+/// `labeled_block_insn_ranges` used to rescan `ssarepr.insns` once per
+/// `head_block_pcdep` / `inline_call_continuations` entry and then linear-
+/// search the label-index list for each range end. Build this once per
+/// `finalize_jitcode` and answer those queries with `partition_point`.
+struct LabelInsnIndex<'a> {
+    all_label_insn_idx: Vec<usize>,
+    name_to_insns: rustc_hash::FxHashMap<&'a str, Vec<usize>>,
+    block_to_names: rustc_hash::FxHashMap<usize, Vec<&'a str>>,
+}
+
+impl<'a> LabelInsnIndex<'a> {
+    fn build(ssarepr: &'a SSARepr) -> Self {
+        let mut all_label_insn_idx = Vec::new();
+        let mut name_to_insns: rustc_hash::FxHashMap<&str, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        for (i, insn) in ssarepr.insns.iter().enumerate() {
+            if let super::flatten::Insn::Label(label) = insn {
+                all_label_insn_idx.push(i);
+                name_to_insns
+                    .entry(label.name.as_str())
+                    .or_default()
+                    .push(i);
             }
         }
+        let mut block_to_names: rustc_hash::FxHashMap<usize, Vec<&str>> =
+            rustc_hash::FxHashMap::default();
+        for (name, block) in &ssarepr.label_blocks {
+            block_to_names
+                .entry(block.as_ptr_addr())
+                .or_default()
+                .push(name.as_str());
+        }
+        Self {
+            all_label_insn_idx,
+            name_to_insns,
+            block_to_names,
+        }
     }
-    block_label_insn_idx
-        .iter()
-        .map(|&start_idx| {
-            let end_idx = all_label_insn_idx
-                .iter()
-                .copied()
-                .find(|&idx| idx > start_idx);
-            (start_idx, end_idx)
-        })
-        .collect()
+
+    fn range_end(&self, start_idx: usize) -> Option<usize> {
+        let pos = self
+            .all_label_insn_idx
+            .partition_point(|&idx| idx <= start_idx);
+        self.all_label_insn_idx.get(pos).copied()
+    }
+
+    /// `[label, next label)` insn index ranges of every label that names one of
+    /// `blocks`. `None` as the end means the range runs to the end of `ssarepr`.
+    fn ranges_for(&self, blocks: &[super::flow::BlockRef]) -> Vec<(usize, Option<usize>)> {
+        let mut label_names: Vec<&str> = Vec::new();
+        for block in blocks {
+            if let Some(names) = self.block_to_names.get(&block.as_ptr_addr()) {
+                label_names.extend_from_slice(names);
+            }
+        }
+        label_names.sort_unstable();
+        label_names.dedup();
+        let mut block_label_insn_idx: Vec<usize> = Vec::new();
+        for name in &label_names {
+            if let Some(idxs) = self.name_to_insns.get(name) {
+                block_label_insn_idx.extend_from_slice(idxs);
+            }
+        }
+        block_label_insn_idx.sort_unstable();
+        block_label_insn_idx
+            .into_iter()
+            .map(|start_idx| (start_idx, self.range_end(start_idx)))
+            .collect()
+    }
+
+    /// First non-label insn of a labeled block, including a leading `-live-`.
+    /// Same name preference as `label_block_first_insn_index`.
+    fn first_insn_of_block(
+        &self,
+        ssarepr: &SSARepr,
+        block: &super::flow::BlockRef,
+    ) -> Option<usize> {
+        let names = self.block_to_names.get(&block.as_ptr_addr())?;
+        let mut block_name: Option<&str> = None;
+        let mut link_name: Option<&str> = None;
+        for name in names {
+            if name.starts_with("block") {
+                if block_name.is_none() {
+                    block_name = Some(*name);
+                }
+            } else if link_name.is_none() {
+                link_name = Some(*name);
+            }
+        }
+        let name = block_name.or(link_name)?;
+        let label_idx = *self.name_to_insns.get(name)?.first()?;
+        ssarepr.insns[label_idx + 1..]
+            .iter()
+            .position(|insn| !matches!(insn, super::flatten::Insn::Label(_)))
+            .map(|off| label_idx + 1 + off)
+    }
 }
 
 /// First non-label insn of a labeled block, including a leading `-live-`.
@@ -18996,11 +19059,14 @@ impl CodeWriter {
         // `dispatch_bytecode` jitted-arm labels (`dd_nonnull` / `tr_armed`).
         // Collect insn ranges before `finish_with_positions_from` consumes
         // `ssarepr`; byte offsets ride the same `combined_bytes` translation.
-        let arm_insn_ranges = labeled_block_insn_ranges(&ssarepr, trace_arm_blocks);
+        // One label index for every range query in this finalize — the
+        // per-block loops below used to rescan `ssarepr.insns` each time.
+        let label_index = LabelInsnIndex::build(&ssarepr);
+        let arm_insn_ranges = label_index.ranges_for(trace_arm_blocks);
         // `interp_jit.py PyFrame.dispatch` head blocks, translated below into
         // `dispatch_head_by_jit_pc`.
-        let dispatch_head_insn_ranges = labeled_block_insn_ranges(&ssarepr, dispatch_head_blocks);
-        let dispatch_head_insn = label_block_first_insn_index(&ssarepr, dispatch_head);
+        let dispatch_head_insn_ranges = label_index.ranges_for(dispatch_head_blocks);
+        let dispatch_head_insn = label_index.first_insn_of_block(&ssarepr, dispatch_head);
         let dispatch_switch_insn =
             dispatch_switch.and_then(|block| switch_opcode_insn_index(&ssarepr, block));
         let mut combined_indices = pc_map.clone();
@@ -19033,9 +19099,7 @@ impl CodeWriter {
         let head_block_range_base = combined_indices.len();
         let mut head_block_range_meta: Vec<(usize, bool)> = Vec::new();
         for (k, (block, _)) in head_block_pcdep.iter().enumerate() {
-            for (start_idx, end_idx) in
-                labeled_block_insn_ranges(&ssarepr, std::slice::from_ref(block))
-            {
+            for (start_idx, end_idx) in label_index.ranges_for(std::slice::from_ref(block)) {
                 combined_indices.push(start_idx);
                 let has_end = end_idx.is_some();
                 if let Some(end_idx) = end_idx {
@@ -19048,9 +19112,7 @@ impl CodeWriter {
         let mut continuation_entries = Vec::new();
         for entry in inline_call_continuations {
             let mut call_index = None;
-            for (start, end) in
-                labeled_block_insn_ranges(&ssarepr, std::slice::from_ref(&entry.block))
-            {
+            for (start, end) in label_index.ranges_for(std::slice::from_ref(&entry.block)) {
                 for idx in start..end.unwrap_or(ssarepr.insns.len()) {
                     if matches!(&ssarepr.insns[idx], super::flatten::Insn::Op {
                         opname, result: Some(result), ..

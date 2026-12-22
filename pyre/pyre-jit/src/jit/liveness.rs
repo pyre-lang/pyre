@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::flatten::{DescrOperand, Insn, Operand, Register, SSARepr, TLabel};
 
@@ -92,12 +92,31 @@ pub(super) fn compute_liveness_with_pc_anchors(
     (live_markers, after_call, remap, label2alive)
 }
 
+fn intern_label_names(ssarepr: &SSARepr) -> FxHashMap<String, usize> {
+    let mut ids = FxHashMap::default();
+    for insn in &ssarepr.insns {
+        if let Insn::Label(label) = insn
+            && !ids.contains_key(&label.name)
+        {
+            let id = ids.len();
+            ids.insert(label.name.clone(), id);
+        }
+    }
+    ids
+}
+
 fn compute_liveness_with_remap_internal(
     ssarepr: &mut SSARepr,
 ) -> (Vec<usize>, HashMap<String, HashSet<Register>>) {
-    let mut label2alive: HashMap<String, HashSet<Register>> = HashMap::new();
-    while _compute_liveness_must_continue(ssarepr, &mut label2alive) {}
+    let name_ids = intern_label_names(ssarepr);
+    let mut label2alive_vec: Vec<Option<HashSet<Register>>> =
+        (0..name_ids.len()).map(|_| None).collect();
+    while _compute_liveness_must_continue(ssarepr, &name_ids, &mut label2alive_vec) {}
     let remap = remove_repeated_live_with_remap_internal(ssarepr);
+    let mut label2alive = HashMap::with_capacity(name_ids.len());
+    for (name, id) in name_ids {
+        label2alive.insert(name, label2alive_vec[id].take().unwrap_or_default());
+    }
     (remap, label2alive)
 }
 
@@ -112,7 +131,8 @@ fn compute_liveness_with_remap_internal(
 /// the caller iterates to fixpoint.
 fn _compute_liveness_must_continue(
     ssarepr: &mut SSARepr,
-    label2alive: &mut HashMap<String, HashSet<Register>>,
+    name_ids: &FxHashMap<String, usize>,
+    label2alive: &mut [Option<HashSet<Register>>],
 ) -> bool {
     // `liveness.py` `alive = set()`.  Its iteration order only fixes the
     // order of a `-live-` marker's registers, which every reader treats as
@@ -127,14 +147,18 @@ fn _compute_liveness_must_continue(
     // is inlined at its two call sites (`-live-` TLabels, and regular-
     // instruction TLabels / SwitchDictDescr). Inlining preserves the
     // `alive_at_point = label2alive.get(lbl.name, ()); alive.update(...)`
-    // semantic exactly.
+    // semantic exactly. Names are interned once per `compute_liveness`
+    // so a pass is a vec index, not a `HashMap<String, _>` probe.
     #[inline]
     fn follow_label(
         alive: &mut FxHashSet<Register>,
-        label2alive: &HashMap<String, HashSet<Register>>,
+        name_ids: &FxHashMap<String, usize>,
+        label2alive: &[Option<HashSet<Register>>],
         lbl: &TLabel,
     ) {
-        if let Some(alive_at_point) = label2alive.get(&lbl.name) {
+        if let Some(&id) = name_ids.get(&lbl.name)
+            && let Some(alive_at_point) = label2alive[id].as_ref()
+        {
             alive.extend(alive_at_point.iter().copied());
         }
     }
@@ -148,14 +172,11 @@ fn _compute_liveness_must_continue(
 
         // `liveness.py` `if isinstance(insn[0], Label)`.
         if let Insn::Label(label) = insn {
-            // `label2alive.setdefault(insn[0].name, set())`, keyed without
-            // copying the name once the label has an entry.
-            if !label2alive.contains_key(&label.name) {
-                label2alive.insert(label.name.clone(), HashSet::new());
-            }
-            let alive_at_point = label2alive
-                .get_mut(&label.name)
-                .expect("label2alive entry inserted above");
+            let id = *name_ids
+                .get(&label.name)
+                .expect("Label name interned before the liveness walk");
+            // `label2alive.setdefault(insn[0].name, set())` on first visit.
+            let alive_at_point = label2alive[id].get_or_insert_with(HashSet::new);
             // `liveness.py` `prevlength = len(alive_at_point)`.
             let prevlength = alive_at_point.len();
             // `liveness.py` `alive_at_point.update(alive)`.
@@ -182,7 +203,7 @@ fn _compute_liveness_must_continue(
                     }
                     Operand::TLabel(lbl) => {
                         // `liveness.py:49-51`.
-                        follow_label(&mut alive, label2alive, lbl);
+                        follow_label(&mut alive, name_ids, label2alive, lbl);
                         labels.push(Operand::TLabel(lbl.clone()));
                     }
                     _ => {}
@@ -246,7 +267,7 @@ fn _compute_liveness_must_continue(
                 }
                 Operand::TLabel(lbl) => {
                     // `liveness.py:74-75`.
-                    follow_label(&mut alive, label2alive, lbl);
+                    follow_label(&mut alive, name_ids, label2alive, lbl);
                 }
                 Operand::Descr(rc) => match &**rc {
                     DescrOperand::SwitchDict(descr) => {
@@ -255,7 +276,7 @@ fn _compute_liveness_must_continue(
                         //       for key, label in x._labels:
                         //           follow_label(label)
                         for (_, label) in &descr.labels {
-                            follow_label(&mut alive, label2alive, label);
+                            follow_label(&mut alive, name_ids, label2alive, label);
                         }
                     }
                     DescrOperand::JitCode(_)

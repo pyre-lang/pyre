@@ -1,7 +1,7 @@
-# pyre-check: max-pypy-ratio=46
-# After FBW inline screens dropped (#2600), cranelift CI reads 31.7-39.4x
-# (dynasm stays ~8-12x under the pypy floor). 46 is 15% over the slower
-# macos cranelift reading (39.4x, pyre-lang #2604).
+# pyre-check: max-pypy-ratio=14
+# CI on 3b9ab41becc reads 5.3-9.2x on macos, 11.8x (dynasm) and 12.0x
+# (cranelift) on ubuntu, 5.7x on windows; the earlier 31-39x cranelift
+# readings (#2600) are gone. 14 is 15% over the slowest reading (12.0x).
 """Self-recursive CALL_ASSEMBLER exception unwind regression.
 
 The raise happens while evaluating a tail call's accumulator argument.  It

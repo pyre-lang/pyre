@@ -1319,6 +1319,10 @@ struct DecodeInsn {
     key: &'static str,
     opname: &'static str,
     argcodes: &'static str,
+    /// Extra bytes after the opcode when `argcodes` has no variable-length
+    /// field (`I`/`R`/`F`/`P`). `None` means `decode_op_at` must walk
+    /// `argcodes`. `live/` stores `OFFSET_SIZE` here (`bhimpl_live`).
+    fixed_extra: Option<u8>,
 }
 
 struct DecodeSnap {
@@ -1330,12 +1334,40 @@ struct DecodeSnap {
 /// takes the runtime `RwLock`.
 static DECODE_SNAP: AtomicPtr<DecodeSnap> = AtomicPtr::new(std::ptr::null_mut());
 
+fn fixed_argcodes_extra(argcodes: &str) -> Option<u8> {
+    let mut extra = 0u8;
+    let mut chars = argcodes.chars();
+    while let Some(c) = chars.next() {
+        extra = extra.checked_add(match c {
+            'i' | 'c' | 'r' | 'f' => 1,
+            'L' => majit_jitcode::jitcode::LABEL_OPERAND_SIZE as u8,
+            'd' | 'j' => 2,
+            'I' | 'R' | 'F' | 'P' => return None,
+            '>' => {
+                let rt = chars.next()?;
+                if !matches!(rt, 'i' | 'r' | 'f') {
+                    return None;
+                }
+                1
+            }
+            _ => return None,
+        })?;
+    }
+    Some(extra)
+}
+
 fn decode_insn_from_key(key: &'static str) -> DecodeInsn {
     let (opname, argcodes) = split_key(key);
+    let fixed_extra = if opname == "live" {
+        Some(majit_jitcode::liveness::OFFSET_SIZE as u8)
+    } else {
+        fixed_argcodes_extra(argcodes)
+    };
     DecodeInsn {
         key,
         opname,
         argcodes,
+        fixed_extra,
     }
 }
 
@@ -3603,8 +3635,7 @@ fn pyre_p_payload_len(opname: &str, code: &[u8], cursor: usize) -> Option<usize>
 ///   '>' + ('i'|'r'|'f') -> 1 byte (result destination register)
 /// ```
 ///
-/// `live/` is special-cased to advance by `liveness::OFFSET_SIZE` per
-/// `blackhole.py` (`bhimpl_live(pc): return pc + OFFSET_SIZE`).
+/// `live/` advances by `liveness::OFFSET_SIZE` (`bhimpl_live`).
 pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
     let opcode_byte = *code.get(pc)?;
     let insn = insn_for_opcode_byte(opcode_byte)?;
@@ -3613,11 +3644,8 @@ pub fn decode_op_at(code: &[u8], pc: usize) -> Option<DecodedOp> {
     let argcodes = insn.argcodes;
 
     let mut cursor = pc + 1;
-    if opname == "live" {
-        // blackhole.py bhimpl_live(pc): position += OFFSET_SIZE.
-        // The `live/` key has empty argcodes so the generic walker would
-        // advance 0 bytes, but dispatch skips 2 bytes of liveness offset.
-        cursor += majit_jitcode::liveness::OFFSET_SIZE;
+    if let Some(extra) = insn.fixed_extra {
+        cursor += extra as usize;
         if cursor > code.len() {
             return None;
         }

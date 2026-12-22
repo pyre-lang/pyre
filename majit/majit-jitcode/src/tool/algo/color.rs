@@ -15,6 +15,104 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 type HashMap<K, V> = FxHashMap<K, V>;
 type HashSet<T> = FxHashSet<T>;
 
+/// `color.py` `DependencyGraph.neighbours` (`{node: set}`). Compact index is
+/// assigned in `add_node` order so a dict keyed by a dense insertion key is a
+/// Vec of per-node sets.
+///
+/// The public surface matches a `HashMap<N, HashSet<N>>` at the call sites
+/// (`get` / `get_mut` / `contains_key` / `insert` / `remove` / `&self`
+/// iteration): `majit-translate` `regalloc.rs` reads
+/// `dg.neighbours.get(&w0).is_some_and(|ns| ns.contains(&v0))`.
+#[derive(Debug, Clone)]
+pub struct NeighbourMap<N: Eq + std::hash::Hash + Clone> {
+    index: HashMap<N, usize>,
+    sets: Vec<HashSet<N>>,
+    keys: Vec<N>,
+    live: Vec<bool>,
+}
+
+impl<N: Eq + std::hash::Hash + Clone> Default for NeighbourMap<N> {
+    fn default() -> Self {
+        Self {
+            index: HashMap::default(),
+            sets: Vec::new(),
+            keys: Vec::new(),
+            live: Vec::new(),
+        }
+    }
+}
+
+impl<N: Eq + std::hash::Hash + Clone> NeighbourMap<N> {
+    pub fn get(&self, k: &N) -> Option<&HashSet<N>> {
+        let i = *self.index.get(k)?;
+        Some(&self.sets[i])
+    }
+
+    pub fn get_mut(&mut self, k: &N) -> Option<&mut HashSet<N>> {
+        let i = *self.index.get(k)?;
+        Some(&mut self.sets[i])
+    }
+
+    pub fn contains_key(&self, k: &N) -> bool {
+        self.index.contains_key(k)
+    }
+
+    pub fn insert(&mut self, k: N, set: HashSet<N>) -> Option<HashSet<N>> {
+        if let Some(&i) = self.index.get(&k) {
+            return Some(std::mem::replace(&mut self.sets[i], set));
+        }
+        let i = self.sets.len();
+        self.index.insert(k.clone(), i);
+        self.keys.push(k);
+        self.sets.push(set);
+        self.live.push(true);
+        None
+    }
+
+    pub fn remove(&mut self, k: &N) -> Option<HashSet<N>> {
+        let i = self.index.remove(k)?;
+        self.live[i] = false;
+        Some(std::mem::take(&mut self.sets[i]))
+    }
+}
+
+/// Iterator over live `(node, neighbour-set)` pairs in `add_node` order.
+pub struct NeighbourMapIter<'a, N> {
+    keys: &'a [N],
+    sets: &'a [HashSet<N>],
+    live: &'a [bool],
+    pos: usize,
+}
+
+impl<'a, N> Iterator for NeighbourMapIter<'a, N> {
+    type Item = (&'a N, &'a HashSet<N>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.live.len() {
+            let i = self.pos;
+            self.pos += 1;
+            if self.live[i] {
+                return Some((&self.keys[i], &self.sets[i]));
+            }
+        }
+        None
+    }
+}
+
+impl<'a, N: Eq + std::hash::Hash + Clone> IntoIterator for &'a NeighbourMap<N> {
+    type Item = (&'a N, &'a HashSet<N>);
+    type IntoIter = NeighbourMapIter<'a, N>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        NeighbourMapIter {
+            keys: &self.keys,
+            sets: &self.sets,
+            live: &self.live,
+            pos: 0,
+        }
+    }
+}
+
 /// Interference graph for register allocation.
 ///
 /// RPython: `color.py::DependencyGraph`.
@@ -35,7 +133,7 @@ type HashSet<T> = FxHashSet<T>;
 #[derive(Debug, Clone)]
 pub struct DependencyGraph<N: Eq + std::hash::Hash + Clone> {
     _all_nodes: Vec<N>,
-    pub neighbours: HashMap<N, HashSet<N>>,
+    pub neighbours: NeighbourMap<N>,
 }
 
 impl<N: Eq + std::hash::Hash + Clone> Default for DependencyGraph<N> {
@@ -48,7 +146,7 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
     pub fn new() -> Self {
         Self {
             _all_nodes: Vec::new(),
-            neighbours: HashMap::default(),
+            neighbours: NeighbourMap::default(),
         }
     }
 
@@ -68,27 +166,58 @@ impl<N: Eq + std::hash::Hash + Clone> DependencyGraph<N> {
         self.neighbours.get_mut(&v2).unwrap().insert(v1);
     }
 
+    /// `for n in others: add_edge(n, center)` without re-probing `center`'s
+    /// bucket on every neighbour (`color.py` `DependencyGraph.add_edge`).
+    pub fn add_star_edges(&mut self, center: N, others: impl IntoIterator<Item = N>) {
+        let others: Vec<N> = others.into_iter().filter(|n| *n != center).collect();
+        {
+            let ns = self
+                .neighbours
+                .get_mut(&center)
+                .expect("DependencyGraph node must exist");
+            ns.reserve(others.len());
+            for n in &others {
+                ns.insert(n.clone());
+            }
+        }
+        for n in others {
+            self.neighbours
+                .get_mut(&n)
+                .expect("DependencyGraph node must exist")
+                .insert(center.clone());
+        }
+    }
+
     /// RPython: `color.py::DependencyGraph.coalesce(vold, vnew)`.
     /// Folds `vold`'s adjacency list into `vnew` and removes `vold`.
     /// Used by `RegAllocator.coalesce_variables` after a successful
     /// union so the chordal coloring sees a single combined node.
+    ///
+    /// Upstream `neighbours[vnew].add(n)` for each former neighbour of
+    /// `vold`; the port reserves `vnew`'s set once then rewrites each `n`.
     pub fn coalesce(&mut self, vold: N, vnew: N) {
         let old_neighbours = self
             .neighbours
             .remove(&vold)
             .expect("DependencyGraph.coalesce: old node must exist");
+        {
+            let new_neighbours = self
+                .neighbours
+                .get_mut(&vnew)
+                .expect("DependencyGraph.coalesce: new node must exist");
+            new_neighbours.reserve(old_neighbours.len());
+            for n in &old_neighbours {
+                assert!(vnew != *n);
+                new_neighbours.insert(n.clone());
+            }
+        }
         for n in old_neighbours {
             let n_neighbours = self
                 .neighbours
                 .get_mut(&n)
                 .expect("DependencyGraph.coalesce: neighbour node must exist");
             n_neighbours.remove(&vold);
-            assert!(vnew != n);
             n_neighbours.insert(vnew.clone());
-            self.neighbours
-                .get_mut(&vnew)
-                .expect("DependencyGraph.coalesce: new node must exist")
-                .insert(n);
         }
     }
 
@@ -300,5 +429,27 @@ mod tests {
     fn find_node_coloring_empty_matches_rpython_tests() {
         let dg = DependencyGraph::<char>::new();
         assert!(dg.find_node_coloring().is_empty());
+    }
+
+    #[test]
+    fn star_edges_and_coalesce_preserve_membership() {
+        let mut dg = DependencyGraph::new();
+        for x in 0u32..8 {
+            dg.add_node(x);
+        }
+        dg.add_star_edges(0, 1u32..8);
+        for x in 1u32..8 {
+            assert!(dg.has_edge(&0, &x));
+        }
+        dg.coalesce(1, 2);
+        assert!(!dg.neighbours.contains_key(&1));
+        assert!(dg.has_edge(&0, &2));
+        let coloring = dg.find_node_coloring();
+        assert_eq!(coloring.len(), 7);
+        for (v1, v2s) in &dg.neighbours {
+            for v2 in v2s {
+                assert_ne!(coloring[v1], coloring[v2]);
+            }
+        }
     }
 }
