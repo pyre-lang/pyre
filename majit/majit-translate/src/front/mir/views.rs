@@ -3854,6 +3854,20 @@ impl<'a> Lowering<'a> {
         result
     }
 
+    /// Whether MIR local `base` holds an `ItemsBlock` header: the result of
+    /// `items_block_items_base`, or of `BytesArray::base` /
+    /// `UnicodeArray::base` over the same block. Item 0 is
+    /// `ITEMS_BLOCK_ITEMS_OFFSET` past it.
+    fn local_is_items_block_header(&self, base: usize) -> bool {
+        base_traces_to_items_block_accessor(self.body, base, self.llbc)
+            || base_traces_to_items_block_accessor_matching(
+                self.body,
+                base,
+                self.llbc,
+                regular_call_is_string_items_block_accessor,
+            )
+    }
+
     /// Item address for `ptr::copy_nonoverlapping`. A
     /// `typed_items_block_items_base` / `items_block_items_base` result is
     /// the array header (`l.items`); `raw_memcopy` wants `items[0]`, so
@@ -3934,8 +3948,7 @@ impl<'a> Lowering<'a> {
                 ],
             ));
         }
-        if local.is_some_and(|base| base_traces_to_items_block_accessor(self.body, base, self.llbc))
-        {
+        if local.is_some_and(|base| self.local_is_items_block_header(base)) {
             return Some(self.items_block_item_address(
                 mir_bb,
                 value,
@@ -6741,12 +6754,11 @@ impl<'a> Lowering<'a> {
                                 ],
                             )
                         }
-                        // `items_block_items_base(block)` likewise lowers to
-                        // the `ItemsBlock` header.
+                        // `items_block_items_base(block)` and the string-array
+                        // `base()` likewise lower to the `ItemsBlock` header.
                         Some(ValueType::Ref(_))
-                            if operand_local(call.args.first()).is_some_and(|base| {
-                                base_traces_to_items_block_accessor(self.body, base, self.llbc)
-                            }) =>
+                            if operand_local(call.args.first())
+                                .is_some_and(|base| self.local_is_items_block_header(base)) =>
                         {
                             self.items_block_item_address(
                                 mir_bb,
