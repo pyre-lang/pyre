@@ -11002,9 +11002,12 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
-        // Word-sized `{u64,usize}::saturating_mul`.  Narrow unsigned
-        // saturating mul is not a word high-word test (`u32::MAX *
-        // u32::MAX` fits in u64), so the dest atom is required here.
+        // Word-sized `{u64,usize}::saturating_mul` and signed
+        // `{i64,isize}::saturating_mul`.  Narrow unsigned saturating mul
+        // is not a word high-word test (`u32::MAX * u32::MAX` fits in
+        // u64), so the dest atom is required here.  Signed narrower than
+        // the ovf bank stays residual, the same `is_ovf_width_int_atom`
+        // gate as saturating add/sub.
         if let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             args,
@@ -11012,9 +11015,12 @@ impl<'a> Lowering<'a> {
         } = &op_kind
             && args.len() == 2
             && call_path_ends_with(segments, &["num", "<Impl>", "saturating_mul"])
-            && self
+            && (self
                 .tyref_literal_uint_atom(&call.dest.ty)
                 .is_some_and(crate::front::checked_arith_uint::is_word_sized_uint_atom)
+                || self
+                    .tyref_literal_int_atom(&call.dest.ty)
+                    .is_some_and(crate::front::checked_arith::is_ovf_width_int_atom))
         {
             self.saturating_mul_sites.push(result_var.clone());
         }
