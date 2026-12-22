@@ -35435,6 +35435,62 @@ fn as_slice_cast_ptr_to_int_operand_is_ptr() {
     }
 }
 
+/// `from_raw_parts(self.base(), len)` over a string array starts at item 0.
+/// `BytesArray::base` / `UnicodeArray::base` lower to the `ItemsBlock`
+/// header, so the pair pointer is `cast_ptr_to_int(header)` plus the items
+/// offset; without the add, item 0 is the `capacity` word.
+#[test]
+fn string_array_slice_pair_pointer_adds_the_items_offset() {
+    let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    // `ItemsBlock` is `{ capacity: usize, items: [PyObjectRef; 0] }`.
+    let offset = crate::layout::target_word_size() as i64;
+    for name in [
+        "bytes_array::<Impl>::as_slice",
+        "bytes_array::<Impl>::as_mut_slice",
+        "unicode_array::<Impl>::as_slice",
+        "unicode_array::<Impl>::as_mut_slice",
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|e| panic!("lower {name}: {e:?}"));
+        let ops = graph_ops(&graph);
+        let call = |leaf: &str| {
+            ops.iter().position(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some(leaf)
+                )
+            })
+        };
+        let store = call("ll_slice_len_slot_store")
+            .unwrap_or_else(|| panic!("{name} stores its length; graph={}", graph.dump()));
+        let header = call("cast_ptr_to_int")
+            .and_then(|at| ops[at].result.clone())
+            .unwrap_or_else(|| panic!("{name} casts the header; graph={}", graph.dump()));
+        let is_offset = |var: &Variable| {
+            ops.iter().any(|op| {
+                op.result.as_ref() == Some(var)
+                    && matches!(&op.kind, OpKind::ConstInt(n) if *n == offset)
+            })
+        };
+        let add = ops.iter().position(|op| {
+            matches!(
+                &op.kind,
+                OpKind::BinOp { op, lhs, rhs, .. }
+                    if op == "add" && *lhs == header && is_offset(rhs)
+            )
+        });
+        assert!(
+            add.is_some_and(|add| add < store),
+            "{name} must add {offset} to the header before the length store; graph={}",
+            graph.dump()
+        );
+    }
+}
+
 #[test]
 fn null_or_offset_pointer_return_arms_share_one_value_type() {
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
