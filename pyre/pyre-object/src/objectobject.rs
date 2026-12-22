@@ -46,7 +46,7 @@ pub struct W_ObjectObject {
     /// slot. `_set_mapdict_map` writes it with a write barrier.
     pub map: crate::mapdict::MapRef,
     /// `self.storage` (`mapdict.py _mapdict_init_empty`) — a `Ptr(GcArray(OBJECTPTR))` block of
-    /// attribute values (`ItemsBlock`, tagged `W_MAPDICT_STORAGE_GC_TYPE_ID`).
+    /// attribute values (`ItemsBlock`, tagged `PY_OBJECT_ARRAY_GC_TYPE_ID`).
     /// null = `None`, the `_mapdict_init_empty` empty state (`mapdict.py`).
     /// The block is a mixed boxed/unboxed array; the mapdict layer
     /// (`pyre-interpreter`) reads/writes it through `crate::object_array`
@@ -114,7 +114,7 @@ pub static W_OBJECT_OBJECT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 /// (`typedef.py` `_getusercls(W_ObjectObject)`). Same size and
 /// `object_object_custom_trace` as [`W_OBJECT_OBJECT_GC_TYPE_ID`];
 /// that id is the parent.
-pub const W_OBJECT_OBJECT_USER_GC_TYPE_ID: u32 = 218;
+pub const W_OBJECT_OBJECT_USER_GC_TYPE_ID: u32 = 217;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_ObjectObjectUser`.
 pub static W_OBJECT_OBJECT_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_OBJECT_OBJECT_USER_GC_TYPE_ID);

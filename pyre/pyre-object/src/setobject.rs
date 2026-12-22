@@ -2840,9 +2840,9 @@ pub fn identity_set_storage_gc_type_id() -> u32 {
 /// Fixed payload size (`framework.py:811`).
 pub const W_SET_OBJECT_SIZE: usize = std::mem::size_of::<W_SetObject>();
 /// User-subclass set layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (166) ahead of the
+/// so its tid sits with the other closed ids (165) ahead of the
 /// target-gated tail. `set` and `frozenset` share it.
-pub const W_SET_USER_GC_TYPE_ID: u32 = 167;
+pub const W_SET_USER_GC_TYPE_ID: u32 = 166;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_SetObjectUser`.
 pub static W_SET_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_SET_USER_GC_TYPE_ID);
@@ -5787,7 +5787,7 @@ mod tests {
     /// `W_SetObjectUser` carrying `SET_USER_TYPE` or `FROZENSET_USER_TYPE`.
     #[test]
     fn set_subclass_instance_carries_user_typeptr() {
-        assert_eq!(W_SET_USER_GC_TYPE_ID, 167);
+        assert_eq!(W_SET_USER_GC_TYPE_ID, 166);
         assert_eq!(
             W_SET_OBJECT_SIZE,
             std::mem::offset_of!(W_SetObject, lifeline) + std::mem::size_of::<PyObjectRef>()

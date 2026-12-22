@@ -424,9 +424,11 @@ pub unsafe fn store_would_bump_version(w_cell: Option<PyObjectRef>, w_value: PyO
 /// the JIT's view of the dict. Tags are compared by identity, as upstream.
 pub static VERSION_TAG_TYPE: PyType = new_pytype("__VersionTag");
 
-/// GC type id assigned to `VersionTag` — slot 56, immediately after
-/// `W_MAPDICT_STORAGE_GC_TYPE_ID=55`.
-pub const W_VERSION_TAG_GC_TYPE_ID: u32 = 56;
+/// GC type id assigned to `VersionTag` — slot 55, immediately after
+/// `W_COMPLEX_GC_TYPE_ID=54`. Mapdict storage shares
+/// `PY_OBJECT_ARRAY_GC_TYPE_ID` with list/tuple items, so it does not
+/// occupy a private slot here.
+pub const W_VERSION_TAG_GC_TYPE_ID: u32 = 55;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `VersionTag`.
 pub static W_VERSION_TAG_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_VERSION_TAG_GC_TYPE_ID);

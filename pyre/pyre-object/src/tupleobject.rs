@@ -119,8 +119,8 @@ pub const W_TUPLE_GC_TYPE_ID: u32 = 8;
 pub static W_TUPLE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_TUPLE_GC_TYPE_ID);
 pub const W_TUPLE_OBJECT_SIZE: usize = std::mem::size_of::<W_TupleObject>();
-/// User-subclass tuple layout (`typedef.py` `_getusercls`). Unconditional id 160.
-pub const W_TUPLE_USER_GC_TYPE_ID: u32 = 161;
+/// User-subclass tuple layout (`typedef.py` `_getusercls`). Unconditional id 159.
+pub const W_TUPLE_USER_GC_TYPE_ID: u32 = 160;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_TupleObjectUser`.
 pub static W_TUPLE_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_TUPLE_USER_GC_TYPE_ID);

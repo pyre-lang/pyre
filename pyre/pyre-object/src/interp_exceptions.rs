@@ -753,20 +753,20 @@ pub static W_BASE_EXCEPTION_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 /// the extended user layout can parent on it. Constant before GC init:
 /// `try_gc_alloc_collecting` with no hook is `NoRoute` and the
 /// allocator falls through to `malloc_typed`.
-pub const W_EXCEPTION_EXTENDED_GC_TYPE_ID: u32 = 215;
+pub const W_EXCEPTION_EXTENDED_GC_TYPE_ID: u32 = 214;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_ExceptionExtended`.
 pub static W_EXCEPTION_EXTENDED_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_EXCEPTION_EXTENDED_GC_TYPE_ID);
 
 /// `W_BaseExceptionUser` (`typedef.py` `_getusercls`). Parents on
 /// [`W_BASE_EXCEPTION_GC_TYPE_ID`].
-pub const W_BASE_EXCEPTION_USER_GC_TYPE_ID: u32 = 216;
+pub const W_BASE_EXCEPTION_USER_GC_TYPE_ID: u32 = 215;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_BaseExceptionUser`.
 pub static W_BASE_EXCEPTION_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_BASE_EXCEPTION_USER_GC_TYPE_ID);
 
 /// `W_ExceptionExtendedUser`. Parents on [`W_EXCEPTION_EXTENDED_GC_TYPE_ID`].
-pub const W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID: u32 = 217;
+pub const W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID: u32 = 216;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_ExceptionExtendedUser`.
 pub static W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID);
@@ -4002,9 +4002,9 @@ mod tests {
             <W_ExceptionExtended as crate::lltype::GcType>::SIZE,
             W_EXCEPTION_EXTENDED_SIZE
         );
-        assert_eq!(W_EXCEPTION_EXTENDED_GC_TYPE_ID, 215);
-        assert_eq!(W_BASE_EXCEPTION_USER_GC_TYPE_ID, 216);
-        assert_eq!(W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID, 217);
+        assert_eq!(W_EXCEPTION_EXTENDED_GC_TYPE_ID, 214);
+        assert_eq!(W_BASE_EXCEPTION_USER_GC_TYPE_ID, 215);
+        assert_eq!(W_EXCEPTION_EXTENDED_USER_GC_TYPE_ID, 216);
         assert_eq!(
             <W_ExceptionExtended as crate::lltype::GcType>::type_id(),
             W_EXCEPTION_EXTENDED_GC_TYPE_ID

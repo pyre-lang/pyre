@@ -319,9 +319,9 @@ pub const W_BYTES_GC_TYPE_ID: u32 = 27;
 pub static W_BYTES_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_BYTES_GC_TYPE_ID);
 /// User-subclass bytes layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (163) ahead of the
+/// so its tid sits with the other closed ids (162) ahead of the
 /// target-gated tail.
-pub const W_BYTES_USER_GC_TYPE_ID: u32 = 164;
+pub const W_BYTES_USER_GC_TYPE_ID: u32 = 163;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_BytesObjectUser`.
 pub static W_BYTES_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_BYTES_USER_GC_TYPE_ID);

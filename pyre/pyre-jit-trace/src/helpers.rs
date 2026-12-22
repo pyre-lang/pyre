@@ -1030,10 +1030,10 @@ pub fn emit_instance_inline(
 /// the block it replaces, but that free is a no-op for a GC-owned block, which
 /// `store_attr_add_fast_path` requires.
 ///
-/// GC: the block is a leaf, so the barrier that matters is the one on the
-/// *instance* — the collector reaches the block's slots only through
-/// `object_object_custom_trace`.  Storing `new_block` into the instance's
-/// `storage` field is a reference store, so the GC rewriter emits
+/// GC: the block is the same `GcArray(GCREF)` as list items
+/// ([`crate::state::pyobject_gcarray_descr`]), so a `SetarrayitemGc` barrier
+/// names the block itself.  Storing `new_block` into the instance's
+/// `storage` field is a reference store, so the GC rewriter also emits
 /// `CondCallGcWb(obj)` for it, and it is emitted after the item stores, so a
 /// young value already in the block is remembered with the instance.
 ///
@@ -1062,7 +1062,7 @@ pub fn emit_mapdict_add_attr_inline(
     let new_block = ctx.record_op_with_descr_value(
         OpCode::NewArrayClear,
         &[new_len],
-        crate::state::mapdict_storage_gcarray_descr(),
+        crate::state::pyobject_gcarray_descr(),
         Some(new_block_value),
     );
     ctx.heap_cache_mut().new_object(new_block);

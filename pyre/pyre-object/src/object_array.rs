@@ -82,23 +82,6 @@ pub static PY_OBJECT_ARRAY_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 // above: registered after the dictview (39) and getset-property (40) slots, so
 // `gc.register_type` returns those two here.
 
-/// GC type id for the `W_ObjectObject.storage` block — the mapdict instance
-/// attribute-value array (`mapdict.py _mapdict_init_empty` `self.storage`, a
-/// `Ptr(GcArray(OBJECTPTR))`). Distinct from `PY_OBJECT_ARRAY_GC_TYPE_ID` (9,
-/// list/tuple items) so the block keeps its own identity even though every slot
-/// is now a reference: a boxed attribute's value, or an
-/// `UnboxedPlainAttribute`'s longlong list as a varsize leaf GcArray. The tid
-/// is registered `items_have_gc_ptrs=true`, so the collector walks the block's
-/// interior itself and a barrier naming the block records a real edge; the
-/// owning instance's `object_object_custom_trace` walks the same slots
-/// (`instance_walk_boxed_storage`), which is idempotent.
-/// Registered at the tail of the tid chain (after `W_COMPLEX_GC_TYPE_ID = 54`)
-/// so no hardcoded constant shifts.
-pub const W_MAPDICT_STORAGE_GC_TYPE_ID: u32 = 55;
-/// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for mapdict `ItemsBlock`.
-pub static W_MAPDICT_STORAGE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
-    crate::lltype::TypeIdCell::with(W_MAPDICT_STORAGE_GC_TYPE_ID);
-
 /// The `(base_size, item_size, len_offset)` triple describing one varsize
 /// GcArray block, derived from the Rust struct that carries the block's GC type
 /// id — `symbolic.py get_array_token`.
@@ -909,17 +892,15 @@ pub unsafe fn dealloc_list_items_block(block: *mut ItemsBlock) {
 // ─── mapdict instance-storage block: nursery GcArray(OBJECTPTR) ───────────
 //
 // `W_ObjectObject.storage` (`mapdict.py _mapdict_init_empty` `self.storage`) is a
-// `Ptr(GcArray(OBJECTPTR))`. It carries the same inline-traced shape as
-// list/tuple item blocks (`PY_OBJECT_ARRAY_GC_TYPE_ID`) — every slot is a
-// reference — under its own tid (`W_MAPDICT_STORAGE_GC_TYPE_ID`) and differs
-// only in being allocated on the nursery bump (`malloc_varsize`). The
-// instance is already a nursery object; `instance_walk_boxed_storage`
-// rewrites its `storage` slot. A non-moving block was a shortcut so the
-// instance's `storage` pointer never needed rewriting. That is not
-// `mapdict.py`. The nursery bump is `malloc_varsize`.
+// `Ptr(GcArray(OBJECTPTR))`. `rlist.py externalvsinternal(..., gcref=True)`
+// and `rerased.py` give those slots `GCREF`, the same `GcArray(GCREF)` as
+// list/tuple items, so `gctypelayout.py TypeLayoutBuilder.get_type_id` and
+// `descr.py get_array_descr` share `PY_OBJECT_ARRAY_GC_TYPE_ID`. Allocated
+// on the nursery bump (`malloc_varsize`). The instance is already a nursery
+// object; `instance_walk_boxed_storage` rewrites its `storage` slot.
 
 /// Allocate a fresh nursery `ItemsBlock` holding `values` in its first slots and
-/// NULL in the rest, tagged `W_MAPDICT_STORAGE_GC_TYPE_ID` (leaf). The map is
+/// NULL in the rest, tagged `PY_OBJECT_ARRAY_GC_TYPE_ID`. The map is
 /// the length authority (mapdict.py), so `cap` is an allocation bound
 /// rather than a length; a live instance passes the larger of its current
 /// capacity and `values.len()` so the capacity never shrinks. Every slot is
@@ -1003,7 +984,8 @@ pub unsafe fn dealloc_instance_items_block(block: *mut ItemsBlock) {
     unsafe { dealloc_items_block(block) }
 }
 
-/// Nursery leaf-block allocator for mapdict storage (`malloc_varsize`).
+/// Nursery allocator for mapdict storage (`malloc_varsize`). Same
+/// `PY_OBJECT_ARRAY_GC_TYPE_ID` as list/tuple item blocks.
 /// `instance_walk_boxed_storage` forwards the instance's `storage` slot
 /// and walks the items. Capacity is set; items are left uninitialised
 /// (the caller writes every slot before exposing the block). Falls back
@@ -1011,7 +993,7 @@ pub unsafe fn dealloc_instance_items_block(block: *mut ItemsBlock) {
 /// `cap` may be zero (header-only block).
 unsafe fn alloc_mapdict_storage_block(cap: usize) -> *mut ItemsBlock {
     let payload = ITEMS_BLOCK_ITEMS_OFFSET + cap * std::mem::size_of::<PyObjectRef>();
-    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(W_MAPDICT_STORAGE_GC_TYPE_ID, payload);
+    let raw = crate::gc_hook::try_gc_alloc_nursery_raw(PY_OBJECT_ARRAY_GC_TYPE_ID, payload);
     if !raw.is_null() {
         let block = raw as *mut ItemsBlock;
         unsafe { (*block).capacity = cap };

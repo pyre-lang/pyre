@@ -566,7 +566,7 @@ pub unsafe fn stamp_mapdict_layout_header(mut obj: PyObjectRef) {
 ///
 /// `dont_look_inside` — same residual-call rationale as
 /// [`instance_node_setdictvalue`]: `node_set_terminator` rebuilds through
-/// `copy_attr`/`plain_direct_read`, whose unboxed storage path
+/// `copy_attr`/`prim_direct_read`, whose unboxed storage path
 /// (`unerase_unboxed` raw `*mut Vec<i64>` array reads, mapdict.py) is
 /// not annotator-lowerable.
 ///
@@ -786,7 +786,7 @@ pub unsafe fn instance_node_deldictvalue(obj: PyObjectRef, name: &Wtf8) -> bool 
 ///
 /// `dont_look_inside` — same residual-call rationale as
 /// [`instance_node_getdictvalue`]: the node read path
-/// (`node_read` → `plain_direct_read` → `convert_to_boxed`) still has the
+/// (`node_read` → `prim_direct_read` → `convert_to_boxed`) still has the
 /// unported unboxed branch the annotator cannot lower.
 ///
 /// # Safety
@@ -1616,11 +1616,18 @@ unsafe fn direct_read<O: MapdictObject>(attr: MapRef, obj: &mut O) -> PyObjectRe
         unsafe { mapdict_pin_source_with(obj, &[attr as PyObjectRef]) };
     // Pin `attr` across `box_value`; reload before `attr_migrates_to_boxed` (`_direct_read`).
     let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
-    let w_res = unsafe {
-        plain_direct_read(
-            pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef,
-            obj,
-        )
+    let attr = pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef;
+    let owner = obj.mapdict_gc_owner();
+    // mapdict.py `AbstractAttribute.read` after `find_map_attr`: the same
+    // helpers `node_read_checked` uses. Runtime `isconstant` is false, so
+    // they take `_prim_direct_read`; the conversion tail below is
+    // `UnboxedPlainAttribute._direct_read`.
+    let w_res = if owner.is_null() {
+        unsafe { prim_direct_read(attr, obj) }
+    } else if unsafe { (*attr).is_unboxed_plain() } {
+        unsafe { attribute_read_unboxed(attr, owner) }
+    } else {
+        unsafe { attribute_read(attr, owner) }
     };
     // `_prim_direct_read` can box an unboxed value and collect, including
     // when the read does not need the migration below.
@@ -1654,7 +1661,7 @@ unsafe fn attr_migrates_to_boxed(attr: MapRef) -> bool {
 }
 
 /// [`direct_read`]'s migration half alone, for a caller that has already taken
-/// the value through `plain_direct_read` off the same node.
+/// the value through `prim_direct_read` off the same node.
 ///
 /// # Safety
 /// `attr` must point to a live `PlainAttribute`; `obj` to its live carrier.
@@ -2099,30 +2106,6 @@ pub unsafe fn load_attr_fast_path(
         return None;
     }
     Some((w_type, version_tag, map, p.storageindex, attr))
-}
-
-/// mapdict.py `AbstractAttribute.read`:
-///
-/// ```python
-/// if (jit.isconstant(attr) and jit.isconstant(obj) and not attr.ever_mutated):
-///     return attr._pure_direct_read(obj)
-/// else:
-///     return attr._direct_read(obj)
-/// ```
-///
-/// The `jit.isconstant(obj)` half is the caller's to answer — it holds the
-/// receiver operand.  `attr` is constant on every path that resolved it against
-/// a pinned map.  This answers the remaining half and hands back the
-/// `PlainAttribute` whose `ever_mutated?` quasi-immutable licenses the elidable
-/// read, so the caller can record the field before baking the value in.
-/// `None` means the attribute has been written or deleted since it was added
-/// and only `_direct_read` is sound.
-///
-/// # Safety
-/// `attr` must point to a live `PlainAttribute` map node.
-pub unsafe fn pure_direct_read_attr(attr: MapRef) -> Option<*const PlainAttribute> {
-    let p = unsafe { (*attr).as_plain() };
-    (!p.ever_mutated.get()).then_some(p as *const PlainAttribute)
 }
 
 /// A class attribute that `object.__getattribute__` returns unchanged:
@@ -4976,6 +4959,21 @@ unsafe fn unboxed_items<'a>(slot: PyObjectRef) -> &'a [i64] {
     }
 }
 
+/// mapdict.py `unerase_unboxed(...)[listindex]`. `typed_items_block_items_base`
+/// plus the index is `getarrayitem_gc` (`rptr.py` `rtype_getitem`). A slice
+/// `from_raw_parts` + index records `ArraylenGc` and an interior `RawLoadI`.
+///
+/// # Safety
+/// `slot` must have been produced by `erase_unboxed` and still be live;
+/// `listindex` must be in range of that block.
+unsafe fn unboxed_getitem(slot: PyObjectRef, listindex: usize) -> i64 {
+    unsafe {
+        let block = unerase_unboxed(slot);
+        let base = pyre_object::object_array::typed_items_block_items_base(block) as *const i64;
+        *base.add(listindex)
+    }
+}
+
 /// Mutable twin of [`unboxed_items`], for the same-type in-place update.
 ///
 /// # Safety
@@ -5006,8 +5004,8 @@ unsafe fn unbox_value(typ: UnboxType, w_value: PyObjectRef) -> i64 {
 fn box_value(typ: UnboxType, val: i64) -> PyObjectRef {
     match typ {
         UnboxType::Int => pyre_object::w_int_new(val),
-        // longlong2float (mapdict.py:584).
-        UnboxType::Float => pyre_object::w_float_new(f64::from_bits(val as u64)),
+        // longlong2float then `space.newfloat` (mapdict.py `_box`).
+        UnboxType::Float => pyre_object::newfloat(f64::from_bits(val as u64)),
     }
 }
 
@@ -5161,16 +5159,84 @@ unsafe fn value_has_unbox_type(typ: UnboxType, w_value: PyObjectRef) -> bool {
     }
 }
 
-/// mapdict.py `PlainAttribute._direct_read` / `_prim_direct_read` /
-/// `_pure_direct_read` have identical bodies; the `@jit.elidable`
-/// `_pure_direct_read` variant is applied when the read is JIT-wired.
-/// `unerase_item` is identity. For an `UnboxedPlainAttribute`,
+/// mapdict.py `PlainAttribute._pure_direct_read` (`@jit.elidable`).
+/// `unerase_item` is identity. Arguments are thin pointers so the
+/// `__majit_call_target_pure_direct_read` trampoline residualizes as
+/// `CALL_PURE` (`jtransform.py` / `pyjitpl.py` `do_residual_call`).
+///
+/// # Safety
+/// `attr` must point to a live boxed `PlainAttribute`; `obj` to its live carrier.
+#[majit_macros::elidable]
+pub unsafe fn pure_direct_read(attr: *const AbstractAttribute, obj: PyObjectRef) -> PyObjectRef {
+    let inst = unsafe { mapdict_carrier(obj) };
+    let p = unsafe { (*attr).as_plain() };
+    inst._mapdict_read_storage(p.storageindex)
+}
+
+/// mapdict.py `UnboxedPlainAttribute._pure_unboxed_read` (`@jit.elidable`).
+/// Boxing stays in the caller (`_pure_direct_read` = `_box(self._pure_unboxed_read(obj))`).
+///
+/// # Safety
+/// `attr` must point to a live `UnboxedPlainAttribute`; `obj` to its live carrier.
+#[majit_macros::elidable]
+pub unsafe fn pure_unboxed_read(attr: *const AbstractAttribute, obj: PyObjectRef) -> i64 {
+    let inst = unsafe { mapdict_carrier(obj) };
+    let u = unsafe { (*attr).as_unboxed_plain() };
+    let slot = inst._mapdict_read_storage(u.base.storageindex);
+    unsafe { unboxed_getitem(slot, u.listindex) }
+}
+
+/// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found a
+/// boxed `PlainAttribute`. The `jit.isconstant` tests, `_pure_direct_read`
+/// arm, and `_prim_direct_read` arm, monomorphised for the LOAD_ATTR boxed
+/// site (`PyObjectRef` / `MapdictCarrier`). Runtime `isconstant` is false,
+/// so the interpreter takes the prim arm; the annotator keeps both and
+/// `jtransform` rewrites the tests to `*_isconstant`.
+///
+/// # Safety
+/// `attr` must point to a live boxed `PlainAttribute`; `obj` to its live carrier.
+pub unsafe fn attribute_read(attr: MapRef, obj: PyObjectRef) -> PyObjectRef {
+    if majit_rlib::jit::isconstant(&attr)
+        && majit_rlib::jit::isconstant(&obj)
+        && !unsafe { (*attr).as_plain().ever_mutated.get() }
+    {
+        unsafe { pure_direct_read(attr, obj) }
+    } else {
+        let p = unsafe { (*attr).as_plain() };
+        unsafe { read_boxed_storage(obj, p.storageindex) }
+    }
+}
+
+/// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found an
+/// `UnboxedPlainAttribute`. `_pure_direct_read` is `_box(_pure_unboxed_read)`;
+/// `_prim_direct_read` boxes the longlong at `(storageindex, listindex)`.
+///
+/// # Safety
+/// `attr` must point to a live `UnboxedPlainAttribute`; `obj` to its live carrier.
+pub unsafe fn attribute_read_unboxed(attr: MapRef, obj: PyObjectRef) -> PyObjectRef {
+    if majit_rlib::jit::isconstant(&attr)
+        && majit_rlib::jit::isconstant(&obj)
+        && !unsafe { (*attr).as_plain().ever_mutated.get() }
+    {
+        let typ = unsafe { (*attr).as_unboxed_plain().typ };
+        box_value(typ, unsafe { pure_unboxed_read(attr, obj) })
+    } else {
+        let u = unsafe { (*attr).as_unboxed_plain() };
+        let inst = unsafe { mapdict_carrier(obj) };
+        let slot = inst._mapdict_read_storage(u.base.storageindex);
+        let raw = unsafe { unboxed_getitem(slot, u.listindex) };
+        box_value(u.typ, raw)
+    }
+}
+
+/// mapdict.py `PlainAttribute._prim_direct_read` /
+/// `UnboxedPlainAttribute._prim_direct_read`. For an `UnboxedPlainAttribute`,
 /// mapdict.py gives `_direct_read` the allow-unboxing conversion tail;
 /// pyre places that tail in `direct_read`.
 ///
 /// # Safety
 /// `attr` must point to a live `PlainAttribute` map node.
-pub unsafe fn plain_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyObjectRef {
+pub unsafe fn prim_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyObjectRef {
     if unsafe { (*attr).is_unboxed_plain() } {
         let u = unsafe { (*attr).as_unboxed_plain() };
         // `UnboxedPlainAttribute._prim_direct_read`: box the longlong at
@@ -5186,7 +5252,7 @@ pub unsafe fn plain_direct_read<O: MapdictObject>(attr: MapRef, obj: &O) -> PyOb
         // which `&mut` access permits there; here `&obj` stays pure.
         w_res
     } else {
-        // mapdict.py `PlainAttribute._pure_direct_read` — boxed value
+        // mapdict.py `PlainAttribute._prim_direct_read` — boxed value
         // straight out of the slot.
         let p = unsafe { (*attr).as_plain() };
         obj._mapdict_read_storage(p.storageindex)
@@ -5300,6 +5366,9 @@ pub unsafe fn node_read_converting<O: MapdictObject>(
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
     match unsafe { find_map_attr(self_node, name, attrkind) } {
+        // mapdict.py `AbstractAttribute.read` after `find_map_attr`. Same
+        // helpers as `node_read_checked`; the non-pure arm is `_direct_read`,
+        // whose unboxed conversion tail lives in `direct_read`.
         Some(attr) => Ok(Some(unsafe { direct_read(attr, obj) })),
         None => unsafe { terminator_read_checked((*self_node).terminator, obj, name, attrkind) },
     }
@@ -5317,12 +5386,20 @@ pub unsafe fn node_read_checked<O: MapdictObject>(
     attrkind: u16,
 ) -> Result<Option<PyObjectRef>, PyError> {
     match unsafe { find_map_attr(self_node, name, attrkind) } {
-        // The `jit.isconstant(attr) and jit.isconstant(obj) and not
-        // attr.ever_mutated` guard selects `_pure_direct_read`
-        // (mapdict.py). The PlainAttribute variants have the same body;
-        // UnboxedPlainAttribute._direct_read's conversion tail lives in
-        // `direct_read`.
-        Some(attr) => Ok(Some(unsafe { plain_direct_read(attr, obj) })),
+        // mapdict.py `AbstractAttribute.read` after `find_map_attr`. A live
+        // instance shares the boxed / unboxed helper with the jitted LOAD_ATTR
+        // walk; the transient `Object` carrier has no heap identity and keeps
+        // the generic prim read (`isconstant(obj)` is false for that carrier).
+        Some(attr) => {
+            let owner = obj.mapdict_gc_owner();
+            if owner.is_null() {
+                Ok(Some(unsafe { prim_direct_read(attr, obj) }))
+            } else if unsafe { (*attr).is_unboxed_plain() } {
+                Ok(Some(unsafe { attribute_read_unboxed(attr, owner) }))
+            } else {
+                Ok(Some(unsafe { attribute_read(attr, owner) }))
+            }
+        }
         None => unsafe { terminator_read_checked((*self_node).terminator, obj, name, attrkind) },
     }
 }
@@ -5331,10 +5408,10 @@ pub unsafe fn node_read_checked<O: MapdictObject>(
 
 /// `PlainAttribute._copy_attr` — read this attribute from `obj` and re-add
 /// it to the freshly built `new_obj`. The read is `_prim_direct_read` (the
-/// non-converting raw read); pyre's `plain_direct_read` performs exactly that
+/// non-converting raw read); pyre's `prim_direct_read` performs exactly that
 /// — boxing the longlong slot when the attribute is unboxed — and defers only
 /// the read-path lazy re-box (`_direct_read`'s allow-unboxing/convert
-/// distinction, see `plain_direct_read`), which is invisible to the copied
+/// distinction, see `prim_direct_read`), which is invisible to the copied
 /// value. False when `AbstractAttribute.add_attr` does not publish the
 /// attribute (`PlainAttribute._copy_attr` lets that exception propagate).
 ///
@@ -5362,7 +5439,7 @@ unsafe fn copy_attr<O: MapdictObject>(
     let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
     mapdict_apply_extra(new_obj, extra_new);
     let value_slot = pyre_object::gc_roots::pin_roots(&[unsafe {
-        plain_direct_read(
+        prim_direct_read(
             pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef,
             obj,
         )
@@ -5698,7 +5775,7 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
         if attrkind == DICT {
             // Move the DICT attribute into the materialised dict
             // (`dict_w[space.newtext(name)] = self._prim_direct_read(obj)`).
-            // `plain_direct_read` performs that prim read, boxing the slot
+            // `prim_direct_read` performs that prim read, boxing the slot
             // when the attribute is unboxed.
             //
             // The carrier the recursion returned holds every lower node's value
@@ -5709,7 +5786,7 @@ unsafe fn node_materialize_dict<O: MapdictObject>(
             let storage_slot = pyre_object::gc_roots::pin_roots(&new_obj.storage);
             let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
             let value_slot =
-                pyre_object::gc_roots::pin_roots(&[unsafe { plain_direct_read(self_node, obj) }]);
+                pyre_object::gc_roots::pin_roots(&[unsafe { prim_direct_read(self_node, obj) }]);
             let w_attr = pyre_object::unicodeobject::box_str_constant(&name);
             unsafe {
                 pyre_object::w_dict_store(
@@ -6455,7 +6532,7 @@ unsafe fn reorder_and_add<O: MapdictObject>(
                 let w_self_value = unsafe {
                     let obj = &mut *mapdict_reload_obj(obj_ptr, owner_slot);
                     mapdict_apply_extra(obj, extra);
-                    plain_direct_read(
+                    prim_direct_read(
                         pyre_object::gc_roots::shadow_stack_get(map_idx) as MapRef,
                         obj,
                     )
@@ -6869,7 +6946,7 @@ pub unsafe fn instance_node_dict_keys(obj: PyObjectRef) -> Vec<PyObjectRef> {
 /// `MapDictStrategy` values materialised (mapdict.py) — the DICT
 /// attribute values in insertion order. `dont_look_inside` (same rationale).
 ///
-/// Reads via `plain_direct_read` (the pure `_prim_direct_read`), intentionally
+/// Reads via `prim_direct_read` (the pure `_prim_direct_read`), intentionally
 /// omitting the `_direct_read` convert-on-read tail (mapdict.py). That
 /// tail is value-invisible — it returns the same box and only re-lays-out
 /// storage — and upstream performs it safely only because `MapDictIterator*`
@@ -6905,7 +6982,7 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
         let mut i: usize = 0;
         while i < node_count {
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let w_value = plain_direct_read(node, &inst);
+            let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             vals.push(w_value);
             i += 1;
@@ -6920,7 +6997,7 @@ pub unsafe fn instance_node_dict_values(obj: PyObjectRef) -> Vec<PyObjectRef> {
 /// `MapDictStrategy` items materialised (mapdict.py) — (str key,
 /// value) pairs in insertion order. `dont_look_inside` (same rationale).
 ///
-/// Uses the pure `plain_direct_read` and omits the `_direct_read` convert-on-
+/// Uses the pure `prim_direct_read` and omits the `_direct_read` convert-on-
 /// read tail for the same reason as [`instance_node_dict_values`].
 ///
 /// # Safety
@@ -6952,7 +7029,7 @@ pub unsafe fn instance_node_dict_items(obj: PyObjectRef) -> Vec<(PyObjectRef, Py
             let name = (*node).as_plain().name.clone();
             let w_key = pyre_object::unicodeobject::box_str_constant(&name);
             let node = pyre_object::gc_roots::shadow_stack_get(node_base + i) as MapRef;
-            let w_value = plain_direct_read(node, &inst);
+            let w_value = prim_direct_read(node, &inst);
             let w_value = roots.pin_root(w_value);
             out.push((w_key, w_value));
             i += 1;
@@ -6980,7 +7057,7 @@ unsafe fn mapdict_strategy_unerase(w_dict: PyObjectRef) -> PyObjectRef {
 /// install a fresh ObjectDictStrategy r_dict over the dict, then materialise the
 /// instance's DICT attributes into it (the map devolves to its paired
 /// DevolvedDictTerminator). `dont_look_inside` keeps the residual boundary like
-/// `instance_node_*`: `materialize_dict` reaches `plain_direct_read`, whose
+/// `instance_node_*`: `materialize_dict` reaches `prim_direct_read`, whose
 /// unboxed branch (Slice D) the annotator cannot lower; the boundary lets the
 /// callers (`getitem`/`setitem`/`delitem` non-str arms) stay lowerable.
 ///
@@ -7373,7 +7450,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
         // `setitem` stores the full name (mapdict.py), so a lone surrogate
         // is a node here and has no `&str` form. The `node_search` hit makes
         // the value-present arm explicit: `node_read` would return
-        // `Some(plain_direct_read(curr, inst))` (mapdict.py).
+        // `Some(prim_direct_read(curr, inst))` (mapdict.py).
         //
         // Box the key before the read's conversion tail runs: `key` borrows the
         // map node, and the migration below replaces the instance's map.
@@ -7386,8 +7463,8 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
         let key_slot =
             pyre_object::gc_roots::pin_roots(&[pyre_object::unicodeobject::box_str_constant(key)]);
         let inst = mapdict_carrier(pyre_object::gc_roots::shadow_stack_get(obj_slot));
-        let value_slot = pyre_object::gc_roots::pin_roots(&[plain_direct_read(curr, &inst)]);
-        // `plain_direct_read` is only `_prim_direct_read` (mapdict.py).
+        let value_slot = pyre_object::gc_roots::pin_roots(&[prim_direct_read(curr, &inst)]);
+        // `prim_direct_read` is only `_prim_direct_read` (mapdict.py).
         // The read still owes `_direct_read`'s tail (mapdict.py): an
         // unboxed attribute whose terminator has stopped allowing unboxing
         // converts the whole instance to boxed storage. `getdictvalue` pairs
@@ -7469,7 +7546,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
             let Some(node) = nodes.get(index).copied() else {
                 return pyre_object::PY_NULL;
             };
-            plain_direct_read(node, &inst)
+            prim_direct_read(node, &inst)
         })
     }
 
@@ -7494,7 +7571,7 @@ impl pyre_object::dictmultiobject::DictStrategy for MapDictStrategy {
             let mut curr = node_search(inst._get_mapdict_map(), DICT);
             while let Some(node) = curr {
                 let w_key = pyre_object::unicodeobject::box_str_constant(&(*node).as_plain().name);
-                let w_value = plain_direct_read(node, &inst);
+                let w_value = prim_direct_read(node, &inst);
                 let w_value = roots.pin_root(w_value);
                 items.push((w_key, w_value));
                 curr = node_search((*node).as_plain().back, DICT);
@@ -7687,9 +7764,9 @@ pub unsafe fn instance_walk_boxed_storage(obj: PyObjectRef, f: &mut dyn FnMut(*m
 /// `#[pyre_class(..., user_layout)]` subclass carries that prefix on its
 /// `_getusercls` layout (`typedef.py`), not on the builtin base.
 ///
-/// `storage` is a GC-managed leaf block (`W_MAPDICT_STORAGE_GC_TYPE_ID`,
+/// `storage` is a GC-managed `ItemsBlock` (`PY_OBJECT_ARRAY_GC_TYPE_ID`,
 /// nursery-born by `alloc_mapdict_storage_block`), so the collector reaches
-/// its slots only through this trace:
+/// its slots through this trace and through the block's own array walk:
 /// [`instance_walk_boxed_storage`] forwards the `storage` reference itself and
 /// then every slot in `0..capacity` in place.  It consults no map — an
 /// unboxed longlong attribute stores the erased `GC_INT_ARRAY` block

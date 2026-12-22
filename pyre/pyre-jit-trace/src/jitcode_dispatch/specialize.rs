@@ -1867,7 +1867,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
     name: &str,
     dst: usize,
     dst_bank: char,
-) -> Result<Option<()>, DispatchError> {
+) -> Result<Option<DispatchOutcome>, DispatchError> {
     use pyre_interpreter::pyframe::PyFrame;
 
     if !ctx.is_authoritative_executor || dst_bank != 'r' {
@@ -1992,7 +1992,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             )),
         );
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, proxy)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
     if name == "f_lasti"
         && unsafe { (*concrete_obj).ob_type } == &pyre_interpreter::pyframe::FRAME_TYPE
@@ -2001,7 +2001,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         })?
         .is_some()
     {
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
     let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
     if name == "f_lineno"
@@ -2011,7 +2011,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         })?
         .is_some()
     {
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
     // `mapdict.py` resolution, returning the fold ingredients (the
     // read is left to the caller so it can be folded to a guarded inline read).
@@ -2028,40 +2028,22 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             .map(|p| p as pyre_interpreter::objspace::std::mapdict::MapRef)
             .unwrap_or(attr);
 
-        // mapdict.py `PlainAttribute._pure_direct_read`, the `@jit.elidable`
-        // read `AbstractAttribute.read` picks when the attribute has never been
-        // written since it was added and both it and the receiver are green.
-        // Without it the two loads below stay in the trace and are carried
-        // around the loop as label arguments; the elidable read answers from
-        // the recorded value under the `ever_mutated?` quasi-immutable alone,
-        // which `write` and `delete` both set and whose sweep invalidates the
-        // trace.
-        if obj.is_constant()
-            && let Some(()) = spec_gate(SpecFold::LoadAttrPureRead, || {
-                let Some(plain) = (unsafe {
-                    pyre_interpreter::objspace::std::mapdict::pure_direct_read_attr(attr)
-                }) else {
-                    return Ok(None);
-                };
-                walker_pin_plain_ever_mutated(ctx, op_pc, plain)?;
-                // The shape guard and the quasi-immutable pin can minor-collect.
-                // `concrete_obj` is a copy of the receiver box.
-                let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
-                let w_value = unsafe {
-                    pyre_interpreter::objspace::std::mapdict::read_boxed_storage(
-                        concrete_obj,
-                        storageindex,
-                    )
-                };
-                // The same forwarding the class-attribute arm below relies on:
-                // `remove_constptrs_in` rewrites the recorded `ConstPtr` to a
-                // `LoadFromGcTable` at emit, so a nursery value folds too.
-                let value = ctx.trace_ctx.const_ref(w_value as i64);
-                write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-                Ok(Some(()))
-            })?
-        {
-            return Ok(Some(()));
+        // mapdict.py `AbstractAttribute.read` for the already-found boxed
+        // attribute. `jit.isconstant` / `_pure_direct_read` / `_prim_direct_read`
+        // live in the interpreter body; a decline keeps the three-load prim below.
+        let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
+        if let Some(outcome) = try_walker_orthodox_attribute_read(
+            ctx,
+            op_pc,
+            attr_const,
+            attr,
+            obj,
+            concrete_obj,
+            dst,
+            dst_bank,
+            &ATTRIBUTE_READ_DESCENT,
+        )? {
+            return Ok(Some(outcome));
         }
 
         // getfield_gc_r(obj, storage) + getarrayitem_gc_r(block, C_storageindex):
@@ -2077,7 +2059,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let idx_const = ctx.trace_ctx.const_int(storageindex as i64);
         let value = crate::state::trace_mapdict_storage_getitem(ctx.trace_ctx, block, idx_const);
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
 
     // `object.__class__` is a data descriptor, so the slot fold above
@@ -2092,7 +2074,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let _shape =
             walker_guard_mapdict_instance_shape(ctx, op_pc, obj, concrete_obj, w_type, map)?;
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
 
     // Class attribute that object.__getattribute__ returns unchanged
@@ -2116,7 +2098,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         let _shape =
             walker_guard_mapdict_instance_shape(ctx, op_pc, obj, concrete_obj, w_type, map)?;
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
 
     if let Some(walk_field) = traceback_walk_field(concrete_obj, name) {
@@ -2129,7 +2111,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             dst,
             dst_bank,
         )? {
-            return Ok(Some(()));
+            return Ok(Some(DispatchOutcome::Continue));
         }
     }
 
@@ -2264,7 +2246,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             }
         };
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
 
     let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
@@ -2435,7 +2417,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             raw_value
         };
         write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, value)?;
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
 
     // Module attribute (`math.sqrt`): the receiver is an exact module and the
@@ -2496,7 +2478,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
                             // still owes the load.
                             return Ok(None);
                         }
-                        return Ok(Some(()));
+                        return Ok(Some(DispatchOutcome::Continue));
                     }
                 }
             }
@@ -2527,21 +2509,23 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         .map(|p| p as pyre_interpreter::objspace::std::mapdict::MapRef)
         .unwrap_or(attr);
 
-    // mapdict.py `UnboxedPlainAttribute._pure_direct_read`:
-    // `self._box(self._pure_unboxed_read(obj))` — only the raw longlong read is
-    // `@jit.elidable`, and the boxing stays visible to the trace, so an
-    // immediate numeric consumer still unwraps the constant. Taken when the
-    // attribute has never been written since it was added and the receiver is
-    // green, under the `ever_mutated?` quasi-immutable the elidable read owes.
-    let pure_raw = if obj.is_constant() {
-        spec_gate(SpecFold::LoadAttrPureRead, || {
-            Ok::<_, DispatchError>(unsafe {
-                pyre_interpreter::objspace::std::mapdict::pure_direct_read_attr(attr)
-            })
-        })?
-    } else {
-        None
-    };
+    // mapdict.py `AbstractAttribute.read` for the already-found unboxed
+    // attribute. `jit.isconstant` / `_pure_direct_read` / `_prim_direct_read`
+    // live in the interpreter body; a decline keeps the three-load prim below.
+    let concrete_obj = live_box_ref(ctx, obj, concrete_obj);
+    if let Some(outcome) = try_walker_orthodox_attribute_read(
+        ctx,
+        op_pc,
+        attr_const,
+        attr,
+        obj,
+        concrete_obj,
+        dst,
+        dst_bank,
+        &ATTRIBUTE_READ_UNBOXED_DESCENT,
+    )? {
+        return Ok(Some(outcome));
+    }
 
     // `_prim_direct_read` (mapdict.py) as the three loads it is: the
     // instance's storage block, the slot holding this attribute's raw list,
@@ -2563,33 +2547,19 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
             listindex,
         )
     };
-    let raw_read = |ctx: &mut WalkContext<'_, '_, Sym>| -> Result<OpRef, DispatchError> {
-        if let Some(plain) = pure_raw {
-            walker_pin_plain_ever_mutated(ctx, op_pc, plain)?;
-            return Ok(match unbox_type {
-                pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-                    ctx.trace_ctx.const_int(live)
-                }
-                pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
-                    ctx.trace_ctx.const_float(live)
-                }
-            });
+    let block = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, obj, unsafe {
+        crate::descr::mapdict_storage_descr(concrete_obj)
+    });
+    let slot =
+        crate::state::trace_mapdict_storage_getitem(ctx.trace_ctx, block, storageindex_const);
+    let raw = match unbox_type {
+        pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
+            crate::state::trace_int_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
         }
-        let block = crate::state::opimpl_getfield_gc_r(ctx.trace_ctx, obj, unsafe {
-            crate::descr::mapdict_storage_descr(concrete_obj)
-        });
-        let slot =
-            crate::state::trace_mapdict_storage_getitem(ctx.trace_ctx, block, storageindex_const);
-        Ok(match unbox_type {
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
-                crate::state::trace_int_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
-            }
-            pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
-                crate::state::trace_float_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
-            }
-        })
+        pyre_interpreter::objspace::std::mapdict::UnboxType::Float => {
+            crate::state::trace_float_block_getitem_value(ctx.trace_ctx, slot, listindex_const)
+        }
     };
-    let raw = raw_read(ctx)?;
     let boxed = match unbox_type {
         pyre_interpreter::objspace::std::mapdict::UnboxType::Int => {
             ctx.trace_ctx
@@ -2620,7 +2590,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
         }
     };
     write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, boxed)?;
-    Ok(Some(()))
+    Ok(Some(DispatchOutcome::Continue))
 }
 
 /// The receiver-layout-specific half of the LOAD_METHOD fold: which field the
@@ -5410,7 +5380,7 @@ pub(crate) fn try_walker_specialize_store_attr<Sym: WalkSym>(
                 let list_block_value = match ctx.trace_ctx.array_sanity_load(
                     storage_ptr,
                     add.storageindex as i64,
-                    &crate::state::mapdict_storage_gcarray_descr(),
+                    &crate::state::pyobject_gcarray_descr(),
                     majit_ir::Type::Ref,
                 ) {
                     Some(majit_ir::Value::Ref(r)) if !r.is_null() => majit_ir::Value::Ref(r),
@@ -7172,6 +7142,64 @@ const GETITEM_SLOT_DESCENT: HelperDescent = HelperDescent {
     path: "pyre_interpreter::baseobjspace::getitem_slot",
     decline_tag: "GETITEM-SLOT-SUBWALK",
 };
+
+/// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found a
+/// boxed `PlainAttribute`. Seeded in `helper_graphs` because
+/// `instance_node_getdictvalue` is `dont_look_inside` and the portal residual
+/// never names this body.
+const ATTRIBUTE_READ_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::objspace::std::mapdict::attribute_read",
+    decline_tag: "ATTRIBUTE-READ-SUBWALK",
+};
+
+/// mapdict.py `AbstractAttribute.read` after `find_map_attr` has found an
+/// `UnboxedPlainAttribute`. Seeded next to [`ATTRIBUTE_READ_DESCENT`].
+const ATTRIBUTE_READ_UNBOXED_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::objspace::std::mapdict::attribute_read_unboxed",
+    decline_tag: "ATTRIBUTE-READ-UNBOXED-SUBWALK",
+};
+
+/// Walk `attribute_read` / `attribute_read_unboxed` for a LOAD_ATTR site that
+/// already resolved `attr`. `None` is a missing body or an unfinished walk
+/// whose IR was cut (`run_prepared_orthodox_descent`); the caller keeps the
+/// three-load `_prim_direct_read`. `Continue` is a dest-written `SubReturn`.
+/// `SubRaise` is `MetaInterp.finishframe_exception` and stays the CALL
+/// outcome. Any other recorded outcome is `UnexpectedVoidSubReturn`.
+///
+/// Dest-write (`resume_residual_caller_by_dest_write` /
+/// `inline_call.rs` `pending_subreturn`) is the GETITEM slot shape: the
+/// helper return is the LOAD_ATTR result. Inside the helper, `jit.isconstant`
+/// (`pyjitpl.py` `_opimpl_isconstant`) selects the elidable, residualized
+/// as `CALL_PURE` (`record_result_of_call_pure` / `optimizeopt/pure.py`),
+/// and `ever_mutated?` as `record_quasiimmut_field` (`jtransform.py`
+/// `_handle_quasi_immut`). The walker does not pick the arm.
+#[allow(clippy::too_many_arguments)]
+fn try_walker_orthodox_attribute_read<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    attr_op: OpRef,
+    attr: pyre_interpreter::objspace::std::mapdict::MapRef,
+    obj: OpRef,
+    concrete_obj: pyre_object::PyObjectRef,
+    dst: usize,
+    dst_bank: char,
+    descent: &HelperDescent,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let walked = try_walker_orthodox_descent(
+        ctx,
+        op_pc,
+        &[],
+        &[
+            (attr_op, attr as usize as pyre_object::PyObjectRef),
+            (obj, concrete_obj),
+        ],
+        &[],
+        dst,
+        dst_bank,
+        descent,
+    )?;
+    orthodox_descent_unit(ctx, op_pc, walked, None)
+}
 
 /// `argument.py` `_match_signature` `space.newdict(kwargs=True)` —
 /// `dictmultiobject.py allocate_and_init_instance` kwargs branch.
@@ -11670,7 +11698,7 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
     op: &DecodedOp,
     r_args: &[OpRef],
     dst: usize,
-) -> Result<Option<()>, DispatchError> {
+) -> Result<Option<DispatchOutcome>, DispatchError> {
     // Plain `bh_call_fn(callable, PY_NULL, obj, name)` shape only; the
     // three-argument form arrives one operand longer and declines here.
     let Some((concrete_callable, [concrete_obj, concrete_name])) =
@@ -11767,7 +11795,7 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
             'r',
             None,
         )? {
-            Some(()) => return Ok(Some(())),
+            Some(()) => return Ok(Some(DispatchOutcome::Continue)),
             None => {
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
                 return Ok(None);
@@ -11785,16 +11813,18 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
     // the residual the caller falls through to recomputes the lookup from the
     // unguarded operands.
     if try_walker_orthodox_frame_f_back(ctx, op.pc, r_args[2], name, dst, 'r')?.is_some() {
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
     if try_walker_orthodox_frame_f_code(ctx, op.pc, r_args[2], name, dst, 'r')?.is_some() {
-        return Ok(Some(()));
+        return Ok(Some(DispatchOutcome::Continue));
     }
-    if (try_walker_specialize_load_attr(ctx, op.pc, r_args[2], name, dst, 'r')?).is_none() {
-        ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-        return Ok(None);
+    match try_walker_specialize_load_attr(ctx, op.pc, r_args[2], name, dst, 'r')? {
+        None => {
+            ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
+            Ok(None)
+        }
+        Some(outcome) => Ok(Some(outcome)),
     }
-    Ok(Some(()))
 }
 
 /// Descend `functional.py W_Range.descr_new` for an exact `range(...)`

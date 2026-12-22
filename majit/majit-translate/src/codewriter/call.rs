@@ -39017,6 +39017,7 @@ mod tests {
         let key = origin.canonical_key();
         let catalog = vec![crate::residual_shim::LlbcFnCatalogEntry {
             args_pack_instance_bits: Vec::new(),
+            borrows_a_word: false,
             ret_lacks_instance_word: false,
             path: key.clone(),
             lookup_path: key.clone(),

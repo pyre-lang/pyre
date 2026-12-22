@@ -565,7 +565,11 @@ fn build_semantic_program_via_active_frontend(
                     use_target_declarations,
                     &gc_struct_ids,
                 );
-                collect_identity_borrow_adt_paths(&llbc, &mut identity_borrow_adt_paths);
+                collect_identity_borrow_adt_paths(
+                    &llbc,
+                    &gc_struct_ids,
+                    &mut identity_borrow_adt_paths,
+                );
                 collect_fat_layout_adt_paths(&llbc, &gc_struct_ids, &mut fat_layout_adt_paths);
                 // Stub FUNC.RESULT is computed after intern-row harvest
                 // inside `lower_prelinked_crate` so the classifier reads
@@ -2915,7 +2919,9 @@ fn ty_shape_from_ref(
     if sized {
         // One `Ref` peel: `*const T` stays an address (`ty_shape_from_raw_ptr`).
         let inner_shape = ty_shape_from_json_with_gc(Some(inner), llbc, depth + 1, gc_struct_ids);
-        if let Some(path) = identity_borrow_pointee_adt_path(inner, &inner_shape, llbc) {
+        if let Some(path) =
+            identity_borrow_pointee_adt_path(inner, &inner_shape, llbc, gc_struct_ids)
+        {
             return pipeline::TyShape::BorrowedScalarAdt { mutable, path };
         }
         return pipeline::TyShape::Ref {
@@ -3077,10 +3083,11 @@ fn identity_borrow_instance_arg_path(
 #[cfg(feature = "mir-frontend")]
 fn collect_identity_borrow_adt_paths(
     llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     out: &mut std::collections::BTreeSet<String>,
 ) {
     for td in llbc.iter_type_decls() {
-        if let Some(path) = identity_borrow_adt_decl_path(td, llbc) {
+        if let Some(path) = identity_borrow_adt_decl_path(td, llbc, gc_struct_ids) {
             out.insert(path);
         }
     }
@@ -3105,16 +3112,18 @@ fn collect_fat_layout_adt_paths(
 
 /// `T` of `&T` / `&mut T` when the front end lowers that borrow as identity
 /// on T's payload word. Reuses `is_root_scope_class_root`,
-/// `type_decl_is_fieldless_enum`, `transparent_scalar_inner_value_for_path`,
-/// and `transparent_nonzst_field`. Publication has no `tombstoned` /
-/// `gc_struct_ids`; a RawPtr unique field is the transparent GC-pointer
-/// wrapper, while a handle that interns as its own class stores NonNull/Adt
+/// `type_decl_is_fieldless_enum`, `type_decl_borrow_is_its_integer`,
+/// `transparent_scalar_inner_value_for_path`, and
+/// `transparent_nonzst_field`. Publication has no `tombstoned`; a RawPtr
+/// unique field is the transparent GC-pointer wrapper, while a handle that
+/// interns as its own class stores NonNull/Adt
 /// (`transparent_deref_target_class`).
 #[cfg(feature = "mir-frontend")]
 fn identity_borrow_pointee_adt_path(
     inner: &serde_json::Value,
     inner_shape: &pipeline::TyShape,
     llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> Option<String> {
     let pipeline::TyShape::Adt { path, .. } = inner_shape else {
         return None;
@@ -3125,13 +3134,14 @@ fn identity_borrow_pointee_adt_path(
     if crate::front::mir::is_root_scope_class_root(path) {
         return Some(path.clone());
     }
-    identity_borrow_adt_decl_path(json_adt_type_decl(inner, llbc)?, llbc)
+    identity_borrow_adt_decl_path(json_adt_type_decl(inner, llbc)?, llbc, gc_struct_ids)
 }
 
 #[cfg(feature = "mir-frontend")]
 fn identity_borrow_adt_decl_path(
     decl: &majit_charon_reader::ullbc::TypeDecl,
     llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> Option<String> {
     let path = decl.item_meta.name_path();
     if crate::front::mir::frame_anchor::is_anchor_path(&path) {
@@ -3140,7 +3150,9 @@ fn identity_borrow_adt_decl_path(
     if crate::front::mir::is_root_scope_class_root(&path) {
         return Some(path);
     }
-    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc) {
+    if crate::front::mir::type_decl_is_fieldless_enum(decl, llbc)
+        || crate::front::mir::type_decl_borrow_is_its_integer(decl, llbc, gc_struct_ids)
+    {
         return Some(path);
     }
     if crate::front::mir::transparent_scalar_inner_value_for_path(&path, llbc).is_some() {
@@ -3949,6 +3961,41 @@ mod ty_shape_tests {
         .. } if path == "Wtf8" && args.is_empty()
                    )
                ));
+    }
+
+    /// `rint.py` `IntegerRepr` has no field: the graph of a `Hasher` method
+    /// receives the hash value, so its adapter rebuilds the hasher from that
+    /// word instead of reading an address out of it.
+    #[test]
+    fn a_hasher_receiver_is_its_payload_word() {
+        let llbc =
+            majit_charon_reader::Llbc::load(crate::runtime_names::artifacts::OBJECT_ULLBC).unwrap();
+        let no_gc = std::collections::HashSet::new();
+        let copy_owners = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for fd in llbc.iter_fun_decls() {
+            let path = fd.item_meta.name_path();
+            let Some(method) = ["finish", "write_i64"]
+                .into_iter()
+                .find(|method| path == format!("pyre_object::dictmultiobject::<Impl>::{method}"))
+            else {
+                continue;
+            };
+            let decl = super::symbolic_target_decl_from(fd, &llbc, &copy_owners, &no_gc);
+            let TyShape::BorrowedScalarAdt { mutable, path } = &decl.inputs[0] else {
+                panic!("{path}: {:?}", decl.inputs[0]);
+            };
+            assert_eq!(*mutable, method == "write_i64", "{path}::{method}");
+            seen.insert(format!("{path}::{method}"));
+        }
+        let expected = ["IntKeyHasher", "ObjectKeyHasher", "StrKeyHasher"]
+            .into_iter()
+            .flat_map(|hasher| {
+                ["finish", "write_i64"]
+                    .map(|method| format!("pyre_object::dictmultiobject::{hasher}::{method}"))
+            })
+            .collect();
+        assert_eq!(seen, expected);
     }
 
     #[test]

@@ -412,7 +412,7 @@ fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         "{exclusive_src}"
     );
     assert!(
-        shared_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+        shared_src.contains("transmute_copy::<i64, crate::gc_roots::RootScope>(&__w)"),
         "{shared_src}"
     );
     assert!(shared_src.contains("&__scalar_0"), "{shared_src}");
@@ -421,7 +421,7 @@ fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         "{shared_src}"
     );
     assert!(
-        exclusive_src.contains("transmute_copy::<usize, crate::gc_roots::RootScope>(&__w)"),
+        exclusive_src.contains("transmute_copy::<i64, crate::gc_roots::RootScope>(&__w)"),
         "{exclusive_src}"
     );
     assert!(exclusive_src.contains("&mut __scalar_0"), "{exclusive_src}");

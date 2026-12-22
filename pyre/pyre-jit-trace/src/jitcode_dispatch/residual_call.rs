@@ -13092,12 +13092,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && spec_gate(SpecFold::BuiltinGetattr, || {
+        && let Some(outcome) = spec_gate(SpecFold::BuiltinGetattr, || {
             try_walker_specialize_builtin_getattr(ctx, code, op, &r_args, dst)
         })?
-        .is_some()
     {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
+        return Ok((outcome, op.next_pc));
     }
 
     // An exact `range(...)` records `W_Range.descr_new` (`RANGE_NEW_*_DESCENT`)
@@ -14171,14 +14170,13 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     return Ok(inlined);
                 }
                 if let Some(attr_name) = attr_name.as_deref()
-                    && spec_gate(SpecFold::LoadAttr, || {
+                    && let Some(outcome) = spec_gate(SpecFold::LoadAttr, || {
                         try_walker_specialize_load_attr(
                             ctx, op.pc, obj_opref, attr_name, dst, dst_bank,
                         )
                     })?
-                    .is_some()
                 {
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
+                    return Ok((outcome, op.next_pc));
                 }
                 // `complexobject.py complexwprop`: `real` / `imag` box the
                 // lane with `space.newfloat`. Descend that getter here.

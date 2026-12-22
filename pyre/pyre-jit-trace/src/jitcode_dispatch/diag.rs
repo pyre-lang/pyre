@@ -354,7 +354,6 @@ spec_folds! {
     ExceptionReduce      => ("exception_reduce",         "residual_call", "-"),
     StoreAttrDirect      => ("store_attr_direct",        "residual_call", "-"),
     LoadAttr             => ("load_attr",                "residual_call", "-"),
-    LoadAttrPureRead     => ("load_attr_pure_read",      "specialize",    "load_attr"),
     LoadTypeAttr         => ("load_type_attr",           "residual_call", "-"),
     LoadMethodAttr       => ("load_method_attr",         "residual_call", "-"),
     LoadClassmethodAttr  => ("load_classmethod_attr",    "residual_call", "-"),

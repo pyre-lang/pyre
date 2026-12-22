@@ -1006,6 +1006,25 @@ fn real_main() {
                     "dictmultiobject",
                     "newdict_empty",
                 ]),
+                // `mapdict.py AbstractAttribute.read` after `find_map_attr`.
+                // `instance_node_getdictvalue` is `dont_look_inside`, so the
+                // portal residual never names this split. LOAD_ATTR descends
+                // it by path (`specialize.rs ATTRIBUTE_READ_DESCENT` /
+                // `ATTRIBUTE_READ_UNBOXED_DESCENT`).
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "std",
+                    "mapdict",
+                    "attribute_read",
+                ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "objspace",
+                    "std",
+                    "mapdict",
+                    "attribute_read_unboxed",
+                ]),
                 // The handler landing's `inline_call` target
                 // (`codewriter.rs emit_exc_cell_w_value_inline_call`): the
                 // landing's `operr.normalize_exception(space)` push in

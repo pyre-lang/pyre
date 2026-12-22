@@ -51,7 +51,7 @@ crate::mapdict_mixin_access! {
 
 /// User-subclass big-int layout. Appended after the closed ids, ahead of
 /// the target-gated tail (`build_gc`).
-pub const W_LONG_USER_GC_TYPE_ID: u32 = 200;
+pub const W_LONG_USER_GC_TYPE_ID: u32 = 199;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_LongObjectUser`.
 pub static W_LONG_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_LONG_USER_GC_TYPE_ID);

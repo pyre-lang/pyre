@@ -55,9 +55,9 @@ pub const W_INT_GC_TYPE_ID: u32 = 1;
 pub static W_INT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_INT_GC_TYPE_ID);
 /// User-subclass int layout (`typedef.py` `_getusercls`). Unconditional,
-/// so its tid sits with the other closed ids (159) ahead of the
+/// so its tid sits with the other closed ids (158) ahead of the
 /// target-gated tail.
-pub const W_INT_USER_GC_TYPE_ID: u32 = 159;
+pub const W_INT_USER_GC_TYPE_ID: u32 = 158;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `W_IntObjectUser`.
 pub static W_INT_USER_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
     crate::lltype::TypeIdCell::with(W_INT_USER_GC_TYPE_ID);
@@ -675,7 +675,7 @@ mod tests {
         // `W_IntObject` and the id that `pyre-jit/src/eval.rs`
         // asserts at JitDriver init. See `descr.rs` re-export.
         assert_eq!(W_INT_GC_TYPE_ID, 1);
-        assert_eq!(W_INT_USER_GC_TYPE_ID, 159);
+        assert_eq!(W_INT_USER_GC_TYPE_ID, 158);
     }
 
     /// `intobject.py _bit_count` parity — verifies the popcount

@@ -7515,6 +7515,29 @@ fn residual_call_in_opcodes(ops: &[majit_ir::OpCode]) -> bool {
     })
 }
 
+/// Install a portal JitCode whose whole body is one `-live-` at jit pc 0,
+/// mapped to Python pc 0. A helper descent from pc 0 resumes its guards
+/// there (`collapsed_resume_marker_for_helper`).
+fn install_single_live_jitcode(name: &str, w_code: *const ()) -> *const crate::state::JitCode {
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code: vec![crate::state::op_live(), 0, 0],
+        startpoints: Some([0_usize].into_iter().collect()),
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = 1;
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(0, 0)];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(0, 0)];
+    pyjit.metadata.resume_marker_marker_by_jit_pc = vec![(0, Some(0))];
+    // `install_jitcode_for` keys on the owner PyCode (`pyframe.py`
+    // `self.pycode`).
+    crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode
+}
+
 fn with_unarmed_call_trace_walk<R>(
     run: impl FnOnce(
         &mut WalkContext<'_, '_, crate::state::PyreSym>,
@@ -7551,25 +7574,8 @@ fn with_unarmed_call_trace_walk<R>(
         );
     }
 
-    let runtime_jc = majit_metainterp::jitcode::JitCode::new("unarmed_call_trace_entry");
-    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-        code: vec![crate::state::op_live(), 0, 0],
-        startpoints: Some([0_usize].into_iter().collect()),
-        ..Default::default()
-    });
-    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
-    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
-    pyjit.metadata.is_drained = true;
-    pyjit.metadata.n_py_instrs = 1;
-    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(0, 0)];
-    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(0, 0)];
-    pyjit.metadata.resume_marker_marker_by_jit_pc = vec![(0, Some(0))];
-    // `install_jitcode_for` keys on the owner PyCode (`pyframe.py`
-    // `self.pycode`).
-    let installed = crate::state::install_jitcode_for(
-        unsafe { (*frame_ptr).pycode },
-        std::sync::Arc::new(pyjit),
-    ) as *const crate::state::JitCode;
+    let installed =
+        install_single_live_jitcode("unarmed_call_trace_entry", unsafe { (*frame_ptr).pycode });
 
     let outer_index = test_outer_resume_jitcode_index();
     let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
@@ -12093,6 +12099,50 @@ fn with_authoritative_hint_walk<R>(
     concrete_r: &mut [ConcreteValue],
     run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>) -> R,
 ) -> R {
+    with_authoritative_mode_walk(tc, test_fbw_mode(), regs_r, concrete_r, run)
+}
+
+/// [`with_authoritative_hint_walk`] under a portal `snapshot_sym` with an
+/// installed JitCode, which `prepare_orthodox_descent_with_return` needs
+/// before it walks a helper body.
+///
+/// The helper body runs for real: `opimpl_goto_if_not` branches on loaded
+/// field values, so the walk also installs a cpu whose `bh_getfield_gc_*`
+/// read live memory. `new_block` is what its `bh_new_with_vtable` returns.
+fn with_authoritative_descent_walk<R>(
+    tc: &mut TraceCtx,
+    new_block: pyre_object::PyObjectRef,
+    regs_r: &mut [OpRef],
+    concrete_r: &mut [ConcreteValue],
+    run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>) -> R,
+) -> R {
+    use crate::state::PyreSym;
+    use pyre_interpreter::{compile_exec, w_code_new};
+
+    let _pair = crate::state::ensure_trace_test_driver();
+    let code = compile_exec("None").expect("test code should compile");
+    let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
+    let mut snapshot_sym = PyreSym::new_uninit(OpRef::input_arg_ref(0));
+    snapshot_sym.jitcode = install_single_live_jitcode("authoritative_descent_portal", w_code);
+    let mut mode = test_fbw_mode();
+    mode.snapshot_sym = &snapshot_sym;
+    let cpu = AllocTestCpu {
+        block: new_block as i64,
+    };
+    tc.set_cpu(Some(&cpu));
+    let result = with_authoritative_mode_walk(tc, mode, regs_r, concrete_r, run);
+    tc.set_cpu(None);
+    std::hint::black_box(&mut snapshot_sym);
+    result
+}
+
+fn with_authoritative_mode_walk<R>(
+    tc: &mut TraceCtx,
+    fbw_mode: FbwWalkMode<crate::state::PyreSym>,
+    regs_r: &mut [OpRef],
+    concrete_r: &mut [ConcreteValue],
+    run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>) -> R,
+) -> R {
     let regs_i: [OpRef; 0] = [];
     let mut concrete_i: [ConcreteValue; 0] = [];
     let regs_f: [OpRef; 0] = [];
@@ -12107,7 +12157,7 @@ fn with_authoritative_hint_walk<R>(
             ..Default::default()
         }),
         inline_callee_consts: None,
-        fbw_mode: test_fbw_mode(),
+        fbw_mode,
         session: &session,
         registers_r: &RegisterBank::new(regs_r.iter().copied()),
         registers_i: &RegisterBank::new(regs_i.iter().copied()),
@@ -15347,18 +15397,23 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
     let _clear_plan = ClearMapdictShapeForward;
 
     let mut tc = fresh_trace_ctx();
-    // A ConstPtr receiver takes `UnboxedPlainAttribute._pure_direct_read`,
-    // which pins `ever_mutated?` on the attribute node. That node is the
-    // unboxed map; intern it before the guard so the hook can rewrite it.
+    // Intern the unboxed map before the shape guard so the hook can rewrite
+    // the ConstPtr the terminator pin reads (`history.py` `ConstPtr`).
+    // `ever_mutated?` is `attribute_read_unboxed`'s `record_quasiimmut_field`
+    // (`jtransform.py` `_handle_quasi_immut`) on the attribute node, which is
+    // the unboxed map.
     let obj = tc.const_ref(inst as i64);
     let mut regs_r = [OpRef::NONE];
     let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r').expect("fold")
-    });
+    let boxed = pyre_object::intobject::w_int_new_unique(1);
+    let folded =
+        with_authoritative_descent_walk(&mut tc, boxed, &mut regs_r, &mut concrete_r, |wc| {
+            super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r')
+                .expect("fold")
+        });
     assert_eq!(
         folded,
-        Some(()),
+        Some(DispatchOutcome::Continue),
         "unboxed LOAD_ATTR fold must accept this instance"
     );
 
@@ -15768,10 +15823,9 @@ fn load_deref_constant_interns_forwarded_contents_after_family_pin_collects() {
 
 #[test]
 fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
-    // After the shape guard, `try_walker_specialize_load_attr` re-read
-    // `attr`, then `walker_pin_terminator_allow_unboxing` can collect
-    // before `pure_direct_read_attr(attr)` (`mapdict.py`
-    // `UnboxedPlainAttribute._pure_direct_read`; `history.py` `ConstPtr`).
+    // After the shape guard, `try_walker_specialize_load_attr` re-reads
+    // `attr` after `walker_pin_terminator_allow_unboxing` (`history.py`
+    // `ConstPtr`) so the `attribute_read` descent sees the forwarded node.
     use crate::state::ConcreteValue;
 
     let _hook_guard = WalkerQmutHookGuard::install();
@@ -15829,12 +15883,15 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
     let obj = tc.const_ref(inst as i64);
     let mut regs_r = [OpRef::NONE];
     let mut concrete_r = [ConcreteValue::Null];
-    let folded = with_authoritative_hint_walk(&mut tc, &mut regs_r, &mut concrete_r, |wc| {
-        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r').expect("fold")
-    });
+    let boxed = pyre_object::intobject::w_int_new_unique(1);
+    let folded =
+        with_authoritative_descent_walk(&mut tc, boxed, &mut regs_r, &mut concrete_r, |wc| {
+            super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r')
+                .expect("fold")
+        });
     assert_eq!(
         folded,
-        Some(()),
+        Some(DispatchOutcome::Continue),
         "unboxed LOAD_ATTR fold must accept this instance"
     );
 
@@ -16764,6 +16821,62 @@ fn newdict_is_the_pypy_empty_dict_leaf() {
         "fused newdict_empty is New+setfields, not malloc_typed; ops={newdict_ops:?}"
     );
     eprintln!("newdict_empty {} ops: {newdict_ops:?}", newdict_ops.len());
+}
+
+#[test]
+fn attribute_read_jitcode_is_the_mapdict_read_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let crate_path = "pyre_interpreter::objspace::std::mapdict::attribute_read";
+    let harvest_path = "objspace::std::mapdict::attribute_read";
+    let jc = crate::jitcode_runtime::pathed_jitcode(crate_path)
+        .or_else(|| crate::jitcode_runtime::pathed_jitcode(harvest_path))
+        .expect("attribute_read must be a discovered jitcode");
+    let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!(
+        "attribute_read name={} arg_classes={:?} num_i={} num_r={} num_f={} ops={ops:?}",
+        jc.name,
+        jc.calldescr().arg_classes,
+        jc.num_regs_i(),
+        jc.num_regs_r(),
+        jc.num_regs_f(),
+    );
+    assert!(
+        ops.iter().any(|op| op.contains("isconstant")),
+        "attribute_read must emit *_isconstant; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| *op == "record_quasiimmut_field"),
+        "attribute_read must record ever_mutated?; ops={ops:?}"
+    );
+    // `_pure_direct_read` is `@jit.elidable`: no jitcode, residual `CALL_PURE`
+    // (`jtransform.py` / `pyjitpl.py` `do_residual_call`).
+    assert!(
+        ops.iter().any(|op| op.starts_with("residual_call")),
+        "attribute_read must residualize the elidable; ops={ops:?}"
+    );
+    let unboxed = crate::jitcode_runtime::pathed_jitcode(
+        "pyre_interpreter::objspace::std::mapdict::attribute_read_unboxed",
+    )
+    .or_else(|| {
+        crate::jitcode_runtime::pathed_jitcode("objspace::std::mapdict::attribute_read_unboxed")
+    })
+    .expect("attribute_read_unboxed must be a discovered jitcode");
+    let unboxed_ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&unboxed.code)
+        .map(|op| op.opname)
+        .collect();
+    eprintln!("attribute_read_unboxed ops={unboxed_ops:?}");
+    assert!(
+        unboxed_ops.iter().any(|op| op.contains("isconstant")),
+        "attribute_read_unboxed must emit *_isconstant; ops={unboxed_ops:?}"
+    );
+    assert!(
+        unboxed_ops
+            .iter()
+            .any(|op| *op == "record_quasiimmut_field"),
+        "attribute_read_unboxed must record ever_mutated?; ops={unboxed_ops:?}"
+    );
 }
 
 #[test]
@@ -47032,7 +47145,7 @@ fn frame_lineno_non_owned_arm_forces_before_last_instr_getfield() {
     });
     assert_eq!(
         folded,
-        Some(()),
+        Some(DispatchOutcome::Continue),
         "non-owned f_lineno fold must accept a live frame that is not the executing virtualizable"
     );
 

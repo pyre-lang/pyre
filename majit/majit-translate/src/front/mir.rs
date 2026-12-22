@@ -13246,6 +13246,8 @@ pub(crate) use self::gcroot::identity_type_value;
 use self::gcroot::*;
 pub(crate) use self::lltype::callable_trait_input_root;
 pub(crate) use self::lltype::fieldless_enum_variant_discriminant;
+pub(crate) use self::lltype::type_decl_borrow_is_its_integer;
+pub(crate) use self::lltype::tyref_borrow_is_its_word;
 pub(crate) use self::lltype::tyref_nullable_str_enum;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;

@@ -2828,7 +2828,24 @@ fn cast_instance_intrinsic(
             | SomeValue::Ptr(_)
             | SomeValue::Address(_)
             | SomeValue::RustVec(_)
-            | SomeValue::None_(_) => Ok(projected),
+            | SomeValue::None_(_) => {
+                // A pointer-narrow onto `[T]` (`is_list_container_spelling`)
+                // mints `Bookkeeper.getlistdef` of this op
+                // (`project_cast_root`). That ListDef starts unmutated, so
+                // `rtype_getitem` would pick `list.getitem_foldable`
+                // (`rlist.py` `ll_getitem_foldable_nonneg`) and
+                // `_do_fixed_list_array_op` would emit `getarrayitem_gc_pure`.
+                // Mapdict storage / unboxed items are written in place
+                // (`_prim_direct_read` / `_direct_write`); a manufactured
+                // view must not be foldable. Tuple `wrappeditems[*]` recovers
+                // PURE through `rewrite_op_getarrayitem` `from_star_field`.
+                // Named-struct list models (`FixedObjectArray._items`) keep
+                // the intern ListDef.
+                if majit_ir::descr::is_list_container_spelling(&root) {
+                    list.listdef.mutate()?;
+                }
+                Ok(projected)
+            }
             other => Err(AnnotatorError::new(format!(
                 "__cast_instance_intrinsic: non-pointer operand for list root {root:?}: {other:?}"
             ))),
@@ -9116,6 +9133,10 @@ mod tests {
         assert!(
             a.listdef.same_as(&bk.getlistdef(None)),
             "the cast ListDef is Bookkeeper.getlistdef of the current position"
+        );
+        assert!(
+            a.listdef.listitem_rc().borrow().mutated,
+            "pointer-narrowed [T] is mutated so rtype_getitem uses ll_getitem_fast"
         );
     }
 
