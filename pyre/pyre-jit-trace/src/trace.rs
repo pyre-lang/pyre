@@ -7477,23 +7477,33 @@ fn scan_loop_body_abort_permanent_pc(
         .max()
         .unwrap_or(merge_point);
 
+    // `loop_headers` / `label_gotos` are code-order from `LoopScanIndex::build`.
+    // A qualifying `loop_header` in `(merge_point, pc]` with no goto in
+    // `(lh, pc)` is equivalent to the *last* such header having no goto
+    // between it and `pc`: a later goto that blocks that last header also
+    // sits after every earlier one. `partition_point` answers both probes
+    // instead of the O(|gotos| × |headers|) rescan.
+    let header_after_merge = scan.loop_headers.partition_point(|&lh| lh <= merge_point);
     let back_edges: Vec<(usize, usize)> = scan
         .label_gotos
         .iter()
         .filter(|&&(pc, target)| {
-            pc > merge_point
-                && target <= header
-                && scan.loop_headers.iter().any(|&lh| {
-                    // `jump_absolute` emits `loop_header` then the
-                    // dispatch-continue `goto`. A later opcode's continue
-                    // also targets the shared head (`interp_jit.py
-                    // PyFrame.dispatch`) but is not a back-edge: the
-                    // JUMP_BACKWARD goto sits between that `loop_header`
-                    // and the later goto.
-                    lh > merge_point
-                        && lh <= pc
-                        && !scan.label_gotos.iter().any(|&(g, _)| g > lh && g < pc)
-                })
+            if pc <= merge_point || target > header {
+                return false;
+            }
+            // `jump_absolute` emits `loop_header` then the
+            // dispatch-continue `goto`. A later opcode's continue
+            // also targets the shared head (`interp_jit.py
+            // PyFrame.dispatch`) but is not a back-edge: the
+            // JUMP_BACKWARD goto sits between that `loop_header`
+            // and the later goto.
+            let hi = scan.loop_headers.partition_point(|&lh| lh <= pc);
+            if header_after_merge >= hi {
+                return false;
+            }
+            let lh = scan.loop_headers[hi - 1];
+            let g_hi = scan.label_gotos.partition_point(|&(g, _)| g < pc);
+            g_hi == 0 || scan.label_gotos[g_hi - 1].0 <= lh
         })
         .map(|&(pc, target)| (target, pc))
         .collect();

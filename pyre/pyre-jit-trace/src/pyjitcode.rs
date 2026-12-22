@@ -584,6 +584,17 @@ pub(crate) struct LoopScanIndex {
 
 impl LoopScanIndex {
     pub(crate) fn build(code: &[u8]) -> Self {
+        Self::from_decoded_ops_iter(crate::jitcode_runtime::decoded_ops(code), code)
+    }
+
+    fn from_decoded_ops(ops: &[crate::jitcode_runtime::DecodedOp], code: &[u8]) -> Self {
+        Self::from_decoded_ops_iter(ops.iter().copied(), code)
+    }
+
+    fn from_decoded_ops_iter(
+        ops: impl IntoIterator<Item = crate::jitcode_runtime::DecodedOp>,
+        code: &[u8],
+    ) -> Self {
         let mut index = LoopScanIndex {
             merge_points: Vec::new(),
             abort_permanents: Vec::new(),
@@ -592,7 +603,7 @@ impl LoopScanIndex {
             last_residual_call: None,
             python_call_endings: Vec::new(),
         };
-        for op in crate::jitcode_runtime::decoded_ops(code) {
+        for op in ops {
             if crate::jitcode_runtime::is_python_call_jit_op(op.opname) {
                 index.python_call_endings.push((op.next_pc, op.pc));
             }
@@ -788,8 +799,9 @@ impl PyJitCodePayload {
     }
     /// [`LoopScanIndex`] of this body, decoded on first use.
     pub(crate) fn loop_scan(&self) -> &LoopScanIndex {
-        self.loop_scan
-            .get_or_init(|| LoopScanIndex::build(self.jitcode.code.as_slice()))
+        self.loop_scan.get_or_init(|| {
+            LoopScanIndex::from_decoded_ops(self.decoded_ops(), self.jitcode.code.as_slice())
+        })
     }
 
     /// Every decoded instruction of this body, in ascending `pc` order.
