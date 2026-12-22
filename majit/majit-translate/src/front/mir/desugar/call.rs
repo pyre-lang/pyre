@@ -7,6 +7,64 @@ use super::std_call::{
 use super::*;
 use crate::front::std_identity::is_std_cell_module_path;
 
+/// `Cell<T>` method that is a field op of the containing struct when the
+/// receiver borrows a field place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::front::mir) enum CellMethod {
+    Get,
+    Set,
+    Replace,
+}
+
+/// `Cell<T>` is `#[repr(transparent)]` over `T`, so `get` / `set` /
+/// `replace` of a field place is that field's own `getfield` /
+/// `setfield`. `core::cell::Cell` only. Charon sometimes drops the
+/// `core::` crate prefix, emitting `cell::Cell::get` — the same
+/// spelling `FOREIGN_STDLIB_EXTERNALS` keys. User and nestedscope
+/// `Cell::get` keep a crate prefix (`fixture::Cell::get`,
+/// `pyre_object::nestedscope`) and stay residual. `RefCell` /
+/// `OnceCell` / `UnsafeCell` / `LazyCell` do not match: `OnceCell::get`
+/// returns `Option<&T>`. The stored value of `set` and the word
+/// `replace` returns have to be primitive scalars.
+///
+/// [`Lowering::lower_call`] folds the call, and
+/// [`collect_function_scope_spill_cells`] plans no cell for it.
+pub(in crate::front::mir) fn cell_method_of_call(
+    llbc: &Llbc,
+    reg: &RegularCall,
+    n_args: usize,
+    value_ty: Option<&TyRef>,
+    dest_ty: &TyRef,
+) -> Option<CellMethod> {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return None;
+    };
+    let fd = llbc.fn_by_id(*id)?;
+    let path = fd.item_meta.name_path_str();
+    if !is_std_cell_module_path(path) {
+        return None;
+    }
+    let owner_is_cell = |owner: &str| owner == "Cell" || owner.ends_with("::Cell");
+    let is_cell_method = |method: &str| {
+        path.rsplit_once("::")
+            .is_some_and(|(owner, leaf)| leaf == method && owner_is_cell(owner))
+            || impl_method_owner_for_fundecl(llbc, fd)
+                .is_some_and(|(owner, leaf)| leaf == method && owner_is_cell(&owner))
+    };
+    match n_args {
+        1 if is_cell_method("get") => Some(CellMethod::Get),
+        2 if is_cell_method("set")
+            && value_ty.is_some_and(|ty| tyref_is_primitive_scalar(ty, llbc)) =>
+        {
+            Some(CellMethod::Set)
+        }
+        2 if is_cell_method("replace") && tyref_is_primitive_scalar(dest_ty, llbc) => {
+            Some(CellMethod::Replace)
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Lowering<'a> {
     /// Wrap arguments of a stored fn-ptr call the way RPython source
     /// writes the conversion at the call site (`annlowlevel.py`).
@@ -7768,11 +7826,18 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
+                let cell_method = cell_method_of_call(
+                    self.llbc,
+                    &reg,
+                    args.len(),
+                    second_arg_ty.as_ref().or(second_const_arg_ty.as_ref()),
+                    &call.dest.ty,
+                );
                 // The read is the containing field's own `getfield`
                 // (`jtransform.py rewrite_op_getfield`); `Cell<T>` is
                 // transparent over `T`, e.g. `nestedscope.py
                 // CellFamily.ever_mutated` is a plain attribute.
-                if args.len() == 1 && self.is_cell_method(&reg, "get") {
+                if cell_method == Some(CellMethod::Get) {
                     if let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) {
                         let v = self.read_mem_slot(mir_bb, &slot)?;
                         self.local_var[dest_local] = Some(LocalValue::One(v));
@@ -7887,13 +7952,7 @@ impl<'a> Lowering<'a> {
                 }
                 // `Cell::set(&self, v)` is the containing field's own
                 // `setfield` (`jtransform.py rewrite_op_setfield`).
-                if args.len() == 2
-                    && self.is_cell_method(&reg, "set")
-                    && second_arg_ty
-                        .as_ref()
-                        .or(second_const_arg_ty.as_ref())
-                        .is_some_and(|ty| tyref_is_primitive_scalar(ty, self.llbc))
-                {
+                if cell_method == Some(CellMethod::Set) {
                     if let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) {
                         self.write_mem_slot(mir_bb, slot, args[1].clone())?;
                         self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
@@ -7906,10 +7965,7 @@ impl<'a> Lowering<'a> {
                 // `Cell::replace(&self, v)` is that field's `getfield` then
                 // `setfield` (`jtransform.py rewrite_op_getfield` /
                 // `rewrite_op_setfield`).
-                if args.len() == 2
-                    && self.is_cell_method(&reg, "replace")
-                    && tyref_is_primitive_scalar(&call.dest.ty, self.llbc)
-                {
+                if cell_method == Some(CellMethod::Replace) {
                     if let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) {
                         let old = self.read_mem_slot(mir_bb, &slot)?;
                         self.write_mem_slot(mir_bb, slot, args[1].clone())?;
@@ -13524,36 +13580,6 @@ impl<'a> Lowering<'a> {
             .enumerate()
             .filter(|(i, _)| *i != bb_id.0)
             .find_map(|(_, block)| block.operations.iter().rev().find_map(matches))
-    }
-
-    /// `Cell<T>` is `#[repr(transparent)]` over `T`, so `get` / `set` /
-    /// `replace` of a field place is that field's own `getfield` /
-    /// `setfield`. `core::cell::Cell` only. Charon sometimes drops the
-    /// `core::` crate prefix, emitting `cell::Cell::get` — the same
-    /// spelling `FOREIGN_STDLIB_EXTERNALS` keys. User and nestedscope
-    /// `Cell::get` keep a crate prefix (`fixture::Cell::get`,
-    /// `pyre_object::nestedscope`) and stay residual. `RefCell` /
-    /// `OnceCell` / `UnsafeCell` / `LazyCell` do not match: `OnceCell::get`
-    /// returns `Option<&T>`.
-    fn is_cell_method(&self, reg: &RegularCall, method: &str) -> bool {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return false;
-        };
-        let owner_is_cell = |owner: &str| owner == "Cell" || owner.ends_with("::Cell");
-        let path = fd.item_meta.name_path_str();
-        if let Some((owner, leaf)) = path.rsplit_once("::")
-            && leaf == method
-            && owner_is_cell(owner)
-            && is_std_cell_module_path(&path)
-        {
-            return true;
-        }
-        impl_method_owner_for_fundecl(self.llbc, fd).is_some_and(|(owner, leaf)| {
-            leaf == method && owner_is_cell(&owner) && is_std_cell_module_path(&path)
-        })
     }
 
     pub(in crate::front::mir) fn set_spec(

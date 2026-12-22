@@ -1,5 +1,6 @@
 //! Address-taking of locals: raw scalar spills, `&mut` GC-ref cells, and address escape.
 
+use super::desugar::call::cell_method_of_call;
 use super::*;
 use majit_charon_reader::ullbc::{FunDecl, TypeDeclKind};
 use std::collections::HashMap;
@@ -1022,7 +1023,9 @@ pub(in crate::front::mir) fn function_local_primitive_cell_descr(
 /// Residual `&T` of a parameter or field: one Char-varsize cell for the
 /// enclosing function, freed on every modeled exit (`scoped_alloc` of
 /// caller storage). A function-local primitive already in `cell_locals`
-/// keeps that local's storage scope.
+/// keeps that local's storage scope. A `Cell` method that
+/// [`Lowering::lower_call`] folds to a field op passes no address, so its
+/// receiver gets no cell.
 pub(in crate::front::mir) fn collect_function_scope_spill_cells(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
@@ -1051,6 +1054,9 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
         let Some(fd) = llbc.fn_by_id(*id) else {
             continue;
         };
+        if call_is_cell_field_op(llbc, body, forward, reg, &call.args, &call.dest.ty) {
+            continue;
+        }
         let subst_inputs = call_substituted_inputs(fd, &reg.generics, llbc);
         let inputs = subst_inputs
             .as_deref()
@@ -1179,6 +1185,48 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
         }
     }
     out
+}
+
+/// Whether [`Lowering::lower_call`] folds the call to a field op:
+/// [`cell_method_of_call`] on a receiver whose one definition borrows a
+/// field place. [`Lowering::records_atomic_ref_place`] keeps that place
+/// (or `InteriorPtrRepr` does), so [`Lowering::mem_slot`] answers it.
+/// A `&Cell` parameter has no field place and the call stays.
+fn call_is_cell_field_op(
+    llbc: &Llbc,
+    body: &Unstructured,
+    forward: &[bool],
+    reg: &RegularCall,
+    args: &[Operand],
+    dest_ty: &TyRef,
+) -> bool {
+    let value = args.get(1);
+    let value_const_ty = value.and_then(|op| const_operand_tyref(op, llbc));
+    let value_ty = value.and_then(operand_tyref).or(value_const_ty.as_ref());
+    if cell_method_of_call(llbc, reg, args.len(), value_ty, dest_ty).is_none() {
+        return false;
+    }
+    let Some(local) = operand_local(args.first()) else {
+        return false;
+    };
+    !compute_multi_assigned_locals(llbc, body).contains(&local)
+        && body
+            .body()
+            .iter()
+            .zip(forward)
+            .filter(|(_, reached)| **reached)
+            .flat_map(|(block, _)| &block.statements)
+            .any(|stmt| {
+                matches!(
+                    stmt.stmt_kind_ref(),
+                    Ok(StmtKind::Assign(dest, Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. }))
+                        if matches!(dest.kind, PlaceKind::Local(index) if index as usize == local)
+                            && matches!(
+                                &place.kind,
+                                PlaceKind::Projection(_, elem) if projection_is_named_field(elem)
+                            )
+                )
+            })
 }
 
 fn place_is_planned_cell(place: &Place, cell_locals: &bit_set::BitSet) -> bool {

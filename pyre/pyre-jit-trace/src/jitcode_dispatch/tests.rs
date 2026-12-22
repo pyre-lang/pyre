@@ -12109,11 +12109,13 @@ fn with_authoritative_hint_walk<R>(
 /// The helper body runs for real: `opimpl_goto_if_not` branches on loaded
 /// field values, so the walk also installs a cpu whose `bh_getfield_gc_*`
 /// read live memory. `new_block` is what its `bh_new_with_vtable` returns.
+///
+/// The body's guards snapshot the portal's `-live-`, and
+/// `get_list_of_active_boxes` reads a box out of every live register, so the
+/// Ref bank is filled.
 fn with_authoritative_descent_walk<R>(
     tc: &mut TraceCtx,
     new_block: pyre_object::PyObjectRef,
-    regs_r: &mut [OpRef],
-    concrete_r: &mut [ConcreteValue],
     run: impl FnOnce(&mut WalkContext<'_, '_, crate::state::PyreSym>) -> R,
 ) -> R {
     use crate::state::PyreSym;
@@ -12130,7 +12132,9 @@ fn with_authoritative_descent_walk<R>(
         block: new_block as i64,
     };
     tc.set_cpu(Some(&cpu));
-    let result = with_authoritative_mode_walk(tc, mode, regs_r, concrete_r, run);
+    let mut regs_r = [tc.const_ref(1); 4];
+    let mut concrete_r = [ConcreteValue::Null; 4];
+    let result = with_authoritative_mode_walk(tc, mode, &mut regs_r, &mut concrete_r, run);
     tc.set_cpu(None);
     std::hint::black_box(&mut snapshot_sym);
     result
@@ -15333,8 +15337,6 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
     // records into a host buffer), so the helper's test hook rewrites the
     // minted ConstPtr slots the way a minor would, and the fold must pin the
     // forwarded terminator.
-    use crate::state::ConcreteValue;
-
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
     let w_type = pyre_object::typeobject::w_type_new(
@@ -15403,14 +15405,10 @@ fn load_attr_unboxed_pins_forwarded_terminator_after_shape_guard_collects() {
     // (`jtransform.py` `_handle_quasi_immut`) on the attribute node, which is
     // the unboxed map.
     let obj = tc.const_ref(inst as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
     let boxed = pyre_object::intobject::w_int_new_unique(1);
-    let folded =
-        with_authoritative_descent_walk(&mut tc, boxed, &mut regs_r, &mut concrete_r, |wc| {
-            super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r')
-                .expect("fold")
-        });
+    let folded = with_authoritative_descent_walk(&mut tc, boxed, |wc| {
+        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r').expect("fold")
+    });
     assert_eq!(
         folded,
         Some(DispatchOutcome::Continue),
@@ -15826,8 +15824,6 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
     // After the shape guard, `try_walker_specialize_load_attr` re-reads
     // `attr` after `walker_pin_terminator_allow_unboxing` (`history.py`
     // `ConstPtr`) so the `attribute_read` descent sees the forwarded node.
-    use crate::state::ConcreteValue;
-
     let _hook_guard = WalkerQmutHookGuard::install();
     pyre_interpreter::typedef::init_typeobjects();
     let w_type = pyre_object::typeobject::w_type_new(
@@ -15881,14 +15877,10 @@ fn load_attr_unboxed_rereads_attr_after_terminator_pin_collects() {
 
     let mut tc = fresh_trace_ctx();
     let obj = tc.const_ref(inst as i64);
-    let mut regs_r = [OpRef::NONE];
-    let mut concrete_r = [ConcreteValue::Null];
     let boxed = pyre_object::intobject::w_int_new_unique(1);
-    let folded =
-        with_authoritative_descent_walk(&mut tc, boxed, &mut regs_r, &mut concrete_r, |wc| {
-            super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r')
-                .expect("fold")
-        });
+    let folded = with_authoritative_descent_walk(&mut tc, boxed, |wc| {
+        super::specialize::try_walker_specialize_load_attr(wc, 0, obj, "obj", 0, 'r').expect("fold")
+    });
     assert_eq!(
         folded,
         Some(DispatchOutcome::Continue),
@@ -16877,6 +16869,19 @@ fn attribute_read_jitcode_is_the_mapdict_read_helper() {
             .any(|op| *op == "record_quasiimmut_field"),
         "attribute_read_unboxed must record ever_mutated?; ops={unboxed_ops:?}"
     );
+    // `ever_mutated.get()` is that attribute's getfield, so neither body
+    // allocates or frees a raw cell for the borrowed flag. The elidable read
+    // takes only refs (`residual_call_r_*`).
+    for (name, ops) in [
+        ("attribute_read", &ops),
+        ("attribute_read_unboxed", &unboxed_ops),
+    ] {
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(*op, "residual_call_ir_i" | "residual_call_ir_v")),
+            "{name} must not residualize a raw malloc / free; ops={ops:?}"
+        );
+    }
 }
 
 #[test]
