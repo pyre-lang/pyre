@@ -12613,6 +12613,7 @@ impl<M: Clone> MetaInterp<M> {
             last_exc_value: self.last_exc_value,
             raising_exception,
             abort_banks: None,
+            root_brackets: Default::default(),
         });
     }
 

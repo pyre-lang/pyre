@@ -895,6 +895,9 @@ pub struct WalkSession {
     /// OS thread; that nested MetaInterp has no ownership of the outer walk's
     /// frames.
     pub open_inline_activations: u32,
+    /// Root-stack depth when the walk began. Slots above it belong to root
+    /// brackets the traced frames opened (or the walker's own, nested ones).
+    pub(crate) root_stack_base: usize,
     /// Root-frame counterpart of [`InlineFrame::debug_merge_point_py_pc`].
     pub root_debug_merge_point_py_pc: Option<u32>,
     /// Whether an abort fired inside an inline sub-walk. Its `op.pc` is then a
@@ -1049,6 +1052,15 @@ pub struct WalkSession {
     pub(crate) snapshot_live_ref: Vec<u32>,
 }
 
+/// Copy the root-stack words from `base` to the top.
+pub(crate) fn copy_root_stack_from(base: usize) -> majit_metainterp::blackhole::OpenRootBrackets {
+    use pyre_object::gc_roots::{shadow_stack_get, shadow_stack_len};
+    majit_metainterp::blackhole::OpenRootBrackets::new(
+        base,
+        (base..shadow_stack_len()).map(|index| shadow_stack_get(index) as usize),
+    )
+}
+
 impl Default for WalkSession {
     fn default() -> Self {
         Self {
@@ -1059,6 +1071,7 @@ impl Default for WalkSession {
             helper_outer_call_parent: None,
             next_call_id: 1,
             open_inline_activations: 0,
+            root_stack_base: pyre_object::gc_roots::shadow_stack_len(),
             root_debug_merge_point_py_pc: None,
             abort_in_subwalk: false,
             crossed_inline_subwalk: false,
@@ -1122,6 +1135,11 @@ pub(crate) fn frame_box_is_being_profiled(
 }
 
 impl WalkSession {
+    /// Root brackets open at this point of the walk, for an abort image.
+    pub(crate) fn open_root_brackets(&self) -> majit_metainterp::blackhole::OpenRootBrackets {
+        copy_root_stack_from(self.root_stack_base)
+    }
+
     /// `pyjitpl.py` portal is `framestack[0]`; inlined callees follow.
     pub(crate) fn at_portal(&self) -> bool {
         self.framestack.iter().all(|frame| frame.is_portal)

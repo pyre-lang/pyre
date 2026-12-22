@@ -724,6 +724,47 @@ impl BlackholeAbortBanks {
     }
 }
 
+/// Root-stack words of the root brackets an aborted walk left open.
+///
+/// `framework.py` inserts `gc_push_roots` / `gc_pop_roots` after the
+/// codewriter has read the graphs, so an upstream jitcode holds no root-stack
+/// index and `convert_and_run_from_pyjitpl` hands none over. A pyre jitcode
+/// traces the bracket: its int registers name absolute root-stack slots. The
+/// walk's own scopes rewind the root stack when it returns, so the words are
+/// copied out at the latch and written back before the blackhole runs.
+#[derive(Default)]
+pub struct OpenRootBrackets {
+    /// Root-stack index of the first word.
+    pub base: usize,
+    /// Each word, with an owner root when it names a GC object.
+    slots: Vec<(usize, Option<majit_gc::shadow_stack::OwnerRootGuard>)>,
+}
+
+impl OpenRootBrackets {
+    pub fn new(base: usize, words: impl IntoIterator<Item = usize>) -> Self {
+        let slots = words
+            .into_iter()
+            .map(|word| {
+                let root = (word != 0 && majit_gc::gc_owns_object(word))
+                    .then(|| majit_gc::shadow_stack::OwnerRootGuard::new(GcRef(word)));
+                (word, root)
+            })
+            .collect();
+        Self { base, slots }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The words as the collector last forwarded them.
+    pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .map(|(word, root)| root.as_ref().map_or(*word, |root| root.get().0))
+    }
+}
+
 /// A `None` abort-bank Ref slot with a box on the MIFrame is that box
 /// (`_copy_data_from_miframe` still `getref_base`s it). Copy the word into the
 /// bank so the resume-root slice covers it.

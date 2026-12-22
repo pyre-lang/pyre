@@ -363,6 +363,7 @@ pub struct AbortedWalkImage {
     pub last_exc_value: i64,
     pub raising_exception: bool,
     pub banks: Vec<crate::BlackholeAbortBanks>,
+    pub root_brackets: crate::blackhole::OpenRootBrackets,
 }
 
 /// Fn-pointer view of `pyjitpl.py` `self.metainterp` for a walker that

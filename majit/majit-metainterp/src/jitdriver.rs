@@ -509,6 +509,9 @@ pub struct PendingAbortBlackhole {
     /// Register words of a walker-published framestack; `None` when the frames
     /// carry Const boxes.
     pub abort_banks: Option<Vec<crate::blackhole::BlackholeAbortBanks>>,
+    /// Root brackets a walker-published framestack left open. The drive's
+    /// caller owns the root stack they belong to and reopens them.
+    pub root_brackets: crate::blackhole::OpenRootBrackets,
 }
 
 /// Run a tracing MIFrame chain through the structured multi-frame blackhole
@@ -4191,7 +4194,12 @@ impl<S: JitState> JitDriver<S> {
             last_exc_value,
             raising_exception,
             mut abort_banks,
+            root_brackets,
         } = pending;
+        debug_assert!(
+            root_brackets.is_empty(),
+            "the caller of the drive reopens the walk's root brackets"
+        );
         // pyjitpl.py popframe appends to free_frames_list; the standalone
         // walk's pool is that list. Recycle on every exit.
         let mut recycle = crate::pyjitpl::RecycleFramestackOnDrop(framestack);
@@ -5035,16 +5043,19 @@ impl<S: JitState> JitDriver<S> {
                 } else {
                     (scalar_values, ref_scalar_values)
                 };
-            let (last_exc_value, raising_exception, abort_banks) = match aborted_walk {
+            let (last_exc_value, raising_exception, abort_banks, root_brackets) = match aborted_walk
+            {
                 Some(image) => (
                     image.last_exc_value,
                     image.raising_exception,
                     Some(image.banks),
+                    image.root_brackets,
                 ),
                 None => (
                     self.attempt().meta.last_exc_value,
                     abort_raising_exception,
                     None,
+                    Default::default(),
                 ),
             };
             self.attempt_mut().meta.pending_abort_blackhole = Some(PendingAbortBlackhole {
@@ -5056,6 +5067,7 @@ impl<S: JitState> JitDriver<S> {
                 last_exc_value,
                 raising_exception,
                 abort_banks,
+                root_brackets,
             });
         }
     }
@@ -15783,6 +15795,7 @@ mod tests {
                 last_exc_value: 0,
                 raising_exception: false,
                 banks,
+                root_brackets: Default::default(),
             });
             ctx.aborted_framestack = Some(stack);
             meta.last_exc_value = 0xFEED;

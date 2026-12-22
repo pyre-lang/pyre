@@ -3762,6 +3762,55 @@ fn apply_blackhole_crn_outcome(cf_addr: Option<usize>, live_root: usize, resume_
     }
 }
 
+/// The walk's open root brackets, back at their own root-stack indices while
+/// the blackhole runs the frames that hold those indices.
+///
+/// Slots above the image's base belong to scopes of the driving native frames
+/// (they were pushed after the walk rewound the stack). They are set aside for
+/// the drive and written back when it ends.
+pub struct ReopenedRootBrackets {
+    depth: usize,
+    displaced: majit_metainterp::blackhole::OpenRootBrackets,
+}
+
+impl ReopenedRootBrackets {
+    #[must_use = "dropping the guard closes the brackets"]
+    pub fn reopen(image: majit_metainterp::blackhole::OpenRootBrackets) -> Option<Self> {
+        if image.is_empty() {
+            return None;
+        }
+        let depth = pyre_object::gc_roots::shadow_stack_len();
+        let displaced = crate::jitcode_dispatch::copy_root_stack_from(image.base);
+        rewind_root_stack(image.base);
+        // Slots between the live depth and the base belonged to scopes the
+        // walk opened for itself; nothing reads them again.
+        let words: Vec<pyre_object::PyObjectRef> = (depth..image.base)
+            .map(|_| 0)
+            .chain(image.words())
+            .map(|word| word as pyre_object::PyObjectRef)
+            .collect();
+        pyre_object::gc_roots::publish_roots(&words);
+        Some(Self { depth, displaced })
+    }
+}
+
+impl Drop for ReopenedRootBrackets {
+    fn drop(&mut self) {
+        rewind_root_stack(self.depth.min(self.displaced.base));
+        let words: Vec<pyre_object::PyObjectRef> = self
+            .displaced
+            .words()
+            .map(|word| word as pyre_object::PyObjectRef)
+            .collect();
+        pyre_object::gc_roots::publish_roots(&words);
+    }
+}
+
+fn rewind_root_stack(depth: usize) {
+    let cell = pyre_object::gc_roots::shadow_stack_cell();
+    pyre_object::gc_roots::shadow_stack_cell_truncate(cell, depth);
+}
+
 struct SingleFrameBlackholeCash {
     miframe: majit_metainterp::MIFrame,
     banks: majit_metainterp::BlackholeAbortBanks,
@@ -3770,6 +3819,7 @@ struct SingleFrameBlackholeCash {
     virtualizable_info: std::sync::Arc<majit_metainterp::virtualizable::VirtualizableInfo>,
     stack_base: usize,
     commit_leg: WalkEndCommitLeg,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     cpu: *const dyn majit_backend::Backend,
     metainterp_sd: std::sync::Arc<MetaInterpStaticData>,
     jitcode_index: i32,
@@ -3784,6 +3834,7 @@ struct MultiFrameBlackholeCash {
     stack_base: usize,
     per_level: Vec<(u16, usize)>,
     commit_leg: WalkEndCommitLeg,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     cpu: *const dyn majit_backend::Backend,
     metainterp_sd: std::sync::Arc<MetaInterpStaticData>,
 }
@@ -3813,6 +3864,7 @@ fn cash_single_frame_blackhole(
     let cpu = unsafe { &*staged.cpu };
     let virtualizable_info = std::sync::Arc::as_ptr(&staged.virtualizable_info);
     WALK_HANDED_TO_BLACKHOLE.with(|c| c.set(true));
+    let reopened = ReopenedRootBrackets::reopen(std::mem::take(&mut staged.root_brackets));
     let terminal = majit_metainterp::drive_single_frame_blackhole(
         &mut staged.miframe,
         cpu,
@@ -3825,6 +3877,7 @@ fn cash_single_frame_blackhole(
         staged.raising_exception,
         Some(&mut staged.banks),
     );
+    drop(reopened);
     // The blackhole roots and forwards both its Ref bank and the virtualizable
     // in place. A collection during the drive can therefore move the live frame
     // away from the pre-drive identity, so the post-drive identity
@@ -4162,6 +4215,7 @@ fn cash_multi_frame_blackhole(
     let virtualizable_info = std::sync::Arc::as_ptr(&staged.virtualizable_info);
     let drive_vable = cf_addr.unwrap_or(live_root_addr) as i64;
     WALK_HANDED_TO_BLACKHOLE.with(|c| c.set(true));
+    let reopened = ReopenedRootBrackets::reopen(std::mem::take(&mut staged.root_brackets));
     let majit_metainterp::MultiFrameBlackholeResult {
         outcome,
         terminal: mf_terminal,
@@ -4189,6 +4243,7 @@ fn cash_multi_frame_blackhole(
         )),
         Some(staged.banks.as_mut_slice()),
     );
+    drop(reopened);
     // `leave`: restore `ec.topframeref` to the portal after the inline chain,
     // reading the root back so an in-place forward during the drive is kept.
     let saved_topframeref =
@@ -4466,6 +4521,7 @@ pub fn run_staged_walker_blackhole(
         last_exc_value,
         raising_exception,
         abort_banks,
+        root_brackets,
         ..
     } = pending;
     match framestack.len() {
@@ -4501,6 +4557,7 @@ pub fn run_staged_walker_blackhole(
                     virtualizable_info: crate::frame_layout::build_pyframe_virtualizable_info(),
                     stack_base,
                     commit_leg: WalkEndCommitLeg::WalkAbort,
+                    root_brackets,
                     cpu,
                     metainterp_sd,
                     jitcode_index,
@@ -4525,6 +4582,7 @@ pub fn run_staged_walker_blackhole(
                     stack_base,
                     per_level,
                     commit_leg: WalkEndCommitLeg::WalkAbort,
+                    root_brackets,
                     cpu,
                     metainterp_sd,
                 },
@@ -4548,6 +4606,7 @@ fn publish_portal_abort_image(
     last_exc_value: i64,
     raising_exception: bool,
     banks: Vec<majit_metainterp::BlackholeAbortBanks>,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
 ) {
     assert!(
         ctx.aborted_framestack.is_none(),
@@ -4557,6 +4616,7 @@ fn publish_portal_abort_image(
         last_exc_value,
         raising_exception,
         banks,
+        root_brackets,
     });
     ctx.aborted_framestack = Some(stack);
     // The blackhole holds in-flight FOR_ITER items in registers
@@ -4970,6 +5030,7 @@ fn try_adopt_single_frame_blackhole(
             latched.last_exc_value,
             latched.raising_exception,
             vec![latched.banks],
+            latched.root_brackets,
         );
         let _ = commit_walk_end(flush_committed, commit_leg, WalkEndResume::Terminal);
         return true;
@@ -5002,6 +5063,7 @@ fn try_adopt_single_frame_blackhole(
         virtualizable_info: pyframe_vinfo,
         stack_base,
         commit_leg,
+        root_brackets: latched.root_brackets,
         cpu,
         metainterp_sd,
         jitcode_index,
@@ -5499,6 +5561,7 @@ fn try_adopt_multi_frame_blackhole(
             latched.last_exc_value,
             latched.raising_exception,
             latched.banks,
+            latched.root_brackets,
         );
         let _ = commit_walk_end(flush_committed, commit_leg, WalkEndResume::Terminal);
         return true;
@@ -5531,6 +5594,7 @@ fn try_adopt_multi_frame_blackhole(
         stack_base,
         per_level,
         commit_leg,
+        root_brackets: latched.root_brackets,
         cpu,
         metainterp_sd,
     };
@@ -9152,6 +9216,7 @@ mod tests {
                 last_exc_value: 0,
                 raising_exception: false,
                 mirror_stack: None,
+                root_brackets: Default::default(),
                 origin: "test-abort-publish",
             });
         } else {
@@ -9189,6 +9254,48 @@ mod tests {
         }
 
         unsafe { w_int_get_value(w_list_getitem(list, 0).expect("list[0] after walk")) }
+    }
+
+    /// The image's words come back at their own indices after the walk rewound
+    /// the root stack, over whatever the driving frames pushed since, and the
+    /// drive's end leaves those frames' slots as they were.
+    #[test]
+    fn reopened_root_brackets_restore_indices_and_displaced_slots() {
+        use pyre_object::gc_roots::{publish_roots, shadow_stack_get, shadow_stack_len};
+        let _test_gil = crate::TestGilGuard::acquire();
+        let _outer = pyre_object::gc_roots::push_roots();
+        let word = |n: usize| (n * 16) as pyre_object::PyObjectRef;
+        let depth = shadow_stack_len();
+        let own = publish_roots(&[word(1)]);
+        let session = crate::jitcode_dispatch::WalkSession::default();
+        let walk = publish_roots(&[word(2), word(3)]);
+
+        // Driven from below the walk's base: the gap reads null.
+        let image = session.open_root_brackets();
+        super::rewind_root_stack(depth);
+        let reopened = super::ReopenedRootBrackets::reopen(image);
+        assert_eq!(shadow_stack_len(), walk + 2);
+        assert!(shadow_stack_get(own).is_null());
+        assert_eq!(shadow_stack_get(walk), word(2));
+        assert_eq!(shadow_stack_get(walk + 1), word(3));
+        let image = session.open_root_brackets();
+        drop(reopened);
+        assert_eq!(shadow_stack_len(), depth);
+
+        // Driven with live slots over the image's range.
+        publish_roots(&[word(4), word(5), word(6), word(7)]);
+        let reopened = super::ReopenedRootBrackets::reopen(image);
+        assert_eq!(shadow_stack_len(), walk + 2);
+        assert_eq!(shadow_stack_get(own), word(4));
+        assert_eq!(shadow_stack_get(walk), word(2));
+        // The blackhole closes the brackets it was handed.
+        super::rewind_root_stack(walk);
+        drop(reopened);
+        assert_eq!(shadow_stack_len(), depth + 4);
+        for offset in 0..4 {
+            assert_eq!(shadow_stack_get(depth + offset), word(4 + offset));
+        }
+        assert!(super::ReopenedRootBrackets::reopen(Default::default()).is_none());
     }
 
     #[test]
@@ -9255,6 +9362,7 @@ mod tests {
                 last_exc_value: 0,
                 raising_exception: false,
                 mirror_stack: None,
+                root_brackets: Default::default(),
                 origin: "test-carrier-abort-gc-store",
             });
             assert!(
@@ -9336,6 +9444,7 @@ mod tests {
             last_exc_value: 0,
             raising_exception: false,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin: "test-crossed-inline-drop",
         });
         assert!(

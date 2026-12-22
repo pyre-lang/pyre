@@ -690,6 +690,8 @@ pub(crate) struct LatchedSingleFrameBlackhole {
     /// `None` means the walk had no resolvable image, and the adopt then
     /// declines rather than publishing a partial stack.
     pub(crate) mirror_stack: Option<MirrorStackImage>,
+    /// Root brackets the traced frames hold open at the latch.
+    pub(crate) root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     /// Which latch published this image.  Every latch supplies the resume
     /// coordinate from a different source, so an image that resumes at a
     /// coordinate the jitcode cannot dispatch is only attributable once the
@@ -703,6 +705,8 @@ pub(crate) struct LatchedMultiFrameBlackhole {
     pub(crate) last_exc_value: i64,
     pub(crate) raising_exception: bool,
     pub(crate) mirror_stack: Option<MirrorStackImage>,
+    /// Root brackets the traced frames hold open at the latch.
+    pub(crate) root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
     /// Which latch published this image — see the single-frame counterpart.
     pub(crate) origin: &'static str,
 }
@@ -822,6 +826,7 @@ struct LatchedAbortImage {
     banks: Vec<majit_metainterp::BlackholeAbortBanks>,
     last_exc_value: i64,
     raising_exception: bool,
+    root_brackets: majit_metainterp::blackhole::OpenRootBrackets,
 }
 
 fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
@@ -831,6 +836,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
             banks: latched.banks,
             last_exc_value: latched.last_exc_value,
             raising_exception: latched.raising_exception,
+            root_brackets: latched.root_brackets,
         });
     }
     let latched = take_single_frame_blackhole()?;
@@ -839,6 +845,7 @@ fn take_latched_abort_framestack() -> Option<LatchedAbortImage> {
         banks: vec![latched.banks],
         last_exc_value: latched.last_exc_value,
         raising_exception: latched.raising_exception,
+        root_brackets: latched.root_brackets,
     })
 }
 
@@ -862,6 +869,7 @@ pub(crate) fn publish_latched_abort_framestack(ctx: &mut majit_metainterp::Trace
         banks: image.banks,
         last_exc_value: image.last_exc_value,
         raising_exception: image.raising_exception,
+        root_brackets: image.root_brackets,
     });
     for frame in image.framestack.frames.iter_mut() {
         // Stamp `box_bits` onto Const boxes so `_copy_data_from_miframe` /
@@ -1010,6 +1018,7 @@ pub(crate) fn stage_test_helper_abort_image() {
             last_exc_value: 0,
             raising_exception: false,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin: "test-splice-fail",
         });
     });
@@ -1029,6 +1038,7 @@ pub(crate) fn stage_test_multi_frame_stack(framestack: majit_metainterp::MIFrame
             last_exc_value: 0,
             raising_exception: false,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin: "test-splice-dedup",
         });
     });
@@ -1082,6 +1092,7 @@ pub(crate) fn stage_test_helper_abort_image_at(
             last_exc_value: 0,
             raising_exception: false,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin,
         });
     });
@@ -1549,6 +1560,7 @@ fn latch_test_helper_without_snapshot<Sym: WalkSym>(
             last_exc_value,
             raising_exception: false,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin,
         });
     });
@@ -1832,6 +1844,7 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 // `abort_image_latchable_for` will not overwrite it.
                 raising_exception: false,
                 mirror_stack,
+                root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
             });
         });
@@ -1904,6 +1917,7 @@ pub(crate) fn latch_abort_blackhole<Sym: WalkSym>(
                 // latch precedes is ABORT_TOO_LONG / walk-abort / qmut.
                 raising_exception: false,
                 mirror_stack,
+                root_brackets: ctx.session.borrow().open_root_brackets(),
                 origin,
             });
         });
@@ -2983,6 +2997,7 @@ pub(crate) fn latch_finished_callee_escape<Sym: WalkSym>(
             last_exc_value,
             raising_exception: result.is_none(),
             mirror_stack: Some(mirror_stack),
+            root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
         });
     });
@@ -3357,6 +3372,7 @@ fn prepare_operator_tail_latch<Sym: WalkSym>(
         // is a walk-abort (`SwitchToBlackhole` default False).
         raising_exception: false,
         mirror_stack: Some(mirror_stack),
+        root_brackets: ctx.session.borrow().open_root_brackets(),
         origin,
     };
     drop(result_pins);
@@ -3535,6 +3551,7 @@ fn latch_assembler_continuation_escape<Sym: WalkSym>(
             last_exc_value,
             raising_exception,
             mirror_stack: Some(mirror_stack),
+            root_brackets: ctx.session.borrow().open_root_brackets(),
             origin,
         });
     });
@@ -7561,6 +7578,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                                 last_exc_value,
                                 raising_exception,
                                 mirror_stack,
+                                root_brackets: ctx.session.borrow().open_root_brackets(),
                                 origin: "escape-flush",
                             });
                         });
@@ -7622,6 +7640,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
                             last_exc_value,
                             raising_exception,
                             mirror_stack: capture_root_vable_stack_image(ctx, "escape-flush"),
+                            root_brackets: ctx.session.borrow().open_root_brackets(),
                             origin: "escape-flush",
                         });
                     });
@@ -15058,6 +15077,7 @@ mod tests {
             last_exc_value: last_exc,
             raising_exception: true,
             mirror_stack: None,
+            root_brackets: Default::default(),
             origin: "test-publish-raw-banks",
         });
 
