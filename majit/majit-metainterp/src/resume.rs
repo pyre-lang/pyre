@@ -746,12 +746,9 @@ pub fn exit_pending_field_layout(
 ) -> ExitPendingFieldLayout {
     // The lldescr is always present: it is captured off the SETFIELD_GC /
     // SETARRAYITEM_GC that produced the pending field (heap.py
-    // force_lazy_sets_for_guard); pyre's producer in `optimizer.rs`'s
-    // `emit_guard_operation` mirrors this with `pf.descr = pf_op.descr`.
-    let descr = pf
-        .descr
-        .clone()
-        .expect("resume.py `_prepare_pendingfields`: PENDINGFIELDSTRUCT.lldescr must be set");
+    // `force_lazy_sets_for_guard`); pyre's producer in `optimizer.rs`'s
+    // `emit_guard_operation` mirrors this with `pf.descr = pf_op.getdescr()`.
+    let descr = &pf.descr;
     let item_index = if descr.as_array_descr().is_some() {
         Some(
             usize::try_from(pf.item_index)
@@ -766,7 +763,7 @@ pub fn exit_pending_field_layout(
         );
     };
     ExitPendingFieldLayout {
-        descr: pf.descr.clone(),
+        descr: Some(pf.descr.clone()),
         is_array_item: item_index.is_some(),
         item_index,
         target: exit_source_from_tagged(pf.target_tagged, num_failargs, rd_consts, num_virtuals),
@@ -7470,12 +7467,10 @@ impl<'a> ResumeDataDirectReader<'a> {
             // ArrayDescr) at consume time. RPython always carries
             // lldescr — pyre's producer in `optimizer.rs`'s
             // `emit_guard_operation` mirrors
-            // this by setting `pf.descr = pf_op.descr.clone()` for
+            // this by setting `pf.descr = pf_op.getdescr()` for
             // every pending field (pf_op is always a Setfield_gc /
             // Setarrayitem_gc op with a descr).
-            let descr = pf.descr.as_ref().expect(
-                "resume.py `_prepare_pendingfields`: PENDINGFIELDSTRUCT.lldescr must be set",
-            );
+            let descr = &pf.descr;
             let field_info = if let Some(fd) = descr.as_field_descr() {
                 Some((fd.offset(), fd.field_size(), fd.field_type()))
             } else if descr.as_array_descr().is_some() {
@@ -9235,7 +9230,7 @@ mod pendingfields_tests {
 
     fn pending_entry(target_tagged: i16, value_tagged: i16) -> majit_ir::GuardPendingFieldEntry {
         majit_ir::GuardPendingFieldEntry {
-            descr: Some(ref_field_descr()),
+            descr: ref_field_descr(),
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,

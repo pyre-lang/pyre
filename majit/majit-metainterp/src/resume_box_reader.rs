@@ -1819,7 +1819,9 @@ pub fn emit_pending_field_op(
 /// the already-resolved concretes; it has no failure branch. Recording
 /// before the heap write within an entry is the adaptation that keeps a
 /// false return heap-clean (`execute_and_record` executes then records).
-/// The recording-only path (no allocator) is unchanged.
+/// The recording-only path (no allocator) records each entry the same way;
+/// an entry it cannot replay returns false, matching
+/// `AbstractResumeDataReader._prepare_pendingfields` applying every entry.
 pub fn replay_pending_fields(
     ctx: &mut crate::TraceCtx,
     resume_data: &crate::jit_state::ResumeDataResult,
@@ -1846,15 +1848,7 @@ pub fn replay_pending_fields(
         let mut resolved: Vec<ResolvedPendingField> = Vec::new();
         let rd_consts = storage.rd_consts().unwrap_or(&[]);
         for pending in storage.rd_pendingfields().unwrap_or(&[]) {
-            let Some(descr) = pending.descr.as_ref() else {
-                if __diag {
-                    eprintln!(
-                        "[replay]   pending item_index={} descr=None FAIL",
-                        pending.item_index
-                    );
-                }
-                return false;
-            };
+            let descr = &pending.descr;
             // resume.py `_prepare_pendingfields`: `struct = decode_ref(num)` then
             // `setfield`/`setarrayitem` decode the value. Tagged decode and
             // `rebuilt_value_to_opref` follow that order (target then value).
@@ -1942,15 +1936,7 @@ pub fn replay_pending_fields(
         return true;
     }
     for pending in storage.rd_pendingfields().unwrap_or(&[]) {
-        let Some(descr) = pending.descr.as_ref() else {
-            if __diag {
-                eprintln!(
-                    "[replay]   pending item_index={} descr=None SKIP",
-                    pending.item_index
-                );
-            }
-            continue;
-        };
+        let descr = &pending.descr;
         // resume.py `_prepare_pendingfields`: `struct = decode_ref(num)` then
         // `setfield`/`setarrayitem` decode the value. Tagged decode and
         // `rebuilt_value_to_opref` follow that order (target then value).
@@ -1985,12 +1971,12 @@ pub fn replay_pending_fields(
         if target_op.is_none() || value_op.is_none() {
             if __diag {
                 eprintln!(
-                    "[replay]   -> SKIP (target_op none={} value_op none={})",
+                    "[replay]   -> FAIL (target_op none={} value_op none={})",
                     target_op.is_none(),
                     value_op.is_none()
                 );
             }
-            continue;
+            return false;
         }
         if __diag {
             eprintln!(
@@ -2061,9 +2047,7 @@ fn pending_field_can_apply(
     fail_arg_types: &[majit_ir::Type],
     num_failargs: i32,
 ) -> bool {
-    let Some(descr) = pending.descr.as_ref() else {
-        return false;
-    };
+    let descr = &pending.descr;
     let num_virtuals = virtuals.len();
     let target = majit_ir::resumedata::decode_tagged_value(
         pending.target_tagged,

@@ -14478,11 +14478,24 @@ impl<S: JitState> JitDriver<S> {
                         &mut reader,
                     );
                 }
-                if !attempt
+                // `AbstractResumeDataReader._prepare_pendingfields` replays
+                // every entry. A bridge missing one would run against a heap
+                // the guard's resume data does not describe, so a replay
+                // either reader could not finish ends the attempt.
+                let replay_incomplete = attempt
                     .meta
-                    .apply_state_independent_bridge_resume(descr_arc, bfm, &mut reader)
+                    .tracing
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.bridge_replay_incomplete());
+                if replay_incomplete
+                    || !attempt.meta.apply_state_independent_bridge_resume(
+                        descr_arc,
+                        bfm,
+                        &mut reader,
+                    )
                 {
-                    // False means `replay_pending_fields` phase 1 declined:
+                    // For the applying reader, `replay_pending_fields`
+                    // phase 1 declined:
                     // no pending field reached a pre-existing heap object.
                     // Virtual materialization may have allocated; those
                     // `setfields` write only a freshly allocated object
@@ -21699,6 +21712,8 @@ mod tests {
         let _test_gil = crate::test_gil();
         // compile.py `_trace_and_compile_from_bridge` gates on
         // `rd_loop_token.loop_token_wref()`.
+        static REPLAY_INCOMPLETE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
         struct BridgeState;
         impl JitState for BridgeState {
             type Meta = ();
@@ -21709,6 +21724,19 @@ mod tests {
                 vec![0]
             }
             fn create_sym(_: &(), _: usize) {}
+            fn prepare_bridge_resume(
+                _: &mut (),
+                ctx: &mut crate::TraceCtx,
+                _: &crate::ResumeDataResult,
+                _: Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+                _: &[i64],
+                _: &[Type],
+                _: &mut crate::BridgeVirtualCache<'_>,
+            ) {
+                if REPLAY_INCOMPLETE.load(std::sync::atomic::Ordering::Relaxed) {
+                    ctx.mark_bridge_replay_incomplete();
+                }
+            }
             fn is_compatible(&self, _: &()) -> bool {
                 true
             }
@@ -21786,6 +21814,12 @@ mod tests {
         let fail_values = crate::compile::raw_exit_values(&failure.typed_values);
         let descr = failure.descr_arc.clone().unwrap();
         let mut state = BridgeState;
+        assert!(
+            !driver.start_bridge_tracing(&descr, &mut state, &(), &fail_values, 0, false, &[]),
+            "a recording-only replay that could not finish declines the bridge"
+        );
+        assert!(!driver.attempt().meta.is_tracing());
+        REPLAY_INCOMPLETE.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(
             driver.start_bridge_tracing(&descr, &mut state, &(), &fail_values, 0, false, &[]),
             "live loop_token_wref starts a bridge without compiled_loops"
@@ -22704,7 +22738,7 @@ mod tests {
         let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
         fd.set_rd_pendingfields(Some(vec![
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field.clone()),
+                descr: field.clone(),
                 item_index: -1,
                 target: Operand::None,
                 value: Operand::None,
@@ -22712,7 +22746,7 @@ mod tests {
                 value_tagged,
             },
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field),
+                descr: field,
                 item_index: -1,
                 target: Operand::None,
                 value: Operand::None,
@@ -22749,7 +22783,7 @@ mod tests {
         let target_tagged = crate::resume::tag(target_i, crate::resume::TAGCONST).unwrap();
         let value_tagged = crate::resume::tag(value_i, crate::resume::TAGCONST).unwrap();
         fd.set_rd_pendingfields(Some(vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field),
+            descr: field,
             item_index: -1,
             target: Operand::None,
             value: Operand::None,
@@ -23192,7 +23226,7 @@ mod tests {
         let virt_tagged = crate::resume::tag(0, crate::resume::TAGVIRTUAL).unwrap();
         fd.set_rd_pendingfields(Some(vec![
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field0),
+                descr: field0,
                 item_index: -1,
                 target: Operand::None,
                 value: Operand::None,
@@ -23200,7 +23234,7 @@ mod tests {
                 value_tagged,
             },
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field1),
+                descr: field1,
                 item_index: -1,
                 target: Operand::None,
                 value: Operand::None,
@@ -23414,7 +23448,7 @@ mod tests {
             })],
             vec![
                 majit_ir::GuardPendingFieldEntry {
-                    descr: Some(field0),
+                    descr: field0,
                     item_index: -1,
                     target: Operand::None,
                     value: Operand::None,
@@ -23422,7 +23456,7 @@ mod tests {
                     value_tagged,
                 },
                 majit_ir::GuardPendingFieldEntry {
-                    descr: Some(field1),
+                    descr: field1,
                     item_index: -1,
                     target: Operand::None,
                     value: Operand::None,

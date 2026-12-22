@@ -22570,10 +22570,7 @@ fn replay_pending_fields(
         // resume.py PENDINGFIELDSTRUCT.lldescr is always present —
         // captured off the Setfield_gc / Setarrayitem_gc that produced
         // the pending field (heap.py force_lazy_sets_for_guard).
-        let field_descr = pf
-            .descr
-            .as_ref()
-            .expect("resume.py `_prepare_pendingfields`: PENDINGFIELDSTRUCT.lldescr must be set");
+        let field_descr = &pf.descr;
         assert!(
             pf.target_tagged != majit_ir::resumedata::UNASSIGNED
                 && pf.value_tagged != majit_ir::resumedata::UNASSIGNED,
@@ -23413,7 +23410,7 @@ mod tests {
         };
         let pending = vec![
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(field_descr),
+                descr: field_descr,
                 item_index: -1,
                 target: majit_ir::operand::Operand::None,
                 value: majit_ir::operand::Operand::None,
@@ -23421,7 +23418,7 @@ mod tests {
                 value_tagged: tagged(1),
             },
             majit_ir::GuardPendingFieldEntry {
-                descr: Some(array_descr),
+                descr: array_descr,
                 item_index: 1,
                 target: majit_ir::operand::Operand::None,
                 value: majit_ir::operand::Operand::None,
@@ -23480,7 +23477,7 @@ mod tests {
                 .expect("small fail-argument index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -23619,7 +23616,7 @@ mod tests {
                 .expect("small virtual index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -23686,7 +23683,7 @@ mod tests {
                 .expect("small virtual index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,

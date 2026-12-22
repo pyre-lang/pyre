@@ -11633,9 +11633,7 @@ fn prepare_bridge_pending_fields(
         return;
     };
     for pending in storage.rd_pendingfields().unwrap_or(&[]) {
-        let Some(descr) = pending.descr.as_ref() else {
-            continue;
-        };
+        let descr = &pending.descr;
 
         // `resume.py` `_prepare_pendingfields`: both operands use the same tagged decoder as
         // frame boxes.  Decode the target as well as the fieldbox so virtual
@@ -18518,7 +18516,7 @@ mod tests {
                 .expect("small fail-argument index is taggable")
         };
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -18627,7 +18625,7 @@ mod tests {
             unnamed,
         ];
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(field_descr),
+            descr: field_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -18723,7 +18721,7 @@ mod tests {
             descr_size: 16,
         })];
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(pending_descr),
+            descr: pending_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
@@ -18847,7 +18845,7 @@ mod tests {
             descr_size: 16,
         })];
         let pending = vec![majit_ir::GuardPendingFieldEntry {
-            descr: Some(pending_descr),
+            descr: pending_descr,
             item_index: -1,
             target: majit_ir::operand::Operand::None,
             value: majit_ir::operand::Operand::None,
