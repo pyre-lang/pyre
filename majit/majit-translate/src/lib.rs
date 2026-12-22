@@ -1941,6 +1941,7 @@ mod target_fnaddr_manifest_tests {
                 owner_module_path: None,
                 registered_external: registered,
                 registered_external_owner: owner.map(str::to_string),
+                leaves_caller_roots: false,
             }
         }
         let path = "rustpython_unicode::classify::is_decimal";

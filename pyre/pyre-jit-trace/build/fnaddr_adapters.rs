@@ -6354,6 +6354,7 @@ pub mod cpyext;
                 owner_module_path: None,
                 registered_external: registered,
                 registered_external_owner: registered.then(|| "pyre_interpreter".to_string()),
+                leaves_caller_roots: false,
             }),
             decl_path: Some(path.to_string()),
             cell_args: Vec::new(),
