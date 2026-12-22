@@ -7672,6 +7672,18 @@ impl<S: JitState> JitDriver<S> {
         }
         // No blackhole runs before this entry, so its replay is the one that
         // owes the guard's deferred writes to the heap.
+        //
+        // A false return here means no pending field reached a
+        // pre-existing heap object: `start_bridge_tracing` declined
+        // before `_prepare_pendingfields`, or
+        // `apply_state_independent_bridge_resume` returned false after
+        // `replay_pending_fields` phase 1. The executing
+        // `BridgeVirtualCache` does not allocate virtuals at construction;
+        // `materialize_bridge_virtual` writes only the object `allocate`
+        // / `bh_new` just returned. A fresh allocation the deadframe
+        // reader repeats is not a double apply of an observable write.
+        // The deadframe blackhole is then the only applier of the
+        // guard's deferred stores.
         let live = live_virtuals(&seed_roots, &seed_present);
         if !self.start_bridge_tracing(
             descr_arc,
@@ -23513,7 +23525,8 @@ mod tests {
         attach_runtime_incomplete_pending_setfields(&descr, heap_ptr, STORED);
 
         let mut state = RuntimeIncompletePendingState;
-        let resume = driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &[0], 0);
+        let resume =
+            driver.bridge_from_guard_resume_position(&descr, &mut state, &(), &[0], 0, true, &[]);
         let writes_during_bridge = writes.load(Ordering::SeqCst);
         if resume.is_none() {
             let fd = descr

@@ -2657,6 +2657,7 @@ fn emit_aggregate_ctor_splits_tagged_int_option_field() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, none]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -2818,6 +2819,7 @@ fn emit_aggregate_ctor_splits_tagged_signed_int_option_field() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, none]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -2903,6 +2905,7 @@ fn emit_aggregate_ctor_copies_tagged_int_option_leaves_from_value() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -2976,6 +2979,7 @@ fn emit_aggregate_ctor_copies_enum_variant_ctor_tagged_int_option_leaves() {
             owner_path: vec!["core::option::Option<usize>".into()],
             ctor_name: "Some".into(),
             fields: vec![scalar_aggregate_field("__pos_0")],
+            raw: false,
         },
         &[payload.clone()],
     )
@@ -2989,6 +2993,7 @@ fn emit_aggregate_ctor_copies_enum_variant_ctor_tagged_int_option_leaves() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
     let writes: Vec<_> = graph.blocks[block.0]
@@ -3185,6 +3190,7 @@ fn emit_aggregate_ctor_fieldreads_opaque_tagged_int_option() {
         owner_path: vec!["eval".into()],
         ctor_name: "ResumePins".into(),
         fields: vec![scalar_aggregate_field("roots"), arg_slot],
+        raw: false,
     };
     super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, some]).expect("ctor");
     let reads: Vec<_> = graph.blocks[block.0]

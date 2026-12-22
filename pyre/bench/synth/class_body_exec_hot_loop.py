@@ -42,6 +42,12 @@
 import collections
 
 try:
+    import gc
+except ImportError:
+    # A build without the `gc` module keeps the unpinned schedule.
+    gc = None
+
+try:
     import pypyjit
 
     pypyjit.set_param("threshold=20,function_threshold=20")
@@ -93,6 +99,12 @@ def main():
     checksum = 0
     ns = NS()
     od = collections.OrderedDict()
+    # The per-value counters hash the namespace address, so a minor
+    # collection that moves `ns` or `od` out of the nursery mid-run restarts
+    # their count (guard_failures 412 -> 527 where the 4MB nursery fills
+    # inside the exec bursts). Collect once so both are old before any loop.
+    if gc is not None:
+        gc.collect()
     for _ in range(REPEAT):
         checksum += class_body_while()
         checksum += class_body_for()

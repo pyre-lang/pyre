@@ -111424,92 +111424,45 @@ fn interp_bytesio_getsize_lowers() {
         .expect("lower W_BytesIO::getsize");
 }
 
-/// Real-LLBC layout: the `__pos_0` seat of `ControlFlow<..., Option<usize>>::Continue`
-/// / `Result<Option<usize>, _>::Ok` is one-word Ref (`descr.py get_type_flag`
-/// FLAG_POINTER). `heaptracker.all_fielddescrs` does not split that seat.
-/// `#[ignore]`d (loads the interpreter ULLBC); run with `--ignored`.
+/// Real-LLBC: `setitem_value` matches `self.fast_local_index(key)?`, a
+/// `Result<Option<usize>, _>::Ok` whose `__pos_0` is a tagged
+/// `Option<usize>`. An enum variant's payload stays the Option instance
+/// its variant class holds, so the read is one `__pos_0` getattr; only a
+/// struct field flattens into `{field}.__discriminant` + payload int
+/// leaves. `#[ignore]`d (loads the interpreter ULLBC); run with
+/// `--ignored`.
 #[test]
 #[ignore]
-fn setitem_value_enum_payload_option_usize_layout_is_one_word_ref() {
-    use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
-    use majit_ir::descr::ArrayFlag;
-    use majit_ir::value::Type;
-    use std::collections::HashMap;
+fn setitem_value_reads_enum_payload_option_usize_unflattened() {
+    use crate::model::OpKind;
 
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
-    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
-        .expect("semantic program for interpreter ULLBC");
-    let owners: Vec<String> = program
-        .struct_fields
-        .fields
-        .keys()
-        .filter(|k| {
-            let k = k.as_str();
-            k.contains("Option<usize>") && (k.contains("::Continue") || k.contains("::Ok"))
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::setitem_value",
+    )
+    .expect("lower frame_locals_proxy::setitem_value");
+    let flattened: Vec<String> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name.ends_with(".__discriminant")
+                    && field.owner_root.as_deref().is_some_and(|owner| {
+                        owner.contains("Result") || owner.contains("Option")
+                    }) =>
+            {
+                Some(format!("{:?}.{}", field.owner_root, field.name))
+            }
+            _ => None,
         })
-        .cloned()
         .collect();
     assert!(
-        !owners.is_empty(),
-        "expected ControlFlow::Continue or Result::Ok intern keys with Option<usize>; sample={:?}",
-        program
-            .struct_fields
-            .fields
-            .keys()
-            .filter(|k| k.contains("Option<usize>"))
-            .take(16)
-            .collect::<Vec<_>>()
-    );
-    let pair_fields = crate::layout::provider_pair_fields(&program.struct_fields);
-    let provider = HeuristicLayoutProvider::from_struct_fields(
-        &pair_fields,
-        &program.known_struct_names,
-        &HashMap::new(),
-        &program.raw_alloc_flavor_structs,
-    );
-    let word = crate::layout::target_word_size();
-    let mut saw_ref_seat = false;
-    for owner in &owners {
-        let Some(layout) = provider.get_struct_layout(owner) else {
-            continue;
-        };
-        let Some(pos0) = layout.fields.iter().find(|field| field.name == "__pos_0") else {
-            continue;
-        };
-        let intern_ty = program
-            .struct_fields
-            .intern_field_rows(owner)
-            .and_then(|rows| rows.iter().find(|row| row.name == "__pos_0"))
-            .map(|row| row.ty.as_str());
-        let option_usize_seat = intern_ty.is_some_and(|ty| {
-            crate::front::result_exc::option_of_word_integer_spelling(ty)
-                || ty.contains("Option<usize>")
-        });
-        if !option_usize_seat {
-            continue;
-        }
-        assert_eq!(
-            pos0.flag,
-            ArrayFlag::Pointer,
-            "owner={owner} intern={intern_ty:?} layout={:?}",
-            layout.fields
-        );
-        assert_eq!(pos0.field_type, Type::Ref);
-        assert_eq!(pos0.size, word);
-        assert!(
-            layout
-                .fields
-                .iter()
-                .all(|field| field.name != "__pos_0.__discriminant"),
-            "owner={owner} flattened disc leaf: {:?}",
-            layout.fields
-        );
-        saw_ref_seat = true;
-    }
-    assert!(
-        saw_ref_seat,
-        "no one-word Ref __pos_0 Option<usize> seat on {owners:?}"
+        flattened.is_empty(),
+        "enum payload Option<usize> must not flatten into int leaves: {flattened:?}; graph={}",
+        graph.dump()
     );
 }
 

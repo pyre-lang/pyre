@@ -1317,12 +1317,20 @@ pub fn shadow_stack_copy_range_into_vec(base: usize, dst: &mut Vec<PyObjectRef>)
 /// adopts it (`resume.py` boxes stay reachable until
 /// `blackhole_from_resumedata` copies them).
 pub fn copy_shadow_stack_slots() -> Vec<PyObjectRef> {
+    copy_shadow_stack_slots_from(0)
+}
+
+/// Copy live slots `[base, len)` of this thread's shadow stack.
+///
+/// Abort latch uses the walker host `RootScope` save_point as `base` so
+/// the image is the suffix Drop will truncate, not the whole root stack.
+pub fn copy_shadow_stack_slots_from(base: usize) -> Vec<PyObjectRef> {
     let len = shadow_stack_len();
-    if len == 0 {
+    if base >= len {
         return Vec::new();
     }
-    let mut slots = vec![std::ptr::null_mut(); len];
-    shadow_stack_copy_range(0, &mut slots);
+    let mut slots = vec![std::ptr::null_mut(); len - base];
+    shadow_stack_copy_range(base, &mut slots);
     slots
 }
 

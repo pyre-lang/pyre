@@ -34369,22 +34369,6 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
                 Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
             );
-            // A receiver whose own type owns `__getitem__` resolves to a Python
-            // body.  Residual BINARY_OP admitted it here; flatten now lowers
-            // BINARY to an `inline_call` of the helper, so the residual gate no
-            // longer sees the subscript at all -- the same move the forward-dunder
-            // admission below had to be re-run for, and the storage folds around
-            // it are for builtin containers this declines.
-            if is_subscr
-                && let Ok(setup) =
-                    inline_fnaddr_call_setup(ctx, op.pc, descr_index, &[], &args, &[])
-                && let Some(_) = setup.descr.as_call_descr()
-                && let Some(inlined) = spec_gate(SpecFold::SubscrUserGetitem, || {
-                    try_walker_inline_subscr_getitem(ctx, op, code, &args, dst, dst_bank)
-                })?
-            {
-                return Ok(inlined);
-            }
             if is_subscr {
                 match spec_gate(SpecFold::Subscr, || {
                     super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)

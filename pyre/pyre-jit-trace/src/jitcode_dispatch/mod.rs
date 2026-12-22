@@ -1059,6 +1059,17 @@ pub struct WalkSession {
     pub(crate) snapshot_stack_sync: Vec<(usize, OpRef)>,
     pub(crate) snapshot_saved_shadow: Vec<(usize, Option<OpRef>)>,
     pub(crate) snapshot_live_ref: Vec<u32>,
+    /// Walker-host `RootScope` save_point (`_trace` when nested, else
+    /// `_perfn`). Abort latch copies `[host_root_save_point, len)` when
+    /// the walk pinned past `walk_pin_base`; host Drop truncates to this
+    /// index. `0` copies the whole stack.
+    pub(crate) host_root_save_point: usize,
+    /// First `ROOT_STACK` index after the walker-host pins. Abort latch
+    /// keeps an empty suffix when `len <= walk_pin_base` (host brackets
+    /// only); jitcode pins past this index stay in the image so restore
+    /// can put them back at the same absolute indexes. `0` means unset
+    /// and the latch copies `[host_root_save_point, len)`.
+    pub(crate) walk_pin_base: usize,
 }
 
 /// Copy the root-stack words from `base` to the top.
@@ -1107,6 +1118,8 @@ impl Default for WalkSession {
             snapshot_stack_sync: Vec::new(),
             snapshot_saved_shadow: Vec::new(),
             snapshot_live_ref: Vec::new(),
+            host_root_save_point: 0,
+            walk_pin_base: 0,
         }
     }
 }
@@ -11134,7 +11147,9 @@ pub unsafe fn fbw_store_journal_root_walker_area(
             }
         }
         for slot in latched.shadow_stack.iter_mut() {
-            visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
+            if *slot != 0 {
+                visitor(unsafe { &mut *(slot as *mut i64).cast() });
+            }
         }
     }
     let multi_frame_blackhole = unsafe { &mut *(*area.multi_frame_blackhole).as_ptr() };
@@ -11161,7 +11176,9 @@ pub unsafe fn fbw_store_journal_root_walker_area(
             }
         }
         for slot in latched.shadow_stack.iter_mut() {
-            visitor(unsafe { &mut *(slot as *mut pyre_object::PyObjectRef).cast() });
+            if *slot != 0 {
+                visitor(unsafe { &mut *(slot as *mut i64).cast() });
+            }
         }
     }
     // Forward journal refs so rollback remains valid across moving GC.

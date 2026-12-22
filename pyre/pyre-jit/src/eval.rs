@@ -19792,9 +19792,13 @@ fn compile_and_run_once(
     // is what makes `ContinueRunningNormally` safe. Returning to the
     // interpreter at the same `last_instr` replays the opcode.
     if interpret {
-        if let Some(pending) = driver.pending_abort_blackhole_mut() {
-            pyre_jit_trace::trace::restore_latched_shadow_stack(&mut pending.shadow_stack);
-        }
+        let _restored_shadow = if let Some(pending) = driver.pending_abort_blackhole_mut() {
+            Some(pyre_jit_trace::trace::restore_latched_shadow_stack(
+                &mut pending.shadow_stack,
+            ))
+        } else {
+            None
+        };
         if let Some(resume) = driver.run_pending_abort_blackhole(&mut jit_state, env) {
             let bh_pc = resume.resume_pc().unwrap_or(usize::MAX);
             if majit_metainterp::majit_log_enabled() {

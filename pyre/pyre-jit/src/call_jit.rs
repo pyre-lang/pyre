@@ -1763,9 +1763,13 @@ fn run_python_portal_abort_blackhole(
         }
         replaced
     };
-    if let Some(pending) = driver.pending_abort_blackhole_mut() {
-        pyre_jit_trace::trace::restore_latched_shadow_stack(&mut pending.shadow_stack);
-    }
+    let _restored_shadow = if let Some(pending) = driver.pending_abort_blackhole_mut() {
+        Some(pyre_jit_trace::trace::restore_latched_shadow_stack(
+            &mut pending.shadow_stack,
+        ))
+    } else {
+        None
+    };
     let resume = driver.run_pending_abort_blackhole_configured(
         jit_state,
         env,

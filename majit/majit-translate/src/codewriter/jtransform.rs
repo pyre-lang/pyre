@@ -13480,13 +13480,11 @@ impl<'a> Transformer<'a> {
                  array_type_id {array_type_id:?}, item_ty {typed_item_ty:?}"
             );
         }
-        // `rewrite_op_getarrayitem`: `immut = ARRAY._immutable_field(None)`
-        // → `pure = '_pure'`. The front leaves ordinary reads `pure: false`;
-        // the array type's immutability lives on
-        // `CallControl.immutable_array_types` (`descr.py is_pure`).
-        // Object arrays share one type id, so a `name[*]` field's array
-        // is also recognised from the FieldRead that produced the base
-        // (`rclass.py _parse_field_list` IR_IMMUTABLE_ARRAY).
+        // `jtransform.py rewrite_op_getarrayitem`: `immut =
+        // ARRAY._immutable_field(None)` → `pure = '_pure'`. ARRAY is
+        // `op.args[0].concretetype.TO` (`lltype.py Array._immutable_field`).
+        // `from_star_field` / `collect_immutable_array_vars` is a
+        // separate origin term for tuple `wrappeditems[*]` reads.
         // `OpHelpers.is_pure_with_descr` does not consult the descr for
         // `GETARRAYITEM_GC_*`, so the opcode itself must be the `_pure`
         // form.

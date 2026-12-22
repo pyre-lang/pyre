@@ -4659,6 +4659,8 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
 
     // Intern before the collecting proxy GuardClass (`history.py`
     // `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref` only interns.
+    // `w_super_get_obj` / `w_super_get_type` copies are not `ConstPtr.value`;
+    // intern them here so `live_box_ref` can reload after the guard.
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
     let binding_value_const = match &binding {
@@ -4669,6 +4671,8 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         SuperAttrBinding::Method { header, .. } => Some(ctx.trace_ctx.const_ref(header.1 as i64)),
         SuperAttrBinding::Constant { .. } => None,
     };
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     let (self_op, cls_op) = walker_guard_and_read_super_proxy(
         ctx,
         op_pc,
@@ -4678,6 +4682,8 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
     let objtype = live_box_ref(ctx, objtype_const, objtype);
     let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
     let binding = match binding {
