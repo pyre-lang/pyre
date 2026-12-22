@@ -62029,12 +62029,13 @@ fn gc_ref_fat_data_ccharp_is_one_explicit_cast() {
     });
 }
 
-/// `oefmt_single_t` `valuefmt.as_ptr()` is `rffi.get_raw_address_of_string`
-/// (`__majit_get_raw_address_of_string`).  A leftover
-/// `core::str::<Impl>::as_ptr` FunctionPath is the prepass wall.
+/// `oefmt_single_t` stores `OpErrFmt.xstrings` as `STR`s: no raw address of
+/// the format string (`rffi.get_raw_address_of_string`,
+/// `core::str::<Impl>::as_ptr`) and no `prebuilt_str_storage` residual, whose
+/// result is its operand.
 #[test]
 #[ignore]
-fn oefmt_single_t_lowers_str_as_ptr_to_get_raw_address() {
+fn oefmt_single_t_stores_the_xstrings_without_a_raw_address() {
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
     let graph =
@@ -62045,19 +62046,14 @@ fn oefmt_single_t_lowers_str_as_ptr_to_get_raw_address() {
         .filter(|segments| {
             let leaf = segments.last().map(String::as_str);
             leaf == Some("as_ptr") && segments.iter().any(|s| s == "str")
+                || leaf == Some(crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING)
+                || leaf == Some("prebuilt_str_storage")
         })
         .cloned()
         .collect();
     assert!(
         leftover.is_empty(),
-        "str::as_ptr must not remain residual: {leftover:#?}"
-    );
-    assert!(
-        paths.iter().any(|segments| {
-            segments.last().map(String::as_str)
-                == Some(crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING)
-        }),
-        "as_ptr must become get_raw_address_of_string: {paths:#?}"
+        "the xstrings are their own STRs: {leftover:#?}"
     );
 }
 

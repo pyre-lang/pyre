@@ -261,4 +261,83 @@ def check_raising_ctor(fn, cls, ctor_name, msg, n=3000):
 check_raising_ctor(raise_init_raises, InitRaises, "__init__", "init-boom")
 check_raising_ctor(raise_new_raises, NewRaises, "__new__", "new-boom")
 
+UNBOUND_LOCAL_MSG = (
+    "cannot access local variable 'x' where it is not associated with a value"
+)
+
+
+def _unbound_frame_lineno(exc, func):
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code is func.__code__:
+            return tb.tb_lineno
+        tb = tb.tb_next
+    raise AssertionError("no traceback frame for %s" % func.__name__)
+
+
+def load_fast_check_unbound():
+    x = 1
+    del x
+    return x
+
+
+def delete_fast_never_assigned():
+    del x
+
+
+def delete_fast_already_deleted():
+    x = 1
+    del x
+    del x
+
+
+def load_fast_check_inside_handler():
+    try:
+        raise ValueError("outer")
+    except ValueError:
+        x = 1
+        del x
+        return x
+
+
+def check_hot_unbound(fn, line_delta, context_type=None, n=3000):
+    last = None
+    for _ in range(n):
+        try:
+            fn()
+        except UnboundLocalError as exc:
+            last = exc
+        else:
+            raise AssertionError("%s: expected UnboundLocalError" % fn.__name__)
+    assert type(last) is UnboundLocalError, type(last)
+    assert str(last) == UNBOUND_LOCAL_MSG, str(last)
+    assert last.args == (UNBOUND_LOCAL_MSG,), last.args
+    assert last.name is None
+    assert _unbound_frame_lineno(last, fn) == fn.__code__.co_firstlineno + line_delta
+    if context_type is None:
+        assert last.__context__ is None
+    else:
+        assert type(last.__context__) is context_type, type(last.__context__)
+
+
+check_hot_unbound(load_fast_check_unbound, 3)
+check_hot_unbound(delete_fast_never_assigned, 1)
+check_hot_unbound(delete_fast_already_deleted, 3)
+check_hot_unbound(load_fast_check_inside_handler, 6, context_type=ValueError)
+
+
+def load_global_undefined():
+    return undefined_global_name
+
+
+undefined_names = set()
+for _ in range(3000):
+    try:
+        load_global_undefined()
+    except NameError as exc:
+        undefined_names.add((type(exc), exc.name, str(exc)))
+assert undefined_names == {
+    (NameError, "undefined_global_name", "name 'undefined_global_name' is not defined")
+}, undefined_names
+
 print("OK")

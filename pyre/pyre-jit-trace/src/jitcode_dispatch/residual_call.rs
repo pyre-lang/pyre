@@ -5725,7 +5725,6 @@ pub(crate) fn runtime_helper_is_replay_safe_fresh_allocation(
             | majit_ir::RuntimeHelperKind::NewlistFromArray
             | majit_ir::RuntimeHelperKind::BuildStringFromArray
             | majit_ir::RuntimeHelperKind::NewEmptyDict
-            | majit_ir::RuntimeHelperKind::UnboundLocalError
     )
 }
 
@@ -6732,9 +6731,7 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // visible before the call.  Upstream records list construction as
     // `opimpl_newlist` (`pyjitpl.py`) and allows residual calls at every
     // `MIFrame` depth (`pyjitpl.py`); it has no nested-callee abort for
-    // these allocation helpers.  DELETE_FAST's unbound arm builds the
-    // `UnboundLocalError` value from immutable `co_varnames` and returns it
-    // for the following `raise` (`pyopcode.py DELETE_FAST`).
+    // these allocation helpers.
     //
     // Disjoint from the three observed-value classes above: those name `CallFn`
     // and `GetIter` over exact builtin scalars, this one names the allocation

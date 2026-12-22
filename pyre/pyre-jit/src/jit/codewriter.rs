@@ -4042,6 +4042,32 @@ fn emit_from_exc_object_inline_call(
     )
 }
 
+/// `pyopcode.py _load_fast_failed`: look-inside UnboundLocalError constructor.
+/// Passes the live red frame (`getcode` promote) and the green `varindex`.
+fn emit_load_fast_failed_inline_call(
+    graph: &mut super::flow::FunctionGraph,
+    block: &super::flow::BlockRef,
+    frame: super::flow::FlowValue,
+    varindex: super::flow::FlowValue,
+    offset: i64,
+) -> super::flow::Variable {
+    use super::flow::{FlowListOfKind, SpaceOperationArg};
+    let jitcode_index = pyre_jit_trace::jitcode_runtime::load_fast_failed_jitcode_index()
+        .expect("_load_fast_failed jitcode");
+    emit_graph_op_with_result(
+        graph,
+        block,
+        "inline_call_ir_r",
+        vec![
+            pyre_jit_trace::descr::make_jitcode_descr(jitcode_index).into(),
+            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Int, vec![varindex])),
+            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Ref, vec![frame])),
+        ],
+        Kind::Ref,
+        offset,
+    )
+}
+
 /// A helper call's paused Python frame, before its result has been delivered
 /// (`pyjitpl.py MIFrame.get_list_of_active_boxes(in_a_call=True)`).
 struct InlineCallContinuation {
@@ -6394,7 +6420,6 @@ struct FnPtrIndices {
     load_from_dict_or_globals_fn: HelperHandle,
     call_function_ex_fn: HelperHandle,
     unary_not_fn: HelperHandle,
-    load_fast_check_fn: HelperHandle,
     list_extend_fn: HelperHandle,
     set_add_fn: HelperHandle,
     set_update_fn: HelperHandle,
@@ -6420,7 +6445,6 @@ struct FnPtrIndices {
     call_kw_fn_11: HelperHandle,
     call_kw_fn_12: HelperHandle,
     call_kw_fn_13: HelperHandle,
-    unbound_local_error_fn: HelperHandle,
     clear_in_flight_exception_fn: HelperHandle,
     bytecode_trace_jitted_slow_fn: HelperHandle,
     eval_lazy_import_name_fn: HelperHandle,
@@ -6833,17 +6857,6 @@ fn register_helper_fn_pointers(
         cpu.unary_not_fn as *const (),
         CallFlavor::MayForce,
     );
-    // `bh_load_fast_check_fn` null-checks the local it is handed and, when
-    // unbound, reads the code object's immutable `co_varnames` to name the
-    // variable in an `UnboundLocalError`.  It reads no mutable field, writes
-    // none, and runs no user code, so it earns the empty read/write sets of
-    // `EF_CAN_RAISE` — `CanRaise`, not the `EF_RANDOM_EFFECTS` an unclassified
-    // callee gets.  Appended last to preserve fn_ptr indices.
-    let load_fast_check_fn = bind(
-        assembler,
-        cpu.load_fast_check_fn as *const (),
-        CallFlavor::CanRaise,
-    );
     // `bh_unary_negative_fn` computes `-value`; a user `__neg__` may run
     // Python → `MayForce`.  Appended last to preserve fn_ptr indices.
     let unary_negative_fn = bind(
@@ -7083,14 +7096,6 @@ fn register_helper_fn_pointers(
         cpu.set_function_attribute_fn as *const (),
         CallFlavor::Plain,
     );
-    // DELETE_FAST's unbound arm constructs the exception value without
-    // publishing it or running user code. Allocation touches the heap, so use
-    // `PlainCannotRaise`. Bound last to preserve every existing fn_ptr index.
-    let unbound_local_error_fn = bind(
-        assembler,
-        cpu.unbound_local_error_fn as *const (),
-        CallFlavor::PlainCannotRaise,
-    );
     // Pattern matching (PEP 634).  `bh_get_len_fn` runs `__len__`,
     // `bh_match_keys_fn` runs the subject's `get`, `bh_match_class_fn` runs
     // `isinstance` plus attribute lookups → `MayForce`.  MATCH_SEQUENCE /
@@ -7301,7 +7306,6 @@ fn register_helper_fn_pointers(
         unary_negative_fn,
         unary_invert_fn,
         unary_not_fn,
-        load_fast_check_fn,
         list_extend_fn,
         list_append_fn,
         store_slice_fn,
@@ -7344,7 +7348,6 @@ fn register_helper_fn_pointers(
         call_kw_fn_13,
         make_function_fn,
         set_function_attribute_fn,
-        unbound_local_error_fn,
         clear_in_flight_exception_fn,
         bytecode_trace_jitted_slow_fn,
         eval_lazy_import_name_fn,
@@ -9602,11 +9605,6 @@ impl CodeWriter {
                     idx: unary_not_fn_idx,
                     flavor: _unary_not_fn_flavor,
                 },
-            load_fast_check_fn:
-                HelperHandle {
-                    idx: load_fast_check_fn_idx,
-                    flavor: _load_fast_check_fn_flavor,
-                },
             list_extend_fn:
                 HelperHandle {
                     idx: list_extend_fn_idx,
@@ -9746,11 +9744,6 @@ impl CodeWriter {
                 HelperHandle {
                     idx: set_function_attribute_fn_idx,
                     flavor: _set_function_attribute_fn_flavor,
-                },
-            unbound_local_error_fn:
-                HelperHandle {
-                    idx: unbound_local_error_fn_idx,
-                    flavor: _unbound_local_error_fn_flavor,
                 },
             clear_in_flight_exception_fn:
                 HelperHandle {
@@ -9897,8 +9890,6 @@ impl CodeWriter {
             load_from_dict_or_globals_fn_idx,
             call_function_ex_fn_idx,
             unary_not_fn_idx,
-            load_fast_check_fn_idx,
-            unbound_local_error_fn_idx,
             list_extend_fn_idx,
             set_add_fn_idx,
             set_update_fn_idx,
@@ -10688,21 +10679,22 @@ impl CodeWriter {
                     None,
                     py_pc as i64,
                 );
-                let code_const: super::flow::FlowValue = super::flow::Constant::new(
-                    super::flow::ConstantValue::Signed(roots.get(code_slot) as i64),
-                    Some(Kind::Ref),
-                )
-                .into();
-                let name_idx_const: super::flow::FlowValue =
+                let varindex_const: super::flow::FlowValue =
                     super::flow::Constant::signed($idx as i64).into();
-                let exc_value = emit_graph_op_with_result(
+                let exc_value = emit_load_fast_failed_inline_call(
                     &mut graph,
                     &current_block.block(),
-                    "unbound_local_error",
-                    vec![code_const.into(), name_idx_const.into()],
-                    Kind::Ref,
+                    frame_var.into(),
+                    varindex_const,
                     py_pc as i64,
                 );
+                inline_call_continuations.push(InlineCallContinuation {
+                    block: current_block.block(),
+                    result: exc_value,
+                    state: current_state.clone(),
+                    py_pc,
+                    result_on_stack: false,
+                });
                 emit_raise!(0u16, exc_value.into(), py_pc as i64, true, true);
             }};
         }

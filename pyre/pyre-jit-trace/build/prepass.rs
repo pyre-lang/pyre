@@ -933,6 +933,15 @@ fn real_main() {
                     "ExecutionContext",
                     "call_trace",
                 ]),
+                // LOAD_FAST_CHECK / DELETE_FAST unbound arm
+                // (`codewriter.rs emit_load_fast_failed_inline_call`).
+                // `pyopcode.py _load_fast_failed` is `@dont_inline` and the
+                // portal never names it: the codewriter emits the inline_call.
+                majit_translate::CallPath::from_segments([
+                    "pyframe",
+                    "PyFrame",
+                    "_load_fast_failed",
+                ]),
             ],
             // `support.py` `builtin_func_for_spec` / `inline_calls_to`
             // look the helper up under the single-segment impl name.

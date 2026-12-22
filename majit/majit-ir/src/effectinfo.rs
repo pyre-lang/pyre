@@ -1341,23 +1341,6 @@ pub enum RuntimeHelperKind {
     /// into the following CALL.  Falls through to the residual for every shape
     /// [`pyre_interpreter::baseobjspace::load_special_fast_path`] declines.
     LoadSpecial,
-    /// `load_fast_check_fn(value, code, name_idx)` — the LOAD_FAST_CHECK
-    /// residual (`lower_load_fast_check_hlop_to_insn`).  The Ref operands are
-    /// the local's value and the jitcode's own PyCode; the Int operand is the
-    /// `co_varnames` index the `UnboundLocalError` names.  The helper is the
-    /// identity on a bound local, so the full-body walker recognises this tag
-    /// to fold it to `guard_nonnull(value)` plus the operand itself — the
-    /// nullity test upstream spells with a guard rather than a call
-    /// (`pyjitpl.py _establish_nullity`).  A guard failure resumes at the
-    /// opcode, where the interpreter re-runs it and raises.
-    LoadFastCheck,
-    /// `unbound_local_error_fn(code, name_idx)` — the unbound arm of
-    /// DELETE_FAST (`pyopcode.py DELETE_FAST`, the `oefmt` under
-    /// `if self.locals_cells_stack_w[varindex] is None`).  It builds the
-    /// `UnboundLocalError` value from the code object's immutable
-    /// `co_varnames` and returns it for the `raise` that follows: nothing is
-    /// published and no user code runs.
-    UnboundLocalError,
     /// `bh_convert_value_fn(value, conv)` — the CONVERT_VALUE helper
     /// (`runtime_ops::convert_value`: `!s`/`!r`/`!a`).  A user `__str__` /
     /// `__repr__` runs Python here, so the generic residual is opaque.

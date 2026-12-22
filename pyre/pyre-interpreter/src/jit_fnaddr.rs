@@ -6821,6 +6821,15 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::pyerror_from_exc_object",
         crate::error::__majit_call_target_pyerror_from_exc_object,
     );
+    // `pyopcode.py _load_fast_failed`. `bhimpl_inline_call_*` calls
+    // `cpu.bh_call_*(jitcode.fnaddr)`; without this binding the jitcode
+    // stays a symbolic hash.
+    cpa2!(
+        &mut entries,
+        "pyframe::PyFrame::_load_fast_failed",
+        "pyre_interpreter::pyframe::PyFrame::_load_fast_failed",
+        crate::pyframe::__majit_call_target__load_fast_failed,
+    );
     cpa1!(
         &mut entries,
         "pyre_interpreter::error::pyerror_from_rpyexc_value_cell",
@@ -13345,6 +13354,17 @@ mod tests {
         assert_eq!(
             bindings["pyre_interpreter::pyerror_from_exc_object"],
             from_exc
+        );
+        let load_fast_failed: extern "C" fn(i64, i64) -> i64 =
+            crate::pyframe::__majit_call_target__load_fast_failed;
+        let load_fast_failed = load_fast_failed as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyframe::PyFrame::_load_fast_failed"],
+            load_fast_failed
+        );
+        assert_eq!(
+            bindings["pyre_interpreter::pyframe::PyFrame::_load_fast_failed"],
+            load_fast_failed
         );
         let from_rpyexc: extern "C" fn(i64) -> i64 =
             crate::error::__majit_call_target_pyerror_from_rpyexc_value_cell;

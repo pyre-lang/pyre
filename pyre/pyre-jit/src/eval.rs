@@ -5410,6 +5410,8 @@ fn build_gc() -> Box<MiniMarkGC> {
                         pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
                         pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
+                        pyre_interpreter::error::PYERROR_FMT_XSTRING0_OFFSET,
+                        pyre_interpreter::error::PYERROR_FMT_XSTRING1_OFFSET,
                     ],
                 )
             },
@@ -6483,6 +6485,8 @@ fn walk_immortal_exception_singleton_roots(visitor: &mut dyn FnMut(&mut majit_ir
             pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
             pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
             pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
+            pyre_interpreter::error::PYERROR_FMT_XSTRING0_OFFSET,
+            pyre_interpreter::error::PYERROR_FMT_XSTRING1_OFFSET,
         ] {
             let slot = (carrier as usize + offset) as *mut majit_ir::GcRef;
             visitor(&mut *slot);

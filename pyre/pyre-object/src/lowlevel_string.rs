@@ -408,6 +408,48 @@ pub extern "C" fn jit_ll_strconcat(
     out as *mut crate::unicodeobject::Utf8Str
 }
 
+/// `rstr.py LLHelpers.ll_join_strs` — join rstr `STR` payloads into one fresh
+/// `STR` (`''.join(lst)`) with a single allocation. A null item is the empty
+/// payload.
+///
+/// The block comes from [`bh_alloc_str_nofill`], which does not collect, so
+/// `items` need no roots across it. Length overflow and a refused allocation
+/// answer null.
+pub fn ll_join_strs(
+    items: &[*mut crate::unicodeobject::Utf8Str],
+) -> *mut crate::unicodeobject::Utf8Str {
+    // Special case for length 1 items
+    if items.len() == 1 {
+        return items[0];
+    }
+    let mut itemslen: usize = 0;
+    for &item in items {
+        let item_len = unsafe { crate::unicodeobject::utf8_payload_bytes(item) }.len();
+        let Some(total) = itemslen.checked_add(item_len) else {
+            return std::ptr::null_mut();
+        };
+        itemslen = total;
+    }
+    let result = bh_alloc_str_nofill(itemslen);
+    if result == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut res_index = 0;
+    for &item in items {
+        let item_chars = unsafe { crate::unicodeobject::utf8_payload_bytes(item) };
+        unsafe {
+            copy_raw_to_string(
+                item_chars.as_ptr(),
+                result as crate::gc_hook::GCREF,
+                res_index,
+                item_chars.len(),
+            );
+        }
+        res_index += item_chars.len();
+    }
+    result as *mut crate::unicodeobject::Utf8Str
+}
+
 /// `rstr.py LLHelpers.ll_streq` — compare two rstr `STR` payloads.
 ///
 /// `@jit.elidable` and `@jit.oopspec('stroruni.equal(s1, s2)')`: the
