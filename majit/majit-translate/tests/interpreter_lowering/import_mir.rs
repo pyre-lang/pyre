@@ -1106,9 +1106,10 @@ fn root_producers(
 /// `str2charp` is `raw_malloc_or_memory_error(bytes)?` then
 /// `copy_bytes(s.as_ptr(), array.cast(), …)`, so the dst is the `Ok`
 /// payload of that Result. `raw_malloc` is its own graph (`libc::malloc`
-/// then `p.cast()`); that identity cast is `cast_int_to_ptr(CCHARP)`
-/// (`lltype.py` `ann_cast_int_to_ptr` / `rffi.cast`). The annotator carries
-/// `SomePtr(CCHARP)` onto `copy_bytes` dst.
+/// then `p.cast()`); that cast is `cast_ptr_to_int` then
+/// `cast_int_to_ptr(CCHARP)` (`rbuiltin.py` `gen_cast` / `lltype.py`
+/// `ann_cast_int_to_ptr`). The annotator carries `SomePtr(CCHARP)` onto
+/// `copy_bytes` dst.
 #[test]
 fn charpsize2str_and_str2charp_copy_bytes_dst_is_ccharp() {
     use majit_translate::translator::rtyper::lltypesystem::rffi::CCHARP;
@@ -1200,12 +1201,25 @@ fn charpsize2str_and_str2charp_copy_bytes_dst_is_ccharp() {
         "raw_malloc return is 2-arg cast_int_to_ptr; ret_roots={ret_roots:?} leaves={:?}",
         call_leaves(&raw_malloc)
     ));
-    let malloc_roots = root_producers(&raw_malloc, &wrap);
+    // `libc::malloc` returns `VOIDP`; `gen_cast` takes its address first.
+    let word_roots = root_producers(&raw_malloc, &wrap);
+    let voidp = word_roots
+        .iter()
+        .find_map(|(kind, _)| match kind {
+            OpKind::Call { args, .. } if call_path_leaf(kind) == Some("cast_ptr_to_int") => {
+                args.first().and_then(LinkArg::as_variable).cloned()
+            }
+            _ => None,
+        })
+        .expect(&format!(
+            "cast_int_to_ptr takes the cast_ptr_to_int word; word_roots={word_roots:?}"
+        ));
+    let malloc_roots = root_producers(&raw_malloc, &voidp);
     assert!(
         malloc_roots
             .iter()
             .any(|(kind, _)| call_path_leaf(kind) == Some("malloc")),
-        "cast_int_to_ptr addr roots at libc::malloc; malloc_roots={malloc_roots:?}"
+        "cast_ptr_to_int operand roots at libc::malloc; malloc_roots={malloc_roots:?}"
     );
 
     for graph in [&charpsize, &str2charp, &raw_malloc] {

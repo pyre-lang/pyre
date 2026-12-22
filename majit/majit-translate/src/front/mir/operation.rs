@@ -6144,7 +6144,11 @@ impl<'a> Lowering<'a> {
                     // `is_items_block_base_ptr_add` drops the byte offset, so
                     // the `*mut u8` between its two casts is the erased GC
                     // pointer (`llmemory.cast_ptr_to_adr`), not a CCHARP word.
-                    if graph_is_items_block_base_accessor(&self.graph.name) {
+                    // An accessor that returns the `*mut u8` itself returns
+                    // the address.
+                    if graph_is_items_block_base_accessor(&self.graph.name)
+                        && !tyref_is_raw_u8_ptr(&self.body.locals.locals[0].ty, self.llbc)
+                    {
                         if tyref_is_raw_u8_ptr(dest_ty, self.llbc)
                             && matches!(src_kind, Some(ValueType::Ref(_)))
                         {
@@ -19816,6 +19820,7 @@ pub(in crate::front::mir) fn emit_dest_typed_cast_int_to_ptr(
     ptr_ty: crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> Variable {
     use crate::flowspace::model::ConstValue;
+    let addr = address_word(graph, bb_id, addr);
     let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
     raw.set_concretetype(Some(ptr_ty.clone()));
     graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -19864,6 +19869,7 @@ pub(in crate::front::mir) fn emit_cast_int_to_carray_ptr(
     item: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
 ) -> Variable {
     use crate::flowspace::model::ConstValue;
+    let addr = address_word(graph, bb_id, addr);
     let ptr_ty = lltype_for_direct_ptradd_pointer(None, item);
     let raw = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
     raw.set_concretetype(Some(ptr_ty.clone()));

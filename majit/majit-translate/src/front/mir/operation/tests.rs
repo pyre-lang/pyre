@@ -699,6 +699,43 @@ fn emit_cast_int_to_voidp_is_two_arg_voidp() {
     assert_eq!(raw.concretetype().as_ref(), Some(&*VOIDP));
 }
 
+/// `p as *mut c_void` of a CCHARP `p` (`msync(start.add(offset))`):
+/// `rbuiltin.py` `gen_cast` emits `cast_ptr_to_int`, then
+/// `cast_int_to_ptr(VOIDP, int)`.
+#[test]
+fn ccharp_to_voidp_goes_through_cast_ptr_to_int() {
+    let mut graph = FunctionGraph::new("test");
+    let bb = graph.startblock;
+    let addr = graph
+        .push_op_var(bb, OpKind::ConstInt(8), true)
+        .expect("addr");
+    let ccharp = super::emit_cast_int_to_ccharp(&mut graph, bb, addr);
+    super::emit_cast_int_to_voidp(&mut graph, bb, ccharp.clone());
+    let calls: Vec<_> = graph.blocks[bb.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } => Some((
+                segments.last().expect("leaf").as_str(),
+                args.last().and_then(|arg| arg.as_variable()).cloned(),
+                op.result.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let leaves: Vec<_> = calls.iter().map(|(leaf, ..)| *leaf).collect();
+    assert_eq!(
+        leaves,
+        ["cast_int_to_ptr", "cast_ptr_to_int", "cast_int_to_ptr"]
+    );
+    assert_eq!(calls[1].1, Some(ccharp));
+    assert_eq!(calls[2].1, calls[1].2);
+}
+
 /// `cast_int_to_ptr(VOIDPP, int)` (`rffi.py` `VOIDPP`).
 #[test]
 fn emit_cast_int_to_voidpp_is_two_arg_voidpp() {
