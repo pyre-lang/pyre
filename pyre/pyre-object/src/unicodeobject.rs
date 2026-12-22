@@ -110,9 +110,11 @@ fn alloc_raw_utf8_payload(len: usize) -> crate::gc_hook::GCREF {
         return std::ptr::null_mut();
     };
     // `rstr.STR` is a `GcStruct`; a prebuilt `rpy_string` carries
-    // `init_gc_object_immortal`. `malloc_varsize` returns a GC `Ptr`
-    // (`history.py` `getkind` `'ref'`), so identity is `llmemory.GCREF`.
-    // Payload writes are `rffi.CCHARP` / `llmemory.cast_ptr_to_adr`.
+    // `init_gc_object_immortal`. `malloc_varsize` returns `Ptr(STR)`
+    // (`history.py` `getkind` `'ref'`). pyre-object has no typed STR
+    // pointer type, so the STR identity is carried as the erased `GCREF`
+    // (`llmemory.GCREF`, `cast_opaque_ptr` of `Ptr(STR)`). Payload writes
+    // are `rffi.CCHARP` / `llmemory.cast_ptr_to_adr`.
     let gc =
         majit_gc::header::alloc_varsize_with_gc_header_immortal(total, lowlevel_str_gc_type_id());
     if gc.is_null() {

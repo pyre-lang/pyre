@@ -1580,8 +1580,11 @@ impl<'a> Lowering<'a> {
         // annotation until `FunctionReprBase.call` (`rpbc.py`). A
         // GCREF-typed place can still intern as a classed GC pointer,
         // so the recast keys off the formal, not the actual's place
-        // type. GCREF→GCREF is identity at consider
-        // (`ann_cast_opaque_ptr` dest) and rtype (same `lowleveltype`).
+        // type. `HighLevelOp.convertvar` (`rtyper.py`) / `rmodel.py`
+        // returns the variable unchanged when from-repr equals
+        // to-repr: an actual interned as `llmemory.GCREF`
+        // (`src_word_is_gcref` on the intern, not the declared
+        // spelling) gets no op.
         for (index, formal) in call_formals.iter().enumerate() {
             if !tyref_is_gcref_spelling(formal, self.llbc) {
                 continue;
@@ -1589,6 +1592,9 @@ impl<'a> Lowering<'a> {
             let Some(actual) = args.get(index).cloned() else {
                 continue;
             };
+            if self.src_word_is_gcref(None, &actual) {
+                continue;
+            }
             let (kind, res) = self.recast_instance_to_gcref(&actual);
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: Some(res.clone()),

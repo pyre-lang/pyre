@@ -131,10 +131,10 @@ fn str_nursery_bytes(len: usize) -> usize {
 /// contract, including when the helper drops its copy and returns null.
 fn convert(items: Vec<String>) -> *mut u8 {
     let mut items = items;
-    let payload = jit_ll_list_str_from_rust_vec(&mut items);
+    let gc = jit_ll_list_str_from_rust_vec(&mut items);
     std::mem::forget(items);
-    assert!(!payload.is_null(), "object-items allocation must succeed");
-    payload
+    assert!(!gc.is_null(), "object-items allocation must succeed");
+    gc as *mut u8
 }
 
 /// A stack slot registered with `RootSet` for one collection. `Drop` removes

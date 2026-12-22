@@ -157,7 +157,9 @@ pub fn mallocstr(length: usize) -> i64 {
 
 /// `rstr.py _new_copy_contents_fun.copy_raw_to_string`: copy `length` bytes
 /// from the raw buffer `ptrsrc` (`rffi.CCHARP`) into the low-level string
-/// `dst` (`llmemory.GCREF`) starting at char `dststart`. Interior addressing
+/// `dst` (`Ptr(STR)`) starting at char `dststart`. pyre-object has no typed
+/// STR pointer type, so the STR identity is carried as the erased `GCREF`
+/// (`llmemory.GCREF`, `cast_opaque_ptr` of `Ptr(STR)`). Interior addressing
 /// is `llmemory.cast_ptr_to_adr`. `@jit.dont_look_inside`: the JIT sees a
 /// residual call, never the raw copy.
 ///
@@ -215,8 +217,10 @@ fn alloc_lowlevel_string(
     let gc_ptr = if !gc_ptr.is_null() {
         // Nursery GC allocation is not specified to clear the payload.
         // `malloc_zero_filled` is false, so only the zero-fill callers pay it.
-        // Identity stays `llmemory.GCREF` (`history.py` `getkind`); the
-        // payload window is `rffi.CCHARP` / `llmemory.Address`.
+        // Upstream identity is `Ptr(STR)`; pyre-object has no typed STR
+        // pointer type, so the STR identity is carried as the erased `GCREF`
+        // (`llmemory.GCREF`, `cast_opaque_ptr` of `Ptr(STR)`). The payload
+        // window is `rffi.CCHARP` / `llmemory.Address`.
         if zero_fill {
             unsafe { std::ptr::write_bytes(gc_ptr as *mut u8, 0, total_size) };
         }
@@ -227,7 +231,10 @@ fn alloc_lowlevel_string(
         // Host fallback of `rstr.mallocstr` (`malloc(STR, length)`): reclaimable
         // `malloc_varsize`, not a prebuilt. The leaf still stamps
         // `init_gc_object_immortal` so a write barrier skips it; dealloc
-        // frees the `std::alloc` block. Identity is `llmemory.GCREF`.
+        // frees the `std::alloc` block. Upstream identity is `Ptr(STR)`;
+        // pyre-object has no typed STR pointer type, so the STR identity is
+        // carried as the erased `GCREF` (`llmemory.GCREF`, `cast_opaque_ptr`
+        // of `Ptr(STR)`).
         let ptr = if zero_fill {
             majit_gc::header::alloc_varsize_with_gc_header_zeroed(total_size, tid)
         } else {
