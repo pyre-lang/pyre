@@ -3235,6 +3235,10 @@ fn ensure_enum_variant_instance_layout(
         // size wider than the target word re-banks it FLAG_STRUCT.
         // Instantiated fields still go through `substitute_field_type`,
         // which peels the same handle.
+        // A fieldless enum type argument is its tag, as
+        // `tyref_to_field_layout_string` spells a declared field of it.
+        // The enum's name would take the unknown-name pointer arm, and the
+        // GC would trace the stored tag.
         let concrete = if inst_args.is_empty() {
             tyref_to_field_layout_string(
                 &field.ty,
@@ -3243,6 +3247,8 @@ fn ensure_enum_variant_instance_layout(
                 raw_alloc_flavor_structs,
                 None,
             )
+        } else if let Some(tag) = fieldless_enum_field_layout_spelling(&field_ty, llbc) {
+            tag
         } else {
             substitute_field_type(
                 &field.ty,
