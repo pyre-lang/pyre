@@ -604,10 +604,18 @@ fn alloc_callee_frame(
     w_globals: PyObjectRef,
     execution_context: *const pyre_interpreter::PyExecutionContext,
 ) -> *mut PyFrame {
-    let frame = match PyFrame::try_new_for_call_with_closure_and_globals_obj(
-        code,
-        args,
-        w_globals,
+    // `baseobjspace.py createframe` takes no argument list. Pin the
+    // positionals across `pick_builtin` and write them after
+    // (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
+    let roots = pyre_object::gc_roots::push_roots();
+    let mut live = Vec::with_capacity(2 + args.len());
+    live.push(code as PyObjectRef);
+    live.push(w_globals);
+    live.extend_from_slice(args);
+    let base = roots.pin_roots(&live);
+    let mut frame = match PyFrame::try_new_for_call_with_closure_and_globals_obj(
+        roots.get(base) as *const (),
+        roots.get(base + 1),
         execution_context,
         PY_NULL,
         pyre_interpreter::pyframe::FrameLocalsArrayAllocation::OldGenGc,
@@ -618,6 +626,9 @@ fn alloc_callee_frame(
             return std::ptr::null_mut();
         }
     };
+    for i in 0..args.len() {
+        frame.set_locals_w(i, roots.get(base + 2 + i));
+    }
     let boxed = match pyre_interpreter::pyframe::FrameBox::new(frame) {
         Ok(boxed) => boxed,
         Err(mut e) => {
@@ -715,7 +726,7 @@ pub unsafe fn walk_jit_callee_frame_roots_area(
         // Mark the frame object itself — this list is its only root
         // until the call returns. The slot is handed over as a mutable
         // `GcRef` so the collector updates it in place when a nursery frame
-        // moves (`shadowstack.py`).
+        // moves (`shadowstack.py` `walk_stack_root`).
         visitor(unsafe { &mut *(slot as *mut *mut PyFrame as *mut GcRef) });
         unsafe { visit_callee_frame_roots(*slot, visitor) };
     }
@@ -1404,6 +1415,97 @@ fn run_frame_through_portal(frame_ptr: i64, entry: PortalEntry) -> i64 {
     result as i64
 }
 
+/// `PYRE_JIT=0` master off, resolved once through `jit_env` so a wasm
+/// guest sees runner-forwarded values.
+pub(crate) fn pyre_jit_disabled() -> bool {
+    static PYRE_JIT_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PYRE_JIT_DISABLED
+        .get_or_init(|| majit_metainterp::jit_env::env_var("PYRE_JIT").as_deref() == Some("0"))
+}
+
+/// `warmspot.py ll_portal_runner` for the jd0 driver: the JIT half of
+/// `maybe_compile_and_run` then `portal_ptr`. It never enters or leaves
+/// the execution context; the caller's `execute_frame` bracket owns that.
+pub(crate) fn pypyjit_ll_portal_runner(
+    _next_instr: i64,
+    _is_being_profiled: i64,
+    _pycode: PyObjectRef,
+    frame: &mut PyFrame,
+    _ec: *mut pyre_interpreter::PyExecutionContext,
+) -> PyResult {
+    // `ensure_pyre_jit_process_setup` collects on the first frame
+    // (`init_gc_root_walkers` / `install_jit_call_bridge`). The `&mut PyFrame`
+    // is a register snapshot of a `FrameBox` DerefMut; `FrameRoot` is the
+    // shadow-stack livevar (`shadowstack.py` `push_roots` / `pop_roots`)
+    // re-read after that collect (`framework.py` `gct_direct_call`).
+    let mut frame_root = crate::eval::FrameRoot::new(frame);
+    crate::eval::ensure_pyre_jit_process_setup();
+    // PYRE_JIT=0 disables JIT entirely, falling back to plain interpreter.
+    if pyre_jit_disabled() {
+        return pyre_interpreter::eval::eval_loop_plain(frame_root.frame());
+    }
+    // A frame with `f_trace` armed is declined inside
+    // `try_function_entry_jit` (`get_w_f_trace`) so `eval_loop_jit` still
+    // fires per-opcode `bytecode_trace`. `is_being_profiled` is a green on
+    // `pypy/module/pypyjit/interp_jit.py` `PyPyJitDriver` (`pypyjitdriver`)
+    // and is not tested here.
+    let code = unsafe { &*pyre_interpreter::pyframe_get_pycode(frame_root.frame()) };
+    // Re-read `frame.pycode` at the gate: `cached_unsupported_jit_shape` may
+    // fill `jit_shape` / consult `graph_jit_shapes`, and a copied `W_Code`
+    // would go stale (`gctransform/shadowstack.py`).
+    let jit_shape = crate::eval::cached_unsupported_jit_shape(
+        frame_root.frame().pycode as pyre_object::PyObjectRef,
+        code,
+    );
+    // Every declining shape runs the frame in the plain interpreter, so the
+    // tracer never sees it. Record the decline in the census — keyed by the
+    // predicate that fired, not just the shape — rather than leaving a silent
+    // no-token gap. `CurrentFrameOnly` covers three unrelated defects and
+    // `ConstEncodingOverflow` is not a defect at all (the frame genuinely
+    // cannot be encoded), so one key per shape cannot rank them. The key comes
+    // from `unsupported_jit_shape`, read only on the decline path so the
+    // `PyCode.jit_shape` fast path stays a single atomic load.
+    // Declining is per-frame: nested callees stay JIT-eligible.
+    match jit_shape {
+        crate::eval::UnsupportedJitShape::None => {}
+        crate::eval::UnsupportedJitShape::CurrentFrameOnly
+        | crate::eval::UnsupportedJitShape::NestedBreakBridgeResume
+        | crate::eval::UnsupportedJitShape::ConstEncodingOverflow => {
+            pyre_jit_trace::trace::fbw_diag::record_gate_declined_shape();
+            pyre_jit_trace::jitcode_dispatch::census_record_frame_shape_decline(
+                code as *const _ as usize,
+                crate::eval::unsupported_jit_shape(code).1,
+            );
+            return pyre_interpreter::eval::eval_loop_plain(frame_root.frame());
+        }
+    }
+    // During bridge tracing, concrete force-helper calls use the plain
+    // interpreter so they cannot nest a `MetaInterp` or feed ops into the
+    // outer `TraceCtx`. `warmspot.py ll_portal_runner` still runs
+    // `maybe_compile_and_run` first: residual portal entries during
+    // `handle_guard_failure` tick other greenkeys, and `bound_reached`
+    // constructs a nested `MetaInterp`. Tick here, park a fire at
+    // `JitCell.trace_next_iteration`'s 0.98, and keep the body on
+    // the plain loop.
+    //
+    // Declines before `install_current_frame`, like every decline above it.
+    // A resume-rebuilt frame never reaches this door: guard-failure resume,
+    // CALL_ASSEMBLER force, and the blackhole recursive portal call
+    // `continue_entered_frame` (`blackhole.py` `_resume_mainloop`,
+    // `resume_in_blackhole`, `bhimpl_jit_merge_point`).
+    {
+        let (drv, _) = crate::eval::driver_pair();
+        if drv.is_bridge_tracing() {
+            crate::eval::tick_function_entry_from_portal(&mut frame_root);
+            return pyre_interpreter::eval::eval_loop_plain(frame_root.frame());
+        }
+    }
+    // RPython warmspot.py ll_portal_runner:
+    //   maybe_compile_and_run(increment_threshold, *args)
+    //   return portal_ptr(*args)
+    crate::eval::portal_runner_body_result(frame_root.frame())
+}
+
 /// warmspot.py `ll_portal_runner` — the raw-address portal entry whose
 /// address is stored in `jd.portal_runner_adr` (warmspot.py) and
 /// called by the synthetic callback loop that `compile_tmp_callback`
@@ -1414,6 +1516,9 @@ fn run_frame_through_portal(frame_ptr: i64, entry: PortalEntry) -> i64 {
 /// declaration order: greens `[next_instr, is_being_profiled, pycode]` then
 /// reds `[frame, ec]`. The red frame owns activation identity, while the green
 /// `next_instr` remains the control coordinate forwarded to the portal.
+/// The C-ABI door for CALL_ASSEMBLER callbacks: the walker's CALL_ASSEMBLER folds record the
+/// execution-context enter/leave themselves (they jump over `execute_frame`), so this door owns only
+/// the hook bracket. The interpreter's jd0 runner is [`pypyjit_ll_portal_runner`].
 #[majit_macros::jit_may_force]
 pub extern "C" fn ll_portal_runner_shim(
     next_instr: i64,
@@ -2568,7 +2673,7 @@ fn jit_blackhole_resume_from_guard(
     // through `Arc<ResumeStorage>` so blackhole resume reads the same
     // `rd_consts` the GC root walker updates) and the guard's own
     // `fail_arg_types` for the deadframe slot types
-    // (`ResumeDeadframeRoots`). Both come off the one descr so the
+    // (`DeadFrameRefRoots`). Both come off the one descr so the
     // storage and the types cannot describe different deadframes.
     if let Some(storage) = majit_metainterp::resume::get_resumestorage(&descr_arc) {
         if majit_metainterp::majit_log_enabled() {
@@ -3013,12 +3118,11 @@ fn leave_frames_handed_to_portal_call(
 /// The escape-propagation arm of `ExecutionContext.leave`, for the portal
 /// activation whose chain restore is emitted by the compiled trace.
 ///
-/// `portal_traced_activation_result` must not call
-/// [`leave_compiled_frame_chain`]: `record_ec_leave_frame_chain` owns the
-/// `topframeref` restore after CALL_ASSEMBLER returns.  It still owes this
-/// independent half of the same upstream `finally`, however.  A frame that
-/// escaped (or raised) forces and marks its caller so a later `f_back` walk
-/// cannot reach a caller virtual reference that was finished unforced.
+/// `record_ec_leave_frame_chain` owns the `topframeref` restore after
+/// CALL_ASSEMBLER returns.  This is the independent half of the same
+/// upstream `finally`.  A frame that escaped (or raised) forces and marks
+/// its caller so a later `f_back` walk cannot reach a caller virtual
+/// reference that was finished unforced.
 pub(crate) fn propagate_portal_frame_escape(frame: *mut PyFrame, got_exception: bool) {
     if frame.is_null() {
         return;
@@ -4371,6 +4475,9 @@ fn trace_and_compile_from_bridge_body(
             return trace_tuple_hash_bridge_via_interpret(
                 descr_arc, green_key, raw_values, guard_exc,
             );
+        }
+        if jd_index == Some(pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX) {
+            return trace_sortkey_bridge_via_interpret(descr_arc, green_key, raw_values, guard_exc);
         }
         let Some(portal) = jd_index.and_then(NovablePortal::of_jitdriver) else {
             return BridgeResolution::ResumeBlackhole;
@@ -6006,28 +6113,21 @@ fn tuple_hash_finish_int(finish_args: &[majit_ir::OpRef]) -> i64 {
 }
 
 fn live_tuple_hash_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
-    if jump_args.len() < 4 {
+    let n = pyre_jit_trace::jitcode_runtime::compiled_jit_driver_for_key(
+        pyre_jit_trace::tuplehash_state::TUPLEHASH_PORTAL_KEY,
+    )?
+    .red_marker_positions
+    .as_ref()?
+    .len();
+    if jump_args.len() < n {
         return None;
     }
     let (driver, _) = crate::eval::driver_pair();
     let ctx = driver.meta_interp_mut().trace_ctx()?;
-    let len = match ctx.concrete_of_opref(jump_args[0]) {
-        Some(majit_ir::Value::Int(v)) => v,
-        _ => return None,
-    };
-    let acc = match ctx.concrete_of_opref(jump_args[1]) {
-        Some(majit_ir::Value::Int(v)) => v,
-        _ => return None,
-    };
-    let i = match ctx.concrete_of_opref(jump_args[2]) {
-        Some(majit_ir::Value::Int(v)) => v,
-        _ => return None,
-    };
-    let obj = match ctx.concrete_of_opref(jump_args[3]) {
-        Some(majit_ir::Value::Ref(majit_ir::GcRef(ptr))) if ptr != 0 => ptr as PyObjectRef,
-        _ => return None,
-    };
-    Some(pyre_jit_trace::tuplehash_state::tuple_hash_live_values(len, acc, i, obj).to_vec())
+    jump_args[..n]
+        .iter()
+        .map(|op| ctx.concrete_of_opref(*op))
+        .collect()
 }
 
 /// `pyjitpl.py MetaInterp.reached_loop_header` for a `hash_driver` bridge
@@ -6150,6 +6250,427 @@ fn end_tuple_hash_bridge_drained_compile() -> BridgeResolution {
 }
 
 fn finish_tuple_hash_bridge_compiled(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
+    let (driver, _) = crate::eval::driver_pair();
+    driver.meta_interp_mut().finish_trace_live();
+    driver.meta_interp_mut().clear_pending_abort();
+    driver.meta_interp_mut().clear_trace_session();
+    match live_args {
+        Some(args) => BridgeResolution::CompiledContinueLive(args),
+        None => BridgeResolution::ResumeBlackhole,
+    }
+}
+
+/// `compile.py _trace_and_compile_from_bridge` + `pyjitpl.py
+/// MetaInterp.handle_guard_failure` for `sortkey_jmp`.
+///
+/// `jitdriver_sd` is `SORTKEY_JD_INDEX`. The loop-exit guard
+/// (`GuardFalse(IntLt(i+1,len))`) walks the remaining portal body to the
+/// merge point; `compile_trace` attaches the continue-bridge. A finish is
+/// `compile_done_with_this_frame` with `done_with_this_frame_descr_void`.
+fn trace_sortkey_bridge_via_interpret(
+    descr_arc: &std::sync::Arc<dyn majit_ir::Descr>,
+    green_key: u64,
+    raw_values: &[i64],
+    guard_exc: i64,
+) -> BridgeResolution {
+    let Some(session) = start_novable_bridge_session(
+        descr_arc,
+        green_key,
+        raw_values,
+        guard_exc,
+        pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX,
+    ) else {
+        return BridgeResolution::ResumeBlackhole;
+    };
+    let mainjitcode = &session.mainjitcode;
+    let portal_pc = {
+        use majit_metainterp::{JitCodeSym, JitState};
+        let meta = pyre_jit_trace::sortkey_state::SortkeyJitState {
+            strategy_type: PY_NULL,
+            tp: PY_NULL,
+        }
+        .build_meta(0, &pyre_jit_trace::state::PyreEnv);
+        pyre_jit_trace::sortkey_state::SortkeyJitState::create_sym(&meta, 0).loop_header_pc()
+    };
+    let (strategy_type, tp, mut sym) = sortkey_sym_from_rebuilt_portal(mainjitcode, portal_pc);
+    // `drive_sortkey_trace` pins the two greens and the two GC reds
+    // (`list_w`, `w_callable`) across `force_start_tracing` /
+    // `interpret` / `compile_loop`. The same objects are live across this
+    // walk and `compile_sortkey_bridge_close`.
+    let list_w = concrete_ref_of(sym.list_w).unwrap_or(PY_NULL);
+    let w_callable = concrete_ref_of(sym.w_callable).unwrap_or(PY_NULL);
+    let roots = pyre_object::gc_roots::push_roots();
+    let base = roots.pin_roots(&[strategy_type, tp, list_w, w_callable]);
+    let strategy_type = roots.get(base);
+    let tp = roots.get(base + 1);
+    {
+        use majit_metainterp::JitState;
+        let (driver, _) = crate::eval::driver_pair();
+        let meta = driver.meta_interp_mut();
+        let trace_meta = pyre_jit_trace::sortkey_state::SortkeyJitState { strategy_type, tp }
+            .build_meta(0, &pyre_jit_trace::state::PyreEnv);
+        meta.begin_trace_session(trace_meta);
+    }
+
+    let resume = {
+        let (driver, _) = crate::eval::driver_pair();
+        driver.meta_interp_mut().prepare_resume_from_failure()
+    };
+    if let majit_metainterp::PrepareResumeFromFailure::ExitFrameWithExceptionRef(exc) = resume {
+        abort_active_bridge_trace("resume exits the frame with an exception");
+        return BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
+            exc.0 as PyObjectRef,
+        ));
+    }
+
+    // `pyjitpl.py MetaInterp.reached_loop_header`: a CloseLoop that only
+    // appends a merge point (`cancelled, tracing more...`) RETURNS and
+    // `_interpret` keeps recording. Re-enter `interpret` from that merge
+    // point until compile, finish, or abort.
+    loop {
+        let action = {
+            let (driver, _) = crate::eval::driver_pair();
+            driver.meta_interp_mut().interpret(&mut sym, portal_pc)
+        };
+        if majit_metainterp::majit_log_enabled() {
+            eprintln!(
+                "[sortkey] bridge interpret action={action:?} key={green_key} descr=0x{:x}",
+                majit_ir::descr_identity(descr_arc)
+            );
+        }
+        match action {
+            majit_metainterp::TraceAction::CloseLoop => {
+                // `jitdriver.rs` CloseLoop reads `reached_loop_header`
+                // `close_jump_boxes` (`live_arg_boxes` after leftover).
+                // `collect_jump_args` is the guard-fail InputArgs.
+                let jump_args = {
+                    let (driver, _) = crate::eval::driver_pair();
+                    driver.meta_interp_mut().trace_ctx().and_then(|ctx| {
+                        ctx.close_jump_boxes
+                            .as_ref()
+                            .map(|b| b.iter().map(|(op, _)| *op).collect::<Vec<_>>())
+                    })
+                };
+                if let Some(jump_args) = jump_args {
+                    if let Some(resolution) = compile_sortkey_bridge_close(green_key, &jump_args) {
+                        return resolution;
+                    }
+                } else {
+                    abort_active_bridge_trace("no close_jump_boxes");
+                    return BridgeResolution::ResumeBlackhole;
+                }
+            }
+            majit_metainterp::TraceAction::CloseLoopWithArgs { jump_args, .. } => {
+                if let Some(resolution) = compile_sortkey_bridge_close(green_key, &jump_args) {
+                    return resolution;
+                }
+            }
+            other => return apply_sortkey_bridge_action(other, &sym),
+        }
+    }
+}
+
+/// Rebuild [`SortkeySym`] from the portal frame `rebuild_from_resumedata`
+/// left on the framestack.
+///
+/// Greens `strategy_type`/`tp` come from `green_r`. Reds are the recorded
+/// merge-point list (`jtransform.py` `autodetect_jit_markers_redvars` /
+/// `red_marker_positions`): walk that list and consume `red_i`/`red_r`
+/// in kind order. Marker operand `i` is live (`listobject.py`
+/// `_compute_keys_for_sorting`).
+fn sortkey_sym_from_rebuilt_portal(
+    mainjitcode: &majit_metainterp::JitCode,
+    portal_pc: usize,
+) -> (
+    PyObjectRef,
+    PyObjectRef,
+    pyre_jit_trace::sortkey_state::SortkeySym,
+) {
+    use majit_metainterp::JitState;
+    let dummy_meta = pyre_jit_trace::sortkey_state::SortkeyJitState {
+        strategy_type: PY_NULL,
+        tp: PY_NULL,
+    }
+    .build_meta(0, &pyre_jit_trace::state::PyreEnv);
+    let mut sym = pyre_jit_trace::sortkey_state::SortkeyJitState::create_sym(&dummy_meta, 0);
+    if portal_pc + 2 >= mainjitcode.code.len() {
+        return (PY_NULL, PY_NULL, sym);
+    }
+    let banks = majit_metainterp::decode_jit_merge_point_banks(&mainjitcode.code, portal_pc);
+    let recorded = pyre_jit_trace::jitcode_runtime::compiled_reds(
+        pyre_jit_trace::sortkey_state::SORTKEY_PORTAL_KEY,
+        &pyre_jit_trace::sortkey_state::SORTKEY_MARKER_REDS,
+    );
+    let (strategy_type_op, tp_op, red_ops) = {
+        let (driver, _) = crate::eval::driver_pair();
+        let meta = driver.meta_interp();
+        let Some(frame) = meta
+            .framestack
+            .frames
+            .iter()
+            .find(|frame| frame.jitcode.try_index() == mainjitcode.try_index())
+        else {
+            return (PY_NULL, PY_NULL, sym);
+        };
+        let strategy_type_op = banks
+            .green_r
+            .first()
+            .and_then(|&reg| frame.ref_regs.get(reg).copied().flatten());
+        let tp_op = banks
+            .green_r
+            .get(1)
+            .and_then(|&reg| frame.ref_regs.get(reg).copied().flatten());
+        let mut int_i = 0usize;
+        let mut ref_i = 0usize;
+        let mut red_ops = Vec::with_capacity(recorded.len());
+        for (_, ty) in recorded.iter() {
+            let op = match *ty {
+                majit_ir::Type::Int => {
+                    let op = banks
+                        .red_i
+                        .get(int_i)
+                        .and_then(|&reg| frame.int_regs.get(reg).copied().flatten());
+                    int_i += 1;
+                    op
+                }
+                majit_ir::Type::Ref => {
+                    let op = banks
+                        .red_r
+                        .get(ref_i)
+                        .and_then(|&reg| frame.ref_regs.get(reg).copied().flatten());
+                    ref_i += 1;
+                    op
+                }
+                majit_ir::Type::Float => panic!("sortkey marker red is float"),
+                majit_ir::Type::Void => None,
+            };
+            red_ops.push(op);
+        }
+        (strategy_type_op, tp_op, red_ops)
+    };
+    for ((name, _), op) in recorded.iter().zip(red_ops) {
+        let Some(op) = op else {
+            continue;
+        };
+        match *name {
+            "i" => sym.i = op,
+            "list_w" => sym.list_w = op,
+            "w_callable" => sym.w_callable = op,
+            other => panic!("unknown sortkey marker red `{other}`"),
+        }
+    }
+    let strategy_type = strategy_type_op
+        .and_then(concrete_ref_of)
+        .unwrap_or(PY_NULL);
+    let tp = tp_op.and_then(concrete_ref_of).unwrap_or(PY_NULL);
+    (strategy_type, tp, sym)
+}
+
+fn apply_sortkey_bridge_action(
+    action: majit_metainterp::TraceAction,
+    sym: &pyre_jit_trace::sortkey_state::SortkeySym,
+) -> BridgeResolution {
+    use majit_metainterp::JitState;
+    let jump_args_from_sym =
+        || pyre_jit_trace::sortkey_state::SortkeyJitState::collect_jump_args(sym);
+    match action {
+        majit_metainterp::TraceAction::CompileTrace => {
+            let jump_args = jump_args_from_sym();
+            let live_args = live_sortkey_args(&jump_args);
+            let (driver, _) = crate::eval::driver_pair();
+            driver.meta_interp_mut().finish_trace_live();
+            driver.meta_interp_mut().clear_pending_abort();
+            driver.meta_interp_mut().clear_trace_session();
+            match live_args {
+                Some(args) => BridgeResolution::CompiledContinueLive(args),
+                None => BridgeResolution::ResumeBlackhole,
+            }
+        }
+        majit_metainterp::TraceAction::Finish {
+            finish_args,
+            finish_arg_types,
+            exit_with_exception,
+            exc_value,
+        } => {
+            // pyjitpl.py `compile_done_with_this_frame`: FINISH with
+            // `done_with_this_frame_descr_void`, then `compile.compile_trace`.
+            if exit_with_exception {
+                drain_backend_jit_exc();
+            }
+            let compile_result = {
+                let (driver, _) = crate::eval::driver_pair();
+                driver.meta_interp_mut().compile_finish_from_active_session(
+                    &finish_args,
+                    finish_arg_types,
+                    exit_with_exception,
+                )
+            };
+            if let Err(stb) = compile_result {
+                let (driver, _) = crate::eval::driver_pair();
+                driver.meta_interp_mut().aborted_tracing(stb.reason);
+            }
+            if exit_with_exception {
+                BridgeResolution::FinishedException(pyre_jit_trace::state::ConcreteValue::Ref(
+                    exc_value as PyObjectRef,
+                ))
+            } else {
+                BridgeResolution::Finished(pyre_jit_trace::state::ConcreteValue::Null)
+            }
+        }
+        majit_metainterp::TraceAction::SegmentedLoop
+        | majit_metainterp::TraceAction::SegmentedBridge { .. } => {
+            cancel_sortkey_bridge_walk(majit_metainterp::SwitchToBlackhole {
+                reason: majit_metainterp::counters::ABORT_SEGMENTED_TRACE,
+                raising_exception: false,
+            })
+        }
+        majit_metainterp::TraceAction::SwitchToBlackhole(stb) => cancel_sortkey_bridge_walk(stb),
+        _ => {
+            let stb = {
+                let (driver, _) = crate::eval::driver_pair();
+                crate::eval::interpret_abort_switch_to_blackhole(driver.meta_interp())
+            };
+            cancel_sortkey_bridge_walk(stb)
+        }
+    }
+}
+
+fn live_sortkey_args(jump_args: &[majit_ir::OpRef]) -> Option<Vec<majit_ir::Value>> {
+    let n = pyre_jit_trace::jitcode_runtime::compiled_jit_driver_for_key(
+        pyre_jit_trace::sortkey_state::SORTKEY_PORTAL_KEY,
+    )?
+    .red_marker_positions
+    .as_ref()?
+    .len();
+    if jump_args.len() < n {
+        return None;
+    }
+    let (driver, _) = crate::eval::driver_pair();
+    let ctx = driver.meta_interp_mut().trace_ctx()?;
+    jump_args[..n]
+        .iter()
+        .map(|op| ctx.concrete_of_opref(*op))
+        .collect()
+}
+
+/// `pyjitpl.py MetaInterp.reached_loop_header` for a `sortkey_jmp` bridge
+/// close (`TraceAction::CloseLoop` / `CloseLoopWithArgs`).
+///
+/// `if not self.partial_trace:` then
+/// `has_compiled_targets(get_procedure_token(greenboxes))` →
+/// `compile_trace(live_arg_boxes, ptoken)`. Success is
+/// `raise_if_successful`. Failure does not give the trace up: control
+/// falls into `compile_loop` while the tracer is live. A drained tracer
+/// ends the walk with the reason `MetaInterp` staged.
+/// `compile_loop` success is `raise_if_successful` →
+/// `raise_continue_running_normally`. `CompileOutcome::Cancelled` with a
+/// live tracer is `cancelled, tracing more...`
+/// (`current_merge_points.append`); `None` tells the interpret loop to
+/// keep recording. `Cancelled` after the tracer is taken, or `Aborted`,
+/// ends the walk with the staged reason. `SwitchToBlackhole` carries its
+/// reason through to `run_blackhole_interp_to_cancel_tracing`.
+fn compile_sortkey_bridge_close(
+    green_key: u64,
+    jump_args: &[majit_ir::OpRef],
+) -> Option<BridgeResolution> {
+    let boxes: Vec<Operand> = {
+        let (driver, _) = crate::eval::driver_pair();
+        let meta = driver.meta_interp_mut();
+        let ctx = meta.trace_ctx().expect("compile_trace: live TraceCtx");
+        jump_args
+            .iter()
+            .copied()
+            .map(|r| ctx.operand_for(r))
+            .collect()
+    };
+    let (has_targets, has_partial_trace) = {
+        let (driver, _) = crate::eval::driver_pair();
+        let meta = driver.meta_interp();
+        (
+            meta.has_compiled_targets(green_key),
+            meta.partial_trace().is_some(),
+        )
+    };
+    if has_targets && !has_partial_trace {
+        let outcome = {
+            let (driver, _) = crate::eval::driver_pair();
+            driver
+                .meta_interp_mut()
+                .compile_trace(green_key, &boxes, true)
+        };
+        match outcome {
+            majit_metainterp::CompileOutcome::Compiled { .. } => {
+                return Some(finish_sortkey_bridge_compiled(live_sortkey_args(jump_args)));
+            }
+            _ => {
+                let still_tracing = {
+                    let (driver, _) = crate::eval::driver_pair();
+                    driver.is_tracing()
+                };
+                if !still_tracing {
+                    return Some(end_sortkey_bridge_drained_compile());
+                }
+                // `reached_loop_header`: compile_trace did not raise;
+                // fall through to the `current_merge_points` scan.
+            }
+        }
+    }
+
+    // Collect live reds before `compile_loop` takes the tracer
+    // (`compile_loop_body` `self.tracing.take()`).
+    let live_args = live_sortkey_args(jump_args);
+    let outcome = {
+        let (driver, _) = crate::eval::driver_pair();
+        driver.meta_interp_mut().compile_loop(&boxes)
+    };
+    if majit_metainterp::majit_log_enabled() {
+        eprintln!("[sortkey] bridge compile_loop outcome={outcome:?} key={green_key}");
+    }
+    match outcome {
+        majit_metainterp::CompileOutcome::Compiled { .. } => {
+            Some(finish_sortkey_bridge_compiled(live_args))
+        }
+        majit_metainterp::CompileOutcome::SwitchToBlackhole { reason } => Some(
+            cancel_sortkey_bridge_walk(majit_metainterp::SwitchToBlackhole {
+                reason,
+                raising_exception: false,
+            }),
+        ),
+        majit_metainterp::CompileOutcome::Cancelled => {
+            let still_tracing = {
+                let (driver, _) = crate::eval::driver_pair();
+                driver.is_tracing()
+            };
+            if still_tracing {
+                if majit_metainterp::majit_log_enabled() {
+                    eprintln!("[sortkey] cancelled, tracing more...");
+                }
+                let (driver, _) = crate::eval::driver_pair();
+                let meta = driver.meta_interp_mut();
+                let _ = meta.take_keep_tracing_after_close();
+                if let Some(ctx) = meta.trace_ctx() {
+                    ctx.resume_walk_after_close();
+                }
+                None
+            } else {
+                // Bridges never mark `JC_TRACING` (`handle_guard_failure`).
+                Some(BridgeResolution::ResumeBlackhole)
+            }
+        }
+        majit_metainterp::CompileOutcome::Aborted => Some(end_sortkey_bridge_drained_compile()),
+    }
+}
+
+/// End a jd4 bridge close whose compile already drained History.
+/// `MetaInterp.abort_trace` consumes the `pending_abort_reason` the
+/// compile staged (`pyjitpl.py aborted_tracing(stb.reason)`).
+fn end_sortkey_bridge_drained_compile() -> BridgeResolution {
+    let (driver, _) = crate::eval::driver_pair();
+    driver.meta_interp_mut().abort_trace(false);
+    BridgeResolution::ResumeBlackhole
+}
+
+fn finish_sortkey_bridge_compiled(live_args: Option<Vec<majit_ir::Value>>) -> BridgeResolution {
     let (driver, _) = crate::eval::driver_pair();
     driver.meta_interp_mut().finish_trace_live();
     driver.meta_interp_mut().clear_pending_abort();
@@ -6332,14 +6853,29 @@ fn cancel_novable_bridge_walk(
 fn cancel_tuple_hash_bridge_walk(stb: majit_metainterp::SwitchToBlackhole) -> BridgeResolution {
     cancel_novable_bridge_walk_with(stb, |args| {
         // `warmspot.py handle_jitexception`: `hash_driver` restarts
-        // `portal_ptr(w_type, len, acc, i, obj)` from the merge point the
-        // blackhole reached.
-        let len = args.red_int.first().copied().unwrap_or(0);
-        let acc = args.red_int.get(1).copied().unwrap_or(0);
-        let i = args.red_int.get(2).copied().unwrap_or(0);
-        let obj = args.red_ref.first().copied().unwrap_or(0) as PyObjectRef;
+        // `portal_ptr` from the merge point the blackhole reached.
+        // I/R banks are flattened through the rewritten red list.
         BridgeResolution::CompiledContinueLive(
-            pyre_jit_trace::tuplehash_state::tuple_hash_live_values(len, acc, i, obj).to_vec(),
+            pyre_jit_trace::jitcode_runtime::compiled_red_values_from_kind_banks(
+                pyre_jit_trace::tuplehash_state::TUPLEHASH_PORTAL_KEY,
+                &args.red_int,
+                &args.red_ref,
+            ),
+        )
+    })
+}
+
+fn cancel_sortkey_bridge_walk(stb: majit_metainterp::SwitchToBlackhole) -> BridgeResolution {
+    cancel_novable_bridge_walk_with(stb, |args| {
+        // `warmspot.py handle_jitexception`: `sortkey_jmp` restarts
+        // `portal_ptr` from the merge point the blackhole reached.
+        // I/R banks are flattened through the rewritten red list.
+        BridgeResolution::CompiledContinueLive(
+            pyre_jit_trace::jitcode_runtime::compiled_red_values_from_kind_banks(
+                pyre_jit_trace::sortkey_state::SORTKEY_PORTAL_KEY,
+                &args.red_int,
+                &args.red_ref,
+            ),
         )
     })
 }
@@ -8930,11 +9466,11 @@ pub extern "C" fn bh_list_extend_fn(list: PyObjectRef, iterable: PyObjectRef) {
 }
 
 /// SET_ADD residual (`set_add` HLOp → `residual_call_r_v`).  Runs
-/// `set.add(value)` (or `list.append`) through the shared
-/// `opcode_ops::set_add_value`; `set` is peeked and mutated in place.
-/// A user `__hash__`/`__eq__` can run Python (`MayForce`).  Void result.
+/// `set_add_via_call_method` (`pyopcode.py` `SET_ADD` / `BUILD_SET`);
+/// `set` is peeked and mutated in place. A user `__hash__`/`__eq__` can
+/// run Python (`MayForce`). Void result.
 pub extern "C" fn bh_set_add_fn(set: PyObjectRef, value: PyObjectRef) {
-    if let Err(mut err) = pyre_interpreter::opcode_ops::set_add_value(set, value) {
+    if let Err(mut err) = pyre_interpreter::baseobjspace::set_add_via_call_method(set, value) {
         publish_residual_call_error(err);
     }
 }

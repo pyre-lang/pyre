@@ -2478,12 +2478,13 @@ impl BlackholeInterpreter {
             self.last_opcode_position = pos_before;
             if trace {
                 eprintln!(
-                    "[bh-trace] pos={} op={} i0={} i1={} r0={:x}",
+                    "[bh-trace] pos={} op={} i0={} i1={} r0={:x} r1={:x}",
                     pos_before,
                     opcode,
                     self.registers_i.first().copied().unwrap_or(-1),
                     self.registers_i.get(1).copied().unwrap_or(-1),
                     self.registers_r.first().copied().unwrap_or(0) as u64,
+                    self.registers_r.get(1).copied().unwrap_or(0) as u64,
                 );
             }
             match self.dispatch_step(opcode, code) {
@@ -8362,6 +8363,56 @@ mod tests {
             assert_eq!(callee.jitdrivers_sd.len(), parent.jitdrivers_sd.len());
         }
 
+        /// A novable driver (`bh.virtualizable_info` null) still runs
+        /// `getfield_vable_r` when unique look-inside inlined a PyFrame
+        /// helper. `blackhole.py bhimpl_getfield_vable_r` recovers vinfo
+        /// from `fielddescr.get_vinfo()`; pyre keeps the owner on
+        /// `BhJitDriverSd.virtualizable_info` because `VableField { index }`
+        /// dropped the backref. Do not seed `bh.virtualizable_info` itself:
+        /// `BlackholeInterpreter::run` GC-walks `virtualizable_ptr` whenever
+        /// that handle is non-null.
+        #[test]
+        fn novable_getfield_vable_r_resolves_vable_field_via_jitdrivers_sd() {
+            let _test_gil = crate::test_gil();
+            #[repr(C)]
+            struct HostObj {
+                _pad: [u64; 2],
+                pycode: usize,
+            }
+            let mut obj = HostObj {
+                _pad: [0, 0],
+                pycode: 0xABC0_DEF0,
+            };
+            let expected = obj.pycode as i64;
+
+            let mut info = crate::virtualizable::VirtualizableInfo::without_vable_token();
+            info.add_field("pycode", majit_ir::Type::Ref, 16);
+            let info = std::sync::Arc::new(info);
+
+            let cpu = crate::pyjitpl::BackendImpl::new();
+            let mut builder = BlackholeInterpBuilder::new();
+            builder.set_cpu(&cpu);
+            builder.setup_jitdrivers_sd(vec![super::BhJitDriverSd {
+                virtualizable_info: std::sync::Arc::as_ptr(&info),
+                ..Default::default()
+            }]);
+            let table: &'static [BhDescr; 1] =
+                Box::leak(Box::new([BhDescr::VableField { index: 0 }]));
+            builder.setup_descrs(table);
+
+            let mut bh = builder.acquire_interp();
+            assert!(
+                bh.virtualizable_info.is_null(),
+                "novable resume leaves bh.virtualizable_info unset"
+            );
+            bh.registers_r = vec![&mut obj as *mut HostObj as i64, 0];
+            // getfield_vable_r/rd>r: struct reg, 2-byte descr idx, dest reg.
+            let next = handler_getfield_vable_r(&mut bh, &[0, 0, 0, 1], 0)
+                .expect("getfield_vable_r on a novable driver with unique vinfo owner");
+            assert_eq!(next, 4);
+            assert_eq!(bh.registers_r[1], expected);
+        }
+
         /// `handler_abort_marker` defines the pyre
         /// `BC_ABORT` marker semantics.  Reaching `OpKind::Abort` at
         /// runtime sets `aborted = true` and exits the frame —
@@ -13449,6 +13500,13 @@ pub fn build_inline_call_only_bh_builder(dynamic_insns: &[(&str, u8)]) -> Blackh
             "record_quasiimmut_field/rdd",
             majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD,
         ),
+        // Same op when `v_inst` is a raw address (`history.py getkind` of
+        // a Ptr with `_gckind == 'raw'` is int). Sibling of
+        // `jit_force_quasi_immutable/id`.
+        (
+            "record_quasiimmut_field/idd",
+            majit_jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD_I,
+        ),
         // `jtransform.py rewrite_op_jit_force_quasi_immutable` emits
         // `jit_force_quasi_immutable(v_inst, descr1)`. Argcodes `rd`
         // for a GC owner and `id` for a raw address (`getkind` of
@@ -13963,8 +14021,8 @@ pub fn wire_bhimpl_handlers(builder: &mut BlackholeInterpBuilder) {
         "record_quasiimmut_field/rdd",
         handler_record_quasiimmut_field,
     );
-    // Headerless owner (`CellFamily`, `AuditHolder`): the assembler
-    // puts the raw pointer in the int bank (`getfield_raw_*` `i` base),
+    // Raw owner: the assembler puts the pointer in the int bank
+    // (`getfield_raw_*` `i` base, `history.py getkind` of a non-GC ptr),
     // so `rewrite_op_getfield` keys `record_quasiimmut_field/idd`. The
     // blackhole body is the same no-op skip (1 + 2 + 2 bytes).
     builder.wire_handler(
@@ -14611,7 +14669,25 @@ fn bhimpl_cast_int_to_ptr(i: i64) -> i64 {
     i
 }
 
-bhhandler_r_i!(handler_cast_ptr_to_int, bhimpl_cast_ptr_to_int);
+fn handler_cast_ptr_to_int(
+    bh: &mut BlackholeInterpreter,
+    code: &[u8],
+    position: usize,
+) -> Result<usize, DispatchError> {
+    let a = bh.registers_r[code[position] as usize];
+    if a & 1 == 0 {
+        eprintln!(
+            "[bh] cast_ptr_to_int even jitcode={:?} pos={} a={:#x} r0={:#x} r1={:#x}",
+            bh.jitcode.name,
+            bh.last_opcode_position,
+            a as u64,
+            bh.registers_r.first().copied().unwrap_or(-1) as u64,
+            bh.registers_r.get(1).copied().unwrap_or(-1) as u64,
+        );
+    }
+    bh.registers_i[code[position + 1] as usize] = bhimpl_cast_ptr_to_int(a);
+    Ok(position + 2)
+}
 bhhandler_i_r!(handler_cast_int_to_ptr, bhimpl_cast_int_to_ptr);
 /// blackhole.py:
 /// ```python
@@ -14641,7 +14717,19 @@ fn handler_getfield_vable_i(
     code: &[u8],
     p: usize,
 ) -> Result<usize, DispatchError> {
-    let struct_ptr = bh.registers_r[code[p] as usize];
+    let struct_reg = code[p] as usize;
+    let struct_ptr = bh.registers_r[struct_reg];
+    if struct_ptr == 0 {
+        eprintln!(
+            "[bh] getfield_vable_i null struct jitcode={:?} pos={} reg={} rlen={} r0={:#x} r1={:#x}",
+            bh.jitcode.name,
+            bh.last_opcode_position,
+            struct_reg,
+            bh.registers_r.len(),
+            bh.registers_r.first().copied().unwrap_or(-1) as u64,
+            bh.registers_r.get(1).copied().unwrap_or(-1) as u64,
+        );
+    }
     let (_, struct_ptr) = vable_clear_token_and_get_vinfo(bh, struct_ptr);
     let (descr, p) = read_descr_vable_field(bh, code, p + 1);
     let cpu = bh.cpu();
@@ -15740,7 +15828,7 @@ fn interpret_unresolved_inline_call(
     if crate::majit_log_enabled() {
         eprintln!(
             "[bh] inline_call interpreting jitcodes[{jitcode_index}] name={:?} \
-             (fnaddr={fnaddr:#x} is not callable)",
+             (fnaddr={fnaddr:#x} is not callable) args_i={args_i_owned:?} args_r={args_r_owned:?}",
             sub_jitcode.name,
         );
     }

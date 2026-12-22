@@ -4486,22 +4486,30 @@ pub unsafe fn w_code_set_w_globals(obj: PyObjectRef, w_globals: PyObjectRef) {
 /// The publication half of [`w_code_frame_stores_global`]: `rclass.py
 /// hook_setfield` ahead of the store to `"w_globals?"`, under the watcher
 /// lock. Takes the code object so no flow graph names the hidden word.
+/// Look-inside residualizes `publish_quasi_immut_cas`.
 ///
 /// # Safety
 /// `code` is a live `PyCode`; `w_globals` is live for the call.
-#[majit_macros::dont_look_inside]
 unsafe fn publish_code_w_globals(
     code: PyObjectRef,
     w_globals: PyObjectRef,
 ) -> Result<(), PyObjectRef> {
-    let code = code as *mut PyCode;
-    unsafe {
+    // Owner plus field offsets: the residual trampoline answers a plain
+    // word (`expected` on the store, the winner otherwise), and no GC
+    // interior pointer crosses that call.
+    let previous = unsafe {
         pyre_object::quasiimmut::publish_quasi_immut_cas(
-            &(*code).mutate_w_globals,
-            std::ptr::addr_of_mut!((*code).w_globals),
+            code,
+            core::mem::offset_of!(PyCode, mutate_w_globals),
+            core::mem::offset_of!(PyCode, w_globals),
             pyre_object::PY_NULL,
             w_globals,
         )
+    };
+    if previous.is_null() {
+        Ok(())
+    } else {
+        Err(previous)
     }
 }
 

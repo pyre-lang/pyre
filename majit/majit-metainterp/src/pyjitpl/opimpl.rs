@@ -50,6 +50,7 @@ where
         table[jitcode::insns::BC_GETFIELD_GC_F_PURE as usize] = Self::opimpl_getfield_gc_f;
         table[jitcode::insns::BC_GETFIELD_RAW_I as usize] = Self::opimpl_getfield_raw_i;
         table[jitcode::insns::BC_GETFIELD_RAW_F as usize] = Self::opimpl_getfield_raw_f;
+        table[jitcode::insns::BC_GETFIELD_RAW_R as usize] = Self::opimpl_getfield_raw_r;
         table[jitcode::insns::BC_SETFIELD_VABLE_I_IMM as usize] = Self::opimpl_setfield_vable_i_imm;
         table[jitcode::insns::BC_SETFIELD_VABLE_I as usize] = Self::opimpl_setfield_vable_i;
         table[jitcode::insns::BC_SETFIELD_VABLE_R as usize] = Self::opimpl_setfield_vable_r;
@@ -82,6 +83,8 @@ where
             Self::opimpl_hint_force_virtualizable;
         table[jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD as usize] =
             Self::opimpl_record_quasiimmut_field;
+        table[jitcode::insns::BC_RECORD_QUASIIMMUT_FIELD_I as usize] =
+            Self::opimpl_record_quasiimmut_field_idd;
         table[jitcode::insns::BC_JIT_FORCE_QUASI_IMMUTABLE as usize] =
             Self::opimpl_jit_force_quasi_immutable;
         table[jitcode::insns::BC_JIT_FORCE_QUASI_IMMUTABLE_I as usize] =
@@ -550,11 +553,13 @@ where
         _runtime: &R,
         bytecode: u8,
     ) -> TraceAction {
-        // blackhole.py bhimpl_new / bhimpl_new_with_vtable.
-        // The tracer both *executes* the allocation (so subsequent
-        // setfield/getfield steps in this trace read live memory) and
-        // *records* New / NewWithVtable so the optimizer can virtualize
-        // the struct away when it does not escape.
+        // `MIFrame.opimpl_new` / `opimpl_new_with_vtable` run `rop.NEW` /
+        // `rop.NEW_WITH_VTABLE` through `executor.do_new` /
+        // `executor.do_new_with_vtable` → `cpu.bh_new` /
+        // `cpu.bh_new_with_vtable`. The tracer executes the allocation
+        // (later setfield/getfield steps of this trace read live memory)
+        // and records New / NewWithVtable so the optimizer can
+        // virtualize the struct when it does not escape.
         let with_vtable = bytecode == jitcode::insns::BC_NEW_WITH_VTABLE;
         let (size, vtable, type_id, headerless, descr, dest) = {
             let frame = self.frames.current_mut();
@@ -571,65 +576,59 @@ where
                 dest,
             )
         };
-        // A `headerless` descr means the interpreter owns this struct in
-        // its own collected pool (`headerless_structs`), which is what
-        // compiled code allocates it from, through
-        // `call_malloc_nursery_headerless`. Putting it on the host heap
-        // instead hands the interpreter an object its collector cannot
-        // see: a moving collector range-checks its own pool, so it
-        // neither traces through the object nor forwards the references
-        // hanging off it, and the reachable graph below it is lost on
-        // the next collection.
+        // `TraceCtx::execute_new_allocation` is that execute step when a
+        // cpu is attached: `cpu.bh_new` / `cpu.bh_new_with_vtable`.
+        // `bh_new_with_vtable` writes the type word and the class word
+        // (`write_new_with_vtable_header`). A headerless descr is
+        // allocated from the headerless nursery pool; a headered GC
+        // descr goes to the non-moving old generation; neither path
+        // collects (the register bank is not a root set).
         //
-        // A headered GC-managed descr (real `type_id`) is the same
-        // problem one field deeper: a host-heap block carries no type
-        // word at `ref - 8`, so the collector never traces the struct
-        // and whatever its ref fields point at dies while the following
-        // `getfield` steps of this same trace still read them. It goes
-        // to the non-moving old generation, matching `runner.rs`
-        // bh_new / bh_new_with_vtable.
-        //
-        // The allocation must not collect. This runs mid-jitcode with
-        // raw object pointers live in the machine's own register bank —
-        // the `getfield` result feeding the `setfield` that follows this
-        // `new` — and that bank belongs to no root set, so a moving
-        // collection here would strand them. Both GC paths are
-        // no-collect, and old-gen is mark-sweep, so the pointer handed
-        // back to the register bank also survives later collections.
-        //
-        // A non-GC descr (`type_id == 0`, raw buffer) and an allocation
-        // the GC declines keep the host heap; the vtable word at offset
-        // 0 (the OBJECTPTR typeptr slot) is written either way so a
+        // No cpu, or `descr_to_bh_size_descr` declining, is the
+        // unit-test shape. The hand allocation below keeps the same
+        // three properties: a `headerless` descr uses the interpreter's
+        // collected pool (`call_malloc_nursery_headerless`); a headered
+        // GC descr (`type_id` real) goes to old-gen; both are
+        // no-collect. A non-GC descr (`type_id == 0`) and an allocation
+        // the GC declines keep the host heap. The vtable word at offset
+        // 0 (the OBJECTPTR typeptr slot) is written on that path so a
         // trace-time GuardClass reads the right class.
-        let size = size.max(1);
-        let gc_ptr = if headerless {
-            majit_gc::alloc_nursery_headerless_no_collect(size).0
-        } else if type_id != 0 {
-            majit_gc::alloc_oldgen_typed(type_id, size).0
-        } else {
-            0
+        let ptr = match ctx.execute_new_allocation(&descr, with_vtable) {
+            Ok(Some(Value::Ref(p))) => p.as_usize() as i64,
+            Err(_) => return TraceAction::Abort,
+            Ok(_) => {
+                let size = size.max(1);
+                let gc_ptr = if headerless {
+                    majit_gc::alloc_nursery_headerless_no_collect(size).0
+                } else if type_id != 0 {
+                    majit_gc::alloc_oldgen_typed(type_id, size).0
+                } else {
+                    0
+                };
+                let ptr = if gc_ptr != 0 {
+                    gc_ptr as i64
+                } else if let Some(ptr) = host_malloc_fixedsize(size) {
+                    // `GcLLDescr_boehm.malloc_fixedsize`, same arm as
+                    // `llmodel_alloc` / `bh_new_with_vtable`. A raw
+                    // `alloc_zeroed` block is not in the heap that hook owns.
+                    ptr as i64
+                } else {
+                    let layout = std::alloc::Layout::from_size_align(size, 8)
+                        .expect("BC_NEW: invalid struct layout");
+                    unsafe { std::alloc::alloc_zeroed(layout) as i64 }
+                };
+                // A null from the hook or from `alloc_zeroed` is the same
+                // failure `BC_NEW_ARRAY` aborts on. The vtable store must not
+                // run against that pointer.
+                if ptr == 0 {
+                    return TraceAction::Abort;
+                }
+                if with_vtable && vtable != 0 {
+                    unsafe { *(ptr as *mut usize) = vtable };
+                }
+                ptr
+            }
         };
-        let ptr = if gc_ptr != 0 {
-            gc_ptr as i64
-        } else if let Some(ptr) = host_malloc_fixedsize(size) {
-            // `GcLLDescr_boehm.malloc_fixedsize`, same arm as
-            // `llmodel_alloc` / `bh_new_with_vtable`. A raw
-            // `alloc_zeroed` block is not in the heap that hook owns.
-            ptr as i64
-        } else {
-            let layout = std::alloc::Layout::from_size_align(size, 8)
-                .expect("BC_NEW: invalid struct layout");
-            unsafe { std::alloc::alloc_zeroed(layout) as i64 }
-        };
-        // A null from the hook or from `alloc_zeroed` is the same
-        // failure `BC_NEW_ARRAY` aborts on. The vtable store must not
-        // run against that pointer.
-        if ptr == 0 {
-            return TraceAction::Abort;
-        }
-        if with_vtable && vtable != 0 {
-            unsafe { *(ptr as *mut usize) = vtable };
-        }
         let kind = if with_vtable {
             OpCode::NewWithVtable
         } else {
@@ -651,10 +650,10 @@ where
         );
         // `execute_new` stamps `heapcache.new(resbox)`;
         // `execute_new_with_vtable` stamps `class_now_known` on top of
-        // it. The vtable written at offset 0 just above is the word
-        // `cls_of_box` reads back, so the class is known here by
-        // construction — a zero one is the "unavailable" spelling and
-        // stays unrecorded.
+        // it. `cpu.bh_new_with_vtable` already wrote the type word
+        // (`cls_of_box` reads it back); the hand path writes the same
+        // word at offset 0. A zero vtable is the "unavailable" spelling
+        // and stays unrecorded.
         ctx.heap_cache_mut().new_object(op);
         if with_vtable && vtable != 0 {
             ctx.heap_cache_mut().class_now_known(op);
@@ -709,27 +708,8 @@ where
             .as_field_descr()
             .map(|f| f.store_is_release())
             .unwrap_or(false);
-        // `_record_helper` runs `heapcache.invalidate_caches` before it
-        // appends. `clear_caches_not_necessary` lists SETFIELD_GC, so
-        // only the mark-escaped half runs: a ref written into an
-        // already-escaped struct escapes with it. Same shape as
-        // BC_SETARRAYITEM_GC below.
-        ctx.heapcache_invalidate_caches_varargs(
-            OpCode::SetfieldGc,
-            None,
-            &[struct_opref, value_opref],
-        );
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldGc, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::SetfieldGc, crate::counters::RECORDED_OPS);
-        ctx.record_op_with_descr(OpCode::SetfieldGc, &[struct_opref, value_opref], fielddescr);
-        // `execute_setfield_gc`'s trailing `heapcache.setfield`, which
-        // `_opimpl_setfield_gc_any` spells `upd.setfield(valuebox)`.
-        // The cache stores the Box identity, not the value word.
-        if let Some(field_key) = field_key {
-            ctx.heapcache_setfield_cached(struct_opref, field_key, value_opref);
-        }
+        // Store first: execute_and_record may collect (`Trace._double_ops`)
+        // and the concrete value is not a root.
         if struct_ptr != 0 {
             // blackhole.py bhimpl_getfield_raw_f stores through the fielddescr,
             // which carries the field's byte width, and the getfield
@@ -777,6 +757,27 @@ where
                     }
                 }
             }
+        }
+        // `_record_helper` runs `heapcache.invalidate_caches` before it
+        // appends. `clear_caches_not_necessary` lists SETFIELD_GC, so
+        // only the mark-escaped half runs: a ref written into an
+        // already-escaped struct escapes with it. Same shape as
+        // BC_SETARRAYITEM_GC below.
+        ctx.heapcache_invalidate_caches_varargs(
+            OpCode::SetfieldGc,
+            None,
+            &[struct_opref, value_opref],
+        );
+        ctx.profiler()
+            .count_ops(OpCode::SetfieldGc, crate::counters::OPS);
+        ctx.profiler()
+            .count_ops(OpCode::SetfieldGc, crate::counters::RECORDED_OPS);
+        ctx.record_op_with_descr(OpCode::SetfieldGc, &[struct_opref, value_opref], fielddescr);
+        // `execute_setfield_gc`'s trailing `heapcache.setfield`, which
+        // `_opimpl_setfield_gc_any` spells `upd.setfield(valuebox)`.
+        // The cache stores the Box identity, not the value word.
+        if let Some(field_key) = field_key {
+            ctx.heapcache_setfield_cached(struct_opref, field_key, value_opref);
         }
         TraceAction::Continue
     }
@@ -1590,38 +1591,64 @@ where
             let frame = self.frames.current_mut();
             frame.read_getfield_gc()
         };
-        let (offset, fielddescr) = {
+        let (bh, fielddescr) = {
             let frame = self.frames.current_mut();
-            let bh = frame.runtime_bh_descr(descr_idx).unwrap_or_else(|| {
-                panic!("getfield_raw_r: descrs[{descr_idx}] is not a BhDescr entry")
-            });
-            let offset = field_offset_from_bh(bh, "getfield_raw_r");
+            let bh = frame
+                .runtime_bh_descr(descr_idx)
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("BC_GETFIELD_RAW_R: descrs[{descr_idx}] is not a BhDescr entry")
+                });
             let fielddescr = frame
                 .runtime_optimizer_descr(descr_idx)
-                .unwrap_or_else(|| field_descr_ref_from_bh(bh).1);
-            (offset, fielddescr)
+                .unwrap_or_else(|| field_descr_ref_from_bh(&bh).1);
+            (bh, fielddescr)
         };
         let (struct_opref, struct_ptr) = self.read_int_reg(ctx, struct_reg);
+        // `MIFrame.opimpl_getfield_raw_r` is `execute_with_descr(rop.GETFIELD_RAW_R)`.
+        // `executor.do_getfield_raw_r` / `Backend.bh_getfield_raw_r` load a
+        // pointer-width GCREF (`read_ref_at_mem`). The Cpu sibling is the
+        // same `bh_getfield_gc_r` default when the executor cpu is unwired.
         let loaded = if struct_ptr == 0 {
             0
-        } else if let Some(fd) = fielddescr.as_field_descr() {
-            self.cpu
-                .bh_getfield_gc_r(struct_ptr as usize, fd)
-                .0 as i64
+        } else if let Some(cpu) = ctx.blackhole_cpu() {
+            crate::executor::do_getfield_raw_r(cpu, (), struct_ptr, &bh).0 as i64
         } else {
-            let addr = (struct_ptr as usize).wrapping_add(offset);
-            unsafe { core::ptr::read_unaligned(addr as *const usize) as i64 }
+            self.cpu
+                .bh_getfield_gc_r(
+                    struct_ptr as usize,
+                    fielddescr
+                        .as_field_descr()
+                        .expect("GETFIELD_RAW_R field descriptor"),
+                )
+                .0 as i64
         };
-        ctx.profiler()
-            .count_ops(OpCode::GetfieldRawR, crate::counters::OPS);
-        ctx.profiler()
-            .count_ops(OpCode::GetfieldRawR, crate::counters::RECORDED_OPS);
-        let op = ctx.record_op_with_descr_value(
+        // `execute_and_record` / `_record_helper` (`pyjitpl.py`): the
+        // loaded GCREF is live across recording. Pin the Rust-local
+        // copy; `record_op_with_descr` can collect.
+        let loaded_pin = if loaded != 0 && majit_gc::gc_owns_object(loaded as usize) {
+            Some(majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(
+                loaded as usize,
+            )))
+        } else {
+            None
+        };
+        let loaded = loaded_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as i64)
+            .unwrap_or(loaded);
+        let op = ctx.execute_and_record(
+            Some(self.cpu.as_ref()),
             OpCode::GetfieldRawR,
+            Some(fielddescr),
             &[struct_opref],
-            fielddescr,
-            Some(Value::Ref(majit_ir::GcRef(loaded as usize))),
+            (struct_ptr != 0).then_some(Value::Ref(majit_ir::GcRef(loaded as usize))),
+            self.last_exception_value,
         );
+        let loaded = loaded_pin
+            .as_ref()
+            .map(|pin| pin.get().0 as i64)
+            .unwrap_or(loaded);
         self.set_ref_reg(ctx, dest, Some(op), Some(loaded));
         TraceAction::Continue
     }
@@ -2303,6 +2330,32 @@ where
             _ => self.read_int_reg(ctx, value_reg),
         };
         let descr_index = descr.index();
+        // Store first: execute_and_record may collect (`Trace._double_ops`)
+        // and the concrete value is not a root.
+        if array_addr != 0 {
+            let item_addr = (array_addr as usize)
+                .wrapping_add(base_size)
+                .wrapping_add((index_value as usize).wrapping_mul(itemsize));
+            unsafe {
+                match itemsize {
+                    1 => *(item_addr as *mut u8) = value_concrete as u8,
+                    2 => *(item_addr as *mut u16) = value_concrete as u16,
+                    4 => *(item_addr as *mut u32) = value_concrete as u32,
+                    8 => *(item_addr as *mut i64) = value_concrete,
+                    other => {
+                        panic!("BC_SETARRAYITEM_GC: unsupported itemsize {other}")
+                    }
+                }
+            }
+            // A ref store adds a heap edge array→value; notify the GC on
+            // the container so a young value survives a minor collection
+            // triggered later in the walk (mirrors bh_setarrayitem_gc_r).
+            if bytecode == jitcode::insns::BC_SETARRAYITEM_GC_R
+                && majit_gc::gc_owns_object(array_addr as usize)
+            {
+                majit_gc::gc_write_barrier(majit_ir::GcRef(array_addr as usize));
+            }
+        }
         // `execute_setarrayitem_gc` (pyjitpl.py) records through
         // `execute_and_record` → `_record_helper` (pyjitpl.py),
         // which runs `heapcache.invalidate_caches` → `mark_escaped` →
@@ -2334,30 +2387,6 @@ where
         // descr index the getarrayitem read path uses), not the raw
         // bytecode operand descr_idx.
         ctx.heapcache_setarrayitem(array_opref, index_opref, descr_index, value_opref);
-        if array_addr != 0 {
-            let item_addr = (array_addr as usize)
-                .wrapping_add(base_size)
-                .wrapping_add((index_value as usize).wrapping_mul(itemsize));
-            unsafe {
-                match itemsize {
-                    1 => *(item_addr as *mut u8) = value_concrete as u8,
-                    2 => *(item_addr as *mut u16) = value_concrete as u16,
-                    4 => *(item_addr as *mut u32) = value_concrete as u32,
-                    8 => *(item_addr as *mut i64) = value_concrete,
-                    other => {
-                        panic!("BC_SETARRAYITEM_GC: unsupported itemsize {other}")
-                    }
-                }
-            }
-            // A ref store adds a heap edge array→value; notify the GC on
-            // the container so a young value survives a minor collection
-            // triggered later in the walk (mirrors bh_setarrayitem_gc_r).
-            if bytecode == jitcode::insns::BC_SETARRAYITEM_GC_R
-                && majit_gc::gc_owns_object(array_addr as usize)
-            {
-                majit_gc::gc_write_barrier(majit_ir::GcRef(array_addr as usize));
-            }
-        }
         TraceAction::Continue
     }
 
@@ -9775,6 +9804,14 @@ where
         // ── 4. store the items block into the header's `items` field.
         // A ref store adds a heap edge header→items, so notify the GC
         // on the container (mirrors BC_SETFIELD_GC_R / bh_setfield_gc_r).
+        // Store first: execute_and_record may collect (`Trace._double_ops`)
+        // and the concrete value is not a root.
+        if struct_ptr != 0 {
+            unsafe { *((struct_ptr as *mut u8).add(items_offset) as *mut i64) = array_ptr };
+            if majit_gc::gc_owns_object(struct_ptr as usize) {
+                majit_gc::gc_write_barrier(majit_ir::GcRef(struct_ptr as usize));
+            }
+        }
         ctx.profiler()
             .count_ops(OpCode::SetfieldGc, crate::counters::OPS);
         ctx.profiler()
@@ -9784,12 +9821,6 @@ where
         ctx.record_op_with_descr(OpCode::SetfieldGc, &[sbox_op, abox_op], items_fielddescr);
         if let Some(field_key) = items_field_key {
             ctx.heapcache_setfield_cached(sbox_op, field_key, abox_op);
-        }
-        if struct_ptr != 0 {
-            unsafe { *((struct_ptr as *mut u8).add(items_offset) as *mut i64) = array_ptr };
-            if majit_gc::gc_owns_object(struct_ptr as usize) {
-                majit_gc::gc_write_barrier(majit_ir::GcRef(struct_ptr as usize));
-            }
         }
 
         // ── 5. bind the list header to the destination ref register. ──

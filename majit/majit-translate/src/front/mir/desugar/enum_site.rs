@@ -113,6 +113,8 @@ enum PayloadEqPlan {
         arm1: Box<PayloadEqPlan>,
         arm0_has: bool,
         arm1_has: bool,
+        /// Set when this tagged ADT is an `Option` whose TyRef is known.
+        option_ty: Option<TyRef>,
     },
 }
 
@@ -1769,6 +1771,7 @@ impl<'a> Lowering<'a> {
                     call_result_class: None,
                     carrier_recv,
                     recv_niche: false,
+                    recv_ty: None,
                     scalar_niche: false,
                     result_niche: false,
                     result_scalar_niche: false,
@@ -1807,6 +1810,9 @@ impl<'a> Lowering<'a> {
                             .is_some_and(|ty| tyref_is_raw_u8_ptr(&ty, self.llbc));
                     site.niche_null_cast = self.option_niche_null_cast(&recv_ty);
                     site.int_null = self.option_niche_int_null(&recv_ty);
+                    if tyref_is_option_of_inline_vec(&recv_ty, self.llbc) {
+                        site.recv_ty = Some(clone_tyref(&recv_ty));
+                    }
                 } else {
                     let (owner, ok_owner, err_owner, ok_ty, err_ty, err_class) =
                         self.resolve_result_owners(&recv_ty)?;
@@ -2491,7 +2497,8 @@ impl<'a> Lowering<'a> {
     /// that body against the one-word overlay aborts
     /// (`OrthodoxSubWalkTraceUnsupported`) after earlier residuals, so
     /// the call is lowered here. A tagged (non-niche) Option stays a
-    /// call.
+    /// call unless it is `Option<Vec<_>>` (cap niche; `rptr.py`
+    /// `InteriorPtrRepr`).
     pub(in crate::front::mir) fn lower_fn_niche_option_predicate(
         &mut self,
         mir_bb: usize,
@@ -2581,7 +2588,8 @@ impl<'a> Lowering<'a> {
     /// Instance-pointer niche `Option::is_some` / `is_none`: the same
     /// null test `Rvalue::Discriminant` emits. Int-bank non-fn niches
     /// (raw Address) stay a call; their Discriminant recasts through
-    /// `push_niche_null_ptr` before `is_`.
+    /// `push_niche_null_ptr` before `is_`. `Option<Vec<_>>` is the cap
+    /// niche (`rptr.py` `InteriorPtrRepr`).
     fn lower_instance_niche_option_predicate(
         &mut self,
         mir_bb: usize,
@@ -2591,25 +2599,55 @@ impl<'a> Lowering<'a> {
         option_ty: &TyRef,
         is_some: bool,
     ) -> Result<bool, LowerError> {
-        if !self.tyref_is_niche_option_ptr(option_ty) {
+        let inline_vec = tyref_is_option_of_inline_vec(option_ty, self.llbc);
+        if !inline_vec && !self.tyref_is_niche_option_ptr(option_ty) {
             return Ok(false);
         }
-        let gcref = self.option_payload_is_gcref(option_ty);
+        let gcref = !inline_vec && self.option_payload_is_gcref(option_ty);
         let null_cast = self.option_niche_null_cast(option_ty);
-        if !gcref
+        if !inline_vec
+            && !gcref
             && (self.option_niche_int_null(option_ty).is_some()
                 || !crate::model::niche_is_none_uses_const_none(null_cast.as_ref()))
         {
             return Ok(false);
         }
+        let inline_owner = if inline_vec {
+            let Some((option_owner, _, _)) = self.resolve_option_consumer_owners(option_ty) else {
+                return Ok(false);
+            };
+            Some(option_owner)
+        } else {
+            None
+        };
         let recv = self.resolve_operand(mir_bb, call.args[0].clone())?;
         let bb_id = self.emit_bb(mir_bb);
-        let res = self
-            .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-        if gcref {
+        let res = if let Some(option_owner) = inline_owner.as_deref() {
+            let disc = emit_enum_disc_read(&mut self.graph, bb_id, recv, option_owner, None);
+            // Reads the parent's inline header so `finish_gc_header_views` rewrites the tag to `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(option_ty)));
+            if is_some {
+                disc
+            } else {
+                let zero = push_block_op(&mut self.graph, bb_id, OpKind::ConstInt(0));
+                push_block_op(
+                    &mut self.graph,
+                    bb_id,
+                    OpKind::BinOp {
+                        op: "eq".to_string(),
+                        lhs: disc,
+                        rhs: zero,
+                        result_ty: ValueType::Int,
+                    },
+                )
+            }
+        } else if gcref {
+            let present = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(res.clone()),
+                result: Some(present.clone()),
                 kind: OpKind::UnaryOp {
                     op: "bool".to_string(),
                     operand: recv,
@@ -2617,7 +2655,7 @@ impl<'a> Lowering<'a> {
                 },
             });
             if is_some {
-                self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, res)?;
+                present
             } else {
                 let false_var = self
                     .graph
@@ -2633,32 +2671,35 @@ impl<'a> Lowering<'a> {
                     result: Some(is_none.clone()),
                     kind: OpKind::BinOp {
                         op: "eq".to_string(),
-                        lhs: res,
+                        lhs: present,
                         rhs: false_var,
                         result_ty: ValueType::Int,
                     },
                 });
-                self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, is_none)?;
+                is_none
             }
-            return Ok(true);
-        }
-        if is_some {
-            self.graph
-                .push_niche_is_some(bb_id, recv, None, null_cast.as_ref(), res.clone());
-            self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, res)?;
         } else {
-            let nullc = self.graph.push_const_none(bb_id);
-            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                result: Some(res.clone()),
-                kind: OpKind::BinOp {
-                    op: "is_".to_string(),
-                    lhs: recv,
-                    rhs: nullc,
-                    result_ty: ValueType::Int,
-                },
-            });
-            self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, res)?;
-        }
+            let res = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            if is_some {
+                self.graph
+                    .push_niche_is_some(bb_id, recv, None, null_cast.as_ref(), res.clone());
+            } else {
+                let nullc = self.graph.push_const_none(bb_id);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(res.clone()),
+                    kind: OpKind::BinOp {
+                        op: "is_".to_string(),
+                        lhs: recv,
+                        rhs: nullc,
+                        result_ty: ValueType::Int,
+                    },
+                });
+            }
+            res
+        };
+        self.close_niche_option_predicate_goto(mir_bb, bb_id, dest_local, target, res)?;
         Ok(true)
     }
 
@@ -3319,6 +3360,7 @@ impl<'a> Lowering<'a> {
             arm1,
             arm0_has: false,
             arm1_has: has,
+            option_ty: Some(clone_tyref(ty)),
         })
     }
 
@@ -3347,6 +3389,7 @@ impl<'a> Lowering<'a> {
             arm1,
             arm0_has: ok_has,
             arm1_has: err_has,
+            option_ty: None,
         })
     }
 
@@ -3544,6 +3587,7 @@ impl<'a> Lowering<'a> {
                 arm1,
                 arm0_has,
                 arm1_has,
+                option_ty,
             } => self.emit_tagged_eq(
                 block,
                 thread,
@@ -3561,6 +3605,7 @@ impl<'a> Lowering<'a> {
                 arm1,
                 *arm0_has,
                 *arm1_has,
+                option_ty.as_ref(),
             ),
         }
     }
@@ -3663,9 +3708,16 @@ impl<'a> Lowering<'a> {
         arm1: &PayloadEqPlan,
         arm0_has: bool,
         arm1_has: bool,
+        option_ty: Option<&TyRef>,
     ) -> (Variable, BlockId, Vec<Variable>) {
         let d1 = emit_enum_disc_read(&mut self.graph, entry, lhs.clone(), owner, None);
         let d2 = emit_enum_disc_read(&mut self.graph, entry, rhs.clone(), owner, None);
+        if let Some(ty) = option_ty.filter(|ty| tyref_is_option_of_inline_vec(ty, self.llbc)) {
+            self.native_header_tag_sites
+                .push((d1.clone(), clone_tyref(ty)));
+            self.native_header_tag_sites
+                .push((d2.clone(), clone_tyref(ty)));
+        }
         let discs_ne = push_block_op(
             &mut self.graph,
             entry,
@@ -3686,6 +3738,10 @@ impl<'a> Lowering<'a> {
         let rhs_same = crate::front::option_variant::map_source(&same_sources, &same_inputs, &rhs)
             .expect("tagged eq rhs threaded into same-variant arm");
         let d_same = emit_enum_disc_read(&mut self.graph, same_bb, lhs_same.clone(), owner, None);
+        if let Some(ty) = option_ty.filter(|ty| tyref_is_option_of_inline_vec(ty, self.llbc)) {
+            self.native_header_tag_sites
+                .push((d_same.clone(), clone_tyref(ty)));
+        }
         let (arm0_bb, arm0_inputs) = self.graph.create_block_with_arg_vars(same_inputs.len());
         let (arm1_bb, arm1_inputs) = self.graph.create_block_with_arg_vars(same_inputs.len());
         let arm0_lhs =

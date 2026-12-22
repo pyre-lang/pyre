@@ -292,6 +292,34 @@ fn moved_out_caller() -> Value {
     )
 }
 
+fn move_then_drop_caller() -> Value {
+    let flag = flag_ty();
+    caller(
+        6,
+        "drop_after_move_out",
+        1,
+        vec![local(0, &flag), local(1, &flag), local(2, &flag)],
+        vec![
+            bb(
+                vec![
+                    json!({"span": span(), "kind": {"Assign": [
+                        place(2, &flag),
+                        {"Use": [{"Move": place(1, &flag)}, "No"]}
+                    ]}}),
+                    json!({"span": span(), "kind": {"Assign": [
+                        place(0, &flag),
+                        {"Use": [{"Move": place(2, &flag)}, "No"]}
+                    ]}}),
+                ],
+                drop_term(1, &flag, 4, 1, 3),
+            ),
+            bb(vec![], drop_term(2, &flag, 4, 2, 3)),
+            bb(vec![], json!("Return")),
+            bb(vec![], json!("UnwindResume")),
+        ],
+    )
+}
+
 fn live_vable_deref_caller() -> Value {
     let flag = flag_ty();
     let ptr = raw_ptr_ty(&flag);
@@ -700,5 +728,17 @@ fn vable_root_drop_in_place_graph_stamps_fresh_virtualizable() {
     assert_eq!(
         graph.func.jit_look_inside, None,
         "vable-root drop_in_place does not stamp `_jit_look_inside_ = False`"
+    );
+}
+
+#[test]
+fn drop_after_move_out_is_elided() {
+    let (drop_body, glue_body) = glue_and_method_bodies();
+    let llbc = fixture(vec![move_then_drop_caller()], drop_body, glue_body, true);
+    let graph = lower_ok(&llbc, "drop_after_move_out");
+    assert_eq!(
+        user_drop_call_count(&graph),
+        0,
+        "Charon-kept Drop of a Flag moved out on every path must be Goto, got {graph:?}"
     );
 }

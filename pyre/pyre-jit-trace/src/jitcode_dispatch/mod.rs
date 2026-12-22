@@ -4280,6 +4280,7 @@ fn portal_mainjitcode_index(jd_index: usize) -> Option<usize> {
         crate::unpack_into_state::UNPACK_INTO_JD_INDEX => {
             crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY
         }
+        crate::sortkey_state::SORTKEY_JD_INDEX => crate::sortkey_state::SORTKEY_PORTAL_KEY,
         _ => return None,
     };
     crate::jitcode_runtime::portal_jitcode_for_key(key).map(|jc| jc.index())
@@ -7837,8 +7838,10 @@ fn guard_current_frame_globals_identity<Sym: WalkSym>(
     if w_globals_op.is_none() {
         return Ok(false);
     }
-    let expected = ctx.trace_ctx.const_ref(expected_globals as i64);
     if w_globals_op.is_constant() {
+        // Compare the already-interned live word first. A decline must not
+        // intern `expected_globals`: that snapshot can be a vacated nursery
+        // hole (`history.py ConstPtr` is minted from a live GCREF).
         if ctx.trace_ctx.const_value(w_globals_op) != Some(expected_globals as i64) {
             return Ok(false);
         }
@@ -7908,20 +7911,27 @@ fn guard_current_frame_globals_identity<Sym: WalkSym>(
             crate::descr::frame_debug_data_w_globals_descr(),
         );
         if !live.is_constant() {
+            // Identity already matched `w_globals_op`; reuse that live
+            // `ConstPtr` (`history.py ConstPtr`) rather than intern the
+            // snapshot a second time.
             walker_emit_fold_guard_with_snapshot(
                 ctx,
                 op_pc,
                 OpCode::GuardValue,
-                &[live, expected],
+                &[live, w_globals_op],
             )?;
             // The guard proved the read; hand the heapcache the constant so the
             // next fold site reads it back instead of guarding again.
-            ctx.trace_ctx.heap_cache_mut().replace_box(live, expected);
+            ctx.trace_ctx
+                .heap_cache_mut()
+                .replace_box(live, w_globals_op);
         }
         return Ok(true);
     }
     // pypy/objspace/std/celldict.py `elidable_promote('0,1,2')` promotes
     // `w_dict`; mirror that by pinning the runtime frame's w_globals identity.
+    // Intern only on this match path, from the live snapshot.
+    let expected = ctx.trace_ctx.const_ref(expected_globals as i64);
     ctx.trace_ctx
         .record_guard(OpCode::GuardValue, &[w_globals_op, expected]);
     walker_capture_snapshot_for_last_guard(ctx, op_pc)?;
@@ -19016,7 +19026,10 @@ fn handle<Sym: WalkSym>(
                 }
             }
         }
-        key if key.starts_with("recursive_call_") => dispatch_recursive_call(code, op, ctx),
+        "recursive_call_i/iIRFIRF>i" => dispatch_recursive_call(code, op, ctx),
+        "recursive_call_r/iIRFIRF>r" => dispatch_recursive_call(code, op, ctx),
+        "recursive_call_f/iIRFIRF>f" => dispatch_recursive_call(code, op, ctx),
+        "recursive_call_v/iIRFIRF" => dispatch_recursive_call(code, op, ctx),
         other => Err(DispatchError::UnsupportedOpname {
             pc: op.pc,
             key: other,

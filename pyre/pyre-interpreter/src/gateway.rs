@@ -909,6 +909,88 @@ pub fn for_each_builtin_wrapper_descriptor(mut visit: impl FnMut(&BuiltinWrapper
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct BuiltinFastFunc2Descriptor {
+    pub path: &'static str,
+    pub func: BuiltinFastFn2,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[linkme::distributed_slice]
+pub static BUILTIN_FASTFUNC_2_DESCRIPTORS: [BuiltinFastFunc2Descriptor];
+
+/// The same registry on wasm32, populated at constructor time.
+///
+/// `linkme` has no wasm32 arm: a static with a custom `link_section` must be
+/// a plain list of bytes there, with no relocation for a pointer field, and a
+/// descriptor holds a path and a function pointer. A constructor runs before
+/// any exported function of the module, so the set is complete by the time
+/// `jit_trace_fnaddrs` binds addresses, and it is emitted beside the wrapper
+/// so it inherits that module's `cfg` gates.
+#[cfg(target_arch = "wasm32")]
+pub static WASM_BUILTIN_FASTFUNC_2_DESCRIPTORS: std::sync::Mutex<Vec<BuiltinFastFunc2Descriptor>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Append one `BuiltinCode2.fastfunc_2` body to
+/// [`WASM_BUILTIN_FASTFUNC_2_DESCRIPTORS`].
+///
+/// Called only from the constructor the hand-written fastfunc_2 sites emit.
+/// An entry appended after `jit_trace_fnaddrs` has been read is not published.
+#[cfg(target_arch = "wasm32")]
+pub fn register_builtin_fastfunc_2_descriptor(path: &'static str, func: BuiltinFastFn2) {
+    WASM_BUILTIN_FASTFUNC_2_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(BuiltinFastFunc2Descriptor { path, func });
+}
+
+/// Publish one typed two-word builtin entry on both targets.
+///
+/// Native builds append a `linkme` slice element. wasm32 has no
+/// `distributed_slice`, so the same name is a constructor that calls
+/// [`register_builtin_fastfunc_2_descriptor`]. The two `cfg`s are exclusive, so
+/// the static and the constructor share `$target`. The path is
+/// `concat!(module_path!(), "::", stringify!($func))`.
+#[macro_export]
+macro_rules! builtin_fastfunc_2_descriptor {
+    ($target:ident, $func:ident) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[linkme::distributed_slice($crate::gateway::BUILTIN_FASTFUNC_2_DESCRIPTORS)]
+        #[allow(non_upper_case_globals)]
+        static $target: $crate::gateway::BuiltinFastFunc2Descriptor =
+            $crate::gateway::BuiltinFastFunc2Descriptor {
+                path: concat!(module_path!(), "::", stringify!($func)),
+                func: $func,
+            };
+
+        #[cfg(target_arch = "wasm32")]
+        #[ctor::ctor(unsafe)]
+        fn $target() {
+            $crate::gateway::register_builtin_fastfunc_2_descriptor(
+                concat!(module_path!(), "::", stringify!($func)),
+                $func,
+            );
+        }
+    };
+}
+
+/// Visit every registered `BuiltinCode2.fastfunc_2` body, whichever
+/// population the target carries.
+pub fn for_each_builtin_fastfunc_2_descriptor(mut visit: impl FnMut(&BuiltinFastFunc2Descriptor)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for descr in BUILTIN_FASTFUNC_2_DESCRIPTORS {
+        visit(&descr);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for descr in WASM_BUILTIN_FASTFUNC_2_DESCRIPTORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        visit(descr);
+    }
+}
+
 /// The type a method descriptor belongs to, and the layout test its receiver
 /// must satisfy — `PyDescrObject.d_type`, and the `self` entry of PyPy's
 /// `interp2app` unwrap_spec.
@@ -957,6 +1039,20 @@ pub struct WrapperCall {
 /// `BuiltinCode::getdocstring`, which is the lazy fallback used by
 /// `Function.fget_func_doc` (function.py).
 #[repr(C)]
+#[majit_macros::jit_immutable_fields(
+    "name",
+    "func",
+    "func_args0",
+    "func_args1",
+    "fastfunc_2",
+    "docstring",
+    "fast_natural_arity",
+    "sig",
+    "owner",
+    "module",
+    "wrapper",
+    "new_self"
+)]
 pub struct BuiltinCode {
     pub ob: PyObject,
     pub name: &'static str,
@@ -985,6 +1081,7 @@ pub struct BuiltinCode {
     /// `make_fastfunc`.
     pub fastfunc_4: Option<BuiltinFastFn4>,
     pub docstring: Option<&'static str>,
+
     /// eval.py:16-23 — `fast_natural_arity`. For builtins with fixed
     /// positional arity 0-4, this equals the arity directly (`BuiltinCodeN`).
     /// Variadic / keyword-only / more-than-4 signatures use
@@ -1144,6 +1241,35 @@ pub fn builtin_code_new_passthrough1(
         (*(code as *mut BuiltinCode)).func_args1 = Some(func_args);
     }
     code
+}
+
+/// Stamp `BuiltinCode1.fastfunc_1` on a function object whose code is
+/// already a `BuiltinCode`.  Called right after
+/// `make_builtin_function_with_arity` for a builtin that provides one.
+/// `gateway.py BuiltinCode.__init__` `UnwrapSpec_FastFunc_Unwrap.make_fastfunc`.
+pub fn builtin_function_set_fastfunc_1(function: PyObjectRef, func_args: BuiltinFastFn1) {
+    let code = unsafe { crate::function_get_code(function) } as PyObjectRef;
+    debug_assert!(
+        unsafe { is_builtin_code(code) },
+        "fastfunc_1 is a BuiltinCode field"
+    );
+    unsafe {
+        builtin_code_set_fastfunc_1(code, func_args);
+    }
+}
+
+/// Stamp `BuiltinCode2.fastfunc_2` on a function object whose code is
+/// already a `BuiltinCode`.  Called right after
+/// `make_builtin_function_with_arity` for a builtin that provides one.
+pub fn builtin_function_set_fastfunc_2(function: PyObjectRef, func_args: BuiltinFastFn2) {
+    let code = unsafe { crate::function_get_code(function) } as PyObjectRef;
+    debug_assert!(
+        unsafe { is_builtin_code(code) },
+        "fastfunc_2 is a BuiltinCode field"
+    );
+    unsafe {
+        builtin_code_set_fastfunc_2(code, func_args);
+    }
 }
 
 /// Full constructor for `BuiltinCode`.  `sig` is a `*const Signature`

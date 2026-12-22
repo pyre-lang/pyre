@@ -718,7 +718,7 @@ pub(crate) fn generic_args_lists(generics: &Value) -> (Vec<Value>, Vec<Value>) {
 }
 
 /// `generics.types` / `generics.const_generics` when neither list contains
-/// a depth-0 type or const-generic variable. `None` leaves the callee
+/// a free caller type or const-generic variable. `None` leaves the callee
 /// unspecialized.
 pub(crate) fn concrete_type_args(
     generics: &Value,
@@ -728,7 +728,7 @@ pub(crate) fn concrete_type_args(
     let open = |items: &[Value], space: Space| {
         items
             .iter()
-            .any(|item| contains_depth0_var(item, llbc, space, None, 0))
+            .any(|item| contains_free_arg_var(item, llbc, space, None, 0, &mut Vec::new()))
     };
     if open(&types, Space::Ty) || open(&const_generics, Space::Const) {
         return None;
@@ -1020,35 +1020,69 @@ pub(crate) fn trait_impl_method(payload: &Value, llbc: &Llbc) -> Option<(u64, Va
     let resolved = resolve_trait_ref(arr.first()?, llbc, &mut path)?;
     let impl_id = trait_impl_id(&resolved, llbc, &mut path)?;
     let method_idx = arr.get(1)?.as_u64()?;
-    let fn_id = impl_method_fn_id(llbc, impl_id, method_idx)?;
+    let listed_fn_id = impl_method_fn_id(llbc, impl_id, method_idx);
     let impl_generics = resolved
         .pointer("/kind/TraitImpl/generics")
         .cloned()
         .unwrap_or_else(|| Value::Object(Default::default()));
-    let generics = match llbc.fn_by_id(fn_id) {
-        Some(fd) if fd.is_trait_default() => {
-            trait_default_instantiation_generics(&resolved, impl_id, llbc).unwrap_or(impl_generics)
+    match listed_fn_id {
+        Some(fn_id) if !llbc.fn_by_id(fn_id).is_some_and(|fd| fd.is_trait_default()) => {
+            Some((fn_id, impl_generics))
         }
-        _ => impl_generics,
-    };
-    Some((fn_id, generics))
+        listed => {
+            // Inherited default (listed as `TraitDefault` on the impl row or
+            // omitted from `methods` and kept on `TraitDecl.methods[i].default_id`).
+            let fn_id = listed.or_else(|| {
+                let trait_id = trait_decl_pred(&resolved)?.get("id")?.as_u64()?;
+                llbc.trait_by_id(trait_id)?
+                    .methods
+                    .get(method_idx as usize)?
+                    .default_id
+            })?;
+            let generics = trait_default_instantiation_generics(&resolved, impl_id, llbc)
+                .unwrap_or(impl_generics);
+            Some((fn_id, generics))
+        }
+    }
 }
 
 /// Instantiation of a provided trait method at a selected impl.
 ///
 /// Clause 0 of the default FunDecl is TraitSelf; substituting it with
 /// this TraitImpl is how `substituted_unstructured` turns `self.method()`
-/// into the impl override.
+/// into the impl override. When the impl's own generic parameters are
+/// concrete, substitute them into `impl_trait.generics` as well so generic
+/// impls recover concrete `Self`, trait args, and supertrait `trait_refs`.
 fn trait_default_instantiation_generics(
     resolved: &Value,
     impl_id: u64,
     llbc: &Llbc,
 ) -> Option<Value> {
+    let substituted = llbc
+        .trait_impls_raw()
+        .get(impl_id as usize)
+        .and_then(|row| row.pointer("/impl_trait/generics"))
+        .and_then(|raw_generics| {
+            let impl_generics = resolved.pointer("/kind/TraitImpl/generics")?;
+            let impl_trait_refs = concrete_trait_refs_or_empty(impl_generics, llbc)?;
+            let (impl_types, impl_consts) = concrete_type_args(impl_generics, llbc)?;
+            let mut trait_generics = raw_generics.clone();
+            substitute_type_vars(&mut trait_generics, llbc, &impl_types, &impl_consts);
+            substitute_clauses(&mut trait_generics, llbc, &impl_trait_refs);
+            Some(trait_generics)
+        });
     let pred = trait_decl_pred(resolved);
     let types = pred
         .and_then(|p| p.pointer("/generics/types"))
         .and_then(Value::as_array)
         .cloned()
+        .or_else(|| {
+            substituted
+                .as_ref()
+                .and_then(|g| g.get("types"))
+                .and_then(Value::as_array)
+                .cloned()
+        })
         .or_else(|| {
             llbc.trait_impls_raw()
                 .get(impl_id as usize)?
@@ -1061,12 +1095,31 @@ fn trait_default_instantiation_generics(
         .and_then(|p| p.pointer("/generics/const_generics"))
         .and_then(Value::as_array)
         .cloned()
+        .or_else(|| {
+            substituted
+                .as_ref()
+                .and_then(|g| g.get("const_generics"))
+                .and_then(Value::as_array)
+                .cloned()
+        })
         .unwrap_or_default();
+    let mut trait_refs = vec![resolved.clone()];
+    if let Some(extra) = substituted
+        .as_ref()
+        .and_then(|g| g.get("trait_refs"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            pred.and_then(|p| p.pointer("/generics/trait_refs"))
+                .and_then(Value::as_array)
+        })
+    {
+        trait_refs.extend(extra.iter().cloned());
+    }
     let mut generics = serde_json::Map::new();
     generics.insert("regions".into(), Value::Array(Vec::new()));
     generics.insert("types".into(), Value::Array(types));
     generics.insert("const_generics".into(), Value::Array(const_generics));
-    generics.insert("trait_refs".into(), Value::Array(vec![resolved.clone()]));
+    generics.insert("trait_refs".into(), Value::Array(trait_refs));
     Some(Value::Object(generics))
 }
 
@@ -1164,7 +1217,18 @@ fn ref_class_walk(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> RefCla
         // same `Deduplicated` id on `path` and treat a DAG edge as a cycle.
         return match resolve_trait_ref(obj, llbc, path) {
             Some(resolved) => ref_class(&resolved, llbc, path),
-            None => RefClass::Other,
+            None => {
+                // Open parent impl (caller `Clause` or a free type
+                // variable): an inherited ref that depends on the
+                // caller's clauses is refused by
+                // `concrete_trait_refs_or_empty`. Malformed / not-found
+                // stays Other.
+                if parent_clause_is_open(obj, llbc, path) {
+                    RefClass::Clause
+                } else {
+                    RefClass::Other
+                }
+            }
         };
     }
     RefClass::Other
@@ -1335,6 +1399,50 @@ fn builtin_or_auto_closed(
     };
     path.truncate(mark);
     closed
+}
+
+/// True when `resolve_trait_ref` returned None because the parent impl's
+/// generics are still open, not because the ParentClause is malformed.
+fn parent_clause_is_open(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
+    let mark = path.len();
+    let open = parent_clause_is_open_at(v, llbc, path);
+    path.truncate(mark);
+    open
+}
+
+fn parent_clause_is_open_at(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> bool {
+    let Some(obj) = unwrap_ref(v, llbc, path) else {
+        return false;
+    };
+    let Some(pair) = obj
+        .get("kind")
+        .and_then(|kind| kind.get("ParentClause"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let Some(parent_ref) = pair.first() else {
+        return false;
+    };
+    let resolved_parent = resolve_trait_ref(parent_ref, llbc, path);
+    let parent = resolved_parent.as_ref().unwrap_or(parent_ref);
+    let Some(inner) = unwrap_ref(parent, llbc, path) else {
+        return false;
+    };
+    let Some(kind) = inner.get("kind") else {
+        return false;
+    };
+    if kind.get("Clause").is_some() {
+        return true;
+    }
+    let Some(generics) = kind
+        .get("TraitImpl")
+        .and_then(|impl_| impl_.get("generics"))
+    else {
+        return false;
+    };
+    concrete_trait_refs_or_empty(generics, llbc).is_none()
+        || concrete_type_args(generics, llbc).is_none()
 }
 
 fn trait_impl_id(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Option<u64> {
@@ -1893,6 +2001,79 @@ fn is_open_var(v: &Value, space: Space, key: Option<&str>) -> bool {
             .first()
             .and_then(Value::as_object)
             .is_some_and(|obj| obj.contains_key("Var"))
+}
+
+/// FunctionDesc.cachedgraph / specialize_argtype: a closed trait-object type
+/// is a concrete argument even though its own binder declares a Self type.
+/// Only this argument check distinguishes local binders; substitution's
+/// contains_depth0_var must still expose every variable in a shared node.
+fn contains_free_arg_var(
+    v: &Value,
+    llbc: &Llbc,
+    space: Space,
+    key: Option<&str>,
+    depth: usize,
+    binders: &mut Vec<(usize, usize)>,
+) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    if is_open_var(v, space, key) {
+        let var = v
+            .get("TypeVar")
+            .or_else(|| v.get("kind").and_then(|kind| kind.get("Var")))
+            .or_else(|| v.as_array()?.first()?.get("Var"));
+        let Some(var) = var else {
+            return true;
+        };
+        if var.get("Free").is_some() {
+            return true;
+        }
+        let Some((distance, index)) = debruijn_var(var) else {
+            return true;
+        };
+        let binding = usize::try_from(distance)
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .and_then(|d| binders.len().checked_sub(d))
+            .and_then(|i| binders.get(i));
+        return binding.is_none_or(|&(types, consts)| {
+            index
+                >= if v.get("TypeVar").is_some() {
+                    types
+                } else {
+                    consts
+                }
+        });
+    }
+    if let Some(body) = indirect_body(v, llbc, space) {
+        return contains_free_arg_var(&body, llbc, space, None, depth + 1, binders);
+    }
+    match v {
+        Value::Array(items) => items.iter().enumerate().any(|(i, item)| {
+            contains_free_arg_var(item, llbc, space.element(key, i), None, depth + 1, binders)
+        }),
+        Value::Object(map) => {
+            let binder = is_poly_binder(map);
+            if binder {
+                let count = |key: &str| {
+                    map.get("params")
+                        .and_then(|p| p.get(key))
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len)
+                };
+                binders.push((count("types"), count("const_generics")));
+            }
+            let open = map.iter().any(|(k, item)| {
+                contains_free_arg_var(item, llbc, space.field(k), Some(k), depth + 1, binders)
+            });
+            if binder {
+                binders.pop();
+            }
+            open
+        }
+        _ => false,
+    }
 }
 
 fn contains_depth0_var(
@@ -2916,6 +3097,129 @@ mod tests {
             br#"{"charon_version":"t","has_errors":false,"translated":{"crate_name":"c","fun_decls":[],"files":[]}}"#,
         )
         .expect("empty llbc")
+    }
+
+    #[test]
+    fn parent_clause_instantiates_impl_arguments() {
+        let poly = |v: Value| json!({"regions": [], "skip_binder": v});
+        let concrete_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let concrete = poly(json!({"kind": {"TraitImpl": {"id": 1, "generics": {
+            "types": [concrete_ty], "const_generics": [usize_const("4")], "trait_refs": []
+        }}}}));
+        let clause = |d| poly(json!({"kind": {"Clause": [{"Bound": [d, 0]}, {"regions": []}]}}));
+        let inherited = poly(json!({"kind": {"TraitImpl": {"id": 1, "generics": {
+            "types": [{"TypeVar": {"Bound": [1, 0]}}],
+            "const_generics": [[{"Var": {"Bound": [1, 0]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}]],
+            "trait_refs": [clause(2)]
+        }}}}));
+        // `impl_method_fn_id` reads `Llbc::trait_impl_methods`. That table
+        // is harvested at deserialize (`TraitImplRow`) and `methods` is
+        // stripped from the JSON row.
+        let llbc = Llbc::from_slice(
+            json!({
+                "charon_version": "t",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "c",
+                    "fun_decls": [],
+                    "files": [],
+                    "trait_impls": [
+                        // `parent_args_match_impl` reads the lens by `def_id`
+                        // (`trait_impl_generics_of_def`), not by row index.
+                        {
+                            "def_id": 0,
+                            "generics": {
+                                "regions": [],
+                                "types": [{"index": 0, "name": "T"}],
+                                "const_generics": [{"index": 0, "name": "N"}],
+                                "trait_clauses": [{
+                                    "clause_id": 0,
+                                    "origin": "WhereClauseOnImpl",
+                                    "trait_": {
+                                        "regions": [],
+                                        "skip_binder": {
+                                            "id": 1,
+                                            "generics": {
+                                                "types": [{"TypeVar": {"Bound": [1, 0]}}],
+                                                "const_generics": []
+                                            }
+                                        }
+                                    }
+                                }]
+                            },
+                            "impl_trait": {"id": 0},
+                            "implied_trait_refs": [clause(1), inherited]
+                        },
+                        {
+                            "def_id": 1,
+                            "impl_trait": {"id": 1},
+                            "methods": [{"kind": {"TraitMethod": [10, 0]}, "skip_binder": {"id": 42}}]
+                        }
+                    ]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("fixture llbc");
+        let templates = llbc.file.translated.trait_impls.clone();
+        let parent = |index, proof: Value| {
+            json!([
+                {"kind": {"ParentClause": [poly(json!({"kind": {"TraitImpl": {
+                    "id": 0, "generics": {"types": [concrete_ty], "const_generics": [usize_const("4")], "trait_refs": [proof]}
+                }}})), index, {"regions": []}]}}, 0
+            ])
+        };
+        for index in [0, 1] {
+            let payload = parent(index, concrete.clone());
+            let (target, args) =
+                trait_impl_method(&payload, &llbc).expect("concrete inherited method");
+            assert_eq!(target, 42);
+            assert_eq!(args["types"], json!([concrete_ty]));
+            assert_eq!(args["const_generics"], json!([usize_const("4")]));
+            if index == 1 {
+                assert_eq!(args["trait_refs"], json!([concrete]));
+            }
+        }
+        assert!(trait_impl_method(&parent(0, clause(1)), &llbc).is_none());
+        assert_eq!(llbc.file.translated.trait_impls, templates);
+    }
+
+    #[test]
+    fn concrete_type_args_accepts_only_locally_bound_dyn_variables() {
+        let llbc = empty_llbc();
+        let dyn_ty = |var: Value| {
+            json!({"Value": [20, {"DynTrait": {"binder": {
+                "kind": "Dyn",
+                "params": {"types": [{"index": 0, "name": "_dyn"}], "const_generics": [],
+                    "trait_clauses": [{"trait_": {"regions": [], "skip_binder": {
+                        "id": 0, "generics": {"types": [{"Value": [21, var]}]}
+                    }}}]},
+                "skip_binder": {"Value": [22, {"TypeVar": {"Bound": [0, 0]}}]}
+            }}}]})
+        };
+        let closed = dyn_ty(json!({"TypeVar": {"Bound": [1, 0]}}));
+        assert!(concrete_type_args(&json!({"types": [closed]}), &llbc).is_some());
+        for var in [
+            json!({"TypeVar": {"Bound": [2, 0]}}),
+            json!({"TypeVar": {"Bound": [1, 1]}}),
+            json!({"TypeVar": {"Free": 0}}),
+        ] {
+            assert!(concrete_type_args(&json!({"types": [dyn_ty(var)]}), &llbc).is_none());
+        }
+        let region_only = json!({"regions": [], "skip_binder": {"TypeVar": {"Bound": [0, 0]}}});
+        assert!(concrete_type_args(&json!({"types": [region_only]}), &llbc).is_none());
+        assert!(
+            concrete_type_args(
+                &json!({"const_generics": [[{"Var": {"Bound": [0, 0]}}, {}]]}),
+                &llbc
+            )
+            .is_none()
+        );
+        assert!(
+            contains_depth0_var(&closed, &llbc, Space::Ty, None, 0),
+            "substitution must still expose local variables"
+        );
     }
 
     fn usize_const(n: &str) -> Value {

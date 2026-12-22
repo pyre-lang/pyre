@@ -3036,15 +3036,15 @@ fn canonical_dedup_key(
 /// Why a funcobj under the canonical path `canonical_strip` gets no
 /// registry entry: its callsites resolve elsewhere.
 pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'static str> {
-    // `pyre_object::lltype::malloc[_typed/_stable]` are GC allocation intrinsics,
-    // recognised as host builtins (annotator `malloc_typed_alloc`, HOST_ENV
-    // `pyre_object.lltype` module). Their real bodies enter the host
-    // allocator (`malloc_typed` first reads the un-flowable
-    // `<T as GcType>::type_id()` trait accessor), so lifting either records
-    // a poison lift-error that surfaces on the first boxing caller. Skip
-    // registering it as a user function: with no registry entry, callsites
-    // resolve to the HOST_ENV builtin (translate_op Layer-3b) instead of
-    // this failed user-graph entry (Layer-1 `call_registry.lookup`).
+    // `pyre_object::lltype::malloc[_typed/_stable/_young_nonmoving]` are GC
+    // allocation intrinsics, recognised as host builtins (annotator
+    // `malloc_typed_alloc`, HOST_ENV `pyre_object.lltype` module). Their real
+    // bodies enter the host allocator (`malloc_typed` first reads the
+    // un-flowable `<T as GcType>::type_id()` trait accessor), so lifting
+    // either records a poison lift-error that surfaces on the first boxing
+    // caller. Skip registering it as a user function: with no registry entry,
+    // callsites resolve to the HOST_ENV builtin (translate_op Layer-3b)
+    // instead of this failed user-graph entry (Layer-1 `call_registry.lookup`).
     //
     // `fuse_boxing_alloc` now derives every payload from the registered
     // struct layout and rewrites a proven `malloc[_typed](T { ... })`
@@ -3053,14 +3053,22 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // is still not a residual boundary: it means the frontend could not
     // prove the allocation header/type identity.  The fail-closed guard in
     // `flowspace_adapter::translate_op` therefore rejects every surviving
-    // `malloc`, `malloc_typed`, `malloc_typed_managed`, or
-    // `malloc_typed_stable` call instead of
+    // `malloc`, `malloc_typed`, `malloc_typed_managed`,
+    // `malloc_typed_stable`, or `malloc_typed_young_nonmoving` call instead of
     // emitting an executable symbolic fnaddr.
-    if canonical_strip == ["lltype", "malloc"]
-        || canonical_strip == ["lltype", "malloc_typed"]
-        || canonical_strip == ["lltype", "malloc_typed_managed"]
-        || canonical_strip == ["lltype", "malloc_typed_stable"]
-    {
+    if matches!(
+        canonical_strip,
+        [module, leaf]
+            if module == "lltype"
+                && matches!(
+                    crate::front::clause_spec::template_callable_leaf(leaf),
+                    "malloc"
+                        | "malloc_typed"
+                        | "malloc_typed_managed"
+                        | "malloc_typed_stable"
+                        | "malloc_typed_young_nonmoving"
+                )
+    ) {
         return Some("skip-malloc-typed-intrinsic");
     }
     // `pyre_object::lltype::malloc_raw` is the raw (non-GC) allocation
@@ -3127,8 +3135,7 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `canonical_dedup_key` strips only the crate root, so a generic
     // instantiation is `["lltype", "malloc_varsize_clear::<ItemsBlock>"]`.
     // `template_callable_leaf` is the declaration leaf `registration_decline`
-    // keys (`clause_spec.rs`). `malloc_typed::<T>` is fused by the frontend
-    // (`fuse_boxing_alloc`) so its exact-name arm does not need this strip.
+    // keys (`clause_spec.rs`).
     if matches!(
         canonical_strip,
         [module, leaf]
@@ -8933,6 +8940,7 @@ fn annotate_legacy_callee_entries(
     call_registry: &CallRegistry,
     function_graphs: &crate::codewriter::call::GraphStore,
     builtin_wrapper_graphs: &[crate::parse::CallPath],
+    fastfunc_2_graphs: &[crate::parse::CallPath],
     phase_a_reasons: &mut Vec<String>,
 ) {
     let mut pending: Vec<_> = call_registry
@@ -8962,6 +8970,7 @@ fn annotate_legacy_callee_entries(
                     for callee in crate::codewriter::call::CallControl::graphs_from_call_op(
                         op,
                         builtin_wrapper_graphs,
+                        fastfunc_2_graphs,
                         |t| function_graphs.registered_direct_callee(t),
                         |key| function_graphs.all_impls_for_family(key),
                     ) {
@@ -9128,6 +9137,7 @@ pub(crate) fn run_two_phase_prepass(
         candidate_graphs,
         function_graphs,
         &[],
+        &[],
         portals,
         &[],
     );
@@ -9135,13 +9145,16 @@ pub(crate) fn run_two_phase_prepass(
 
 /// Same as [`run_two_phase_prepass`], with the builtin-wrapper list
 /// `CallControl::builtin_wrapper_indirect_graphs` already unioned into
-/// the subject set by `CodeWriter::run_two_phase_prepass`, and the
+/// the subject set by `CodeWriter::run_two_phase_prepass`, the
+/// `BuiltinCode.fastfunc_2` PBC family
+/// (`CallControl::builtin_fastfunc_2_indirect_graphs`), and the
 /// BFS seed graphs (`find_all_graphs_bfs` todo) as entry roots.
 pub(crate) fn run_two_phase_prepass_with_wrappers(
     call_registry: &CallRegistry,
     candidate_graphs: &HashSet<crate::parse::CallPath>,
     function_graphs: &crate::codewriter::call::GraphStore,
     builtin_wrapper_graphs: &[crate::parse::CallPath],
+    fastfunc_2_graphs: &[crate::parse::CallPath],
     portals: &[(crate::parse::CallPath, crate::parse::CallPath)],
     entry_roots: &[crate::parse::CallPath],
 ) {
@@ -9171,6 +9184,7 @@ pub(crate) fn run_two_phase_prepass_with_wrappers(
         &candidate_graphs,
         function_graphs,
         &builtin_wrapper_graphs,
+        fastfunc_2_graphs,
         &portals,
         &entry_roots,
     );
@@ -10022,6 +10036,7 @@ fn run_two_phase_prepass_inner(
     candidate_graphs: &HashSet<crate::parse::CallPath>,
     function_graphs: &crate::codewriter::call::GraphStore,
     builtin_wrapper_graphs: &[crate::parse::CallPath],
+    fastfunc_2_graphs: &[crate::parse::CallPath],
     portals: &[(crate::parse::CallPath, crate::parse::CallPath)],
     entry_roots: &[crate::parse::CallPath],
 ) {
@@ -10232,7 +10247,8 @@ fn run_two_phase_prepass_inner(
     }
     let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); leftover_paths.len()];
     for (caller_i, caller) in leftover_paths.iter().enumerate() {
-        let callees = function_graphs.body_call_callees(caller, builtin_wrapper_graphs);
+        let callees =
+            function_graphs.body_call_callees(caller, builtin_wrapper_graphs, fastfunc_2_graphs);
         let mut seen: HashSet<usize> = HashSet::new();
         for callee in callees {
             let callee = function_graphs.canonical_path(&callee);
@@ -10353,6 +10369,7 @@ fn run_two_phase_prepass_inner(
         call_registry,
         function_graphs,
         builtin_wrapper_graphs,
+        fastfunc_2_graphs,
         &mut phase_a_reasons,
     );
 
@@ -15116,7 +15133,7 @@ mod tests {
             .annotate_skipped
             .insert(caller, "fixture: caller annotation rolled back".into());
         assert!(annotator.annotation(&inputs[0]).unwrap().const_().is_some());
-        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &[], &mut Vec::new());
         assert!(
             annotator.annotation(&inputs[0]).unwrap().const_().is_none(),
             "the executable legacy call must generalize the same cached callee"
@@ -15216,7 +15233,7 @@ mod tests {
             .annotate_skipped
             .insert(caller, "fixture: caller annotation rolled back".into());
         assert!(annotator.annotation(&input).unwrap().const_().is_some());
-        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &[], &mut Vec::new());
         assert!(
             annotator.annotation(&input).unwrap().const_().is_none(),
             "a leftover DynTrait indirect call must generalize the family member"
@@ -15303,7 +15320,7 @@ mod tests {
             SomeValue::PBC(pbc) => assert_eq!(pbc.descriptions.len(), 1),
             other => panic!("expected singleton SomePBC, got {other:?}"),
         }
-        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &[], &mut Vec::new());
         assert!(
             registry.two_phase().rtype_skipped.contains(&graph_key),
             "a leftover variable arg into a singleton PBC must rtype-skip the callee"
@@ -15411,7 +15428,7 @@ mod tests {
             }
             other => panic!("expected non-nullable singleton SomePBC, got {other:?}"),
         }
-        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &[], &mut Vec::new());
         match annotator.annotation(&input).unwrap() {
             SomeValue::PBC(pbc) => {
                 assert_eq!(pbc.descriptions.len(), 1);
@@ -15496,7 +15513,7 @@ mod tests {
             .annotate_skipped
             .insert(caller, "fixture: caller annotation rolled back".into());
         assert!(annotator.annotation(&input).unwrap().const_().is_some());
-        annotate_legacy_callee_entries(&registry, &graphs, &[], &mut Vec::new());
+        annotate_legacy_callee_entries(&registry, &graphs, &[], &[], &mut Vec::new());
         assert!(
             annotator.annotation(&input).unwrap().const_().is_none(),
             "a leftover variable into a noconst string formal must drop the const string"

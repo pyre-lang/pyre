@@ -25,11 +25,15 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// The only function permitted to project a virtualizable field off a
-/// non-dereferenced base. `FrameBox::new_placed` is the by-value frame
-/// constructor, so every `frame.<field>` is a projection off a local
-/// aggregate rather than off a dereference.
-const ALLOWED: &[&str] = &["pyre_interpreter::pyframe::{FrameBox}::new_placed"];
+/// The functions permitted to project a virtualizable field off a
+/// non-dereferenced base. They take the frame by value, so every
+/// `frame.<field>` is a projection off a local aggregate rather than off a
+/// dereference.
+const ALLOWED: &[&str] = &[
+    "pyre_interpreter::pyframe::{FrameBox}::new_placed",
+    "pyre_interpreter::pyframe::{FrameBox}::new_malloc_typed",
+    "pyre_interpreter::pyframe::{PyFrame}::finish_for_call_with_globals_obj",
+];
 
 const CORPUS_FILES: &[&str] = &[
     "pyre-object.ullbc",

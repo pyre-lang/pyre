@@ -100,6 +100,13 @@ impl CrossCrateSpec {
     fn register(&self, krate: Weak<ProvidedCrate>) {
         self.crates.borrow_mut().push(krate);
     }
+
+    fn release_clean_mmap_pages(&self) {
+        for krate in self.crates.borrow().iter().filter_map(Weak::upgrade) {
+            krate.llbc.release_body_cache();
+            krate.llbc.release_clean_mmap_pages();
+        }
+    }
 }
 
 impl CrossCrateLookup for CrossCrateSpec {
@@ -266,9 +273,16 @@ impl GraphBodyProvider {
                 .map(|(parent, field, child)| (*parent, (*field).to_string(), *child))
                 .collect(),
         };
+        let tables = Rc::new(tables);
+        let cross = Rc::downgrade(&tables.cross);
+        tables.declarations.set_release_mmap_hook(move || {
+            if let Some(cross) = cross.upgrade() {
+                cross.release_clean_mmap_pages();
+            }
+        });
         Self {
             crates: Vec::new(),
-            tables: Rc::new(tables),
+            tables,
         }
     }
 
@@ -323,6 +337,8 @@ impl GraphBodyProvider {
             state.struct_fields(),
         );
         llbc.release_body_cache();
+        llbc.release_clean_mmap_pages();
+        crate::trim_host_allocator();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, module_filter.as_ref(), None);
         let mut program = krate.state.finish(functions);
@@ -377,6 +393,8 @@ impl GraphBodyProvider {
         let (stubs, foreign) =
             self.collect_residual_stubs(&llbc, &gc_struct_ids, &empty_raw, state.struct_fields());
         llbc.release_body_cache();
+        llbc.release_clean_mmap_pages();
+        crate::trim_host_allocator();
         let krate = self.wrap_crate(llbc, state);
         let functions = self.declare_crate(&krate, None, Some(&function_filter));
         let mut program = krate.state.finish(functions);
@@ -666,7 +684,11 @@ impl ProvidedCrate {
                     } else {
                         Some(graph)
                     }
-                })?;
+                });
+                if let Some(fd) = krate.llbc.fn_by_id(body.fn_id) {
+                    fd.release_unstructured_shared();
+                }
+                let first = first?;
                 tables.complete_pending();
                 let graph = krate.lowering(&tables, |lowering| {
                     if lowering.binding_graph_is_failed(&spec_key) {

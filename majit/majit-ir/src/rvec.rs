@@ -197,7 +197,14 @@ pub fn rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemK
 /// (`rrustvec.rs rust_vec_lltype`); `descr.py get_type_flag` of that raw
 /// Ptr is `FLAG_UNSIGNED`. `Option` of the header is the nullable
 /// header address (`None` is integer 0), the same int-banked word.
+/// A borrow or raw pointer of that Option is the GCREF word
+/// (`rtuple.py` `TUPLE_TYPE`), not the header: `option_payload_spelling`
+/// peels `&option::Option<…>` via `class_root_leaf`.
 pub fn option_of_rust_vec_item_kind_for_spelling(ty: &str, word: usize) -> Option<VecItemKind> {
+    let ty = ty.trim();
+    if ty.starts_with('&') || ty.starts_with('*') {
+        return None;
+    }
     rust_vec_item_kind_for_spelling(crate::descr::option_payload_spelling(ty)?, word)
 }
 
@@ -917,6 +924,14 @@ mod tests {
         );
         assert_eq!(
             option_of_rust_vec_item_kind_for_spelling("Option<*mut PyObject>", 8),
+            None
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("&Option<Vec<PyObjectRef>>", 8),
+            None
+        );
+        assert_eq!(
+            option_of_rust_vec_item_kind_for_spelling("&option::Option<Vec<*mut u8>>", 8),
             None
         );
     }

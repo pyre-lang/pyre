@@ -10,6 +10,14 @@ pub(crate) enum Backing {
     Mapped(memmap2::Mmap),
 }
 
+impl std::fmt::Debug for Backing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Backing::Mapped(map) => f.debug_tuple("Mapped").field(&map.len()).finish(),
+        }
+    }
+}
+
 impl Backing {
     /// Release clean page-table entries for the read-only `.ullbc` mapping
     /// once metadata parsing finishes. Lazy `RawBody` reads fault pages back

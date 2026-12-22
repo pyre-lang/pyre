@@ -1543,6 +1543,7 @@ pub static W_DICT_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 pub type ObjectDictStorage =
     crate::rordereddict::RDict<ObjectKey, PyObjectRef, ObjectKeyBuildHasher>;
 pub const OBJECT_DICT_STORAGE_SIZE: usize = std::mem::size_of::<ObjectDictStorage>();
+pub const OBJECT_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<ObjectDictStorage>();
 
 #[inline]
 pub fn object_dict_storage_new() -> ObjectDictStorage {
@@ -1590,6 +1591,7 @@ pub type IntKeyHash = std::hash::BuildHasherDefault<IntKeyHasher>;
 pub type BytesKeyHash = ObjectKeyBuildHasher;
 pub type IntDictStorage = crate::rordereddict::RDict<i64, PyObjectRef, IntKeyHash>;
 pub const INT_DICT_STORAGE_SIZE: usize = std::mem::size_of::<IntDictStorage>();
+pub const INT_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<IntDictStorage>();
 /// `BytesDictStrategy` backing — erased `Dict[str, W_Root]`
 /// (`dictmultiobject.py`). `unerase` yields [`BytesKey`], the block the
 /// wrapped `bytes` object holds.
@@ -1600,6 +1602,7 @@ pub const INT_DICT_STORAGE_SIZE: usize = std::mem::size_of::<IntDictStorage>();
 /// `d.keyhash(key)` (`rordereddict.py`).
 pub type BytesDictStorage = crate::rordereddict::RDict<BytesKey, PyObjectRef, BytesKeyHash>;
 pub const BYTES_DICT_STORAGE_SIZE: usize = std::mem::size_of::<BytesDictStorage>();
+pub const BYTES_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<BytesDictStorage>();
 
 macro_rules! dict_storage_gc_type_id {
     ($atomic:ident, $cell:ident, $setter:ident, $getter:ident, $ty:ty, $doc:literal) => {
@@ -1637,7 +1640,10 @@ pub fn create_empty_unicode_key_dict() -> GCREF {
         OBJECT_DICT_STORAGE_SIZE,
     );
     let d = if raw.is_null() {
-        crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<ObjectDictStorage>()
+        crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+            OBJECT_DICT_STORAGE_SIZE,
+            OBJECT_DICT_STORAGE_ALIGN,
+        ) as *mut ObjectDictStorage
     } else {
         raw as *mut ObjectDictStorage
     };
@@ -9205,9 +9211,10 @@ impl DictStrategy for ObjectDictStrategy {
             crate::dictmultiobject::OBJECT_DICT_STORAGE_SIZE,
         );
         let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<
-                crate::dictmultiobject::ObjectDictStorage,
-            >()
+            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+                crate::dictmultiobject::OBJECT_DICT_STORAGE_SIZE,
+                crate::dictmultiobject::OBJECT_DICT_STORAGE_ALIGN,
+            ) as *mut crate::dictmultiobject::ObjectDictStorage
         } else {
             raw as *mut crate::dictmultiobject::ObjectDictStorage
         };
@@ -9428,9 +9435,10 @@ impl DictStrategy for BytesDictStrategy {
             crate::dictmultiobject::BYTES_DICT_STORAGE_SIZE,
         );
         let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<
-                crate::dictmultiobject::BytesDictStorage,
-            >()
+            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+                crate::dictmultiobject::BYTES_DICT_STORAGE_SIZE,
+                crate::dictmultiobject::BYTES_DICT_STORAGE_ALIGN,
+            ) as *mut crate::dictmultiobject::BytesDictStorage
         } else {
             raw as *mut crate::dictmultiobject::BytesDictStorage
         };
@@ -9936,9 +9944,10 @@ impl DictStrategy for IntDictStrategy {
             crate::dictmultiobject::INT_DICT_STORAGE_SIZE,
         );
         let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<
-                crate::dictmultiobject::IntDictStorage,
-            >()
+            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+                crate::dictmultiobject::INT_DICT_STORAGE_SIZE,
+                crate::dictmultiobject::INT_DICT_STORAGE_ALIGN,
+            ) as *mut crate::dictmultiobject::IntDictStorage
         } else {
             raw as *mut crate::dictmultiobject::IntDictStorage
         };

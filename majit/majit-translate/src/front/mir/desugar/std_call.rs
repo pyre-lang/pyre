@@ -2577,7 +2577,25 @@ impl<'a> Lowering<'a> {
                 // (`rffi.py` `_get_structcopy_fn`): each Charon field offset,
                 // not one residual copy. A `__deref_write` call has no bound
                 // address.
-                if let Some(place) = self.bare_deref_place(&slot) {
+                //
+                // A nullable-GCREF `Option` is that pointer word
+                // (`model.py` `SomeObject.noneify`): exchange the slot
+                // pointer. `move_plan` still sees Charon's multi-word
+                // enum layout and would `getfield` the box.
+                if let Some(place) = self.bare_deref_place(&slot)
+                    && self.option_value_is_nullable_gcref(&place.ty)
+                {
+                    let Some(old) = self.exchange_nullable_gcref_option(
+                        mir_bb,
+                        &place,
+                        args[1].clone(),
+                        address,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    self.local_var[dest_local] = Some(LocalValue::One(old));
+                } else if let Some(place) = self.bare_deref_place(&slot) {
                     let old = if let Some(old) =
                         self.exchange_deref_word(mir_bb, &place, args[1].clone())?
                     {
@@ -2690,6 +2708,22 @@ impl<'a> Lowering<'a> {
                     };
                     let address = arg_address(self, 0);
                     if let Some(place) = self.bare_deref_place(&slot)
+                        && self.option_value_is_nullable_gcref(&place.ty)
+                    {
+                        // The Option word is the nullable pointer:
+                        // read it, store None, return it. No `getfield`
+                        // of the box (`execute_and_record` of a null
+                        // struct when the Option is None).
+                        let Some(fresh) = self.emit_option_none(mir_bb, &place.ty)? else {
+                            return Ok(false);
+                        };
+                        let Some(old) =
+                            self.exchange_nullable_gcref_option(mir_bb, &place, fresh, address)?
+                        else {
+                            return Ok(false);
+                        };
+                        self.local_var[dest_local] = Some(LocalValue::One(old));
+                    } else if let Some(place) = self.bare_deref_place(&slot)
                         && self.move_plan(&place.ty)?.is_some()
                     {
                         let fresh = if option_take {
@@ -2763,6 +2797,87 @@ impl<'a> Lowering<'a> {
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);
         Ok(true)
+    }
+
+    /// `Option<T>` whose rtyper value is a nullable GCREF
+    /// (`model.py` `SomeObject.noneify`). A scalar payload (`Option<u64>`)
+    /// stays the tagged inline enum: its payload bank is not `Ref`.
+    fn option_value_is_nullable_gcref(&self, ty: &TyRef) -> bool {
+        let dest = self
+            .tyref_peel_ref_to_pointee(ty)
+            .unwrap_or_else(|| ty.clone());
+        if !crate::front::result_exc::tyref_is_option(&dest, self.llbc) {
+            return false;
+        }
+        matches!(self.value_type_of(&dest), ValueType::Ref(_))
+            && matches!(
+                self.tyref_option_payload_value_type(&dest),
+                Some(ValueType::Ref(_))
+            )
+    }
+
+    /// Read the Option slot as a pointer, store `new_value`, return the
+    /// old pointer. The box is not loaded (`getfield` of a null struct).
+    fn exchange_nullable_gcref_option(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+        new_value: Variable,
+        address: Option<Variable>,
+    ) -> Result<Option<Variable>, LowerError> {
+        if let Some(old) = self.exchange_deref_word(mir_bb, place, new_value.clone())? {
+            return Ok(Some(old));
+        }
+        let PlaceKind::Projection(inner, _) = &place.kind else {
+            return Ok(None);
+        };
+        let base = if let PlaceKind::Local(i) = &inner.kind
+            && self
+                .local_var
+                .get(*i as usize)
+                .and_then(|var| var.as_ref())
+                .is_none()
+            && let Some(address) = address
+        {
+            address
+        } else {
+            self.resolve_place(mir_bb, (**inner).clone())?
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        let itemsize = crate::layout::target_word_size();
+        let offset = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(offset.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        let old = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let item_ty = self.value_type_of(&place.ty);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(old.clone()),
+            kind: OpKind::RawLoad {
+                base: base.clone(),
+                offset: offset.clone(),
+                item_ty: item_ty.clone(),
+                itemsize,
+                is_item_signed: false,
+            },
+        });
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::RawStore {
+                base,
+                offset,
+                value: new_value,
+                item_ty,
+                itemsize,
+                is_item_signed: false,
+            },
+        });
+        Ok(Some(old))
     }
 
     /// `None` of `dest_ty` as `Lowering::build_rvalue` builds an MIR
@@ -3108,6 +3223,15 @@ impl<'a> Lowering<'a> {
         value: &Variable,
         address: Option<Variable>,
     ) -> Result<bool, LowerError> {
+        // GC `Vec` / `Option<Vec>` field: copy the native 24-byte header
+        // onto the parent (`InteriorPtrRepr` field-only `parentptrtype`).
+        if let Some((base, container, field_ty)) =
+            self.resolve_gc_header_field_dest(mir_bb, place)?
+        {
+            let _ = address;
+            self.emit_gc_header_field_store(mir_bb, &base, container, value, &field_ty)?;
+            return Ok(true);
+        }
         let Some(plan) = self.move_plan(&place.ty)? else {
             return Ok(false);
         };
@@ -3453,6 +3577,7 @@ impl<'a> Lowering<'a> {
                         vidx,
                         &inst_args,
                         inst_adt,
+                        Some(ty),
                         variant_id,
                         self.tombstoned_leaves,
                         self.gc_struct_ids,
@@ -3520,6 +3645,417 @@ impl<'a> Lowering<'a> {
                 }))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Dest is a GC `Vec<one-word>` or `Option<Vec<one-word>>` field.
+    /// The container descriptor is the parent field (`InteriorPtrRepr`).
+    /// The Variable is the GC parent, never a materialized field address.
+    fn resolve_gc_header_field_dest(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, FieldDescriptor, TyRef)>, LowerError> {
+        let field_place = match &place.kind {
+            PlaceKind::Projection(inner, ProjectionElem::Atom(name)) if name == "Deref" => {
+                inner.as_ref()
+            }
+            _ => place,
+        };
+        if let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &field_place.kind
+            && let Some(field_payload) = elem.as_object().and_then(|m| m.get("Field"))
+            && container_declared_gc(
+                &inner.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            && let Some((owner_root, field_name, field_ty, owner_id, host_index)) =
+                self.resolve_adt_field(&inner.ty, field_payload)?
+            && (tyref_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&field_ty, self.llbc)
+                || tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&place.ty, self.llbc))
+        {
+            let field = FieldDescriptor::new(field_name, Some(owner_root))
+                .with_owner_id(owner_id)
+                .with_owner_declared_gc(Some(true))
+                .with_host_index(host_index)
+                .with_inline_vec(true);
+            let ty = if tyref_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&field_ty, self.llbc)
+            {
+                field_ty
+            } else {
+                clone_tyref(&place.ty)
+            };
+            let base = self.resolve_place(mir_bb, (**inner).clone())?;
+            return Ok(Some((base, field, ty)));
+        }
+        if let PlaceKind::Local(i) = &field_place.kind
+            && let Some(var) = self
+                .local_var
+                .get(*i as usize)
+                .and_then(|slot| slot.as_ref())
+                .and_then(|v| v.one().ok())
+            && let Some((base, field)) = Self::field_read_producer(&self.graph, &var)
+            && field.owner_declared_gc == Some(true)
+            && (tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&place.ty, self.llbc))
+        {
+            return Ok(Some((
+                base,
+                field.with_inline_vec(true),
+                clone_tyref(&place.ty),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Replace constructor FieldWrites of GC `Vec` / `Option<Vec>` with
+    /// native 24-byte header stores (`InteriorPtrRepr` parent leaves).
+    pub(in crate::front::mir) fn rewrite_gc_header_ctor_stores(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        res: &Variable,
+    ) -> Result<(), LowerError> {
+        if container_declared_gc(
+            dest_ty,
+            self.llbc,
+            self.gc_struct_ids,
+            self.immutable_fields,
+            &self.raw_alloc_flavor_structs,
+        ) != Some(true)
+        {
+            return Ok(());
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let mut rewrites: Vec<(usize, FieldDescriptor, Variable, TyRef)> = Vec::new();
+        for (i, op) in self.graph.block(bb_id).operations.iter().enumerate() {
+            let OpKind::FieldWrite {
+                base, field, value, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if base != res {
+                continue;
+            }
+            let LinkArg::Value(src) = value else {
+                continue;
+            };
+            let Some(decl) = self.named_field_decl(dest_ty, &field.name) else {
+                continue;
+            };
+            if tyref_inline_rust_vec_item_kind(&decl.ty, self.llbc).is_none()
+                && !tyref_is_option_of_inline_vec(&decl.ty, self.llbc)
+            {
+                continue;
+            }
+            rewrites.push((i, field.clone(), src.clone(), clone_tyref(&decl.ty)));
+        }
+        for (i, _, _, _) in rewrites.iter().rev() {
+            self.graph.block_mut(bb_id).operations.remove(*i);
+        }
+        for (_, field, src, field_ty) in rewrites {
+            let mut field = field;
+            field.owner_declared_gc = Some(true);
+            field.inline_vec = true;
+            field.taken_by_address = false;
+            self.emit_gc_header_field_store(mir_bb, res, field, &src, &field_ty)?;
+        }
+        Ok(())
+    }
+
+    /// Store a JIT-local `Vec` / tagged `Option<Vec>` into a GC field as
+    /// the native 24-byte cap-niched header (`vec_layout::probe`).
+    pub(in crate::front::mir) fn emit_gc_header_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        if tyref_is_option_of_inline_vec(field_ty, self.llbc) {
+            self.emit_gc_option_vec_field_store(mir_bb, dest_base, dest_field, src, field_ty)
+        } else {
+            self.emit_gc_vec_field_store(mir_bb, dest_base, dest_field, src);
+            Ok(())
+        }
+    }
+
+    fn emit_gc_vec_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+    ) {
+        let (cap, buf, len) = self.load_vec_header_words(mir_bb, src);
+        self.store_vec_header_words(mir_bb, dest_base, dest_field, cap, buf, len);
+    }
+
+    fn emit_gc_option_vec_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        let source_header =
+            gc_parent_inline_vec_field_var(&self.graph, src).unwrap_or_else(|| src.clone());
+        let native_src = Self::field_read_producer(&self.graph, &source_header)
+            .filter(|(_, field)| field.owner_declared_gc == Some(true) && field.vec_part.is_none());
+        let tag = self.raw_enum_host_tag(field_ty)?.ok_or_else(|| {
+            LowerError::Unsupported("native Option<Vec> field has no niche layout".into())
+        })?;
+        let none_word = crate::front::host_layout::host_tag_value_for_variant(&tag, 0)
+            .unwrap_or(0)
+            .min(u128::from(u64::MAX)) as u64;
+        // A native None initializes only the niche word. Do not read its
+        // inactive buffer/length payload, especially not as a GC reference.
+        let local_tag = if let Some((base, field)) = &native_src {
+            let bb = self.emit_bb(mir_bb);
+            let cap = self
+                .graph
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base: base.clone(),
+                        field: field
+                            .clone()
+                            .with_taken_by_address(false)
+                            .with_inline_vec(false)
+                            .with_vec_part(crate::model::VecFieldPart::Cap),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                    true,
+                )
+                .expect("native Option cap");
+            self.emit_host_variant_index(mir_bb, cap, &tag)
+        } else {
+            self.emit_explicit_shell_tag(mir_bb, src.clone(), field_ty)
+        };
+        let head = self.emit_bb(mir_bb);
+        let none_bb = self.graph.create_block();
+        let some_bb = self.graph.create_block();
+        let join = self.graph.create_block();
+        self.emit_block.set(mir_bb, none_bb);
+        let none_cap = self
+            .graph
+            .push_op_var(none_bb, OpKind::ConstUInt(none_word), true)
+            .expect("None cap niche");
+        let zero = self
+            .graph
+            .push_op_var(none_bb, OpKind::ConstUInt(0), true)
+            .expect("None zero word");
+        self.store_vec_header_words(
+            mir_bb,
+            dest_base,
+            dest_field.clone(),
+            none_cap,
+            zero.clone(),
+            zero,
+        );
+        self.graph.set_goto(none_bb, join, Vec::new());
+        self.emit_block.set(mir_bb, some_bb);
+        if let Some((base, field)) = native_src {
+            let (cap, buf, len) = self.load_inline_vec_field_words(mir_bb, &base, field);
+            self.store_vec_header_words(mir_bb, dest_base, dest_field, cap, buf, len);
+        } else {
+            let header = self.emit_option_some_vec_header(mir_bb, src, field_ty);
+            self.emit_gc_vec_field_store(mir_bb, dest_base, dest_field, &header);
+        }
+        self.graph.set_goto(some_bb, join, Vec::new());
+        let links = vec![
+            Link::from_variables(
+                &self.graph,
+                Vec::new(),
+                none_bb,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(head)
+            .with_llexitcase_from_exitcase(),
+            Link::from_variables(
+                &self.graph,
+                Vec::new(),
+                some_bb,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(head)
+            .with_llexitcase_from_exitcase(),
+        ];
+        self.graph.block_mut(head).exitswitch = Some(ExitSwitch::Value(local_tag));
+        self.graph.closeblock(head, links);
+        self.emit_block.set(mir_bb, join);
+        Ok(())
+    }
+
+    /// JIT-local tagged `Option<Vec>` Some payload is the Vec header
+    /// address (`RustVecRepr`), not the Option local itself.
+    fn emit_option_some_vec_header(
+        &mut self,
+        mir_bb: usize,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Variable {
+        let owner = self
+            .tyref_adt_class_root(field_ty)
+            .map(|root| format!("{root}::Some"));
+        let owner_id = owner
+            .as_deref()
+            .map(majit_ir::descr::StructId::from_canonical);
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph
+            .push_op_var(
+                bb_id,
+                OpKind::FieldRead {
+                    base: src.clone(),
+                    field: FieldDescriptor::new("__pos_0", owner)
+                        .with_owner_id(owner_id)
+                        .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("Option Some Vec header")
+    }
+
+    fn load_vec_header_words(
+        &mut self,
+        mir_bb: usize,
+        src: &Variable,
+    ) -> (Variable, Variable, Variable) {
+        if let Some((src_base, src_field)) = Self::field_read_producer(&self.graph, src)
+            && src_field.vec_part.is_none()
+            && (src_field.inline_vec || src_field.owner_declared_gc == Some(true))
+        {
+            return self.load_inline_vec_field_words(mir_bb, &src_base, src_field);
+        }
+        let layout = crate::vec_layout::probe();
+        let cap = self.emit_vec_header_word(mir_bb, src, layout.cap_offset);
+        let bb_id = self.emit_bb(mir_bb);
+        let buf =
+            retarget_vec_operand(&mut self.graph, bb_id, src, crate::model::VecFieldPart::Buf);
+        let len =
+            retarget_vec_operand(&mut self.graph, bb_id, src, crate::model::VecFieldPart::Len);
+        (cap, buf, len)
+    }
+
+    fn load_inline_vec_field_words(
+        &mut self,
+        mir_bb: usize,
+        src_base: &Variable,
+        src_field: FieldDescriptor,
+    ) -> (Variable, Variable, Variable) {
+        let bb_id = self.emit_bb(mir_bb);
+        let cap = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let mut cap_field = src_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Cap);
+        cap_field.inline_vec = false;
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(cap.clone()),
+            kind: OpKind::FieldRead {
+                base: src_base.clone(),
+                field: cap_field,
+                ty: ValueType::Int,
+                pure: false,
+            },
+        });
+        let buf =
+            self.emit_vec_part_read(bb_id, src_base, &src_field, crate::model::VecFieldPart::Buf);
+        let len =
+            self.emit_vec_part_read(bb_id, src_base, &src_field, crate::model::VecFieldPart::Len);
+        (cap, buf, len)
+    }
+
+    fn emit_vec_part_read(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: &Variable,
+        field: &FieldDescriptor,
+        part: crate::model::VecFieldPart,
+    ) -> Variable {
+        let ty = ValueType::Int;
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base: base.clone(),
+                field: field
+                    .clone()
+                    .with_taken_by_address(false)
+                    .with_vec_part(part),
+                ty,
+                pure: false,
+            },
+        });
+        res
+    }
+
+    fn emit_vec_header_word(
+        &mut self,
+        mir_bb: usize,
+        header: &Variable,
+        offset: usize,
+    ) -> Variable {
+        let off = self.emit_i64(mir_bb, offset as i64);
+        self.emit_raw_tag_load(
+            mir_bb,
+            header.clone(),
+            off,
+            crate::layout::target_word_size(),
+        )
+    }
+
+    fn store_vec_header_words(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        cap: Variable,
+        buf: Variable,
+        len: Variable,
+    ) {
+        let bb_id = self.emit_bb(mir_bb);
+        let mut cap_field = dest_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Cap);
+        cap_field.inline_vec = false;
+        let buf_field = dest_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Buf);
+        let len_field = dest_field
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Len);
+        for (field, value, ty) in [
+            (cap_field, cap, ValueType::Int),
+            (buf_field, buf, ValueType::Int),
+            (len_field, len, ValueType::Int),
+        ] {
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: dest_base.clone(),
+                    field,
+                    value: crate::model::LinkArg::Value(value),
+                    ty,
+                },
+            });
         }
     }
 
@@ -3678,7 +4214,7 @@ impl<'a> Lowering<'a> {
             let write_field = if cell_slot {
                 container_field.clone()
             } else {
-                container_leaf_descriptor(container_field, at_offset_zero, &leaf)
+                container_leaf_descriptor(container_field, at_offset_zero, 0, &leaf)
             };
             let value = if let Some((owner, field_ty)) = self.inlined_struct_leaf_recast_site(
                 nested,
@@ -3937,7 +4473,7 @@ impl<'a> Lowering<'a> {
                 }
                 field
             } else {
-                container_leaf_descriptor(container_field, false, leaf)
+                container_leaf_descriptor(container_field, false, 0, leaf)
             };
             let bb_id = self.emit_bb(mir_bb);
             let read = self.graph.alloc_value_var();
@@ -7873,6 +8409,10 @@ impl<'a> Lowering<'a> {
             let bb_id = self.emit_bb(mir_bb);
             let disc =
                 emit_enum_disc_read(&mut self.graph, bb_id, recv.clone(), &option_owner, None);
+            if tyref_is_option_of_inline_vec(&peeled, self.llbc) {
+                self.native_header_tag_sites
+                    .push((disc.clone(), clone_tyref(&peeled)));
+            }
             // Option Some=1 is the true arm of `bool(disc)`.
             self.close_call_diamond(
                 mir_bb,
@@ -8020,6 +8560,10 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Int,
             },
         });
+        if tyref_is_option_of_inline_vec(&peeled, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&peeled)));
+        }
         let none_extras: Vec<Variable> = default_var.into_iter().collect();
         self.close_call_diamond(
             mir_bb,
@@ -11025,14 +11569,16 @@ impl<'a> Lowering<'a> {
             && tyref_raw_ptr_pointee_is_string_value(dest_ty, self.llbc)
     }
 
-    /// `Option::as_ref` / `Option::<&T>::copied` /
+    /// `Option::as_ref` / `Option::as_mut` / `Option::<&T>::copied` /
     /// `Option::<T: Clone>::cloned` — changes only whether a pointer-niche
     /// payload is borrowed or read through that borrow.  In the lifted value
-    /// model a `&T` and a pointer-shaped `T` are the same one GC pointer word
-    /// (`slice_first`'s payload note: the front has no pointer-to-slot op, so a
-    /// `.first()` payload is already the element VALUE, and `Option<&T>` /
-    /// `Option<T>` share the niche discriminant + one-word representation), so
-    /// all three are identities on the receiver.  All three are gated to a
+    /// model a `&T` / `&mut T` and a pointer-shaped `T` are the same one GC
+    /// pointer word (`slice_first`'s payload note: the front has no
+    /// pointer-to-slot op, so a `.first()` payload is already the element
+    /// VALUE, and `Option<&T>` / `Option<T>` share the niche discriminant +
+    /// one-word representation), so all four are identities on the receiver.
+    /// `as_mut` sits beside `as_ref` for the same reason: `&mut T` and `T`
+    /// are one word and the Option tag is unchanged.  All four are gated to a
     /// pointer-niche receiver and destination: an arbitrary `Option<T>` can be
     /// wider than `Option<&T>` and must keep its real projection.  A nominal
     /// `Copy`/`Clone` struct is what separates the two for `copied` / `cloned`
@@ -11040,9 +11586,9 @@ impl<'a> Lowering<'a> {
     /// discriminant plus the fields, so aliasing the destination to the
     /// receiver would have later projections read the payload at the wrong
     /// representation.  Without the intercept the call keeps a
-    /// `CallTarget::Method` (`as_ref`/`copied`/`cloned`) getattr the rtyper
-    /// cannot route on the classdef-less `Option` receiver (the `getattr
-    /// (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
+    /// `CallTarget::Method` (`as_ref`/`as_mut`/`copied`/`cloned`) getattr the
+    /// rtyper cannot route on the classdef-less `Option` receiver (the
+    /// `getattr (opt, "copied")` census wall — e.g. `_codecs::lookup_codec`'s
     /// `args.first().copied()`).  Bind the destination to the receiver
     /// instead, the same alias shape as `NonNull::as_ptr`.
     ///
@@ -11051,10 +11597,10 @@ impl<'a> Lowering<'a> {
     /// non-`Option` receiver/dest, which the niche predicate rejects on its
     /// first line, and keeps its ordinary lowering.  (`Option::clone` on a
     /// `Copy` payload is itself an identity, so the `cloned` arm is sound for
-    /// the `Option` family.)  The receiver is peeled first because `as_ref`
-    /// takes `&Option<T>` while `copied` / `cloned` take the `Option<&T>` by
-    /// value; [`Self::tyref_peel_ref_to_pointee`] returns a non-reference
-    /// unchanged.
+    /// the `Option` family.)  The receiver is peeled first because `as_ref` /
+    /// `as_mut` take `&Option<T>` / `&mut Option<T>` while `copied` /
+    /// `cloned` take the `Option<&T>` by value;
+    /// [`Self::tyref_peel_ref_to_pointee`] returns a non-reference unchanged.
     pub(in crate::front::mir) fn is_option_value_identity(
         &self,
         reg: &RegularCall,
@@ -11071,7 +11617,7 @@ impl<'a> Lowering<'a> {
         let Some(leaf) = np.rsplit("::").next() else {
             return false;
         };
-        if !matches!(leaf, "as_ref" | "copied" | "cloned") {
+        if !matches!(leaf, "as_ref" | "as_mut" | "copied" | "cloned") {
             return false;
         }
         let receiver_is_option = first_arg_ty.is_some_and(|ty| {
@@ -11195,6 +11741,13 @@ impl<'a> Lowering<'a> {
             &option_owner,
             none_vsid.or(some_vsid),
         );
+        // A GC parent's inline `Option<Vec<_>>` stores the host cap-niched
+        // header, and `finish_gc_header_views` rewrites a registered tag
+        // read to `cap != None niche` (`rptr.py` `InteriorPtrRepr`).
+        if tyref_is_option_of_inline_vec(&receiver_ty, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&receiver_ty)));
+        }
         self.close_call_diamond(
             mir_bb,
             target,
@@ -11284,7 +11837,9 @@ impl<'a> Lowering<'a> {
     /// field's value). A remaining Ref receiver whose producer is that
     /// FieldRead is the same overlay word. Any other Ref is the address
     /// of the overlay (`RawLoad` of `WORD` bytes). Disc is
-    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). A tagged
+    /// `ne(header, 0)` (`rint.py` `IntegerRepr.rtype_bool`). On a GC
+    /// parent's inline field `finish_gc_header_views` rewrites it to
+    /// the cap-niche test, as for `__discriminant`. A tagged
     /// `__discriminant` / `__pos_0` diamond would read a two-word Option
     /// the overlay does not store.
     ///
@@ -11401,6 +11956,13 @@ impl<'a> Lowering<'a> {
                 result_ty: ValueType::Int,
             },
         });
+        // A GC parent's inline `Option<Vec>` stores the host cap-niched header;
+        // `finish_gc_header_views` rewrites this disc to `cap != None niche`
+        // (`rptr.py` `InteriorPtrRepr`: the field follows its parent's storage).
+        if tyref_is_option_of_inline_vec(&receiver_ty, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&receiver_ty)));
+        }
         self.close_call_diamond(
             mir_bb,
             target,
@@ -12469,20 +13031,28 @@ impl<'a> Lowering<'a> {
     /// not `Ptr(STR)`: `Repr.rtype_str` copies it (`UnaryOp str` →
     /// `jit_ll_str_from_rust_string`) so a later residual `&str` trampoline
     /// (`codepoints_in_utf8`) rebuilds via `rstr_payload` from the same
-    /// lltype. Gate on the SSA interpolant, not the TyRef: a marked
-    /// exception-class `String` field is already `Ptr(STR)` even though its
-    /// LLBC type is `alloc::string::String`.
+    /// lltype. Prefer the SSA interpolant. A loop-carried borrow may not have
+    /// an emitted incoming link yet; there the `String` TyRef is sufficient
+    /// only while the value is not already `Ptr(STR)`. A marked exception
+    /// field has that concrete type and remains identity.
     pub(in crate::front::mir) fn bind_str_view_of_receiver(
         &mut self,
         dest_local: usize,
         arg: Variable,
+        arg_ty: Option<&TyRef>,
         arg_locals: &[Option<usize>],
         dest_ty: &TyRef,
         bb_id: crate::model::BlockId,
     ) {
         let dest_is_str =
             tyref_strips_to_str(dest_ty, self.llbc) || tyref_is_string_value(dest_ty, self.llbc);
-        if dest_is_str && crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg) {
+        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
+            && arg.concretetype().as_ref()
+                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
+        if dest_is_str
+            && (typed_heap_string
+                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg))
+        {
             let res = self
                 .graph
                 .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
@@ -12527,6 +13097,21 @@ impl<'a> Lowering<'a> {
         if let Some(len) =
             self.window_fat_component(bb_id, data, crate::model::VecFieldPart::FatLen)
         {
+            return Some(len);
+        }
+        if let Some((owner, field)) = crate::front::mir::vec_buf_length_field(&self.graph, data) {
+            let len = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(len.clone()),
+                kind: OpKind::FieldRead {
+                    base: owner,
+                    field,
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+            });
             return Some(len);
         }
         let owner = self.fat_owner_of_window_data(data)?;
@@ -12684,24 +13269,6 @@ impl<'a> Lowering<'a> {
     /// ARRAY identity of a `<[T]>::len` / `is_empty` receiver whose `T` is
     /// an object pointer. Every other slice keeps the identity-less length
     /// read. The identity string itself comes from [`slice_array_type_id`].
-    /// `<[PyObject]>::len` / `is_empty` sees the list, so `len` is
-    /// `AbstractListRepr.rtype_len`. A classdef-less receiver takes
-    /// `len_SomeInstance`, which looks up `__len__`.
-    pub(in crate::front::mir) fn object_slice_arraylen_base(
-        &mut self,
-        bb_id: BlockId,
-        reg: &RegularCall,
-        base: Variable,
-    ) -> Variable {
-        if self.slice_object_array_type_id(reg).is_none() {
-            return base;
-        }
-        self.narrow_value_to_instance_root(bb_id, crate::model::LinkArg::Value(base), "[PyObject]")
-            .as_variable()
-            .expect("an object-pointer slice base stays a Variable")
-            .clone()
-    }
-
     pub(in crate::front::mir) fn slice_object_array_type_id(
         &self,
         reg: &RegularCall,
@@ -14725,6 +15292,8 @@ impl<'a> Lowering<'a> {
     /// over `u32`, so the result's bits equal `u32::from(arg)` — the
     /// argument's own integer value.  Returning `arg` (`args[1]`) directly
     /// is the identity the marker `self` is dropped around.
+    /// The leaf is compared through [`crate::front::clause_spec::unspecialized_leaf`]
+    /// so a `get__spec_*` copy (`FunctionDesc.cachedgraph`) aliases the same way.
     ///
     /// Without this the `.get` method call lowers to `getattr(Integer,
     /// "get")` on the integer `self` marker — an attribute the annotator
@@ -14772,6 +15341,82 @@ impl<'a> Lowering<'a> {
             return None;
         }
         args.get(1).cloned()
+    }
+
+    /// `Arg::<T>::try_get` is `T::try_from(u32::from(arg))` with `T` a
+    /// `newtype_oparg!` wrapper. The blanket `From` impl is always-`Ok`
+    /// identity on that integer (`objectmodel` has no such call; RPython
+    /// opcode dispatch reads the operand word). Unique look-inside of the
+    /// spec copy residualizes `CallKind::Trait` `TryFrom::try_from` until
+    /// this rewrite materializes `Ok(arg)`.
+    pub(in crate::front::mir) fn try_lower_oparg_try_from(
+        &mut self,
+        mir_bb: usize,
+        segments: &[String],
+        args: &[Variable],
+        dest_local: usize,
+        dest_ty: &TyRef,
+        target: usize,
+    ) -> Result<bool, LowerError> {
+        let Some(leaf) = segments.last() else {
+            return Ok(false);
+        };
+        if crate::front::clause_spec::unspecialized_leaf(leaf) != "try_from" {
+            return Ok(false);
+        }
+        let is_trait_try_from = matches!(
+            segments,
+            [trait_leaf, method]
+                if crate::front::clause_spec::unspecialized_leaf(trait_leaf) == "TryFrom"
+                    && crate::front::clause_spec::unspecialized_leaf(method) == "try_from"
+        );
+        let is_core_try_from = segments.first().is_some_and(|s| s == "core");
+        if !is_trait_try_from && !is_core_try_from {
+            return Ok(false);
+        }
+        let [arg] = args else {
+            return Ok(false);
+        };
+        if !crate::front::result_exc::tyref_is_result(dest_ty, self.llbc) {
+            return Ok(false);
+        }
+        let Some(ok_ty) = self.tyref_adt_type_arg(dest_ty, 0) else {
+            return Ok(false);
+        };
+        if !tyref_is_oparg(&ok_ty, self.llbc) {
+            return Ok(false);
+        }
+        let Some(def_id) = self.tyref_adt_def_id(dest_ty) else {
+            return Ok(false);
+        };
+        let Some(td) = self.llbc.type_by_id(def_id) else {
+            return Ok(false);
+        };
+        let owner = format!(
+            "{}{}",
+            td.item_meta.name_path(),
+            tyref_enum_instantiation_suffix(dest_ty, self.llbc, self.tombstoned_leaves)
+        );
+        let bb_id = self.emit_bb(mir_bb);
+        let disc = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(disc.clone()),
+            kind: OpKind::ConstInt(0),
+        });
+        let payload_owner =
+            Self::tagged_pair_payload_owner(td, &owner, 0).unwrap_or_else(|| owner.clone());
+        self.emit_tagged_pair_aggregate(
+            mir_bb,
+            &owner,
+            &payload_owner,
+            disc,
+            arg.clone(),
+            dest_local,
+            target,
+        )?;
+        Ok(true)
     }
 
     /// Alias the transparent `OpArgType` conversions to their single

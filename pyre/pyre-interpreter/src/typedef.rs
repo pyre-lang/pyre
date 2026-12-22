@@ -13051,6 +13051,20 @@ fn init_mappingproxy_type(ns: PyObjectRef) {
 
 // ── Tuple TypeDef ────────────────────────────────────────────────────
 
+/// `tupleobject.py W_TupleObject.descr_hash` as `BuiltinCode1.fastfunc_1`.
+///
+/// Receiver check then `tuple_structural_hash`. `gateway.py
+/// BuiltinCode1.fastcall_1` ends in `fastfunc_1(space, w1)`, so the unwrap
+/// lives only here.
+pub fn __majit_fastfunc_1_tuple_descr_hash(
+    w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let tuple = crate::type_methods::require_tuple_receiver(&[w_self], "__hash__", false)?;
+    // The structural hash, not `hash()`: this *is* the base
+    // implementation, so a subclass override must not run here.
+    Ok(w_int_new(crate::builtins::tuple_structural_hash(tuple)?))
+}
+
 fn init_tuple_type(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -13088,21 +13102,27 @@ fn init_tuple_type(ns: PyObjectRef) {
             )
         )
     };
+    let hash = make_builtin_function_with_arity(
+        "__hash__",
+        |args| {
+            let tuple = crate::type_methods::require_tuple_receiver(args, "__hash__", false)?;
+            // The structural hash, not `hash()`: this *is* the base
+            // implementation, so a subclass override must not run here.
+            Ok(w_int_new(crate::builtins::tuple_structural_hash(tuple)?))
+        },
+        1,
+    );
+    let hash_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(hash);
+    crate::gateway::builtin_function_set_fastfunc_1(
+        pyre_object::gc_roots::shadow_stack_get(hash_slot),
+        __majit_fastfunc_1_tuple_descr_hash,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "__hash__",
-            make_builtin_function_with_arity(
-                "__hash__",
-                |args| {
-                    let tuple =
-                        crate::type_methods::require_tuple_receiver(args, "__hash__", false)?;
-                    // The structural hash, not `hash()`: this *is* the base
-                    // implementation, so a subclass override must not run here.
-                    Ok(w_int_new(crate::builtins::tuple_structural_hash(tuple)?))
-                },
-                1,
-            )
+            pyre_object::gc_roots::shadow_stack_get(hash_slot)
         )
     };
     // tupleobject.py:354 __class_getitem__ = interp2app(
@@ -13684,7 +13704,7 @@ fn slice_descr_richcompare(
 /// mixer in `Objects/sliceobject.c`.
 fn slice_descr_hash(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let self_ = slice_receiver(args, "__hash__")?;
-    Ok(w_int_new(crate::builtins::try_hash_value(self_)?))
+    Ok(w_int_new(crate::builtins::slice_hash_value(self_)?))
 }
 
 /// sliceobject.py `descr__reduce__` — `(type(self), (start, stop, step))`.
@@ -13940,9 +13960,9 @@ fn union_hash_method(args: &[PyObjectRef]) -> crate::PyResult {
             "descriptor '__hash__' requires a 'types.UnionType' object",
         ));
     }
-    Ok(pyre_object::w_int_new(crate::builtins::try_hash_value(
-        self_,
-    )?))
+    Ok(pyre_object::w_int_new(
+        crate::_pypy_generic_alias::union_hash_value(self_)?,
+    ))
 }
 
 /// `UnionType.__mro_entries__` (`_pypy_generic_alias.py` parity).
@@ -34135,6 +34155,27 @@ fn set_op_inplace_xor(
     set_inplace_self(args, set_method_symmetric_difference_update)
 }
 
+/// `setobject.py W_BaseSetObject.descr_add` as `BuiltinCode2.fastfunc_2`.
+///
+/// Receiver check (`unwrap_spec W_BaseSetObject`) then `set_add_value`
+/// (`IntegerSetStrategy.add` / hash + store). `gateway.py BuiltinCode2.fastcall_2`
+/// and `funcrun` both end in this `fastfunc_2(space, w1, w2)` body, so the
+/// unwrap lives only here.
+pub fn __majit_fastfunc_2_set_descr_add(
+    w_self: PyObjectRef,
+    w_other: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    // unwrap_spec `W_BaseSetObject`: the error path returns, so neither
+    // argument is live across the allocating `TypeError` construction.
+    if !unsafe { pyre_object::is_set(w_self) } {
+        return Err(crate::type_methods::set_receiver_type_error(
+            w_self, "add", true,
+        ));
+    }
+    crate::opcode_ops::set_add_value(w_self, w_other)?;
+    Ok(pyre_object::w_none())
+}
+
 /// `setobject.py W_BaseSetObject.descr_add`, exposed through `interp2app`.
 ///
 /// This must be a named gateway wrapper, not an inline closure passed to
@@ -34142,45 +34183,42 @@ fn set_op_inplace_xor(
 /// generated interp2app function graphs, and only a member of that family has
 /// a jitcode. Without one, a traced `s.add(x)` declines
 /// `try_walker_inline_builtin_call` with `no jitcode for address` and is left
-/// as a generic `bh_call_fn` residual, while the `SET_ADD` opcode the same
-/// operation reaches from a set comprehension lowers to the direct `set_add`
-/// helper. Publishing the descriptor below gives the source translator the
-/// candidate graph and lets the call descend to `w_set_add_hashed_checked`,
-/// the way upstream's tracer descends through `descr_add` into
-/// `W_BaseSetObject.add`.
+/// as a generic `bh_call_fn` residual. Publishing the descriptor below gives
+/// the source translator the candidate graph; SET_ADD traces through
+/// `call_method_add` → `funccall_2` → this wrapper's `fastfunc_2`.
+///
+/// `gateway.py BuiltinCode2.fastcall_2` / `funcrun` both end in the same
+/// `fastfunc_2(space, w1, w2)`. Missing-receiver and arity stay here;
+/// the unwrap_spec receiver check is only in the fastfunc_2 body.
 pub fn __majit_wrap_set_descr_add(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-    crate::type_methods::require_set_receiver(args, "add", true)?;
-    crate::type_methods::arity_exact(args, "add", 1)?;
-    // `try_hash_value` may run a user `__hash__` that allocates and triggers
-    // a moving minor collection; root `self` and the element across it, then
-    // reload. Its digest keys the store, so the element is hashed once. The
-    // slots are read back as `base + <literal>` through the scope and the
-    // error arm is a `match`, not a closure, so the codewriter erases the
-    // bracket (as in `set_add_value`).
-    unsafe {
-        let roots = pyre_object::gc_roots::push_roots();
-        let base = roots.base();
-        let (w_set, w_elem) = (args[0], args[1]);
-        let _ = roots.pin_root(w_set);
-        let _ = roots.pin_root(w_elem);
-        let hash = match crate::builtins::try_hash_value(roots.get(base + 1)) {
-            Ok(hash) => hash,
-            Err(err) => {
-                return Err(crate::baseobjspace::wrap_set_element_hash_error(
-                    roots.get(base + 1),
-                    err,
-                ));
-            }
-        };
-        pyre_object::w_set_add_hashed_checked(roots.get(base), roots.get(base + 1), hash)
-            .map_err(crate::baseobjspace::map_set_update_error)?;
+    // Length only: `arity_exact(args, …)` keeps the slice live across a
+    // host-malloc error path (`method_qualname` / `type_error`), so the wrap
+    // would sit beside `__majit_fastfunc_2_set_descr_add` in the
+    // unbracketed-if-host-malloc set. `gateway.py BuiltinCode2.fastcall_2`
+    // checks nargs then calls `fastfunc_2(space, w1, w2)` the same way.
+    let n = args.len();
+    if n == 0 {
+        return Err(crate::PyError::type_error(
+            "unbound method set.add() needs an argument",
+        ));
     }
-    Ok(pyre_object::w_none())
+    if n != 2 {
+        return Err(crate::PyError::type_error(format!(
+            "add() takes exactly one argument ({} given)",
+            n - 1,
+        )));
+    }
+    __majit_fastfunc_2_set_descr_add(args[0], args[1])
 }
 
 crate::builtin_wrapper_descriptor!(
     __majit_builtin_wrapper_target_set_descr_add,
     __majit_wrap_set_descr_add
+);
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_set_descr_add,
+    __majit_fastfunc_2_set_descr_add
 );
 
 fn init_set_type(ns: PyObjectRef) {
@@ -34240,11 +34278,18 @@ fn init_set_type(ns: PyObjectRef) {
     // setobject.py `__hash__ = None` — keep the slot visible to
     // introspection as well as the unhashable fast path in builtin_hash.
     unsafe { crate::__pyre_put_new!(ns_slot, "__hash__", pyre_object::w_none()) };
+    let add = make_builtin_function_with_arity("add", __majit_wrap_set_descr_add, 2);
+    let add_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(add);
+    crate::gateway::builtin_function_set_fastfunc_2(
+        pyre_object::gc_roots::shadow_stack_get(add_slot),
+        __majit_fastfunc_2_set_descr_add,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "add",
-            make_builtin_function_with_arity("add", __majit_wrap_set_descr_add, 2)
+            pyre_object::gc_roots::shadow_stack_get(add_slot)
         )
     };
     unsafe {
@@ -34435,6 +34480,20 @@ fn init_set_type(ns: PyObjectRef) {
     }
 }
 
+/// `setobject.py W_FrozensetObject.descr_hash` as `BuiltinCode1.fastfunc_1`.
+///
+/// Receiver check then `frozenset_structural_hash`. `gateway.py
+/// BuiltinCode1.fastcall_1` ends in `fastfunc_1(space, w1)`, so the unwrap
+/// lives only here.
+pub fn __majit_fastfunc_1_frozenset_descr_hash(
+    w_self: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let w_self = crate::type_methods::require_frozenset_receiver(&[w_self], "__hash__", false)?;
+    Ok(pyre_object::w_int_new(
+        crate::builtins::frozenset_structural_hash(w_self),
+    ))
+}
+
 fn init_frozenset_type(ns: PyObjectRef) {
     let _root_scope = pyre_object::gc_roots::push_roots();
     let ns_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -34481,22 +34540,29 @@ fn init_frozenset_type(ns: PyObjectRef) {
     // setobject.py descr_hash.  The Result-bearing hash helper walks the
     // elements and propagates an element hash error; the storage itself is not
     // rebuilt and no set element is re-inserted.
+    let hash = crate::gateway::make_builtin_function_with_arity_and_text_signature(
+        "__hash__",
+        |args| {
+            crate::type_methods::require_frozenset_receiver(args, "__hash__", false)?;
+            // As for `tuple.__hash__`: the base implementation itself.
+            Ok(pyre_object::w_int_new(
+                crate::builtins::frozenset_structural_hash(args[0]),
+            ))
+        },
+        1,
+        "($self, /)",
+    );
+    let hash_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(hash);
+    crate::gateway::builtin_function_set_fastfunc_1(
+        pyre_object::gc_roots::shadow_stack_get(hash_slot),
+        __majit_fastfunc_1_frozenset_descr_hash,
+    );
     unsafe {
         crate::__pyre_put_new!(
             ns_slot,
             "__hash__",
-            crate::gateway::make_builtin_function_with_arity_and_text_signature(
-                "__hash__",
-                |args| {
-                    crate::type_methods::require_frozenset_receiver(args, "__hash__", false)?;
-                    // As for `tuple.__hash__`: the base implementation itself.
-                    Ok(pyre_object::w_int_new(
-                        crate::builtins::frozenset_structural_hash(args[0]),
-                    ))
-                },
-                1,
-                "($self, /)",
-            )
+            pyre_object::gc_roots::shadow_stack_get(hash_slot)
         )
     };
 }

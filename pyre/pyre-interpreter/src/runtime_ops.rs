@@ -1083,7 +1083,8 @@ pub fn build_map_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_dict_new());
     let dict = || pyre_object::gc_roots::shadow_stack_get(dict_slot);
-    for index in (0..items.len() - items.len() % 2).step_by(2) {
+    for pair in 0..items.len() / 2 {
+        let index = pair * 2;
         let key = pyre_object::gc_roots::shadow_stack_get(items_base + index);
         let value = pyre_object::gc_roots::shadow_stack_get(items_base + index + 1);
         unsafe {
@@ -2045,14 +2046,10 @@ pub fn sequence_getitem(seq: PyObjectRef, index: usize) -> Result<PyObjectRef, P
                 .ok_or_else(|| PyError::index_error("list index out of range"));
         }
         if is_str(seq) {
-            // Read the code point through the WTF-8 view so a surrogate-bearing
-            // string yields its lone surrogate instead of panicking.
-            return pyre_object::w_str_codepoint_at(seq, index)
-                .map(|c| {
-                    let mut one = Wtf8Buf::new();
-                    one.push(c);
-                    pyre_object::w_str_from_wtf8_managed(one)
-                })
+            // `_getitem_result` (`unicodeobject.py`): `_index_to_byte` +
+            // `next_codepoint_pos_dont_look_inside` + a one-code-point
+            // `W_UnicodeObject`. The slice keeps a lone surrogate.
+            return pyre_object::w_str_getitem(seq, index as i64)
                 .ok_or_else(|| PyError::index_error("string index out of range"));
         }
         // Try getitem for instances
@@ -2513,7 +2510,7 @@ pub fn range_iter_next_or_null(iter: PyObjectRef) -> Result<PyObjectRef, PyError
             // length, so an element appended during iteration is yielded and a
             // removed tail ends the loop. Mirrors baseobjspace::next.
             let idx_i64 = pyre_object::seq_index_to_i64(idx);
-            if is_list(seq) || is_tuple(seq) {
+            if is_list(seq) || is_tuple(seq) || is_str(seq) {
                 // `w_list_getitem` / specialised-tuple wrap can collect.
                 // The iterator is nursery-born (`malloc_fixedsize`); write
                 // the cursor on the reloaded pointer.
@@ -2521,6 +2518,11 @@ pub fn range_iter_next_or_null(iter: PyObjectRef) -> Result<PyObjectRef, PyError
                 let base = pyre_object::gc_roots::pin_roots(&[iter, seq]);
                 let item = if is_list(pyre_object::gc_roots::shadow_stack_get(base + 1)) {
                     w_list_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
+                } else if is_str(pyre_object::gc_roots::shadow_stack_get(base + 1)) {
+                    pyre_object::w_str_getitem(
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
+                        idx_i64,
+                    )
                 } else {
                     w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
                 };

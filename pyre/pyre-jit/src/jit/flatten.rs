@@ -6814,7 +6814,7 @@ pub(crate) mod inline_call_targets {
     /// LIST_EXTEND — `lower_list_extend_hlop_to_insn`.
     pub const LIST_EXTEND: &str = "pyre_interpreter::opcode_ops::list_extend_value";
     /// SET_ADD — `lower_accumulator_hlop_to_insn`.
-    pub const SET_ADD: &str = "pyre_interpreter::opcode_ops::set_add_value";
+    pub const SET_ADD: &str = "pyre_interpreter::baseobjspace::call_method_add";
     /// SET_UPDATE — `lower_accumulator_hlop_to_insn`.
     pub const SET_UPDATE: &str = "pyre_interpreter::opcode_ops::set_update_value";
     /// DICT_UPDATE — `lower_accumulator_hlop_to_insn`.
@@ -7847,8 +7847,10 @@ where
 ///   3 Ref operands.
 ///
 /// pyopcode.py SET_ADD / SET_UPDATE / MAP_ADD / DICT_UPDATE / DICT_MERGE
-/// are `space.call_method` / `space.setitem` — the LIST_EXTEND
-/// `inline_call_r_v` then residual shape.
+/// are `space.call_method` / `space.setitem`. SET_ADD binds like
+/// `set_update` / `map_add`: `inline_call_r_v` of `call_method_add` when
+/// that body is fully bound, else `bh_set_add_fn`. The others keep
+/// the LIST_EXTEND `inline_call_r_v` then residual shape.
 ///
 /// Returns `None` for any other opname so the caller can fall through to
 /// other lowering arms.
@@ -15013,12 +15015,13 @@ mod tests {
     }
 
     #[test]
-    fn lower_accumulator_hlops_emit_inline_call_r_v() {
+    fn lower_accumulator_hlops_emit_inline_or_residual_call_r_v() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // Both `set_add(set, value)` (2-Ref) and `map_add(dict, key, value)`
-        // (3-Ref) lower to `inline_call_r_v(JitCode, ListR([...]))` of their
-        // bound `opcode_ops::*_value` bodies.  Confirms opname dispatch, the
-        // Ref-operand count, and the absence of a result Register.
+        // 2-Ref `set_add` is `inline_call_r_v` of `call_method_add` when
+        // that body is bound; otherwise residual.  3-Ref `map_add(dict, key,
+        // value)` is `inline_call_r_v` of `map_add_value`.  Confirms opname
+        // dispatch, the Ref-operand count, and the absence of a result
+        // Register.
         let (ctx, _, _) = load_attr_lowering_fixture();
         let mut get_register = |var: Variable| match var.id {
             VariableId(1) => Register {
@@ -15037,7 +15040,8 @@ mod tests {
         };
         let mut lower_constant = super::flatten_constant_operand_for_test;
 
-        // 2-Ref: set_add → JitCode(set_add_value), ListR = [set, value].
+        // 2-Ref: set_add → inline_call_r_v of call_method_add when bound,
+        // else residual fn_idx 120, ListR = [set, value].
         let set = Variable::new(VariableId(1), Kind::Ref);
         let value = Variable::new(VariableId(2), Kind::Ref);
         let op = super::super::flow::SpaceOperation::new(
@@ -15058,19 +15062,34 @@ mod tests {
                 opname,
                 args,
                 result,
-            } => {
-                assert_eq!(opname, "inline_call_r_v");
+            } if opname == "inline_call_r_v" => {
                 assert!(
                     matches!(
                         &args[0],
                         Operand::Descr(descr)
                             if matches!(&**descr, DescrOperand::JitCode(jc)
                                 if jc.name() == inline_call_targets::SET_ADD
-                                    || jc.name().ends_with("set_add_value"))
+                                    || jc.name().ends_with("call_method_add"))
                     ),
                     "set_add inline target, got {:?}",
                     args[0]
                 );
+                match &args[1] {
+                    Operand::ListOfKind(list) => {
+                        assert_eq!(list.kind, Kind::Ref);
+                        assert_eq!(list.content.len(), 2, "set_add is 2-Ref");
+                    }
+                    other => panic!("expected ListR, got {other:?}"),
+                }
+                assert_eq!(result, None, "set_add is void");
+            }
+            Insn::Op {
+                opname,
+                args,
+                result,
+            } => {
+                assert_eq!(opname, "residual_call_r_v");
+                assert!(matches!(args[0], Operand::ConstInt(120)));
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Ref);

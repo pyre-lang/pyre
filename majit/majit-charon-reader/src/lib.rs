@@ -194,6 +194,8 @@ pub struct Llbc {
     /// (`0` unknown, `1` false, `2` true). The single user is the rbigint
     /// root-exposure test. [`Llbc::type_decls_mut`] clears it.
     type_flag_memo: std::sync::Mutex<Vec<u8>>,
+    /// Memory-mapped backing for lazy [`RawBody`] reads, when loaded via [`Llbc::load`].
+    backing: Option<std::sync::Arc<raw_body::Backing>>,
 }
 
 /// Register-bank shape of a `#[repr(transparent)]` scalar wrapper.
@@ -479,9 +481,22 @@ impl Llbc {
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Sequential);
         let backing = std::sync::Arc::new(raw_body::Backing::Mapped(map));
-        let llbc = raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))?;
+        let mut llbc = raw_body::with_parse_backing(&backing, || Self::from_slice(&backing))?;
         backing.advise_dont_need();
+        llbc.backing = Some(backing);
         Ok(llbc)
+    }
+
+    /// Re-advise clean page-table entries (`MADV_DONTNEED`) for the mapped
+    /// `.ullbc` backing and any attached layout sidecar so pages faulted in
+    /// during body lowering do not remain pinned in RSS across phases.
+    pub fn release_clean_mmap_pages(&self) {
+        if let Some(backing) = &self.backing {
+            backing.advise_dont_need();
+        }
+        if let Some(sidecar) = &self.layout_sidecar {
+            sidecar.release_clean_mmap_pages();
+        }
     }
 
     /// Parse a `.llbc` / `.ullbc` artefact from an in-memory byte slice.
@@ -559,6 +574,7 @@ impl Llbc {
             trait_decl_ids_by_name: std::sync::OnceLock::new(),
             derived: std::sync::OnceLock::new(),
             type_flag_memo: std::sync::Mutex::new(Vec::new()),
+            backing: None,
         })
     }
 
@@ -2414,6 +2430,11 @@ mod tests {
 
         let llbc = Llbc::load(&path.0).expect("load temp llbc");
         let fun = llbc.fn_by_id(0).unwrap().unstructured().unwrap();
+        assert!(matches!(
+            fun.body()[0].term(&llbc).unwrap(),
+            ullbc::TermKind::Return
+        ));
+        llbc.release_clean_mmap_pages();
         assert!(matches!(
             fun.body()[0].term(&llbc).unwrap(),
             ullbc::TermKind::Return

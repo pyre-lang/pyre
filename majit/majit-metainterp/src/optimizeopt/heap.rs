@@ -1360,7 +1360,8 @@ impl OptHeapState {
     /// (`Optimizer.emit` `force_box` of a virtual string). RPython re-enters
     /// OptHeap; the RefCell cannot. Park the live state back into `home`
     /// for the walk so the nested `OptHeap::propagate_forward` sees the same
-    /// caches, then take it out again.
+    /// caches, then take it out again. A nested park leaves its own spare
+    /// on the parked box.
     fn emit_extra(
         &mut self,
         opt: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
@@ -1378,7 +1379,7 @@ impl OptHeapState {
             cell.borrow_mut().replace(parked);
             Self::send_extra_after_heap(opt, op, ctx);
             let mut parked = cell.borrow_mut().take().expect("OptHeap state taken");
-            debug_assert!(parked.taken && parked.spare.is_none());
+            debug_assert!(parked.taken);
             std::mem::swap(&mut self.data, &mut parked.data);
             parked.taken = false;
             self.spare = Some(parked);

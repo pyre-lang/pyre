@@ -6,7 +6,8 @@
 mod common;
 
 use common::{
-    CORPUS_LLBC, INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, load_llbc,
+    CORPUS_LLBC, INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC,
+    build_semantic_program_from_llbcs_with_static_addrs_and_function_names, load_llbc,
     load_llbc_if_present, lower_named, with_shared_lowering,
 };
 use common::{build_semantic_program_from_llbc, lower_function};
@@ -40,6 +41,57 @@ fn reachable_blocks(
         }
     }
     seen
+}
+
+/// Charon's `source_text` for an item includes leading `#[...]` attributes
+/// and `//` / `///` comment lines. Matchers that pin a FunDecl by the
+/// function signature skip those so they stay anchored at `fn` / `pub fn`.
+///
+/// `FrameBox::new` is `source_text: null` (long DocComments plus
+/// `#[majit_macros::unroll_safe]`); [`fun_source_starts_with`] recovers
+/// that one from the first argument name.
+fn source_after_leading_attrs_and_comments(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with("#[") {
+            let bytes = rest.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            rest = &rest[i..];
+        } else if rest.starts_with("//") {
+            rest = match rest.find('\n') {
+                Some(n) => &rest[n + 1..],
+                None => "",
+            };
+        } else {
+            return rest;
+        }
+    }
+}
+
+fn fun_source_starts_with(fd: &majit_charon_reader::FunDecl, prefix: &str) -> bool {
+    if let Some(text) = fd.item_meta.source_text.as_deref() {
+        return source_after_leading_attrs_and_comments(text).starts_with(prefix);
+    }
+    prefix == "pub fn new(frame: PyFrame)"
+        && fd.item_meta.name_path_str().contains("pyframe")
+        && fd.item_meta.name_path_str().ends_with("::new")
+        && fd.first_arg_local_name().as_deref() == Some("frame")
 }
 
 #[test]
@@ -3641,121 +3693,144 @@ fn co_flags_peels_bits_as_the_flag_word() {
     );
 }
 
-/// `FrameBox::new` copies a by-value `PyFrame` with `core::ptr::write`.
-/// That write becomes one field store per registered field.
+/// Jitted `FrameBox::new` is `new_malloc_typed` (`floatobject.rs newfloat`):
+/// `malloc_typed_young_nonmoving(PyFrame { .. })` with constant `FRAME_TYPE`.
+/// `fuse_boxing_alloc` (`jtransform.py rewrite_op_malloc`) turns that into
+/// `NewWithVtable` plus one payload store per field; the header rides the
+/// vtable.
+///
+/// Production harvest order is majit-rlib, pyre-object, pyre-interpreter
+/// (`lib.rs` `build_semantic_program_via_active_frontend`): `PyObject`
+/// lives on the object crate, so an interpreter-only `LowerContext` leaves
+/// `resolve_header_plan` with an unregistered header layout.
 #[test]
 fn frame_box_new_ptr_write_lowers_to_field_stores() {
-    use majit_translate::front::mir::lower_fun_decl;
+    use majit_translate::HostStaticAddrs;
     use majit_translate::model::{CallTarget, OpKind};
 
-    let llbc = load_llbc(INTERPRETER_LLBC);
-    let fd = llbc
-        .iter_local_fns()
-        .find(|fd| {
-            fd.item_meta
-                .source_text
-                .as_deref()
-                .is_some_and(|text| text.starts_with("fn new_placed(mut frame: PyFrame"))
-        })
-        .expect("FrameBox::new_placed");
-    common::with_shared_lowering(llbc, |context| {
-        let graph = lower_fun_decl(context, fd).expect("lower FrameBox::new_placed");
-        assert!(
-            !graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.iter().map(String::as_str).eq(["core", "ptr", "write"])
-                    )
-                }),
-            "FrameBox::new_placed still has core::ptr::write"
-        );
-        let cast_results: std::collections::HashSet<u64> = graph
+    const FRAME_TYPE_ADDR: i64 = 0x00C0_FFEE;
+    if !std::path::Path::new(RLIB_LLBC).is_file()
+        || !std::path::Path::new(OBJECT_LLBC).is_file()
+        || !std::path::Path::new(INTERPRETER_LLBC).is_file()
+    {
+        return;
+    }
+    let rlib = load_llbc(RLIB_LLBC);
+    let object = load_llbc(OBJECT_LLBC);
+    let interpreter = load_llbc(INTERPRETER_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter],
+        HostStaticAddrs {
+            pytypes: &[("pyframe::FRAME_TYPE", FRAME_TYPE_ADDR)],
+            ..Default::default()
+        },
+        &["pyframe"],
+        &["new_malloc_typed"],
+    )
+    .expect("lower FrameBox::new_malloc_typed");
+    assert!(
+        program
+            .struct_field_attrs
+            .contains_key("pyobject::PyObject"),
+        "PyObject layout must come from the object crate harvest"
+    );
+    assert!(
+        program.struct_field_attrs.contains_key("pyframe::PyFrame"),
+        "PyFrame layout must come from the interpreter harvest"
+    );
+    let function = program
+        .functions
+        .iter()
+        .find(|f| f.name == "new_malloc_typed" && f.module_path.contains("pyframe"))
+        .expect("new_malloc_typed graph");
+    let graph = function.graph();
+    assert!(
+        !graph
             .blocks
             .iter()
             .flat_map(|block| &block.operations)
-            .filter_map(|op| {
-                (majit_translate::model::cast_instance_root(&op.kind) == Some("pyframe::PyFrame"))
-                    .then(|| op.result.as_ref().map(|var| var.id()))
-                    .flatten()
-            })
-            .collect();
-        assert!(
-            graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldWrite { base, field, .. }
-                            if cast_results.contains(&base.id()) && field.name == "pycode"
-                    )
-                }),
-            "the PyFrame copy must store pycode into the cast destination"
-        );
-        assert!(
-            !graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldWrite { field, .. } if field.name == "ob_header"
-                    )
-                }),
-            "FrameBox::new_placed must not store the inlined ob_header as one word"
-        );
-        assert!(
-            graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::FieldWrite { field, .. }
-                            if field.name == "w_class"
-                                && field.owner_root.as_deref() == Some("pyobject::PyObject")
-                    )
-                }),
-            "offset-0 header is the `super` chain: inner PyObject descriptors"
-        );
-        // `owner_root` stores the bump as another object's GCREF word, so
-        // `_try_inline_malloc` leaves the Call for `rewrite_op_malloc`.
-        assert!(
-            graph
-                .blocks
-                .iter()
-                .flat_map(|block| &block.operations)
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            target: CallTarget::FunctionPath { segments, .. },
-                            ..
-                        } if segments.last().map(String::as_str)
-                            == Some("try_gc_alloc_young_nonmoving_raw")
-                            || segments.last().map(String::as_str)
-                                == Some("try_gc_alloc_stable_raw")
-                    )
-                }),
-            "FrameBox::new must call the frame allocator"
-        );
-        // A leftover host `simple_call(lltype.cast_ptr_to_int)` is orthodox
-        // here: `simplify.py CanRemoveBuiltins = {hasattr: True}`, so the
-        // pre-rtype call is not removable. After rtyping it is the
-        // `cast_ptr_to_int` llop (`rbuiltin.py rtype_cast_ptr_to_int`) and
-        // `transform_dead_op_vars` drops the unused result —
-        // `frame_box_new_unused_cast_ptr_to_int_dies_after_rtype`.
-    });
+            .any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.iter().map(String::as_str).eq(["core", "ptr", "write"])
+                )
+            }),
+        "new_malloc_typed still has core::ptr::write"
+    );
+    let mut fused = Vec::new();
+    let mut fused_ids = std::collections::HashSet::new();
+    let mut residual_mallocs = 0usize;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::NewWithVtable { owner, vtable } => {
+                    fused.push((owner.clone(), *vtable));
+                    if let Some(var) = op.result.as_ref() {
+                        fused_ids.insert(var.id());
+                    }
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().is_some_and(|s| s.contains("malloc_typed")) => {
+                    residual_mallocs += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        fused.len(),
+        1,
+        "one NewWithVtable for the jitted frame malloc, got {fused:?}; residual_mallocs={residual_mallocs}; pyobject_layout={} pyframe_layout={}",
+        program
+            .struct_field_attrs
+            .contains_key("pyobject::PyObject"),
+        program.struct_field_attrs.contains_key("pyframe::PyFrame"),
+    );
+    assert!(
+        fused[0].0.ends_with("PyFrame"),
+        "NewWithVtable owner is the frame, got {}",
+        fused[0].0
+    );
+    assert_eq!(
+        fused[0].1, FRAME_TYPE_ADDR,
+        "vtable is the host FRAME_TYPE address"
+    );
+    assert_eq!(
+        residual_mallocs, 0,
+        "malloc_typed_young_nonmoving is consumed, not left residual"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { base, field, .. }
+                        if fused_ids.contains(&base.id()) && field.name == "pycode"
+                )
+            }),
+        "the fused malloc must store pycode into the NewWithVtable destination"
+    );
+    assert!(
+        !graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. } if field.name == "ob_header"
+                )
+            }),
+        "new_malloc_typed must not store the inlined ob_header as one word"
+    );
 }
 
 fn op_is_cast_ptr_to_int(op: &majit_translate::model::SpaceOperation) -> bool {
@@ -3964,11 +4039,7 @@ fn frame_box_owner_root_word_roundtrips() {
                 .iter_local_fns()
                 .find(|fd| {
                     fd.item_meta.name_path_str().contains("pyframe")
-                        && fd
-                            .item_meta
-                            .source_text
-                            .as_deref()
-                            .is_some_and(|text| text.starts_with(source))
+                        && fun_source_starts_with(fd, source)
                 })
                 .unwrap_or_else(|| panic!("missing {source}"));
             lower_fun_decl(context, fd).unwrap_or_else(|err| panic!("lower {source}: {err}"))
@@ -4294,11 +4365,7 @@ fn frame_box_owner_root_guard_lowers_without_guard_calls() {
                 .iter_local_fns()
                 .find(|fd| {
                     fd.item_meta.name_path_str().contains("pyframe")
-                        && fd
-                            .item_meta
-                            .source_text
-                            .as_deref()
-                            .is_some_and(|text| text.starts_with(source))
+                        && fun_source_starts_with(fd, source)
                 })
                 .unwrap_or_else(|| panic!("missing {source}"));
             let graph = lower_fun_decl(context, fd)

@@ -11209,6 +11209,37 @@ mod tests {
         );
     }
 
+    /// `listobject.py KeyContainer` is an internal `W_Root` without a
+    /// `#[pyre_class]` app-level typedef. `publish_pyre_class_vtables`
+    /// (`heaptracker.py setup_cache_gcstruct2vtable`) must still publish its
+    /// vtable so kind-0 `get_size_descr` for `listobject::KeyContainer` is
+    /// born `is_object()` with `&KEY_CONTAINER_TYPE`.
+    #[test]
+    fn pyre_class_vtable_publish_makes_key_container_an_object() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        publish_pyre_class_vtables();
+        let key = majit_ir::descr::path_hash("listobject::KeyContainer");
+        let expected_vtable = &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize;
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        assert_eq!(
+            gc._cache_gcstruct2vtable.get(&key).map(|(vt, _)| *vt),
+            Some(expected_vtable),
+        );
+        let parent = gc.get_size_descr_fieldless(
+            majit_ir::descr::LLType::Struct(key),
+            std::mem::size_of::<pyre_object::listobject::KeyContainer>(),
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
+        let sd = parent.as_size_descr().expect("SizeDescr");
+        assert!(
+            sd.is_object(),
+            "KeyContainer parent must carry the pytype vtable"
+        );
+        assert_eq!(sd.vtable(), expected_vtable);
+    }
+
     /// `typeobject.py IntMutableCell` / `ObjectMutableCell` are hand
     /// `GcType` W_Root structs. `heaptracker.py get_vtable_for_gcstruct`
     /// / `setup_cache_gcstruct2vtable` covers every vtable class before
@@ -19380,6 +19411,23 @@ fn publish_pyre_class_vtables_inner() {
         };
         gc.register_gcstruct_vtable(majit_ir::descr::path_hash(stripped), vtable, tid);
     });
+    // `listobject.py class KeyContainer(W_Root)` is an internal W_Root with no
+    // `#[pyre_class]` app-level typedef. Register its typeptr and collector tid
+    // in `_cache_gcstruct2vtable` (`heaptracker.py setup_cache_gcstruct2vtable`)
+    // so kind-0 `get_size_descr` for `listobject::KeyContainer` stamps
+    // `ob_type = &KEY_CONTAINER_TYPE` and `KEY_CONTAINER_GC_TYPE_ID` instead of
+    // `vtable = 0`.
+    let key_container_tid = pyre_object::listobject::KEY_CONTAINER_GC_TYPE_ID.get();
+    let key_container_tid = if key_container_tid == pyre_object::lltype::TypeIdCell::UNASSIGNED {
+        0
+    } else {
+        key_container_tid
+    };
+    gc.register_gcstruct_vtable(
+        majit_ir::descr::path_hash("listobject::KeyContainer"),
+        &pyre_object::listobject::KEY_CONTAINER_TYPE as *const _ as usize,
+        key_container_tid,
+    );
 }
 
 /// Force this module's own group for `cache_key`, if it declares one, so the

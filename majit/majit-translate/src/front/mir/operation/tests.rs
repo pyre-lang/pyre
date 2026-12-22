@@ -1162,3 +1162,21 @@ fn combinator_accepts_dummy_kind_fn_item_const() {
         graph.dump()
     );
 }
+
+#[test]
+fn signedness_retype_op_stamps_signed_concretetype() {
+    use crate::codewriter::type_state::ConcreteType;
+
+    let mut graph = FunctionGraph::new("signedness_retype_concretetype");
+    let arg = graph.alloc_value_var_with_type(ConcreteType::Signed);
+    let (_op_signed, res_signed) = super::signedness_retype_op(&mut graph, arg.clone(), true);
+    let (_op_unsigned, res_unsigned) = super::signedness_retype_op(&mut graph, arg, false);
+    assert_eq!(
+        FunctionGraph::concretetype_of(&res_signed),
+        ConcreteType::Signed
+    );
+    assert_eq!(
+        FunctionGraph::concretetype_of(&res_unsigned),
+        ConcreteType::Signed
+    );
+}

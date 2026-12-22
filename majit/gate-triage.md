@@ -50,6 +50,7 @@ cover the condition they diagnose.
 | `MAJIT_TRACE_CALL_DIAG` | OFF | Reports calls emitted by the native backend; remove when call lowering has sufficient trace-level coverage. |
 | `MAJIT_TRACE_OPS_DIAG` | OFF | Reports operations executed by the native backend; remove when operation lowering has sufficient trace-level coverage. |
 | `MAJIT_VABLE_IDX_PROBE` | OFF | Reports whether virtualizable array indices are constant; remove when supported index shapes are covered by ordinary tests. |
+| `MAJIT_VABLE_READ_PROBE` | OFF | `vable_read_probe_enabled` enables `report_absent_vable_descr` diagnostics for missing virtualizable descriptor owners and out-of-range field indices; remove when those failure paths have focused tests and ordinary abort diagnostics identify their cause. |
 
 ### `MAJIT_BH_DEBUG`
 

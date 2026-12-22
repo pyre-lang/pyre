@@ -69,6 +69,7 @@ pub type IdentityDictStorage = crate::rordereddict::RDict<
     crate::dictmultiobject::ObjectKeyBuildHasher,
 >;
 pub const IDENTITY_DICT_STORAGE_SIZE: usize = std::mem::size_of::<IdentityDictStorage>();
+pub const IDENTITY_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<IdentityDictStorage>();
 
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`IdentityDictStorage`].
 pub static IDENTITY_DICT_STORAGE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
@@ -362,7 +363,10 @@ impl DictStrategy for IdentityDictStrategy {
             IDENTITY_DICT_STORAGE_SIZE,
         );
         let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<IdentityDictStorage>()
+            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+                IDENTITY_DICT_STORAGE_SIZE,
+                IDENTITY_DICT_STORAGE_ALIGN,
+            ) as *mut IdentityDictStorage
         } else {
             raw as *mut IdentityDictStorage
         };

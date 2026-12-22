@@ -154,6 +154,23 @@ pub trait JitPolicy {
         module.starts_with("majit_translate::translator::rtyper::module::")
     }
 
+    /// Header-only fast pre-check (`look_inside_graph` without body inspection).
+    ///
+    /// Returns `false` when `specialize:memo`, `dont_look_inside`, `elidable`,
+    /// `_reject_function`, or `look_inside_function` already rules the callee
+    /// out before building its `LazyGraph` body.
+    fn look_inside_header(&mut self, header: &FunctionGraph) -> bool {
+        if header.has_specialize_memo_hint() {
+            record_look_inside_decline("specialize-memo", header);
+            return false;
+        }
+        if let Some(reason) = see_function_decline_reason(self, header) {
+            record_look_inside_decline(reason, header);
+            return false;
+        }
+        true
+    }
+
     /// policy.py `look_inside_graph(graph)`.
     ///
     /// `func._jit_look_inside_` overrides everything; otherwise we
@@ -173,19 +190,7 @@ pub trait JitPolicy {
         // find_all_graphs`. `_jit_look_inside_` cannot override this:
         // the Mutex/HashMap body is not a JIT graph.
         if graph.has_specialize_memo_hint() {
-            if crate::decline::enabled() {
-                crate::decline::record(
-                    crate::decline::gate::LOOK_INSIDE_GRAPH,
-                    "specialize-memo",
-                    format_args!(
-                        "{}",
-                        graph
-                            .source_identity
-                            .as_deref()
-                            .unwrap_or(graph.name.as_str())
-                    ),
-                );
-            }
+            record_look_inside_decline("specialize-memo", graph);
             return false;
         }
         // A looked-inside body that skipped a local user `Drop` would
@@ -196,19 +201,7 @@ pub trait JitPolicy {
             .iter()
             .any(|note| note == crate::decline::UNLOWERED_USER_DROP)
         {
-            if crate::decline::enabled() {
-                crate::decline::record(
-                    crate::decline::gate::LOOK_INSIDE_GRAPH,
-                    "unlowered-user-drop",
-                    format_args!(
-                        "{}",
-                        graph
-                            .source_identity
-                            .as_deref()
-                            .unwrap_or(graph.name.as_str())
-                    ),
-                );
-            }
+            record_look_inside_decline("unlowered-user-drop", graph);
             return false;
         }
         // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
@@ -216,12 +209,8 @@ pub trait JitPolicy {
         // loop / `_jit_unroll_safe_`, and `dont_look_inside` rules below
         // decide (`policy.py` `JitPolicy.look_inside_graph`).
         let mut contains_loop = !find_backedges(graph).is_empty();
-        let see_function = if let Some(flag) = graph.func.jit_look_inside {
-            // policy.py:56-57: `_jit_look_inside_` override.
-            flag
-        } else {
-            self.look_inside_function(graph) && !self._reject_function(graph)
-        };
+        let header_decline = see_function_decline_reason(self, graph);
+        let see_function = header_decline.is_none();
         contains_loop = contains_loop && !graph.func.unroll_safe;
 
         let res = see_function
@@ -270,35 +259,56 @@ pub trait JitPolicy {
         // the rest.  Re-derive which clause refused; guarded on the census
         // so the extra predicate calls never run on the decision path they
         // measure.
-        if !res && crate::decline::enabled() {
-            let reason = if !see_function {
-                if graph.func.jit_look_inside == Some(false) {
-                    "dont_look_inside-hint"
-                } else if graph.func.elidable {
-                    "elidable-hint"
-                } else if self._reject_function(graph) {
-                    "rtyper-module"
-                } else {
-                    "look_inside_function-said-no"
-                }
+        if !res {
+            let reason = if let Some(reason) = header_decline {
+                reason
             } else if contains_loop {
                 "loop-without-unroll_safe"
             } else {
                 "unsupported-variable-type"
             };
-            crate::decline::record(
-                crate::decline::gate::LOOK_INSIDE_GRAPH,
-                reason,
-                format_args!(
-                    "{}",
-                    graph
-                        .source_identity
-                        .as_deref()
-                        .unwrap_or(graph.name.as_str())
-                ),
-            );
+            record_look_inside_decline(reason, graph);
         }
         res
+    }
+}
+
+fn see_function_decline_reason(
+    policy: &(impl JitPolicy + ?Sized),
+    graph: &FunctionGraph,
+) -> Option<&'static str> {
+    let see_function = if let Some(flag) = graph.func.jit_look_inside {
+        flag
+    } else {
+        policy.look_inside_function(graph) && !policy._reject_function(graph)
+    };
+    if see_function {
+        return None;
+    }
+    Some(if graph.func.jit_look_inside == Some(false) {
+        "dont_look_inside-hint"
+    } else if graph.func.elidable {
+        "elidable-hint"
+    } else if policy._reject_function(graph) {
+        "rtyper-module"
+    } else {
+        "look_inside_function-said-no"
+    })
+}
+
+fn record_look_inside_decline(reason: &'static str, graph: &FunctionGraph) {
+    if crate::decline::enabled() {
+        crate::decline::record(
+            crate::decline::gate::LOOK_INSIDE_GRAPH,
+            reason,
+            format_args!(
+                "{}",
+                graph
+                    .source_identity
+                    .as_deref()
+                    .unwrap_or(graph.name.as_str())
+            ),
+        );
     }
 }
 
@@ -1187,6 +1197,51 @@ mod tests {
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
     }
 
+    /// A pop_n-like helper: native Vec header words are integers
+    /// (`rrustvec.rs` `rust_vec_lltype`, raw Ptr); the Shared slice dest
+    /// is the length-prefixed object GcArray (GC Ptr, kind ref). Both
+    /// `getkind` (`history.py`) and `look_inside_graph` accept them.
+    #[test]
+    fn pop_n_like_vec_locals_are_look_inside_candidates() {
+        use crate::model::{ConcreteType, try_getkind};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, GCREF, LowLevelType, Ptr, PtrTarget,
+        };
+        use crate::translator::rtyper::rrustvec::rust_vec_lltype;
+
+        let header = rust_vec_lltype(&*GCREF);
+        assert_eq!(
+            try_getkind(&header, true, true, true),
+            Ok(ConcreteType::Signed),
+            "native Vec header is a raw Ptr, kind int"
+        );
+        let list = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::gc((*GCREF).clone())),
+        }));
+        assert_eq!(
+            try_getkind(&list, true, true, true),
+            Ok(ConcreteType::GcRef),
+            "object GcArray list is a GC Ptr, kind ref"
+        );
+
+        let mut g = FunctionGraph::new("pop_n_like");
+        let items = crate::flowspace::model::Variable::named("items");
+        items.set_concretetype(Some(header));
+        g.block_mut(g.startblock).inputargs.push(items);
+        let dest = crate::flowspace::model::Variable::named("dest");
+        dest.set_concretetype(Some(list));
+        g.block_mut(g.startblock).inputargs.push(dest);
+        assert!(
+            !contains_unsupported_variable_type(&g, true, true, true),
+            "pop_n-like Vec header and list dest must be getkind-able"
+        );
+        let mut policy = DefaultJitPolicy::new();
+        assert!(
+            policy.look_inside_graph(&g),
+            "pop_n-like helper graph is a look-inside candidate"
+        );
+    }
+
     /// `getkind` on a 128-bit concretetype raises. The policy residualizes
     /// the graph instead of panicking.
     #[test]
@@ -1228,5 +1283,29 @@ mod tests {
         g.block_mut(g.startblock).inputargs.push(var);
         assert!(contains_unsupported_variable_type(&g, true, false, true));
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
+    }
+
+    #[test]
+    fn look_inside_header_rejects_header_hints_and_keeps_loops() {
+        let mut policy = DefaultJitPolicy::new();
+
+        let dont = make_func("dont", vec!["dont_look_inside"]);
+        assert!(!policy.look_inside_header(&dont));
+
+        let elid = make_func("elid", vec!["elidable"]);
+        assert!(!policy.look_inside_header(&elid));
+
+        let memo = make_func("memo", vec!["specialize:memo"]);
+        assert!(!policy.look_inside_header(&memo));
+
+        let mut rtyper = make_func("rtyper_helper", vec![]);
+        rtyper.func.module = Some("majit_translate::translator::rtyper::module::foo".into());
+        assert!(!policy.look_inside_header(&rtyper));
+
+        let mut loopy = make_func("loopy", vec![]);
+        let entry = loopy.startblock;
+        loopy.set_goto(entry, entry, Vec::new());
+        assert!(policy.look_inside_header(&loopy));
+        assert!(!policy.look_inside_graph(&loopy));
     }
 }

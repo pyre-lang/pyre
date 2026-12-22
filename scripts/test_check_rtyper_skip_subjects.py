@@ -133,6 +133,50 @@ class SkipSubjectRatchetTests(unittest.TestCase):
         self.assertEqual(relocated, [])
         self.assertEqual(len(renamed), 1)
 
+    def test_accessdirect_readable_and_hash_only_spec_share_a_stem(self) -> None:
+        self.assertEqual(
+            CHECKER.spec_stem(
+                "leaf__spec_PyFrame_0123456789abcdef__AccessDirect_None"
+            ),
+            "leaf__spec__AccessDirect_None",
+        )
+        self.assertEqual(
+            CHECKER.spec_stem("leaf__spec_fedcba9876543210__AccessDirect_None"),
+            "leaf__spec__AccessDirect_None",
+        )
+        want = {
+            "two-phase-annotate-skipped": {
+                "leaf__spec_ae4c335137cea4d8__AccessDirect_None"
+            }
+        }
+        got = {
+            "two-phase-annotate-skipped": {
+                "leaf__spec_PyFrame_9376dcbeb8fac1a8__AccessDirect_None"
+            }
+        }
+        added, gone, relocated, renamed = CHECKER.diff_skip_subjects(got, want)
+        self.assertEqual(added, [])
+        self.assertEqual(gone, [])
+        self.assertEqual(relocated, [])
+        self.assertEqual(len(renamed), 1)
+
+    def test_unspecialized_accessdirect_does_not_pair_with_spec(self) -> None:
+        self.assertEqual(
+            CHECKER.spec_stem("leaf__AccessDirect_None"),
+            "leaf__AccessDirect_None",
+        )
+        want = {"two-phase-annotate-skipped": {"leaf__AccessDirect_None"}}
+        got = {
+            "two-phase-annotate-skipped": {
+                "leaf__spec_PyFrame_0123456789abcdef__AccessDirect_None"
+            }
+        }
+        added, gone, relocated, renamed = CHECKER.diff_skip_subjects(got, want)
+        self.assertEqual(len(added), 1)
+        self.assertEqual(len(gone), 1)
+        self.assertEqual(relocated, [])
+        self.assertEqual(renamed, [])
+
     def test_new_specialization_under_the_same_stem_is_an_addition(self) -> None:
         want = {"two-phase-annotate-skipped": {"leaf__spec_T_0123456789abcdef"}}
         got = {

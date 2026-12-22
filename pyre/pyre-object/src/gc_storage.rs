@@ -150,16 +150,37 @@ pub fn malloc_raw_zeroed<T>() -> *mut T {
     ptr as *mut T
 }
 
+/// Non-generic cold fallback behind [`malloc_raw_zeroed_unless_gc_failed`].
+///
+/// Kept `dont_look_inside` like [`gc_alloc_young_storage_box`] so
+/// `get_empty_storage` helpers stay blocker-free on their `raw.is_null()`
+/// branch (`dictmultiobject.py` `get_empty_storage` / `rordereddict.py` `ll_newdict`).
+#[majit_macros::dont_look_inside]
+#[inline(never)]
+pub fn malloc_raw_zeroed_unless_gc_failed_bytes(size: usize, align: usize) -> *mut u8 {
+    if crate::gc_hook::gc_alloc_failed_pending() {
+        crate::gc_hook::gc_alloc_failed(size);
+    }
+    if size == 0 {
+        return align as *mut u8;
+    }
+    let layout = std::alloc::Layout::from_size_align(size, align)
+        .expect("malloc_raw_zeroed_unless_gc_failed_bytes: invalid layout");
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
 /// Host fallback for a managed birth that returned null. A refused
 /// managed request (`gc_alloc_failed_pending`) is not a licence for the
 /// host allocator: it aborts through `gc_alloc_failed`, like
 /// [`gc_alloc_young_storage_box`].
 #[inline(always)]
 pub fn malloc_raw_zeroed_unless_gc_failed<T>() -> *mut T {
-    if crate::gc_hook::gc_alloc_failed_pending() {
-        crate::gc_hook::gc_alloc_failed(std::mem::size_of::<T>());
-    }
-    malloc_raw_zeroed::<T>()
+    malloc_raw_zeroed_unless_gc_failed_bytes(std::mem::size_of::<T>(), std::mem::align_of::<T>())
+        as *mut T
 }
 
 /// GC-sweep destructor for a storage box built by

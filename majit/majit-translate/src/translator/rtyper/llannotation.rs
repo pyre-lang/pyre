@@ -591,12 +591,39 @@ fn carray_item_struct_field_accepts(field_t: &lltype::LowLevelType, s_value: &So
     }
 }
 
-/// Named scalar fields of `rust_vec_lltype`'s `Struct(raw) "RustVec"`
-/// header (`ptr`, `len`, `cap`). Only `len` is a field getattr/setattr:
-/// it is the word `Vec::set_len` writes and the word `len()` reads.
-/// `ptr` is a container (`Ptr(Array(ITEM, hints={nolength}))`); `cap`
-/// is `Signed` but the front never lowers a store of it.
-fn rust_vec_header_field_type(attr: &str) -> Option<lltype::LowLevelType> {
+/// Item lltype of a `SomeRustVec`. `annotation_to_lltype` covers
+/// primitive items; an instance uses `OBJECTPTR`, the
+/// `rclass.py` `InstanceRepr` classdef-None lowleveltype
+/// `RustVecRepr::new` stores as `item_repr.lowleveltype()`.
+fn rust_vec_item_lltype_from_annotation(s_item: &SomeValue) -> Option<lltype::LowLevelType> {
+    match annotation_to_lltype(s_item, None) {
+        Ok(ty) => Some(ty),
+        Err(_) => match s_item {
+            SomeValue::Instance(_) => Some(super::rclass::OBJECTPTR.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// Getter form of `rust_vec_lltype`'s `Struct(raw) "RustVec"` header.
+/// `ptr` | `len` | `cap` (`lltype.py` `SomePtr.getattr`). `ptr` is the
+/// items field (`rlist.py` `ll_items`): `Ptr(Array(ITEM, hints={nolength}))`.
+/// `len` and `cap` are Signed.
+fn rust_vec_header_field_type_get(s_vec: &SomeRustVec, attr: &str) -> Option<lltype::LowLevelType> {
+    match attr {
+        "ptr" => {
+            let item = rust_vec_item_lltype_from_annotation(&s_vec.s_item)?;
+            super::rrustvec::rust_vec_ptr_lltype(&super::rrustvec::rust_vec_lltype(&item)).cloned()
+        }
+        "len" | "cap" => Some(lltype::LowLevelType::Signed),
+        _ => None,
+    }
+}
+
+/// Setter form of the same header. Only `len` is writable
+/// (`Vec::set_len` → FieldWrite of `len`). `ptr` and `cap` stay
+/// read-only.
+fn rust_vec_header_field_type_set(attr: &str) -> Option<lltype::LowLevelType> {
     match attr {
         "len" => Some(lltype::LowLevelType::Signed),
         _ => None,
@@ -625,7 +652,7 @@ impl SomeRustVec {
     /// `SomePtr.getattr` (lltype.py) for a pointer to the raw
     /// `{ptr, len, cap}` header. Methods (`append`, …) resolve through
     /// `find_method` first, the way `SomeObject.getattr` (unaryop.py)
-    /// does, then the `len` field is `lltype_to_annotation(Signed)`.
+    /// does, then header fields use `rust_vec_header_field_type_get`.
     pub fn getattr(&self, s_attr: &SomeValue) -> Result<SomeValue, AnnotatorError> {
         if !s_attr.is_constant() {
             return Err(AnnotatorError::new(
@@ -649,7 +676,7 @@ impl SomeRustVec {
         if attr == "value" {
             return Ok(SomeValue::RustVec(self.clone()));
         }
-        let Some(field_t) = rust_vec_header_field_type(attr) else {
+        let Some(field_t) = rust_vec_header_field_type_get(self, attr) else {
             return Err(AnnotatorError::new(format!(
                 "struct RustVec has no field {attr:?}"
             )));
@@ -676,7 +703,7 @@ impl SomeRustVec {
                 s_attr.const_()
             );
         };
-        let Some(field_t) = rust_vec_header_field_type(attr) else {
+        let Some(field_t) = rust_vec_header_field_type_set(attr) else {
             return Err(AnnotatorError::new(format!(
                 "struct RustVec has no field {attr:?}"
             )));
@@ -3152,5 +3179,50 @@ mod tests {
             matches!(got, SomeValue::RustVec(_)),
             "getattr value is identity SomeRustVec, got {got:?}"
         );
+    }
+
+    #[test]
+    fn some_rust_vec_getattr_ptr_is_someptr_array_nolength() {
+        use majit_ir::rvec::VecItemKind;
+
+        let s_ptr_attr = attr_name("ptr");
+        let s_cap_attr = attr_name("cap");
+        for kind in [VecItemKind::Int, VecItemKind::Ref] {
+            let s_vec = SomeRustVec::for_kind(kind);
+            let SomeValue::Ptr(got) = s_vec
+                .getattr(&s_ptr_attr)
+                .unwrap_or_else(|err| panic!("getattr ptr on {kind:?}: {err:?}"))
+            else {
+                panic!("getattr ptr is SomePtr (`lltype.py` `SomePtr.getattr`)");
+            };
+            let lltype::PtrTarget::Array(arr) = &got.ll_ptrtype.TO else {
+                panic!(
+                    "ptr field is Ptr(Array(...nolength)), got {:?}",
+                    got.ll_ptrtype.TO
+                );
+            };
+            assert_eq!(
+                arr._hints.get("nolength"),
+                Some(&ConstValue::Bool(true)),
+                "ptr array carries hints={{nolength}}"
+            );
+            assert!(
+                matches!(s_vec.getattr(&s_cap_attr).unwrap(), SomeValue::Integer(_)),
+                "getattr cap is Signed"
+            );
+            let err = s_vec
+                .setattr(
+                    &s_ptr_attr,
+                    &SomeValue::Integer(SomeInteger::new(false, false)),
+                )
+                .unwrap_err();
+            assert!(
+                err.msg
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("no field \"ptr\""),
+                "setattr ptr stays refused, got {err:?}"
+            );
+        }
     }
 }

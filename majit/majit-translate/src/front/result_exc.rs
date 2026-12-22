@@ -57,7 +57,8 @@
 //!   `FUNC.RESULT`, and a `PyObject` payload would meet the `Result`
 //!   shell at `returnblock`.  `Ok` forwards `T`; `Err` raises.  A return
 //!   that is already `T`, or a `Ref` this pass cannot prove is that
-//!   shell, stays.
+//!   shell, stays. A return whose forwards mix a shell with an unwrapped
+//!   payload is split at the Mix join: `Ok` enters as `T`, `Err` raises.
 //!
 //! - **Caller rule** ([`rewire_result_exc_call_sites`]): a `?` on a
 //!   call to a scoped callee lowers in MIR as a
@@ -930,7 +931,7 @@ fn err_ctor_payload(graph: &FunctionGraph, block: usize, shell: &Variable) -> Op
         })
 }
 
-/// Raise a merged-continue `return Err`. Replay RootScope closes, then
+/// Raise a merged-continue `return Err`. Replay finally-cleanups, then
 /// `flowcontext.py` `exc_from_raise`.
 fn raise_merged_err_ctor(
     graph: &mut FunctionGraph,
@@ -941,11 +942,11 @@ fn raise_merged_err_ctor(
     let payload = err_ctor_payload(graph, block, shell).ok_or_else(|| {
         format!("{name}: merged continue Err ctor in block {block} has no __pos_0 payload")
     })?;
-    let closes = root_scope_closes_to_returnblock(graph, block, shell).map_err(|e| {
+    let finally_cleanups = finally_cleanups_to_returnblock(graph, block, shell).map_err(|e| {
         format!("{name}: merged continue Err in block {block} cannot replay closes ({e})")
     })?;
     let block_id = BlockId(block);
-    for close in closes {
+    for close in finally_cleanups {
         push_bracket_close(graph, block_id, close);
     }
     // The merged-continue payload's class is not known at this site.
@@ -3493,7 +3494,7 @@ fn sum_from_residual_forwards(graph: &FunctionGraph, result: &Variable) -> bool 
     let Some(block) = producer_block_index(graph, result) else {
         return false;
     };
-    root_scope_closes_to_returnblock(graph, block, result).is_ok()
+    finally_cleanups_to_returnblock(graph, block, result).is_ok()
 }
 
 struct ResidualRaisePlan {
@@ -3962,8 +3963,8 @@ fn lower_result_exc_returns_inner(
         // Payload-substituting the ctor would drop those ops' view of the
         // aggregate; leave it materialised and split the return.
         let mut memory_result = false;
-        let (forward_err, root_scope_closes): (Option<String>, Vec<OpKind>) = if is_err {
-            match root_scope_closes_to_returnblock(graph, bi, &ctor_var) {
+        let (forward_err, finally_cleanups): (Option<String>, Vec<OpKind>) = if is_err {
+            match finally_cleanups_to_returnblock(graph, bi, &ctor_var) {
                 Ok(closes) => (None, closes),
                 Err(e) => (Some(format!("Err shell: {e}")), Vec::new()),
             }
@@ -4116,7 +4117,7 @@ fn lower_result_exc_returns_inner(
             // (`codewriter::error_carrier_edges`).
             //
             // Before the raise: the order the guard's destructor runs in.
-            for close in root_scope_closes {
+            for close in finally_cleanups {
                 push_bracket_close(graph, block_id, close);
             }
             if let Some(class_name) = raised_class.as_deref() {
@@ -4445,8 +4446,12 @@ fn is_jit_merge_point_option_payload(
 /// exploding an arbitrary reference would read a discriminant off a value
 /// that is not this `Result`. A copy, a cast, or a block argument is the
 /// same value, so the class is the fixed point of those forwards. A cycle
-/// adds no class of its own: a loop of shells stays a shell, and a mix
-/// with the payload is left, because that payload has no discriminant.
+/// adds no class of its own: a loop of shells stays a shell. A mix with
+/// the payload is split on each shell predecessor of the Mix phi:
+/// `Ok` forwards `T` into the same join slot, `Err` replays the finally
+/// closes (`flowcontext.py` `FinallyBlock.handle`) and raises
+/// (`exceptiontransform.py` `transform_completely`). A Mix that still
+/// has no shell predecessor after that split declines.
 ///
 /// A portal `if let Some(result) = jit_merge_point(...) { return result }`
 /// is not this shell. `ExtEnterLeaveMarker.jit_merge_point` is Void
@@ -4479,7 +4484,7 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
     // (`exceptiontransform.py` `transform_completely`).
     coalesce_shell_returns(graph, result_owner, ok_ty, &marker_options);
     let returnblock = graph.returnblock;
-    let mut shells = Vec::new();
+    let mut returns = Vec::new();
     for (bi, block) in graph.blocks.iter().enumerate() {
         for (ei, link) in block.exits.iter().enumerate() {
             if link.target != returnblock || link.args.len() != 1 {
@@ -4488,13 +4493,49 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
             let Some(var) = link.args[0].as_variable() else {
                 continue;
             };
-            match classify_return_var(graph, var, result_owner, ok_ty) {
-                ReturnClass::Shell
-                    if !is_jit_merge_point_option_payload(graph, var, &marker_options) =>
-                {
-                    shells.push((bi, ei))
+            returns.push((bi, ei, var.clone()));
+        }
+    }
+    let mut shells = Vec::new();
+    for (bi, ei, var) in returns {
+        match classify_return_var(graph, &var, result_owner, ok_ty) {
+            ReturnClass::Shell
+                if !is_jit_merge_point_option_payload(graph, &var, &marker_options) =>
+            {
+                shells.push((bi, ei))
+            }
+            ReturnClass::Shell | ReturnClass::Payload | ReturnClass::Other => {}
+            ReturnClass::Mix => {
+                split_shell_preds_of_mix_join(
+                    graph,
+                    &var,
+                    result_owner,
+                    ok_owner,
+                    err_owner,
+                    ok_ty,
+                    err_ty,
+                )?;
+                let live = graph.blocks[bi].exits[ei]
+                    .args
+                    .first()
+                    .and_then(LinkArg::as_variable)
+                    .cloned()
+                    .unwrap_or(var);
+                match classify_return_var(graph, &live, result_owner, ok_ty) {
+                    ReturnClass::Payload | ReturnClass::Other => {}
+                    ReturnClass::Shell
+                        if !is_jit_merge_point_option_payload(graph, &live, &marker_options) =>
+                    {
+                        shells.push((bi, ei))
+                    }
+                    ReturnClass::Shell => {}
+                    ReturnClass::Mix => {
+                        return Err(format!(
+                            "returned Result of {} mixes a shell with an unwrapped payload",
+                            graph.name
+                        ));
+                    }
                 }
-                ReturnClass::Shell | ReturnClass::Payload | ReturnClass::Other => {}
             }
         }
     }
@@ -4517,6 +4558,7 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
 enum ReturnClass {
     Payload,
     Shell,
+    Mix,
     Other,
 }
 
@@ -4705,41 +4747,17 @@ fn classify_return_var(
     result_owner: &str,
     ok_ty: &ValueType,
 ) -> ReturnClass {
-    let mut vars = vec![var.clone()];
-    let mut eqns = vec![ReturnEqn::Other];
-    let mut index = 0;
-    while index < vars.len() {
-        let current = vars[index].clone();
-        eqns[index] = return_eqn(graph, &current, result_owner, ok_ty, &mut vars, &mut eqns);
-        index += 1;
+    match classify_return_eqns(graph, var, result_owner, ok_ty) {
+        Some((_, _, class)) => return_class_from_meet(class[0]),
+        None => ReturnClass::Other,
     }
-    let mut class = vec![ReturnMeet::Bot; vars.len()];
-    // Each var moves at most twice (bottom, one class, conflict) and a
-    // pass carries a class one hop, so this bound settles a monotone
-    // system. An unsettled system is not split.
-    let limit = vars.len().saturating_mul(3).saturating_add(1);
-    let mut settled = false;
-    for _ in 0..limit {
-        let mut changed = false;
-        for (i, eqn) in eqns.iter().enumerate() {
-            let next = eval_return_eqn(eqn, &class);
-            if next != class[i] {
-                class[i] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            settled = true;
-            break;
-        }
-    }
-    if !settled {
-        return ReturnClass::Other;
-    }
-    // `vars[0]` is the var this call was asked about.
-    match class[0] {
+}
+
+fn return_class_from_meet(meet: ReturnMeet) -> ReturnClass {
+    match meet {
         ReturnMeet::Shell => ReturnClass::Shell,
         ReturnMeet::Payload => ReturnClass::Payload,
+        ReturnMeet::Mix => ReturnClass::Mix,
         ReturnMeet::Bot | ReturnMeet::Other => ReturnClass::Other,
     }
 }
@@ -4757,6 +4775,7 @@ enum ReturnMeet {
     Bot,
     Shell,
     Payload,
+    Mix,
     Other,
 }
 
@@ -4821,6 +4840,10 @@ fn meet_return(left: ReturnMeet, right: ReturnMeet) -> ReturnMeet {
         (ReturnMeet::Bot, other) | (other, ReturnMeet::Bot) => other,
         (ReturnMeet::Shell, ReturnMeet::Shell) => ReturnMeet::Shell,
         (ReturnMeet::Payload, ReturnMeet::Payload) => ReturnMeet::Payload,
+        (ReturnMeet::Mix, _) | (_, ReturnMeet::Mix) => ReturnMeet::Mix,
+        (ReturnMeet::Shell, ReturnMeet::Payload) | (ReturnMeet::Payload, ReturnMeet::Shell) => {
+            ReturnMeet::Mix
+        }
         _ => ReturnMeet::Other,
     }
 }
@@ -4838,6 +4861,268 @@ fn eval_return_eqn(eqn: &ReturnEqn, class: &[ReturnMeet]) -> ReturnMeet {
             }
             acc
         }
+    }
+}
+
+/// Intern, equations, and the settled per-var meet of [`classify_return_var`].
+/// `None` when the monotone system does not settle inside the bound.
+fn classify_return_eqns(
+    graph: &FunctionGraph,
+    var: &Variable,
+    result_owner: &str,
+    ok_ty: &ValueType,
+) -> Option<(Vec<Variable>, Vec<ReturnEqn>, Vec<ReturnMeet>)> {
+    let mut vars = vec![var.clone()];
+    let mut eqns = vec![ReturnEqn::Other];
+    let mut index = 0;
+    while index < vars.len() {
+        let current = vars[index].clone();
+        eqns[index] = return_eqn(graph, &current, result_owner, ok_ty, &mut vars, &mut eqns);
+        index += 1;
+    }
+    let mut class = vec![ReturnMeet::Bot; vars.len()];
+    // Each var moves at most twice (bottom, one class, conflict) and a
+    // pass carries a class one hop, so this bound settles a monotone
+    // system. An unsettled system is not split.
+    let limit = vars.len().saturating_mul(3).saturating_add(1);
+    for _ in 0..limit {
+        let mut changed = false;
+        for (i, eqn) in eqns.iter().enumerate() {
+            let next = eval_return_eqn(eqn, &class);
+            if next != class[i] {
+                class[i] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Some((vars, eqns, class));
+        }
+    }
+    None
+}
+
+/// Split each shell predecessor of a Mix phi into that join.
+///
+/// `exceptiontransform.py` `transform_completely` carries `T` on the
+/// normal edge and raises on the error edge, before a later join.
+/// `flowcontext.py` `FinallyBlock.handle` replays cleanup on the
+/// exceptional unroll. Decode the shell on the incoming edge: `Ok`
+/// forwards `T` into the same slot, `Err` replays closes and raises.
+fn split_shell_preds_of_mix_join(
+    graph: &mut FunctionGraph,
+    returned: &Variable,
+    result_owner: &str,
+    ok_owner: &str,
+    err_owner: &str,
+    ok_ty: &ValueType,
+    err_ty: &ValueType,
+) -> Result<(), String> {
+    let mut remaining: Option<usize> = None;
+    loop {
+        let Some((vars, eqns, class)) = classify_return_eqns(graph, returned, result_owner, ok_ty)
+        else {
+            return Ok(());
+        };
+        let remaining = remaining.get_or_insert(vars.len());
+        let mut to_split = Vec::new();
+        for (i, meet) in class.iter().enumerate() {
+            if *meet != ReturnMeet::Mix || !matches!(eqns[i], ReturnEqn::Phi(_)) {
+                continue;
+            }
+            let Some((join, slot)) = inputarg_slot(graph, &vars[i]) else {
+                continue;
+            };
+            for (pbi, ei) in predecessor_exits(graph, join) {
+                let Some(src) = graph.blocks[pbi].exits[ei]
+                    .args
+                    .get(slot)
+                    .and_then(LinkArg::as_variable)
+                else {
+                    continue;
+                };
+                let src_class = match vars.iter().position(|v| v == src) {
+                    Some(idx) => return_class_from_meet(class[idx]),
+                    None => classify_return_var(graph, src, result_owner, ok_ty),
+                };
+                if matches!(src_class, ReturnClass::Shell)
+                    && !to_split.iter().any(|&(p, e, _, _)| p == pbi && e == ei)
+                {
+                    to_split.push((pbi, ei, slot, BlockId(join)));
+                }
+            }
+        }
+        if to_split.is_empty() {
+            return Ok(());
+        }
+        if *remaining == 0 {
+            return Ok(());
+        }
+        *remaining -= 1;
+        for (pbi, ei, slot, join) in to_split {
+            split_result_shell_into_join(
+                graph,
+                pbi,
+                ei,
+                slot,
+                join,
+                result_owner,
+                ok_owner,
+                err_owner,
+                ok_ty,
+                err_ty,
+            )?;
+        }
+    }
+}
+
+/// Arity-preserving split of one shell predecessor into a Mix join.
+///
+/// Same discriminant CFG as [`split_result_shell_return`], same extra
+/// live args as [`split_forwarded_return`]. `Ok` gotos `join` with `T`
+/// in the Mix slot; `Err` replays [`finally_cleanups_to_returnblock`]
+/// then `exc_from_raise::set_raise_from_instance`.
+fn split_result_shell_into_join(
+    graph: &mut FunctionGraph,
+    pred: usize,
+    exit: usize,
+    slot: usize,
+    join: BlockId,
+    result_owner: &str,
+    ok_owner: &str,
+    err_owner: &str,
+    ok_ty: &ValueType,
+    err_ty: &ValueType,
+) -> Result<(), String> {
+    let mix_err = format!(
+        "returned Result of {} mixes a shell with an unwrapped payload",
+        graph.name
+    );
+    let arity = graph.blocks[pred].exits[exit].args.len();
+    if slot >= arity {
+        return Err(mix_err);
+    }
+    let Some(shell_var) = graph.blocks[pred].exits[exit].args[slot]
+        .as_variable()
+        .cloned()
+    else {
+        return Err(mix_err);
+    };
+    let closes = match finally_cleanups_to_returnblock(graph, pred, &shell_var) {
+        Ok(closes) => closes,
+        Err(_) => {
+            // A Mix phi whose join is not a cleanup/empty forward (a
+            // loop header) has no close to replay. Decline only when
+            // the join holds a close this walk could not collect.
+            if graph.blocks[join.0]
+                .operations
+                .iter()
+                .any(|op| is_exception_tail_cleanup(&op.kind))
+            {
+                return Err(mix_err);
+            }
+            Vec::new()
+        }
+    };
+    let from_args = graph.blocks[pred].exits[exit].args.clone();
+
+    let (split, split_inputs) = graph.create_block_with_arg_vars(arity);
+    let (ok_bb, ok_inputs) = graph.create_block_with_arg_vars(arity);
+    let (err_bb, err_inputs) = graph.create_block_with_arg_vars(arity);
+    graph.blocks[pred].exits[exit].target = split;
+
+    let disc = push_field_read(
+        graph,
+        split,
+        split_inputs[slot].clone(),
+        "__discriminant",
+        result_owner,
+        ValueType::Int,
+    );
+    let ok_link = Link::from_variables(
+        graph,
+        split_inputs.clone(),
+        ok_bb,
+        Some(ExitCase::Const(ConstValue::Int(0))),
+    )
+    .with_llexitcase_from_exitcase();
+    let err_link = Link::from_variables(
+        graph,
+        split_inputs,
+        err_bb,
+        Some(ExitCase::Const(ConstValue::Int(1))),
+    )
+    .with_llexitcase_from_exitcase();
+    graph.set_control_flow_metadata(
+        split,
+        Some(ExitSwitch::Value(disc)),
+        vec![ok_link, err_link],
+    );
+
+    let payload = push_field_read(
+        graph,
+        ok_bb,
+        ok_inputs[slot].clone(),
+        "__pos_0",
+        ok_owner,
+        ok_ty.clone(),
+    );
+    let mut ok_args = ok_inputs;
+    ok_args[slot] = payload.clone();
+    graph.set_goto(ok_bb, join, ok_args);
+    separate_payload_from_shell(graph, ok_bb.0, &payload, &[], false)?;
+
+    let err_payload = push_field_read(
+        graph,
+        err_bb,
+        err_inputs[slot].clone(),
+        "__pos_0",
+        err_owner,
+        err_ty.clone(),
+    );
+    for close in closes {
+        push_bracket_close(
+            graph,
+            err_bb,
+            remap_close_through_exit_args(close, &from_args, &err_inputs),
+        );
+    }
+    crate::front::exc_from_raise::set_raise_from_instance(graph, err_bb, err_payload);
+    Ok(())
+}
+
+fn remap_close_through_exit_args(
+    close: OpKind,
+    from_args: &[LinkArg],
+    to_inputs: &[Variable],
+) -> OpKind {
+    let map_var = |v: &Variable| {
+        from_args
+            .iter()
+            .position(|arg| matches!(arg, LinkArg::Value(src) if src == v))
+            .map(|pos| to_inputs[pos].clone())
+            .unwrap_or_else(|| v.clone())
+    };
+    match close {
+        OpKind::RawFree { ptr } => OpKind::RawFree { ptr: map_var(&ptr) },
+        OpKind::Call {
+            target,
+            args,
+            result_ty,
+        } => {
+            let args = args
+                .into_iter()
+                .map(|arg| match arg {
+                    LinkArg::Value(v) => LinkArg::Value(map_var(&v)),
+                    other => other,
+                })
+                .collect();
+            OpKind::Call {
+                target,
+                args,
+                result_ty,
+            }
+        }
+        other => other,
     }
 }
 
@@ -7937,8 +8222,14 @@ pub(crate) fn option_spelling_payload(ty: &str) -> Option<&str> {
 /// Host `Option` of a thin raw pointer to a named ADT: rustc keeps a
 /// tag (`*mut T` has no null niche), two words. Overlay SSA is still the
 /// nullable payload pointer. Scalar / VOIDP / pointer-to-pointer payloads
-/// stay tagged Options in SSA and are not this shape.
+/// stay tagged Options in SSA and are not this shape. A borrow or raw
+/// pointer of that Option is the GCREF word, not the tagged host Option:
+/// `option_spelling_payload` peels `&option::Option<…>` via `type_leaf`.
 pub(crate) fn option_of_thin_raw_ptr_spelling(ty: &str) -> bool {
+    let ty = ty.trim();
+    if ty.starts_with('&') || ty.starts_with('*') {
+        return false;
+    }
     let Some(payload) = option_spelling_payload(ty) else {
         return false;
     };
@@ -8150,6 +8441,8 @@ mod uninhabited_atom_tests {
             "Option<*mut *mut c_void>",
             "core::option::Option<*mut dyn AsyncActionOps>",
             "Option<*const [u8]>",
+            "&Option<*mut PyObject>",
+            "&option::Option<*mut PyObject>",
             "String",
         ] {
             assert!(!option_of_thin_raw_ptr_spelling(ty), "{ty}");
@@ -8787,7 +9080,7 @@ fn from_residual_forwards_to_return(graph: &FunctionGraph, r: &Variable) -> bool
     // Frame-exit cleanups between the call and `returnblock` belong to this
     // tail. The strict empty-block walk misses them, and the caller rule
     // then remints the call to the `Ok` payload.
-    is_from_residual_call(kind) && root_scope_closes_to_returnblock(graph, block, r).is_ok()
+    is_from_residual_call(kind) && finally_cleanups_to_returnblock(graph, block, r).is_ok()
 }
 
 /// `return Result::from_residual(residual)` raises. `FromResidual::from_residual`
@@ -8803,8 +9096,9 @@ fn from_residual_forwards_to_return(graph: &FunctionGraph, r: &Variable) -> bool
 /// the same way (`exceptiontransform.py` `create_exception_handling`).
 ///
 /// Frame-exit cleanups on that tail (root-bracket closes,
-/// `ll_slice_buffer_free`) are replayed in the producer before the raise.
-/// `set_raise_values` drops the forwarding blocks that held them.
+/// `ll_slice_buffer_free`, `restore_recursive_frame`) are replayed in the
+/// producer before the raise. `set_raise_values` drops the forwarding
+/// blocks that held them.
 fn raise_returned_from_residual(
     graph: &mut FunctionGraph,
     r: &Variable,
@@ -8822,7 +9116,7 @@ fn raise_returned_from_residual(
     }
     // Same walker as the deferral above. A non-cleanup hop is some other
     // consumer, left for the caller rule.
-    let Ok(closes) = root_scope_closes_to_returnblock(graph, block, r) else {
+    let Ok(finally_cleanups) = finally_cleanups_to_returnblock(graph, block, r) else {
         return Ok(());
     };
     let op_idx = graph.blocks[block]
@@ -8889,7 +9183,7 @@ fn raise_returned_from_residual(
             value
         };
         let block_id = crate::model::BlockId(block);
-        for close in closes {
+        for close in finally_cleanups {
             graph.push_op_var(block_id, close, true);
         }
         let raised = if let Some(class_name) = class_name.as_deref() {
@@ -8937,7 +9231,7 @@ fn raise_returned_from_residual(
     // `return from_residual(e)` → `raise e`. The codewriter converts
     // the raised carrier (`codewriter::error_carrier_edges`). Closes on
     // the tail run at the raise, the same way an `Err` shell does.
-    for close in closes {
+    for close in finally_cleanups {
         push_bracket_close(graph, block_id, close);
     }
     crate::front::exc_from_raise::set_raise_from_instance(graph, block_id, carrier);
@@ -9174,7 +9468,7 @@ fn rewire_one_option_ok_or_else_try_site(
         .last()
         .is_some_and(|op| op.result.as_ref() == Some(&site.result_var));
     if forwards_to_returnblock(graph, a, &site.result_var).is_ok()
-        || (call_ends_block && root_scope_closes_to_returnblock(graph, a, &site.result_var).is_ok())
+        || (call_ends_block && finally_cleanups_to_returnblock(graph, a, &site.result_var).is_ok())
     {
         return Err(format!(
             "{name}: ok_or_else result is not consumed by an immediate `?` diamond"
@@ -11545,6 +11839,9 @@ fn clone_result_hops(
     let mut pending: Option<(crate::model::BlockId, Vec<LinkArg>)> = None;
     for (index, hop) in hops.iter().enumerate() {
         let (id, inputs) = graph.create_block_with_arg_vars(hop.inputargs.len());
+        for (from, to) in hop.inputargs.iter().zip(inputs.iter()) {
+            copy_concretetype(from, to);
+        }
         if first.is_none() {
             first = Some(id);
         }
@@ -11564,6 +11861,7 @@ fn clone_result_hops(
             };
             let result = op.result.as_ref().map(|_| graph.alloc_value_var());
             if let (Some(old), Some(fresh)) = (&op.result, &result) {
+                copy_concretetype(old, fresh);
                 map.push((old.clone(), fresh.clone()));
             }
             graph.blocks[id.0]
@@ -12004,10 +12302,17 @@ fn rewire_one_call_site(
         .operations
         .last()
         .is_some_and(|op| op.result.as_ref() == Some(r));
-    let tail_closes = if forwards_to_returnblock(graph, a, r).is_ok() {
+    // Prefer the finally-cleanup walk over a bare `forwards_to_returnblock`
+    // success: the latter skips the producer block's own ops, so a same-block
+    // `restore_recursive_frame` after the call (`pyframe.py execute_frame`
+    // try/finally) would otherwise become an empty exception edge
+    // (`exceptiontransform.py` `create_exception_handling`).
+    let tail_closes = if let Ok(closes) = finally_cleanups_to_returnblock(graph, a, r) {
+        Some(closes)
+    } else if forwards_to_returnblock(graph, a, r).is_ok() {
         Some(Vec::new())
     } else if call_ends_block {
-        root_scope_closes_to_returnblock(graph, a, r).ok()
+        None
     } else {
         None
     };
@@ -12417,7 +12722,7 @@ fn break_arm_closes(
             "{name}: break arm {e_block} has no from_residual result to rebuild bracket closes"
         ));
     };
-    let closes = root_scope_closes_to_returnblock(graph, e_block, &residual_result)?;
+    let closes = finally_cleanups_to_returnblock(graph, e_block, &residual_result)?;
     if closes.is_empty() {
         return Ok(closes);
     }
@@ -13063,6 +13368,14 @@ fn catch_and_rewrap_with(
             {
                 *v = payload.clone();
             }
+        }
+        // The normal-arm inputarg was stamped from the Result shell
+        // before remint. Overlay `T` so collapse's
+        // `separate_payload_from_shell` and the callee-rule walk that
+        // publishes the `Ok` payload on returnblock carry that kind
+        // (`exceptiontransform.py` `transform_completely`).
+        if let Some(n_payload) = ok_payload.as_ref() {
+            copy_concretetype(&payload, n_payload);
         }
         payload
     } else {
@@ -16226,7 +16539,7 @@ fn verify_drain_reraise_returns_err_payload(
     // back for the caller to re-emit at the substituted raise rather than left
     // in a tail nothing reaches.  Anything else still fails here.
     closes.extend(
-        root_scope_closes_to_returnblock(graph, reraise_target, &outer).map_err(|e| {
+        finally_cleanups_to_returnblock(graph, reraise_target, &outer).map_err(|e| {
             format!(
                 "{name}: reraise arm block {reraise_target} does not forward the Err shell \
                  unconditionally to returnblock: {e}"
@@ -17702,13 +18015,73 @@ fn forwards_to_returnblock(
     forwards_to_returnblock_inner(graph, block, var, false).map(|_| ())
 }
 
-/// Return the RootScope closes that an exceptional rewrite must preserve.
-fn root_scope_closes_to_returnblock(
+/// Return the exceptional finally-cleanups that a rewrite must preserve
+/// (`guessexception` / translator exception transform; pyframe.py
+/// `execute_frame`).
+fn finally_cleanups_to_returnblock(
     graph: &FunctionGraph,
     block: usize,
     var: &Variable,
 ) -> Result<Vec<OpKind>, String> {
     forwards_to_returnblock_inner(graph, block, var, true)
+}
+
+/// Shadow-stack bracket close, or the `execute_frame` finally that leaves
+/// the recursion-depth charge (`restore_recursive_frame`; native RAII Drop
+/// leftover is still `release_recursive_frame`). Recasts, root
+/// reloads, keepalives, `ConstNone`, and `RawFree` stay accepted beside it.
+fn is_exception_tail_cleanup(kind: &OpKind) -> bool {
+    crate::front::mir::is_shadow_stack_bracket_close(kind)
+        || matches!(
+            kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if matches!(
+                segments.last().map(String::as_str),
+                Some("restore_recursive_frame" | "release_recursive_frame")
+            )
+        )
+}
+
+/// `std::mem::forget` after an explicit `release_recursive_frame`
+/// (`eval_frame_plain_with_resume`). The token is an INT leftover;
+/// forget only suppresses the native Drop of `RecursionDepthGuard`.
+fn is_mem_forget(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some("forget")
+            && segments.iter().any(|segment| segment == "mem")
+    )
+}
+
+/// Discriminant Constant plus `__pos_0` / `__discriminant` FieldWrites
+/// of `tracked` (`rclass.py` `getinstancerepr`). A Constant that is not
+/// the value of a later FieldWrite of the shell is not ctor rest
+/// (`got_exception = true` is a separate local).
+fn is_result_shell_ctor_rest(ops: &[SpaceOperation], idx: usize, tracked: &Variable) -> bool {
+    match &ops[idx].kind {
+        OpKind::FieldWrite { base, .. } if *base == *tracked => true,
+        OpKind::ConstInt(_) | OpKind::ConstUInt(_) => {
+            let Some(result) = ops[idx].result.as_ref() else {
+                return false;
+            };
+            ops[idx + 1..].iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite {
+                        base,
+                        value: LinkArg::Value(v),
+                        ..
+                    } if *base == *tracked && v == result
+                )
+            })
+        }
+        _ => false,
+    }
 }
 
 fn forwards_to_returnblock_inner(
@@ -17726,19 +18099,79 @@ fn forwards_to_returnblock_inner(
         // after the producer `block`; an intermediate block with
         // operations or a conditional exit inspects the value and is not
         // a tail forward.
+        let is_keepalive_or_nop = |op: &SpaceOperation| {
+            op_is_keepalive_until_here(&op.kind)
+                || matches!(op.kind, OpKind::ConstNone | OpKind::RawFree { .. })
+                || is_mem_forget(&op.kind)
+        };
+        // Same-block trailing finally after the Result producer
+        // (`eval_frame_plain_with_resume`: leftover
+        // `restore_recursive_frame` after `dispatch_frame`). Subsequent
+        // hops skip the producer (`current != block`); collect those ops
+        // here so the
+        // raise edge still runs them (`exceptiontransform.py`
+        // `create_exception_handling`).
+        if current == block && past_bracket_closes {
+            let b = &graph.blocks[current];
+            if let Some(prod_idx) = b
+                .operations
+                .iter()
+                .rposition(|op| op.result.as_ref() == Some(&tracked))
+            {
+                // The Result ctor's result is the shell; `__pos_0` /
+                // `__discriminant` FieldWrites against that shell, and the
+                // discriminant Constant those writes read (`rclass.py`
+                // `getinstancerepr`), are the rest of the producer.
+                // Trailing finally starts after those stores.
+                let mut producer_end = prod_idx + 1;
+                while producer_end < b.operations.len()
+                    && is_result_shell_ctor_rest(&b.operations, producer_end, &tracked)
+                {
+                    producer_end += 1;
+                }
+                let trailing = &b.operations[producer_end..];
+                if !trailing.iter().all(|op| {
+                    is_exception_tail_cleanup(&op.kind)
+                        || is_recast_narrow(&op.kind)
+                        || is_gc_root_reload(&op.kind)
+                        || is_keepalive_or_nop(op)
+                }) {
+                    return Err(format!(
+                        "producer block {current} trailing {} operation(s) after the Result, \
+                         first {:?}",
+                        trailing.len(),
+                        truncated_kind(&trailing[0].kind),
+                    ));
+                }
+                for op in trailing {
+                    if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
+                        continue;
+                    }
+                    if is_recast_narrow(&op.kind)
+                        || is_gc_root_reload(&op.kind)
+                        || op_is_keepalive_until_here(&op.kind)
+                    {
+                        continue;
+                    }
+                    closes.push(remap_root_scope_close_through_links(
+                        graph,
+                        &op.kind,
+                        &[],
+                        "return close",
+                    )?);
+                }
+            }
+        }
         if current != block {
             let b = &graph.blocks[current];
             // `keepalive_until_here` is `objectmodel.keepalive_until_here`:
             // the Ok path keeps the forwarding block, the Err path re-emits
-            // it at the raise with the RootScope closes and user Drop calls
-            // (`FinallyBlock.handle`).
-            let is_keepalive_or_nop = |op: &SpaceOperation| {
-                op_is_keepalive_until_here(&op.kind)
-                    || matches!(op.kind, OpKind::ConstNone | OpKind::RawFree { .. })
-            };
+            // it at the raise with the RootScope closes, user Drop calls
+            // (`FinallyBlock.handle`), and the finally-cleanups.
+
             let carries_work = if past_bracket_closes {
                 !b.operations.iter().all(|op| {
-                    crate::front::mir::is_shadow_stack_bracket_close(&op.kind)
+                    is_exception_tail_cleanup(&op.kind)
                         || is_recast_narrow(&op.kind)
                         || is_gc_root_reload(&op.kind)
                         || is_keepalive_or_nop(op)
@@ -17764,7 +18197,13 @@ fn forwards_to_returnblock_inner(
                     .map(|(target, link)| (*target, link))
                     .collect();
                 for op in &b.operations {
-                    if matches!(op.kind, OpKind::ConstNone) {
+                    if matches!(op.kind, OpKind::ConstNone) || is_mem_forget(&op.kind) {
+                        continue;
+                    }
+                    if is_recast_narrow(&op.kind)
+                        || is_gc_root_reload(&op.kind)
+                        || op_is_keepalive_until_here(&op.kind)
+                    {
                         continue;
                     }
                     closes.push(remap_root_scope_close_through_links(
@@ -19707,6 +20146,33 @@ fn constant_value_type(constant: &crate::flowspace::model::Constant) -> Option<V
         _ => None,
     }
 }
+
+/// Shared dest-slot classification for a Call / IndirectCall whose dest
+/// is a Result. `__pos_0` on the shell is `Project`. `Ok(())` is unit
+/// `ConstNone` (`rnone.py` `NoneRepr`). A payload-bearing Result with
+/// neither capture nor `__pos_0` is the closure: Call declines, IndirectCall
+/// remints (`exceptiontransform.py` `gen_exc_check` after `indirect_call`).
+fn classify_result_dest_slot(
+    graph: &FunctionGraph,
+    source: usize,
+    var: &Variable,
+    result_ty: &ValueType,
+    on_payload_without_pos0: impl FnOnce() -> Result<SlotAction, String>,
+) -> Result<SlotAction, String> {
+    let field = shell_field_write(graph, source, var);
+    if field.is_some() {
+        return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
+    }
+    match call_result_ty_ok_is_unit(result_ty) {
+        Some(true) => Ok(SlotAction::Project(SlotProjection {
+            pos: 0,
+            field: None,
+        })),
+        Some(false) => on_payload_without_pos0(),
+        None => Ok(SlotAction::Ready),
+    }
+}
+
 fn inputarg_used_outside_pos0(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
     let body = &graph.blocks[block];
     if matches!(&body.exitswitch, Some(ExitSwitch::Value(sw)) if sw == var) {
@@ -19820,6 +20286,7 @@ struct DiamondPlan {
     shell_positions: Vec<usize>,
 }
 
+#[derive(Debug)]
 struct SlotProjection {
     pos: usize,
     /// `None` is a payload-less `Ok(())`: the split block defines `ConstNone`.
@@ -19859,6 +20326,7 @@ fn unique_merge_payload_ty(diamonds: &[DiamondPlan], adjusts: &[AdjustPlan]) -> 
     found
 }
 
+#[derive(Debug)]
 enum SlotAction {
     Ready,
     /// `call_block` still produces the `Result` shell `result`.
@@ -19952,49 +20420,25 @@ fn classify_slot_value(
                 }
                 return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
             }
-            let field = shell_field_write(graph, source, var);
-            if field.is_some() {
-                return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
-            }
-            // `annrpython.py` `follow_link` binds each link arg to the
-            // target inputarg. `Project { field: None }` mints unit
-            // `ConstNone` (`rnone.py` `NoneRepr`); that is only `Ok(())`.
-            match call_result_ty_ok_is_unit(result_ty) {
-                Some(true) => {
-                    return Ok(SlotAction::Project(SlotProjection {
-                        pos: 0,
-                        field: None,
-                    }));
-                }
-                Some(false) => {
-                    return Err(format!(
-                        "{name}: merged continue block {source} payload-bearing \
-                         Result Call `{target}` has no capture and no __pos_0"
-                    ));
-                }
-                None => return Ok(SlotAction::Ready),
-            }
+            return classify_result_dest_slot(graph, source, var, result_ty, || {
+                Err(format!(
+                    "{name}: merged continue block {source} payload-bearing \
+                     Result Call `{target}` has no capture and no __pos_0"
+                ))
+            });
         }
         if let OpKind::IndirectCall { result_ty, .. } = kind {
-            let field = shell_field_write(graph, source, var);
-            if field.is_some() {
-                return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
-            }
-            match call_result_ty_ok_is_unit(result_ty) {
-                Some(true) => {
-                    return Ok(SlotAction::Project(SlotProjection {
-                        pos: 0,
-                        field: None,
-                    }));
-                }
-                Some(false) => {
-                    return Err(format!(
-                        "{name}: merged continue block {source} payload-bearing \
-                         Result IndirectCall has no capture and no __pos_0"
-                    ));
-                }
-                None => return Ok(SlotAction::Ready),
-            }
+            return classify_result_dest_slot(graph, source, var, result_ty, || {
+                // Capture (`desugar/call.rs`) skips a family IndirectCall
+                // whose Ok payload shares the Result shell's Ref bank.
+                // `Some(false)` is that skipped shape; remint onto Ref.
+                // `exceptiontransform.py` `gen_exc_check` / `RaiseAnalyzer.can_raise`.
+                Ok(SlotAction::Remint {
+                    call_block: source,
+                    result: var.clone(),
+                    payload_ty: ValueType::Ref(None),
+                })
+            });
         }
         if is_branch_result(graph, var) {
             return Err(format!(
@@ -20205,7 +20649,17 @@ fn plan_question_diamond(
     })
 }
 
-fn apply_diamond(graph: &mut FunctionGraph, plan: &DiamondPlan, target: BlockId) -> Variable {
+fn apply_diamond(
+    graph: &mut FunctionGraph,
+    plan: &DiamondPlan,
+    target: BlockId,
+) -> Result<Variable, String> {
+    let name = graph.name.clone();
+    // Same cleanup walk the tail-forward and merged-remint arms use: a
+    // continue that still runs a frame-exit cleanup before returning
+    // must replay it on this exception link.
+    let closes = finally_cleanups_to_returnblock(graph, plan.call_block, &plan.call_result)
+        .unwrap_or_default();
     let payload = remint_call_as_payload(
         graph,
         plan.call_block,
@@ -20220,19 +20674,11 @@ fn apply_diamond(graph: &mut FunctionGraph, plan: &DiamondPlan, target: BlockId)
             *value = payload.clone();
         }
     }
-    let va = graph.alloc_value_var();
-    let vb = graph.alloc_value_var();
-    let mut exc_link = Link::new_mixed(
-        vec![LinkArg::Value(va.clone()), LinkArg::Value(vb.clone())],
-        graph.exceptblock,
-        Some(crate::model::exception_exitcase()),
-    );
-    exc_link.last_exception = Some(LinkArg::Value(va));
-    exc_link.last_exc_value = Some(LinkArg::Value(vb));
+    let exc_link = raise_link_through_closes(graph, closes, &name)?;
     let call = &mut graph.blocks[plan.call_block];
     call.exitswitch = Some(ExitSwitch::LastException);
     call.exits = vec![Link::new_mixed(normal_args, target, None), exc_link];
-    payload
+    Ok(payload)
 }
 
 /// `unsimplify.py` `insert_empty_block`: retarget `exit_index` through a
@@ -20694,7 +21140,7 @@ fn rewire_merged_target(
         if reminted.contains(&plan.call_result) {
             continue;
         }
-        payloads.push(apply_diamond(graph, plan, target));
+        payloads.push(apply_diamond(graph, plan, target)?);
         reminted.push(plan.call_result.clone());
     }
     for plan in &adjusts {
@@ -20702,6 +21148,18 @@ fn rewire_merged_target(
             && !reminted.contains(result)
         {
             let from_residual = producing_op(graph, result).is_some_and(is_from_residual_call);
+            // Collect before remint: the walk keys off the Result
+            // producer. A direct can-raise whose normal continuation
+            // still runs a frame-exit cleanup (`dispatch_frame`
+            // then leftover `restore_recursive_frame`) must replay that
+            // cleanup on the exception link
+            // (`exceptiontransform.py` `create_exception_handling`,
+            // `pyframe.py` `execute_frame` try/finally).
+            let closes = if !from_residual {
+                finally_cleanups_to_returnblock(graph, *call_block, result).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let payload = remint_call_as_payload(graph, *call_block, result, payload_ty.clone());
             replace_exit_value(graph, *call_block, result, &payload);
             // A call that can raise gets `c_last_exception` exits
@@ -20721,7 +21179,7 @@ fn rewire_merged_target(
                     Some(ExitSwitch::LastException)
                 )
             {
-                let exc_link = raise_link_through_closes(graph, Vec::new(), name)?;
+                let exc_link = raise_link_through_closes(graph, closes, name)?;
                 let normal = graph.blocks[*call_block].exits[0].clone();
                 graph.set_control_flow_metadata(
                     BlockId(*call_block),
@@ -24557,6 +25015,428 @@ mod tail_forward_close_tests {
         assert!(exc.last_exception.is_some());
         assert!(exc.last_exc_value.is_some());
     }
+
+    /// `saved_depth, accounted = slots(); r = f(); restore(saved_depth, accounted); return r`
+    /// — the restore sits in the producer block after the call
+    /// (`eval_frame_plain_with_resume`). The raise edge must still run it
+    /// (`pyframe.py execute_frame` finally).
+    #[test]
+    fn a_same_block_release_recursive_frame_replays_on_the_raise_edge() {
+        let mut graph = FunctionGraph::new("tail_same_block_release");
+        let start = graph.startblock;
+        let saved_depth = graph
+            .push_op_var(start, OpKind::ConstInt(1), true)
+            .expect("saved_depth");
+        let accounted = graph
+            .push_op_var(start, OpKind::ConstNone, true)
+            .expect("accounted");
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["m", "f"]),
+                    args: crate::model::call_args(Vec::new()),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        graph.push_op_var(
+            start,
+            OpKind::Call {
+                target: CallTarget::function_path(["call", "restore_recursive_frame"]),
+                args: crate::model::call_args(vec![saved_depth.clone(), accounted.clone()]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+
+        let outcome = rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &ValueType::Int,
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
+            crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
+        )
+        .expect("tail forward");
+        assert!(matches!(outcome, SiteOutcome::TailForward));
+        let a = &graph.blocks[start.0];
+        assert!(matches!(a.exitswitch, Some(ExitSwitch::LastException)));
+        let [normal, exc] = a.exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(normal.target, graph.returnblock);
+        let raise = &graph.blocks[exc.target.0];
+        assert!(
+            raise.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("restore_recursive_frame")
+            )),
+            "the raise edge restores the recursion-depth slots"
+        );
+        assert!(
+            exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if v == &saved_depth)),
+            "the raise edge threads the leftover saved_depth"
+        );
+        assert!(
+            exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if v == &accounted)),
+            "the raise edge threads the leftover accounted claim"
+        );
+        assert_eq!(raise.exits[0].target, graph.exceptblock);
+    }
+
+    /// `r = f();` and a sibling arm join a merged continue that leftover-calls
+    /// `restore_recursive_frame` then returns (`eval_frame_plain_with_resume` labeled
+    /// `'body` break). The remint exception link still runs the leftover.
+    #[test]
+    fn a_merged_continue_release_recursive_frame_replays_on_the_raise_edge() {
+        let mut graph = FunctionGraph::new("merged_continue_release");
+        let start = graph.startblock;
+        let saved_depth = graph
+            .push_op_var(start, OpKind::ConstInt(1), true)
+            .expect("saved_depth");
+        let accounted = graph
+            .push_op_var(start, OpKind::ConstNone, true)
+            .expect("accounted");
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::Call {
+                    target: CallTarget::function_path(["m", "f"]),
+                    args: crate::model::call_args(Vec::new()),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call result");
+        let (merge, merge_in) = graph.create_block_with_arg_vars(3);
+        let phi = merge_in[0].clone();
+        let depth = merge_in[1].clone();
+        let claim = merge_in[2].clone();
+        graph.push_op_var(
+            merge,
+            OpKind::Call {
+                target: CallTarget::function_path(["call", "restore_recursive_frame"]),
+                args: crate::model::call_args(vec![depth, claim]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_goto(merge, graph.returnblock, vec![phi]);
+        graph.set_goto(
+            start,
+            merge,
+            vec![r.clone(), saved_depth.clone(), accounted.clone()],
+        );
+
+        let (sib, _) = graph.create_block_with_arg_vars(0);
+        let sib_depth = graph
+            .push_op_var(sib, OpKind::ConstInt(1), true)
+            .expect("sib depth");
+        let sib_claim = graph
+            .push_op_var(sib, OpKind::ConstNone, true)
+            .expect("sib claim");
+        let sib_val = graph
+            .push_op_var(sib, OpKind::ConstInt(0), true)
+            .expect("sib value");
+        graph.set_goto(sib, merge, vec![sib_val, sib_depth, sib_claim]);
+
+        let outcome = rewire_one_call_site(
+            &mut graph,
+            &r,
+            "",
+            &ValueType::Int,
+            None,
+            None,
+            true,
+            true,
+            &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
+            crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
+        )
+        .expect("merged continue remint");
+        assert!(matches!(outcome, SiteOutcome::TailForward));
+        let a = &graph.blocks[start.0];
+        assert!(matches!(a.exitswitch, Some(ExitSwitch::LastException)));
+        let [normal, exc] = a.exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(normal.target, merge);
+        let raise = &graph.blocks[exc.target.0];
+        assert!(
+            raise.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("restore_recursive_frame")
+            )),
+            "the raise edge restores the recursion-depth slots"
+        );
+        assert!(
+            exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if v == &saved_depth)),
+            "the raise edge threads the leftover saved_depth"
+        );
+        assert!(
+            exc.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if v == &accounted)),
+            "the raise edge threads the leftover accounted claim"
+        );
+        assert_eq!(raise.exits[0].target, graph.exceptblock);
+    }
+}
+
+#[cfg(test)]
+mod exception_tail_cleanup_tests {
+    use super::*;
+    use crate::flowspace::model::ConstValue;
+    use crate::model::{ExitCase, FieldDescriptor};
+
+    fn is_release_recursive_frame(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if matches!(
+                segments.last().map(String::as_str),
+                Some("restore_recursive_frame" | "release_recursive_frame")
+            )
+        )
+    }
+
+    fn is_type_of_call(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("type")
+        )
+    }
+
+    fn count_releases_from(graph: &FunctionGraph, mut block: usize) -> (usize, bool) {
+        let mut releases = 0usize;
+        let mut seen: Vec<usize> = Vec::new();
+        loop {
+            if seen.iter().any(|&b| b == block) {
+                break;
+            }
+            seen.push(block);
+            let body = &graph.blocks[block];
+            releases += body
+                .operations
+                .iter()
+                .filter(|op| is_release_recursive_frame(&op.kind))
+                .count();
+            if block == graph.returnblock.0 {
+                return (releases, false);
+            }
+            if block == graph.exceptblock.0 {
+                return (releases, true);
+            }
+            match body.exits.as_slice() {
+                [link] => block = link.target.0,
+                [normal, _] if matches!(body.exitswitch, Some(ExitSwitch::LastException)) => {
+                    block = normal.target.0;
+                }
+                _ => break,
+            }
+        }
+        (releases, false)
+    }
+
+    fn push_result_shell(
+        graph: &mut FunctionGraph,
+        block: crate::model::BlockId,
+        variant: &str,
+        payload: Variable,
+    ) -> Variable {
+        let result_owner = "core::result::Result<i64,PyError>";
+        let owner = format!("{result_owner}::{variant}");
+        let shell = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec!["core".into(), "result".into(), "Result<i64,PyError>".into()],
+                        variant,
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(owner.clone())),
+                },
+                true,
+            )
+            .expect("shell");
+        let disc = graph
+            .push_op_var(block, OpKind::ConstInt(i64::from(variant == "Err")), true)
+            .expect("tag");
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__discriminant", Some(result_owner.into())),
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        graph.push_op_var(
+            block,
+            OpKind::FieldWrite {
+                base: shell.clone(),
+                field: FieldDescriptor::new("__pos_0", Some(owner)),
+                value: LinkArg::Value(payload),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        shell
+    }
+
+    /// Err ctor: New, ConstInt(1), FieldWrite `__discriminant`, FieldWrite
+    /// `__pos_0`. The Constant is `rclass.py` `getinstancerepr`, not finally.
+    #[test]
+    fn err_shell_discriminant_const_is_producer_rest() {
+        let mut graph = FunctionGraph::new("err_shell_const_disc");
+        let entry = graph.startblock;
+        let payload = graph.alloc_value_var();
+        let shell = push_result_shell(&mut graph, entry, "Err", payload);
+        graph.set_goto(entry, graph.returnblock, vec![shell.clone()]);
+        let closes = finally_cleanups_to_returnblock(&graph, entry.0, &shell)
+            .expect("discriminant ConstInt is ctor rest");
+        assert!(
+            closes.is_empty(),
+            "no finally beside the Err ctor: {closes:?}"
+        );
+    }
+
+    /// `return Err(e)` / `return Ok(v)` both run `restore_recursive_frame`
+    /// (`guessexception` / pyframe.py `execute_frame` finally). Each path
+    /// restores once; the exceptional path restores before raising.
+    #[test]
+    fn return_err_through_release_recursive_frame_replays_cleanup_once_per_path() {
+        let mut graph = FunctionGraph::new("err_through_release_recursive_frame");
+        let start = graph.startblock;
+        let token = graph
+            .push_op_var(start, OpKind::ConstInt(1), true)
+            .expect("token");
+        let cond = graph
+            .push_op_var(start, OpKind::ConstInt(0), true)
+            .expect("cond");
+        let (ok_arm, ok_ins) = graph.create_block_with_arg_vars(1);
+        let (err_arm, err_ins) = graph.create_block_with_arg_vars(1);
+        let (merge, merge_ins) = graph.create_block_with_arg_vars(2);
+
+        let ok_payload = graph
+            .push_op_var(ok_arm, OpKind::ConstInt(41), true)
+            .expect("ok payload");
+        let ok_shell = push_result_shell(&mut graph, ok_arm, "Ok", ok_payload);
+        graph.set_goto(ok_arm, merge, vec![ok_shell, ok_ins[0].clone()]);
+
+        let err_payload = graph.alloc_value_var();
+        let err_shell = push_result_shell(&mut graph, err_arm, "Err", err_payload);
+        graph.set_goto(err_arm, merge, vec![err_shell, err_ins[0].clone()]);
+
+        graph.push_op_var(
+            merge,
+            OpKind::Call {
+                target: CallTarget::function_path(["call", "restore_recursive_frame"]),
+                args: crate::model::call_args(vec![merge_ins[1].clone()]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(merge, Some(merge_ins[0].clone()));
+
+        graph.block_mut(start).exitswitch = Some(ExitSwitch::Value(cond));
+        graph.block_mut(start).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(token.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(token)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+
+        assert_eq!(
+            lower_result_exc_returns_for_sum(
+                &mut graph,
+                0,
+                crate::ErrorCarrierSpec {
+                    carrier_path: "pyre_interpreter::error::PyError",
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("Err through restore_recursive_frame lowers"),
+            2
+        );
+
+        let (ok_releases, ok_raised) = count_releases_from(&graph, ok_arm.0);
+        let (err_releases, err_raised) = count_releases_from(&graph, err_arm.0);
+        assert_eq!(ok_releases, 1, "normal path releases exactly once");
+        assert!(!ok_raised, "normal path returns");
+        assert_eq!(err_releases, 1, "exceptional path releases exactly once");
+        assert!(err_raised, "exceptional path raises");
+
+        let err_ops = &graph.blocks[err_arm.0].operations;
+        let release_at = err_ops
+            .iter()
+            .position(|op| is_release_recursive_frame(&op.kind))
+            .expect("exceptional path replays restore_recursive_frame");
+        let type_at = err_ops
+            .iter()
+            .position(|op| is_type_of_call(&op.kind))
+            .expect("raise uses type(e)");
+        assert!(
+            release_at < type_at,
+            "exceptional path releases before raising"
+        );
+        assert_eq!(
+            graph.blocks[err_arm.0].exits[0].target, graph.exceptblock,
+            "exceptional path closes toward exceptblock"
+        );
+        assert!(
+            graph.blocks[merge.0]
+                .operations
+                .iter()
+                .any(|op| is_release_recursive_frame(&op.kind)),
+            "normal path keeps the original release"
+        );
+        assert!(
+            graph.blocks[ok_arm.0]
+                .operations
+                .iter()
+                .all(|op| !is_release_recursive_frame(&op.kind)),
+            "Ok arm does not replay the release"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tail_forward_close_recast_tests {
+    use super::*;
 
     /// `tyref_to_value_type` paints split-eligible Result as
     /// `Ref(Some(root))`, so `lower_call` recasts the call result
@@ -30930,8 +31810,251 @@ mod unwrap_returned_scalar_shell_tests {
         assert_unwrapped_ok_i64(&graph);
     }
 
+    fn unwrap_ref_te(
+        graph: &mut FunctionGraph,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        ValueType,
+        ValueType,
+    ) {
+        let result_owner = "core::result::Result<T,E>";
+        let ok_owner = "core::result::Result<T,E>::Ok";
+        let err_owner = "core::result::Result<T,E>::Err";
+        let ok_ty = ValueType::Ref(None);
+        let err_ty = ValueType::Ref(None);
+        unwrap_returned_scalar_result_shells(
+            graph,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            &err_ty,
+        )
+        .expect("unwrap");
+        (result_owner, ok_owner, err_owner, ok_ty, err_ty)
+    }
+
+    fn unwrap_i64_owners() -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        ValueType,
+        ValueType,
+    ) {
+        (
+            "core::result::Result<i64,PyError>",
+            "core::result::Result<i64,PyError>::Ok",
+            "core::result::Result<i64,PyError>::Err",
+            ValueType::Int,
+            ValueType::Ref(None),
+        )
+    }
+
+    fn assert_payload_class(
+        graph: &FunctionGraph,
+        var: &Variable,
+        result_owner: &str,
+        ok_ty: &ValueType,
+    ) {
+        assert!(
+            matches!(
+                classify_return_var(graph, var, result_owner, ok_ty),
+                ReturnClass::Payload
+            ),
+            "expected Payload, got {:?}",
+            classify_return_var(graph, var, result_owner, ok_ty)
+        );
+    }
+
+    fn discriminant_split_from(
+        graph: &FunctionGraph,
+        pred: BlockId,
+        result_owner: &str,
+    ) -> BlockId {
+        graph.blocks[pred.0]
+            .exits
+            .iter()
+            .map(|link| link.target)
+            .find(|&target| is_result_disc_split(graph, target, result_owner))
+            .unwrap_or_else(|| panic!("no discriminant split from {}", pred.0))
+    }
+
+    fn is_result_disc_split(graph: &FunctionGraph, block: BlockId, result_owner: &str) -> bool {
+        let b = &graph.blocks[block.0];
+        let Some(ExitSwitch::Value(disc)) = &b.exitswitch else {
+            return false;
+        };
+        matches!(
+            producer(graph, disc),
+            Some(OpKind::FieldRead { field, .. })
+                if field.name == "__discriminant"
+                    && field.owner_root.as_deref() == Some(result_owner)
+        )
+    }
+
+    fn split_ok_err(
+        graph: &FunctionGraph,
+        split: BlockId,
+        result_owner: &str,
+    ) -> (BlockId, BlockId) {
+        assert!(
+            is_result_disc_split(graph, split, result_owner),
+            "split is the discriminant switch"
+        );
+        let block = &graph.blocks[split.0];
+        assert_eq!(block.exits.len(), 2);
+        let ok = block
+            .exits
+            .iter()
+            .find(|link| matches!(link.exitcase, Some(ExitCase::Const(ConstValue::Int(0)))))
+            .expect("tag 0");
+        let err = block
+            .exits
+            .iter()
+            .find(|link| matches!(link.exitcase, Some(ExitCase::Const(ConstValue::Int(1)))))
+            .expect("tag 1");
+        (ok.target, err.target)
+    }
+
+    fn assert_ok_arm_gotos_join(
+        graph: &FunctionGraph,
+        ok_bb: BlockId,
+        join: BlockId,
+        ok_owner: &str,
+        ok_ty: &ValueType,
+    ) {
+        let block = &graph.blocks[ok_bb.0];
+        let payload = block
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "__pos_0" && field.owner_root.as_deref() == Some(ok_owner) =>
+                {
+                    assert_eq!(ty, ok_ty);
+                    op.result.clone()
+                }
+                _ => None,
+            })
+            .expect("ok payload read");
+        let [link] = block.exits.as_slice() else {
+            panic!("ok arm has one goto");
+        };
+        assert_eq!(link.target, join);
+        assert!(
+            link.args
+                .iter()
+                .any(|arg| matches!(arg, LinkArg::Value(v) if *v == payload)),
+            "ok arm forwards the payload into the join"
+        );
+    }
+
+    fn assert_err_arm_raises(
+        graph: &FunctionGraph,
+        err_bb: BlockId,
+        err_owner: &str,
+        expect_root_close: bool,
+    ) {
+        let block = &graph.blocks[err_bb.0];
+        let link = block
+            .exits
+            .iter()
+            .find(|link| link.target == graph.exceptblock)
+            .expect("Err arm raises");
+        let [LinkArg::Value(_etype), LinkArg::Value(evalue)] = link.args.as_slice() else {
+            panic!("raise link is (type, value)");
+        };
+        match producer(graph, evalue) {
+            Some(OpKind::FieldRead { field, .. }) => {
+                assert_eq!(field.name, "__pos_0");
+                assert_eq!(field.owner_root.as_deref(), Some(err_owner));
+            }
+            other => panic!("raised carrier {other:?}"),
+        }
+        assert!(
+            block.operations.iter().all(|op| {
+                !matches!(&op.kind, OpKind::Call { target, .. }
+                    if format!("{target:?}").contains("pyerror_to_exc_object"))
+            }),
+            "the front raises the carrier; error_carrier_edges emits to_exc_object"
+        );
+        let has_close = block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("root_scope_close_word")
+            )
+        });
+        assert_eq!(has_close, expect_root_close);
+    }
+
+    fn assert_one_payload_return(graph: &FunctionGraph, result_owner: &str, ok_ty: &ValueType) {
+        let returns = return_vars(graph);
+        assert_eq!(returns.len(), 1);
+        assert_payload_class(graph, &returns[0], result_owner, ok_ty);
+        assert!(
+            graph.blocks.iter().all(|block| {
+                block.exits.iter().all(|link| {
+                    if link.target != graph.returnblock {
+                        return true;
+                    }
+                    let Some(var) = link.args.first().and_then(LinkArg::as_variable) else {
+                        return true;
+                    };
+                    !matches!(
+                        producer(graph, var),
+                        Some(OpKind::FieldRead { field, .. })
+                            if field.name == "__pos_0"
+                                && field.owner_root.as_deref().is_some_and(|owner| {
+                                    owner.contains("Option<") && owner.ends_with("::Some")
+                                })
+                    )
+                })
+            }),
+            "no Option::Some FieldRead on a return edge"
+        );
+    }
+
+    fn assert_shell_split_into_join(
+        graph: &FunctionGraph,
+        shell_pred: BlockId,
+        payload_pred: BlockId,
+        join: BlockId,
+        result_owner: &str,
+        ok_owner: &str,
+        err_owner: &str,
+        ok_ty: &ValueType,
+        expect_err_close: bool,
+    ) {
+        let split = discriminant_split_from(graph, shell_pred, result_owner);
+        assert_ne!(
+            graph.blocks[shell_pred.0]
+                .exits
+                .iter()
+                .find(|link| link.target == split)
+                .map(|link| link.target),
+            Some(join),
+            "shell predecessor no longer targets the join"
+        );
+        let (ok_bb, err_bb) = split_ok_err(graph, split, result_owner);
+        assert_ok_arm_gotos_join(graph, ok_bb, join, ok_owner, ok_ty);
+        assert_err_arm_raises(graph, err_bb, err_owner, expect_err_close);
+        assert!(
+            graph.blocks[payload_pred.0]
+                .exits
+                .iter()
+                .any(|link| link.target == join),
+            "payload predecessor still gotos the join"
+        );
+        assert_one_payload_return(graph, result_owner, ok_ty);
+    }
+
     #[test]
-    fn a_loop_mixing_a_shell_with_the_payload_stays() {
+    fn a_loop_mixing_a_shell_with_the_payload_splits_at_join() {
         let mut graph = FunctionGraph::new("mixed_loop");
         let entry = graph.startblock;
         let payload = graph
@@ -30955,12 +32078,37 @@ mod unwrap_returned_scalar_shell_tests {
             vec![shell],
         );
         graph.set_return(ret_bb, Some(returned.clone()));
-        unwrap_i64(&mut graph);
-        assert_eq!(return_vars(&graph), vec![returned]);
+        let (result_owner, ok_owner, err_owner, ok_ty, err_ty) = unwrap_i64_owners();
+        unwrap_returned_scalar_result_shells(
+            &mut graph,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            &err_ty,
+        )
+        .expect("unwrap");
+        assert_shell_split_into_join(
+            &graph,
+            header,
+            entry,
+            header,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            false,
+        );
+        assert_payload_class(
+            &graph,
+            &graph.blocks[header.0].inputargs[0],
+            result_owner,
+            &ok_ty,
+        );
     }
 
     #[test]
-    fn a_payload_and_a_shell_entering_one_cycle_stay() {
+    fn a_payload_and_a_shell_entering_one_cycle_split_at_join() {
         let mut graph = FunctionGraph::new("crossed_cycle");
         let entry = graph.startblock;
         let payload = graph
@@ -30982,8 +32130,232 @@ mod unwrap_returned_scalar_shell_tests {
         graph.set_branch(a_bb, cond, ret_bb, vec![a.clone()], b_bb, vec![a]);
         graph.set_goto(b_bb, a_bb, vec![b]);
         graph.set_return(ret_bb, Some(returned.clone()));
-        unwrap_i64(&mut graph);
-        assert_eq!(return_vars(&graph), vec![returned]);
+        let (result_owner, ok_owner, err_owner, ok_ty, err_ty) = unwrap_i64_owners();
+        unwrap_returned_scalar_result_shells(
+            &mut graph,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            &err_ty,
+        )
+        .expect("unwrap");
+        assert_shell_split_into_join(
+            &graph,
+            shell_bb,
+            a_bb,
+            b_bb,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            false,
+        );
+        assert_payload_class(
+            &graph,
+            &graph.blocks[a_bb.0].inputargs[0],
+            result_owner,
+            &ok_ty,
+        );
+        assert_payload_class(
+            &graph,
+            &graph.blocks[b_bb.0].inputargs[0],
+            result_owner,
+            &ok_ty,
+        );
+    }
+
+    /// Two predecessors of one join that flows to returnblock: a Result
+    /// shell read back from a field, and a plain Ref payload.
+    #[test]
+    fn returned_result_mixing_shell_and_payload_splits_at_join() {
+        let mut graph = FunctionGraph::new("mixed_shell_payload");
+        let entry = graph.startblock;
+        let (arm_a, _) = graph.create_block_with_arg_vars(0);
+        let (arm_b, _) = graph.create_block_with_arg_vars(0);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        let shell_base = graph.alloc_value_var();
+        let shell = graph
+            .push_op_var(
+                arm_a,
+                OpKind::FieldRead {
+                    base: shell_base,
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("Option<Result<T,E>>::Some".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("result shell field");
+        let payload = graph
+            .push_op_var(
+                arm_b,
+                OpKind::Call {
+                    target: CallTarget::function_path(["other"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("ref payload");
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .expect("cond");
+        graph.set_branch(entry, cond, arm_a, vec![], arm_b, vec![]);
+        graph.set_goto(arm_a, join, vec![shell]);
+        graph.set_goto(arm_b, join, vec![payload.clone()]);
+        graph.set_return(join, Some(join_in[0].clone()));
+        let (result_owner, ok_owner, err_owner, ok_ty, _) = unwrap_ref_te(&mut graph);
+        assert_shell_split_into_join(
+            &graph,
+            arm_a,
+            arm_b,
+            join,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            false,
+        );
+        let join_block = &graph.blocks[join.0];
+        assert!(join_block.operations.is_empty(), "empty join has no close");
+        assert_eq!(join_block.exits.len(), 1);
+        assert_eq!(join_block.exits[0].target, graph.returnblock);
+        let Some(ret_var) = join_block.exits[0].args[0].as_variable() else {
+            panic!("join returns its inputarg");
+        };
+        assert_eq!(ret_var, &join_block.inputargs[0]);
+        assert!(
+            graph.blocks[arm_b.0].exits.iter().any(|link| {
+                link.target == join
+                    && link
+                        .args
+                        .iter()
+                        .any(|arg| matches!(arg, LinkArg::Value(v) if *v == payload))
+            }),
+            "arm_b still gotos join with the Call result"
+        );
+    }
+
+    #[test]
+    fn filter_portal_some_shell_and_ok_payload_split_at_root_drop_join() {
+        let mut graph = FunctionGraph::new("filter_portal");
+        let entry = graph.startblock;
+        let guard_src = graph.alloc_value_var();
+        graph.blocks[entry.0].inputargs = vec![guard_src.clone()];
+        let (some_arm, some_in) = graph.create_block_with_arg_vars(1);
+        let (ok_arm, ok_in) = graph.create_block_with_arg_vars(1);
+        let (drop_join, drop_in) = graph.create_block_with_arg_vars(2);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .expect("cond");
+        graph.set_branch(
+            entry,
+            cond,
+            some_arm,
+            vec![guard_src.clone()],
+            ok_arm,
+            vec![guard_src],
+        );
+        let shell_base = graph.alloc_value_var();
+        let shell = graph
+            .push_op_var(
+                some_arm,
+                OpKind::FieldRead {
+                    base: shell_base,
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("Option<Result<PyObjectRef,PyError>>::Some".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("some shell");
+        graph.set_goto(some_arm, drop_join, vec![shell, some_in[0].clone()]);
+        let payload = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::Call {
+                    target: CallTarget::function_path(["shadow_stack_get"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("shadow_stack_get");
+        graph.set_goto(ok_arm, drop_join, vec![payload.clone(), ok_in[0].clone()]);
+        graph.push_op_var(
+            drop_join,
+            OpKind::Call {
+                target: CallTarget::function_path(["gc_roots", "root_scope_close_word"]),
+                args: crate::model::call_args(vec![drop_in[1].clone()]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(drop_join, Some(drop_in[0].clone()));
+        let result_owner = "core::result::Result<PyObjectRef,PyError>";
+        let ok_owner = "core::result::Result<PyObjectRef,PyError>::Ok";
+        let err_owner = "core::result::Result<PyObjectRef,PyError>::Err";
+        let ok_ty = ValueType::Ref(None);
+        unwrap_returned_scalar_result_shells(
+            &mut graph,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            &ValueType::Ref(None),
+        )
+        .expect("unwrap");
+        assert_shell_split_into_join(
+            &graph,
+            some_arm,
+            ok_arm,
+            drop_join,
+            result_owner,
+            ok_owner,
+            err_owner,
+            &ok_ty,
+            true,
+        );
+        let drop_block = &graph.blocks[drop_join.0];
+        assert!(
+            drop_block.operations.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("root_scope_close_word")
+                )
+            }),
+            "drop join still contains the original close"
+        );
+        assert_eq!(drop_block.exits.len(), 1);
+        assert_eq!(drop_block.exits[0].target, graph.returnblock);
+        let Some(ret_var) = drop_block.exits[0].args[0].as_variable() else {
+            panic!("drop join returns its ret inputarg");
+        };
+        assert_eq!(ret_var, &drop_block.inputargs[0]);
+        assert_eq!(drop_block.inputargs.len(), 2);
+        let split = discriminant_split_from(&graph, some_arm, result_owner);
+        assert_eq!(graph.blocks[split.0].inputargs.len(), 2);
+        let (ok_bb, _) = split_ok_err(&graph, split, result_owner);
+        let ok_link = &graph.blocks[ok_bb.0].exits[0];
+        assert_eq!(ok_link.args.len(), 2);
+        assert!(
+            graph.blocks[ok_arm.0].exits.iter().any(|link| {
+                link.target == drop_join
+                    && link.args.len() == 2
+                    && matches!(&link.args[0], LinkArg::Value(v) if *v == payload)
+            }),
+            "ok_arm still gotos drop_join with the Call result and the guard"
+        );
     }
 
     #[test]
@@ -33150,6 +34522,117 @@ mod merged_continue_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn payload_result_indirect_call_classifies_like_direct_call() {
+        // rustc join of `return f(...)` (family IndirectCall, uncaptured)
+        // and a named Call (captured) onto one return phi. Same shape as
+        // function::fastcall_2 / funccall_2_builtin.
+        let mut graph = FunctionGraph::new("merged_indirect_and_call");
+        let (merge, merge_args) = graph.create_block_with_arg_vars(1);
+        graph.set_return(merge, Some(merge_args[0].clone()));
+
+        let result_ty = ValueType::Ref(Some("core::result::Result<*mut (),E>".into()));
+
+        let (call_bb, _) = graph.create_block_with_arg_vars(0);
+        let call_result = graph
+            .push_op_var(
+                call_bb,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: result_ty.clone(),
+                },
+                true,
+            )
+            .expect("call");
+        graph.set_goto(call_bb, merge, vec![call_result.clone()]);
+
+        let (indirect_bb, _) = graph.create_block_with_arg_vars(0);
+        let funcptr = graph.alloc_value_var();
+        let arg0 = graph.alloc_value_var();
+        let arg1 = graph.alloc_value_var();
+        let indirect_result = graph
+            .push_op_var(
+                indirect_bb,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg0, arg1],
+                    graphs: Some(Vec::new()),
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "gateway::BuiltinCode",
+                        "fastfunc_2",
+                    )),
+                    result_ty: result_ty.clone(),
+                },
+                true,
+            )
+            .expect("indirect");
+        graph.set_goto(indirect_bb, merge, vec![indirect_result.clone()]);
+
+        let start = graph.startblock;
+        let cond = graph
+            .push_op_var(start, OpKind::ConstInt(0), true)
+            .expect("cond");
+        graph.block_mut(start).exitswitch = Some(ExitSwitch::Value(cond));
+        graph.block_mut(start).exits = vec![
+            Link::new_mixed(vec![], call_bb, Some(ExitCase::Const(ConstValue::Int(0)))),
+            Link::new_mixed(
+                vec![],
+                indirect_bb,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+
+        // Direct classify, empty capture list: the family IndirectCall
+        // is the skipped-capture shape.
+        let action = classify_slot_value(&graph, indirect_bb.0, &indirect_result, &[], 0)
+            .expect("indirect payload Result classifies");
+        assert!(
+            matches!(
+                action,
+                SlotAction::Remint {
+                    payload_ty: ValueType::Ref(None),
+                    ..
+                }
+            ),
+            "expected Remint of Ref payload, got {action:?}"
+        );
+
+        let declined = classify_slot_value(&graph, call_bb.0, &call_result, &[], 0)
+            .expect_err("uncaptured payload Call still declines");
+        assert!(
+            declined.contains("has no capture and no __pos_0"),
+            "expected Call decline, got {declined}"
+        );
+
+        let results = vec![ResultExcCall::new(call_result, None, ValueType::Ref(None))];
+        let outcome = rewire_result_exc_call_sites(
+            &mut graph,
+            &results,
+            true,
+            crate::ErrorCarrierSpec::default(),
+        )
+        .expect("merged continue rewires");
+        assert_eq!(outcome.tail_forwards, 1);
+
+        assert!(
+            matches!(
+                graph.blocks[call_bb.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "captured Call gets LastException"
+        );
+        assert!(
+            matches!(
+                graph.blocks[indirect_bb.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "IndirectCall gets LastException"
+        );
+        assert_eq!(graph.blocks[call_bb.0].exits.len(), 2);
+        assert_eq!(graph.blocks[indirect_bb.0].exits.len(), 2);
     }
 
     fn call_leaf(op: &SpaceOperation, leaf: &str) -> bool {

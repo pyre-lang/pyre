@@ -2395,6 +2395,42 @@ fn getindex_w_index_from_residual_raises() {
     );
 }
 
+/// After remint, the unique return-edge of `getindex_w_index` already
+/// carries `int_w`'s `i64`. `exceptiontransform.py` `transform_completely`
+/// puts that `T` on the returnblock inputarg as well (`call.py`
+/// `getcalldescr` needs RESULT == FUNC.RESULT).
+#[test]
+fn getindex_w_index_returnblock_is_the_int_payload() {
+    use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg};
+    let path = "pyre_interpreter::baseobjspace::getindex_w_index";
+    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower: {e}"));
+    let return_slot = &graph.blocks[graph.returnblock.0].inputargs[0];
+    assert_eq!(
+        FunctionGraph::concretetype_of(return_slot),
+        ConcreteType::Signed,
+        "returnblock inputarg is the int payload, not the Result shell"
+    );
+    let mut return_edges = 0usize;
+    for block in &graph.blocks {
+        for link in &block.exits {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            return_edges += 1;
+            assert_eq!(link.args.len(), 1, "scalar return has one arg");
+            let LinkArg::Value(var) = &link.args[0] else {
+                panic!("return arg is a value");
+            };
+            assert_eq!(
+                FunctionGraph::concretetype_of(var),
+                ConcreteType::Signed,
+                "link into returnblock carries the int payload"
+            );
+        }
+    }
+    assert_eq!(return_edges, 1, "{path} has one return edge");
+}
+
 /// `eval_loop` uses `decode_instruction_forward(code, pc)?`. The callee's
 /// error is `BytecodeCorruption` and the function returns `PyError` through
 /// `impl From<BytecodeCorruption> for PyError`. `FromResidual::from_residual`

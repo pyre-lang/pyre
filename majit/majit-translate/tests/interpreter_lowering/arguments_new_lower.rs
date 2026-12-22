@@ -157,13 +157,37 @@ fn arguments_new_option_vec_map_join_is_signed() {
                 _ => None,
             })
             .collect();
+        // argument.py `Arguments.__init__`: `self.arguments_w = args_w`
+        // (and the keywords lists). `Arguments::new` takes owned `Vec`s
+        // and stores them; it does not call `copy_object_slice`.
         assert!(
-            !copy_calls.is_empty(),
-            "Arguments::new calls copy_object_slice after map rewrite"
+            copy_calls.is_empty(),
+            "Arguments::new does not call copy_object_slice; argument.py Arguments.__init__ assigns the lists"
+        );
+        let stored_lists: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. }
+                    if field.name.contains("arguments_w")
+                        || field.name.contains("keywords_w")
+                        || field.name.contains("keyword_names_w") =>
+                {
+                    Some(field.name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            stored_lists.iter().any(|name| name.contains("arguments_w")),
+            "Arguments::new stores args_w into arguments_w; argument.py Arguments.__init__; got {stored_lists:?}"
         );
         assert!(
-            copy_calls.iter().all(|(resolved, _)| resolved.is_some()),
-            "fn-item Call stamps FunDecl identity; got {copy_calls:?}"
+            stored_lists
+                .iter()
+                .any(|name| name.contains("keywords_w") || name.contains("keyword_names_w")),
+            "Arguments::new stores keywords into keywords_w; argument.py Arguments.__init__; got {stored_lists:?}"
         );
     });
 }

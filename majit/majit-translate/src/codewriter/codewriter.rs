@@ -704,6 +704,12 @@ impl CodeWriter {
         callcontrol.setup_vrefinfo(vrefinfo);
     }
 
+    /// Drop the two-phase annotator/rtyper session once every pending graph
+    /// has been drained into JitCodes.
+    pub fn release_real_rtyper_registry(&self) {
+        *self.real_rtyper_registry.borrow_mut() = None;
+    }
+
     /// Get-or-build the program-wide `CallRegistry` for the
     /// MAJIT_RTYPER dual-gate.  Builds once per CodeWriter run and
     /// caches; subsequent calls reuse the same `Rc`.  The registry
@@ -943,6 +949,7 @@ impl CodeWriter {
             &subjects,
             callcontrol.function_graphs(),
             callcontrol.builtin_wrapper_indirect_graphs(),
+            callcontrol.builtin_fastfunc_2_indirect_graphs(),
             &portals,
             callcontrol.bfs_entry_roots(),
         );
@@ -2253,6 +2260,10 @@ impl CodeWriter {
                     }
                 }
                 spine_b_general_routed += 1;
+                if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
+                    let canonical = callcontrol.function_graphs().canonical_path(&path);
+                    registry.two_phase().subjects.remove(&canonical);
+                }
                 continue;
             }
             let Some(graph) = callcontrol
@@ -2304,6 +2315,10 @@ impl CodeWriter {
                 if jd.portal_graph == path {
                     jitcode.set_jitdriver_sd(jd.index);
                 }
+            }
+            if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
+                let canonical = callcontrol.function_graphs().canonical_path(&path);
+                registry.two_phase().subjects.remove(&canonical);
             }
         }
         if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
@@ -3300,16 +3315,36 @@ fn opname_spine_defer_reason_in_graph(
                                     crate::codewriter::jtransform_opname::callpath_from_func_name(
                                         &func._name,
                                     );
-                                let p_target = crate::model::CallTarget::from_call_path(&p);
-                                let stripped_known =
+                                let stripped_path =
                                     crate::local_crates::strip_alias_crate_prefix(&p.segments)
-                                        .map(crate::parse::CallPath::from_segments)
-                                        .is_some_and(|sp| {
-                                            let st = crate::model::CallTarget::from_call_path(&sp);
-                                            callcontrol.has_function_graph(&sp)
-                                                || callcontrol.lookup_function_fnaddr(&sp).is_some()
-                                                || callcontrol.get_oopspec(&st).is_some()
-                                        });
+                                        .map(crate::parse::CallPath::from_segments);
+                                let ad_only_candidate =
+                                    |candidate: &crate::parse::CallPath| -> bool {
+                                        !callcontrol.is_candidate(candidate)
+                                            && callcontrol.is_candidate(
+                                                &crate::codewriter::call::access_directly_path(
+                                                    candidate,
+                                                ),
+                                            )
+                                    };
+                                if ad_only_candidate(&p)
+                                    || stripped_path.as_ref().is_some_and(ad_only_candidate)
+                                {
+                                    if spine_b_defer_detail_enabled() {
+                                        eprintln!(
+                                            "[SPINE_B_DEFER_DETAIL] access_directly_callee_not_specialized\t{}",
+                                            func._name,
+                                        );
+                                    }
+                                    return Some("access_directly_callee_not_specialized");
+                                }
+                                let p_target = crate::model::CallTarget::from_call_path(&p);
+                                let stripped_known = stripped_path.is_some_and(|sp| {
+                                    let st = crate::model::CallTarget::from_call_path(&sp);
+                                    callcontrol.has_function_graph(&sp)
+                                        || callcontrol.lookup_function_fnaddr(&sp).is_some()
+                                        || callcontrol.get_oopspec(&st).is_some()
+                                });
                                 if !callcontrol.has_function_graph(&p)
                                     && callcontrol.lookup_function_fnaddr(&p).is_none()
                                     && callcontrol.get_oopspec(&p_target).is_none()
@@ -6592,6 +6627,94 @@ mod opname_spine_prejit_tests {
             &bk,
             &CallPath::from_segments(["test", "quasi_intervening_call"]),
             &cc,
+        );
+    }
+
+    #[test]
+    fn opname_spine_defers_access_directly_callee_not_specialized() {
+        use crate::flowspace::model::{
+            Block as FBlock, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, Link,
+            SpaceOperation as FOp, Variable as FVar,
+        };
+        use crate::model::{ConcreteType, FunctionGraph as LegacyGraph, OpKind, ValueType};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            FuncType, LowLevelType, functionptr_for_graph_with_type,
+        };
+
+        let mut cc = CallControl::new();
+        let regular_path =
+            crate::parse::CallPath::from_segments(["pyframe", "PyFrame", "getname_u"]);
+        let ad_path = crate::codewriter::call::access_directly_path(&regular_path);
+        let mk_legacy = |name: &str| {
+            let mut g = LegacyGraph::new(name);
+            let p0 = g.alloc_value_var_with_type(ConcreteType::Signed);
+            g.push_op_with_result_var(
+                g.startblock,
+                OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                p0,
+            );
+            g.return_type = Some("i64".into());
+            g
+        };
+        cc.register_function_graph(regular_path, mk_legacy("getname_u"));
+        cc.register_function_graph(ad_path.clone(), mk_legacy("getname_u__AccessDirect_None"));
+        // Only the AccessDirect specialization is a BFS candidate, mirroring
+        // PyFrame::getname_u when called by load_global_value__AccessDirect_None.
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_helper_graphs(&mut policy, &[ad_path]);
+
+        let callee_start = FBlock::shared(vec![]);
+        let callee_fg = FlowGraph::new("pyframe::PyFrame::getname_u", callee_start);
+        let callee_fg_rc = std::rc::Rc::new(std::cell::RefCell::new(callee_fg));
+        let fptr = functionptr_for_graph_with_type(
+            &callee_fg_rc,
+            FuncType {
+                args: vec![LowLevelType::Signed],
+                result: LowLevelType::Signed,
+            },
+        );
+        let fptr_ty = LowLevelType::Ptr(Box::new(fptr._TYPE.clone()));
+        let fn_const = Constant::with_concretetype(ConstValue::LLPtr(Box::new(fptr)), fptr_ty);
+        let arg = FVar::named("idx");
+        arg.set_concretetype(Some(LowLevelType::Signed));
+        let res = FVar::named("res");
+        res.set_concretetype(Some(LowLevelType::Signed));
+
+        let start = FBlock::shared(vec![Hlvalue::Variable(arg.clone())]);
+        start.borrow_mut().operations.push(FOp::new(
+            "direct_call",
+            vec![Hlvalue::Constant(fn_const), Hlvalue::Variable(arg)],
+            Hlvalue::Variable(res.clone()),
+        ));
+        let caller_fg =
+            FlowGraph::with_return_var("caller", start.clone(), Hlvalue::Variable(res.clone()));
+        start.borrow_mut().exits.push(
+            Link::new(
+                vec![Hlvalue::Variable(res)],
+                Some(caller_fg.returnblock.clone()),
+                None,
+            )
+            .into_ref(),
+        );
+
+        let config = GraphTransformConfig::default();
+        let subject_paths = indexmap::IndexMap::new();
+        let mut seen_helpers = std::collections::HashSet::new();
+        assert_eq!(
+            super::opname_spine_defer_reason_in_graph(
+                &caller_fg,
+                &cc,
+                &config,
+                None,
+                &subject_paths,
+                &mut seen_helpers,
+            ),
+            Some("access_directly_callee_not_specialized"),
         );
     }
 }

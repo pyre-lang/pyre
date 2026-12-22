@@ -85,9 +85,16 @@ CLASS_SUBJECT = re.compile(
 # spelling that matched no event at all.
 GATE_SUMMARY = re.compile(r"^  " + re.escape(GATE) + r"$", re.M)
 
-# The `_{hash:016x}` suffix `clause_spec.spec_leaf` appends to a
-# specialized graph's name.
-SPEC_DIGEST = re.compile(r"_[0-9a-f]{16}$")
+# `clause_spec.spec_leaf` names `{leaf}__spec_{readable}_{hash}` or
+# `{leaf}__spec_{hash}`. An AccessDirect copy appends
+# `__AccessDirect_<word>`, so the digest is not always at end-of-string.
+# The stem keeps `{leaf}__spec` and that suffix: a readable type leaf
+# (`FunctionDesc.cachedgraph` nameof) pairs with a hash-only copy, and
+# an unspecialized name does not share that stem.
+SPEC_MARKER = re.compile(
+    r"__spec_(?:[A-Za-z_][A-Za-z0-9_]{0,47}_)?[0-9a-f]{16}"
+    r"(?=(?:__AccessDirect_[A-Za-z0-9_]+)?$)"
+)
 
 
 def corpus_key() -> tuple[str, list[str]]:
@@ -288,11 +295,15 @@ def spec_stem(name: str) -> str:
     """Digest-less stem of a specialized graph name.
 
     `clause_spec.spec_leaf` ends a specialized graph with an FNV-1a
-    digest of the spelled trait refs and types. A corpus move that
-    respells one mints a new digest for the same `{leaf}__spec_{readable}`
-    copy; the stem is that shared prefix.
+    digest of the spelled trait refs and types, optionally after a
+    readable type leaf (`FunctionDesc.cachedgraph` nameof). An
+    AccessDirect copy appends `__AccessDirect_<word>` after that
+    digest, so the digest is not always at end-of-string. The stem
+    keeps `{leaf}__spec` and that AccessDirect suffix so
+    `__spec_{readable}_{hash}` and `__spec_{hash}` pair, while an
+    unspecialized name stays a different stem.
     """
-    return SPEC_DIGEST.sub("", name)
+    return SPEC_MARKER.sub("__spec", name)
 
 
 def diff_skip_subjects(

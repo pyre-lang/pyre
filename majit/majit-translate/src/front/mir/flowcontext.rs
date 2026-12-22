@@ -215,6 +215,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Live translation layout table. Empty in unit tests that call
     /// [`Lowering::new`] directly.
     pub(in crate::front::mir) struct_layouts: crate::codewriter::call::StructLayoutTable,
+    /// Inlined variant-payload records (`expand_inline_field`). Empty
+    /// until `lower_unstructured_with_static_addrs_and_attrs` assigns
+    /// the caller's table; nested BindingGraphCache reflow reads it.
+    pub(in crate::front::mir) inline_variant_fields: &'a [InlineVariantField],
     /// Harvested `_alloc_flavor_ = raw` structs. `get_type_flag` banks a
     /// pointer to one as an unsigned int word (`descr.py get_type_flag`).
     pub(in crate::front::mir) raw_alloc_flavor_structs: std::collections::HashSet<String>,
@@ -859,6 +863,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `new` wrote. A `cast_int_to_ptr` of that read would take the integer
     /// bank, which does not hold the reference.
     pub(in crate::front::mir) guard_word_vars: std::collections::HashSet<Variable>,
+    /// Enum tag sites whose native header provenance can become visible only
+    /// after SSI edges close (`InteriorPtrRepr` through a tuple/phi).
+    pub(in crate::front::mir) native_header_tag_sites: Vec<(Variable, TyRef)>,
     /// Arrays that received a [`Self::pointer_word_vars`] store. A later
     /// `getitem` is that same word, not the wrapper's inner integer.
     pub(in crate::front::mir) pointer_word_arrays: std::collections::HashSet<Variable>,
@@ -2853,6 +2860,7 @@ impl<'a> Lowering<'a> {
             llbc,
             struct_fields,
             struct_layouts: Default::default(),
+            inline_variant_fields: &[],
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
             specialize_memo,
@@ -3026,6 +3034,7 @@ impl<'a> Lowering<'a> {
             raw_address_uint_src: std::collections::HashMap::new(),
             pointer_word_vars: std::collections::HashSet::new(),
             guard_word_vars: std::collections::HashSet::new(),
+            native_header_tag_sites: Vec::new(),
             refcell_payload_vars: Vec::new(),
             pointer_word_arrays: std::collections::HashSet::new(),
             unsize_vtable_impl: std::collections::HashMap::new(),
@@ -4430,6 +4439,7 @@ impl<'a> Lowering<'a> {
                         )));
                     }
                 }
+                self.graph.inherit_inputarg_concretetypes(tgt, &outputargs);
                 self.graph.block_mut(bb_id).exits[idx].args = outputargs;
             }
         }

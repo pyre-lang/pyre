@@ -9,6 +9,7 @@
 mod common;
 
 mod alloc_instance_object;
+mod arguments_new_gc_vec_field;
 mod arguments_new_lower;
 mod calldescr_kinds_mir;
 mod clause_specialize;
@@ -27,6 +28,10 @@ mod rdict_len_field;
 mod residual_dunder_arg_slots;
 mod result_exc_lowering;
 mod root_bracket_foreign_effects;
+mod shared_opcode_pop_n;
+mod textio_pending_bytes_as_mut;
+mod textio_pending_bytes_is_none;
+mod trace_operr_as_mut;
 mod trait_assoc_type_bank;
 mod trait_const_mir;
 mod unicode_error_codewriter;

@@ -191,6 +191,7 @@ mod trace_opcode;
 pub mod extend_state;
 pub mod filter_state;
 pub mod genentry_state;
+pub mod sortkey_state;
 pub mod tuplehash_state;
 #[cfg(test)]
 mod ullbc_semantic;

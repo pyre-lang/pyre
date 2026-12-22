@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, LazyLock, Once, OnceLock};
 
-use majit_ir::{DescrRef, ExtraEffect};
-use majit_jitcode::artifacts::CompiledJitDriver;
+use majit_ir::{DescrRef, ExtraEffect, GcRef, Type, Value};
+pub(crate) use majit_jitcode::artifacts::CompiledJitDriver;
 use majit_jitcode::jitcode::{BhDescr, DescrTable, JitCode};
 
 #[cfg(test)]
@@ -771,6 +771,208 @@ pub fn portal_jitcode_for_key(key: &str) -> Option<Arc<JitCode>> {
 pub fn portal_mainjitcode_for_key(key: &str) -> Option<Arc<majit_metainterp::jitcode::JitCode>> {
     let idx = compute_portal_jitcode_index_for_key(key)?;
     get_runtime_jitcode_by_index(idx)
+}
+
+/// Compiled driver metadata for the portal graph with canonical key `key`.
+///
+/// `warmspot.py` `split_graph_and_record_jitdriver` / `make_args_specification`
+/// keep one `JitDriverStaticData` per portal; this is that record after
+/// codewriting.
+pub fn compiled_jit_driver_for_key(key: &str) -> Option<&'static CompiledJitDriver> {
+    COMPILED_JIT_DRIVERS
+        .iter()
+        .find(|driver| driver.portal.canonical_key() == key)
+}
+
+fn required_red_marker_positions<'a>(driver: &'a CompiledJitDriver, key: &str) -> &'a [u32] {
+    driver
+        .red_marker_positions
+        .as_deref()
+        .unwrap_or_else(|| panic!("compiled JIT driver `{key}` requires red_marker_positions"))
+}
+
+/// `red_marker_positions` of `driver`. The canonical key is built only if
+/// the field is missing (the panic in [`required_red_marker_positions`]).
+fn red_marker_positions_of(driver: &CompiledJitDriver) -> &[u32] {
+    match driver.red_marker_positions.as_deref() {
+        Some(positions) => positions,
+        None => required_red_marker_positions(driver, &driver.portal.canonical_key()),
+    }
+}
+
+/// Marker-operand items in rewritten merge-point red order.
+///
+/// Linear scan: a driver has at most four reds. The marker's explicit red
+/// operands are this port's declaration of which live variable is which;
+/// `jtransform.py` `autodetect_jit_markers_redvars` / `warmspot.py`
+/// `make_args_specification` consume the rewritten list, and
+/// `red_marker_positions[i]` is the marker index of recorded slot `i`.
+/// An operand that no slot names is not seeded. Requires `Some` on the
+/// compiled driver: a portal whose reds are not marker operands does not
+/// seed through this helper.
+fn permute_marker_reds_slots<'a, T>(
+    driver: &'a CompiledJitDriver,
+    marker_order: &'a [T],
+) -> impl Iterator<Item = &'a T> + 'a {
+    let positions = red_marker_positions_of(driver);
+    assert_eq!(
+        positions.len(),
+        driver.red_args_types.len(),
+        "compiled JIT driver `{}` red_marker_positions/types length",
+        driver.portal.canonical_key()
+    );
+    positions.iter().map(move |&k| {
+        marker_order.get(k as usize).unwrap_or_else(|| {
+            panic!(
+                "compiled JIT driver `{}` marker position {k} is out of range (marker len {})",
+                driver.portal.canonical_key(),
+                marker_order.len()
+            )
+        })
+    })
+}
+
+/// [`permute_marker_reds_on`] into a caller-owned buffer.
+pub fn permute_marker_reds_into<T: Copy>(driver: &CompiledJitDriver, marker: &[T], out: &mut [T]) {
+    let n = red_marker_positions_of(driver).len();
+    assert_eq!(
+        out.len(),
+        n,
+        "compiled JIT driver `{}` permute dest length, got {}",
+        driver.portal.canonical_key(),
+        out.len()
+    );
+    for (slot, item) in permute_marker_reds_slots(driver, marker).enumerate() {
+        out[slot] = *item;
+    }
+}
+
+/// Select and permute a marker-operand-order slice into rewritten merge-point
+/// red order.
+pub fn permute_marker_reds_on<T: Clone>(driver: &CompiledJitDriver, marker_order: &[T]) -> Vec<T> {
+    permute_marker_reds_slots(driver, marker_order)
+        .cloned()
+        .collect()
+}
+
+/// Look up the compiled driver by portal key, then [`permute_marker_reds_on`].
+pub fn permute_marker_reds<T: Clone>(key: &str, marker_order: &[T]) -> Vec<T> {
+    let driver = compiled_jit_driver_for_key(key)
+        .unwrap_or_else(|| panic!("missing compiled JIT driver `{key}`"));
+    permute_marker_reds_on(driver, marker_order)
+}
+
+/// Inverse of [`permute_marker_reds_on`]: recorded-order values back into
+/// marker-operand order. `red_marker_positions` is injective; an undetected
+/// operand (dead across the merge point) is `None`.
+pub fn marker_reds_from_recorded_on<T: Clone>(
+    driver: &CompiledJitDriver,
+    recorded: &[T],
+) -> Vec<Option<T>> {
+    let positions = red_marker_positions_of(driver);
+    let n = positions.len();
+    assert_eq!(
+        recorded.len(),
+        n,
+        "compiled JIT driver `{}` recorded red count, got {}",
+        driver.portal.canonical_key(),
+        recorded.len()
+    );
+    let bound = positions.iter().map(|&k| k as usize + 1).max().unwrap_or(0);
+    let mut out: Vec<Option<T>> = vec![None; bound];
+    for (slot, &k) in positions.iter().enumerate() {
+        let idx = k as usize;
+        assert!(
+            out[idx].is_none(),
+            "compiled JIT driver `{}` red_marker_positions is not injective: {:?}",
+            driver.portal.canonical_key(),
+            positions
+        );
+        out[idx] = Some(recorded[slot].clone());
+    }
+    out
+}
+
+/// Inverse of [`permute_marker_reds`]: recorded-order values back into
+/// marker-operand order. `red_marker_positions` is injective; an undetected
+/// operand (dead across the merge point) is `None`.
+pub fn marker_reds_from_recorded<T: Clone>(key: &str, recorded: &[T]) -> Vec<Option<T>> {
+    let driver = compiled_jit_driver_for_key(key)
+        .unwrap_or_else(|| panic!("missing compiled JIT driver `{key}`"));
+    marker_reds_from_recorded_on(driver, recorded)
+}
+
+/// `unspecialize_value` word of one recorded red.
+pub fn red_value_word(value: &Value) -> i64 {
+    match value {
+        Value::Int(v) => *v,
+        Value::Ref(gc) => gc.0 as i64,
+        Value::Float(f) => f.to_bits() as i64,
+        Value::Void => 0,
+    }
+}
+
+/// Generated `(name, type)` pairs in rewritten merge-point red order.
+///
+/// `marker_reds` is the state module's one declaration, in marker-operand
+/// order; the helper permutes it through `red_marker_positions`.
+pub fn compiled_reds(key: &str, marker_reds: &[(&'static str, Type)]) -> Vec<(&'static str, Type)> {
+    let permuted = permute_marker_reds(key, marker_reds);
+    let driver = compiled_jit_driver_for_key(key)
+        .unwrap_or_else(|| panic!("missing compiled JIT driver `{key}`"));
+    let types: Vec<Type> = permuted.iter().map(|(_, ty)| *ty).collect();
+    assert_eq!(
+        types, driver.red_args_types,
+        "compiled JIT driver `{key}` marker red types after permute"
+    );
+    permuted
+}
+
+/// Rebuild red live values from I/R kind banks in rewritten list order.
+///
+/// `ContinueRunningNormally` carries I/R/F banks (`jitexc.py`); walking
+/// `red_args_types` pulls each bank in the same order `make_args_specification`
+/// flattened the marker list.
+pub fn compiled_red_values_from_kind_banks_on(
+    driver: &CompiledJitDriver,
+    ints: &[i64],
+    refs: &[i64],
+) -> Vec<Value> {
+    assert_eq!(
+        red_marker_positions_of(driver).len(),
+        driver.red_args_types.len()
+    );
+    let mut int_i = 0usize;
+    let mut ref_i = 0usize;
+    driver
+        .red_args_types
+        .iter()
+        .map(|ty| match ty {
+            Type::Int => {
+                let value = ints.get(int_i).copied().unwrap_or(0);
+                int_i += 1;
+                Value::Int(value)
+            }
+            Type::Ref => {
+                let value = refs.get(ref_i).copied().unwrap_or(0);
+                ref_i += 1;
+                Value::Ref(GcRef(value as usize))
+            }
+            Type::Float => panic!(
+                "compiled JIT driver `{}` has a float red",
+                driver.portal.canonical_key()
+            ),
+            Type::Void => Value::Void,
+        })
+        .collect()
+}
+
+/// Look up the compiled driver by portal key, then
+/// [`compiled_red_values_from_kind_banks_on`].
+pub fn compiled_red_values_from_kind_banks(key: &str, ints: &[i64], refs: &[i64]) -> Vec<Value> {
+    let driver = compiled_jit_driver_for_key(key)
+        .unwrap_or_else(|| panic!("missing compiled JIT driver `{key}`"));
+    compiled_red_values_from_kind_banks_on(driver, ints, refs)
 }
 
 // Cached index of the charon-extracted `w_list_append` body within
@@ -3318,17 +3520,13 @@ pub fn build_pyre_production_bh_builder() -> majit_metainterp::blackhole::Blackh
     // `descr_at`. Guard-failure resume and FBW abort walk `inline_call`.
     install_global_build_descr_pool();
     // `setup_insns(asm.insns)`: keys the production builder already pins at
-    // `BC_*` may still appear in this build's `asm.insns`. Overlaying the
-    // emitted byte is a no-op when it matches; a mismatch is the overlay
+    // `BC_*` in `wellknown_bh_insns()` (`recursive_call_*`,
+    // `record_quasiimmut_field/idd`) may still appear in this build's
+    // `asm.insns`; overlaying the emitted byte is a no-op when it matches.
+    // `getfield_raw_r/id>r` is still overlay-only. A mismatch is the overlay
     // assert in `INSNS_OPNAME_TO_BYTE`. `int_isvirtual/i>i` is already in
     // the curated list; keep it here so a build that emitted it before the
-    // pin still binds.
-    // `getfield_raw_r/id>r` has no `BC_*` (`assembler.py setdefault`);
-    // `wire_bhimpl_handlers` binds `handler_getfield_raw_r`
-    // (`blackhole.py bhimpl_getfield_raw_r`).
-    // `record_quasiimmut_field/idd` is the headerless twin of `/rdd`
-    // (int-bank base, same no-op skip).
-    // `_get_adapted_tick_counter` (`interp_jit.py`) emits
+    // pin still binds. `_get_adapted_tick_counter` (`interp_jit.py`) emits
     // `current_trace_length/>i`; no BC_* pin, assembler get_opnum.
     const DYNAMIC_INSN_KEYS: &[&str] = &[
         "recursive_call_i/iIRFIRF>i",
@@ -6206,6 +6404,79 @@ mod tests {
         );
     }
 
+    /// `Arguments::new` tuple of boxed `Option<Vec>` items is `setfield_gc_r`
+    /// (`rtuple.py` `TUPLE_TYPE`), not `abort/` from a raw-owner Ref store.
+    #[test]
+    fn arguments_new_built_jitcode_has_no_abort_instruction() {
+        let mut found = Vec::new();
+        for (i, path) in jitcode_index().paths.iter().enumerate() {
+            let Some(path) = path.as_ref() else {
+                continue;
+            };
+            let key = path.canonical_key();
+            let hit = key == "argument::Arguments::new"
+                || key.ends_with("::argument::Arguments::new")
+                || key.contains("argument::<Impl>::new")
+                || key.ends_with("::argument::new");
+            if !hit {
+                continue;
+            }
+            found.push((key, get_jitcode_by_index(i).expect("index resolves")));
+        }
+        assert!(
+            !found.is_empty(),
+            "expected JitCode for argument::Arguments::new"
+        );
+        for (path, jc) in &found {
+            let starts = jc
+                .startpoints
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path} must be assembled"));
+            for &pc in starts {
+                let op = decode_op_at(&jc.code, pc)
+                    .unwrap_or_else(|| panic!("{path} startpoint {pc} must decode"));
+                assert_ne!(
+                    op.opname, "abort",
+                    "{path} startpoint {pc} is abort opcode {}",
+                    op.key
+                );
+            }
+            let ops: Vec<_> = decoded_ops(&jc.code).collect();
+            let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
+            assert!(
+                ops.iter().any(|op| op.key.starts_with("new/d>r")),
+                "{path} must contain new/d>r; ops={keys:?}"
+            );
+            // The first `new` may be a tagged two-word `Option<*mut T>`
+            // (`option_of_thin_raw_ptr_spelling`): two `setfield_gc_i`.
+            // Boxed `Option<Vec>` tuple items stay `setfield_gc_r`
+            // (`rtuple.py` `TUPLE_TYPE`).
+            assert!(
+                ops.windows(2)
+                    .any(|w| { w[0].opname == "setfield_gc_r" && w[1].opname == "setfield_gc_r" }),
+                "{path} boxed Option<Vec> tuple items must be setfield_gc_r; ops={keys:?}"
+            );
+        }
+        let mut plain = 0usize;
+        let mut total = 0usize;
+        let mut n_codes = 0usize;
+        for i in 0..jitcode_count() {
+            let Some(jc) = get_jitcode_by_index(i) else {
+                continue;
+            };
+            n_codes += 1;
+            for op in decoded_ops(&jc.code) {
+                if op.opname == "abort" {
+                    total += 1;
+                    if op.key == "abort/" {
+                        plain += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("abort census: {plain} plain / {total} total across {n_codes} JitCodes");
+    }
+
     #[test]
     fn pathed_tables_are_sorted_with_unique_keys() {
         for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
@@ -7566,10 +7837,11 @@ mod tests {
     /// set, so absence from it is not by itself proof that no jitcode carries
     /// the byte.
     ///
-    /// `record_quasiimmut_field/rdd` and `/idd` are registered.
-    /// `jtransform.py rewrite_op_getfield` emits `/rdd` for a GC owner
-    /// and `/idd` for a headerless raw owner (`getfield_raw_*` int-bank
-    /// base). `handler_record_quasiimmut_field` is the no-op step.
+    /// `record_quasiimmut_field/rdd` is emitted for a GC owner
+    /// (`jtransform.py rewrite_op_getfield`). `/idd` left this list when
+    /// jitcode `gil_ready_word` assembled the raw `GilReadyState.gil_ready`
+    /// read (`history.py getkind` of a non-GC ptr is int;
+    /// `bhimpl_record_quasiimmut_field` is the same no-op skip).
     #[test]
     fn production_bh_builder_overlay_only_gap_snapshot() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -8181,5 +8453,228 @@ mod tests {
             majit_metainterp::blackhole::BhReturnType::Ref,
             "ref_return must set return_type = Ref",
         );
+    }
+
+    /// Portal rewrite is the only red ABI: `jtransform.py`
+    /// `autodetect_jit_markers_redvars` produces the list, `warmspot.py`
+    /// `make_args_specification` / `split_graph_and_record_jitdriver`
+    /// consume it. The marker's explicit red operands declare which live
+    /// variable is which; `red_marker_positions` is `Some` injective map
+    /// detected-slot → marker-operand index when every detected red is a
+    /// marker operand, and `None` when at least one detected red is not.
+    #[test]
+    fn compiled_driver_red_layout_matches_portal_banks_and_runtime_seeders() {
+        use crate::extend_state::LIST_EXTEND_PORTAL_KEY;
+        use crate::filter_state::FILTER_PORTAL_KEY;
+        use crate::genentry_state::GENENTRY_PORTAL_KEY;
+        use crate::pypyjit_driver_layout::PYPYJIT_PORTAL_KEY;
+        use crate::sortkey_state::{
+            SORTKEY_MARKER_REDS, SORTKEY_PORTAL_KEY, SortkeyJitState, sortkey_live_values,
+        };
+        use crate::state::PyreJitState;
+        use crate::tuplehash_state::{
+            TUPLEHASH_MARKER_REDS, TUPLEHASH_PORTAL_KEY, TupleHashJitState, tuple_hash_live_values,
+        };
+        use crate::unpack_into_state::UNPACK_INTO_PORTAL_KEY;
+        use crate::unpack_state::UnpackJitState;
+        use majit_ir::{GcRef, Type, Value};
+        use majit_metainterp::decode_jit_merge_point_banks;
+        use pyre_object::PyObjectRef;
+
+        fn flattened_red_kinds(banks: &majit_metainterp::MergePointBanks) -> Vec<Type> {
+            let mut kinds = Vec::new();
+            kinds.extend(std::iter::repeat(Type::Int).take(banks.red_i.len()));
+            kinds.extend(std::iter::repeat(Type::Ref).take(banks.red_r.len()));
+            kinds.extend(std::iter::repeat(Type::Float).take(banks.red_f.len()));
+            kinds
+        }
+
+        fn is_identity(positions: &[u32]) -> bool {
+            positions.iter().enumerate().all(|(i, k)| *k as usize == i)
+        }
+
+        fn assert_injective_kinds(
+            key: &str,
+            positions: &[u32],
+            types: &[Type],
+            declared: &[(&str, Type)],
+        ) {
+            assert_eq!(
+                positions.len(),
+                types.len(),
+                "`{key}` red_marker_positions/types length"
+            );
+            let mut seen = vec![false; declared.len()];
+            for (slot, &kpos) in positions.iter().enumerate() {
+                let idx = kpos as usize;
+                assert!(
+                    idx < declared.len() && !seen[idx],
+                    "`{key}` red_marker_positions is not injective into 0..{}: {:?}",
+                    declared.len(),
+                    positions
+                );
+                seen[idx] = true;
+                assert_eq!(
+                    declared[idx].1, types[slot],
+                    "`{key}` marker operand {idx} kind vs recorded slot {slot}"
+                );
+            }
+        }
+
+        let keys: Vec<String> = COMPILED_JIT_DRIVERS
+            .iter()
+            .map(|driver| driver.portal.canonical_key())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            8,
+            "eight configured drivers (jd0-jd7), got {keys:?}"
+        );
+
+        for driver in COMPILED_JIT_DRIVERS.iter() {
+            let key = driver.portal.canonical_key();
+            let portal = portal_jitcode_for_key(&key)
+                .unwrap_or_else(|| panic!("portal jitcode for `{key}`"));
+            let merge_points: Vec<_> = decoded_ops(&portal.code)
+                .filter(|op| op.opname == "jit_merge_point")
+                .collect();
+            assert_eq!(
+                merge_points.len(),
+                1,
+                "`{key}` portal must have one jit_merge_point"
+            );
+            let banks = decode_jit_merge_point_banks(&portal.code, merge_points[0].pc);
+            assert_eq!(
+                flattened_red_kinds(&banks),
+                driver.red_args_types,
+                "`{key}` merge-point I/R/F kinds vs red_args_types"
+            );
+
+            let descriptor = match key.as_str() {
+                k if k == PYPYJIT_PORTAL_KEY => PyreJitState::pypyjit_driver_descriptor(),
+                "baseobjspace::unpackiterable_portal" => {
+                    UnpackJitState::unpackiterable_driver_descriptor()
+                }
+                k if k == GENENTRY_PORTAL_KEY => PyreJitState::generatorentry_driver_descriptor(),
+                k if k == TUPLEHASH_PORTAL_KEY => TupleHashJitState::tuple_hash_driver_descriptor(),
+                k if k == LIST_EXTEND_PORTAL_KEY => {
+                    crate::extend_state::ExtendJitState::list_extend_driver_descriptor()
+                }
+                k if k == FILTER_PORTAL_KEY => {
+                    crate::filter_state::FilterJitState::filter_driver_descriptor()
+                }
+                k if k == UNPACK_INTO_PORTAL_KEY => {
+                    crate::unpack_into_state::UnpackIntoJitState::unpack_into_driver_descriptor()
+                }
+                k if k == SORTKEY_PORTAL_KEY => SortkeyJitState::sortkey_driver_descriptor(),
+                other => panic!("unexpected compiled driver `{other}`"),
+            };
+            let runtime_types: Vec<Type> = descriptor.reds().iter().map(|var| var.tp).collect();
+            assert_eq!(
+                runtime_types, driver.red_args_types,
+                "`{key}` descriptor.reds() types vs recorded"
+            );
+
+            match key.as_str() {
+                k if k == PYPYJIT_PORTAL_KEY => {
+                    let positions = driver
+                        .red_marker_positions
+                        .as_ref()
+                        .expect("jd0 explicit reds store Some(identity)");
+                    assert!(
+                        is_identity(positions),
+                        "jd0 explicit reds are the identity, got {:?}",
+                        driver.red_marker_positions
+                    );
+                    assert_eq!(positions.len(), driver.red_args_types.len());
+                }
+                k if k == GENENTRY_PORTAL_KEY => {
+                    let positions = driver
+                        .red_marker_positions
+                        .as_ref()
+                        .expect("jd2 explicit reds store Some(identity)");
+                    assert!(
+                        is_identity(positions),
+                        "jd2 explicit reds are the identity, got {:?}",
+                        driver.red_marker_positions
+                    );
+                    assert_eq!(positions.len(), driver.red_args_types.len());
+                }
+                "baseobjspace::unpackiterable_portal" => {
+                    assert!(
+                        driver.red_marker_positions.is_none(),
+                        "jd1 reds are portal locals, not marker operands, got {:?}",
+                        driver.red_marker_positions
+                    );
+                }
+                k if k == TUPLEHASH_PORTAL_KEY => {
+                    let positions = driver
+                        .red_marker_positions
+                        .as_ref()
+                        .expect("jd3 requires red_marker_positions");
+                    assert_injective_kinds(
+                        &key,
+                        positions,
+                        &driver.red_args_types,
+                        &TUPLEHASH_MARKER_REDS,
+                    );
+                    const LEN: i64 = 11;
+                    const ACC: i64 = 22;
+                    const I: i64 = 33;
+                    let obj = 0x44 as PyObjectRef;
+                    let live = tuple_hash_live_values(LEN, ACC, I, obj);
+                    assert_eq!(live.len(), positions.len());
+                    let marker = [
+                        Value::Ref(GcRef(obj as usize)),
+                        Value::Int(LEN),
+                        Value::Int(ACC),
+                        Value::Int(I),
+                    ];
+                    for (slot, &kpos) in positions.iter().enumerate() {
+                        assert_eq!(live[slot], marker[kpos as usize]);
+                    }
+                }
+                k if k == SORTKEY_PORTAL_KEY => {
+                    let positions = driver
+                        .red_marker_positions
+                        .as_ref()
+                        .expect("jd7 requires red_marker_positions");
+                    assert_injective_kinds(
+                        &key,
+                        positions,
+                        &driver.red_args_types,
+                        &SORTKEY_MARKER_REDS,
+                    );
+                    let list_w = 0x100 as PyObjectRef;
+                    let w_callable = 0x300 as PyObjectRef;
+                    let live = sortkey_live_values(0, list_w, w_callable);
+                    assert_eq!(live.len(), positions.len());
+                    let marker = [
+                        Value::Int(0),
+                        Value::Ref(GcRef(list_w as usize)),
+                        Value::Ref(GcRef(w_callable as usize)),
+                    ];
+                    for (slot, &kpos) in positions.iter().enumerate() {
+                        assert_eq!(live[slot], marker[kpos as usize]);
+                    }
+                }
+                k if k == LIST_EXTEND_PORTAL_KEY
+                    || k == FILTER_PORTAL_KEY
+                    || k == UNPACK_INTO_PORTAL_KEY =>
+                {
+                    let positions = driver
+                        .red_marker_positions
+                        .as_ref()
+                        .expect("`{key}` detected reds are marker operands");
+                    assert!(
+                        is_identity(positions),
+                        "`{key}` identity map, got {:?}",
+                        driver.red_marker_positions
+                    );
+                    assert_eq!(positions.len(), driver.red_args_types.len());
+                }
+                other => panic!("unexpected compiled driver `{other}`"),
+            }
+        }
     }
 }

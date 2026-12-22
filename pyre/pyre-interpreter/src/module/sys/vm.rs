@@ -2194,7 +2194,17 @@ pub fn register_module(ns: pyre_object::PyObjectRef) -> Result<(), crate::PyErro
     crate::__pyre_put_new!(
         ns_slot,
         "_getframe",
-        crate::make_builtin_function("_getframe", sys_getframe),
+        // vm.py _getframe(space, depth=0): BuiltinCode1 with the default in defs_w;
+        // [3.15-spec] depth is positional-only (sysmodule.c sys__getframe_impl clinic `/`).
+        crate::gateway::function_set_positional_defaults(
+            crate::make_module_builtin_function_with_arity_and_sig(
+                "_getframe",
+                sys_getframe,
+                1,
+                crate::Signature::new(vec!["depth"], None, None, 0, 1),
+            ),
+            &[pyre_object::w_int_new(0)],
+        ),
     );
     // `sys._getframemodulename(depth=0)` — the module name of the frame
     // `depth` levels up, or None when the walk runs off the stack.  Used by

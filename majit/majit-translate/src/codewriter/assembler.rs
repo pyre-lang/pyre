@@ -7211,9 +7211,9 @@ fn bh_result_variant_field_specs(
     let Some(fields) = cc.struct_field_entries(owner) else {
         return Vec::new();
     };
+    let sid = majit_ir::descr::struct_id_for_name(owner);
     let mut specs = Vec::new();
     let word = crate::layout::target_word_size();
-    let mut offset = word;
     for row in fields {
         let field_name = &row.name;
         let field_type_str = &row.ty;
@@ -7227,6 +7227,11 @@ fn bh_result_variant_field_specs(
         if field_name == "__discriminant" {
             continue;
         }
+        let Some(mut offset) = cc.layout_field_offset(sid, owner, field_name) else {
+            // A row without an exact offset is an annotation-only logical
+            // Struct field; all_fielddescrs emits its exact leaf rows instead.
+            continue;
+        };
         let (field_flag, field_type, field_size) =
             super::call::enum_variant_word_int_option_seat(field_type_str).unwrap_or_else(|| {
                 type_flag_from_str(field_type_str, &cc.raw_alloc_flavor_structs)
@@ -7256,9 +7261,25 @@ fn bh_result_variant_field_specs(
             is_quasi && row.is_atomic,
             is_quasi && row.is_atomic,
         ));
-        offset += field_size;
     }
     specs
+}
+
+/// `heaptracker.all_fielddescrs` recurses into a nested `lltype.Struct`
+/// and emits that inner STRUCT's leaves. Instantiated enum variants keep
+/// both the logical payload row (`__pos_0`) and the exact dotted leaves
+/// (`__pos_0.hash`) in one FieldRow list; listing both would mint the
+/// same leaf twice (`listed_fielddescrs` `index_in_parent`).
+fn dotted_leaf_covered_by_struct_parent(
+    name: &str,
+    parent_is_struct: impl Fn(&str) -> bool,
+) -> bool {
+    for (i, ch) in name.char_indices() {
+        if ch == '.' && parent_is_struct(&name[..i]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// RPython `heaptracker.all_fielddescrs(STRUCT, res=...)` parity port:
@@ -7332,6 +7353,14 @@ fn bh_all_field_specs_for_struct_into(
                 && fl.name == "__discriminant"
                 && tag_carrying_enum_base_of_variant(cc, root_owner).is_some()
             {
+                continue;
+            }
+            if dotted_leaf_covered_by_struct_parent(&fl.name, |parent| {
+                layout
+                    .fields
+                    .iter()
+                    .any(|row| row.name == parent && row.flag == majit_ir::descr::ArrayFlag::Struct)
+            }) {
                 continue;
             }
             if let Some(native) = cc.native_vec_field_layout(owner, &fl.name) {
@@ -7500,6 +7529,13 @@ fn bh_all_field_specs_for_struct_into(
             )
         };
         if field_type == majit_ir::value::Type::Void || field_size == 0 {
+            continue;
+        }
+        if dotted_leaf_covered_by_struct_parent(field_name, |parent| {
+            fields
+                .iter()
+                .any(|row| row.name == parent && cc.is_known_struct(&row.ty))
+        }) {
             continue;
         }
         let align = scalar_align(field_size);
@@ -8062,10 +8098,18 @@ pub(crate) fn fielddescrof(
         let fat_layout = crate::fat_ptr_layout::probe();
         let word = crate::layout::target_word_size();
         let (add, ty, flag, suffix) = match part {
+            crate::model::VecFieldPart::Cap => (
+                vec_layout.cap_offset,
+                majit_ir::value::Type::Int,
+                majit_ir::descr::ArrayFlag::Unsigned,
+                ".cap",
+            ),
             crate::model::VecFieldPart::Buf => (
+                // history.py getkind of a raw Ptr(Array(ITEM, nolength)) is
+                // 'int'; only a GcArray header is 'ref'.
                 vec_layout.ptr_offset,
-                majit_ir::value::Type::Ref,
-                majit_ir::descr::ArrayFlag::Pointer,
+                majit_ir::value::Type::Int,
+                majit_ir::descr::ArrayFlag::Unsigned,
                 ".buf",
             ),
             crate::model::VecFieldPart::Len => (
@@ -9577,8 +9621,8 @@ mod tests {
                         name: "buf".into(),
                         offset: 0,
                         size: word,
-                        flag: ArrayFlag::Pointer,
-                        field_type: Type::Ref,
+                        flag: ArrayFlag::Unsigned,
+                        field_type: Type::Int,
                         rank: None,
                     },
                     StructFieldLayout {
@@ -9602,10 +9646,10 @@ mod tests {
                     .with_owner_id(Some(owner_id))
                     .with_vec_part(part),
                 &match part {
-                    VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
-                        ValueType::Ref(None)
-                    }
-                    VecFieldPart::Len
+                    VecFieldPart::FatData | VecFieldPart::FatVtable => ValueType::Ref(None),
+                    VecFieldPart::Buf
+                    | VecFieldPart::Cap
+                    | VecFieldPart::Len
                     | VecFieldPart::FatLen
                     | VecFieldPart::FatMeta
                     | VecFieldPart::HostNicheWord => ValueType::Int,
@@ -9626,6 +9670,7 @@ mod tests {
             };
             let fat = crate::fat_ptr_layout::probe();
             let add = match part {
+                VecFieldPart::Cap => layout.cap_offset,
                 VecFieldPart::Buf => layout.ptr_offset,
                 VecFieldPart::Len => layout.len_offset,
                 VecFieldPart::FatData => fat.data_offset,
@@ -9637,10 +9682,10 @@ mod tests {
             assert_eq!(offset, field_off + add, "{field} {part:?}");
             assert_eq!(size, word);
             let expect_flag = match part {
-                VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
-                    ArrayFlag::Pointer
-                }
-                VecFieldPart::Len
+                VecFieldPart::FatData | VecFieldPart::FatVtable => ArrayFlag::Pointer,
+                VecFieldPart::Buf
+                | VecFieldPart::Cap
+                | VecFieldPart::Len
                 | VecFieldPart::FatLen
                 | VecFieldPart::FatMeta
                 | VecFieldPart::HostNicheWord => ArrayFlag::Unsigned,
@@ -9648,6 +9693,7 @@ mod tests {
             assert_eq!(flag, expect_flag);
             assert!(!signed, "{field} {part:?} must load unsigned");
             assert!(name.ends_with(match part {
+                VecFieldPart::Cap => ".cap",
                 VecFieldPart::Buf => ".buf",
                 VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => ".len",
                 VecFieldPart::FatData => ".data",
@@ -9694,6 +9740,7 @@ mod tests {
                 }
             }
         };
+        check("bytes", 0, VecFieldPart::Cap, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Buf, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Len, "Vec<u8>", 1);
         check("words", 3 * word, VecFieldPart::Buf, "Vec<i64>", word);
@@ -9707,7 +9754,7 @@ mod tests {
         let boxed = fielddescrof(
             &FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
                 .with_vec_part(VecFieldPart::Buf),
-            &ValueType::Ref(None),
+            &ValueType::Int,
             Some(&cc),
             true,
         );
@@ -9717,6 +9764,136 @@ mod tests {
             } => {
                 assert_eq!(offset, layout.ptr_offset);
                 assert_eq!(field_size, word);
+            }
+            other => panic!("expected field descr, got {other:?}"),
+        }
+    }
+
+    /// An ordinary GC pointer field requested as Int keeps the POINTER
+    /// overlay. Rewriting every such contradiction to UNSIGNED hid
+    /// bank/layout defects (`descr.py` `get_type_flag` FLAG_POINTER).
+    #[test]
+    fn fielddescrof_gc_pointer_int_ty_keeps_pointer_flag() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::{FieldDescriptor, ValueType};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let owner = "gc_pointer_int_ty::Holder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: word,
+                align: word,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "item".into(),
+                    offset: 0,
+                    size: word,
+                    flag: ArrayFlag::Pointer,
+                    field_type: Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let descr = fielddescrof(
+            &FieldDescriptor::new("item", Some(owner.into()))
+                .with_owner_id(Some(owner_id))
+                .with_owner_declared_gc(Some(true)),
+            &ValueType::Int,
+            Some(&cc),
+            true,
+        );
+        match descr {
+            crate::jitcode::BhDescr::Field {
+                field_flag,
+                field_type,
+                field_size,
+                ..
+            } => {
+                assert_eq!(field_flag, ArrayFlag::Pointer);
+                assert_eq!(field_type, Type::Ref);
+                assert_eq!(field_size, word);
+            }
+            other => panic!("expected field descr, got {other:?}"),
+        }
+    }
+
+    /// Native `Option<Vec<one-word>>` cap/niche is `VecFieldPart::Cap`,
+    /// even when spelling intern is FLAG_POINTER (`rtuple.py` GcStruct).
+    #[test]
+    fn fielddescrof_gc_option_vec_cap_is_unsigned_word() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::{FieldDescriptor, ValueType, VecFieldPart};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let layout = crate::vec_layout::probe();
+        let owner = "gc_option_vec_cap::Arguments";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 3 * word,
+                align: word,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "keyword_names_w".into(),
+                    offset: 0,
+                    size: word,
+                    flag: ArrayFlag::Pointer,
+                    field_type: Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let descr = fielddescrof(
+            &FieldDescriptor::new("keyword_names_w", Some(owner.into()))
+                .with_owner_id(Some(owner_id))
+                .with_owner_declared_gc(Some(true))
+                .with_inline_vec(false)
+                .with_vec_part(VecFieldPart::Cap),
+            &ValueType::Int,
+            Some(&cc),
+            true,
+        );
+        match descr {
+            crate::jitcode::BhDescr::Field {
+                offset,
+                field_size,
+                field_flag,
+                field_type,
+                name,
+                ..
+            } => {
+                assert_eq!(offset, layout.cap_offset);
+                assert_eq!(field_size, word);
+                assert_eq!(field_flag, ArrayFlag::Unsigned);
+                assert_eq!(field_type, Type::Int);
+                assert!(name.ends_with(".cap"));
             }
             other => panic!("expected field descr, got {other:?}"),
         }
@@ -10462,6 +10639,77 @@ mod tests {
         ids
     }
 
+    /// Register an exact layout whose rows carry each FIELD's own flag
+    /// (`descr.py` `get_type_flag`).
+    fn set_exact_field_rows(
+        cc: &mut crate::call::CallControl,
+        owner: &str,
+        fields: &[(
+            &str,
+            usize,
+            usize,
+            majit_ir::descr::ArrayFlag,
+            majit_ir::value::Type,
+        )],
+        size: usize,
+    ) {
+        use crate::call::{StructFieldLayout, StructLayout};
+        let sid = majit_ir::descr::struct_id_for_name(owner)
+            .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical_spelling(owner));
+        cc.set_struct_layout(
+            sid,
+            StructLayout {
+                size,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: fields
+                    .iter()
+                    .map(
+                        |(name, offset, field_size, flag, field_type)| StructFieldLayout {
+                            name: (*name).to_string(),
+                            offset: *offset,
+                            size: *field_size,
+                            flag: *flag,
+                            field_type: *field_type,
+                            rank: None,
+                        },
+                    )
+                    .collect(),
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+    }
+
+    fn set_exact_field_offsets(
+        cc: &mut crate::call::CallControl,
+        owner: &str,
+        fields: &[(&str, usize, usize)],
+        size: usize,
+    ) {
+        let rows: Vec<(
+            &str,
+            usize,
+            usize,
+            majit_ir::descr::ArrayFlag,
+            majit_ir::value::Type,
+        )> = fields
+            .iter()
+            .map(|(name, offset, field_size)| {
+                (
+                    *name,
+                    *offset,
+                    *field_size,
+                    majit_ir::descr::ArrayFlag::Signed,
+                    majit_ir::value::Type::Int,
+                )
+            })
+            .collect();
+        set_exact_field_rows(cc, owner, &rows, size);
+    }
+
     #[test]
     fn fielddescrof_resolves_the_slot_when_the_offset_comes_from_the_layout_registry() {
         use crate::call::{CallControl, StructFieldLayout, StructLayout};
@@ -10691,6 +10939,228 @@ mod tests {
             Some(&cc),
             true,
         );
+    }
+
+    /// `flatten_list_storage_field` names `int_items.len` on the list
+    /// owner. `heaptracker.all_fielddescrs` recurses the nested
+    /// `IntArray` STRUCT (`rlist.py` LIST length); the owner layout lists
+    /// `int_items` itself, not the dotted leaf.
+    #[test]
+    fn fielddescrof_resolves_list_storage_dotted_leaf() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+
+        let list = "list_storage_fd::W_ListObject";
+        let inner = "list_storage_fd::IntArray";
+        let list_id = majit_ir::descr::StructId::from_canonical(list);
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _registry = register_struct_ids_serialized(HashMap::from([
+            (list.to_string(), Some(list_id)),
+            (inner.to_string(), Some(inner_id)),
+        ]));
+
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            list.to_string(),
+            vec![("int_items".to_string(), inner.to_string())],
+        );
+        struct_fields.fields.insert(
+            inner.to_string(),
+            vec![
+                ("block".to_string(), "*mut u8".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        cc.set_struct_fields(struct_fields);
+        cc.set_known_struct_names([inner.to_string()].into_iter().collect());
+        cc.set_struct_layout(
+            inner_id,
+            StructLayout {
+                size: 16,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "block".to_string(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Pointer,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "len".to_string(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        cc.set_struct_layout(
+            list_id,
+            StructLayout {
+                size: 16,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "int_items".to_string(),
+                    offset: 0,
+                    size: 16,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+
+        let crate::jitcode::BhDescr::Field { offset, .. } = fielddescrof(
+            &FieldDescriptor::new("int_items.len", Some(list.to_string())),
+            &crate::model::ValueType::Unsigned,
+            Some(&cc),
+            true,
+        ) else {
+            panic!("fielddescrof must produce a field descriptor");
+        };
+        assert_eq!(offset, 8);
+    }
+
+    /// `w_list_make_empty` stores `IntArray` as inlined STRUCT leaves
+    /// (`heaptracker.all_fielddescrs`). A whole-`int_items` FieldDescr is
+    /// 16 bytes; `descr.py get_field_descr` only mints primitive/pointer
+    /// leaves.
+    #[test]
+    fn w_list_make_empty_writes_int_items_storage_leaves() {
+        use crate::call::CallControl;
+        use crate::layout::{HeuristicLayoutProvider, LayoutProvider};
+        use crate::model::OpKind;
+        use crate::test_support::register_struct_registries_serialized;
+
+        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
+        let llbc = crate::test_support::load_ullbc(path);
+        let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            std::slice::from_ref(llbc),
+            crate::HostStaticAddrs::default(),
+            &["listobject", "int_array"],
+            &["w_list_make_empty"],
+        )
+        .expect("harvest w_list_make_empty");
+        let graph = program
+            .functions
+            .iter()
+            .find_map(|f| {
+                let leaf = crate::front::clause_spec::unspecialized_leaf(
+                    f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
+                );
+                (leaf == "w_list_make_empty").then(|| f.graph())
+            })
+            .expect("w_list_make_empty graph");
+        let writes: Vec<&str> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            writes
+                .iter()
+                .any(|name| *name == "int_items.block" || name.ends_with(".int_items.block")),
+            "int_items.block must be written; writes={writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|name| *name == "int_items.len" || name.ends_with(".int_items.len")),
+            "int_items.len must be written; writes={writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .all(|name| *name != "int_items" && !name.ends_with(".int_items")),
+            "int_items itself must not be written; writes={writes:?}"
+        );
+
+        let _registry = register_struct_registries_serialized(
+            program.struct_ids.clone(),
+            program.struct_origins.clone(),
+        );
+        let pair_fields: HashMap<String, Vec<(String, String)>> =
+            program.struct_fields.fields.clone().into();
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &pair_fields,
+            &program.known_struct_names,
+            &program.immutable_fields,
+            &program.raw_alloc_flavor_structs,
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(program.struct_fields.clone());
+        cc.set_known_struct_names(program.known_struct_names.clone());
+        for struct_name in program.struct_fields.fields.keys() {
+            let Some(sid) = majit_ir::descr::struct_id_for_name(struct_name) else {
+                continue;
+            };
+            let exact = program.exact_layouts.get(&sid);
+            let layout = match exact {
+                Some(exact) => {
+                    provider.get_struct_layout_exact(struct_name, &exact.field_offsets, exact.size)
+                }
+                None => provider.get_struct_layout(struct_name),
+            };
+            if let Some(mut layout) = layout {
+                if let Some(align) = exact.and_then(|item| item.align) {
+                    layout.align = align as usize;
+                }
+                if let Some(host) = exact.and_then(|item| item.host.clone()) {
+                    layout.host = Some(host);
+                }
+                layout.gckind = if program.struct_fields.gc_struct_ids.contains(&sid) {
+                    crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc
+                } else {
+                    crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw
+                };
+                cc.set_struct_layout(sid, layout);
+            }
+        }
+
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let (field, ty) = match &op.kind {
+                OpKind::FieldWrite { field, ty, .. } | OpKind::FieldRead { field, ty, .. } => {
+                    (field, ty)
+                }
+                _ => continue,
+            };
+            let is_gc = field.owner_declared_gc.unwrap_or(true);
+            match fielddescrof(field, ty, Some(&cc), is_gc) {
+                crate::jitcode::BhDescr::Field {
+                    field_size, name, ..
+                } => {
+                    assert!(
+                        matches!(field_size, 1 | 2 | 4 | 8),
+                        "FieldDescr size must be a primitive or pointer leaf; \
+                         size={field_size} name={name} field={}",
+                        field.name
+                    );
+                }
+                other => panic!(
+                    "setfield/getfield must mint a Field descr; got {other:?} field={}",
+                    field.name
+                ),
+            }
+        }
     }
 
     /// `get_field_descr` raises when `getattr(STRUCT, fieldname)` misses.
@@ -11179,6 +11649,12 @@ mod tests {
             vec![("__pos_0".to_string(), "??TypeVar".to_string())],
         );
         cc.set_struct_fields(struct_fields);
+        set_exact_field_offsets(
+            &mut cc,
+            "core::result::Result::Ok",
+            &[("__pos_0", 8, 8)],
+            16,
+        );
 
         let spec = bh_size_spec_from_callcontrol(&cc, "core::result::Result<i64,PyError>::Ok")
             .expect("explicit Result variant size");
@@ -11210,6 +11686,30 @@ mod tests {
             vec![("__pos_0".to_string(), "*mut PyObject".to_string())],
         );
         cc.set_struct_fields(struct_fields);
+        // Layout on the queried owner must keep `__discriminant` so
+        // `bh_size_spec_from_callcontrol` still treats this as an explicit
+        // Result shell (`is_none_or` any discriminant field).
+        set_exact_field_rows(
+            &mut cc,
+            owner,
+            &[
+                (
+                    "__discriminant",
+                    0,
+                    8,
+                    majit_ir::descr::ArrayFlag::Signed,
+                    majit_ir::value::Type::Int,
+                ),
+                (
+                    "__pos_0",
+                    8,
+                    8,
+                    majit_ir::descr::ArrayFlag::Pointer,
+                    majit_ir::value::Type::Ref,
+                ),
+            ],
+            16,
+        );
 
         let spec =
             bh_size_spec_from_callcontrol(&cc, owner).expect("instantiated Result variant size");
@@ -11244,6 +11744,7 @@ mod tests {
             vec![("__pos_0".to_string(), "i64".to_string())],
         );
         cc.set_struct_fields(struct_fields);
+        set_exact_field_offsets(&mut cc, template_name, &[("__pos_0", 8, 8)], 16);
 
         let spec =
             bh_size_spec_from_callcontrol(&cc, owner).expect("instantiated Option variant size");
@@ -11690,6 +12191,185 @@ mod tests {
         assert_eq!(int_ty, int_id.as_u64());
         assert_eq!(ident_ty, ident_id.as_u64());
         assert_ne!(int_ty, ident_ty);
+    }
+
+    #[test]
+    fn inline_variant_struct_payload_field_specs_skip_logical_row() {
+        use crate::call::CallControl;
+
+        let _registry = register_struct_ids_serialized(standard_shell_struct_ids());
+        let owner = "core::result::Result<Pair,()>::Ok";
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("__pos_0".to_string(), "Pair".to_string()),
+                ("__pos_0.a".to_string(), "i64".to_string()),
+                ("__pos_0.b".to_string(), "*mut u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(struct_fields);
+        set_exact_field_offsets(
+            &mut cc,
+            owner,
+            &[("__pos_0.a", 8, 8), ("__pos_0.b", 16, 8)],
+            24,
+        );
+
+        let specs = bh_result_variant_field_specs(&cc, owner);
+        let names_offsets: Vec<(&str, usize)> = specs
+            .iter()
+            .map(|spec| (spec.field_key(), spec.offset))
+            .collect();
+        assert_eq!(names_offsets, vec![("__pos_0.a", 8), ("__pos_0.b", 16)]);
+        let spec = bh_size_spec_from_callcontrol(&cc, owner).expect("inline variant size");
+        assert_eq!(spec.size, 24);
+    }
+
+    /// A native enum variant that is not the explicit Result/Option shell
+    /// still carries both the logical `__pos_0` Struct row and the exact
+    /// dotted leaves. `heaptracker.all_fielddescrs` recurses the parent;
+    /// the dotted rows must not be listed again.
+    #[test]
+    fn all_field_specs_skip_dotted_leaves_when_parent_struct_is_listed() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+
+        let owner = "ops::control_flow::ControlFlow::Continue";
+        let inner = "Utf16Or32Form";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let inner_id = majit_ir::descr::StructId::from_canonical(inner);
+        let _registry = register_struct_ids_serialized(HashMap::from([
+            (owner.to_string(), Some(owner_id)),
+            (inner.to_string(), Some(inner_id)),
+        ]));
+
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("__discriminant".to_string(), "i64".to_string()),
+                ("__pos_0".to_string(), inner.to_string()),
+                ("__pos_0.is32".to_string(), "bool".to_string()),
+                ("__pos_0.order".to_string(), "u8".to_string()),
+                ("__pos_0.bom".to_string(), "u8".to_string()),
+            ],
+        );
+        struct_fields.fields.insert(
+            inner.to_string(),
+            vec![
+                ("is32".to_string(), "bool".to_string()),
+                ("order".to_string(), "u8".to_string()),
+                ("bom".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(struct_fields);
+        cc.set_known_struct_names([inner.to_string()].into_iter().collect());
+        cc.set_struct_layout(
+            inner_id,
+            StructLayout {
+                size: 3,
+                align: 1,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "is32".to_string(),
+                        offset: 0,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "order".to_string(),
+                        offset: 1,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "bom".to_string(),
+                        offset: 2,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 16,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![
+                    StructFieldLayout {
+                        name: "__discriminant".to_string(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Signed,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "__pos_0".to_string(),
+                        offset: 8,
+                        size: 3,
+                        flag: majit_ir::descr::ArrayFlag::Struct,
+                        field_type: majit_ir::value::Type::Ref,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "__pos_0.is32".to_string(),
+                        offset: 8,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "__pos_0.order".to_string(),
+                        offset: 9,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    StructFieldLayout {
+                        name: "__pos_0.bom".to_string(),
+                        offset: 10,
+                        size: 1,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+
+        let specs = bh_all_field_specs_for_struct(&cc, owner);
+        let names: Vec<&str> = specs.iter().map(|spec| spec.field_key()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "__discriminant",
+                "__pos_0.is32",
+                "__pos_0.order",
+                "__pos_0.bom"
+            ]
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::common;
 use common::{INTERPRETER_LLBC, load_llbc, lower_named_with_static_addrs};
 use majit_translate::codewriter::jtransform::{GraphTransformConfig, Transformer};
 use majit_translate::model::{CallTarget, LinkArg, OpKind, ValueType};
+use majit_translate::translator::rtyper::lltypesystem::rstr::STRPTR;
 use majit_translate::{ErrorCarrierSpec, HostStaticAddrs};
 use std::collections::HashSet;
 
@@ -225,6 +226,55 @@ fn getitem_slot_str_of_type_name_of_is_ll_str_identity() {
         copy_of_type_name, 0,
         "str(type_name_of) is AbstractStringRepr.ll_str identity, not a rust-heap copy"
     );
+}
+
+/// A shared borrow of an owned `String` passed to an `&str` formal is the
+/// semantic rstr value (`signature.py annotationoftype(str)`), not the owned
+/// Rust header. `rstr.py StringRepr` chooses `Ptr(STR)` during rtyping.
+#[test]
+fn string_borrow_call_argument_is_rstr() {
+    let graph = lower("pyre_interpreter::pyframe::<Impl>::locals2fast");
+    let str_results: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match (&op.result, &op.kind) {
+            (
+                Some(result),
+                OpKind::UnaryOp {
+                    op,
+                    result_ty: ValueType::Str,
+                    ..
+                },
+            ) if op == "str" => Some(result.id()),
+            _ => None,
+        })
+        .collect();
+    let str_aliases = ssa_aliases_of(&graph, &str_results);
+    let mut arguments = Vec::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+                && segments.last().map(String::as_str) == Some("finditem_str_object")
+                && let Some(LinkArg::Value(name)) = args.get(1)
+            {
+                arguments.push(name.clone());
+            }
+        }
+    }
+    assert_eq!(arguments.len(), 2, "{}", graph.dump());
+    for argument in arguments {
+        assert_eq!(argument.concretetype().as_ref(), Some(&*STRPTR));
+        assert!(
+            str_aliases.contains(&argument.id()),
+            "owned String borrow must cross the existing UnaryOp str boundary: {}",
+            graph.dump()
+        );
+    }
 }
 
 /// SSA aliases of `seeds`: `__cast_instance_intrinsic` results and block

@@ -494,6 +494,7 @@ pub fn _wrapkey(key: *mut crate::unicodeobject::Utf8Str) -> PyObjectRef {
 /// `erase({})`.
 pub type ModuleDictStorage = ModuleDictEntries;
 pub const MODULE_DICT_STORAGE_SIZE: usize = std::mem::size_of::<ModuleDictStorage>();
+pub const MODULE_DICT_STORAGE_ALIGN: usize = std::mem::align_of::<ModuleDictStorage>();
 
 /// `ModuleDictStrategy` key: the unwrapped `str` (`Utf8Str`).
 ///
@@ -1640,7 +1641,10 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
             MODULE_DICT_STORAGE_SIZE,
         );
         let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed::<ModuleDictStorage>()
+            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
+                MODULE_DICT_STORAGE_SIZE,
+                MODULE_DICT_STORAGE_ALIGN,
+            ) as *mut ModuleDictStorage
         } else {
             raw as *mut ModuleDictStorage
         };

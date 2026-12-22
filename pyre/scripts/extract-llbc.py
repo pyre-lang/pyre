@@ -126,6 +126,12 @@ CHARON_CORE_INCLUDE = [
     "core::ops::range::_::end_bound",
     "--include",
     "core::ops::range::RangeBounds::contains",
+    # `Optioned::unpack` / `into_option` are the plain accessors the regex
+    # engine calls; keep their bodies visible instead of opaque foreign calls.
+    "--include",
+    "optional::_::unpack",
+    "--include",
+    "optional::_::into_option",
     # `RangeInclusive` is a foreign struct whose fields (`start`/`end`)
     # stay `kind: Opaque` unless the type itself is included; start_bound
     # then reads those fields as `Adt` and Bound::Included unions

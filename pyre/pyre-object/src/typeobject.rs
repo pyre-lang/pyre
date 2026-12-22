@@ -212,8 +212,10 @@ impl Layout {
     "mro_w?[*]",
     "flag_patma_collection?",
     "flag_map_or_seq",
+    "flag_method_descriptor",
     "flag_abstract?",
-    "compares_by_identity_status?"
+    "compares_by_identity_status?",
+    "hasdict"
 )]
 pub struct W_TypeObject {
     pub ob_header: PyObject,

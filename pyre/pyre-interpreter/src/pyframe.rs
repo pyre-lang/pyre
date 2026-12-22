@@ -1646,7 +1646,7 @@ pub const GC_HEADER_SIZE: usize = std::mem::size_of::<majit_gc::header::GcHeader
 /// Normal call frames use `NurseryGc`, matching `PyFrame.__init__`'s fresh
 /// `[None] * size`; frame-owned auxiliary snapshots use `OldGenGc`, and
 /// tracer-private snapshots use `StdAlloc` until deterministic `Drop`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, majit_macros::FieldlessEnumArg)]
 pub enum FrameLocalsArrayAllocation {
     NurseryGc,
     OldGenGc,
@@ -1775,6 +1775,7 @@ pub(crate) unsafe fn alloc_frame_locals_array_clear(count: i64) -> *mut FixedObj
 /// `rlist.py` `_ll_alloc_and_set_jit`: `_ll_zero_or_null(item)` then
 /// `_ll_alloc_and_clear`. The dispatcher is loop-free; the NULL nursery
 /// fill lives in [`alloc_frame_locals_array_clear`].
+
 unsafe fn alloc_frame_locals_array(
     len: usize,
     fill: pyre_object::PyObjectRef,
@@ -1786,11 +1787,10 @@ unsafe fn alloc_frame_locals_array(
     let payload = pyre_object::FIXED_ARRAY_ITEMS_OFFSET
         + len * std::mem::size_of::<pyre_object::PyObjectRef>();
     let raw = match allocation {
-        FrameLocalsArrayAllocation::NurseryGc => pyre_object::gc_hook::GcAllocOutcome::from_hook(
-            pyre_object::gc_hook::try_gc_alloc(pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID, payload),
-        )
-        .allocated_or_raise()
-        .unwrap_or(std::ptr::null_mut()),
+        FrameLocalsArrayAllocation::NurseryGc => pyre_object::gc_hook::try_gc_alloc_nursery_raw(
+            pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
+            payload,
+        ),
         FrameLocalsArrayAllocation::OldGenGc => pyre_object::gc_hook::try_gc_alloc_stable_raw(
             pyre_object::PY_OBJECT_ARRAY_GC_TYPE_ID,
             payload,
@@ -2020,7 +2020,17 @@ impl FrameBox {
     /// every reader (`frame - GC_HEADER_SIZE` write-barrier header,
     /// `pyframe_object_custom_trace`) is regime-independent; `Drop`
     /// distinguishes them with `try_gc_owns_object`.
+    // The frame's malloc (`new_with_vtable` of pyframe.py PyFrame); its loops
+    // are over the fixed FRAME_BOX publish slots, so the body unrolls.
+    #[majit_macros::unroll_safe]
     pub fn new(frame: PyFrame) -> Result<FrameBox, crate::PyError> {
+        // pyframe.py `PyFrame(...)`: in jitted code the frame is a plain
+        // malloc (`jtransform.py rewrite_op_malloc` -> `new_with_vtable`);
+        // the collector bracket and placement choice below are gctransform's,
+        // which runs after `make_jitcodes`.
+        if majit_metainterp::jit::we_are_jitted() {
+            return Ok(FrameBox::new_malloc_typed(frame));
+        }
         Self::new_placed(frame, false)
     }
 
@@ -2172,6 +2182,47 @@ impl FrameBox {
             frame.locals_cells_stack_w as pyre_object::gc_hook::GCREF
         ));
         Ok(FrameBox::new_boxed(frame))
+    }
+
+    /// The jitted arm of [`FrameBox::new`], its own graph like
+    /// `floatobject.rs newfloat` so `fuse_boxing_alloc` sees
+    /// `malloc_typed_young_nonmoving(PyFrame { .. })` with the constant typeptr and rewrites it
+    /// to `new_with_vtable` plus the payload `setfield_gc`s.
+    #[inline(never)]
+    fn new_malloc_typed(frame: PyFrame) -> Self {
+        // The header literal is inline, as in `newfloat`, so `resolve_header_plan` sees the constant type
+        // pointer standing for its own `w_class`. The source primitive is a
+        // recognizable lowering marker: `fuse_boxing_alloc` consumes it into
+        // `NewWithVtable`. The resulting jitted frame is an ordinary movable
+        // nursery allocation. The native host arm is `new_placed(frame, false)`
+        // and is movable too.
+        let ptr = pyre_object::lltype::malloc_typed_young_nonmoving(PyFrame {
+            ob_header: PyObject {
+                ob_type: &FRAME_TYPE as *const PyType,
+                w_class: get_instantiate(&FRAME_TYPE),
+            },
+            pycode: frame.pycode,
+            locals_cells_stack_w: frame.locals_cells_stack_w,
+            valuestackdepth: frame.valuestackdepth,
+            last_instr: frame.last_instr,
+            flags: frame.flags,
+            failed_attr_cleanup: frame.failed_attr_cleanup,
+            debugdata: frame.debugdata,
+            vable_token: frame.vable_token,
+            f_generator_wref: frame.f_generator_wref,
+            w_yielding_from: frame.w_yielding_from,
+            f_backref: frame.f_backref,
+            w_builtin: frame.w_builtin,
+        });
+        // The fields now live in the new frame; the parameter must not run
+        // `Drop for PyFrame`, which would free the locals array they share.
+        std::mem::forget(frame);
+        let owner_root = majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(ptr as usize));
+        FrameBox {
+            ptr,
+            owner_root: Some(owner_root),
+            borrowed: false,
+        }
     }
 
     /// Allocate a frame outside the GC — a plain `std::alloc`
@@ -2377,7 +2428,7 @@ impl FrameBox {
         // rewrite it. `owner_root` is the same slot; `FrameAnchor` is the
         // reload used after each collecting call.
         let frame_anchor = unsafe { crate::eval::FrameAnchor::from_raw(self.frame_ptr()) };
-        PyFrame::run_generator_prologue(&frame_anchor)?;
+        run_generator_prologue(frame_anchor.live())?;
         let register_final = unsafe {
             crate::pycode::w_code_yields_inside_try(
                 (*frame_anchor.live()).pycode as pyre_object::PyObjectRef,
@@ -2523,7 +2574,13 @@ fn capture_coroutine_origin(ec: *const PyExecutionContext) -> PyObjectRef {
     if depth <= 0 {
         return w_none();
     }
+    _capture_coroutine_origin(ec, depth)
+}
 
+/// `generator.py Coroutine._capture_origin`: the frame walk behind a nonzero
+/// `coroutine_origin_tracking_depth`.
+#[majit_macros::dont_look_inside]
+fn _capture_coroutine_origin(ec: *const PyExecutionContext, depth: i64) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
     let mut summary_slots = Vec::new();
     let mut frame = unsafe { (*ec).gettopframe_nohidden() };
@@ -2625,6 +2682,9 @@ impl Drop for FrameBox {
 /// An unmanaged frame (`FrameBox::new_boxed`, a stack `PyFrame`) is not a
 /// GCREF. Its locals array is then rooted through the field slot until those
 /// frames become managed.
+///
+/// Jitcode looks inside the constructor; its owner-root pin lowers away like
+/// `OwnerRootGuard`, and only the unmanaged-frame slot registration stays a residual.
 pub struct FrameLocalsRoot {
     frame: *mut PyFrame,
     /// Shadow-stack livevar of the frame object (`OwnerRootGuard` /
@@ -4447,6 +4507,35 @@ impl PyFrame {
         unsafe { &*(crate::w_code_get_ptr(self.getcode_w())) }
     }
 
+    /// `pyopcode.py PyFrame.getlocalvarname`: `self.getcode().co_varnames[index]`.
+    ///
+    /// An out-of-range index is the LOAD_FAST_CHECK cell-slot fallback the
+    /// residual `bh_unbound_local_error_fn` already spells as `"<cell>"`.
+    #[inline]
+    pub fn getlocalvarname(&self, index: usize) -> &str {
+        let code = self.getcode();
+        if index < code.varnames.len() {
+            code.varnames[index].as_str()
+        } else {
+            "<cell>"
+        }
+    }
+
+    /// `pyopcode.py PyFrame._load_fast_failed` — `@dont_inline`.
+    ///
+    /// The UnboundLocalError constructor stays out of the portal graph so
+    /// unique look-inside residualizes this call (`objectmodel.dont_inline`).
+    /// `format!` of a Rust `&str` varname otherwise lowers to `ll_strconcat`
+    /// of a non-`STR` pointer.
+    #[inline(never)]
+    #[majit_macros::dont_look_inside]
+    pub fn _load_fast_failed(&self, varindex: usize) -> crate::PyError {
+        let varname = self.getlocalvarname(varindex);
+        crate::PyError::unbound_local_error(format!(
+            "cannot access local variable '{varname}' where it is not associated with a value"
+        ))
+    }
+
     /// PyPy-compatible `fget_code`.
     #[inline]
     pub fn fget_code(&self) -> &CodeObject {
@@ -5786,6 +5875,7 @@ impl PyFrame {
         // still guarded.
         let mut resume = crate::call::FrameResumeArgs {
             w_arg_or_err: w_arg_or_err.unwrap_or(pyre_object::PY_NULL),
+            throw_args: None,
         };
         // `w_arg_or_err` is a GC local from this entry through `call_trace`
         // and `resume_execute_frame` (`pyframe.py execute_frame`).
@@ -5793,19 +5883,25 @@ impl PyFrame {
         // sent value or `SApplicationException` is still the argument. One
         // shadow-stack bracket covers the whole span.
         let pins = crate::pin_resume_args!(&mut resume);
+        // `pyframe.py execute_frame` `if w_arg_or_err is None`. A method
+        // call on the Option residualizes `option::Option::as_ref`.
+        let pins_ref: Option<&crate::eval::ResumeArgPins> = match &pins {
+            Some(pins) => Some(pins),
+            None => None,
+        };
         // `drain_jit_pending_exception` / `stack_check` overflow allocate
         // RecursionError (`pyframe.py` `execute_frame.insert_stack_check_here`).
         // `framework.py` `gct_direct_call` / `shadowstack.py` `pop_roots`
         // rewrite the frame after those collecting calls.
         let anchor = crate::eval::FrameAnchor::new(self);
         crate::stack_check::drain_jit_pending_exception()?;
-        crate::reload_resume_args!(pins.as_ref(), &mut resume);
+        crate::reload_resume_args!(pins_ref, &mut resume);
         crate::stack_check::stack_check()?;
-        crate::reload_resume_args!(pins.as_ref(), &mut resume);
+        crate::reload_resume_args!(pins_ref, &mut resume);
         crate::eval::eval_frame_plain_with_resume(
             unsafe { &mut *anchor.live() },
             &mut resume,
-            pins.as_ref(),
+            pins_ref,
         )
     }
 
@@ -6814,7 +6910,7 @@ impl PyFrame {
         } else {
             Some(w_function)
         };
-        crate::argument::Arguments::new(&args_w, None, None, None, None, methodcall, w_function)
+        crate::argument::Arguments::new(args_w, None, None, None, None, methodcall, w_function)
     }
 
     /// PyPy-compatible argument list builder.
@@ -6844,28 +6940,29 @@ impl PyFrame {
 
     /// Create a new frame for a function call.
     ///
+    /// `baseobjspace.py createframe(code, w_globals, outer_func)` — no
+    /// argument list. Locals start empty (`pyframe.py Frame.__init__`
+    /// `locals_cells_stack_w = [None] * size`); the caller writes
+    /// positionals with [`Self::set_locals_w`].
     /// The `code` pointer is shared from the function object -- no clone.
     /// `closure` is a tuple of cell objects from the enclosing scope,
     /// or PY_NULL if the function has no free variables.
     pub fn new_for_call(
         code: *const (),
-        args: &[PyObjectRef],
         execution_context: *const PyExecutionContext,
     ) -> Result<Self, crate::PyError> {
-        Self::new_for_call_with_closure(code, args, execution_context, PY_NULL)
+        Self::new_for_call_with_closure(code, execution_context, PY_NULL)
     }
 
     /// Frame builder used by residual-frame helpers. `PyFrame.__init__`
     /// construction allocations return the originating error.
     pub fn new_for_call_with_globals_obj(
         code: *const (),
-        args: &[PyObjectRef],
         w_globals: PyObjectRef,
         execution_context: *const PyExecutionContext,
     ) -> Result<Self, crate::PyError> {
         Self::new_for_call_with_closure_and_globals_obj(
             code,
-            args,
             w_globals,
             execution_context,
             PY_NULL,
@@ -6876,14 +6973,12 @@ impl PyFrame {
     /// Create a new frame for a function call with a closure.
     pub fn new_for_call_with_closure(
         code: *const (),
-        args: &[PyObjectRef],
         execution_context: *const PyExecutionContext,
         closure: PyObjectRef,
     ) -> Result<Self, crate::PyError> {
         let w_globals = PY_NULL;
         Self::new_for_call_with_closure_and_globals_obj(
             code,
-            args,
             w_globals,
             execution_context,
             closure,
@@ -6922,18 +7017,10 @@ impl PyFrame {
     /// pyframe.py `Frame.__init__` resolves `self.builtin` through
     /// `pick_builtin(w_globals)`, which raises a non-KeyError
     /// `OperationError` straight out of `__init__`.  Fallible frame builder
-    /// mirroring that path.
-    ///
-    /// `function.py _flat_pycall` is `@jit.unroll_safe`: the argument
-    /// copy into `locals_cells_stack_w` is over a length fixed per call
-    /// site.  This builder's `args` loop is that copy (plus the live-set
-    /// reload around `pick_builtin`).  Without the hint
-    /// `look_inside_graph` residualizes the whole frame construction,
-    /// so `funccall` never reaches `new_frame.run`.
-    #[majit_macros::unroll_safe]
+    /// mirroring that path. `baseobjspace.py createframe` takes no argument
+    /// list; locals stay `[None] * size` until the caller writes them.
     pub fn try_new_for_call_with_closure_and_globals_obj(
         code: *const (),
-        args: &[PyObjectRef],
         w_globals: PyObjectRef,
         execution_context: *const PyExecutionContext,
         closure: PyObjectRef,
@@ -6941,7 +7028,7 @@ impl PyFrame {
     ) -> Result<Self, crate::PyError> {
         Self::finish_for_call_with_globals_obj(
             code,
-            args,
+            &[],
             w_globals,
             execution_context,
             closure,
@@ -6950,14 +7037,13 @@ impl PyFrame {
         )
     }
 
-    /// PyPy `space.createframe(code, function.w_func_globals, function)`.
+    /// `baseobjspace.py createframe(code, function.w_func_globals, function)`.
     /// The semantic globals carrier is the dict object.
     /// Sibling of `try_new_for_call_with_closure_and_globals_obj` that uses
     /// `pick_builtin_obj` (non-raising lookup). `PyFrame.__init__` construction
     /// allocations still return the originating error.
     pub fn new_for_call_with_closure_and_globals_obj(
         code: *const (),
-        args: &[PyObjectRef],
         w_globals: PyObjectRef,
         execution_context: *const PyExecutionContext,
         closure: PyObjectRef,
@@ -6965,7 +7051,7 @@ impl PyFrame {
     ) -> Result<Self, crate::PyError> {
         Self::finish_for_call_with_globals_obj(
             code,
-            args,
+            &[],
             w_globals,
             execution_context,
             closure,
@@ -6977,12 +7063,16 @@ impl PyFrame {
     /// Common tail of the frame builders: everything in `Frame.__init__`
     /// except the `pick_builtin` resolution, which is lifted to the callers
     /// so the fallible variant can propagate its error.
+    /// Locals start empty (`pyframe.py Frame.__init__`
+    /// `locals_cells_stack_w = [None] * size`); callers bind positionals
+    /// afterwards (`function.py` `new_frame.locals_cells_stack_w[i] = args_w[i]`).
     ///
     /// `pyframe.py initialize_frame_scopes` is `@jit.unroll_safe`.  The
-    /// cellvar / freevar / positional-arg loops below are that body
-    /// fused into `Frame.__init__`; without the hint
-    /// `look_inside_graph` residualizes the constructor and the
-    /// FLATPYCALL path never looks inside to `new_frame.run`.
+    /// cellvar / freevar loops below are that body fused into
+    /// `Frame.__init__`; without the hint `look_inside_graph` residualizes
+    /// the constructor and the FLATPYCALL path never looks inside to
+    /// `new_frame.run`.
+
     #[majit_macros::unroll_safe]
     fn finish_for_call_with_globals_obj(
         code: *const (),
@@ -6998,11 +7088,6 @@ impl PyFrame {
         // from those forwarded slots, matching gctransform/framework.py's
         // push_roots/pop_roots around a GC allocation.
         let _roots = pyre_object::gc_roots::push_roots();
-        // The scalars and `args` are two slices of one livevar set, so both are
-        // written before either is queried: a forwarding query is a safepoint,
-        // and `args` would still be off the root stack while the scalars ran
-        // theirs.
-        //
         // Through the bracket's own cell rather than the free functions, which
         // re-resolve the thread local on every call.
         let root_base = _roots.publish(&[code as PyObjectRef, w_globals, closure, PY_NULL]);
@@ -7050,16 +7135,9 @@ impl PyFrame {
         _roots.normalize(locals_idx, 1);
 
         {
-            // Bind positional arguments directly -- no intermediate Vec.
             // Reload the array after each collecting call (`w_cell_new`);
             // `set_ref` is `setarrayitem_gc` so an old spill remembers young
             // children.
-            let nargs = args.len().min(num_locals);
-            for i in 0..nargs {
-                let arr = unsafe { &mut *(_roots.get(locals_idx) as *mut FixedObjectArray) };
-                arr.set_ref(i, _roots.get(args_base + i));
-            }
-
             // Each cellvar that also appears in varnames shares its
             // varname slot (MAKE_CELL wraps the local). Only cellvars
             // not in varnames take a fresh slot in the cell region.
@@ -7374,6 +7452,102 @@ impl PyFrame {
             value
         }
     }
+}
+
+/// Run the compiler-inserted generator prefix before the generator
+/// object is allocated.
+///
+/// `insert_prefix_instructions` places `COPY_FREE_VARS` / `MAKE_CELL`
+/// ahead of `RETURN_GENERATOR`, and a generator expression's code
+/// (`codegen.c` `codegen_comprehension`) also acquires its outermost
+/// iterator there: `RESUME RESUME_AT_GEN_EXPR_START; LOAD_FAST .0;
+/// GET_ITER`, or `GET_AITER` for an `async for` outermost clause, with
+/// `optimize_load_fast` free to turn the `LOAD_FAST` into
+/// `LOAD_FAST_BORROW`. A non-iterable raises when the generator
+/// expression is created. `RETURN_GENERATOR` then copies the frame, value stack
+/// included, with `instr_ptr` already past it
+/// (`generated_cases.c.h TARGET(RETURN_GENERATOR)`). PyPy creates every
+/// cell in `initialize_frame_scopes` / `init_cells` before
+/// `GeneratorIterator(frame)`. pyre wraps the frame at call time, so this
+/// walk is what makes the cells and the iterator exist on an unstarted
+/// `gi_frame`.
+///
+/// The prefix handlers are the same `execute_make_cell` /
+/// `execute_copy_free_vars` / `execute_load_fast` / `execute_get_iter` /
+/// `execute_get_aiter` the eval loop uses. This residual mints its own
+/// `FrameAnchor` and re-reads `live()` before each handler because
+/// `MAKE_CELL` allocates; the caller re-reads its own after the call
+/// (`initialize_as_generator` / `gct_direct_call` / `pop_roots`).
+/// `RETURN_GENERATOR` itself is not executed: the
+/// generator is allocated by the caller after this returns. The frame
+/// stays at `last_instr == -1`; [`PyFrame::next_instr`] reports
+/// `after_return_generator_index` (the `POP_TOP`) so the first resume
+/// starts there. An error raised here propagates to the caller without a
+/// traceback entry for this frame, which `_PyFrame_IsIncomplete` keeps out
+/// of tracebacks until it reaches `_co_firsttraceable`.
+/// Residual: it interprets the bytecodes before RETURN_GENERATOR, an
+/// interpreter loop that `pyframe.py initialize_as_generator` does not have.
+#[majit_macros::dont_look_inside]
+pub fn run_generator_prologue(frame: *mut PyFrame) -> Result<(), crate::PyError> {
+    let frame_anchor = unsafe { crate::eval::FrameAnchor::from_raw(frame) };
+    let after_return_generator;
+    let code;
+    {
+        let frame = unsafe { &mut *frame_anchor.live() };
+        after_return_generator = crate::pycode::after_return_generator_index(frame.code());
+        if after_return_generator == 0 {
+            return Ok(());
+        }
+        code = unsafe { &*pyframe_get_pycode(frame) };
+    }
+    let mut pc = 0usize;
+    while pc < after_return_generator {
+        let Some((instruction, op_arg)) = crate::pyopcode::decode_instruction_at(code, pc) else {
+            break;
+        };
+        match instruction {
+            crate::bytecode::Instruction::MakeCell { .. } => {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                let _ = crate::pyopcode::execute_make_cell(frame, instruction, op_arg)?;
+            }
+            crate::bytecode::Instruction::CopyFreeVars { .. } => {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                let _ = crate::pyopcode::execute_copy_free_vars(frame, instruction, op_arg)?;
+            }
+            crate::bytecode::Instruction::LoadFast { .. }
+            | crate::bytecode::Instruction::LoadFastBorrow { .. } => {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                let _ = crate::pyopcode::execute_load_fast(frame, code, instruction, op_arg)?;
+            }
+            crate::bytecode::Instruction::GetIter { .. } => {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                let _ = crate::pyopcode::execute_get_iter(frame, instruction, op_arg)?;
+            }
+            crate::bytecode::Instruction::GetAiter => {
+                let frame = unsafe { &mut *frame_anchor.live() };
+                let _ = crate::pyopcode::execute_get_aiter(frame)?;
+            }
+            crate::bytecode::Instruction::ReturnGenerator => {
+                // CPython copies the frame after this opcode; do not
+                // execute it. The caller allocates the generator.
+                break;
+            }
+            crate::bytecode::Instruction::Resume { .. }
+            | crate::bytecode::Instruction::ExtendedArg
+            | crate::bytecode::Instruction::Cache => {}
+            other => {
+                debug_assert!(
+                    false,
+                    "unexpected opcode in generator prologue at pc {pc}: {other:?}"
+                );
+                return Err(crate::PyError::system_error(format!(
+                    "unexpected opcode in generator prologue at pc {pc}: {other:?}"
+                )));
+            }
+        }
+        pc += 1;
+    }
+    Ok(())
 }
 
 /// Load a constant from a CodeObject without a PyFrame.

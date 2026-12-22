@@ -164,6 +164,11 @@ pub mod gate {
     /// front end did not emit as a call. Looking inside that callee would
     /// record the body's stores and skip the destructor.
     pub const USER_DROP: &str = "mir::user_drop";
+    /// Leftover `malloc_typed*` in `rewrite_op_direct_call`
+    /// (`Transformer.rewrite_op_malloc`). Residualizes a value
+    /// initializer so the native copy remains, and a nonmovable flavor
+    /// (`UnsupportedMallocFlags`).
+    pub const REWRITE_OP_MALLOC: &str = "codewriter::jtransform::rewrite_op_malloc";
 }
 
 /// [`FunctionGraph::notes`] token for a body that still contains an

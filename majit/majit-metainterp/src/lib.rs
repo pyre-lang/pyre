@@ -415,6 +415,15 @@ pub mod loop_census {
         KEYS.with(|keys| keys.borrow_mut().insert(green_key, line));
     }
 
+    /// Remember an already-formatted printable for a green key that is not
+    /// pypyjit-shaped (`sortkey_jmp` greens `strategy_type`, `tp`).
+    pub fn note_formatted(green_key: u64, line: String) {
+        if !enabled() {
+            return;
+        }
+        KEYS.with(|keys| keys.borrow_mut().insert(green_key, line));
+    }
+
     /// The printable location for *green_key*, or `None` when the key was
     /// never seeded.
     ///
@@ -653,6 +662,13 @@ fn callee_rca_enabled_init() -> bool {
 pub fn vable_idx_probe_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("MAJIT_VABLE_IDX_PROBE").is_some())
+}
+
+/// Which exit of `TraceCtx::vable_getarrayitem_ref_checked` answered, and
+/// whether it carried a concrete.
+pub fn vable_read_probe_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("MAJIT_VABLE_READ_PROBE").is_some())
 }
 
 pub fn mptrace_enabled() -> bool {

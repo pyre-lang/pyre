@@ -1064,7 +1064,7 @@ pub struct FieldDescriptor {
     /// field it is not survivable: the read is not kept as a value at all
     /// — an array field read is recorded in `vable_array_vars` and the op
     /// is dropped, so the operand the address was wanted for is left
-    /// undefined.  `pyframe::FrameLocalsRoot::new` is the witnessed case;
+    /// undefined.  `pyframe::FrameLocalsRoot::register` is the witnessed case;
     /// it registers `addr_of_mut!((*frame).locals_cells_stack_w)` as a GC
     /// root, and the only consumer is `try_gc_add_root`.
     ///
@@ -1090,8 +1090,8 @@ pub struct FieldDescriptor {
     /// is what makes two reads of one field distinct.
     pub inline_vec: bool,
     /// Which word of an inline aggregate this read loads. `None` is the
-    /// field's own value. `Buf` / `Len` add `vec_layout::probe`'s offset;
-    /// `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
+    /// field's own value. `Cap` / `Buf` / `Len` add `vec_layout::probe`'s
+    /// offset; `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
     /// `fat_ptr_layout::probe`'s offset. The add sits on top of the
     /// field's own offset.
     pub vec_part: Option<VecFieldPart>,
@@ -1122,13 +1122,14 @@ pub struct FieldDescriptor {
 
 /// One word of an inline aggregate the field read does not load whole.
 ///
-/// `Buf` / `Len` are `alloc::vec::Vec<T>` (`vec_layout`). `FatData` /
-/// `FatLen` are the two words of `Box<[T]>` (`fat_ptr_layout`).
-/// `FatMeta` is the metadata word of `&dyn Trait` typed as Int (the
-/// vtable pointer as `GetfieldGcI`); `FatVtable` is that same slot typed
-/// as a pointer. Slice `FatLen` stays `len(getattr)` (`ListRepr.rtype_len`);
-/// dyn `FatMeta` is `getitem` of `two_word_fat_struct` (`rtuple.py`
-/// `rtype_getitem`).
+/// `Cap` / `Buf` / `Len` are `alloc::vec::Vec<T>` (`vec_layout`). `Cap`
+/// is word 0 of a native header, including the `Option<Vec<one-word>>`
+/// niche (`host_tag.rs`). `FatData` / `FatLen` are the two words of
+/// `Box<[T]>` (`fat_ptr_layout`). `FatMeta` is the metadata word of
+/// `&dyn Trait` typed as Int (the vtable pointer as `GetfieldGcI`);
+/// `FatVtable` is that same slot typed as a pointer. Slice `FatLen`
+/// stays `len(getattr)` (`ListRepr.rtype_len`); dyn `FatMeta` is
+/// `getitem` of `two_word_fat_struct` (`rtuple.py` `rtype_getitem`).
 ///
 /// `HostNicheWord` is the first word of a host-niche string-option field
 /// (`Option<Cow<str>>`): the annotator sees `getattr` + `is None`, and
@@ -1144,6 +1145,7 @@ pub enum VecFieldPart {
     FatMeta,
     FatVtable,
     HostNicheWord,
+    Cap,
 }
 
 impl PartialEq for FieldDescriptor {
@@ -4703,12 +4705,23 @@ pub(crate) fn registered_struct_layout<'a>(
     if let Some(exact) = struct_field_attrs.get(owner) {
         return Some(exact);
     }
-    let owner_id = majit_ir::descr::struct_id_for_name(owner)?;
-    let mut matches = struct_field_attrs.iter().filter_map(|(key, rows)| {
-        (majit_ir::descr::struct_id_for_name(key) == Some(owner_id)).then_some(rows)
-    });
-    let first = matches.next()?;
-    matches.all(|rows| rows == first).then_some(first)
+    if let Some(owner_id) = majit_ir::descr::struct_id_for_name(owner) {
+        let mut matches = struct_field_attrs.iter().filter_map(|(key, rows)| {
+            (majit_ir::descr::struct_id_for_name(key) == Some(owner_id)).then_some(rows)
+        });
+        if let Some(first) = matches.next() {
+            return matches.all(|rows| rows == first).then_some(first);
+        }
+    }
+    // First-segment strip only when that segment is a crate alias
+    // (`relative_owner_from_segments`). Descriptors are keyed by the
+    // STRUCT (`descr.py get_field_descr`).
+    let relative = crate_relative_struct_owner(owner, None);
+    if relative != owner {
+        struct_field_attrs.get(&relative)
+    } else {
+        None
+    }
 }
 
 /// Crate-relative struct path: Charon's declaration path with this
@@ -5169,12 +5182,19 @@ pub enum InlineFieldShape {
 /// plus the leaves `collect_by_value_struct_leaves` returns.
 ///
 /// `offset_zero` is `None` when the Charon layout is unavailable.
+/// `offset` / `size` / `align` / `owner_is_gc` are the physical layout of
+/// that field; `heaptracker.all_fielddescrs` emits `leaves`, never the
+/// containing Struct field itself.
 pub struct InlineStructExpansion {
     pub offset_zero: Option<bool>,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
+    pub owner_is_gc: bool,
     pub leaves: Vec<InlineLeaf>,
 }
 
-/// A leaf of an inlined by-value struct `td`, relative to `td`.
+/// A physical leaf of an inlined by-value struct, relative to that struct.
 #[derive(Clone, Debug)]
 pub struct InlineLeaf {
     /// After peeling the leading `_first_struct` hops (`lltype.py`
@@ -5184,6 +5204,12 @@ pub struct InlineLeaf {
     /// The peeled hops from `td` down to `field`'s owner, each followed by '.'; "" when none.
     pub super_path: String,
     pub ty: ValueType,
+    /// Instantiated Charon type of this physical leaf. This is retained so
+    /// annotation rows and physical layout use the same translated type.
+    pub source_ty: majit_charon_reader::ullbc::TyRef,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u64,
 }
 
 /// `leaf` seen from the struct that holds `td` in `container_field`.
@@ -5196,6 +5222,7 @@ pub struct InlineLeaf {
 pub(crate) fn nest_inline_leaf(
     container_field: &FieldDescriptor,
     at_offset_zero: bool,
+    container_offset: u64,
     leaf: &InlineLeaf,
 ) -> InlineLeaf {
     let mut field = leaf.field.clone();
@@ -5206,6 +5233,10 @@ pub(crate) fn nest_inline_leaf(
             field,
             super_path: format!("{}.{}", container_field.name, leaf.super_path),
             ty: leaf.ty.clone(),
+            source_ty: leaf.source_ty.clone(),
+            offset: container_offset + leaf.offset,
+            size: leaf.size,
+            align: leaf.align,
         }
     } else {
         field.name = format!(
@@ -5218,6 +5249,10 @@ pub(crate) fn nest_inline_leaf(
             field,
             super_path: String::new(),
             ty: leaf.ty.clone(),
+            source_ty: leaf.source_ty.clone(),
+            offset: container_offset + leaf.offset,
+            size: leaf.size,
+            align: leaf.align,
         }
     }
 }
@@ -5227,9 +5262,10 @@ pub(crate) fn nest_inline_leaf(
 pub(crate) fn container_leaf_descriptor(
     container_field: &FieldDescriptor,
     at_offset_zero: bool,
+    container_offset: u64,
     leaf: &InlineLeaf,
 ) -> FieldDescriptor {
-    nest_inline_leaf(container_field, at_offset_zero, leaf).field
+    nest_inline_leaf(container_field, at_offset_zero, container_offset, leaf).field
 }
 
 /// Leaves `lower_struct_ptr_writes_with` `FieldInit::Copy` writes for
@@ -5252,7 +5288,7 @@ pub(crate) fn copy_field_write_leaves(
                 .iter()
                 .map(|leaf| {
                     (
-                        container_leaf_descriptor(field, at_offset_zero, leaf),
+                        container_leaf_descriptor(field, at_offset_zero, expansion.offset, leaf),
                         leaf.ty.clone(),
                     )
                 })
@@ -5561,6 +5597,7 @@ pub(crate) fn lower_struct_ptr_writes_with(
                                         field: container_leaf_descriptor(
                                             &field,
                                             at_offset_zero,
+                                            expansion.offset,
                                             &leaf,
                                         ),
                                         value: LinkArg::Value(read),
@@ -5642,31 +5679,39 @@ pub(crate) fn lower_struct_ptr_writes_with(
 /// descriptors (`rewrite_op_getsubstruct`). The typeptr leaf stays;
 /// `jtransform.py rewrite_op_setfield` / `is_typeptr_getset` drops it
 /// on a vtable object.
+/// Leaf of `lltype::malloc` / `malloc_typed*` (`rewrite_op_malloc`).
+/// `template_callable_leaf` sees `__spec_`, `__inst_`, and `::<T>` as the
+/// same allocator (`is_lltype_malloc_target`).
+pub(crate) fn lltype_fixed_malloc_flavor(target: &CallTarget) -> Option<&str> {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return None;
+    };
+    if segments.len() < 2 || segments[segments.len() - 2] != "lltype" {
+        return None;
+    }
+    let leaf = crate::front::clause_spec::template_callable_leaf(&segments[segments.len() - 1]);
+    let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+    matches!(
+        leaf,
+        "malloc"
+            | "malloc_typed"
+            | "malloc_typed_managed"
+            | "malloc_typed_stable"
+            | "malloc_typed_young_nonmoving"
+    )
+    .then_some(leaf)
+}
+
 pub(crate) fn typed_malloc_arg_vars(graph: &FunctionGraph) -> std::collections::HashSet<u64> {
     graph
         .blocks
         .iter()
         .flat_map(|block| &block.operations)
         .filter_map(|op| {
-            let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } = &op.kind
-            else {
+            let OpKind::Call { target, args, .. } = &op.kind else {
                 return None;
             };
-            if segments.len() < 2 || segments[segments.len() - 2] != "lltype" {
-                return None;
-            }
-            let flavor =
-                crate::front::clause_spec::unspecialized_leaf(&segments[segments.len() - 1]);
-            if !matches!(
-                flavor,
-                "malloc" | "malloc_typed" | "malloc_typed_managed" | "malloc_typed_stable"
-            ) {
-                return None;
-            }
+            lltype_fixed_malloc_flavor(target)?;
             Some(args.iter().filter_map(LinkArg::as_variable))
         })
         .flatten()
@@ -5685,6 +5730,7 @@ pub(crate) fn lower_inlined_struct_field_writes(
         source: crate::flowspace::model::Variable,
         field: FieldDescriptor,
         at_offset_zero: bool,
+        offset: u64,
         leaves: Vec<InlineLeaf>,
     }
     let malloc_args = typed_malloc_arg_vars(graph);
@@ -5723,6 +5769,7 @@ pub(crate) fn lower_inlined_struct_field_writes(
                 source,
                 field: field.clone(),
                 at_offset_zero,
+                offset: expansion.offset,
                 leaves: expansion.leaves,
             });
         }
@@ -5745,7 +5792,12 @@ pub(crate) fn lower_inlined_struct_field_writes(
                 result: None,
                 kind: OpKind::FieldWrite {
                     base: rewrite.destination.clone(),
-                    field: container_leaf_descriptor(&rewrite.field, rewrite.at_offset_zero, &leaf),
+                    field: container_leaf_descriptor(
+                        &rewrite.field,
+                        rewrite.at_offset_zero,
+                        rewrite.offset,
+                        &leaf,
+                    ),
                     value: LinkArg::Value(read),
                     ty: leaf.ty,
                 },
@@ -5920,24 +5972,12 @@ pub fn fuse_boxing_alloc_with(
     // `nonmovable` hint raises `UnsupportedMallocFlags`, because the op it
     // would emit IS a nursery bump and nothing in the op can say otherwise.
     fn gc_malloc_flavor(target: &CallTarget) -> Option<&str> {
-        let CallTarget::FunctionPath { segments, .. } = target else {
-            return None;
-        };
-        if segments.len() < 2 || segments[segments.len() - 2] != "lltype" {
-            return None;
-        }
-        // A specialized copy is the same allocator.
-        match crate::front::clause_spec::unspecialized_leaf(&segments[segments.len() - 1]) {
-            flavor @ ("malloc"
-            | "malloc_typed"
-            | "malloc_typed_managed"
-            | "malloc_typed_stable") => Some(flavor),
-            _ => None,
-        }
+        lltype_fixed_malloc_flavor(target)
     }
     // Whether the cluster's allocator hands back an object the collector may
-    // move.  `malloc_typed_stable` is `try_gc_alloc_stable_raw`, whose contract
-    // is an old-gen pointer stable across every collection, and `malloc_typed`
+    // move.  `malloc_typed_stable` and `malloc_typed_young_nonmoving` are
+    // `try_gc_alloc_stable_raw` / young-nonmoving, whose contract is a pointer
+    // stable across every collection, and `malloc_typed`
     // (`alloc_with_gc_header`) leaks outside the collector entirely; both are
     // the structural twin of the `nonmovable` hint `rewrite_op_malloc` refuses.
     //
@@ -7775,8 +7815,12 @@ pub fn fuse_boxing_alloc_with(
                         };
                         let mut seen_write_keys: Vec<(Option<String>, String)> = Vec::new();
                         for leaf in &expansion.leaves {
-                            let write_field =
-                                container_leaf_descriptor(store.field, at_offset_zero, leaf);
+                            let write_field = container_leaf_descriptor(
+                                store.field,
+                                at_offset_zero,
+                                expansion.offset,
+                                leaf,
+                            );
                             let key = (write_field.owner_root.clone(), write_field.name.clone());
                             if seen_write_keys.iter().any(|seen| seen == &key) {
                                 complete = false;
@@ -7789,8 +7833,12 @@ pub fn fuse_boxing_alloc_with(
                         let mut explicit_leaf = false;
                         for leaf in expansion.leaves {
                             let inner_name = leaf.field.name.clone();
-                            let write_field =
-                                container_leaf_descriptor(store.field, at_offset_zero, &leaf);
+                            let write_field = container_leaf_descriptor(
+                                store.field,
+                                at_offset_zero,
+                                expansion.offset,
+                                &leaf,
+                            );
                             match unique_store_at_each(
                                 graph,
                                 nested,
@@ -10736,6 +10784,14 @@ impl LazyGraph {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Drop an unbuilt deferred builder closure while keeping the declared
+    /// header (and any already-built graph). Used once no new body will be
+    /// built so frontend state (`ProvidedCrate` / `Llbc`) captured by unbuilt
+    /// closures can be freed.
+    pub fn release_builder(&self) {
+        self.0.build.take();
+    }
 }
 
 impl fmt::Debug for LazyGraph {
@@ -12181,6 +12237,44 @@ impl FunctionGraph {
             .collect()
     }
 
+    /// Fill unset target inputarg `concretetype` from the matching link
+    /// source (`Variable.copy` in `flowspace/model.py`). Never overwrite a
+    /// cell that is already set: a merge of disagreeing types stays unset
+    /// until `copy_agreed_concretetypes`. `create_block_with_arg_vars`
+    /// mints Unknown; leftover INT dests such as `enter_recursive_frame`
+    /// become GCREF (`get_value_kind_var(Unknown) == 'r'`) unless the
+    /// hop inherits Signed.
+    pub fn inherit_inputarg_concretetypes(&self, target: BlockId, args: &[LinkArg]) {
+        let inputs = &self.blocks[target.0].inputargs;
+        for (input, arg) in inputs.iter().zip(args.iter()) {
+            if input.concretetype().is_some() {
+                continue;
+            }
+            if let LinkArg::Value(src) = arg
+                && let Some(ct) = src.concretetype()
+            {
+                input.set_concretetype(Some(ct));
+            }
+        }
+    }
+
+    /// [`Self::inherit_inputarg_concretetypes`] for a Variable-only Link.
+    pub fn inherit_inputarg_concretetypes_from_vars(
+        &self,
+        target: BlockId,
+        args: &[crate::flowspace::model::Variable],
+    ) {
+        let inputs = &self.blocks[target.0].inputargs;
+        for (input, src) in inputs.iter().zip(args.iter()) {
+            if input.concretetype().is_some() {
+                continue;
+            }
+            if let Some(ct) = src.concretetype() {
+                input.set_concretetype(Some(ct));
+            }
+        }
+    }
+
     /// Shorthand for the single-exit fall-through shape — one Link to
     /// `target` carrying `args`, `exitswitch = None`.  Upstream
     /// equivalent: `block.closeblock(Link(args, target))`
@@ -12215,6 +12309,7 @@ impl FunctionGraph {
             target,
             self.name,
         );
+        self.inherit_inputarg_concretetypes_from_vars(target, &args);
         let link = Link::from_variables(self, args, target, None);
         self.set_control_flow_metadata(block, None, vec![link]);
     }
@@ -12234,6 +12329,7 @@ impl FunctionGraph {
             target,
             self.name,
         );
+        self.inherit_inputarg_concretetypes(target, &args);
         let link = Link::new_mixed(args, target, None);
         self.set_control_flow_metadata(block, None, vec![link]);
     }
@@ -12306,6 +12402,7 @@ impl FunctionGraph {
             target_block,
             self.name,
         );
+        self.inherit_inputarg_concretetypes(target_block, &outputargs);
         let link = Link::new_mixed(outputargs, target_block, None);
         self.set_control_flow_metadata(block, None, vec![link]);
     }
@@ -12338,6 +12435,7 @@ impl FunctionGraph {
             target_block,
             self.name,
         );
+        self.inherit_inputarg_concretetypes(target_block, &outputargs);
         let link = Link::new_mixed(outputargs, target_block, None);
         self.closeblock(block, vec![link]);
     }
@@ -13886,20 +13984,36 @@ mod tests {
         );
     }
 
+    fn test_inline_leaf_source_ty() -> majit_charon_reader::ullbc::TyRef {
+        serde_json::from_value(serde_json::json!({
+            "Scalar": {"Integer": {"Unsigned": "Usize"}}
+        }))
+        .expect("canonical scalar TyRef")
+    }
+
     fn test_inline_expansion(
         at_offset_zero: bool,
         leaves: Vec<(FieldDescriptor, ValueType)>,
     ) -> InlineStructExpansion {
+        let leaves: Vec<InlineLeaf> = leaves
+            .into_iter()
+            .map(|(field, ty)| InlineLeaf {
+                field,
+                super_path: String::new(),
+                ty,
+                source_ty: test_inline_leaf_source_ty(),
+                offset: 0,
+                size: 8,
+                align: 8,
+            })
+            .collect();
         InlineStructExpansion {
             offset_zero: Some(at_offset_zero),
-            leaves: leaves
-                .into_iter()
-                .map(|(field, ty)| InlineLeaf {
-                    field,
-                    super_path: String::new(),
-                    ty,
-                })
-                .collect(),
+            offset: 0,
+            size: 8 * leaves.len() as u64,
+            align: 8,
+            owner_is_gc: true,
+            leaves,
         }
     }
 
@@ -14126,6 +14240,20 @@ mod tests {
         assert_eq!(
             synthetic_transparent_ctor_owner(&foreign, Some("pyre_object")).as_deref(),
             Some("foreign_crate::shadow::W_IntObject")
+        );
+
+        // A header constructed in another crate (PyObject inside pyframe)
+        // still looks up the crate-relative layout key once the defining
+        // crate is registered, matching
+        // `build_semantic_program_via_active_frontend`.
+        let _guard = crate::local_crates::push_local_crate_roots(["pyre_object".into()]);
+        let header = CallTarget::synthetic_transparent_struct_ctor(
+            vec!["pyre_object".into()],
+            "pyobject::PyObject",
+        );
+        assert_eq!(
+            synthetic_transparent_ctor_owner(&header, Some("pyre_interpreter")).as_deref(),
+            Some("pyobject::PyObject")
         );
     }
 
@@ -16702,6 +16830,10 @@ mod tests {
                 .with_inline_vec(true),
             super_path: String::new(),
             ty: ValueType::Ref(None),
+            source_ty: test_inline_leaf_source_ty(),
+            offset: 0,
+            size: 8,
+            align: 8,
         };
         let container = |name: &str, owner: &str| {
             FieldDescriptor::new(name, Some(owner.into()))
@@ -16712,7 +16844,7 @@ mod tests {
 
         // PyFrame ⊃ ob_header@0 ⊃ w_class → ("w_class", PyObject)
         let w_class = leaf("w_class", "PyObject");
-        let nested = nest_inline_leaf(&container("ob_header", "PyFrame"), true, &w_class);
+        let nested = nest_inline_leaf(&container("ob_header", "PyFrame"), true, 0, &w_class);
         assert_eq!(nested.field.name, "w_class");
         assert_eq!(nested.field.owner_root.as_deref(), Some("PyObject"));
         assert_eq!(nested.super_path, "ob_header.");
@@ -16722,14 +16854,14 @@ mod tests {
 
         // W_ExceptionExtended ⊃ base@0 ⊃ args_w → ("args_w", W_BaseException)
         let args_w = leaf("args_w", "W_BaseException");
-        let nested = nest_inline_leaf(&container("base", "W_ExceptionExtended"), true, &args_w);
+        let nested = nest_inline_leaf(&container("base", "W_ExceptionExtended"), true, 0, &args_w);
         assert_eq!(nested.field.name, "args_w");
         assert_eq!(nested.field.owner_root.as_deref(), Some("W_BaseException"));
         assert_eq!(nested.super_path, "base.");
 
         // W_ListObject ⊃ int_items@nonzero ⊃ block → ("int_items.block", W_ListObject)
         let block = leaf("block", "IntArray");
-        let nested = nest_inline_leaf(&container("int_items", "W_ListObject"), false, &block);
+        let nested = nest_inline_leaf(&container("int_items", "W_ListObject"), false, 0, &block);
         assert_eq!(nested.field.name, "int_items.block");
         assert_eq!(nested.field.owner_root.as_deref(), Some("W_ListObject"));
         assert_eq!(nested.super_path, "");
@@ -16742,24 +16874,30 @@ mod tests {
 
         // Outer{a, mid@8: Mid{b, inner@0: Inner{c}}} → ("mid.inner.c", Outer)
         let c = leaf("c", "Inner");
-        let through_inner = nest_inline_leaf(&container("inner", "Mid"), true, &c);
+        let through_inner = nest_inline_leaf(&container("inner", "Mid"), true, 0, &c);
         assert_eq!(through_inner.field.name, "c");
         assert_eq!(through_inner.field.owner_root.as_deref(), Some("Inner"));
         assert_eq!(through_inner.super_path, "inner.");
-        let nested = nest_inline_leaf(&container("mid", "Outer"), false, &through_inner);
+        let nested = nest_inline_leaf(&container("mid", "Outer"), false, 0, &through_inner);
         assert_eq!(nested.field.name, "mid.inner.c");
         assert_eq!(nested.field.owner_root.as_deref(), Some("Outer"));
         assert_eq!(nested.super_path, "");
 
         // Outer{mid@0: Mid{b, inner@8: Inner{c}}} → ("inner.c", Mid)
-        let through_inner = nest_inline_leaf(&container("inner", "Mid"), false, &c);
+        let through_inner = nest_inline_leaf(&container("inner", "Mid"), false, 0, &c);
         assert_eq!(through_inner.field.name, "inner.c");
         assert_eq!(through_inner.field.owner_root.as_deref(), Some("Mid"));
         assert_eq!(through_inner.super_path, "");
-        let nested = nest_inline_leaf(&container("mid", "Outer"), true, &through_inner);
+        let nested = nest_inline_leaf(&container("mid", "Outer"), true, 0, &through_inner);
         assert_eq!(nested.field.name, "inner.c");
         assert_eq!(nested.field.owner_root.as_deref(), Some("Mid"));
         assert_eq!(nested.super_path, "mid.");
+
+        let mut block = leaf("block", "FloatArray");
+        block.offset = 8;
+        let nested = nest_inline_leaf(&container("float_items", "W_ListObject"), false, 24, &block);
+        assert_eq!(nested.field.name, "float_items.block");
+        assert_eq!(nested.offset, 32);
     }
 
     /// The cast constant stays the class leaf. The result type carries the
@@ -17315,6 +17453,25 @@ mod tests {
         assert_eq!(
             registered_struct_layout("unregistered::Owner", &attrs),
             None
+        );
+
+        // A non-crate first segment is not an alias
+        // (`relative_owner_from_segments`).
+        assert_eq!(
+            registered_struct_layout("foreign_crate::registered_layout_test::Owner", &attrs),
+            None,
+        );
+
+        // Unrelated `a::b::T` must not take `b::T`'s rows.
+        let sibling = std::collections::HashMap::from([("b::T".to_string(), rows())]);
+        assert_eq!(registered_struct_layout("a::b::T", &sibling), None);
+        assert_eq!(registered_struct_layout("b::T", &sibling), Some(&rows()));
+
+        // A registered local crate root prefix still resolves.
+        let _guard = crate::local_crates::push_local_crate_roots(["local_crate".into()]);
+        assert_eq!(
+            registered_struct_layout("local_crate::registered_layout_test::Owner", &attrs),
+            Some(&rows()),
         );
 
         // Two keys, one id, disagreeing rows: the answer is not a coin flip.
@@ -21691,10 +21848,18 @@ mod tests {
             if owner == "Derived" && field == "base" {
                 InlineFieldShape::Inline(InlineStructExpansion {
                     offset_zero: None,
+                    offset: 0,
+                    size: 0,
+                    align: 8,
+                    owner_is_gc: true,
                     leaves: vec![InlineLeaf {
                         field: FieldDescriptor::new("len", Some("Base".into())),
                         super_path: String::new(),
                         ty: ValueType::Unsigned,
+                        source_ty: test_inline_leaf_source_ty(),
+                        offset: 0,
+                        size: 8,
+                        align: 8,
                     }],
                 })
             } else {
@@ -25881,7 +26046,7 @@ mod tests {
         /// `Some(None)` expects a plain `New`; `Some(Some(addr))` expects a
         /// `NewWithVtable` carrying that address; `None` expects no fusion.
         type Expected = Option<Option<i64>>;
-        let rows: [(&str, ObType, &str, Expected); 7] = [
+        let rows: [(&str, ObType, &str, Expected); 10] = [
             (
                 "a constant type word rides on the allocation",
                 ObType::Constant,
@@ -25907,10 +26072,28 @@ mod tests {
                 None,
             ),
             (
+                "a young non-moving allocator is refused like stable",
+                ObType::Unstored,
+                "malloc_typed_young_nonmoving",
+                None,
+            ),
+            (
                 "a collector-external allocator is refused as well",
                 ObType::Unstored,
                 "malloc_typed",
                 None,
+            ),
+            (
+                "a non-moving allocator with a constant type word takes new_with_vtable",
+                ObType::Constant,
+                "malloc_typed_stable",
+                Some(Some(CLASS_ADDR)),
+            ),
+            (
+                "a generic-args malloc_typed_stable leaf is the same allocator",
+                ObType::Constant,
+                "malloc_typed_stable::<W_IntObject>",
+                Some(Some(CLASS_ADDR)),
             ),
             (
                 "a type word that is present but not constant never lowers",
@@ -28438,6 +28621,34 @@ mod tests {
         );
     }
 
+    /// `create_block_with_arg_vars` mints Unknown; `set_goto` fills the
+    /// matching inputarg from a Signed source and does not overwrite a
+    /// cell that is already set.
+    #[test]
+    fn set_goto_inherits_concretetype_onto_unknown_inputargs() {
+        let mut graph = FunctionGraph::new("inherit_inputarg");
+        let pred = graph.create_block();
+        let src = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let (succ, inputs) = graph.create_block_with_arg_vars(1);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&inputs[0]),
+            ConcreteType::Unknown
+        );
+        graph.set_goto(pred, succ, vec![src]);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&graph.block(succ).inputargs[0]),
+            ConcreteType::Signed
+        );
+        let pred2 = graph.create_block();
+        let other = graph.alloc_value_var_with_type(ConcreteType::Float);
+        graph.set_goto(pred2, succ, vec![other]);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&graph.block(succ).inputargs[0]),
+            ConcreteType::Signed,
+            "fill-only inherit must not overwrite a stamped inputarg"
+        );
+    }
+
     /// `set_goto_from_framestate` threads `getoutputargs`'s
     /// mixed-shape result through `Link::new_mixed` per
     /// `flowcontext.py:438 block.recloseblock(Link(outputargs,
@@ -30003,5 +30214,27 @@ mod tests {
         let lazy = LazyGraph::deferred(FunctionGraph::new("header"), || None);
         assert!(lazy.build_for_sole_handle().is_none());
         assert!(lazy.is_graphless());
+    }
+
+    #[test]
+    fn lazy_graph_release_builder_drops_unbuilt_capture_and_keeps_header_or_built() {
+        let state = std::rc::Rc::new(42usize);
+        let captured = state.clone();
+        let unbuilt = LazyGraph::deferred(FunctionGraph::new("header_unbuilt"), move || {
+            let _ = &captured;
+            Some(FunctionGraph::new("never_built"))
+        });
+        assert_eq!(std::rc::Rc::strong_count(&state), 2);
+        unbuilt.release_builder();
+        assert_eq!(std::rc::Rc::strong_count(&state), 1);
+        assert_eq!(unbuilt.header().name, "header_unbuilt");
+        assert!(unbuilt.get().is_none());
+
+        let built = LazyGraph::deferred(FunctionGraph::new("header_built"), || {
+            Some(FunctionGraph::new("already_built"))
+        });
+        assert_eq!(built.get().expect("built").name, "already_built");
+        built.release_builder();
+        assert_eq!(built.get().expect("still built").name, "already_built");
     }
 }

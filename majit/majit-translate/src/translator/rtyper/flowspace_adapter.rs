@@ -1561,6 +1561,238 @@ fn window_field_write_pairs(
     completed
 }
 
+/// Cap+Buf+Len FieldWrites of one declared-GC `(base, field.name)` whose
+/// values are the three header words of one Vec. Rebuilt as one `setattr`
+/// of that Vec (`classdesc.py` `ClassDef.generalize_attr`; `rclass.py`
+/// `InstanceRepr.rtype_setattr`). Incomplete triples stay per-word setattr.
+struct VecHeaderFieldWrite {
+    at: usize,
+    cap_at: usize,
+    buf_at: usize,
+    len_at: usize,
+    base: Variable,
+    field: crate::model::FieldDescriptor,
+    source: VecHeaderSource,
+}
+
+enum VecHeaderSource {
+    Local(Variable),
+    ParentField {
+        parent: Variable,
+        field: crate::model::FieldDescriptor,
+    },
+}
+
+fn vec_header_field_writes(operations: &[SpaceOperation]) -> Vec<VecHeaderFieldWrite> {
+    type StoredPart = (usize, crate::model::FieldDescriptor, Variable);
+    struct Partial {
+        base_id: u64,
+        name: String,
+        base: Variable,
+        cap: Option<StoredPart>,
+        buf: Option<StoredPart>,
+        len: Option<StoredPart>,
+    }
+    fn start_partial(
+        base: Variable,
+        name: String,
+        part: crate::model::VecFieldPart,
+        stored: StoredPart,
+    ) -> Partial {
+        let mut entry = Partial {
+            base_id: base.id(),
+            name,
+            base,
+            cap: None,
+            buf: None,
+            len: None,
+        };
+        fill_part(&mut entry, part, stored);
+        entry
+    }
+    fn fill_part(entry: &mut Partial, part: crate::model::VecFieldPart, stored: StoredPart) {
+        match part {
+            crate::model::VecFieldPart::Cap => entry.cap = Some(stored),
+            crate::model::VecFieldPart::Buf => entry.buf = Some(stored),
+            crate::model::VecFieldPart::Len => entry.len = Some(stored),
+            _ => {}
+        }
+    }
+    fn part_filled(entry: &Partial, part: crate::model::VecFieldPart) -> bool {
+        match part {
+            crate::model::VecFieldPart::Cap => entry.cap.is_some(),
+            crate::model::VecFieldPart::Buf => entry.buf.is_some(),
+            crate::model::VecFieldPart::Len => entry.len.is_some(),
+            _ => false,
+        }
+    }
+    fn complete_triple(
+        partial: Partial,
+        operations: &[SpaceOperation],
+    ) -> Option<VecHeaderFieldWrite> {
+        let (cap_at, cap_field, cap_val) = partial.cap?;
+        let (buf_at, _, buf_val) = partial.buf?;
+        let (len_at, _, len_val) = partial.len?;
+        let source = vec_header_source(operations, &cap_val, &buf_val, &len_val)?;
+        Some(VecHeaderFieldWrite {
+            at: cap_at.max(buf_at).max(len_at),
+            cap_at,
+            buf_at,
+            len_at,
+            base: partial.base,
+            field: cap_field,
+            source,
+        })
+    }
+    let mut open: Vec<Partial> = Vec::new();
+    let mut completed: Vec<VecHeaderFieldWrite> = Vec::new();
+    for (op_index, op) in operations.iter().enumerate() {
+        let OpKind::FieldWrite {
+            base, field, value, ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if field.owner_declared_gc != Some(true) {
+            continue;
+        }
+        let Some(part) = field.vec_part else {
+            continue;
+        };
+        if !matches!(
+            part,
+            crate::model::VecFieldPart::Cap
+                | crate::model::VecFieldPart::Buf
+                | crate::model::VecFieldPart::Len
+        ) {
+            continue;
+        }
+        let crate::model::LinkArg::Value(value) = value else {
+            continue;
+        };
+        let stored = (op_index, field.clone(), value.clone());
+        let same_key = |p: &Partial| p.base_id == base.id() && p.name == field.name;
+        if let Some(idx) = open.iter().position(same_key) {
+            if part_filled(&open[idx], part) {
+                open.remove(idx);
+                open.push(start_partial(
+                    base.clone(),
+                    field.name.clone(),
+                    part,
+                    stored,
+                ));
+            } else {
+                fill_part(&mut open[idx], part, stored);
+                if open[idx].cap.is_some() && open[idx].buf.is_some() && open[idx].len.is_some() {
+                    if let Some(triple) = complete_triple(open.remove(idx), operations) {
+                        completed.push(triple);
+                    }
+                }
+            }
+        } else {
+            open.push(start_partial(
+                base.clone(),
+                field.name.clone(),
+                part,
+                stored,
+            ));
+        }
+    }
+    completed
+}
+
+fn producer_op<'a>(operations: &'a [SpaceOperation], var: &Variable) -> Option<&'a SpaceOperation> {
+    operations.iter().find(|op| {
+        op.result
+            .as_ref()
+            .is_some_and(|result| result.id() == var.id())
+    })
+}
+
+fn field_read_part<'a>(
+    op: &'a SpaceOperation,
+    part: crate::model::VecFieldPart,
+) -> Option<(&'a Variable, &'a crate::model::FieldDescriptor)> {
+    match &op.kind {
+        OpKind::FieldRead { base, field, .. } if field.vec_part == Some(part) => {
+            Some((base, field))
+        }
+        _ => None,
+    }
+}
+
+/// `emit_vec_header_word` → `emit_i64` (`ConstInt`) then `emit_raw_tag_load`.
+fn raw_load_offset_is_vec_cap(offset: &Variable, operations: &[SpaceOperation]) -> bool {
+    let cap_offset = crate::vec_layout::probe().cap_offset;
+    match producer_op(operations, offset).map(|op| &op.kind) {
+        Some(OpKind::ConstInt(n)) => *n == cap_offset as i64,
+        Some(OpKind::ConstUInt(n)) => *n == cap_offset as u64,
+        _ => false,
+    }
+}
+
+fn vec_header_local_source(
+    operations: &[SpaceOperation],
+    cap_op: &SpaceOperation,
+    buf_op: &SpaceOperation,
+    len_op: &SpaceOperation,
+) -> Option<Variable> {
+    let OpKind::RawLoad {
+        base: cap_base,
+        offset,
+        ..
+    } = &cap_op.kind
+    else {
+        return None;
+    };
+    if !raw_load_offset_is_vec_cap(offset, operations) {
+        return None;
+    }
+    let (buf_base, _) = field_read_part(buf_op, crate::model::VecFieldPart::Buf)?;
+    let (len_base, _) = field_read_part(len_op, crate::model::VecFieldPart::Len)?;
+    if cap_base.id() == buf_base.id() && buf_base.id() == len_base.id() {
+        Some(cap_base.clone())
+    } else {
+        None
+    }
+}
+
+fn vec_header_parent_field_source(
+    cap_op: &SpaceOperation,
+    buf_op: &SpaceOperation,
+    len_op: &SpaceOperation,
+) -> Option<(Variable, crate::model::FieldDescriptor)> {
+    let (cap_parent, cap_field) = field_read_part(cap_op, crate::model::VecFieldPart::Cap)?;
+    let (buf_parent, buf_field) = field_read_part(buf_op, crate::model::VecFieldPart::Buf)?;
+    let (len_parent, len_field) = field_read_part(len_op, crate::model::VecFieldPart::Len)?;
+    if cap_parent.id() != buf_parent.id() || buf_parent.id() != len_parent.id() {
+        return None;
+    }
+    if cap_field.name != buf_field.name || buf_field.name != len_field.name {
+        return None;
+    }
+    let mut field = cap_field.clone();
+    field.vec_part = None;
+    field.taken_by_address = false;
+    Some((cap_parent.clone(), field))
+}
+
+fn vec_header_source(
+    operations: &[SpaceOperation],
+    cap_val: &Variable,
+    buf_val: &Variable,
+    len_val: &Variable,
+) -> Option<VecHeaderSource> {
+    let cap_op = producer_op(operations, cap_val)?;
+    let buf_op = producer_op(operations, buf_val)?;
+    let len_op = producer_op(operations, len_val)?;
+    if let Some(src) = vec_header_local_source(operations, cap_op, buf_op, len_op) {
+        return Some(VecHeaderSource::Local(src));
+    }
+    let (parent, field) = vec_header_parent_field_source(cap_op, buf_op, len_op)?;
+    Some(VecHeaderSource::ParentField { parent, field })
+}
+
 /// `rclass.py` `InstanceRepr.setfield`: setattr of `field` on `base`,
 /// narrowing to the variant class when `owner_root`'s parent is an enum
 /// base.
@@ -2877,7 +3109,9 @@ fn enum_discriminant_getattr_ops(
             "getattr",
             vec![
                 narrowed,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             result,
         ),
@@ -3013,7 +3247,9 @@ fn enum_payload_getattr_ops(
             "getattr",
             vec![
                 narrowed,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             result,
         ),
@@ -4702,7 +4938,9 @@ pub fn translate_op(
                         "getattr",
                         vec![
                             narrowed,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                                field_read_attr_name(field),
+                            ))),
                         ],
                         result,
                     ),
@@ -4764,7 +5002,9 @@ pub fn translate_op(
                         "getattr",
                         vec![
                             base_hl,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                                field_read_attr_name(field),
+                            ))),
                         ],
                         list.clone(),
                     ),
@@ -4788,7 +5028,9 @@ pub fn translate_op(
                 "getattr",
                 vec![
                     base_hl,
-                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                        field,
+                    )))),
                 ],
                 result,
             )])
@@ -5097,13 +5339,10 @@ pub fn translate_op(
                     // `malloc_typed` registration skip).
                     if segments.len() >= 2
                         && segments[segments.len() - 2] == "lltype"
-                        && matches!(
-                            segments[segments.len() - 1].as_str(),
-                            "malloc"
-                                | "malloc_typed"
-                                | "malloc_typed_managed"
-                                | "malloc_typed_stable"
-                        )
+                        && crate::model::lltype_fixed_malloc_flavor(&CallTarget::function_path(
+                            segments.iter().map(String::as_str),
+                        ))
+                        .is_some()
                     {
                         return Err(TyperError::message(
                             "`lltype::malloc[_typed/_managed/_stable]` survived fuse_boxing_alloc unfused; \
@@ -5648,6 +5887,26 @@ pub fn translate_op(
                         resolved_path.as_ref(),
                     ) {
                         return emit_rdict_insert_or_get(leaf, arg_hls, result);
+                    }
+                    // A Rust inherent method resolves statically to one graph:
+                    // call its registered funcobj with the receiver as the first
+                    // argument, as the `FunctionPath` arm does, so
+                    // `FunctionDesc.pycall` -> `recursivecall` gives the call the
+                    // callee's own return annotation (`rpbc.py
+                    // FunctionReprBase.call` `getrresult`). The `getattr` route
+                    // stays for an unresolved method.
+                    if let Some(path) = resolved_path.as_ref() {
+                        let key =
+                            crate::translator::rtyper::call_registry::FunctionPathKey::from(path);
+                        if let Some(entry) = call_registry.lookup(&key) {
+                            let callable = Hlvalue::Constant(Constant::new(
+                                ConstValue::HostObject(entry.host_object.clone()),
+                            ));
+                            let mut call_args = Vec::with_capacity(arg_hls.len() + 1);
+                            call_args.push(callable);
+                            call_args.extend(arg_hls);
+                            return Ok(vec![FlowspaceOp::new("simple_call", call_args, result)]);
+                        }
                     }
                     let mut iter = arg_hls.into_iter();
                     let receiver = iter.next().ok_or_else(|| {
@@ -7744,6 +8003,15 @@ fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64>
         .and_then(|n| n.parse::<i64>().ok())
 }
 
+/// `rlist.py` `ll_items`: the semantic buffer part of a Vec header is
+/// the `ptr` field `rust_vec_lltype` declares.
+fn field_read_attr_name(field: &crate::model::FieldDescriptor) -> &str {
+    match field.vec_part {
+        Some(crate::model::VecFieldPart::Buf) => "ptr",
+        _ => field.name.as_str(),
+    }
+}
+
 /// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
 /// `__pos_N` (`rtuple.py` `rtype_getitem`), otherwise `getattr` of the
 /// field name (`rclass.py` `InstanceRepr.getfield`).
@@ -7766,7 +8034,9 @@ fn select_owner_field_ops(
             "getattr",
             vec![
                 base_hl,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             dest,
         )]
@@ -8319,6 +8589,7 @@ fn function_graph_to_flowspace_inner(
             field_spelling_is_dyn_fat(call_registry, field)
         };
         let window_pairs = window_field_write_pairs(&legacy_block.operations, &is_window_field);
+        let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
         for (op_index, legacy_op) in legacy_block.operations.iter().enumerate() {
             if let Some(hlvalue) =
                 legacy_const_define_hlvalue_or_frontier(legacy_op, Some(call_registry))?
@@ -8537,6 +8808,52 @@ fn function_graph_to_flowspace_inner(
                         result,
                         call_registry,
                     )?);
+                }
+                continue;
+            }
+            // Cap+Buf+Len of a GC Vec field is one setattr of the source
+            // Vec (`classdesc.py` `ClassDef.generalize_attr`). The three
+            // FieldWrites stay on the front graph for the codewriter.
+            if let OpKind::FieldWrite { .. } = &legacy_op.kind
+                && let Some(triple) = vec_header_writes
+                    .iter()
+                    .find(|t| t.cap_at == op_index || t.buf_at == op_index || t.len_at == op_index)
+            {
+                if op_index == triple.at {
+                    let base_hl = lookup_operand(&value_map, &triple.base, legacy_op, "base")?;
+                    let result = resolve_result_hlvalue(legacy_op, &value_map)?;
+                    let mut field_without_part = triple.field.clone();
+                    field_without_part.vec_part = None;
+                    field_without_part.inline_vec = false;
+                    match &triple.source {
+                        VecHeaderSource::Local(src) => {
+                            let src_hl = lookup_operand(&value_map, src, legacy_op, "vec")?;
+                            translated_ops.extend(setattr_instance_field(
+                                base_hl,
+                                &field_without_part,
+                                src_hl,
+                                result,
+                                call_registry,
+                            )?);
+                        }
+                        VecHeaderSource::ParentField { parent, field } => {
+                            let parent_hl =
+                                lookup_operand(&value_map, parent, legacy_op, "parent")?;
+                            let src = Hlvalue::Variable(Variable::new());
+                            translated_ops.extend(select_owner_field_ops(
+                                parent_hl,
+                                field,
+                                src.clone(),
+                            ));
+                            translated_ops.extend(setattr_instance_field(
+                                base_hl,
+                                &field_without_part,
+                                src,
+                                result,
+                                call_registry,
+                            )?);
+                        }
+                    }
                 }
                 continue;
             }
@@ -13510,7 +13827,7 @@ mod tests {
                 target: crate::model::CallTarget::Method {
                     name: "jit_force_quasi_immutable".to_string(),
                     receiver_root: Some("Function".to_string()),
-                    resolved_path: Some(path),
+                    resolved_path: Some(path.clone()),
                     fun_decl_id: None,
                     branch_payloads: None,
                 },
@@ -13520,20 +13837,89 @@ mod tests {
         };
 
         let translated = translate_op(&op, &value_map, &registry)
-            .expect("unmarked same-named method lowers as getattr + simple_call");
-        assert_eq!(translated.len(), 2);
-        assert_eq!(translated[0].opname, "getattr");
-        assert_eq!(translated[1].opname, "simple_call");
-        let Hlvalue::Constant(name_const) = &translated[0].args[1] else {
-            panic!("getattr name must be constant");
+            .expect("unmarked same-named method lowers as a registry simple_call");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "simple_call");
+        let Hlvalue::Constant(callable) = &translated[0].args[0] else {
+            panic!("resolved method callable must be constant");
         };
-        assert_eq!(
-            name_const.value,
-            ConstValue::byte_str("jit_force_quasi_immutable")
+        let ConstValue::HostObject(host) = &callable.value else {
+            panic!("resolved method callable must be a HostObject");
+        };
+        assert_ne!(
+            host.qualname(),
+            "rpython.rtyper.lltypesystem.lloperation.llop.jit_force_quasi_immutable"
         );
+        assert_eq!(
+            host,
+            &registry
+                .lookup(&FunctionPathKey::from(&path))
+                .expect("registered unmarked method")
+                .host_object
+        );
+    }
+
+    #[test]
+    fn resolved_method_call_is_one_registry_simple_call() {
+        use crate::flowspace::argument::Signature;
+        use crate::flowspace::model::GraphFunc;
+        use crate::translator::rtyper::call_registry::FunctionPathKey;
+
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let mut graph = LegacyGraph::new("resolved_method_call_fixture");
+        let vars = mint_vars(&mut graph, 3);
+        let receiver = Hlvalue::Variable(Variable::new());
+        value_map.insert(vars[1].clone(), receiver.clone());
+        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+        let path = crate::parse::CallPath::for_impl_method("PyFrame", "getcode");
+        let func = GraphFunc::new(
+            "getcode",
+            Constant::new(ConstValue::Dict(Default::default())),
+        );
+        let registry = empty_call_registry();
+        let entry = registry.get_or_register_with_func(
+            FunctionPathKey::from(&path),
+            Signature::new(vec!["self".into()], None, None),
+            func,
+        );
+        let op = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::Call {
+                target: crate::model::CallTarget::Method {
+                    name: "getcode".to_string(),
+                    receiver_root: Some("PyFrame".to_string()),
+                    resolved_path: Some(path),
+                    fun_decl_id: None,
+                    branch_payloads: None,
+                },
+                args: crate::model::call_args(vec![vars[1].clone()]),
+                result_ty: ValueType::Ref(Some("CodeObject".into())),
+            },
+        };
+
+        let translated = translate_op(&op, &value_map, &registry)
+            .expect("registered resolved method lowers as one registry simple_call");
+        assert_eq!(
+            translated.len(),
+            1,
+            "no getattr; one simple_call: {translated:?}"
+        );
+        assert_eq!(translated[0].opname, "simple_call");
+        let Hlvalue::Constant(callable) = &translated[0].args[0] else {
+            panic!(
+                "arg0 must be the registry HostObject constant, got {:?}",
+                translated[0].args[0]
+            );
+        };
+        let ConstValue::HostObject(host) = &callable.value else {
+            panic!("arg0 must be a HostObject, got {:?}", callable.value);
+        };
+        assert_eq!(host, &entry.host_object);
+        assert_eq!(translated[0].args.len(), 2);
+        assert_eq!(translated[0].args[1], receiver);
         assert!(
-            matches!(translated[1].args[0], Hlvalue::Variable(_)),
-            "ordinary method call args[0] is the bound method, not the ExtRegistry llop"
+            translated.iter().all(|op| op.opname != "getattr"),
+            "resolved method must not emit getattr"
         );
     }
 
@@ -18622,6 +19008,71 @@ mod tests {
     }
 
     #[test]
+    fn translate_op_field_read_vec_buf_lowers_to_getattr_ptr() {
+        // `retarget_vec_operand` FieldRead of `VecFieldPart::Buf` keeps
+        // the front spelling `"buf"`; the annotator getattr is the
+        // header `ptr` field (`rlist.py` `ll_items`). A plain FieldRead
+        // still uses `field.name`.
+        use crate::annotator::model::SomeRustVec;
+        use crate::model::VecFieldPart;
+
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let base_var = Hlvalue::Variable(Variable::new());
+        let result_var = Hlvalue::Variable(Variable::new());
+        let mut graph = LegacyGraph::new("translate_op_vec_buf_fixture");
+        let vars = mint_vars(&mut graph, 4);
+        *vars[1].annotation.borrow_mut() = Some(Rc::new(SomeValue::RustVec(
+            SomeRustVec::for_kind(majit_ir::rvec::VecItemKind::Ref),
+        )));
+        value_map.insert(vars[1].clone(), base_var.clone());
+        value_map.insert(vars[2].clone(), result_var.clone());
+
+        let buf = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::FieldRead {
+                base: vars[1].clone(),
+                field: crate::model::FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
+                    .with_vec_part(VecFieldPart::Buf),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        };
+        let translated = translate_op(&buf, &value_map, &empty_call_registry())
+            .expect("Buf FieldRead arm must lower");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "getattr");
+        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+            panic!("Buf FieldRead lowering must pass the attr as Hlvalue::Constant");
+        };
+        assert!(
+            matches!(name_const.value, ConstValue::ByteStr(ref bytes) if bytes == b"ptr"),
+            "Buf FieldRead must getattr ptr, got {:?}",
+            name_const.value
+        );
+
+        value_map.insert(vars[3].clone(), Hlvalue::Variable(Variable::new()));
+        let plain = SpaceOperation {
+            result: Some(vars[3].clone()),
+            kind: OpKind::FieldRead {
+                base: vars[1].clone(),
+                field: crate::model::FieldDescriptor::new("f", Some("Owner".into())),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        };
+        let translated = translate_op(&plain, &value_map, &empty_call_registry())
+            .expect("plain FieldRead arm must lower");
+        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+            panic!("plain FieldRead lowering must pass field name as Hlvalue::Constant");
+        };
+        assert!(
+            matches!(name_const.value, ConstValue::ByteStr(ref bytes) if bytes == b"f"),
+            "plain FieldRead must keep field.name, got {:?}",
+            name_const.value
+        );
+    }
+
+    #[test]
     fn translate_op_enum_payload_field_narrows_before_getattr() {
         let owner = "core::option::Option<i64>::Some";
         let bk = Rc::new(Bookkeeper::new());
@@ -20026,6 +20477,424 @@ mod tests {
             &name.value,
             ConstValue::ByteStr(bytes) if bytes == b"__pos_0"
         ));
+    }
+
+    fn holder_items_part(part: crate::model::VecFieldPart) -> crate::model::FieldDescriptor {
+        let mut field = crate::model::FieldDescriptor::new("items", Some("Holder".into()))
+            .with_owner_declared_gc(Some(true))
+            .with_inline_vec(true)
+            .with_taken_by_address(false)
+            .with_vec_part(part);
+        if part == crate::model::VecFieldPart::Cap {
+            field.inline_vec = false;
+        }
+        field
+    }
+
+    #[test]
+    fn function_graph_to_flowspace_rebuilds_vec_header_field_writes_as_one_setattr() {
+        // Cap+Buf+Len of a GC field, loaded from one local Vec, become
+        // one `setattr` of that Vec (`classdesc.py`
+        // `ClassDef.generalize_attr`).
+        let mut graph = LegacyGraph::new("vec_header_to_setattr");
+        let vars = mint_vars(&mut graph, 8);
+        let cap_offset = crate::vec_layout::probe().cap_offset as i64;
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![
+                SpaceOperation {
+                    result: Some(vars[1].clone()),
+                    kind: OpKind::Input {
+                        name: "obj".to_string(),
+                        ty: ValueType::Ref(Some("Holder".to_string())),
+                        class_root: Some("Holder".to_string()),
+                        param: None,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::Input {
+                        name: "src".to_string(),
+                        ty: ValueType::Int,
+                        class_root: None,
+                        param: None,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[3].clone()),
+                    kind: OpKind::ConstInt(cap_offset),
+                },
+                SpaceOperation {
+                    result: Some(vars[4].clone()),
+                    kind: OpKind::RawLoad {
+                        base: vars[2].clone(),
+                        offset: vars[3].clone(),
+                        item_ty: ValueType::Int,
+                        itemsize: crate::layout::target_word_size(),
+                        is_item_signed: false,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[5].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[2].clone(),
+                        field: crate::model::FieldDescriptor::new(
+                            "buf",
+                            Some("alloc::vec::Vec".into()),
+                        )
+                        .with_vec_part(crate::model::VecFieldPart::Buf),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[6].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[2].clone(),
+                        field: crate::model::FieldDescriptor::new(
+                            "len",
+                            Some("alloc::vec::Vec".into()),
+                        )
+                        .with_vec_part(crate::model::VecFieldPart::Len),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Cap),
+                        value: LinkArg::Value(vars[4].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Buf),
+                        value: LinkArg::Value(vars[5].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Len),
+                        value: LinkArg::Value(vars[6].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+            ],
+            exitswitch: None,
+            exits: vec![link_to_returnblock(
+                vec![LinkArg::Value(vars[1].clone())],
+                graph.returnblock,
+            )],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[7]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock];
+
+        let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            .expect("vec header triple must adapt");
+        let graph = output.graph.borrow();
+        let startblock = graph.startblock.borrow();
+        let opnames: Vec<&str> = startblock
+            .operations
+            .iter()
+            .map(|op| op.opname.as_str())
+            .collect();
+        assert_eq!(
+            opnames,
+            vec!["raw_load", "getattr", "len", "setattr"],
+            "got {opnames:?}"
+        );
+        let setattrs: Vec<_> = startblock
+            .operations
+            .iter()
+            .filter(|op| op.opname == "setattr")
+            .collect();
+        assert_eq!(setattrs.len(), 1);
+        let Hlvalue::Constant(ref name) = setattrs[0].args[1] else {
+            panic!("setattr name");
+        };
+        assert!(matches!(
+            &name.value,
+            ConstValue::ByteStr(bytes) if bytes == b"items"
+        ));
+        assert_eq!(
+            hl_var_id(&setattrs[0].args[0]),
+            hl_var_id(&startblock.inputargs[0]),
+            "setattr base is the object"
+        );
+        assert_eq!(
+            hl_var_id(&setattrs[0].args[2]),
+            hl_var_id(&startblock.inputargs[1]),
+            "setattr value is the source Vec"
+        );
+        let raw_load = startblock
+            .operations
+            .iter()
+            .find(|op| op.opname == "raw_load")
+            .expect("cap RawLoad stays in the view");
+        assert_ne!(
+            hl_var_id(&setattrs[0].args[2]),
+            hl_var_id(&raw_load.result),
+            "setattr must not store the cap Integer word"
+        );
+    }
+
+    #[test]
+    fn function_graph_to_flowspace_rebuilds_parent_vec_header_copy_as_getattr_setattr() {
+        // Cap+Buf+Len copied from a parent GC field become getattr of
+        // that field then setattr (`rclass.py` `InstanceRepr.getfield`,
+        // `InstanceRepr.rtype_setattr`).
+        let mut graph = LegacyGraph::new("parent_vec_header_to_setattr");
+        let vars = mint_vars(&mut graph, 7);
+        let src_field = crate::model::FieldDescriptor::new("items", Some("Holder".into()))
+            .with_owner_declared_gc(Some(true))
+            .with_inline_vec(true);
+        let mut cap_src = src_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Cap);
+        cap_src.inline_vec = false;
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1, 2]),
+            operations: vec![
+                SpaceOperation {
+                    result: Some(vars[1].clone()),
+                    kind: OpKind::Input {
+                        name: "obj".to_string(),
+                        ty: ValueType::Ref(Some("Holder".to_string())),
+                        class_root: Some("Holder".to_string()),
+                        param: None,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::Input {
+                        name: "parent".to_string(),
+                        ty: ValueType::Ref(Some("Holder".to_string())),
+                        class_root: Some("Holder".to_string()),
+                        param: None,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[3].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[2].clone(),
+                        field: cap_src,
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[4].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[2].clone(),
+                        field: src_field
+                            .clone()
+                            .with_taken_by_address(false)
+                            .with_vec_part(crate::model::VecFieldPart::Buf),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[5].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[2].clone(),
+                        field: src_field
+                            .with_taken_by_address(false)
+                            .with_vec_part(crate::model::VecFieldPart::Len),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Cap),
+                        value: LinkArg::Value(vars[3].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Buf),
+                        value: LinkArg::Value(vars[4].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Len),
+                        value: LinkArg::Value(vars[5].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+            ],
+            exitswitch: None,
+            exits: vec![link_to_returnblock(
+                vec![LinkArg::Value(vars[1].clone())],
+                graph.returnblock,
+            )],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[6]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock];
+
+        let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            .expect("parent vec header copy must adapt");
+        let graph = output.graph.borrow();
+        let startblock = graph.startblock.borrow();
+        let opnames: Vec<&str> = startblock
+            .operations
+            .iter()
+            .map(|op| op.opname.as_str())
+            .collect();
+        assert_eq!(
+            opnames,
+            vec!["getattr", "getattr", "getattr", "len", "getattr", "setattr"],
+            "got {opnames:?}"
+        );
+        let setattr = startblock
+            .operations
+            .iter()
+            .find(|op| op.opname == "setattr")
+            .expect("one setattr");
+        let setattrs = startblock
+            .operations
+            .iter()
+            .filter(|op| op.opname == "setattr")
+            .count();
+        assert_eq!(setattrs, 1);
+        let Hlvalue::Constant(ref name) = setattr.args[1] else {
+            panic!("setattr name");
+        };
+        assert!(matches!(
+            &name.value,
+            ConstValue::ByteStr(bytes) if bytes == b"items"
+        ));
+        let getattr = &startblock.operations[4];
+        assert_eq!(getattr.opname, "getattr");
+        assert_eq!(getattr_attr_bytes(getattr), Some(b"items".as_slice()));
+        assert_eq!(
+            hl_var_id(&setattr.args[2]),
+            hl_var_id(&getattr.result),
+            "setattr value is the parent-field getattr"
+        );
+        assert_eq!(
+            hl_var_id(&setattr.args[0]),
+            hl_var_id(&startblock.inputargs[0])
+        );
+    }
+
+    #[test]
+    fn function_graph_to_flowspace_leaves_lone_vec_cap_field_write_as_setattr() {
+        // A Cap write without Buf/Len is not a triple; translate_op
+        // still emits per-word setattr.
+        let mut graph = LegacyGraph::new("lone_vec_cap_setattr");
+        let vars = mint_vars(&mut graph, 4);
+        let startblock = Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[1]),
+            operations: vec![
+                SpaceOperation {
+                    result: Some(vars[1].clone()),
+                    kind: OpKind::Input {
+                        name: "obj".to_string(),
+                        ty: ValueType::Ref(Some("Holder".to_string())),
+                        class_root: Some("Holder".to_string()),
+                        param: None,
+                    },
+                },
+                SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::ConstInt(7),
+                },
+                SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base: vars[1].clone(),
+                        field: holder_items_part(crate::model::VecFieldPart::Cap),
+                        value: LinkArg::Value(vars[2].clone()),
+                        ty: ValueType::Int,
+                    },
+                },
+            ],
+            exitswitch: None,
+            exits: vec![link_to_returnblock(
+                vec![LinkArg::Value(vars[1].clone())],
+                graph.returnblock,
+            )],
+            framestate: None,
+            dead: false,
+        };
+        let returnblock = Block {
+            id: graph.returnblock,
+            inputargs: block_inputargs(&vars, &[3]),
+            operations: vec![],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        };
+        graph.blocks = vec![startblock, returnblock];
+
+        let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            .expect("lone Cap write must adapt");
+        let graph = output.graph.borrow();
+        let startblock = graph.startblock.borrow();
+        let opnames: Vec<&str> = startblock
+            .operations
+            .iter()
+            .map(|op| op.opname.as_str())
+            .collect();
+        assert_eq!(opnames, vec!["setattr"], "got {opnames:?}");
+        let Hlvalue::Constant(ref name) = startblock.operations[0].args[1] else {
+            panic!("setattr name");
+        };
+        assert!(matches!(
+            &name.value,
+            ConstValue::ByteStr(bytes) if bytes == b"items"
+        ));
+        assert!(
+            matches!(
+                &startblock.operations[0].args[2],
+                Hlvalue::Constant(c) if c.value == ConstValue::Int(7)
+            ),
+            "lone Cap write stores the integer word"
+        );
     }
 
     #[test]

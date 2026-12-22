@@ -3438,6 +3438,32 @@ fn residual_call_is_effect_free_in(
     extra_info_is_rewindable_allocation(call.get_extra_info())
 }
 
+/// Whether a residual is identity-elidable for [`DescentSummaryAnalysis`].
+///
+/// [`extra_info_is_rewindable_allocation`] also spares `CanRaise` with a
+/// known-empty write set (the allocation shape). Writeanalyze reports that
+/// same empty set for a `dont_look_inside` helper whose body it never saw,
+/// so the walk odometer and a scan that used that predicate would miss an
+/// effect the helper still performs. Elidable extraeffects are blanked by
+/// `EffectInfo.__new__`; those are the residuals this scan may spare.
+/// [`effect_free_residual_fnaddr`] still spares root-bracket helpers by
+/// address, independently of the descr.
+fn residual_call_is_elidable(descr_index: usize) -> bool {
+    let Some(descr) = helper_resume_descr_at(None, descr_index) else {
+        return false;
+    };
+    let Some(call) = descr.as_call_descr() else {
+        return false;
+    };
+    matches!(
+        call.get_extra_info().extraeffect,
+        majit_ir::ExtraEffect::ElidableCannotRaise
+            | majit_ir::ExtraEffect::ElidableCanRaise
+            | majit_ir::ExtraEffect::ElidableOrMemoryError
+            | majit_ir::ExtraEffect::LoopInvariant
+    )
+}
+
 /// The arm targets of the `switch/id` whose descr is `descr_index`, in key
 /// order, or `None` when the descr is not a switch table or a listed key
 /// does not resolve to a target.
@@ -4841,6 +4867,8 @@ fn summarize_body_blockers_from(
                         &mut summary.blocker_effect_free
                     };
                     slot.get_or_insert(0);
+                } else if resume_pc.is_none() {
+                    push!(points, work, d.next_pc, state);
                 }
             }
             // Exception edge already seeded above; no fallthrough
@@ -17231,9 +17259,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             let boxed = callee_arg_concretes[i].to_pyobj();
             pyre_object::gc_roots::shadow_stack_set(arg_root_base + i, boxed);
         }
-        let concrete_args: Vec<pyre_object::PyObjectRef> = (0..seeded_locals)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(arg_root_base + i))
-            .collect();
         let concrete_ec = sym.concrete_execution_context();
         // Use a GC-managed frame, not `new_boxed`: the concrete pointer is
         // stamped onto the active trace's frontend op below, and
@@ -17248,7 +17273,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
         let mut frame = match pyre_interpreter::pyframe::FrameBox::new(
             match pyre_interpreter::pyframe::PyFrame::try_new_for_call_with_closure_and_globals_obj(
                 pyre_object::gc_roots::shadow_stack_get(inline_code_slot) as *const (),
-                &concrete_args,
                 inline_w_globals as pyre_object::PyObjectRef,
                 concrete_ec,
                 live_closure(),
@@ -17267,6 +17291,12 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
             }
         };
+        for i in 0..seeded_locals {
+            frame.set_locals_w(
+                i,
+                pyre_object::gc_roots::shadow_stack_get(arg_root_base + i),
+            );
+        }
         drop(arg_roots);
         let concrete_frame_ptr = frame.as_mut_ptr();
         concrete_callee_frame = concrete_frame_ptr;
@@ -33244,6 +33274,59 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
             pc,
             provided: float_args.len(),
             callee_num_regs_f: sub_body.num_regs_f,
+        });
+    }
+    // `MIFrame.setup_call` writes every argbox into the callee registers.
+    // A list shorter than `JitCode.calldescr.arg_classes` of that kind, or a
+    // supplied Ref that is `OpRef::NONE`, leaves a hole the callee then
+    // reads (`pyjitpl.py` setup_call). Empty `arg_classes` is unset, not
+    // nullary (`assembler.py` `check_inline_call_arg_classes`).
+    let declared = sub_body.jitcode_index.and_then(|idx| {
+        let jc = crate::jitcode_runtime::get_jitcode_ref_by_index(idx)?;
+        let classes = jc.calldescr().arg_classes.as_str();
+        if classes.is_empty() {
+            return None;
+        }
+        Some((
+            classes.chars().filter(|&c| c == 'i').count(),
+            classes.chars().filter(|&c| c == 'r').count(),
+            classes.chars().filter(|&c| c == 'f').count(),
+        ))
+    });
+    if let Some((need_i, need_r, need_f)) = declared {
+        if int_args.len() < need_i {
+            ctx.session.borrow_mut().pending_helper_level = None;
+            return Err(DispatchError::InlineCallIntArityMismatch {
+                pc,
+                provided: int_args.len(),
+                callee_num_regs_i: need_i,
+            });
+        }
+        if ref_args.len() < need_r {
+            ctx.session.borrow_mut().pending_helper_level = None;
+            return Err(DispatchError::InlineCallArityMismatch {
+                pc,
+                provided: ref_args.len(),
+                callee_num_regs_r: need_r,
+            });
+        }
+        if float_args.len() < need_f {
+            ctx.session.borrow_mut().pending_helper_level = None;
+            return Err(DispatchError::InlineCallFloatArityMismatch {
+                pc,
+                provided: float_args.len(),
+                callee_num_regs_f: need_f,
+            });
+        }
+    }
+    if ref_args.iter().any(|arg| *arg == OpRef::NONE) {
+        ctx.session.borrow_mut().pending_helper_level = None;
+        return Err(DispatchError::InlineCallArityMismatch {
+            pc,
+            provided: ref_args.len(),
+            callee_num_regs_r: declared
+                .map(|(_, need_r, _)| need_r)
+                .unwrap_or(sub_body.num_regs_r),
         });
     }
     for (i, arg) in int_args.iter().enumerate() {

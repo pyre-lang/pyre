@@ -500,7 +500,13 @@ fn resolve_alloc_flavor_raw_identity(llbc: &Llbc, marker_path: &str, struct_name
         // A Rust enum is the class hierarchy `rclass.py` flavors as one:
         // its variants inherit `_alloc_flavor_` from the base
         // (`ClassDesc.get_param` reads the attribute through the MRO).
-        if !matches!(&td.kind, TypeDeclKind::Struct(_) | TypeDeclKind::Enum(_)) {
+        // An imported class the artefact only declares (`Opaque`) carries
+        // the marker of the extracted crate that allocates it, since the
+        // defining crate is not an LLBC input.
+        if !matches!(
+            &td.kind,
+            TypeDeclKind::Struct(_) | TypeDeclKind::Enum(_) | TypeDeclKind::Opaque
+        ) {
             continue;
         }
         let td_path = td.item_meta.name_path();
@@ -2231,10 +2237,10 @@ mod tests {
         let harvested = crate::test_support::with_llbc_link_read(std::iter::once(llbc), || {
             super::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
         });
-        let locals_root = harvested.get("pyframe::FrameLocalsRoot::new");
+        let decorated = harvested.get("pyframe::PyFrame::_load_fast_failed");
         assert!(
-            locals_root.is_some_and(|hints| hints.iter().any(|h| h == "dont_look_inside")),
-            "FrameLocalsRoot::new is #[dont_look_inside]: {locals_root:?}"
+            decorated.is_some_and(|hints| hints.iter().any(|h| h == "dont_look_inside")),
+            "PyFrame::_load_fast_failed is #[dont_look_inside]: {decorated:?}"
         );
         let frame_box = harvested.get("pyframe::FrameBox::new");
         assert!(
@@ -2548,85 +2554,138 @@ mod tests {
         // CodeObject origins from sibling tests cannot qualify a bare
         // leaf. Tombstone until the unique-leaf case below
         // (`canonical_struct_name` of an empty module path stays the leaf).
-        let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from([(
-            "CodeObject".to_string(),
-            String::new(),
-        )]));
         let raw = HashSet::from(["bytecode::CodeObject".to_string()]);
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "bytecode::CodeObject"
-        ));
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "rustpython_compiler_core::bytecode::CodeObject"
-        ));
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "*const rustpython_compiler_core::bytecode::CodeObject"
-        ));
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "&bytecode::CodeObject"
-        ));
-        for spelling in [
-            "&mut bytecode::CodeObject",
-            "Box<bytecode::CodeObject>",
-            "NonNull<bytecode::CodeObject>",
-            "Arc<bytecode::CodeObject>",
-            "Rc<bytecode::CodeObject>",
-            "AtomicPtr<bytecode::CodeObject>",
-            "alloc::boxed::Box<bytecode::CodeObject>",
-            "alloc::sync::Arc<bytecode::CodeObject>",
-            "core::ptr::non_null::NonNull<bytecode::CodeObject>",
-            "std::sync::atomic::AtomicPtr<bytecode::CodeObject>",
-        ] {
-            assert!(
-                super::alloc_flavor_raw_contains(&raw, spelling),
-                "{spelling}"
-            );
-            assert!(
-                super::spelling_is_one_word_flavor_raw_ptr(&raw, spelling),
-                "{spelling}"
-            );
+        {
+            let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from(
+                [("CodeObject".to_string(), String::new())],
+            ));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "bytecode::CodeObject"
+            ));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "rustpython_compiler_core::bytecode::CodeObject"
+            ));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "*const rustpython_compiler_core::bytecode::CodeObject"
+            ));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "&bytecode::CodeObject"
+            ));
+            for spelling in [
+                "&mut bytecode::CodeObject",
+                "Box<bytecode::CodeObject>",
+                "NonNull<bytecode::CodeObject>",
+                "Arc<bytecode::CodeObject>",
+                "Rc<bytecode::CodeObject>",
+                "AtomicPtr<bytecode::CodeObject>",
+                "alloc::boxed::Box<bytecode::CodeObject>",
+                "alloc::sync::Arc<bytecode::CodeObject>",
+                "core::ptr::non_null::NonNull<bytecode::CodeObject>",
+                "std::sync::atomic::AtomicPtr<bytecode::CodeObject>",
+            ] {
+                assert!(
+                    super::alloc_flavor_raw_contains(&raw, spelling),
+                    "{spelling}"
+                );
+                assert!(
+                    super::spelling_is_one_word_flavor_raw_ptr(&raw, spelling),
+                    "{spelling}"
+                );
+            }
+            assert!(!super::spelling_is_one_word_flavor_raw_ptr(
+                &raw,
+                "bytecode::CodeObject"
+            ));
+            assert!(!super::alloc_flavor_raw_contains(
+                &raw,
+                "Box<dyn bytecode::CodeObject>"
+            ));
+            assert!(!super::spelling_is_one_word_flavor_raw_ptr(
+                &raw,
+                "Box<dyn Trait>"
+            ));
+            assert!(!super::spelling_is_one_word_flavor_raw_ptr(&raw, "&[u8]"));
+            assert!(!super::spelling_is_one_word_flavor_raw_ptr(&raw, "&str"));
+            assert!(!super::alloc_flavor_raw_contains(&raw, "other::CodeObject"));
+            // A bare leaf does not guess from the raw-key subset.
+            assert!(!super::alloc_flavor_raw_contains(&raw, "CodeObject"));
         }
-        assert!(!super::spelling_is_one_word_flavor_raw_ptr(
-            &raw,
-            "bytecode::CodeObject"
-        ));
-        assert!(!super::alloc_flavor_raw_contains(
-            &raw,
-            "Box<dyn bytecode::CodeObject>"
-        ));
-        assert!(!super::spelling_is_one_word_flavor_raw_ptr(
-            &raw,
-            "Box<dyn Trait>"
-        ));
-        assert!(!super::spelling_is_one_word_flavor_raw_ptr(&raw, "&[u8]"));
-        assert!(!super::spelling_is_one_word_flavor_raw_ptr(&raw, "&str"));
-        assert!(!super::alloc_flavor_raw_contains(&raw, "other::CodeObject"));
-        // A bare leaf does not guess from the raw-key subset.
-        assert!(!super::alloc_flavor_raw_contains(&raw, "CodeObject"));
-        majit_ir::descr::register_struct_origins(HashMap::from([(
-            "CodeObject".to_string(),
-            "bytecode".to_string(),
-        )]));
-        assert!(super::alloc_flavor_raw_contains(&raw, "CodeObject"));
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "CodeObject<ConstantData>"
-        ));
-        assert!(super::alloc_flavor_raw_contains(
-            &raw,
-            "&CodeObject<ConstantData>"
-        ));
-        majit_ir::descr::register_struct_origins(HashMap::from([(
-            "Node".to_string(),
-            String::new(),
-        )]));
-        let raw_node = HashSet::from(["a::Node".to_string()]);
-        assert!(super::alloc_flavor_raw_contains(&raw_node, "a::Node"));
-        assert!(!super::alloc_flavor_raw_contains(&raw_node, "Node"));
+        {
+            let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from(
+                [("CodeObject".to_string(), "bytecode".to_string())],
+            ));
+            assert!(super::alloc_flavor_raw_contains(&raw, "CodeObject"));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "CodeObject<ConstantData>"
+            ));
+            assert!(super::alloc_flavor_raw_contains(
+                &raw,
+                "&CodeObject<ConstantData>"
+            ));
+        }
+        {
+            let _origins = crate::test_support::register_struct_origins_serialized(HashMap::from(
+                [("Node".to_string(), String::new())],
+            ));
+            let raw_node = HashSet::from(["a::Node".to_string()]);
+            assert!(super::alloc_flavor_raw_contains(&raw_node, "a::Node"));
+            assert!(!super::alloc_flavor_raw_contains(&raw_node, "Node"));
+        }
+    }
+
+    #[test]
+    fn alloc_flavor_raw_identity_accepts_an_opaque_imported_class() {
+        let span = serde_json::json!({
+            "data": {
+                "file_id": 0,
+                "beg": {"line": 1, "col": 0},
+                "end": {"line": 1, "col": 1}
+            }
+        });
+        let item_meta = |path: &[&str]| {
+            serde_json::json!({
+                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": true
+            })
+        };
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "localcrate",
+                "fun_decls": [],
+                "type_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["hostir", "quasiimmut", "QuasiImmut"]),
+                    "kind": "Opaque"
+                }],
+                "global_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["localcrate", "quasiimmut", "_alloc_flavor_QuasiImmut"]),
+                    "global_kind": "NamedConst",
+                    "value": {"Value": [1, [{"Str": "raw"}, {"Deduplicated": 1}]]}
+                }]
+            }
+        });
+        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("fixture Llbc parses");
+        let harvested = super::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc));
+        let td_path = llbc
+            .iter_type_decls()
+            .next()
+            .expect("opaque TypeDecl")
+            .item_meta
+            .name_path();
+        let identity = super::alloc_flavor_class_intern_key(&td_path);
+        assert_eq!(harvested, HashSet::from([identity]));
     }
 
     #[test]

@@ -420,14 +420,34 @@ pub(crate) fn require_set_receiver(
         };
         return Err(crate::PyError::type_error(message));
     };
+    require_set_receiver_obj(receiver, name, method_descriptor)
+}
+
+/// The `TypeError` the `W_BaseSetObject` unwrap_spec check raises for a
+/// non-set receiver.
+pub(crate) fn set_receiver_type_error(
+    receiver: PyObjectRef,
+    name: &str,
+    method_descriptor: bool,
+) -> crate::PyError {
+    let received = crate::baseobjspace::object_functionstr_type_name(receiver);
+    let message = if method_descriptor {
+        format!("descriptor '{name}' for 'set' objects doesn't apply to a '{received}' object")
+    } else {
+        format!("descriptor '{name}' requires a 'set' object but received a '{received}'")
+    };
+    crate::PyError::type_error(message)
+}
+
+/// unwrap_spec `W_BaseSetObject` check with no slice.  The typed
+/// `fastfunc_2` entry uses this; missing-receiver stays on the slice wrapper.
+pub(crate) fn require_set_receiver_obj(
+    receiver: PyObjectRef,
+    name: &str,
+    method_descriptor: bool,
+) -> Result<PyObjectRef, crate::PyError> {
     if !unsafe { pyre_object::is_set(receiver) } {
-        let received = crate::baseobjspace::object_functionstr_type_name(receiver);
-        let message = if method_descriptor {
-            format!("descriptor '{name}' for 'set' objects doesn't apply to a '{received}' object")
-        } else {
-            format!("descriptor '{name}' requires a 'set' object but received a '{received}'")
-        };
-        return Err(crate::PyError::type_error(message));
+        return Err(set_receiver_type_error(receiver, name, method_descriptor));
     }
     Ok(receiver)
 }
